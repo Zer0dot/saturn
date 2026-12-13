@@ -4,14 +4,13 @@
 .saturn-ui .ui-shell {
     --ui-shell-drawer: 0px;
     --ui-shell-orbit-bleed: 5px;
-    --ui-shell-content-start: var(--ui-shell-width);
+    --ui-shell-content-start: 58px;
     --ui-shell-drawer-progress: 0;
     --ui-shell-drawer-target: min(var(--ui-shell-inspector-width,410px), max(0px, calc(100cqw - var(--ui-shell-width))));
     --ui-shell-motion-reduced: 0;
-    --ui-shell-safe: calc(var(--ui-shell-width) + 24px);
-    --ui-shell-column: min(var(--ui-chat-width,700px), max(0px, calc(100cqw - var(--ui-shell-drawer) - var(--ui-shell-safe) - 24px)));
-    /* Prefer the viewport axis; panels constrain it only when it cannot fit. */
-    --ui-shell-left: clamp(var(--ui-shell-safe), calc((100cqw - var(--ui-shell-column))/2), max(var(--ui-shell-safe), calc(100cqw - var(--ui-shell-drawer) - 24px - var(--ui-shell-column))));
+    --ui-shell-safe: calc(var(--ui-shell-content-start) + 24px);
+    --ui-shell-column: min(var(--ui-chat-width,700px), max(0px, calc(100cqw - var(--ui-shell-safe) - 24px)));
+    --ui-shell-left: max(var(--ui-shell-safe), calc((100cqw - var(--ui-shell-column))/2));
     --ui-shell-transcript-inset: calc(var(--ui-shell-left) - var(--ui-shell-content-start));
     position: relative; isolation: isolate; container-type: size; height: 100%;
     min-height: 0; width: 100%; overflow: hidden; background: var(--ui-bg);
@@ -28,7 +27,7 @@
     width: var(--ui-shell-width); border: 0; border-right: 1px solid var(--ui-divider); border-radius: 0;
     background: var(--ui-panel); display: flex; flex-direction: column; overflow: hidden;
     padding: 15px calc(8px + .5px*(1 - var(--ui-shell-reveal))) 12px calc(8px + .5px*(1 - var(--ui-shell-reveal)));
-    box-shadow: none;
+    box-shadow: 12px 0 32px rgb(0 0 0 / calc(.32 * var(--ui-shell-reveal)));
 }
 .saturn-ui .ui-shell-sidebar-head { height: 35px; flex-shrink: 0; position: relative; display: flex; align-items: center; }
 .saturn-ui .ui-shell-collapse { width: 28px; height: 28px; position: absolute; left: calc(4px + 2.5px*(1 - var(--ui-shell-reveal))); top: -2px; border-radius: 5px; font-size: 13px !important; color: #918c84 !important; }
@@ -136,7 +135,6 @@
 .saturn-ui .ui-shell-header-avatar-edit:focus-visible { outline: 2px solid var(--ui-focus); outline-offset: 1px; }
 .saturn-ui .ui-shell-header-avatar-edit:disabled { cursor: default; opacity: 0; }
 
-.saturn-ui .scene-switch { display: none; }
 .saturn-ui .ui-shell-header-button { padding: 7px 8px; border-radius: 6px; white-space: nowrap; pointer-events: auto; }
 .saturn-ui .ui-shell-info { width: 28px; height: 28px; min-width: 28px; display: grid; place-items: center; padding: 0; border: 0; border-radius: 5px; background: transparent; color: #aaa59d; font-size: 17px; cursor: pointer; opacity: calc(1 - var(--ui-shell-drawer-progress)); pointer-events: auto; }
 .saturn-ui .ui-shell-info:hover { background: #22211f; color: #eee9e0; }
@@ -154,7 +152,7 @@
 @keyframes ui-shell-menu-in { from { opacity: 0; transform: scale(.97); } to { opacity: 1; transform: scale(1); } }
 .saturn-ui .ui-shell-menu-error { margin: 7px 10px; font-size: 11px; color: var(--ui-danger); }
 .saturn-ui .ui-shell-action-error { position: absolute; right: 0; top: 42px; color: var(--ui-danger); font-size: 12px; }
-.saturn-ui .ui-shell-conversation { position: relative; grid-row: 2; left: var(--ui-shell-content-start); width: calc(100% - var(--ui-shell-content-start) - var(--ui-shell-drawer)); top: auto; bottom: auto; min-width: 0; min-height: 0; margin-bottom: 0; overflow: hidden; transition: opacity 400ms; }
+.saturn-ui .ui-shell-conversation { position: relative; grid-row: 2; left: var(--ui-shell-content-start); width: calc(100% - var(--ui-shell-content-start)); top: auto; bottom: auto; min-width: 0; min-height: 0; margin-bottom: 0; overflow: hidden; transition: opacity 400ms; }
 .saturn-ui .ui-shell-conversation .cv-message-actions { max-width: 100%; align-items: center; }
 .saturn-ui .ui-shell-conversation .cv-message-actions > button { flex-shrink: 0; }
 .saturn-ui .ui-shell-conversation .cv-message-date { flex: 0 1 auto; min-width: 0; color: var(--ui-muted); font-size: 10px; line-height: 14px; overflow-wrap: anywhere; }
@@ -243,11 +241,8 @@
 @media (max-width:900px) {
     .saturn-ui .ui-shell-header-actions { max-width: 55%; overflow: auto; }
 }
-/* Below the desktop floor the same sidebar opens over a rail-sized content
-   column. It cannot squeeze an input to 26px or move it off the viewport. */
 .saturn-ui .ui-shell-nav-backdrop { position: absolute; inset: 0; z-index: 3; border: 0; padding: 0; background: #0004; }
 @media (max-width:899px) {
-    .saturn-ui .ui-shell { --ui-shell-content-start: 58px; --ui-shell-safe: 82px; --ui-shell-left: max(calc((100cqw - var(--ui-chat-width,700px))/2), 82px); --ui-shell-column: min(var(--ui-chat-width,700px), calc(100cqw - 106px)); }
     .saturn-ui .ui-shell-sidebar { max-width: calc(100% - 24px); }
     .saturn-ui .ui-shell-resize { display: none; }
     .saturn-ui .ui-shell-header-actions { max-width: 100%; }

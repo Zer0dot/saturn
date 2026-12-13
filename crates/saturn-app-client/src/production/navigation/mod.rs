@@ -25,6 +25,7 @@ use std::{cell::Cell, rc::Rc};
 #[derive(Clone, PartialEq)]
 struct Presentation {
     sidebar: SidebarState,
+    left_widgets_seen: bool,
     needs_open: bool,
     favorites_open: bool,
     recent_open: bool,
@@ -35,13 +36,14 @@ struct Presentation {
     menu_open: bool,
     agent_menu: Option<(String, f64, f64)>,
 }
-impl Default for Presentation {
-    fn default() -> Self {
+impl Presentation {
+    fn new(chat_width: u32) -> Self {
         Self {
             sidebar: SidebarState {
-                collapsed: read_sidebar_collapsed(),
+                collapsed: read_sidebar_collapsed(chat_width),
                 ..SidebarState::default()
             },
+            left_widgets_seen: false,
             needs_open: true,
             favorites_open: true,
             recent_open: true,
@@ -51,6 +53,17 @@ impl Default for Presentation {
             recent: Vec::new(),
             menu_open: false,
             agent_menu: None,
+        }
+    }
+
+    fn reveal_left_widgets(&mut self, viewport: f64) {
+        if self.left_widgets_seen {
+            return;
+        }
+        self.left_widgets_seen = true;
+        // Even when only the drawer tab fits, expanded navigation covers it.
+        if viewport >= 900. && !self.sidebar.dragging {
+            self.sidebar.collapsed = true;
         }
     }
 }
@@ -71,7 +84,10 @@ pub(super) fn use_navigation(
     let connection = use_context::<Signal<ConnectionState>>();
     let current_user = use_context::<Signal<CurrentUserState>>();
     let users = use_context::<Signal<UsersState>>();
-    let mut presentation = use_signal(Presentation::default);
+    let chat_width = crate::settings::chat_width(ui.read().chat_width);
+    let selected = ui.read().selected_node.clone();
+    let has_left_widgets = saturn_app_client::scenes::use_has_left_widgets();
+    let mut presentation = use_signal(move || Presentation::new(chat_width));
     let mut launcher_epoch = use_signal(|| 0u64);
     let launcher_snapshot = use_callback(move |()| {
         let p = presentation.peek();
@@ -86,19 +102,19 @@ pub(super) fn use_navigation(
 
     // Observe existing session/selection, never create a second selected-agent store.
     // Peek the local bookkeeper to avoid subscribing the effect to its own writes.
-    use_effect(move || {
+    use_effect(use_reactive!(|selected, has_left_widgets, chat_width| {
         let user = authenticated_user(&current_user.read());
-        let selected = ui.read().selected_node.clone();
         let old = requests.peek().clone();
         let mut next = old.clone();
         favorites::observe(&mut next, user.as_deref(), selected.as_deref());
         if old != next {
             if old.session != next.session {
                 launcher_epoch += 1;
-                presentation.set(Presentation::default());
+                presentation.set(Presentation::new(chat_width));
             } else if old.selection_revision != next.selection_revision {
                 launcher_epoch += 1;
                 let mut p = presentation.write();
+                p.left_widgets_seen = false;
                 p.menu_open = false;
                 p.agent_menu = None;
                 p.launcher_open = false;
@@ -110,7 +126,11 @@ pub(super) fn use_navigation(
             confirmation.set(None);
             requests.set(next);
         }
-    });
+        // Only the first left tile per selection can override an open sidebar.
+        if selected.is_some() && has_left_widgets {
+            presentation.write().reveal_left_widgets(viewport_width());
+        }
+    }));
 
     let execute = use_callback(move |confirm: Confirmation| {
         let user = authenticated_user(&current_user.peek());
@@ -371,7 +391,6 @@ pub(super) fn use_navigation(
     let local = requests.read();
     let connected = connected();
     let agents = agents();
-    let selected = ui.read().selected_node.clone();
     let p = presentation.read().clone();
     let canvases = canvases::use_canvases(p.sidebar.collapsed);
     let user_name = current_user
@@ -563,7 +582,24 @@ fn sidebar_collapsed(value: Option<&str>, compact: bool) -> bool {
     }
 }
 
-fn read_sidebar_collapsed() -> bool {
+fn viewport_width() -> f64 {
+    #[cfg(target_arch = "wasm32")]
+    if let Some(width) = web_sys::window()
+        .and_then(|window| window.inner_width().ok())
+        .and_then(|width| width.as_f64())
+    {
+        return width;
+    }
+    f64::INFINITY
+}
+
+fn initial_sidebar(value: Option<&str>, viewport: f64, chat_width: u32) -> bool {
+    let compact = viewport < 900.;
+    let left = (viewport - f64::from(chat_width)) / 2.;
+    sidebar_collapsed(value, compact) || (!compact && left < SidebarState::default().width())
+}
+
+fn read_sidebar_collapsed(chat_width: u32) -> bool {
     #[cfg(target_arch = "wasm32")]
     let value = web_sys::window()
         .and_then(|window| window.local_storage().ok().flatten())
@@ -575,14 +611,7 @@ fn read_sidebar_collapsed() -> bool {
         });
     #[cfg(not(target_arch = "wasm32"))]
     let value = None::<String>;
-    #[cfg(target_arch = "wasm32")]
-    let compact = web_sys::window()
-        .and_then(|window| window.inner_width().ok())
-        .and_then(|width| width.as_f64())
-        .is_some_and(|width| width < 900.);
-    #[cfg(not(target_arch = "wasm32"))]
-    let compact = false;
-    sidebar_collapsed(value.as_deref(), compact)
+    initial_sidebar(value.as_deref(), viewport_width(), chat_width)
 }
 
 fn store_sidebar_collapsed(collapsed: bool) {
@@ -612,7 +641,28 @@ mod presentation_tests {
                 assert_eq!(sidebar_collapsed(value, compact), compact);
             }
         }
-        assert!(!Presentation::default().sidebar.collapsed);
+        assert!(!Presentation::new(700).sidebar.collapsed);
+    }
+
+    #[test]
+    fn desktop_starts_on_the_rail_only_if_navigation_would_cover_chat() {
+        assert!(initial_sidebar(Some("false"), 1024., 700));
+        assert!(initial_sidebar(None, 1440., 1000));
+        assert!(!initial_sidebar(None, 1440., 700));
+        assert!(!initial_sidebar(Some("false"), 390., 700));
+    }
+
+    #[test]
+    fn first_left_tile_reveals_rail_or_tab_but_respects_reopening() {
+        let mut p = Presentation::new(700);
+        p.reveal_left_widgets(390.);
+        assert!(!p.sidebar.collapsed);
+        let mut p = Presentation::new(700);
+        p.reveal_left_widgets(1300.);
+        assert!(p.sidebar.collapsed);
+        p.sidebar.collapsed = false;
+        p.reveal_left_widgets(1440.);
+        assert!(!p.sidebar.collapsed);
     }
 }
 

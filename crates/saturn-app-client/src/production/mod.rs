@@ -402,6 +402,7 @@ pub(crate) fn ProductionRoot() -> Element {
                 ShellFrame {
             direct_create_revision: *direct_create_revision.read(),
                 id: "production-shell", navigation: nav.navigation, header: nav.header,
+                workspace: rsx! { saturn_app_client::scenes::WorkspaceRails {} },
                 sidebar: nav.sidebar, canvases: nav.canvases, phase: chat.phase, operation: chat.operation,
                 planet_src: APPROVED_PLANET_MOTION.to_string(),
                 planet_still_src: APPROVED_PLANET_STILL.to_string(),

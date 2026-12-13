@@ -44,6 +44,10 @@ pub(super) struct Scene {
     pub title: String,
     pub agent_title: String,
     pub source: String,
+    #[serde(default)]
+    pub resources: Vec<String>,
+    #[serde(default)]
+    pub status: String,
 }
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -82,9 +86,12 @@ impl Draft {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub(super) enum Place {
     Inline,
+    Left,
+    Right,
     Wings,
     Immersive,
     Detached,
@@ -93,6 +100,8 @@ impl Place {
     pub fn name(self) -> &'static str {
         match self {
             Self::Inline => "inline",
+            Self::Left => "left",
+            Self::Right => "right",
             Self::Wings => "wings",
             Self::Immersive => "immersive",
             Self::Detached => "detached",

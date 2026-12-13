@@ -7,7 +7,16 @@ function boot(run) {
     view.canvas.height = Math.max(1, Math.round(height * dpr));
     view.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   };
-  let scene, previous = 0;
+  let scene, previous = 0, serial = 0;
+  const pending = new Map();
+  async function resource(kind, index, z, x, y) {
+    if (pending.size >= 4) throw Error('Too many concurrent reads');
+    const id = ++serial;
+    return new Promise((resolve, reject) => {
+      emit({type:'resource', id, kind, index, z, x, y});
+      pending.set(id, {resolve, reject});
+    });
+  }
   self.onmessage = ({data}) => {
     if (data.type === 'start') {
       const {views, placement, state, theme} = data;
@@ -18,6 +27,9 @@ function boot(run) {
       }
       scene = {
         views, placement, state, theme,
+        text: index => resource('text', index),
+        image: index => resource('image', index),
+        tile: (index,z,x,y) => resource('tile', index,z,x,y),
         save(state) { scene.state = state; emit({type:'state', state}); },
         propose(label, result) { emit({type:'proposal', label, result}); },
         controls(items, side = placement) { emit({type:'controls', items, side}); },
@@ -33,6 +45,12 @@ function boot(run) {
         }
       };
       run(scene);
+    } else if (data.type === 'resource') {
+      const request = pending.get(data.id);
+      if (!request) return;
+      pending.delete(data.id);
+      if (data.payload === undefined) request.reject(Error('Resource unavailable'));
+      else request.resolve(data.payload);
     } else if (data.type === 'tick') {
       scene.frame?.(data.time, previous ? Math.min(.1, data.time - previous) : 0);
       previous = data.time;

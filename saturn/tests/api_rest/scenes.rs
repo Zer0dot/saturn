@@ -57,7 +57,7 @@ async fn only_owner_revises_scene_and_clients_poll_current_revision() {
     assert_eq!(updated["revision"], 2);
     assert_eq!(
         body_json(poll().await.unwrap()).await,
-        json!({"scene_id":id,"agent_id":agent,"agent_title":"Owner","user_id":user,"title":"Game","revision":2,"source":"play()"})
+        json!({"scene_id":id,"agent_id":agent,"agent_title":"Owner","user_id":user,"title":"Game","revision":2,"source":"play()","placement":"inline","height":360,"status":"active","resources":[]})
     );
     for bad in [
         json!({"title":"X","source":"x".repeat(131073)}),
@@ -174,5 +174,159 @@ async fn confirmed_action_delivers_once_as_the_authenticated_user() {
     assert_eq!(
         post(&different).await.unwrap().status(),
         StatusCode::CONFLICT
+    );
+}
+
+#[tokio::test]
+async fn scene_inventory_tracks_order_and_restoration_without_partial_revisions() {
+    let (app, pool, cookie) = test_app_authed().await;
+    let agent = create_test_agent(&pool, "Owner", None).await.id;
+    let other = create_test_agent(&pool, "Other", None).await.id;
+    let publish = |args| exec_tool(&pool, &agent, "publish_scene", args);
+    let ToolResult::Success(a) =
+        publish(json!({"title":"Clock","source":"tick()","placement":"right"})).await
+    else {
+        panic!()
+    };
+    let a = &a["scene_id"];
+    let ToolResult::Success(b) = publish(
+        json!({"title":"Map","source":"map()","before":a,"resources":["osm"],"height":180}),
+    )
+    .await
+    else {
+        panic!()
+    };
+    let b = &b["scene_id"];
+    let url = format!("/api/v1/agents/{agent}/scenes");
+    let get = || app.clone().oneshot(get_req(&url, &cookie));
+    assert_eq!(
+        app.clone()
+            .oneshot(get_req(&url, ""))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let initial = body_json(get().await.unwrap()).await;
+    let user = db::get_user_by_name(&pool, "test_user")
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    assert_eq!(
+        initial,
+        json!({"user_id":user,"scenes":[
+            {"title":"Map","scene_id":b,"revision":1,"placement":"right","height":180,"status":"active","resources":["osm"]},
+            {"title":"Clock","scene_id":a,"revision":1,"placement":"right","height":360,"status":"active","resources":[]}
+        ]})
+    );
+    assert!(matches!(
+        exec_tool(
+            &pool,
+            &other,
+            "publish_scene",
+            json!({"title":"Other","source":"x","before":b})
+        )
+        .await,
+        ToolResult::Error(_)
+    ));
+    for invalid in [
+        json!({"scene_id":b,"after":a,"before":a}),
+        json!({"scene_id":b,"after":b}),
+        json!({"scene_id":b,"placement":"left","after":a}),
+        json!({"scene_id":b,"height":179}),
+        json!({"scene_id":b,"height":1201}),
+        json!({"scene_id":b,"placement":"bottom"}),
+        json!({"scene_id":b,"status":"hidden"}),
+        json!({"scene_id":b,"resources":["file:///tmp"]}),
+        json!({"scene_id":b,"source":" ","after":a}),
+        json!({"scene_id":b,"title":"New","other":true}),
+        json!({"scene_id":b,"list":true,"title":"New"}),
+    ] {
+        assert!(
+            matches!(publish(invalid.clone()).await, ToolResult::Error(_)),
+            "{invalid}"
+        );
+    }
+    sqlx::query("CREATE TRIGGER fail_scene_update BEFORE UPDATE OF revision ON scenes BEGIN SELECT RAISE(ABORT,'fixture'); END").execute(&pool).await.unwrap();
+    let positions = || {
+        sqlx::query_as::<_, (String, i64)>("SELECT scene_id,position FROM scenes ORDER BY position")
+            .fetch_all(&pool)
+    };
+    let before = positions().await.unwrap();
+    assert!(matches!(
+        publish(json!({"scene_id":b,"before":a,"title":"Oops"})).await,
+        ToolResult::Error(_)
+    ));
+    assert_eq!(positions().await.unwrap(), before);
+    sqlx::query("DROP TRIGGER fail_scene_update")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(body_json(get().await.unwrap()).await, initial);
+    for patch in [
+        json!({"scene_id":b,"after":a,"height":1200,"status":"minimized"}),
+        json!({"scene_id":b,"status":"removed"}),
+        json!({"scene_id":b,"status":"active"}),
+    ] {
+        assert!(matches!(
+            publish(patch.clone()).await,
+            ToolResult::Success(_)
+        ));
+        let ToolResult::Success(list) = publish(json!({"list":true})).await else {
+            panic!()
+        };
+        assert_eq!(
+            list["scenes"],
+            body_json(get().await.unwrap()).await["scenes"]
+        );
+        assert_eq!(list["scenes"][0], initial["scenes"][1]);
+        assert_eq!(list["scenes"][1]["status"], patch["status"]);
+    }
+    let detail = body_json(
+        app.oneshot(get_req(&format!("{url}/{}", b.as_str().unwrap()), &cookie))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(detail["source"], "map()");
+    assert_eq!(detail["resources"], json!(["osm"]));
+    assert_eq!(detail["height"], 1200);
+    assert_eq!(detail["revision"], 4);
+}
+
+#[tokio::test]
+async fn locally_restored_minimized_scene_accepts_actions_until_removed() {
+    let (app, pool, cookie) = test_app_authed().await;
+    let agent = create_test_agent(&pool, "Owner", None).await.id;
+    let user = db::get_user_by_name(&pool, "test_user")
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    let publish = |args| exec_tool(&pool, &agent, "publish_scene", args);
+    let ToolResult::Success(scene) =
+        publish(json!({"title":"Map","source":"map()","status":"minimized"})).await
+    else {
+        panic!()
+    };
+    let id = scene["scene_id"].as_str().unwrap();
+    let url = format!("/api/v1/agents/{agent}/scenes/{id}/actions");
+    let act = |revision| {
+        app.clone().oneshot(json_req(Method::POST,&url,&cookie,&json!({"user_id":user,"request_id":Uuid::new_v4().to_string(),"revision":revision,"result":"East"})))
+    };
+    assert_eq!(act(1).await.unwrap().status(), StatusCode::CREATED);
+    let ToolResult::Success(removed) = publish(json!({"scene_id":id,"status":"removed"})).await
+    else {
+        panic!()
+    };
+    assert_eq!(removed["revision"], 2);
+    assert_eq!(act(2).await.unwrap().status(), StatusCode::CONFLICT);
+    assert_eq!(
+        db::get_agent_inbox(&pool, &agent, false)
+            .await
+            .unwrap()
+            .len(),
+        1
     );
 }

@@ -19,10 +19,21 @@ async fn assert_runtime_round_trip(has_obsolete_login_table: bool) {
         .fetch_one(&pool)
         .await
         .unwrap();
-    let (scene_id, _) = crate::db::publish_scene(&pool, &agent, None, "Clock", "tick()")
-        .await
-        .unwrap()
-        .unwrap();
+    let receipt = crate::db::publish_scene(
+        &pool,
+        &agent,
+        None,
+        crate::db::ScenePatch {
+            title: Some("Clock".into()),
+            source: Some("tick()".into()),
+            placement: Some("left".into()),
+            resources: Some(vec!["osm".into()]),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap()
+    .unwrap();
     if has_obsolete_login_table {
         seed_obsolete_github_login(&pool).await;
     } else {
@@ -61,11 +72,13 @@ async fn assert_runtime_round_trip(has_obsolete_login_table: bool) {
         .await
         .unwrap();
     assert_eq!(agents, 1);
-    let scene = crate::db::scene(&reopened, &agent, &scene_id)
+    let scene = crate::db::scene(&reopened, &agent, &receipt.scene_id)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(scene.source, "tick()");
+    assert_eq!(scene.placement, "left");
+    assert_eq!(scene.resources, ["osm"]);
     if has_obsolete_login_table {
         let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM main.github_connection")
             .fetch_one(&reopened)

@@ -115,18 +115,17 @@ fn chat_avatar_keeps_its_identity_and_capability_gated_edit_button() {
         assert!(header.contains("role=\"group\""));
         assert!(header.contains("title=\""));
         assert!(!header.contains("Agent actions"));
-        assert_eq!(header.matches("aria-label=\"Find agent\"").count(), 1);
     }
     for header in &headers[..2] {
         assert_eq!(header.matches("aria-label=\"Edit avatar\"").count(), 1);
         assert!(header.contains("ui-shell-header-avatar-edit"));
         assert!(header.contains("fill=\"currentColor\""));
-        assert_eq!(header.matches("<button").count(), 2);
+        assert_eq!(header.matches("<button").count(), 1);
     }
     assert!(!headers[0].contains("disabled"));
     assert!(headers[1].contains("disabled"));
     assert!(!headers[2].contains("aria-label=\"Edit avatar\""));
-    assert_eq!(headers[2].matches("<button").count(), 1);
+    assert_eq!(headers[2].matches("<button").count(), 0);
 }
 
 #[test]

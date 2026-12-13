@@ -27,6 +27,39 @@ function start({source, placement, state}, views) {
   const draw = listen(placement, data => worker.postMessage(data));
   const epoch = performance.now();
   let pending = false, deadline, count = 0, period = epoch, lastProposal = -Infinity;
+  let reads = 0, budget = 120, updated = epoch;
+  function read({id, kind, index, z, x, y}) {
+    if (!Number.isSafeInteger(id)) return;
+    const request = JSON.stringify({kind, index, z, x, y});
+    const now = performance.now();
+    budget = Math.min(120, budget + (now - updated) / 500);
+    updated = now;
+    if (request.length > 160 || reads >= 4 || budget < 1) {
+      worker.postMessage({type:'resource', id});
+      return;
+    }
+    const {port1, port2} = new MessageChannel();
+    reads++;
+    budget--;
+    port1.onmessage = async ({data}) => {
+      port1.close();
+      if (stopped) return;
+      try {
+        if (!data) throw Error('Resource unavailable');
+        const [type, bytes] = data;
+        // WebKit cannot reliably read Blob-backed images in opaque workers.
+        const payload = type === 'text/plain' ? new TextDecoder().decode(bytes) :
+          await createImageBitmap(new Blob([bytes], {type}));
+        if (stopped) return payload.close?.();
+        worker.postMessage({type:'resource', id, payload}, typeof payload === 'string' ? [] : [payload]);
+      } catch {
+        if (!stopped) worker.postMessage({type:'resource', id});
+      } finally {
+        reads--;
+      }
+    };
+    parent.postMessage(request, '*', [port2]);
+  }
   function tick() {
     if (stopped) return;
     pending = true;
@@ -45,6 +78,7 @@ function start({source, placement, state}, views) {
     if (typeof data !== 'string' || data.length > 131072) return stop('Invalid scene message');
     const msg = JSON.parse(data);
     switch (msg?.type) {
+      case 'resource': read(msg); break;
       case 'done':
         if (pending) {
           pending = false;

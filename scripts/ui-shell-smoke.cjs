@@ -65,8 +65,7 @@ async function exerciseComposed(browser, baseUrl, traffic, errors) {
     await hit(atlas, 'Atlas navigation'); await atlas.click();
     await page.waitForTimeout(850);
     await geometry(page, 'F3 plain 1440', 500);
-    // Actual composed slots, not a stand-in: prefer the viewport axis until a
-    // panel would collide. Check settled bounds/hits before controls are clicked.
+    // Actual composed slots stay stationary even when panels overlap.
     const shell = page.locator('.ui-shell');
     const keepDraft = 'Stationary column draft';
     const input = shell.locator('.cv-composer-text');
@@ -99,19 +98,12 @@ async function exerciseComposed(browser, baseUrl, traffic, errors) {
         assert.ok(Math.abs(after.drawer.right - after.root.right) < 1 && Math.abs(after.drawer.top - after.root.top) < 1 && Math.abs(after.drawer.bottom - after.root.bottom) < 1, 'wide Loadout is edge-flush/full height');
         assert.equal(after.radius, '0px'); assert.equal(after.shadow, 'none');
         assert.deepEqual(after.borders, ['0px','0px','0px','1px'], 'only left divider');
-        const available = after.drawer.left - 24 - (after.sidebar.right + 24);
-        const expectedWidth = Math.min(700, available);
-        const centered = after.root.left + (after.root.width - expectedWidth)/2;
-        const expectedLeft = Math.min(Math.max(centered,after.sidebar.right + 24),after.drawer.left - 24 - expectedWidth);
-        assert.ok(Math.abs(after.composer.width - expectedWidth) < 1 && Math.abs(after.composer.left - expectedLeft) < 1, 'clamp only when the preferred viewport axis cannot fit');
-        if (width >= 1600) {
-          assert.ok(Math.abs(after.composer.left - before.composer.left) < 1 && Math.abs(after.composer.width - before.composer.width) < 1, 'fitting foreground stays stationary on wide Loadout opening');
-          assert.equal(Math.round(after.composer.left - after.root.left), (width - 700)/2);
-        }
+        assert.ok(Math.abs(after.composer.left - before.composer.left) < 1 && Math.abs(after.composer.width - before.composer.width) < 1, 'wide Loadout overlays the stationary composer');
+        assert.equal(Math.round(after.composer.left - after.root.left), (width - 700)/2);
         for (const column of [after.history]) {
           assert.ok(Math.abs(column.left - after.composer.left) < 1 && Math.abs(column.width - after.composer.width) < 1, 'history/composer share one column');
         }
-        assert.ok(after.composer.left >= after.sidebar.right + 23 && after.composer.right <= after.drawer.left - 23, '24px gaps to sidebar/rail and wide drawer');
+        if (width === 1440) assert.ok(after.composer.right > after.drawer.left, 'drawer overlays rather than narrowing chat');
         assert.ok(after.same); assert.equal(await input.inputValue(), keepDraft);
         await hit(input, 'Wide composed input');
         await hit(panel.getByRole('button', { name:'Close Loadout', exact:true }), 'Close wide Loadout');
@@ -137,6 +129,7 @@ async function exerciseComposed(browser, baseUrl, traffic, errors) {
     await slot.getByText('Waiting for uploads', { exact:true }).waitFor();
     await slot.getByRole('button', { name:'Cancel', exact:true }).waitFor();
     await geometry(page, 'F3 upload wait 1440', 500);
+    await toggle(page).click();
     for (const width of [1167, 1024, 900]) {
       await page.setViewportSize({ width, height:750 }); await page.waitForTimeout(380);
       await geometry(page, 'F3 upload wait zoom-equivalent ' + width, 400);
@@ -479,7 +472,8 @@ async function exerciseLauncherCreate(browser) {
         if ((await toggle().getAttribute('aria-expanded') === 'false') !== collapsed) await toggle().click();
         await page.waitForTimeout(380);
         const r = await bounds();
-        assert.ok(r.composer.left >= r.sidebar.right + 23, 'composer clears sidebar');
+        assert.equal(Math.round(r.composer.width), 700);
+        assert.ok(Math.abs(r.composer.left - r.root.left - Math.max(82, (r.root.width - 700)/2)) < 1, 'sidebar overlays rather than shifting chat');
         assert.ok(r.composer.right <= r.root.right - 23, 'composer clears right edge');
         assert.equal(r.planet.left, r.root.left, 'planet stays viewport anchored');
         assert.ok(Math.abs(r.sidebar.width - (collapsed ? 58 : 280)) < 1, 'rail endpoints');

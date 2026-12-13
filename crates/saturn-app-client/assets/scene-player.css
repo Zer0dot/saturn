@@ -1,0 +1,29 @@
+.scene-menu {
+    position:fixed; inset:0; margin:auto; padding:5px; width:min(170px,90vw);
+    max-height:calc(100dvh - 24px); overflow-y:auto; overscroll-behavior:contain;
+    background:#191a1b; color:#eee9e0; border:1px solid #393833;
+    border-radius:12px; box-shadow:0 10px 44px #0009;
+}
+@supports (top:anchor(bottom)) {
+    .scene-menu {
+        inset:auto; top:anchor(bottom); right:anchor(right); margin:4px 0;
+        position-try-fallbacks:flip-block, flip-inline, flip-block flip-inline;
+        max-height:calc(50dvh - 32px);
+    }
+}
+.scene .scene-menu button { display:flex; width:100%; justify-content:flex-start; padding:8px 12px; }
+.scene .scene-bar button.scene-disable { color:#ecc075; background:#382d1e; }
+.scene-network {
+    display:flex; flex-direction:column; align-items:center; justify-content:center;
+    gap:10px; padding:16px 8px; color:#cfc9be; flex:1; min-height:0; overflow:auto;
+}
+.scene-resources { margin:16px 0; padding:0; list-style:none; }
+.scene-resources li { background:#101011; border-radius:6px; margin-top:4px; padding:10px; overflow-wrap:anywhere; }
+.scene .scene-attribution {
+    display:block; flex:none; font-size:11px; text-align:right; color:#cfc9be;
+    padding:3px 8px; text-decoration:underline;
+}
+.scene .scene-foot button.scene-review { min-width:0; white-space:nowrap; }
+.scene .scene-foot button.scene-review span {
+    color:inherit; font:inherit; margin:0; min-width:0; overflow:hidden; text-overflow:ellipsis;
+}

@@ -1,0 +1,10 @@
+BEGIN;
+ALTER TABLE scenes ADD COLUMN placement TEXT NOT NULL DEFAULT 'inline' CHECK (placement IN ('inline','left','right'));
+ALTER TABLE scenes ADD COLUMN height INTEGER NOT NULL DEFAULT 360 CHECK (height BETWEEN 180 AND 1200);
+ALTER TABLE scenes ADD COLUMN status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','minimized','removed'));
+ALTER TABLE scenes ADD COLUMN resources TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE scenes ADD COLUMN position INTEGER NOT NULL DEFAULT 0;
+UPDATE scenes SET position=rowid;
+CREATE INDEX scenes_agent_position ON scenes(agent_id, position);
+INSERT INTO schema_migrations VALUES (43,unixepoch());
+COMMIT;

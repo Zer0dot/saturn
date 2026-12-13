@@ -105,6 +105,8 @@ http-body-util = "0.1"
 tokio-tungstenite = "0.28"
 axum-extra = { version = "0.10", features = ["cookie", "cookie-signed"] }
 mime_guess = "2"
+# crates.io/crates/imagesize: bound raster dimensions before browser decode.
+imagesize = { version = "0.15", default-features = false, features = ["png", "jpeg", "webp"] }
 
 # Configuration
 config = "0.14"

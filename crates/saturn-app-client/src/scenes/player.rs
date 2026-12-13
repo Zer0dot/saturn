@@ -2,13 +2,13 @@ use super::{
     bridge::Frames,
     model::{Draft, Event as Input, Place, Proposal, Scene, SceneKey},
     window::random_id,
-    Deck,
+    Action, Deck,
 };
 use dioxus::prelude::*;
 use gloo_net::http::Request;
 use gloo_timers::future::TimeoutFuture;
-use std::{cell::RefCell, collections::HashMap};
-use wasm_bindgen::JsCast;
+use std::{cell::RefCell, collections::HashMap, rc::Rc};
+use wasm_bindgen::{closure::Closure, JsCast};
 use web_sys::{HtmlDialogElement, RequestCredentials};
 
 thread_local! {
@@ -82,14 +82,67 @@ async fn send(owner: &SceneKey, proposal: &Proposal) -> Result<(), &'static str>
     }
 }
 
+fn use_document_visible() -> bool {
+    let document = web_sys::window().unwrap().document().unwrap();
+    let mut visible = use_signal(|| !document.hidden());
+    let listener = use_hook(|| {
+        let doc = document.clone();
+        let cb = Closure::<dyn FnMut()>::new(move || visible.set(!doc.hidden()));
+        let _ = document
+            .add_event_listener_with_callback("visibilitychange", cb.as_ref().unchecked_ref());
+        Rc::new(cb)
+    });
+    use_drop(move || {
+        let _ = document.remove_event_listener_with_callback(
+            "visibilitychange",
+            listener.as_ref().as_ref().unchecked_ref(),
+        );
+    });
+    visible()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Access {
+    Removed,
+    Offline,
+    Ask,
+    Online,
+}
+
+fn covered(place: Place, overlay: bool, drawer: Option<Place>) -> bool {
+    matches!(place, Place::Inline | Place::Left | Place::Right)
+        && (overlay || drawer.is_some_and(|side| side != place))
+}
+
+fn access(status: &str, resources: &[String], revision: i64, approved: Option<i64>) -> Access {
+    match status {
+        // Mounted players include user-restored tiles and detached windows.
+        "active" | "minimized" => {}
+        _ => return Access::Removed,
+    }
+    if resources.is_empty() {
+        Access::Offline
+    } else if approved == Some(revision) {
+        Access::Online
+    } else {
+        Access::Ask
+    }
+}
+
 #[component]
-pub(super) fn Player(owner: SceneKey, place: Place, #[props(default)] revision: i64) -> Element {
+pub(super) fn Player(
+    owner: SceneKey,
+    place: Place,
+    #[props(default)] revision: i64,
+    #[props(default)] pinned: bool,
+) -> Element {
     let mut scene = use_signal(|| None::<Scene>);
     let mut issue = use_signal(|| None::<String>);
     let mut error = use_signal(|| None::<String>);
     let mut draft = use_signal(|| load(&owner).unwrap_or_default());
     let mut review = use_signal(|| None::<Proposal>);
     let mut retry = use_signal(|| 0u32);
+    let mut approved = use_signal(|| None::<i64>);
     let deck = try_consume_context::<Deck>();
     let requested = owner.clone();
     let wake = retry();
@@ -100,6 +153,9 @@ pub(super) fn Player(owner: SceneKey, place: Place, #[props(default)] revision: 
                 let previous = scene.peek().as_ref().map_or(0, |s| s.revision);
                 match fetch(&key, previous).await {
                     Ok(Some(update)) => {
+                        if previous != update.revision {
+                            approved.set(None);
+                        }
                         scene.set(Some(update));
                         review.set(None);
                         error.set(None);
@@ -112,20 +168,28 @@ pub(super) fn Player(owner: SceneKey, place: Place, #[props(default)] revision: 
                     }
                     Err(msg) => {
                         if msg != "Connection lost" {
+                            approved.set(None);
                             scene.set(None);
                             review.set(None);
                         }
                         issue.set(Some(msg.into()));
                     }
                 }
-                if place == Place::Inline {
+                if place != Place::Detached {
                     break;
                 }
                 TimeoutFuture::new(1800).await;
             }
         }
     }));
-    let current = scene.read().clone();
+    let current = scene.read().clone().filter(|s| s.revision >= revision);
+    let mut intersecting = use_signal(|| false);
+    let visible = use_document_visible()
+        && intersecting()
+        && !deck.is_some_and(|deck| covered(place, deck.overlay.read().is_some(), (deck.sheet)()));
+    let access = current.as_ref().map_or(Access::Offline, |s| {
+        access(&s.status, &s.resources, s.revision, approved())
+    });
     let key = owner.clone();
     let frame_revision = current.as_ref().map(|s| s.revision);
     let on_event = move |event| {
@@ -165,14 +229,27 @@ pub(super) fn Player(owner: SceneKey, place: Place, #[props(default)] revision: 
         .is_some_and(|p| Some(p.revision) == frame_revision);
     rsx! {
         section{class:"scene scene-{style}","aria-label":"Interactive scene",
-            Toolbar{place,title:current.as_ref().map_or_else(||"Studio".into(),|s|s.title.clone()),
-                on_move:move |to:Place|{
-                    if let Some(deck)=deck {
-                        if to==Place::Inline {deck.dock();}
-                        else if to==Place::Detached && !save(&owner,&draft.peek()){issue.set(Some("Allow local storage to detach".into()));}
-                        else if !deck.open(owner.clone(),to){issue.set(Some("Allow pop-ups to detach".into()));}
-                    }else if let Some(w)=web_sys::window(){let _=w.close();}
-                }
+            onvisible:move |event| intersecting.set(event.is_intersecting().unwrap_or(true)),
+            Toolbar {
+                place, pinned,
+                title: current.as_ref().map_or_else(|| "Scene".into(), |s| s.title.clone()),
+                online: access == Access::Online,
+                on_disable: move |_| {
+                    approved.set(None);
+                    review.set(None);
+                    error.set(None);
+                },
+                on_action: move |action| {
+                    if let Some(deck) = deck {
+                        if matches!(action, Action::Move(Place::Detached)) && !save(&owner, &draft.peek()) {
+                            issue.set(Some("Allow local storage to detach".into()));
+                        } else if !deck.act(&owner, action) {
+                            issue.set(Some("Allow pop-ups to detach".into()));
+                        }
+                    } else if let Some(w) = web_sys::window() {
+                        let _ = w.close();
+                    }
+                },
             }
             if let Some(msg)=issue(){
                 div{class:"scene-notice",role:"status","{msg}"
@@ -180,20 +257,39 @@ pub(super) fn Player(owner: SceneKey, place: Place, #[props(default)] revision: 
                 }
             }
             if let Some(scene)=current {
-                if let Some(message)=error(){
+                if access == Access::Removed {
+                    div { class: "scene-notice", role: "status", "Scene removed" }
+                } else if access == Access::Ask {
+                    for request in std::iter::once(scene) {
+                        NetworkGate {
+                            key: "{request.revision}",
+                            resources: request.resources,
+                            on_load: move |_| approved.set(Some(request.revision)),
+                        }
+                    }
+                } else if let Some(message)=error(){
                     div{class:"scene-notice",role:"alert","{message}"
                         button{r#type:"button",onclick:move |_|{error.set(None);draft.write().proposal=None;retry+=1;},"Restart"}
                     }
                 } else {
                     div{class:"scene-body",
-                        for program in std::iter::once(scene.clone()) {
-                            Frames{key:"{program.revision}",scene:program,state:state(),place,on_event:on_event.clone()}
+                        if visible {
+                            for program in std::iter::once(scene.clone()) {
+                                Frames{key:"{program.revision}",scene:program,state:state(),place,network:access==Access::Online,on_event:on_event.clone()}
+                            }
+                        }
+                    }
+                    if access == Access::Online && scene.resources.iter().any(|s| s == "osm") {
+                        a { class: "scene-attribution", href: "https://www.openstreetmap.org/copyright",
+                            rel: "noopener noreferrer", target: "_blank", "© OpenStreetMap contributors"
                         }
                     }
                     if let Some(offer)=draft.read().offer(scene.revision){
                         footer{class:"scene-foot",
                             span{class:"scene-agent","To {scene.agent_title}"}
-                            button{class:"scene-review",r#type:"button",title:"Review before sending",onclick:move |_|review.set(Some(offer.clone())),"Review · {offer.label} →"}
+                            button{class:"scene-review",r#type:"button",title:"Review before sending",onclick:move |_|review.set(Some(offer.clone())),
+                                "Review" span { "{offer.label}" } "→"
+                            }
                         }
                     } else if let Some(sent)=receipt(){
                         footer{class:"scene-foot",
@@ -220,27 +316,47 @@ pub(super) fn Player(owner: SceneKey, place: Place, #[props(default)] revision: 
     }
 }
 
+fn show_modal(id: &str) {
+    if let Some(dialog) = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.get_element_by_id(id))
+        .and_then(|e| e.dyn_into::<HtmlDialogElement>().ok())
+    {
+        let _ = dialog.show_modal();
+    }
+}
+
 #[component]
-fn Toolbar(place: Place, title: String, on_move: EventHandler<Place>) -> Element {
+fn NetworkGate(resources: Vec<String>, on_load: EventHandler<()>) -> Element {
+    let id = format!(
+        "scene-sources-{}",
+        dioxus::dioxus_core::current_scope_id().0
+    );
+    let target = id.clone();
     rsx! {
-        header{class:"scene-bar",
-            span{class:"scene-light"}
-            strong{title:"{title}","{title}"}
-            if place!=Place::Detached {
-                if place!=Place::Wings {
-                    button{r#type:"button",class:"scene-unfold",title:"Open studio",onclick:move |_|on_move.call(Place::Wings),"Open studio"}
-                }
-                if place!=Place::Immersive {
-                    button{r#type:"button",title:"Full screen",aria_label:"Full screen",onclick:move |_|on_move.call(Place::Immersive),
-                        svg{view_box:"0 0 20 20",path{d:"M3 8V3H8M12 3H17V8M17 12V17H12M8 17H3V12"}}
+        div { class: "scene-network",
+            span { "External data requested" }
+            button { r#type: "button", class: "scene-review", onclick: move |_| show_modal(&target),
+                "Review sources"
+            }
+        }
+        dialog { id, class: "scene-confirm", aria_label: "Review external data",
+            h3 { "Load external data?" }
+            p { "Saturn can read these sources for this version without your credentials. Unique URLs can identify you." }
+            ul { class: "scene-resources",
+                for resource in resources {
+                    if resource == "osm" {
+                        li { "OpenStreetMap tiles · tile.openstreetmap.org. Tile coordinates reveal the map area. The site receives Saturn’s origin." }
+                    } else {
+                        li { bdi { dir: "ltr", "{resource}" } }
                     }
                 }
-                button{r#type:"button",title:"Detach window",aria_label:"Detach window",onclick:move |_|on_move.call(Place::Detached),
-                    svg{view_box:"0 0 20 20",path{d:"M8 4H3V17H16V12M10 10L17 3M11 3H17V9"}}
-                }
             }
-            if place!=Place::Inline {
-                button{r#type:"button",onclick:move |_|on_move.call(Place::Inline),"Dock in chat"}
+            div { class: "scene-options",
+                form { method: "dialog", button { r#type: "submit", "Cancel" } }
+                button { r#type: "button", class: "scene-review", onclick: move |_| on_load.call(()),
+                    "Load"
+                }
             }
         }
     }
@@ -255,9 +371,7 @@ fn Review(scene: Scene, proposal: Proposal, on_close: EventHandler<Option<String
     let excerpt = &scene.key.agent_id[..8];
     rsx! {
         dialog{id,class:"scene-confirm",aria_label:"Review result",
-            onmounted:move |_|{
-                if let Some(dialog)=web_sys::window().and_then(|w|w.document()).and_then(|d|d.get_element_by_id(&target)).and_then(|e|e.dyn_into::<HtmlDialogElement>().ok()) {let _=dialog.show_modal();}
-            },
+            onmounted:move |_| show_modal(&target),
             oncancel:move |e|{e.prevent_default();if !busy(){on_close.call(None);}},
             h3{"Send to " bdi{"{scene.agent_title}"} "?"}
             small{"Saturn · Agent {excerpt}"}
@@ -278,6 +392,146 @@ fn Review(scene: Scene, proposal: Proposal, on_close: EventHandler<Option<String
                     });
                 }, if busy(){"Sending…"}else{"Send message"}}
             }
+        }
+    }
+}
+
+fn menu_actions(place: Place, pinned: bool) -> Vec<(&'static str, Action)> {
+    let mut actions = Vec::new();
+    for (target, label) in [
+        (Place::Left, "Move left"),
+        (Place::Right, "Move right"),
+        (Place::Inline, "Move inline"),
+    ] {
+        if target != place {
+            actions.push((label, Action::Move(target)));
+        }
+    }
+    if matches!(place, Place::Left | Place::Right) {
+        actions.extend([("Move up", Action::Up), ("Move down", Action::Down)]);
+    }
+    if matches!(place, Place::Inline | Place::Left | Place::Right) {
+        actions.extend([
+            (if pinned { "Unpin" } else { "Pin" }, Action::Pin),
+            ("Minimize", Action::Minimize),
+        ]);
+    }
+    if place != Place::Wings {
+        actions.push(("Split view", Action::Move(Place::Wings)));
+    } else {
+        actions.push(("Single view", Action::Move(Place::Immersive)));
+    }
+    actions.extend([
+        ("Detach window", Action::Move(Place::Detached)),
+        ("Follow agent", Action::Reset),
+        ("Dismiss", Action::Dismiss),
+    ]);
+    actions
+}
+
+#[component]
+fn Toolbar(
+    place: Place,
+    title: String,
+    pinned: bool,
+    online: bool,
+    on_disable: EventHandler<()>,
+    on_action: EventHandler<Action>,
+) -> Element {
+    let id = format!("scene-menu-{}", dioxus::dioxus_core::current_scope_id().0);
+    rsx! {
+        header { class: "scene-bar",
+            span { class: "scene-light" }
+            strong { title: "{title}", bdi { "{title}" } }
+            if online {
+                button {
+                    r#type: "button", class: "scene-disable", title: "Disable external data",
+                    aria_label: "Disable external data", onclick: move |_| on_disable.call(()),
+                    svg { view_box: "0 0 20 20",
+                        circle { cx: "10", cy: "10", r: "8" }
+                        path { d: "M2 10H18M10 2Q3 10 10 18Q17 10 10 2" }
+                    }
+                }
+            }
+            if matches!(place, Place::Detached | Place::Immersive | Place::Wings) {
+                button { r#type: "button", onclick: move |_| on_action.call(Action::Return), "Return" }
+            } else {
+                button { r#type: "button", title: "Full screen", aria_label: "Full screen",
+                    onclick: move |_| on_action.call(Action::Move(Place::Immersive)),
+                    svg { view_box: "0 0 20 20", path { d: "M3 8V3H8M12 3H17V8M17 12V17H12M8 17H3V12" } }
+                }
+            }
+            if place != Place::Detached {
+                button { r#type: "button", title: "Scene options", aria_label: "Scene options",
+                    popovertarget: id.as_str(), style: "anchor-name: --{id};",
+                    svg { view_box: "0 0 20 20", path { stroke_width: "3", d: "M4 10h.01M10 10h.01M16 10h.01" } }
+                }
+                div { id: id.as_str(), style: "position-anchor: --{id};", popover: "auto", class: "scene-menu", role: "group", aria_label: "Scene options",
+                    for (label, action) in menu_actions(place, pinned) {
+                        button {
+                            key: "{label}", r#type: "button", popovertarget: id.as_str(), popovertargetaction: "hide",
+                            onclick: move |_| on_action.call(action), "{label}"
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overlays_only_suspend_the_players_they_cover() {
+        for place in [Place::Inline, Place::Left, Place::Right] {
+            assert!(covered(place, true, Some(Place::Left)));
+            assert!(!covered(place, false, None));
+        }
+        assert!(!covered(Place::Left, false, Some(Place::Left)));
+        assert!(covered(Place::Right, false, Some(Place::Left)));
+        assert!(covered(Place::Inline, false, Some(Place::Left)));
+        for place in [Place::Immersive, Place::Wings, Place::Detached] {
+            assert!(!covered(place, true, Some(Place::Left)));
+        }
+    }
+
+    #[test]
+    fn external_data_requires_this_revision_and_stops_on_removal() {
+        let resources = ["osm".into()];
+        let gate = |status, approval| access(status, &resources, 3, approval);
+        assert_eq!(gate("active", None), Access::Ask);
+        assert_eq!(gate("active", Some(2)), Access::Ask);
+        assert_eq!(gate("active", Some(3)), Access::Online);
+        assert_eq!(gate("removed", Some(3)), Access::Removed);
+        assert_eq!(access("active", &[], 3, Some(3)), Access::Offline);
+        assert_eq!(access("minimized", &[], 3, None), Access::Offline);
+    }
+
+    #[test]
+    fn rail_menu_offers_keyboard_alternatives_to_drag_and_a_way_to_revoke_data() {
+        let mut dom = VirtualDom::new(|| {
+            rsx! {
+                Toolbar {
+                    place: Place::Left, title: "Map", pinned: true, online: true,
+                    on_disable: |_| {}, on_action: |_| {},
+                }
+            }
+        });
+        dom.rebuild_in_place();
+        let html = dioxus_ssr::render(&dom);
+        assert!(html.contains("Disable external data"));
+        assert!(html.contains("Move right") && !html.contains("Move left"));
+        for option in [
+            "Move up",
+            "Move down",
+            "Move inline",
+            "Unpin",
+            "Split view",
+            "Follow agent",
+        ] {
+            assert!(html.contains(option), "missing {option}");
         }
     }
 }

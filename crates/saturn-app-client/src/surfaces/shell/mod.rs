@@ -55,6 +55,7 @@ pub fn ShellFrame(
     #[props(default)] on_unhandled_escape: Option<EventHandler<()>>,
     #[props(default)] switch: Option<AgentSwitch>,
     #[props(default)] canvases: Option<Element>,
+    #[props(default)] workspace: Option<Element>,
 ) -> Element {
     let mut navigation = navigation;
     // Frame 0: the rail highlight moves before the content swaps under the glass.
@@ -260,6 +261,7 @@ pub fn ShellFrame(
                         StartQuote { id: format!("{id}-quote"), phase, reduced_motion }
                     } }
             }
+            {workspace}
             if let Some(menu) = navigation.agent_menu.clone() {
                 navigation::AgentContextMenu { key: "{menu.header.agent.id}:{menu.x}:{menu.y}", id: format!("{id}-agent-menu"), model: menu, on_intent }
             }

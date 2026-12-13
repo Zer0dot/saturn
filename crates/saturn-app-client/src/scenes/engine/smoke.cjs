@@ -67,6 +67,49 @@ async function pairedScene(browser) {
 
 (async () => {
   const browser = await chromium.launch({executablePath:process.env.CHROMIUM});
-  try { await pairedScene(browser); }
+  try { await pairedScene(browser); await resourceScene(browser); }
   finally { await browser.close(); }
 })();
+
+async function resourceScene(browser) {
+  const page = await browser.newPage();
+  await page.route('https://scene.invalid/', route => route.fulfill({contentType:'text/html', body:'<body>'}));
+  await page.goto('https://scene.invalid/');
+  await page.evaluate(srcdoc => {
+    window.results = [];
+    window.reads = [];
+    const canvas = document.createElement('canvas');
+    canvas.width = 9;
+    canvas.getContext('2d').fillRect(0,0,9,9);
+    const png = Uint8Array.from(atob(canvas.toDataURL().split(',')[1]), c => c.charCodeAt(0));
+    const source = `
+      Promise.all([scene.text(0), scene.image(1), scene.tile(2,3,1,4),
+        scene.text(3).catch(() => 'denied')]).then(([text,image,tile,error]) => {
+          const {ctx} = scene.views[0];
+          ctx.drawImage(tile,0,0);
+          scene.save([scene.views.map(v => v.side),text,image.width,tile.width,error,
+            ctx.getImageData(0,0,1,1).data[3]]);
+        });`;
+    onmessage = event => {
+      const message = JSON.parse(event.data);
+      if (message.type === 'ready') {
+        event.source.postMessage(JSON.stringify({type:'init',source,placement:'right'}), '*');
+      } else if (event.ports.length) {
+        reads.push(message);
+        const data = message.index === 0 ? ['text/plain',new TextEncoder().encode('café').buffer] :
+          message.index === 3 ? null : ['image/png',png.buffer];
+        event.ports[0].postMessage(data);
+      } else results.push(message);
+    };
+    const frame = document.createElement('iframe');
+    frame.sandbox = 'allow-scripts';
+    frame.srcdoc = srcdoc;
+    document.body.append(frame);
+  }, srcdoc);
+  await page.waitForFunction(() => results.length);
+  assert.deepEqual(await page.evaluate(() => reads), [
+    {kind:'text',index:0}, {kind:'image',index:1}, {kind:'tile',index:2,z:3,x:1,y:4}, {kind:'text',index:3}
+  ]);
+  assert.deepEqual(await page.evaluate(() => results),
+    [{type:'state',state:[['right'],'café',9,9,'denied',255]}]);
+}

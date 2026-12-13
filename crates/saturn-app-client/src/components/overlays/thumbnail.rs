@@ -14,9 +14,9 @@ use crate::models::{
 };
 
 const THUMB_W: f64 = 160.0;
-const THUMB_H: f64 = 120.0;
+pub(super) const THUMB_H: f64 = 120.0;
 const PADDING: f64 = 12.0;
-const THUMB_MARGIN: f64 = 16.0;
+pub(super) const THUMB_MARGIN: f64 = 16.0;
 
 #[component]
 pub fn Thumbnail() -> Element {

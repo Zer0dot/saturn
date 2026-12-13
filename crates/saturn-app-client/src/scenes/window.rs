@@ -101,6 +101,7 @@ pub fn SceneWindow() -> Element {
     let owner = link();
     rsx! {
         document::Stylesheet{href:super::STYLE}
+        document::Stylesheet{href:super::PLAYER_STYLE}
         document::Title { "Saturn · Studio" }
         if let Some(owner)=owner {
             Player{owner,place:Place::Detached}

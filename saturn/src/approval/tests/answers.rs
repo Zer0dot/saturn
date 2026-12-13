@@ -441,14 +441,30 @@ async fn generated_scene_data_is_neither_user_authority_nor_retry_approval() {
     let pool = &env.pool;
     sqlx::query("INSERT INTO approval_decisions (id,agent_id,tool,summary,decision,reason,source,created_at) VALUES ('block',?,'bash','','block','','classifier',0)")
         .bind(&id).execute(pool).await.unwrap();
-    let (scene, revision) = crate::db::publish_scene(pool, &id, None, "Game", "play()")
-        .await
-        .unwrap()
-        .unwrap();
-    let generated =
-        crate::db::send_scene_result(pool, &id, &scene, revision, "u", "req", "approved")
-            .await
-            .unwrap();
+    let receipt = crate::db::publish_scene(
+        pool,
+        &id,
+        None,
+        crate::db::ScenePatch {
+            title: Some("Game".into()),
+            source: Some("play()".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let generated = crate::db::send_scene_result(
+        pool,
+        &id,
+        &receipt.scene_id,
+        receipt.revision,
+        "u",
+        "req",
+        "approved",
+    )
+    .await
+    .unwrap();
     assert!(matches!(generated, crate::db::SceneAction::Delivered(_)));
     assert!(user_authored(pool, &id).await.messages.is_empty());
     assert!(!user_spoke_since_floor(pool, &id, 0.9).await);

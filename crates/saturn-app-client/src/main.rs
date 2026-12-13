@@ -899,6 +899,7 @@ fn LegacyRoot(visible: bool, dev_panel_open: bool) -> Element {
                     OverlayLayer {}
                 }
                 RightDrawer {}
+                saturn_app_client::scenes::WorkspaceRails {}
             }
             if dev_panel_open {
                 DevPanel {}

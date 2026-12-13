@@ -36,7 +36,7 @@
 .scene-loading,.scene-unlinked,.scene-notice { display:flex; gap:8px; padding:14px; align-items:center; justify-content:center; color:#aaa399; overflow-wrap:anywhere; }
 .scene-notice { color:#edb6a8; }
 .scene-immersive,.scene-detached,.scene-wings {
-    position:fixed; inset:0; z-index:10000; border-radius:0; border:0;
+    position:fixed; inset:0; z-index:10001; border-radius:0; border:0;
     display:flex; flex-direction:column; animation:scene-reveal .22s ease-out;
 }
 .scene-detached .scene-bar,.scene-immersive .scene-bar { padding:10px 18px; }
@@ -49,29 +49,6 @@
 .scene-confirm h3 { margin:0 0 4px; font-size:16px; font-weight:600; overflow-wrap:anywhere; }
 .scene-confirm p { margin:18px 0; padding:14px; border-radius:8px; background:#101011; color:#e6dfd4; line-height:1.5; white-space:pre-wrap; overflow-wrap:anywhere; }
 .scene-confirm .scene-options { justify-content:flex-end; padding:0; }
-@media (min-width:1020px) {
-    body:has(.scene-wings) { --scene-lane:min(700px,calc(100vw - 560px)); --scene-wing:calc((100vw - var(--scene-lane))/2 - 26px); }
-    body:has(.scene-wings) .saturn-ui .ui-shell {
-        --ui-shell-column:var(--scene-lane); --ui-shell-content-start:0px; --ui-shell-left:calc((100vw - var(--scene-lane))/2);
-    }
-    body:has(.scene-wings) .ui-shell-sidebar,body:has(.scene-wings) #tutorial-canvas { visibility:hidden; }
-    body:has(.scene-wings) .scene-switch { display:grid; }
-    body:has(.scene-wings) .ui-shell-header { left:var(--ui-shell-left); width:var(--scene-lane); padding-inline:0; }
-    body:has(.scene-wings) .agent-drawer { right:calc((100vw - var(--scene-lane))/2); width:var(--scene-lane) !important; }
-    body:has(.scene-wings) .agent-drawer > .brk-flush { width:100% !important; }
-    .scene-wings { inset:66px 10px 12px; background:none; pointer-events:none; z-index:31; }
-    .scene-wings .scene-bar,.scene-wings .scene-foot,.scene-wings .scene-surface {
-        position:absolute; width:var(--scene-wing); background:#111213; pointer-events:auto; box-sizing:border-box; border:1px solid #393833;
-    }
-    .scene-wings .scene-bar { top:0; left:0; border-radius:12px 12px 0 0; border-bottom:0; }
-    .scene-wings .scene-surface:first-child { top:44px; bottom:0; left:0; height:calc(100% - 44px); border-radius:0 0 12px 12px; }
-    .scene-wings .scene-surface:last-child { top:0; bottom:52px; right:0; height:calc(100% - 52px); border-radius:12px 12px 0 0; }
-    .scene-wings:not(:has(.scene-foot)) .scene-surface:last-child { bottom:0; height:100%; border-radius:12px; }
-    .scene-wings .scene-foot { bottom:0; right:0; height:52px; border-radius:0 0 12px 12px; border-top:0; }
-    .scene-wings .scene-notice { position:absolute; z-index:2; top:48px; width:var(--scene-wing); background:#171819; pointer-events:auto; }
-    .scene-wings .scene-loading { width:var(--scene-wing); }
-    .scene-wings .scene-confirm { pointer-events:auto; }
-}
 @media (max-width:1019px) {
     .scene-wings .scene-body { flex-direction:column; overflow-y:auto; }
     .scene-wings .scene-surface { min-height:280px; height:50%; flex:1 0 auto; }
@@ -84,3 +61,47 @@
 @media (prefers-reduced-motion:reduce) { .scene { animation:none; } }
 /* Detached windows boot without the rest of the application styles. */
 #main:has(> .scene-detached, > .scene-unlinked) { display:block; visibility:visible; }
+/* Sibling lanes never participate in the transcript's layout. */
+.workspace-lane,.workspace-tab,.workspace-shade,.workspace-warning {
+    position:fixed; box-sizing:border-box; color:#eee9e0; font:500 13px/1.4 system-ui,sans-serif;
+}
+.workspace-lane {
+    z-index:2; overflow-y:auto; overscroll-behavior:contain; scrollbar-width:thin;
+    scrollbar-color:#494640 transparent; padding:10px; display:flex; flex-direction:column; gap:12px;
+}
+.workspace-lane > * { flex:none; }
+.workspace-widget { position:relative; box-sizing:border-box; isolation:isolate; min-width:0; }
+.workspace-widget[data-active=true] {height:var(--widget-height);}
+.workspace-inline { margin-block:12px; }
+.workspace-widget > .scene { display:flex; flex-direction:column; height:100%; width:100%; margin:0; }
+.workspace-widget > .scene-link { margin:0; padding-left:26px; }
+.workspace-widget .scene-bar { padding-left:26px !important; }
+.workspace-widget .scene-light { display:none; }
+.workspace-widget .scene-body { min-height:0; height:auto; }
+.workspace-widget .scene-foot { flex:none; }
+.workspace-resize,.workspace-grip {position:absolute; cursor:grab; touch-action:none; user-select:none; color:#857f74; display:grid; place-items:center;}
+.workspace-grip {top:5px; left:3px; width:24px; height:34px; font:18px/1 system-ui;}
+.workspace-grip:active {cursor:grabbing;}
+.workspace-grip:hover {color:#e6b569;}
+.workspace-resize { bottom:-4px; cursor:ns-resize; height:10px; left:10%; right:10%; }
+.workspace-resize::before {content:""; width:42px; height:3px; border-radius:4px; background:#504d47;}
+.workspace-resize:hover::before,.workspace-resize:focus-visible::before {background:#e6b569;}
+.workspace-hint,.workspace-warning {z-index:10010; background:#292824; color:#ebc17c; padding:8px 16px; border-radius:12px; border:1px solid #5b5040;}
+.workspace-hint {position:absolute; left:24px; top:12px; pointer-events:none; font:500 13px/1.4 system-ui;}
+.workspace-warning {bottom:10%; left:50%; translate:-50%;}
+.workspace-tab {z-index:3; top:42%; border:1px solid #393833; background:#1d1e1f; color:#dbad68; display:grid; gap:3px; place-items:center; width:23px; height:58px; padding:0; cursor:pointer; }
+.workspace-tab b {font-size:16px; line-height:1;}
+.workspace-tab.workspace-right {right:0; border-radius:10px 0 0 10px;}
+.workspace-tab.workspace-left {left:0; border-radius:0 10px 10px 0;}
+.workspace-shade { inset:0; z-index:10; background:#060708a8; border:0; }
+.workspace-sheet { z-index:11; background:#101112; width:min(440px,100vw); max-width:100%; min-width:0; overflow-x:hidden; padding-top:0; }
+.workspace-sheet.workspace-left {left:0;}
+.workspace-sheet.workspace-right {right:0;}
+.workspace-sheet > header {position:sticky; top:0; z-index:5; background:#101112; padding:10px; display:flex; align-items:center; justify-content:space-between;}
+.workspace-sheet > header button {cursor:pointer; padding:9px; color:#e6b569; border:none; font:inherit; background:transparent;}
+.workspace-sheet .workspace-widget {scroll-margin-top:60px; width:100%; max-width:100%;}
+.scene-wings .scene-surface {min-width:0;}
+.ui-shell .workspace-tab.workspace-left {left:58px;}
+#tutorial-canvas ~ .workspace-tab {z-index:21;}
+#tutorial-canvas ~ .workspace-shade {z-index:9999;}
+#tutorial-canvas ~ .workspace-sheet {z-index:10000;}

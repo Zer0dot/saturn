@@ -12,11 +12,28 @@ use uuid::Uuid;
 
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
+        .route("/agents/{id}/scenes", get(list))
         .route("/agents/{id}/scenes/{scene_id}", get(read))
         .route(
             "/agents/{id}/scenes/{scene_id}/actions",
             post(act).layer(DefaultBodyLimit::max(16 * 1024)),
         )
+}
+
+async fn list(
+    CurrentUser(user): CurrentUser,
+    State(state): State<AppState>,
+    Path(agent): Path<String>,
+) -> Response {
+    let response = match db::list_scenes(&state.pool, &agent).await {
+        Ok(scene) => Json(SceneView {
+            user_id: user.id,
+            scene,
+        })
+        .into_response(),
+        Err(e) => db_error(e),
+    };
+    ([(header::CACHE_CONTROL, "no-store")], response).into_response()
 }
 
 #[derive(Deserialize)]
@@ -25,10 +42,10 @@ struct Poll {
 }
 
 #[derive(serde::Serialize)]
-struct SceneView {
+struct SceneView<T> {
     user_id: String,
     #[serde(flatten)]
-    scene: db::Scene,
+    scene: T,
 }
 
 async fn read(

@@ -803,18 +803,46 @@ retry can truncate.
 
 ### Scenes
 
-`publish_scene` accepts `{title, source, scene_id?}` or `path` (private workspace file)
-instead of `source`. Supply a short title (120 UTF-8 bytes) and a JS function body
-(up to 128 KiB). The owner receives `{scene_id, title, revision}`. Omit `scene_id`
-to create at revision 1; only the owner can replace the current source. Full
-backups preserve scenes. Import-as-new projects inert history only.
+`publish_scene` creates a canvas with `{title, source}` or `path` (private
+workspace file) instead of `source`. Supply a short title (120 UTF-8 bytes)
+and JS function body (up to 128 KiB). Only a live owner may publish. Pass
+`scene_id` to patch any fields, keeping omitted fields. Successful writes
+return `{scene_id, title, revision}`; revisions start at 1 and increment once
+per write. Full backups preserve scenes. Import-as-new projects inert history only.
+
+Optional fields:
+- `placement`: `inline` (default), `left`, `right`. `before` or `after` names
+  another scene of the same owner and implies its placement. New scenes append
+  by default.
+- `height`: 180–1200 CSS pixels (default 360).
+- `status`: `active` (default, also restores), `minimized`, `removed`.
+  Active and minimized scenes accept actions; removed scenes do not.
+- `resources`: up to 12 exact public HTTPS URLs or `osm` for tiles. Defaults to `[]`.
+
+### GET /agents/{id}/scenes
+
+**200** `{user_id, scenes:[{scene_id, title, revision, placement, height, status, resources}]}`
+in display order, including removed scenes. `publish_scene` with `{list:true}`
+returns the same inventory to its owner without the viewer `user_id`.
 
 ### GET /agents/{id}/scenes/{scene_id}
 
-**200** `{scene_id, agent_id, agent_title, user_id, title, revision, source}`.
+**200** the scene summary above plus `agent_id`, `agent_title`, `user_id`, `source`.
 `user_id` is the authenticated viewer. Treat source as untrusted; never run it
 in the host page. `?revision=N` returns **204** if unchanged. **404** if missing
 or owned by another agent.
+
+### POST /agents/{id}/scenes/{scene_id}/resources
+
+After viewer consent, send `{user_id, revision, index, z?, x?, y?}`. `index` is
+zero-based in the current revision’s `resources`. Only `osm` takes coordinates:
+all three are required, `0 ≤ z ≤ 19`, `0 ≤ x,y < 2^z`. Reads use guarded DNS,
+no redirects or ambient credentials. Only OSM receives the referring origin.
+
+**200** UTF-8 `text/plain` (plain text or JSON), PNG, JPEG or WebP up to 2 MiB;
+OSM returns PNG up to 256 KiB. **400** invalid parameters, **403** wrong viewer,
+**404** unknown scene, **409** stale revision or removed scene, **429** busy,
+**502** upstream failure or rejected response, **504** timeout.
 
 ### POST /agents/{id}/scenes/{scene_id}/actions
 

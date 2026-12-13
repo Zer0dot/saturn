@@ -24,6 +24,7 @@ pub(crate) mod oauth_common;
 mod operator;
 mod provider_keys;
 mod rtk;
+pub(crate) mod scene_resources;
 mod scenes;
 mod settings;
 mod skills;
@@ -324,6 +325,7 @@ pub fn router(state: AppState) -> Router {
         .merge(demos::routes())
         .merge(messages::routes())
         .merge(scenes::routes())
+        .merge(scene_resources::routes())
         .merge(callbacks::routes())
         .merge(canvases::routes())
         .merge(members::routes())

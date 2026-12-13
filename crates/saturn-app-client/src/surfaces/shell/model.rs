@@ -303,34 +303,6 @@ impl StartOperation {
         }
     }
 }
-/// Pure geometry contract, mirrored by scoped CSS. `wide_loadout` is adapter layout state.
-pub fn content_bounds(viewport: f64, sidebar: f64, wide_loadout: bool) -> (f64, f64) {
-    content_bounds_with_drawer(
-        viewport,
-        sidebar,
-        if wide_loadout { Some(410.) } else { None },
-    )
-}
-
-pub fn content_bounds_with_drawer(
-    viewport: f64,
-    sidebar: f64,
-    configured_width: Option<f64>,
-) -> (f64, f64) {
-    let drawer = if viewport > 1120. {
-        configured_width
-            .map(|width| width.clamp(340., 620.).min(viewport))
-            .unwrap_or(0.)
-    } else {
-        0.
-    };
-    let safe_left = if viewport < 900. { 58. } else { sidebar } + 24.;
-    let safe_right = viewport - drawer - 24.;
-    let width = 700_f64.min((safe_right - safe_left).max(0.));
-    let preferred = (viewport - width) / 2.;
-    let latest = (safe_right - width).max(safe_left);
-    (preferred.clamp(safe_left, latest), width)
-}
 
 #[cfg(test)]
 mod tests {
@@ -359,57 +331,7 @@ mod tests {
         assert_eq!(reopened.dragged(322.).width(), 322.);
     }
     #[test]
-    fn stationary_wide_column_makes_only_necessary_room_when_constrained() {
-        for viewport in [1440., 1400., 1167., 1024., 900.] {
-            for width in [58., 200., 260., 322., 480.] {
-                let (left, content) = content_bounds(viewport, width, false);
-                assert!(left >= width + 24.);
-                assert!(left + content <= viewport - 24.);
-            }
-        }
-        assert_eq!(content_bounds(1440., 322., false), (370., 700.));
-        assert_eq!(content_bounds(1440., 58., false), (370., 700.));
-        assert_eq!(content_bounds(1167., 322., false), (346., 700.));
-        assert_eq!(content_bounds(1167., 58., false), (233.5, 700.));
-        assert_eq!(content_bounds(1024., 322., false), (346., 654.));
-    }
-    #[test]
-    fn wide_loadout_clamps_only_when_the_viewport_center_cannot_fit() {
-        for viewport in [1440., 1600., 1800.] {
-            for sidebar in [58., 260., 280., 322., 480.] {
-                let (left, width) = content_bounds(viewport, sidebar, true);
-                assert!(left >= sidebar + 24.);
-                assert!(left + width <= viewport - 410. - 24.);
-                assert_eq!(width, 700_f64.min(viewport - 410. - sidebar - 48.));
-                let centered = (viewport - 700.) / 2.;
-                if centered >= sidebar + 24. && centered + 700. <= viewport - 434. {
-                    assert_eq!((left, width), content_bounds(viewport, sidebar, false));
-                }
-            }
-        }
-        assert_eq!(content_bounds(1600., 280., true), (450., 700.));
-        assert_eq!(content_bounds(1800., 280., true), (550., 700.));
-        assert_eq!(content_bounds(1440., 280., true), (306., 700.));
-        assert_eq!(content_bounds(1440., 480., true), (504., 502.));
-        assert_eq!(
-            content_bounds(1120., 280., true),
-            content_bounds(1120., 280., false)
-        );
-        assert_eq!(
-            content_bounds(390., 280., true),
-            content_bounds(390., 280., false)
-        );
-    }
-    #[test]
-    fn compact_content_reserves_rail_not_open_overlay() {
-        for viewport in [320., 390., 899.] {
-            let (left, width) = content_bounds(viewport, 322., false);
-            assert!(left >= 82.);
-            assert!(left + width <= viewport - 24.);
-            assert!(width >= 214.);
-            assert_eq!(content_bounds(viewport, 58., false), (left, width));
-        }
-        assert_eq!(content_bounds(900., 322., false), (346., 530.));
+    fn desktop_sidebar_keeps_its_width_until_collapsed() {
         let desktop = SidebarState {
             expanded_width: 480.,
             collapsed: false,
@@ -479,27 +401,5 @@ mod tests {
                 request_id: "first".into()
             }
         );
-    }
-    #[test]
-    fn resizable_inspector_uses_actual_width_and_only_clamps_the_stationary_column_when_needed() {
-        assert_eq!(
-            content_bounds_with_drawer(1120., 280., Some(527.)),
-            content_bounds(1120., 280., false)
-        );
-        assert_ne!(
-            content_bounds_with_drawer(1121., 280., Some(527.)),
-            content_bounds(1121., 280., false)
-        );
-        for viewport in [1440., 1600., 1800., 2000.] {
-            for drawer in [340., 410., 525., 527., 620.] {
-                let (left, width) = content_bounds_with_drawer(viewport, 280., Some(drawer));
-                assert!(left >= 304.);
-                assert!(left + width <= viewport - drawer - 24.);
-                let centered = (viewport - 700.) / 2.;
-                if centered >= 304. && centered + 700. <= viewport - drawer - 24. {
-                    assert_eq!(left, centered);
-                }
-            }
-        }
     }
 }
