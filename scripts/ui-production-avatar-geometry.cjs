@@ -45,8 +45,8 @@ function verify(value, size, label, picture) {
   assert.equal(value.layout.height, size, `${label}: intended height`);
   assert(Math.abs(value.wrapper.width-value.wrapper.height) < .1, `${label}: square wrapper`);
   assert.equal(value.radius, '50%', `${label}: round wrapper`);
-  assert.equal(value.orbits.length, 2, `${label}: both status orbit halves preserved`);
   const working = value.status.includes('ui-shell-avatar-working');
+  assert.equal(value.orbits.length, working ? 2 : 0, `${label}: only working avatars mount orbits`);
   assert(value.orbits.every(opacity => opacity === (working ? '1' : '0')), `${label}: status preserved`);
   if (picture) {
     assert(value.image, `${label}: photo loaded`);

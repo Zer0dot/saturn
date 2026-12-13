@@ -118,8 +118,6 @@
 .saturn-ui .ui-shell-agent-name-copy { display: inline-block; }
 .saturn-ui .ui-shell-fading-label { min-width: 0; max-width: 100%; overflow: hidden; white-space: nowrap; }
 .saturn-ui .ui-shell-fading-label[data-overflow=true] { mask-image: linear-gradient(to right,#000 calc(100% - 14px),transparent); }
-.saturn-ui .ui-shell-agent-text > span { flex: 0 1 auto; font-size: 9px; line-height: 15px; padding: 0 4px; border-radius: 3px; color: #aaa399; background: #242321; overflow: hidden; }
-.saturn-ui .ui-shell-selected .ui-shell-agent-text > span { background: #3d3020; color: #e2b968; }
 .saturn-ui .ui-shell-status-working { --ui-shell-status-color: var(--ui-accent); }
 .saturn-ui .ui-shell-status-error { --ui-shell-status-color: var(--ui-danger); }
 .saturn-ui .ui-shell-status-reconnecting { --ui-shell-status-color: var(--ui-focus); }
@@ -287,6 +285,7 @@
 .saturn-ui .ui-shell-user { border-top: 1px solid var(--ui-divider) !important; border-radius: 0; height: 44px; flex-shrink: 0; font-size: 11px !important; color: #aaa399 !important; }
 .saturn-ui .ui-shell-exec-orbit { position: absolute; z-index: 0; left: 50%; top: 50%; width: 51px; height: 43px; overflow: visible; pointer-events: none; transform: translate(-50%,-50%); transform-origin: center; animation: ui-shell-execution-wobble 12s ease-in-out infinite; opacity: 0; transition: opacity 280ms ease-out; }
 .saturn-ui .ui-shell-avatar-working > .ui-shell-exec-orbit { opacity: 1; }
+@starting-style { .saturn-ui .ui-shell-avatar-working > .ui-shell-exec-orbit { opacity: 0; } }
 .saturn-ui .ui-shell-avatar:not(.ui-shell-avatar-working) :is(.ui-shell-exec-orbit,.ui-shell-orbit-moon) { animation-play-state: paused; }
 .saturn-ui .ui-shell-orbit-front { z-index: 2; }
 .saturn-ui .ui-shell-orbit-ring { fill: none; stroke: #b9a17b; stroke-width: .72; }
@@ -306,7 +305,6 @@
 .saturn-ui .ui-shell-branch-chevron { color: #a49b8d; font-size: 13px; }
 .saturn-ui .ui-shell-tree-line { position: relative; display: flex; align-items: center; border-radius: 6px; }
 .saturn-ui .ui-shell-tree-parent > .ui-shell-tree-line > .ui-shell-agent-row { width: 0; min-width: 0; padding-right: 5px; flex: 1 1 0; }
-.saturn-ui .ui-shell-tree .ui-shell-agent-text > span { display: none; }
 .saturn-ui .ui-shell-tree-line:has(> .ui-shell-selected) { background: var(--ui-selected); }
 .saturn-ui .ui-shell-tree-line:hover { background: #1c1c1a; }
 .saturn-ui .ui-shell-tree-line:has(> .ui-shell-selected):hover { background: var(--ui-selected); }
@@ -398,7 +396,6 @@
 .saturn-ui :is(.ui-shell-reduced,.ui-shell-snap) .ui-switch-glass { display: none; }
 
 /* Recent rows show only the agent name. */
-.saturn-ui .ui-shell-recent-list .ui-shell-agent-text > span { display: none; }
 
 /* Work dock */
 .saturn-ui .work-dock { container: work / inline-size; width:100%; min-width:0; display:flex; flex-direction:column; overflow:hidden; border:1px solid var(--ui-divider); border-radius:14px; color:var(--ui-text); background:#151617; font-size:12px; }

@@ -4,22 +4,37 @@ use dioxus::prelude::*;
 #[component]
 pub fn AgentAvatar(agent: AgentRow) -> Element {
     let class = format!("ui-shell-avatar ui-shell-avatar-{}", agent.status.class());
+    let working = agent.status == AgentStatus::Working;
+    let mounted = use_orbit(working);
     let mut failed_src = use_signal(|| None::<String>);
     let source = agent
         .avatar_src
         .filter(|src| failed_src.read().as_ref() != Some(src));
     rsx! { span { class, aria_hidden: "true",
-        AvatarOrbit { front: false, active: agent.status == AgentStatus::Working }
+        if mounted { crate::surfaces::cassini::CassiniOrbit { front: Some(false), active: working } }
         if let Some(src) = source {
             img { class:"ui-shell-avatar-image", src:src.clone(), alt:"", onerror:move |_| failed_src.set(Some(src.clone())) }
         } else { span { class: "ui-shell-avatar-glyph", "{agent.initial}" } }
-        AvatarOrbit { front: true, active: agent.status == AgentStatus::Working }
+        if mounted { crate::surfaces::cassini::CassiniOrbit { front: Some(true), active: working } }
     } }
 }
-/// Keep both halves mounted so idle/error retain the existing visual exit.
-#[component]
-fn AvatarOrbit(front: bool, active: bool) -> Element {
-    rsx! { crate::surfaces::cassini::CassiniOrbit { front: Some(front), active } }
+// Keep the rings only through their exit fade. Reactivation cancels the pending drop.
+fn use_orbit(working: bool) -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let mut mounted = use_signal(|| working);
+        let _exit = use_resource(use_reactive((&working,), move |(working,)| async move {
+            if working {
+                mounted.set(true);
+            } else if *mounted.peek() {
+                gloo_timers::future::TimeoutFuture::new(300).await;
+                mounted.set(false);
+            }
+        }));
+        working || mounted()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    working
 }
 
 #[component]
@@ -325,7 +340,9 @@ fn AgentNavRow(
                 }
             },
             AgentAvatar { agent: agent.clone() }
-            span { class: "ui-shell-label ui-shell-agent-text", names::AgentName { id: format!("{prefix}-{section}-name-{}", agent.id), name: agent.name.clone() } names::AgentName { id: format!("{prefix}-{section}-role-{}", agent.id), name: agent.role.clone(), detail: true } }
+            span { class: "ui-shell-label ui-shell-agent-text",
+                names::AgentName { id: format!("{prefix}-{section}-name-{}", agent.id), name: agent.name.clone() }
+            }
             span { class: "ui-shell-row-status ui-shell-status-{agent.status.class()}", "data-stale": agent.stale.to_string(), aria_hidden: "true" }
         }
     }
@@ -564,7 +581,7 @@ mod tests {
     }
 
     #[test]
-    fn idle_and_error_states_keep_both_orbit_nodes_for_visual_exit_only() {
+    fn only_working_avatars_mount_execution_orbits() {
         let html = render(|| {
             let agent = super::super::preview::fixture_navigation(true)
                 .agents
@@ -593,7 +610,10 @@ mod tests {
                 .split("</div>")
                 .next()
                 .unwrap();
-            assert_eq!(section.matches("viewBox=\"0 0 72 60\"").count(), 2);
+            assert_eq!(
+                section.matches("viewBox=\"0 0 72 60\"").count(),
+                if status == AgentStatus::Working { 2 } else { 0 }
+            );
             assert!(section.contains(&format!("ui-shell-avatar-{}", status.class())));
             assert!(section.contains(status.label()));
         }

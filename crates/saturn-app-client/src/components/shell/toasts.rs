@@ -229,6 +229,11 @@ fn place_in_dialog(
     stack: &web_sys::Element,
     header: Option<&web_sys::Element>,
 ) {
+    // Don't force layout when a modal makes the document inert. The stack's
+    // ResizeObserver will place the first toast before it is painted.
+    if stack.first_element_child().is_none() {
+        return;
+    }
     let Some(style) = stack
         .dyn_ref::<web_sys::HtmlElement>()
         .map(|stack| stack.style())

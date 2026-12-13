@@ -140,6 +140,7 @@ const event = status => ({ name: 'agent.status_changed', data: { type: 'agent_st
     await control({ events: [event('idle')] });
     await page.locator('.cv-working').waitFor({ state: 'detached' });
     const retained = () => page.evaluate(() => window.cassiniRetained.map(e => e.getAttribute('gradientTransform')));
+    await page.waitForFunction(() => window.cassiniRetained.every(e => !e.isConnected));
     const idle = await retained(); await stableFrames('@retained', idle, 'idle/unmounted RAF teardown');
     await control({ events: [event('executing')] }); await page.locator('.cv-working-ink').waitFor(); await moving(statusLight); await sharedPhase(); geometry(await read());
     assert.equal(await page.evaluate(() => document.hidden), false, 'native lifecycle page is visible');
