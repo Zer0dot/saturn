@@ -55,10 +55,8 @@ struct PendingCallbackCountRow {
     pending_callback_count: i64,
 }
 
-/// Get graph data: non-terminated agent nodes and message flow edges.
-pub async fn get_graph_data(
-    pool: &SqlitePool,
-) -> Result<(Vec<GraphNode>, Vec<GraphEdge>), sqlx::Error> {
+/// Production navigation uses /work for waits and needs no message-flow scan.
+pub async fn get_graph_nodes(pool: &SqlitePool) -> Result<Vec<GraphNode>, sqlx::Error> {
     let nodes: Vec<GraphNode> = sqlx::query_as::<_, AgentRow>(&format!(
         "SELECT {AGENT_COLUMNS} FROM agents WHERE status != 'terminated'"
     ))
@@ -80,7 +78,14 @@ pub async fn get_graph_data(
         }
     })
     .collect();
+    Ok(nodes)
+}
 
+/// Get graph data: non-terminated agent nodes and message flow edges.
+pub async fn get_graph_data(
+    pool: &SqlitePool,
+) -> Result<(Vec<GraphNode>, Vec<GraphEdge>), sqlx::Error> {
+    let nodes = get_graph_nodes(pool).await?;
     let edge_rows = sqlx::query_as::<_, GraphEdgeRow>(
         "SELECT sender_kind,
                 sender_id,

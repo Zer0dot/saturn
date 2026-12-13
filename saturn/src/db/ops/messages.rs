@@ -562,12 +562,15 @@ pub async fn list_recent_user_sends(
     limit: i64,
 ) -> Result<Vec<(String, i64)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT m.to_agent, MAX(m.created_at) AS last_sent
-         FROM messages m JOIN agents a ON a.id = m.to_agent
-         WHERE m.sender_kind = 'user' AND m.sender_id = ? AND m.msg_type = 'standard'
-           AND a.status != 'terminated' AND a.ephemeral_parent_id IS NULL
-         GROUP BY m.to_agent
-         ORDER BY last_sent DESC, MAX(m.rowid) DESC
+        "SELECT r.to_agent, r.last_sent
+         FROM (
+             SELECT to_agent, MAX(created_at) AS last_sent, MAX(rowid) AS last_row
+             FROM messages
+             WHERE sender_kind = 'user' AND sender_id = ? AND msg_type = 'standard'
+             GROUP BY to_agent
+         ) r JOIN agents a ON a.id = r.to_agent
+         WHERE a.status != 'terminated' AND a.ephemeral_parent_id IS NULL
+         ORDER BY r.last_sent DESC, r.last_row DESC
          LIMIT ?",
     )
     .bind(user_id)

@@ -87,9 +87,10 @@ pub fn initial_position_for(id: &str) -> (f64, f64) {
     (angle.cos() * radius, angle.sin() * radius)
 }
 
-pub async fn fetch_graph() -> Result<GraphResponse, String> {
+pub async fn fetch_graph(nodes_only: bool) -> Result<GraphResponse, String> {
+    let query = if nodes_only { "?nodes_only=true" } else { "" };
     api_call(
-        get(&format!("{BASE_URL}/graph")),
+        get(&format!("{BASE_URL}/graph{query}")),
         None,
         "fetch_graph",
         false,

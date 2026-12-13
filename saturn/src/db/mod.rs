@@ -33,7 +33,7 @@ pub async fn create_pool(config: &DatabaseConfig) -> Result<SqlitePool, sqlx::Er
 
 /// Highest canvas migration id this binary supports. The SQL and data
 /// migrations in [`run_migrations`] must match this ceiling.
-pub const LATEST_MIGRATION_ID: i64 = 44;
+pub const LATEST_MIGRATION_ID: i64 = 45;
 
 #[derive(Debug, thiserror::Error)]
 pub enum MigrationError {
@@ -432,6 +432,10 @@ pub(crate) async fn run_migrations_through(
             44,
             include_str!("../../migrations/044_skill_step_blocked.sql"),
         ),
+        (
+            45,
+            include_str!("../../migrations/045_navigation_indexes.sql"),
+        ),
     ];
 
     for (id, schema) in migrations {
@@ -522,7 +526,7 @@ mod tests {
             "CREATE TABLE schema_migrations (id INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);
              CREATE TABLE agent_history (seq INTEGER PRIMARY KEY, agent_id TEXT);
              CREATE TABLE custom_providers (id TEXT PRIMARY KEY);
-             CREATE TABLE callbacks (id TEXT PRIMARY KEY);
+             CREATE TABLE callbacks (id TEXT PRIMARY KEY, status TEXT, sender_kind TEXT, sender_id TEXT, to_agent TEXT);
              CREATE TABLE integrations (id TEXT PRIMARY KEY, kind TEXT, config TEXT,
                  created_by_id TEXT, created_by_kind TEXT, scope TEXT);
              CREATE TABLE agents (id TEXT PRIMARY KEY, model TEXT, skill_scout_model TEXT);
@@ -532,7 +536,7 @@ mod tests {
                  attached_by TEXT, last_used_at INTEGER, use_count INTEGER);
              CREATE TABLE skills (id TEXT PRIMARY KEY, model TEXT);
              CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-             CREATE TABLE messages (id TEXT PRIMARY KEY, msg_type TEXT NOT NULL);",
+             CREATE TABLE messages (id TEXT PRIMARY KEY, msg_type TEXT NOT NULL, sender_kind TEXT, sender_id TEXT, to_agent TEXT, created_at INTEGER);",
         )
         .execute(&pool)
         .await
@@ -571,7 +575,7 @@ mod tests {
              CREATE TABLE agent_history (seq INTEGER PRIMARY KEY, agent_id TEXT);
              CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
              CREATE TABLE custom_providers (id TEXT PRIMARY KEY);
-             CREATE TABLE callbacks (id TEXT PRIMARY KEY);
+             CREATE TABLE callbacks (id TEXT PRIMARY KEY, status TEXT, sender_kind TEXT, sender_id TEXT, to_agent TEXT);
              CREATE TABLE integrations (id TEXT PRIMARY KEY, kind TEXT, config TEXT,
                  created_by_id TEXT, created_by_kind TEXT, scope TEXT);
              CREATE TABLE agents (id TEXT PRIMARY KEY);
@@ -779,10 +783,10 @@ mod tests {
              );
              CREATE TABLE schema_migrations (id INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);
              CREATE TABLE custom_providers (id TEXT PRIMARY KEY);
-             CREATE TABLE callbacks (id TEXT PRIMARY KEY);
+             CREATE TABLE callbacks (id TEXT PRIMARY KEY, status TEXT, sender_kind TEXT, sender_id TEXT, to_agent TEXT);
              CREATE TABLE integrations (id TEXT PRIMARY KEY, kind TEXT, config TEXT,
                  created_by_id TEXT, created_by_kind TEXT, scope TEXT);
-             CREATE TABLE messages (id TEXT PRIMARY KEY, msg_type TEXT NOT NULL);
+             CREATE TABLE messages (id TEXT PRIMARY KEY, msg_type TEXT NOT NULL, sender_kind TEXT, sender_id TEXT, to_agent TEXT, created_at INTEGER);
              INSERT INTO agents (id) VALUES ('a1');",
         )
         .execute(&pool)

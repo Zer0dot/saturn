@@ -24,6 +24,11 @@ const { chromium } = require('playwright-core');
     await control(ctx, {reset:true});
     let page = await ctx.newPage(); const errors = [];
     page.on('pageerror', error => errors.push(error.message));
+    const nodesOnly = [];
+    page.on("request", request => {
+      const url = new URL(request.url());
+      if (url.pathname === "/api/v1/graph") nodesOnly.push(url.searchParams.get("nodes_only"));
+    });
     await page.goto(base.href);
     await page.locator('#canvas').waitFor();
     await page.waitForFunction(() => document.body.innerText.includes('Atlas'));
@@ -50,6 +55,7 @@ const { chromium } = require('playwright-core');
     assert.equal(snapshot.requests.filter(r => r.path === '/me').length, 3,
       'one auth bootstrap per full navigation, not two Apps');
     assert.equal(snapshot.requests.filter(r => r.path === '/graph').length, 3);
+    assert.deepEqual(nodesOnly, [null, "true", null], "only the production shell skips historical edges");
     assert.deepEqual(snapshot.unexpected, []);
     assert.deepEqual(errors, []);
     await ctx.close();

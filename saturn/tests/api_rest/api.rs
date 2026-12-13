@@ -853,6 +853,15 @@ async fn graph_with_agents() {
     .await
     .unwrap();
 
+    let nodes_only = app
+        .clone()
+        .oneshot(get_req("/api/v1/graph?nodes_only=true", &cookie))
+        .await
+        .unwrap();
+    assert_eq!(nodes_only.status(), StatusCode::OK);
+    let slim = body_json(nodes_only).await;
+    assert_eq!(slim["edges"], serde_json::json!([]));
+
     let resp = app
         .oneshot(get_req("/api/v1/graph", &cookie))
         .await
@@ -863,6 +872,7 @@ async fn graph_with_agents() {
     let nodes = body["nodes"].as_array().unwrap();
     let edges = body["edges"].as_array().unwrap();
     assert_eq!(nodes.len(), 2);
+    assert_eq!(slim["nodes"], body["nodes"]);
     assert_eq!(edges.len(), 2); // A->B and B->A
                                 // New liveness counters default to 0/match DB state.
     for edge in edges {

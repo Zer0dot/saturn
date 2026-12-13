@@ -648,7 +648,8 @@ fn App() -> Element {
         });
 
         wasm_bindgen_futures::spawn_local(async move {
-            match net::api::fetch_graph().await {
+            // Production renders waits from /work, not historical message edges.
+            match net::api::fetch_graph(production_ui_on).await {
                 Ok(resp) => {
                     let mut nodes = HashMap::new();
                     for node_data in resp.nodes {

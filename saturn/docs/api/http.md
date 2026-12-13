@@ -1428,6 +1428,8 @@ For user-asker callbacks, `asker = {kind: "user", id: current_user.id}`. `to_age
 
 ### GET /graph
 
+Optional `nodes_only=true` returns the same nodes with `edges: []`, skipping historical message flow and callback aggregation. Omit it for the full graph.
+
 **Response:**
 ```json
 {

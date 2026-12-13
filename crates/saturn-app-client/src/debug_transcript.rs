@@ -133,7 +133,7 @@ pub fn TranscriptViewer() -> Element {
     let mut expanded = use_signal(HashSet::<(i64, usize)>::new);
     let mut jump = use_signal(String::new);
 
-    let agents = use_resource(|| async { fetch_graph().await.map(|graph| graph.nodes) });
+    let agents = use_resource(|| async { fetch_graph(true).await.map(|graph| graph.nodes) });
     let page = use_resource(move || async move {
         let agent = agent();
         let limit = page_size();
