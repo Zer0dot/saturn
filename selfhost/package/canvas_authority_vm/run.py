@@ -384,7 +384,8 @@ def build_launcher(root, state):
              "ubuntu:22.04", "bash", "-ceu",
              'export DEBIAN_FRONTEND=noninteractive; apt-get update -q; '
              'apt-get install -qy --no-install-recommends build-essential curl ca-certificates git '
-             'pkg-config libclang-dev libcap-ng-dev patchelf e2fsprogs file desktop-file-utils; '
+             'pkg-config libclang-dev libcap-ng-dev patchelf e2fsprogs file desktop-file-utils '
+             'libwebkit2gtk-4.1-dev bubblewrap xdg-dbus-proxy; '
              'source selfhost/package/versions.env; '
              'curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "$RUST_TOOLCHAIN"; '
              '. "$HOME/.cargo/env"; selfhost/package/build-appdir.sh'], root, timeout=2700)
@@ -401,7 +402,7 @@ def run_browser(root, state, node_path, receipt):
     binary.chmod(0o700)
     state["boot_attempted"] = True
     atomic_json(root / "state.json", state)
-    command([str(root / "saturn/AppRun"), "up", "--no-codex-oauth", "--no-claude-oauth"],
+    command([str(root / "saturn/AppRun"), "up", "--browser", "--no-codex-oauth", "--no-claude-oauth"],
             root, env=env, timeout=600)
     wait_for(lambda: (root / "initial-url").is_file(), 60)
     browser_env = {"PATH": os.defpath, "HOME": str(root / "home"), "LANG": "C.UTF-8",

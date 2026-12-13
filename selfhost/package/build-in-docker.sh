@@ -39,7 +39,8 @@ docker run --rm \
         apt-get update -q
         apt-get install -qy --no-install-recommends \
             build-essential curl ca-certificates git pkg-config libclang-dev \
-            libcap-ng-dev patchelf e2fsprogs file desktop-file-utils
+            libcap-ng-dev patchelf e2fsprogs file desktop-file-utils \
+            libwebkit2gtk-4.1-dev bubblewrap xdg-dbus-proxy
         curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal \
             --default-toolchain "${RUST_TOOLCHAIN}"
         . "$HOME/.cargo/env"

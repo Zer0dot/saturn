@@ -708,8 +708,6 @@ pub fn up(cfg: &Config) -> Result<()> {
     #[cfg(target_os = "linux")]
     drop(data);
     if healthy {
-        // The browser opener was already forked (before the user-namespace switch)
-        // and is waiting on this same health signal — nothing to launch here.
         println!("up → {}", cfg.app_url());
         Ok(())
     } else {

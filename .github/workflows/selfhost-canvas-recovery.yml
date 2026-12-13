@@ -34,7 +34,8 @@ jobs:
         run: |
           export DEBIAN_FRONTEND=noninteractive
           apt-get update -q
-          apt-get install -qy --no-install-recommends build-essential curl ca-certificates git pkg-config libclang-dev libcap-ng-dev patchelf e2fsprogs file desktop-file-utils
+          apt-get install -qy --no-install-recommends build-essential curl ca-certificates git pkg-config libclang-dev libcap-ng-dev patchelf e2fsprogs file desktop-file-utils \
+            libwebkit2gtk-4.1-dev bubblewrap xdg-dbus-proxy
       - uses: actions/checkout@v4
         with:
           ref: ${{ env.CANDIDATE_SHA }}

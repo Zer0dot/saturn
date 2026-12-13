@@ -462,3 +462,44 @@ fn nuke_stops_the_native_stack_and_removes_its_state() {
         .join("xdg-config/saturn-selfhost/secrets.env")
         .exists());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn packaged_relaunch_uses_live_port_and_private_window_pipe_unless_headless() {
+    let env = Env::new();
+    let launcher = env.dir.join("usr/bin/saturn-selfhost");
+    fs::create_dir_all(launcher.parent().unwrap()).unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_saturn-selfhost"), &launcher).unwrap();
+    script(
+        &env.dir.join("usr/libexec/saturn-window"),
+        r#"test "$#" = 1 && test "$1" = --window || exit 1
+           read -r url || exit 1
+           echo "$url" >> "$FAKE_OUT/window"
+           echo READY"#,
+    );
+    let record = format!("{} 0 {}", std::process::id(), env.port);
+    fs::create_dir_all(env.pid_file().parent().unwrap()).unwrap();
+    fs::write(env.pid_file(), &record).unwrap();
+    serve_health(env.port);
+    let mut cmd = Command::new(launcher);
+    cmd.env_clear()
+        .envs(env.vars.iter().cloned())
+        .env_remove("SATURN_PORT")
+        .env("DISPLAY", ":1");
+    let window = env.out.join("window");
+    assert!(cmd.output().unwrap().status.success());
+    cmd.env_remove("SATURN_NO_OPEN");
+    assert!(!window.exists());
+    for _ in 0..2 {
+        let result = cmd.output().unwrap();
+        assert!(result.status.success(), "{}", stderr(&result));
+        assert!(!stdout(&result).contains("#operator="));
+    }
+    assert!(cmd.arg("--no-open").output().unwrap().status.success());
+    let opens = fs::read_to_string(window).unwrap();
+    assert_eq!(opens.lines().count(), 2);
+    for url in opens.lines() {
+        assert!(url.starts_with(&format!("http://localhost:{}#operator=", env.port)));
+    }
+    assert_eq!(fs::read_to_string(env.pid_file()).unwrap(), record);
+}

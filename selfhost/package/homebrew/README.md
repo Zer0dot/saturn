@@ -28,3 +28,10 @@ lines before pushing the tap:
 
 Nothing else is machine-edited. The fixed asset name is
 `saturn-aarch64-apple.tar.gz` and must match the release build.
+
+## Mac windows
+
+Run `saturn` or `open "$(brew --prefix saturn)/libexec/libexec/Saturn.app"`.
+Keep the app in the keg: it starts the adjacent launcher. Pin it in the Dock
+for future launches. ⌘T or Control-T opens a window; ⌘W or Control-W closes
+only that window. Quit leaves Saturn running; `saturn down` stops it.

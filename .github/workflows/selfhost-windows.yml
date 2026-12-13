@@ -1,0 +1,64 @@
+name: Desktop windows
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/selfhost-windows.yml'
+      - 'selfhost/package/mac-window/**'
+      - 'selfhost/package/linux-*'
+      - 'selfhost/package/verify-linux-window.py'
+      - 'selfhost/package/build-*dir.sh'
+      - 'selfhost/package/saturn.desktop'
+      - 'selfhost/package/install.sh'
+      - 'crates/saturn-selfhost/src/browser.rs'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  mac:
+    name: macOS WebKit windows
+    runs-on: macos-15
+    timeout-minutes: 10
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '14.0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - run: bash selfhost/package/mac-window/smoke.sh
+
+  linux:
+    name: Packaged Linux WebKit windows
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Build the release desktop filesystem on Jammy
+        run: |
+          mkdir -p "$RUNNER_TEMP/app"
+          docker run --rm -v "$PWD/selfhost/package:/src:ro" -v "$RUNNER_TEMP/app:/out" ubuntu:22.04 bash -ec '
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update -q
+            apt-get install -qy --no-install-recommends build-essential ca-certificates pkg-config \
+              libwebkit2gtk-4.1-dev bubblewrap xdg-dbus-proxy
+            /src/linux-desktop.sh /out
+            cd /out
+            apt-get download xdotool libxdo3
+            for file in *.deb; do dpkg-deb -x "$file" tools; done
+          '
+      - name: Test outside the build container
+        run: |
+          export PATH="$RUNNER_TEMP/app/tools/usr/bin:$PATH"
+          export LD_LIBRARY_PATH="$RUNNER_TEMP/app/tools/usr/lib/x86_64-linux-gnu"
+          dbus-run-session -- xvfb-run -a python3 selfhost/package/verify-linux-window.py "$RUNNER_TEMP/app/usr/libexec/saturn-window"

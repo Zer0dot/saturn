@@ -14,11 +14,29 @@ use anyhow::{Context, Result};
 /// start-time is the identity guard against PID reuse.
 #[cfg_attr(not(feature = "libkrun"), allow(dead_code))]
 pub fn write(pid_file: &Path, pid: i32) -> Result<()> {
+    write_entry(pid_file, pid, "")
+}
+
+/// A bare desktop relaunch must use the running stack's actual port.
+pub fn write_app(pid_file: &Path, pid: i32, port: u16) -> Result<()> {
+    write_entry(pid_file, pid, &format!(" {port}"))
+}
+
+pub fn app_port(pid_file: &Path) -> Result<Option<u16>> {
+    let body = fs::read_to_string(pid_file)?;
+    body.split_whitespace()
+        .nth(2)
+        .map(str::parse)
+        .transpose()
+        .context("invalid app port in pidfile")
+}
+
+fn write_entry(pid_file: &Path, pid: i32, suffix: &str) -> Result<()> {
     if let Some(parent) = pid_file.parent() {
         fs::create_dir_all(parent)?;
     }
     let start = start_time(pid).unwrap_or(0);
-    fs::write(pid_file, format!("{pid} {start}"))
+    fs::write(pid_file, format!("{pid} {start}{suffix}"))
         .with_context(|| format!("writing pidfile {}", pid_file.display()))
 }
 
@@ -272,6 +290,17 @@ mod tests {
         write(&p, 4242).unwrap();
         let (pid, _start) = read_entry(&p).unwrap();
         assert_eq!(pid, 4242);
+    }
+
+    #[test]
+    fn desktop_reopens_the_live_port_without_changing_process_identity() {
+        let p = scratch().join("native.pid");
+        let pid = std::process::id() as i32;
+        write(&p, pid).unwrap();
+        assert_eq!(app_port(&p).unwrap(), None);
+        write_app(&p, pid, 9191).unwrap();
+        assert_eq!(running_pid(&p), Some(pid));
+        assert_eq!(app_port(&p).unwrap(), Some(9191));
     }
 
     #[test]

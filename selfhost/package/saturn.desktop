@@ -1,8 +1,8 @@
 [Desktop Entry]
 Type=Application
 Name=Saturn
-Comment=Run Saturn locally in a microVM
+Comment=Open Saturn
 Exec=saturn
 Icon=saturn
 Categories=Development;
-Terminal=true
+Terminal=false

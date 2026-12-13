@@ -18,5 +18,6 @@ class Saturn < Formula
 
   test do
     system bin/"saturn", "--version"
+    system "/usr/bin/codesign", "--verify", "--strict", libexec/"libexec/Saturn.app"
   end
 end

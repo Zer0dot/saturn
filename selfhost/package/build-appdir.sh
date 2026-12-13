@@ -151,8 +151,11 @@ saturn-selfhost bundled components (${ARCH}):
   libkrunfw  ${LIBKRUNFW_VERSION} (upstream prebuilt) — GPL-2.0-only, contains the Linux kernel
   passt      ${PASST_VERSION} (built from source) — GPL-2.0-or-later / BSD-3-Clause
   mkfs.ext4 / e2fsck / resize2fs  e2fsprogs ${e2fsprogs_version} (from ${UBUNTU_BASE}) — GPL-2.0
+  Linux desktop (WebKitGTK, GTK and dependencies) — see desktop/sources.txt
 Complete corresponding source: see the release notes of this version.
 EOF
+
+"${SCRIPT_DIR}/linux-desktop.sh" "${APPDIR}"
 
 cp "${SCRIPT_DIR}/AppRun" "${APPDIR}/AppRun" && chmod +x "${APPDIR}/AppRun"
 cp "${SCRIPT_DIR}/saturn.desktop" "${APPDIR}/saturn.desktop"

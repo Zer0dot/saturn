@@ -859,7 +859,7 @@ pub fn up(
         );
     }
     let pid_file = pid_file(&cfg);
-    let supervisor = spawn_supervisor(&plan, &pid_file)?;
+    let supervisor = spawn_supervisor(&plan, &pid_file, cfg.port)?;
     if let Some(w) = crate::commands::bind_exposure_warning(cfg.bind, cfg.port) {
         eprintln!("{w}");
     }
@@ -896,7 +896,7 @@ fn child_exited(pid: i32) -> bool {
 }
 
 /// Fork the detached supervisor and record it; returns its pid.
-fn spawn_supervisor(plan: &Plan, pid_file: &Path) -> Result<i32> {
+fn spawn_supervisor(plan: &Plan, pid_file: &Path, port: u16) -> Result<i32> {
     if let Some(parent) = plan.log.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -905,7 +905,7 @@ fn spawn_supervisor(plan: &Plan, pid_file: &Path) -> Result<i32> {
         .append(true)
         .open(&plan.log)
         .with_context(|| format!("opening {}", plan.log.display()))?;
-    // SAFETY: `up` is single-threaded here (no runtime, opener already forked);
+    // SAFETY: `up` is single-threaded here (no runtime or UI);
     // the child only execs children via std and exits without returning.
     match unsafe { libc::fork() } {
         -1 => Err(std::io::Error::last_os_error()).context("forking the native supervisor"),
@@ -914,7 +914,7 @@ fn spawn_supervisor(plan: &Plan, pid_file: &Path) -> Result<i32> {
             std::process::exit(code)
         }
         pid => {
-            crate::proc::write(pid_file, pid)?;
+            crate::proc::write_app(pid_file, pid, port)?;
             Ok(pid)
         }
     }

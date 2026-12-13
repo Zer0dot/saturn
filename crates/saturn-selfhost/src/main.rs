@@ -67,9 +67,12 @@ struct Cli {
     /// Host dir mounted at the guest's /data (overrides SATURN_HOME).
     #[arg(long = "data-dir", global = true)]
     data_dir: Option<PathBuf>,
-    /// Don't auto-open the browser after boot (also honored via SATURN_NO_OPEN).
+    /// Don't open a window or browser (also honored via SATURN_NO_OPEN).
     #[arg(long = "no-open", global = true)]
     no_open: bool,
+    /// Open the system browser instead of the desktop window.
+    #[arg(long, global = true)]
+    browser: bool,
     /// Share a host dir into the guest via virtio-fs (repeatable; overrides
     /// SATURN_MOUNTS). HOST[:GUEST][:ro] — GUEST defaults to
     /// /data/workspace/<basename>, :ro makes it read-only.
@@ -126,7 +129,7 @@ enum Command {
     Up,
     /// Serve a protected Unix-socket backend for Tailscale Serve (foreground).
     Tailnet,
-    /// Stop the microVM.
+    /// Stop Saturn, including the background runtime.
     Down,
     /// Adopt a stopped older installation without modifying its original image.
     #[cfg(target_os = "linux")]
@@ -203,25 +206,19 @@ fn main() -> Result<()> {
                 || native::has_live_stack(&cfg) || commands::vm_running(&cfg),
                 Duration::from_secs(15),
             )?;
+            let view = browser::View::resolve(cli.no_open, cli.browser);
             if choice.mode == native::Mode::Native {
                 choice.check_up()?;
+                if native::is_running(&cfg) {
+                    cfg.port = proc::app_port(&native::pid_file(&cfg))?.unwrap_or(cfg.port);
+                }
                 let precheck = native::precheck(&cfg)?;
                 let secrets = secrets::Secrets::ensure(&cfg.secrets_file)?;
-                let operator_url = format!("{}#operator={}", cfg.app_url(), secrets.operator_token);
-                browser::open_when_healthy(
-                    &operator_url,
-                    cfg.bind,
-                    cfg.port,
-                    cli.no_open,
-                    _lock.as_ref(),
-                );
-                return match precheck {
-                    native::Precheck::AlreadyRunning => Ok(()),
-                    native::Precheck::Proceed(checked) => {
-                        let (ncfg, bundle) = *checked;
-                        native::up(&cfg, &ncfg, &bundle, &secrets, choice.persists())
-                    }
-                };
+                if let native::Precheck::Proceed(checked) = precheck {
+                    let (ncfg, bundle) = *checked;
+                    native::up(&cfg, &ncfg, &bundle, &secrets, choice.persists())?;
+                }
+                return view.show(&cfg, &secrets);
             }
             anyhow::ensure!(
                 !native::has_live_stack(&cfg),
@@ -232,28 +229,21 @@ fn main() -> Result<()> {
             // fix in one report, instead of a raw errno or a wasted image pull.
             preflight::check_up()?;
             commands::check_source_trust(&cfg)?;
-            // Gate on port/running state BEFORE forking the opener — a busy port
-            // or an already-up VM must not strand a detached 180s health-poller.
+            if commands::vm_running(&cfg) {
+                cfg.port = proc::app_port(&cfg.pid_file())?.unwrap_or(cfg.port);
+            }
             let precheck = commands::precheck_up(&cfg)?;
-            // Fork the browser opener BEFORE entering the user namespace: inside
-            // it we are uid 0, and browsers refuse to run as root.
             let secrets = secrets::Secrets::ensure(&cfg.secrets_file)?;
-            let operator_url = format!("{}#operator={}", cfg.app_url(), secrets.operator_token);
-            browser::open_when_healthy(
-                &operator_url,
-                cfg.bind,
-                cfg.port,
-                cli.no_open,
-                _lock.as_ref(),
-            );
             match precheck {
-                commands::Precheck::AlreadyRunning => Ok(()),
+                commands::Precheck::AlreadyRunning => view.show(&cfg, &secrets),
                 commands::Precheck::Proceed => {
+                    let opener = view.before_userns(&cfg, &secrets, _lock.as_ref())?;
                     if choice.persists() {
                         native::persist_mode(&cfg.data_dir, native::Mode::Vm)?;
                     }
                     userns::reenter()?;
-                    commands::up(&cfg)
+                    commands::up(&cfg)?;
+                    opener.ready()
                 }
             }
         }

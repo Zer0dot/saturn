@@ -194,7 +194,7 @@ pub fn boot(spec: &VmSpec, pid_file: &Path, log_file: &Path) -> Result<()> {
         }
     }
 
-    crate::proc::write(pid_file, pid)?;
+    crate::proc::write_app(pid_file, pid, spec.port_maps[0].host)?;
     Ok(())
 }
 

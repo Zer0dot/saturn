@@ -8,6 +8,23 @@ booted in a microVM (libkrun standing in for Fly's Firecracker), with
 persistent state on the host and the agent-unreadable `/data/state` DB layout.
 The implementation lives at `crates/saturn-selfhost`.
 
+## Desktop windows
+
+Run `saturn` or `saturn up` to open the packaged desktop client. Relaunch to
+focus an existing window or reopen one after closing the last. The runtime
+keeps running until `saturn down`. **Ctrl+T** opens a new window and
+**Ctrl+W** closes the current one. On macOS, **⌘T** and **⌘W** work too.
+
+- The Linux installer adds a Saturn entry for desktop menus (including drun).
+  The AppImage and tarball include WebKitGTK; its sandbox needs unprivileged
+  user namespaces. No system WebKit install is required.
+- On macOS, run `open "$(brew --prefix saturn)/libexec/libexec/Saturn.app"`
+  and keep Saturn in the Dock. Leave the app inside the Homebrew package.
+- `saturn --browser` uses your system browser. The launcher also uses it on
+  WSL and when the desktop client cannot start, including unpackaged builds.
+  `--no-open` or `SATURN_NO_OPEN=1` suppresses both. Linux without a display
+  stays headless except on WSL.
+
 ## Native mode (default)
 
 Native agents run as your UID with no VM boundary; see `ISOLATION.md`. Use

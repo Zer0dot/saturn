@@ -1,0 +1,21 @@
+#!/bin/sh
+set -eu
+root="$(dirname "$(readlink -f "$0")")/desktop"
+certs=/etc/ssl/certs/ca-certificates.crt
+[ -r "$certs" ] || certs="$root$certs"
+unset LD_LIBRARY_PATH LD_PRELOAD GTK_PATH GTK_MODULES GIO_EXTRA_MODULES GSETTINGS_SCHEMA_DIR
+unset GIO_MODULE_DIR GDK_PIXBUF_MODULE_FILE GDK_PIXBUF_MODULEDIR GI_TYPELIB_PATH
+unset GST_PLUGIN_SYSTEM_PATH GST_PLUGIN_PATH GST_PLUGIN_SYSTEM_PATH_1_0 GST_PLUGIN_PATH_1_0
+export XDG_DATA_DIRS=/usr/share FONTCONFIG_FILE=/usr/share/fonts.conf
+export LIBGL_ALWAYS_SOFTWARE=1 LC_ALL=C.UTF-8
+export GSETTINGS_BACKEND=memory WEBKIT_DISABLE_DMABUF_RENDERER=1
+# Present only the window process with the packaged filesystem layout.
+exec "$root/lib64/ld-linux-x86-64.so.2" --library-path "$root/usr/lib/x86_64-linux-gnu" \
+    "$root/usr/bin/bwrap" --unshare-user --unshare-pid \
+    --ro-bind "$root/usr" /usr --ro-bind "$root/lib64" /lib64 --symlink usr/lib /lib \
+    --dev /dev --proc /proc --ro-bind /sys /sys --bind /tmp /tmp --bind /run /run \
+    --ro-bind /etc/passwd /etc/passwd --ro-bind /etc/group /etc/group \
+    --ro-bind-try /etc/machine-id /etc/machine-id --ro-bind-try /etc/localtime /etc/localtime \
+    --ro-bind "$certs" /etc/ssl/certs/ca-certificates.crt \
+    --ro-bind-try /etc/hosts /etc/hosts --ro-bind-try /etc/resolv.conf /etc/resolv.conf \
+    --bind "$HOME" "$HOME" --chdir / -- /usr/bin/saturn-window "$@"

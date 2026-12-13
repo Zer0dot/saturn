@@ -190,6 +190,7 @@ stage_assemble() {
         "${DIST}/share/licenses/libkrun" "${DIST}/share/licenses/libkrunfw" \
         "${DIST}/share/licenses/gvproxy" "${DIST}/share/licenses/e2fsprogs"
 
+    bash "${SCRIPT_DIR}/mac-window/build.sh" "${DIST}"
     cp "${TARGET_DIR}/release/saturn-selfhost" "${DIST}/bin/saturn"
     cp "${BUILD_DIR}/gvproxy" "${DIST}/libexec/gvproxy"
     # mke2fs invoked as mkfs.ext4 (argv[0]) auto-selects ext4 — copy, not link.

@@ -1,46 +1,154 @@
-//! Best-effort browser auto-open once the guest is healthy. The opener is a
-//! detached forked child, so a missing or wedged launcher never blocks `up`.
+//! Open the existing local web client without tying stack lifetime to the UI.
 
-use std::net::Ipv4Addr;
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, Shutdown};
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
+use std::path::Path;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
-/// Health-poll budget for the detached opener; matches the boot health wait.
-const OPEN_TIMEOUT: Duration = Duration::from_secs(2100);
-const OPEN_INTERVAL: Duration = Duration::from_secs(2);
+use anyhow::{ensure, Context, Result};
 
-/// Open `url` once `port` answers `/health`, unless suppressed or headless.
-///
-/// Call BEFORE entering the uid-0 user namespace: the forked child must be
-/// the real user, since browsers refuse to launch as root. `lock` is closed
-/// in the child so only the stack keeps the `up` lock.
-pub fn open_when_healthy(
-    url: &str,
-    bind: Ipv4Addr,
-    port: u16,
-    no_open_flag: bool,
-    lock: Option<&std::fs::File>,
-) {
-    use std::os::fd::AsRawFd;
-    let lock_fd = lock.map(|f| f.as_raw_fd());
-    if !should_open_browser(no_open_flag, |k| std::env::var(k).ok(), is_wsl()) {
-        return;
-    }
-    // SAFETY: called before any tokio runtime or the namespace switch, so the
-    // process is single-threaded here; the child only polls + opens, then exits.
-    match unsafe { libc::fork() } {
-        0 => {
-            if let Some(fd) = lock_fd {
-                // SAFETY: closes the child's copy only; the parent's stays open.
-                unsafe { libc::close(fd) };
-            }
-            if crate::health::wait_healthy(bind, port, "/health", OPEN_TIMEOUT, OPEN_INTERVAL) {
-                let _ = open::that_detached(url);
-            }
-            std::process::exit(0);
+use crate::{config::Config, secrets::Secrets};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum View {
+    None,
+    Desktop,
+    Browser,
+}
+
+impl View {
+    pub fn resolve(no_open: bool, browser: bool) -> Self {
+        let wsl = is_wsl();
+        if !should_open_browser(no_open, |k| std::env::var(k).ok(), wsl) {
+            Self::None
+        } else if browser || wsl {
+            Self::Browser
+        } else {
+            Self::Desktop
         }
-        -1 => eprintln!("couldn't start a browser opener — rerun the launcher to reconnect"),
-        _ => {}
     }
+
+    pub fn show(self, cfg: &Config, secrets: &Secrets) -> Result<()> {
+        if self == Self::None {
+            return Ok(());
+        }
+        ensure!(
+            crate::health::wait_healthy(
+                Ipv4Addr::LOCALHOST,
+                cfg.port,
+                "/health",
+                Duration::from_secs(15),
+                Duration::from_millis(250)
+            ),
+            "Saturn isn't ready — rerun the launcher to reconnect"
+        );
+        let url = format!("{}#operator={}", cfg.app_url(), secrets.operator_token);
+        if self == Self::Desktop {
+            match launch_window(&url) {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    eprintln!("Saturn window unavailable ({error}); opening the system browser")
+                }
+            }
+        }
+        open::that_detached(url).map_err(|_| anyhow::anyhow!("could not start the system browser"))
+    }
+
+    /// Linux VM boot enters a user namespace. Keep UI launch on the host.
+    pub fn before_userns<'a>(
+        self,
+        cfg: &'a Config,
+        secrets: &'a Secrets,
+        lock: Option<&std::fs::File>,
+    ) -> Result<Opener<'a>> {
+        if !cfg!(target_os = "linux") || self == Self::None {
+            return Ok(Opener::Direct(self, cfg, secrets));
+        }
+        let (tx, mut rx) = UnixStream::pair()?;
+        // SAFETY: the launcher is still single-threaded before VM boot.
+        match unsafe { libc::fork() } {
+            0 => {
+                drop(tx);
+                if let Some(file) = lock {
+                    // SAFETY: the child exits without unwinding the caller.
+                    unsafe { libc::close(file.as_raw_fd()) };
+                }
+                let mut byte = [0];
+                if rx.read_exact(&mut byte).is_ok() {
+                    if let Err(err) = self.show(cfg, secrets) {
+                        eprintln!("{err}");
+                    }
+                }
+                std::process::exit(0);
+            }
+            -1 => Err(std::io::Error::last_os_error()).context("starting desktop opener"),
+            _ => Ok(Opener::Detached(tx)),
+        }
+    }
+}
+
+pub enum Opener<'a> {
+    Direct(View, &'a Config, &'a Secrets),
+    Detached(UnixStream),
+}
+
+impl Opener<'_> {
+    pub fn ready(mut self) -> Result<()> {
+        match &mut self {
+            Self::Direct(view, cfg, secrets) => view.show(cfg, secrets),
+            Self::Detached(tx) => Ok(tx.write_all(&[1])?),
+        }
+    }
+}
+
+impl Drop for Opener<'_> {
+    fn drop(&mut self) {
+        if let Self::Detached(tx) = self {
+            // Wake the opener even if a failed VM inherited the descriptor.
+            let _ = tx.shutdown(Shutdown::Write);
+        }
+    }
+}
+
+fn launch_window(url: &str) -> Result<()> {
+    let exe = std::env::current_exe()?;
+    let bin = exe.parent().context("missing launcher directory")?;
+    ensure!(bin.ends_with("bin"), "unpackaged launcher");
+    let libexec = bin
+        .parent()
+        .context("missing package directory")?
+        .join("libexec");
+    let helper = if cfg!(target_os = "macos") {
+        libexec.join("Saturn.app/Contents/MacOS/Saturn")
+    } else {
+        libexec.join("saturn-window")
+    };
+    start(&helper, url)
+}
+
+fn start(helper: &Path, url: &str) -> Result<()> {
+    let (mut reply, output) = UnixStream::pair()?;
+    reply.set_read_timeout(Some(Duration::from_secs(15)))?;
+    let mut child = Command::new(helper)
+        .arg("--window")
+        .process_group(0)
+        .stdin(Stdio::piped())
+        .stdout(OwnedFd::from(output))
+        .stderr(Stdio::null())
+        .spawn()?;
+    // The operator fragment belongs on a private pipe, never argv or env.
+    let mut ack = [0; 6];
+    let sent = writeln!(child.stdin.take().unwrap(), "{url}");
+    if sent.is_ok() && reply.read_exact(&mut ack).is_ok() && &ack == b"READY\n" {
+        return Ok(());
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    anyhow::bail!("window failed to start")
 }
 
 /// Whether to attempt a browser open: not when suppressed (`--no-open`,
