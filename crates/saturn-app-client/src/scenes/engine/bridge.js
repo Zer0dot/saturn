@@ -1,0 +1,116 @@
+const tell = message => parent.postMessage(JSON.stringify(message), '*');
+let worker, port, stopped = false;
+function stop(message) {
+  if (stopped) return;
+  stopped = true;
+  worker?.terminate();
+  audio?.close();
+  port?.postMessage({type:'stop'});
+  port?.close();
+  if (message) {
+    const line = text(message, 120).replace(/[\p{C}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]/gu, ' ').trim();
+    tell({type:'error', message:line || 'Scene failed'});
+  }
+}
+window.onpagehide = () => stop();
+window.onerror = message => stop(message);
+
+function start({source, placement, state}, views) {
+  // Source must never be parsed in the frame, even for syntax checking.
+  const url = URL.createObjectURL(new Blob([
+    '"use strict"; delete self.Worker; delete self.SharedWorker; (',
+    boot.toString(), ')(function(scene){\n', source, '\n});'
+  ], {type:'text/javascript'}));
+  try { worker = new Worker(url); }
+  finally { URL.revokeObjectURL(url); }
+  worker.onerror = e => stop(e.message || 'Scene failed to load');
+  const draw = listen(placement, data => worker.postMessage(data));
+  const epoch = performance.now();
+  let pending = false, deadline, count = 0, period = epoch, lastProposal = -Infinity;
+  function tick() {
+    if (stopped) return;
+    pending = true;
+    deadline = setTimeout(() => stop('Scene stopped responding'), 5000);
+    worker.postMessage({type:'tick', time:(performance.now() - epoch) / 1000});
+  }
+  worker.onmessage = ({data}) => {
+    if (stopped) return;
+    const now = performance.now();
+    if (now - period > 1000) { count = 0; period = now; }
+    if (++count > 600) return stop('Too many scene messages');
+    if (data?.pcm instanceof Float32Array) {
+      if (Number.isFinite(data.rate) && data.pcm.length <= 480000) sound({pcm:data.pcm, rate:data.rate});
+      return;
+    }
+    if (typeof data !== 'string' || data.length > 131072) return stop('Invalid scene message');
+    const msg = JSON.parse(data);
+    switch (msg?.type) {
+      case 'done':
+        if (pending) {
+          pending = false;
+          clearTimeout(deadline);
+          requestAnimationFrame(tick);
+        }
+        break;
+      case 'error': stop(text(msg.message) || 'Scene error'); break;
+      case 'state':
+        if (msg.state !== undefined && bytes(msg.state) <= 32768) tell({type:'state', state:msg.state});
+        else stop('Invalid scene state');
+        break;
+      case 'proposal':
+        if (now - lastProposal < 250) break;
+        lastProposal = now;
+        if (validLine(msg.label, 120) && validLine(msg.result, 2048)) {
+          tell({type:'proposal', label:msg.label, result:msg.result});
+        } else stop('Invalid scene proposal');
+        break;
+      case 'tone':
+        if (Number.isFinite(msg.hz) && Number.isFinite(msg.seconds)) sound({hz:msg.hz, seconds:msg.seconds});
+        break;
+      case 'ui': case 'controls': case 'style':
+        if (msg.type === 'style' || msg.side === placement) draw(msg);
+        if (msg.type === 'style' || msg.side === 'right') port?.postMessage(msg);
+        break;
+    }
+  };
+  function validLine(line, max) {
+    return typeof line === 'string' && new TextEncoder().encode(line).length <= max &&
+      /[\p{L}\p{N}\p{P}\p{S}]/u.test(line) &&
+      !/[\p{C}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]|\[(file|attachment):/iu.test(line);
+  }
+  function bytes(value) { return new TextEncoder().encode(JSON.stringify(value)).length; }
+  function sound(options) {
+    if (audio) play(options);
+    else port?.postMessage({type:'sound', ...options});
+  }
+  worker.postMessage({type:'start', views, placement, state, theme}, views.map(v => v.canvas));
+  tick();
+}
+
+window.onmessage = event => {
+  if (event.source !== parent || typeof event.data !== 'string' || stopped) return;
+  const init = JSON.parse(event.data);
+  if (init?.type !== 'init') return;
+  window.onmessage = null;
+  port = event.ports[0];
+  if (!canvas.transferControlToOffscreen) return stop('OffscreenCanvas is unavailable');
+  const view = {side:init.placement, ...size(), canvas:canvas.transferControlToOffscreen()};
+  if (!port) return start(init, [view]);
+  // A paired scene shares one worker, never the trusted port itself.
+  if (view.side === 'right') {
+    const draw = listen('right', data => port.postMessage(data));
+    port.onmessage = ({data}) => {
+      if (data.type === 'stop') stop();
+      else if (data.type === 'sound') play(data);
+      else draw(data);
+    };
+    port.postMessage({type:'join', view}, [view.canvas]);
+  } else {
+    port.onmessage = ({data}) => {
+      if (data.type === 'stop') stop();
+      else if (data.type === 'join') start(init, [view, data.view]);
+      else worker.postMessage(data);
+    };
+  }
+};
+tell({type:'ready'});

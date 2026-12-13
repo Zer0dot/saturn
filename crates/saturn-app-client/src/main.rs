@@ -54,6 +54,10 @@ const MAIN_CSS: Asset = asset!("/assets/main.css");
 const TAILWIND_CSS: Asset = asset!("/assets/tailwind.css");
 
 fn main() {
+    if saturn_app_client::scenes::detached() {
+        dioxus::launch(saturn_app_client::scenes::SceneWindow);
+        return;
+    }
     // Read-only stored-transcript debug root; the server's auth layer gates every row.
     if debug_transcript::requested().is_some() {
         dioxus::launch(debug_transcript::TranscriptViewer);
@@ -828,6 +832,8 @@ fn App() -> Element {
 
     let cu = current_user.read();
     let logged_in = cu.user.is_some();
+    let viewer = cu.user.as_ref().map(|u| u.id.clone());
+    let deck = saturn_app_client::scenes::use_deck(viewer, ui.read().selected_node.clone());
     let bootstrap_complete = cu.bootstrap_complete;
     drop(cu);
     // Hide both LoginScreen and app shell until the initial /me probe resolves.
@@ -855,6 +861,7 @@ fn App() -> Element {
         document::Link { rel: "icon", r#type: "image/svg+xml", href: FAVICON }
         document::Stylesheet { href: MAIN_CSS }
         document::Stylesheet { href: TAILWIND_CSS }
+        saturn_app_client::scenes::Studio { deck }
         // Always rendered; avoids Dioxus VDOM error on conditional insert/remove.
         LoginScreen { visible: show_login }
         if !production_ui_on {

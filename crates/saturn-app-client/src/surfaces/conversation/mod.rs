@@ -7,6 +7,7 @@ mod content;
 mod focus;
 mod model;
 mod model_picker;
+mod scene;
 mod scroll;
 mod sizing;
 mod views;
@@ -16,6 +17,7 @@ pub use model::*;
 pub use model_picker::{
     ModelPicker, ModelPickerDisplay, ModelPickerGroup, ModelPickerIntent, ModelPickerRow,
 };
+pub use scene::{ScenePublication, SceneRow};
 pub use views::{
     ActivityView, AgentErrorNotice, AttachmentPreview, Composer, Conversation, MinimizedRequestTab,
     RequestView,

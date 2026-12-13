@@ -171,6 +171,12 @@ final class Saturn: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigat
         return popup
     }
 
+    private func allowsFrame(_ url: URL, in view: WKWebView) -> Bool {
+        if session.web(url) { return true }
+        guard url.absoluteString == "about:srcdoc", let source = view.url else { return false }
+        return session.local(source)
+    }
+
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         guard let url = action.request.url else { return decisionHandler(.cancel) }
@@ -179,7 +185,7 @@ final class Saturn: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigat
             return decisionHandler(allowed ? .allow : .cancel)
         }
         if action.targetFrame?.isMainFrame == false {
-            return decisionHandler(session.web(url) ? .allow : .cancel)
+            return decisionHandler(allowsFrame(url, in: webView) ? .allow : .cancel)
         }
         guard action.sourceFrame.isMainFrame else { return decisionHandler(.cancel) }
         if url.absoluteString == "\(session.origin)/mcp-setup" {
@@ -221,7 +227,7 @@ final class Saturn: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigat
             return decisionHandler(session.allowsGitHub(url) ? .allow : .cancel)
         }
         if !response.isForMainFrame {
-            return decisionHandler(session.web(url) ? .allow : .cancel)
+            return decisionHandler(allowsFrame(url, in: webView) ? .allow : .cancel)
         }
         if session.localBlob(url) { return decisionHandler(.download) }
         guard session.local(url) else { return decisionHandler(.cancel) }

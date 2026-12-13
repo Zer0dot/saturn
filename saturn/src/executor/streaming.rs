@@ -1176,7 +1176,12 @@ impl ExecutorContext {
                     Some(self.archive()),
                 )?;
                 let content = cap_tool_response(content, &call.fn_name);
-                tool_responses.push(ToolResponse::new(call.call_id.clone(), content));
+                // Scene receipts can be paginated separately from their calls.
+                let mut response = ToolResponse::new(call.call_id.clone(), content);
+                if call.fn_name == "publish_scene" {
+                    response.fn_name = Some(call.fn_name.clone());
+                }
+                tool_responses.push(response);
                 if let Some(view) = publisher {
                     let binary = (!pending_binary_parts.is_empty()).then(|| {
                         super::message_builder::tool_binary_history_references(

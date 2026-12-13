@@ -1,0 +1,86 @@
+.scene,.scene-link,.scene-confirm,.scene-unlinked {
+    box-sizing:border-box; font:13px/1.4 -apple-system,BlinkMacSystemFont,"SF Pro Text",Inter,sans-serif;
+    color:#eee9e0; background:#111213; border:1px solid #393833; border-radius:12px;
+    color-scheme:dark; text-align:left; overflow:hidden; min-width:0;
+}
+.scene,.scene-link { container-type:inline-size; }
+.scene-inline,.scene-link { width:100%; margin:12px 0; }
+.chat-scene-reference { color:#aaa399; font-size:12px; }
+.scene .scene-bar,.scene .scene-foot,.scene-link,.scene-options {
+    display:flex; align-items:center; gap:6px; min-height:44px;
+    padding:6px 10px 6px 14px; box-sizing:border-box;
+}
+.scene .scene-bar { border-bottom:1px solid #2c2b28; }
+.scene .scene-foot { border-top:1px solid #2c2b28; }
+.scene-bar strong,.scene-link strong,.scene-foot span {
+    margin-right:auto; font-weight:550; min-width:0; text-overflow:ellipsis; overflow:hidden; white-space:nowrap;
+}
+.scene-foot span,.scene-link span,.scene-confirm small { color:#aaa399; font-size:12px; font-weight:400; }
+.scene-light { display:block; flex:none; width:6px; height:6px; margin-right:4px; border-radius:50%; background:#dbad68; box-shadow:0 0 10px #dfa75466; }
+:is(.scene,.scene-link,.scene-confirm) button {
+    font:500 12px/1.3 -apple-system,BlinkMacSystemFont,"SF Pro Text",Inter,sans-serif;
+    color:#cfc9be; background:transparent; border:0; cursor:pointer;
+    padding:7px; min-height:31px; box-sizing:border-box; border-radius:7px;
+    flex:none; display:inline-flex; align-items:center; justify-content:center; gap:6px;
+    transition:color 140ms,background 140ms;
+}
+.scene-bar button svg { width:17px; height:17px; fill:none; stroke:currentColor; stroke-width:1.6; stroke-linecap:round; stroke-linejoin:round; }
+:is(.scene,.scene-link,.scene-confirm) button:hover { color:#fff; background:#262522; }
+:is(.scene,.scene-link,.scene-confirm) button:focus-visible { outline:2px solid #9bbfe8; }
+:is(.scene,.scene-confirm) button.scene-review { background:#d6a14e; color:#21180b; padding-inline:14px; font-weight:600; max-width:72%; overflow-wrap:anywhere; }
+:is(.scene,.scene-confirm) button.scene-review:hover { background:#e6b569; }
+.scene-confirm button:disabled { opacity:.6; cursor:wait; }
+.scene-body { display:flex; flex:1; min-height:0; }
+.scene-inline .scene-body,.scene-loading { height:clamp(290px,55dvh,430px); }
+.scene-body .scene-surface { display:block; width:100%; height:100%; background:#111213; border:0; }
+.scene-loading,.scene-unlinked,.scene-notice { display:flex; gap:8px; padding:14px; align-items:center; justify-content:center; color:#aaa399; overflow-wrap:anywhere; }
+.scene-notice { color:#edb6a8; }
+.scene-immersive,.scene-detached,.scene-wings {
+    position:fixed; inset:0; z-index:10000; border-radius:0; border:0;
+    display:flex; flex-direction:column; animation:scene-reveal .22s ease-out;
+}
+.scene-detached .scene-bar,.scene-immersive .scene-bar { padding:10px 18px; }
+.scene-detached .scene-foot,.scene-immersive .scene-foot { padding:12px 18px max(12px,env(safe-area-inset-bottom)); }
+.scene-confirm {
+    position:fixed; margin:auto; inset:0; padding:22px; width:min(420px,calc(100vw - 28px)); max-height:90dvh; overflow:auto;
+    box-shadow:0 24px 110px #000c; background:#171819;
+}
+.scene-confirm::backdrop { background:#070808aa; backdrop-filter:blur(3px); }
+.scene-confirm h3 { margin:0 0 4px; font-size:16px; font-weight:600; overflow-wrap:anywhere; }
+.scene-confirm p { margin:18px 0; padding:14px; border-radius:8px; background:#101011; color:#e6dfd4; line-height:1.5; white-space:pre-wrap; overflow-wrap:anywhere; }
+.scene-confirm .scene-options { justify-content:flex-end; padding:0; }
+@media (min-width:1020px) {
+    body:has(.scene-wings) { --scene-lane:min(700px,calc(100vw - 560px)); --scene-wing:calc((100vw - var(--scene-lane))/2 - 26px); }
+    body:has(.scene-wings) .saturn-ui .ui-shell {
+        --ui-shell-column:var(--scene-lane); --ui-shell-content-start:0px; --ui-shell-left:calc((100vw - var(--scene-lane))/2);
+    }
+    body:has(.scene-wings) .ui-shell-sidebar,body:has(.scene-wings) #tutorial-canvas { visibility:hidden; }
+    body:has(.scene-wings) .scene-switch { display:grid; }
+    body:has(.scene-wings) .ui-shell-header { left:var(--ui-shell-left); width:var(--scene-lane); padding-inline:0; }
+    body:has(.scene-wings) .agent-drawer { right:calc((100vw - var(--scene-lane))/2); width:var(--scene-lane) !important; }
+    body:has(.scene-wings) .agent-drawer > .brk-flush { width:100% !important; }
+    .scene-wings { inset:66px 10px 12px; background:none; pointer-events:none; z-index:31; }
+    .scene-wings .scene-bar,.scene-wings .scene-foot,.scene-wings .scene-surface {
+        position:absolute; width:var(--scene-wing); background:#111213; pointer-events:auto; box-sizing:border-box; border:1px solid #393833;
+    }
+    .scene-wings .scene-bar { top:0; left:0; border-radius:12px 12px 0 0; border-bottom:0; }
+    .scene-wings .scene-surface:first-child { top:44px; bottom:0; left:0; height:calc(100% - 44px); border-radius:0 0 12px 12px; }
+    .scene-wings .scene-surface:last-child { top:0; bottom:52px; right:0; height:calc(100% - 52px); border-radius:12px 12px 0 0; }
+    .scene-wings:not(:has(.scene-foot)) .scene-surface:last-child { bottom:0; height:100%; border-radius:12px; }
+    .scene-wings .scene-foot { bottom:0; right:0; height:52px; border-radius:0 0 12px 12px; border-top:0; }
+    .scene-wings .scene-notice { position:absolute; z-index:2; top:48px; width:var(--scene-wing); background:#171819; pointer-events:auto; }
+    .scene-wings .scene-loading { width:var(--scene-wing); }
+    .scene-wings .scene-confirm { pointer-events:auto; }
+}
+@media (max-width:1019px) {
+    .scene-wings .scene-body { flex-direction:column; overflow-y:auto; }
+    .scene-wings .scene-surface { min-height:280px; height:50%; flex:1 0 auto; }
+}
+@container (max-width:320px) {
+    .scene .scene-bar,.scene .scene-foot { gap:2px; padding-inline:6px; }
+    .scene-bar .scene-light { display:none; }
+}
+@keyframes scene-reveal { from { opacity:0; transform:translateY(5px); } }
+@media (prefers-reduced-motion:reduce) { .scene { animation:none; } }
+/* Detached windows boot without the rest of the application styles. */
+#main:has(> .scene-detached, > .scene-unlinked) { display:block; visibility:visible; }

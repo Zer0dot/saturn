@@ -1,4 +1,5 @@
 use dioxus::prelude::*;
+use saturn_app_client::surfaces::conversation::SceneRow;
 
 use super::actions::BubbleWithActions;
 use super::bubbles::{AgentMessageChip, ChatBubbleAssistant, ChatBubbleHuman, SystemDivider};
@@ -33,7 +34,7 @@ pub(in crate::components::card::history) fn HistoryItemRow(
     rsx! {
         div {
             id: entry_dom_id,
-            class: is_embed.then_some("chat-integration-entry"),
+            class: if matches!(item, DisplayItem::Scene { .. }) { Some("chat-scene-entry") } else { is_embed.then_some("chat-integration-entry") },
             match &item {
                 DisplayItem::UserMsg { entry, sender_name, sender_color, is_me } => rsx! {
                     BubbleWithActions {
@@ -95,6 +96,7 @@ pub(in crate::components::card::history) fn HistoryItemRow(
                         on_toggle_child: on_toggle_key,
                     }
                 },
+                DisplayItem::Scene { scene, .. } => rsx! { SceneRow { agent_id: agent_id.clone(), scene: scene.clone() } },
                 DisplayItem::IntegrationEmbeds { integration_ids, .. } => rsx! {
                     IntegrationEmbeds { integration_ids: integration_ids.clone(), lookup: integration_lookup }
                 },

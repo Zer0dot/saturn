@@ -9,7 +9,7 @@ import threading
 
 class Canvas(BaseHTTPRequestHandler):
     def do_GET(self):
-        if self.path not in ("/", "/preview"):
+        if self.path not in ("/", "/preview") and not self.path.startswith("/?scene-window="):
             self.send_error(404)
             return
         self.send_response(200)
@@ -20,7 +20,10 @@ class Canvas(BaseHTTPRequestHandler):
             self.wfile.write(b"<title>Sign in</title><input type=password>")
             self.wfile.write(b"<script>parent.postMessage('preview', '*')</script>")
             return
-        self.wfile.write(b'''<body><a id="setup" href="/mcp-setup" target="_blank">Setup</a><script>
+        self.wfile.write((Path(__file__).parent.parent / "window-scene.html").read_bytes())
+        if self.path.startswith("/?scene-window="):
+            return
+        self.wfile.write(b'''<a id="setup" href="/mcp-setup" target="_blank">Setup</a><script>
             let title = 'No authorization';
             if (location.hash === '#operator=' + 'a'.repeat(64)) {
                 document.cookie = 'fixture=local; SameSite=Strict; Path=/';

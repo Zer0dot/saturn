@@ -82,7 +82,12 @@ pub(super) fn entries_from_canonical(
         .collect();
     timed.append(&mut asks);
     // Coalesce only after Ask events and canonical rows share one chronology.
-    coalesce_activities(chronological(timed))
+    let mut entries = chronological(timed);
+    ScenePublication::fold_updates(entries.iter_mut().filter_map(|entry| match entry {
+        TranscriptEntry::Scene { scene, .. } => Some(scene),
+        _ => None,
+    }));
+    coalesce_activities(entries)
 }
 
 pub(super) fn append_live_entries(
@@ -189,6 +194,25 @@ mod timeline_projection_tests {
     use super::*;
     use crate::models::{AskedQuestion, AskedQuestionStatus, Asker, HistoryEntry};
     use crate::production::conversation::asks::project_ask;
+
+    #[test]
+    fn scene_timeline_uses_owner_not_display_id_and_matches_reordered_results() {
+        let scene = serde_json::json!({"scene_id":"431954bb-f8b8-41ef-86b6-c9f5039d2d6b", "title":"Sketch", "revision":1});
+        let rows: Vec<HistoryEntry> = serde_json::from_value(serde_json::json!([
+            {"role":"Assistant","created_at":1,"seq":1,"content":[{"Text":"Start"},{"ToolCall":{"call_id":"other","fn_name":"read_file"}},{"ToolCall":{"call_id":"first","fn_name":"publish_scene","fn_arguments":{"source":"program"}}}]},
+            {"role":"Tool","created_at":2,"seq":2,"content":[{"ToolResponse":{"call_id":"first","content":scene.to_string()}},{"ToolResponse":{"call_id":"other","content":scene}}]},
+            {"role":"Assistant","created_at":3,"seq":3,"content":[{"ToolCall":{"call_id":"second","fn_name":"publish_scene"}}]},
+            {"role":"Tool","created_at":4,"seq":4,"content":[{"ToolResponse":{"call_id":"second","content":{"scene_id":scene["scene_id"],"title":"Sketch","revision":2}}}]}
+        ])).unwrap();
+        for owner in ["a", "b"] {
+            let entries = entries_with_stream(&rows, vec![], owner, "Artist", "me", None);
+            assert!(
+                matches!(&entries[..], [TranscriptEntry::Assistant { .. }, TranscriptEntry::Activity(call), TranscriptEntry::Scene { agent_id, scene: card, .. }, TranscriptEntry::Activity(result), TranscriptEntry::Scene { scene: update, .. }]
+                if call.events.len() == 1 && result.events.len() == 1 && agent_id == owner && !card.reference && card.revision == 2 && update.reference)
+            );
+        }
+    }
+
     fn question(status: AskedQuestionStatus) -> AskedQuestion {
         AskedQuestion {
             skill_name: None,

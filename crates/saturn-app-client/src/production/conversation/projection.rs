@@ -415,9 +415,9 @@ pub(super) fn history_entries_named(
                         .collect(),
                 });
             }
-            tool_events(&mut output, &entry.content, &id, names);
+            tool_events(&mut output, &entry.content, &id, names, None);
         } else if role == "tool" {
-            tool_events(&mut output, &entry.content, &id, names);
+            tool_events(&mut output, &entry.content, &id, names, Some(agent));
             let ids = entry.tool_integration_ids();
             if !ids.is_empty() {
                 output.push(TranscriptEntry::IntegrationEmbeds {
@@ -482,6 +482,9 @@ fn compacted_events(
                 (key, name, status, payload)
             }
         };
+        if name == "publish_scene" && status == "Called" {
+            continue;
+        }
         activity(
             output,
             ActivityEvent {
@@ -514,6 +517,7 @@ fn tool_events(
     content: &Value,
     row: &str,
     names: &std::collections::HashMap<String, ToolIdentity>,
+    result_owner: Option<&str>,
 ) {
     let parts: Vec<&Value> = content
         .as_array()
@@ -558,6 +562,22 @@ fn tool_events(
                     .and_then(|id| names.get(id).map(|identity| identity.name.as_str()))
             })
             .unwrap_or("Tool");
+        if name == "publish_scene" {
+            if status == "Called" {
+                // The scene program is never tool-detail prose.
+                continue;
+            }
+            if let (Some(agent), "Completed", Some(scene)) =
+                (result_owner, status, ScenePublication::from_result(payload))
+            {
+                output.push(TranscriptEntry::Scene {
+                    id: format!("{row}-scene-{index}"),
+                    agent_id: agent.to_owned(),
+                    scene,
+                });
+                continue;
+            }
+        }
         let task = if status == "Called" {
             super::detail::task_description(
                 value.get("task_description").unwrap_or(&Value::Null),

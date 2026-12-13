@@ -145,7 +145,7 @@ pub fn RightDrawer() -> Element {
     rsx! {
         div {
             // z-20: above canvas overlay (z-10, minimap), below modals/spotlight (z-50+).
-            class: "absolute top-0 right-0 bottom-0 z-20 flex",
+            class: "agent-drawer absolute top-0 right-0 bottom-0 z-20 flex",
             // min(..vw) keeps the resize grip on-screen when the OS window
             // shrinks below the stored width (right-pinned drawer).
             style: "width: min({w}px, {max_vw}vw); transform: translateX({tx}); \

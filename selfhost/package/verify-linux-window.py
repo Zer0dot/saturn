@@ -42,6 +42,13 @@ class Canvas(BaseHTTPRequestHandler):
             <a download="example.txt" id="file">Blob</a>
             <a target="_blank" href="/mcp-setup">Setup</a>
             <script>
+            for (const event of ['drawn', 'redocked'])
+                addEventListener(event, () => fetch('/paint/' + event), true);
+            </script>''')
+        self.wfile.write(Path(__file__).with_name('window-scene.html').read_bytes())
+        if self.path.startswith('/?scene-window='):
+            return
+        self.wfile.write(b'''<script>
             if (!navigator.userAgent.includes('SaturnDesktop/1')) throw Error('Missing desktop marker');
             document.getElementById('file').href = URL.createObjectURL(new Blob(['example']));
             let page = 'unexpected';
@@ -93,6 +100,10 @@ def windows():
 
 def close(window, key='ctrl+w'):
     xdo('windowfocus', window, 'key', key)
+    wait_closed(window)
+
+
+def wait_closed(window):
     deadline = monotonic() + 10
     while window in xdo('search', '--onlyvisible', '--name', '.').splitlines():
         if monotonic() >= deadline:
@@ -152,6 +163,13 @@ def exercise(binary, port):
         xdo('windowfocus', first, 'key', 'alt+KP_Add')
         assert painted.get(timeout=10) == '/paint/key-+'
         close(second)
+        xdo('windowfocus', first, 'mousemove', '--window', first, '50', '360', 'click', '1')
+        assert painted.get(timeout=15) == '/paint/drawn'
+        scene, = windows() - {first}
+        xdo('windowfocus', scene, 'mousemove', '--window', scene, '50', '360', 'click', '1')
+        assert painted.get(timeout=15) == '/paint/redocked'
+        wait_closed(scene)
+        assert windows() == {first}
         # Observe only the test session's system browser handoff, not a real browser.
         rule = "type='method_call',interface='org.freedesktop.portal.OpenURI',member='OpenURI'"
         with subprocess.Popen(['dbus-monitor', '--session', rule], stdout=subprocess.PIPE, text=True) as monitor:

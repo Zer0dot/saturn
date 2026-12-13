@@ -1,6 +1,7 @@
 //! Pair each response at most once before folding adjacent tools for display.
 use std::collections::HashMap;
 
+use saturn_app_client::surfaces::conversation::ScenePublication;
 use serde_json::Value;
 
 use super::{
@@ -85,6 +86,13 @@ pub(super) fn append_tools(
                 .unwrap_or_else(|| format!("ts{ts}-{index}-{idx}"));
             let name =
                 tool_name_from_fields(call, CALL_NAME_FIELDS).unwrap_or_else(|| "tool".into());
+            if name == "publish_scene" {
+                // Do not put the scene source into expandable call details.
+                if let Some((row, response)) = result.zip(response) {
+                    append_result(items, row, response, &id, name, graph);
+                }
+                continue;
+            }
             let content = wrap_single_part("ToolCall", call);
             items.push(DisplayItem::ToolUse {
                 key: format!("tool-{id}-{ts}"),
@@ -118,18 +126,40 @@ pub(super) fn append_tools(
         let name = tool_name_from_fields(part, RESPONSE_NAME_FIELDS)
             .filter(|n| *n != id)
             .unwrap_or_else(|| "tool".into());
-        items.push(DisplayItem::ToolUse {
-            key: format!("tool-{id}-{ts}"),
-            comm: comm_label(&name, None, graph),
-            tool_name: name,
-            call_entry: None,
-            result_entry: Some(Box::new(with_content(
-                result,
-                wrap_single_part("ToolResponse", part),
-            ))),
-        });
+        append_result(items, result, part, &id, name, graph);
     }
     append_integration_embeds(items, result);
+}
+
+fn append_result(
+    items: &mut Vec<DisplayItem>,
+    result: &HistoryEntry,
+    part: &Value,
+    id: &str,
+    name: String,
+    graph: &GraphState,
+) {
+    let ts = result.created_at as i64;
+    if name == "publish_scene" {
+        if let Some(scene) = part.get("content").and_then(ScenePublication::from_result) {
+            items.push(DisplayItem::Scene {
+                id: format!("scene-{id}-{ts}"),
+                timestamp: ts,
+                scene,
+            });
+            return;
+        }
+    }
+    items.push(DisplayItem::ToolUse {
+        key: format!("tool-{id}-{ts}"),
+        comm: comm_label(&name, None, graph),
+        tool_name: name,
+        call_entry: None,
+        result_entry: Some(Box::new(with_content(
+            result,
+            wrap_single_part("ToolResponse", part),
+        ))),
+    });
 }
 
 /// Non-empty text/reasoning parts from a mixed Assistant content array, for

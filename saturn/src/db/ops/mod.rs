@@ -29,6 +29,7 @@ mod mcp_oauth;
 mod messages;
 mod provider_keys;
 mod rtk;
+mod scenes;
 mod scout_receipts;
 #[cfg(feature = "hosted")]
 mod sessions;
@@ -58,6 +59,7 @@ pub use mcp_oauth::*;
 pub use messages::*;
 pub use provider_keys::*;
 pub use rtk::*;
+pub(crate) use scenes::*;
 pub use scout_receipts::*;
 #[cfg(feature = "hosted")]
 pub use sessions::*;

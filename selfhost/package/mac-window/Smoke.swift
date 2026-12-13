@@ -133,6 +133,11 @@ func exerciseWindows(_ app: Saturn) {
         await waitForMenu("t", "w")
         key("n", .command, in: first)
         precondition(app.windows.count == 1)
+        let clickScene = "document.getElementById('scene').click()"
+        view.evaluateJavaScript(clickScene, completionHandler: nil)
+        let scene = await ready(2, "Scene drawn")
+        (scene.contentView as! WKWebView).evaluateJavaScript(clickScene, completionHandler: nil)
+        _ = await ready(1, "Redocked")
         first.orderOut(nil)
         let child = Process()
         let input = Pipe(), output = Pipe()
@@ -153,7 +158,7 @@ func exerciseWindows(_ app: Saturn) {
         }
         precondition(child.terminationStatus == 0)
         precondition(output.fileHandleForReading.readDataToEndOfFile() == Data("READY\n".utf8))
-        let reactivated = await ready(1, "Authorized")
+        let reactivated = await ready(1, "Redocked")
         precondition(reactivated === first && first.isVisible)
         key("w", .command, in: reactivated)
         precondition(app.windows.isEmpty)

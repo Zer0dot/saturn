@@ -28,6 +28,7 @@ mod path_prefix;
 mod priority_reservations;
 
 mod rtk;
+mod scenes;
 mod scout_intervals;
 mod stored_transcript;
 mod work;

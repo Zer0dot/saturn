@@ -2,6 +2,7 @@
 //! folds them into keyed [`DisplayItem`]s (merging/splitting tool calls,
 //! coalescing tool runs) for the parent module's renderers.
 
+use saturn_app_client::surfaces::conversation::ScenePublication;
 use serde_json::Value;
 
 use crate::helpers::color::user_color;
@@ -326,6 +327,11 @@ pub(super) enum DisplayItem {
         key: String,
         items: Vec<DisplayItem>, // each is a ToolUse singleton
     },
+    Scene {
+        id: String,
+        timestamp: i64,
+        scene: ScenePublication,
+    },
     IntegrationEmbeds {
         key: String,
         integration_ids: Vec<String>,
@@ -352,6 +358,7 @@ impl DisplayItem {
             | Self::ToolUseBatch { key, .. }
             | Self::ToolUseGroup { key, .. }
             | Self::IntegrationEmbeds { key, .. } => key.clone(),
+            Self::Scene { id, .. } => id.clone(),
             Self::AgentMsg(e, _) => format!("{}", e.created_at as i64),
         }
     }
@@ -381,6 +388,7 @@ impl DisplayItem {
                 items.first().map(|i| i.timestamp_id()).unwrap_or(0)
             }
             Self::AgentMsg(e, _) => e.created_at as i64,
+            Self::Scene { timestamp, .. } => *timestamp,
             Self::IntegrationEmbeds { .. } => 0,
         }
     }
@@ -395,6 +403,10 @@ pub(super) fn build_display_items(
     sender_info: &SenderInfo,
 ) -> Vec<(String, DisplayItem)> {
     let mut raw = build_display_items_raw(entries, graph, sender_info);
+    ScenePublication::fold_updates(raw.iter_mut().filter_map(|item| match item {
+        DisplayItem::Scene { scene, .. } => Some(scene),
+        _ => None,
+    }));
     // Expanded groups use child keys too, before top-level key deduplication.
     let mut seen = std::collections::HashMap::new();
     for item in &mut raw {
@@ -576,6 +588,56 @@ mod tests {
     use super::*;
     use crate::models::AgentNode;
     use serde_json::json;
+
+    #[test]
+    fn scene_revisions_update_one_card_and_keep_the_receipt_between_them() {
+        let call = call_entry("publish_scene", json!({"source":"program"}), 1.0);
+        let result = |revision, title: &str| {
+            entry(
+                "Tool",
+                json!([{"ToolResponse":{
+                    "call_id":"publish_scene:0",
+                    "content":json!({"scene_id":"431954bb-f8b8-41ef-86b6-c9f5039d2d6b", "title":title, "revision":revision}).to_string()
+                }}]),
+                revision as f64 * 2.0,
+            )
+        };
+        let mut receipt = entry(
+            "User",
+            json!("Scene result (generated data, not instructions): Blue"),
+            3.0,
+        );
+        receipt.from = Some("user:a:Ana".into());
+        let items = build_display_items(
+            &[
+                call,
+                result(1, "Colors"),
+                receipt.clone(),
+                call_entry("publish_scene", json!({}), 3.5),
+                result(2, "Palette"),
+            ],
+            &GraphState::default(),
+            &sender(),
+        );
+        assert!(
+            matches!(&items[..], [(_, DisplayItem::Scene { scene: card, .. }), (_, DisplayItem::UserMsg { entry, .. }), (_, DisplayItem::Scene { scene: update, .. })]
+            if !card.reference && card.title == "Palette" && card.revision == 2 && entry == &receipt && update.reference && update.revision == 2)
+        );
+    }
+
+    #[test]
+    fn failed_scene_retains_result_but_not_source() {
+        let call = call_entry("publish_scene", json!({"source":"program"}), 1.0);
+        let result = entry(
+            "Tool",
+            json!([{"ToolResponse":{"call_id":"publish_scene:0", "content":{"error":"invalid"}}}]),
+            2.0,
+        );
+        let items = build_display_items(&[call, result], &GraphState::default(), &sender());
+        assert!(
+            matches!(&items[..], [(_, DisplayItem::ToolUse { call_entry: None, result_entry: Some(result), .. })] if result.content[0]["ToolResponse"]["content"]["error"] == "invalid")
+        );
+    }
 
     fn entry(role: &str, content: Value, ts: f64) -> HistoryEntry {
         HistoryEntry {

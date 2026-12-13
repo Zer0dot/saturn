@@ -652,6 +652,13 @@ pub fn HistoryView(agent_id: String) -> Element {
 
     // Merges consecutive ToolCall + ToolResponse pairs into display items.
     let display_items = display_items.read();
+    // Navigation resets initial_loaded synchronously, before the projection
+    // memo refreshes. Never mount the last agent's rows under the new id.
+    let display_items = if initial_loaded() {
+        display_items.as_slice()
+    } else {
+        &[]
+    };
 
     // Resolve the same name+color the finalized self-sent entry will use.
     let (optimistic_name, optimistic_color) = optimistic_sender(&sender_info);

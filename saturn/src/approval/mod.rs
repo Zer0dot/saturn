@@ -632,6 +632,7 @@ async fn authored(pool: &SqlitePool, agent_id: &str, answers: i64) -> Authority 
          FROM messages m LEFT JOIN callbacks c ON c.id = m.callback_id \
          WHERE m.rowid IN (SELECT rowid FROM (SELECT rowid FROM messages \
            WHERE to_agent = ?1 AND sender_kind = 'user' \
+           AND messages.id NOT IN (SELECT message_id FROM scene_actions) \
            ORDER BY created_at DESC, rowid DESC LIMIT ?2) \
          UNION SELECT rowid FROM (SELECT a.rowid FROM messages a \
            JOIN callbacks k ON k.id = a.callback_id \
@@ -2395,6 +2396,7 @@ async fn user_spoke_since_floor(pool: &SqlitePool, agent_id: &str, block_at: f64
     let sql = format!(
         "SELECT EXISTS(SELECT 1 FROM messages m LEFT JOIN callbacks c ON c.id = m.callback_id \
          WHERE m.to_agent = ?1 AND m.sender_kind = 'user' \
+         AND m.id NOT IN (SELECT message_id FROM scene_actions) \
          AND (m.msg_type != 'callback_response' \
            OR (c.sender_kind = 'agent' AND c.sender_id = m.to_agent)) \
          AND m.created_at > (SELECT MAX(d.created_at) FROM approval_decisions d \

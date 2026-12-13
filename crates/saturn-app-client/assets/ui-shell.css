@@ -136,6 +136,7 @@
 .saturn-ui .ui-shell-header-avatar-edit:focus-visible { outline: 2px solid var(--ui-focus); outline-offset: 1px; }
 .saturn-ui .ui-shell-header-avatar-edit:disabled { cursor: default; opacity: 0; }
 
+.saturn-ui .scene-switch { display: none; }
 .saturn-ui .ui-shell-header-button { padding: 7px 8px; border-radius: 6px; white-space: nowrap; pointer-events: auto; }
 .saturn-ui .ui-shell-info { width: 28px; height: 28px; min-width: 28px; display: grid; place-items: center; padding: 0; border: 0; border-radius: 5px; background: transparent; color: #aaa59d; font-size: 17px; cursor: pointer; opacity: calc(1 - var(--ui-shell-drawer-progress)); pointer-events: auto; }
 .saturn-ui .ui-shell-info:hover { background: #22211f; color: #eee9e0; }

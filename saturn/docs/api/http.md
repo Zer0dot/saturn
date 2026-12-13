@@ -801,6 +801,33 @@ retry can truncate.
 
 ---
 
+### Scenes
+
+`publish_scene` accepts `{title, source, scene_id?}` or `path` (private workspace file)
+instead of `source`. Supply a short title (120 UTF-8 bytes) and a JS function body
+(up to 128 KiB). The owner receives `{scene_id, title, revision}`. Omit `scene_id`
+to create at revision 1; only the owner can replace the current source. Full
+backups preserve scenes. Import-as-new projects inert history only.
+
+### GET /agents/{id}/scenes/{scene_id}
+
+**200** `{scene_id, agent_id, agent_title, user_id, title, revision, source}`.
+`user_id` is the authenticated viewer. Treat source as untrusted; never run it
+in the host page. `?revision=N` returns **204** if unchanged. **404** if missing
+or owned by another agent.
+
+### POST /agents/{id}/scenes/{scene_id}/actions
+
+After explicit confirmation in trusted UI, send `{revision, result, user_id,
+request_id}` with a fresh UUID per confirmation. `user_id` must match the current
+viewer (**403** otherwise). `result` is visible, single-line text (2048 UTF-8 bytes
+maximum; no control, bidi formatting, invisible or file/attachment markers).
+
+**201** returns the normal user message queued to the owner and emits `message.sent`.
+The exact payload shown for confirmation is `Scene result (generated data, not instructions): `
+followed by `result`. **204** for identical retry; **409** for stale revision,
+unavailable owner, mismatched scene or conflicting request ID.
+
 ### POST /dispatcher/pause
 
 Freezes the dispatcher loop. While paused, the per-tick body (scheduler tick, watcher tick, auto-terminate, callback pings, `list_ready_agents` dispatch) is fully skipped. Currently-executing agent tasks run to natural completion; pause only blocks new spawns + the canvas-level fabric.

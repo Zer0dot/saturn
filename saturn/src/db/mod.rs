@@ -33,7 +33,7 @@ pub async fn create_pool(config: &DatabaseConfig) -> Result<SqlitePool, sqlx::Er
 
 /// Highest canvas migration id this binary supports. The SQL and data
 /// migrations in [`run_migrations`] must match this ceiling.
-pub const LATEST_MIGRATION_ID: i64 = 41;
+pub const LATEST_MIGRATION_ID: i64 = 42;
 
 #[derive(Debug, thiserror::Error)]
 pub enum MigrationError {
@@ -426,6 +426,7 @@ pub(crate) async fn run_migrations_through(
             41,
             include_str!("../../migrations/041_communication_reply_events.sql"),
         ),
+        (42, include_str!("../../migrations/042_scenes.sql")),
     ];
 
     for (id, schema) in migrations {

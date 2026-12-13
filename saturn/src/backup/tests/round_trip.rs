@@ -15,6 +15,14 @@ async fn assert_runtime_round_trip(has_obsolete_login_table: bool) {
     let db = tmp.path().join("saturn.db");
     let db_str = db.to_str().unwrap();
     let pool = seed_runtime_db(db_str).await;
+    let agent: String = sqlx::query_scalar("SELECT id FROM agents")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let (scene_id, _) = crate::db::publish_scene(&pool, &agent, None, "Clock", "tick()")
+        .await
+        .unwrap()
+        .unwrap();
     if has_obsolete_login_table {
         seed_obsolete_github_login(&pool).await;
     } else {
@@ -53,6 +61,11 @@ async fn assert_runtime_round_trip(has_obsolete_login_table: bool) {
         .await
         .unwrap();
     assert_eq!(agents, 1);
+    let scene = crate::db::scene(&reopened, &agent, &scene_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(scene.source, "tick()");
     if has_obsolete_login_table {
         let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM main.github_connection")
             .fetch_one(&reopened)

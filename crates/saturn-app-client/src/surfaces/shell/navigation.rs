@@ -445,6 +445,13 @@ pub fn ShellHeader(
     rsx! {
         header { class: "ui-shell-header",
             div { class: "ui-shell-header-identity",
+                button { class: "ui-shell-header-button scene-switch", r#type: "button",
+                    aria_label: "Find agent", title: "Find agent", onclick: move |_| on_intent.call(ShellIntent::ToggleLauncher),
+                    svg { view_box:"0 0 20 20", width:"18", height:"18", fill:"none", stroke:"currentColor", stroke_width:"1.6",
+                        circle { cx:"8.5", cy:"8.5", r:"5.5" }
+                        path { d:"m13 13 4 4" }
+                    }
+                }
                 div { class: "ui-shell-header-avatar", role: "group", aria_label: format!("{} avatar", model.agent.name), title: model.agent.name.clone(),
                     AgentAvatar { agent: model.agent.clone() }
                     if capabilities.avatar {

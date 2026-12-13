@@ -71,7 +71,7 @@ pub(crate) async fn resolve_body(
     }
 }
 
-async fn read_body_file(
+pub(super) async fn read_body_file(
     path: &str,
     workspace_dir: Option<&Path>,
     shared_dir: Option<&Path>,

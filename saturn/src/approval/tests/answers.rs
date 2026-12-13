@@ -434,3 +434,31 @@ async fn fork_authority_comes_from_the_asker_not_the_target() {
     ctx.agent_id = &user_fork;
     assert_eq!(authority_messages(&ctx).await.messages, ["user asks Z"]);
 }
+
+#[tokio::test]
+async fn generated_scene_data_is_neither_user_authority_nor_retry_approval() {
+    let (env, id) = asker().await;
+    let pool = &env.pool;
+    sqlx::query("INSERT INTO approval_decisions (id,agent_id,tool,summary,decision,reason,source,created_at) VALUES ('block',?,'bash','','block','','classifier',0)")
+        .bind(&id).execute(pool).await.unwrap();
+    let (scene, revision) = crate::db::publish_scene(pool, &id, None, "Game", "play()")
+        .await
+        .unwrap()
+        .unwrap();
+    let generated =
+        crate::db::send_scene_result(pool, &id, &scene, revision, "u", "req", "approved")
+            .await
+            .unwrap();
+    assert!(matches!(generated, crate::db::SceneAction::Delivered(_)));
+    assert!(user_authored(pool, &id).await.messages.is_empty());
+    assert!(!user_spoke_since_floor(pool, &id, 0.9).await);
+    say(
+        pool,
+        crate::db::MessageSender::User("u".into()),
+        &id,
+        "approved",
+    )
+    .await;
+    assert_eq!(user_authored(pool, &id).await.messages, ["approved"]);
+    assert!(user_spoke_since_floor(pool, &id, 0.9).await);
+}

@@ -13,6 +13,7 @@ fn coordination_tools_pass_without_judgment() {
     for tool in [
         "send_message",
         "ask_user",
+        "publish_scene",
         "search_agents",
         "read_skill",
         "list_watchers",

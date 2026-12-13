@@ -121,6 +121,11 @@ pub enum TranscriptEntry {
         attachments: Vec<AttachmentDisplay>,
     },
     Activity(ActivityBlock),
+    Scene {
+        id: String,
+        agent_id: String,
+        scene: super::ScenePublication,
+    },
     IntegrationEmbeds {
         id: String,
         integration_ids: Vec<String>,
@@ -139,6 +144,7 @@ impl TranscriptEntry {
         match self {
             Self::Human(message) | Self::LocalHuman { message, .. } => &message.id,
             Self::Assistant { id, .. }
+            | Self::Scene { id, .. }
             | Self::IntegrationEmbeds { id, .. }
             | Self::FailedSend { id, .. } => id,
             Self::Activity(block) => &block.id,

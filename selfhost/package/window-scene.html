@@ -1,0 +1,48 @@
+<a id="scene">Scene</a>
+<script>
+(() => {
+    const button = document.getElementById('scene');
+    const target = '/?scene-window=566cc5d0-e1a2-4ee1-8993-23236ddcbbe1';
+    if (!location.search) {
+        let popup;
+        button.onclick = () => popup = open(target, '_blank', 'popup,width=1050,height=780');
+        addEventListener('message', e => {
+            if (e.origin !== location.origin || e.source !== popup) return;
+            if (e.data === 'drawn') popup.postMessage('ack', location.origin);
+            if (e.data === 'redock') {
+                document.title = 'Redocked';
+                button.dispatchEvent(new Event('redocked'));
+            }
+        });
+        return;
+    }
+    if (location.pathname + location.search !== target || !document.cookie.includes('fixture=local')) return;
+    const frame = document.createElement('iframe');
+    frame.sandbox = 'allow-scripts';
+    frame.srcdoc = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; worker-src blob:; base-uri 'none'; form-action 'none'">
+        <canvas width="1" height="1"></canvas><script>
+        const worker = new Worker(URL.createObjectURL(new Blob([\`
+            onmessage = e => {
+                const ctx = e.data.getContext('2d');
+                ctx.fillRect(0,0,1,1);
+                postMessage(ctx.getImageData(0,0,1,1).data[3]);
+            }\`], {type:'text/javascript'})));
+        worker.onmessage = e => parent.postMessage(e.data, '*');
+        const canvas = document.querySelector('canvas').transferControlToOffscreen();
+        worker.postMessage(canvas, [canvas]);
+        <\/script>`;
+    addEventListener('message', e => {
+        if (e.source === frame.contentWindow && e.origin === 'null' && e.data === 255)
+            opener.postMessage('drawn', location.origin);
+        if (e.source === opener && e.origin === location.origin && e.data === 'ack') {
+            button.onclick = () => {
+                opener.postMessage('redock', location.origin);
+                close();
+            };
+            document.title = 'Scene drawn';
+            button.dispatchEvent(new Event('drawn'));
+        }
+    });
+    document.body.append(frame);
+})();
+</script>

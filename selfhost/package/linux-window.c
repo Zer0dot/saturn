@@ -109,6 +109,8 @@ static gboolean attachment(WebKitURIResponse *resource) {
            disposition && !g_ascii_strcasecmp(disposition, "attachment");
 }
 
+static gboolean canvas_page(const char *uri);
+
 static gboolean decide(WebKitWebView *view, WebKitPolicyDecision *decision,
                        WebKitPolicyDecisionType type, gpointer data) {
     (void)data;
@@ -140,6 +142,10 @@ static gboolean decide(WebKitWebView *view, WebKitPolicyDecision *decision,
         if (github) {
             if (type != WEBKIT_POLICY_DECISION_TYPE_NEW_WINDOW_ACTION && github_route(uri))
                 return FALSE;
+        } else if (ready && type == WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION &&
+                   !strcmp(uri, "about:srcdoc") && canvas_page(webkit_web_view_get_uri(view))) {
+            // WebKitGTK asks for iframe srcdoc as a navigation, not a response.
+            return FALSE;
         } else if (ready && g_str_has_prefix(uri, root) && !strcmp(uri + strlen(root), "mcp-setup")) {
             const char *source = webkit_web_view_get_uri(view);
             if (source && g_str_has_prefix(source, root) && webkit_navigation_action_is_user_gesture(action)) {

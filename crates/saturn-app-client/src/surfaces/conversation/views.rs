@@ -201,7 +201,7 @@ pub fn Conversation(
                     p { class: "cv-empty", "Start a conversation" }
                 }
                 for (index, entry) in display.entries.iter().enumerate() {
-                    div { key: "{entry.id()}", class: if matches!(entry, TranscriptEntry::Human(_) | TranscriptEntry::LocalHuman { .. } | TranscriptEntry::Assistant { .. }) { "cv-entry cv-message-entry" } else if matches!(entry, TranscriptEntry::Ask(_)) { "cv-entry cv-ask-entry" } else if matches!(entry, TranscriptEntry::IntegrationEmbeds { .. }) { "cv-entry chat-integration-entry" } else { "cv-entry" }, "data-entry-id": entry.id(),
+                    div { key: "{entry.id()}", class: if matches!(entry, TranscriptEntry::Human(_) | TranscriptEntry::LocalHuman { .. } | TranscriptEntry::Assistant { .. }) { "cv-entry cv-message-entry" } else if matches!(entry, TranscriptEntry::Ask(_)) { "cv-entry cv-ask-entry" } else if matches!(entry, TranscriptEntry::Scene { .. }) { "cv-entry chat-scene-entry" } else if matches!(entry, TranscriptEntry::IntegrationEmbeds { .. }) { "cv-entry chat-integration-entry" } else { "cv-entry" }, "data-entry-id": entry.id(),
                         if index == request_tail {
                             WorkingStatus { working: display.working, compacting: display.compacting }
                         }
@@ -235,6 +235,7 @@ pub fn Conversation(
                             },
                             TranscriptEntry::Ask(ask) => rsx! { InlineAsk { display: ask.clone(), conversation_id: display.id.clone(), on_intent, on_copy, copy_feedback: copy_feedback.clone() } },
                             TranscriptEntry::Activity(block) => rsx! { ActivityView { block: block.clone(), on_intent: Some(on_intent) } },
+                            TranscriptEntry::Scene { agent_id, scene, .. } => rsx! { SceneRow { agent_id: agent_id.clone(), scene: scene.clone() } },
                             TranscriptEntry::IntegrationEmbeds { integration_ids, .. } => integration_embeds.map(|render| render.call(integration_ids.clone())).unwrap_or_else(|| rsx! {}),
                             TranscriptEntry::Request(request) => rsx! { RequestView { request: request.clone(), on_intent } },
                             TranscriptEntry::FailedSend { id, text, error } => {

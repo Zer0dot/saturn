@@ -10,10 +10,10 @@ use super::{
     defer_callback_reminders, delete_http_integration, delete_schedule, delete_skill,
     delete_watcher, detach_skill, edit_file, fork_skill, get_timezone, install_common_integration,
     list_common_integrations, list_http_integrations, list_pending_callbacks, list_schedules,
-    list_watchers, publish_app, read_file, read_skill, read_upload, request_github_repo,
-    request_private_host, search_agents, search_integrations, send_message, show_integrations,
-    spawn_agent, uninstall_common_integration, update_http_integration, update_schedule,
-    update_skill, update_watcher, use_skill, web_search, workstream, write_file,
+    list_watchers, publish_app, publish_scene, read_file, read_skill, read_upload,
+    request_github_repo, request_private_host, search_agents, search_integrations, send_message,
+    show_integrations, spawn_agent, uninstall_common_integration, update_http_integration,
+    update_schedule, update_skill, update_watcher, use_skill, web_search, workstream, write_file,
 };
 
 /// Get all tool definitions for the LLM.
@@ -41,6 +41,7 @@ pub fn get_tool_definitions() -> Vec<Tool> {
         workstream::invite_tool(),
         bash::tool(),
         publish_app::tool(),
+        publish_scene::tool(),
         super::processes::tool(),
         read_file::tool(),
         read_upload::tool(),
@@ -108,6 +109,7 @@ pub fn builtin_tool_names() -> &'static [&'static str] {
         "shell_list",
         "processes",
         "publish_app",
+        "publish_scene",
         "read_file",
         "read_upload",
         "edit_file",
@@ -163,6 +165,7 @@ pub fn is_ephemeral_disabled(name: &str) -> bool {
         || matches!(
             name,
             "publish_app"
+            | "publish_scene"
             | "write_file"
             | "edit_file"
             | "ask_user"
@@ -247,6 +250,7 @@ mod tests {
         for name in [
             "write_file",
             "publish_app",
+            "publish_scene",
             "edit_file",
             "ask_user",
             // A fork's own ask is settled by the executor, not chased by it.
