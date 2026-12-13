@@ -211,7 +211,7 @@ fn App() -> Element {
         helpers::storage::set_json(&settings::drafts_key(), &DraftSettings { chat, ask });
     });
 
-    // The opt-in root uses these same providers/bootstrap, never a second App.
+    // The production root uses these same providers/bootstrap, never a second App.
     #[cfg(feature = "ui-production")]
     let production_ui_on = use_hook(production::requested) && production::ADAPTERS_READY;
     #[cfg(not(feature = "ui-production"))]

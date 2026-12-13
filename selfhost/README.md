@@ -92,20 +92,18 @@ exact fix for anything missing. Escape hatches: `SATURN_MKFS_EXT4` /
 
 Published tenant images built from the production-UI integration include both
 interfaces; no custom build flags are needed for a normal self-hosted release.
-The current/legacy UI remains the default at the URL printed by `saturn up`.
-Append `?ui-production=1` to open the new UI; remove that parameter and reload
-to return to the current UI. If the URL already has a query, append
-`&ui-production=1` instead. Both interfaces use the same backend and data, not
-separate sandboxes. The new UI initially exposes only its supported actions;
-use the current UI for features not yet mapped there.
+Native desktop windows open the new UI by default. For legacy actions, run
+`saturn up --browser` (or `./dev.sh --browser` in development). Browsers
+keep the legacy default; append `?ui-production=1` to open the new UI or
+`&ui-production=1` if the URL already has a query. Remove the parameter and
+reload to return to the legacy UI in the browser. Both interfaces use the
+same backend and data.
 
 Merging source does not change an already-published or locally cached image.
 After a release containing this change is published, existing installations
 can fetch it with `saturn down` and `saturn update` (respect any custom image
 pin). On Linux, if your installation still uses `data.img`, follow the one-time
 migration below before `saturn up`, even if you only use the Default canvas.
-
-This does not change the default UI or opt users into the new interface.
 
 ### One-time Linux data migration and canvas recovery
 

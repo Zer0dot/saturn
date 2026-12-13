@@ -1,4 +1,4 @@
-//! Opt-in binary adapters within the EXISTING authenticated App/context tree.
+//! Production binary adapters within the EXISTING authenticated App/context tree.
 //! Main mounts this tree only after all adapters replace the scaffold.
 mod configuration;
 mod contract;
@@ -9,8 +9,7 @@ mod rail;
 mod shortcuts;
 mod work;
 
-// Every real adapter is integrated. Still opt-in behind compile feature and
-// explicit query; legacy remains default and no rollout is implied.
+// Browsers opt in by query. Native desktop windows default to this shell.
 pub(crate) const ADAPTERS_READY: bool = true;
 
 use dioxus::prelude::*;
@@ -20,7 +19,7 @@ use saturn_app_client::surfaces::shell::{
 };
 use saturn_app_client::ui::UiTheme;
 
-/// Explicit opt-in, never a replacement for auth or a separate App bootstrap.
+/// The desktop marker only selects presentation, never authentication.
 pub(crate) fn requested() -> bool {
     #[cfg(target_arch = "wasm32")]
     {
@@ -30,18 +29,17 @@ pub(crate) fn requested() -> bool {
         let Ok(search) = window.location().search() else {
             return false;
         };
-        query_requested(&search)
+        shell_requested(&search, crate::bindings::platform().0)
     }
     #[cfg(not(target_arch = "wasm32"))]
     false
 }
 
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-fn query_requested(search: &str) -> bool {
-    search
-        .trim_start_matches('?')
-        .split('&')
-        .any(|p| p == "ui-production=1")
+fn shell_requested(search: &str, desktop: bool) -> bool {
+    let mut params = search.trim_start_matches('?').split('&');
+    params.clone().any(|p| p == "ui-production=1")
+        || (desktop && !params.any(|p| p == "ui-production=0"))
 }
 
 #[component]
@@ -435,7 +433,7 @@ fn resumes_held_pick(intent: &ShellIntent, held: Option<&str>) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{held_pick, query_requested, resumes_held_pick, ShellIntent};
+    use super::{held_pick, resumes_held_pick, shell_requested, ShellIntent};
 
     #[test]
     fn named_create_requires_the_live_open_matching_query() {
@@ -468,7 +466,14 @@ mod tests {
         assert!(!resumes_held_pick(&ShellIntent::NewChat, Some("juniper")));
     }
     #[test]
-    fn production_is_explicit_query_opt_in_not_default_or_fixture_route() {
+    fn desktop_defaults_to_production_even_after_navigation() {
+        assert!(shell_requested("", true));
+        assert!(shell_requested("?other=1", true));
+        assert!(!shell_requested("?ui-production=0", true));
+    }
+
+    #[test]
+    fn browser_requires_explicit_query_opt_in() {
         for value in [
             "",
             "?ui-gallery=1",
@@ -476,10 +481,10 @@ mod tests {
             "?not-ui-production=1",
             "?ui-production=11",
         ] {
-            assert!(!query_requested(value), "{value}");
+            assert!(!shell_requested(value, false), "{value}");
         }
-        assert!(query_requested("?ui-production=1"));
-        assert!(query_requested("?other=1&ui-production=1"));
+        assert!(shell_requested("?ui-production=1", false));
+        assert!(shell_requested("?other=1&ui-production=1", false));
     }
 }
 

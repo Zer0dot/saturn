@@ -4,6 +4,8 @@ on:
   pull_request:
     paths:
       - '.github/workflows/selfhost-windows.yml'
+      - dev.sh
+      - selfhost/flake.nix
       - 'selfhost/package/mac-window/**'
       - 'selfhost/package/linux-*'
       - 'selfhost/package/verify-linux-window.py'
@@ -32,6 +34,11 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 2
           persist-credentials: false
+      - name: Stage the development app
+        run: |
+          SATURN_NATIVE_BUNDLE="$RUNNER_TEMP" bash dev.sh --help
+          test -x target/debug/dev-desktop/bin/saturn
+          codesign --verify --strict target/debug/dev-desktop/libexec/Saturn.app
       - run: bash selfhost/package/mac-window/smoke.sh
 
   linux:

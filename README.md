@@ -13,6 +13,10 @@ choose one launcher mode:
   `wasm32-unknown-unknown` target, Dioxus CLI (`dx`) and Caddy first. Agents
   run as your OS user with access to your files. If you already have a VM data
   image, use `./dev.sh --native` to start a separate native canvas.
+  Desktop windows open the new UI by default. NixOS builds the helper with
+  the pinned selfhost flake. Elsewhere use the WebKitGTK 4.1 development
+  package on Linux or Xcode on Apple silicon. Pass `--browser` or `--no-open`
+  to skip the window build.
 - **VM:** `./dev.sh --vm` boots the packaged guest, not local source. Install
   `saturn-selfhost` or set `SATURN_VM_LAUNCHER` to its path. On Linux, add
   `--mount "$PWD":/data/workspace/project` to share this checkout.

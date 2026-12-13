@@ -9,7 +9,7 @@ use dioxus::prelude::*;
 use std::rc::Rc;
 use wasm_bindgen::JsCast;
 
-fn platform() -> (bool, bool) {
+pub(crate) fn platform() -> (bool, bool) {
     #[cfg(target_arch = "wasm32")]
     if let Some(ua) = web_sys::window().and_then(|w| w.navigator().user_agent().ok()) {
         let desktop = ua

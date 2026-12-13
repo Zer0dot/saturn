@@ -101,7 +101,11 @@ pub fn ShellNavigation(
                         for request in navigation.needs_you.iter().filter(|request| request.pending_requests > 0) {
                             button { key: "{request.agent_id}", class: "ui-shell-request-row", title: "{request.agent_name} · {request.pending_requests} requests",
                                 onclick: { let agent_id = request.agent_id.clone(); let request_id = request.oldest_request_id.clone(); move |_| on_intent.call(ShellIntent::OpenRequest { agent_id: agent_id.clone(), request_id: request_id.clone() }) },
-                                span { class: "ui-shell-avatar", aria_hidden: "true", span { class: "ui-shell-avatar-glyph", "{request.agent_name.chars().next().unwrap_or('?')}" } }
+                                if let Some(agent) = navigation.agents.iter().find(|agent| agent.id == request.agent_id) {
+                                    AgentAvatar { agent: agent.clone() }
+                                } else {
+                                    span { class: "ui-shell-avatar", aria_hidden: "true", span { class: "ui-shell-avatar-glyph", "{request.agent_name.chars().next().unwrap_or('?')}" } }
+                                }
                                 span { class: "ui-shell-label ui-shell-request-text",
                                     names::AgentName { id: format!("{id}-request-name-{}", request.agent_id), name: request.agent_name.clone() }
                                     names::AgentName { id: format!("{id}-request-detail-{}", request.agent_id), name: request.safe_preview.clone(), detail: true }

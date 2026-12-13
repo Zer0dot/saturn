@@ -319,7 +319,7 @@
 /* Keep row positions while the scrollports admit the orbit's side overhang. */
 .saturn-ui :is(.ui-shell-sidebar-scroll-frame,.ui-shell-favorites-scroll-frame,.ui-shell-branch-body) { margin-inline: calc(-1 * var(--ui-shell-orbit-bleed)); }
 .saturn-ui :is(.ui-shell-sidebar-scroll,.ui-shell-favorites-list,.ui-shell-branch-inner) { padding-inline: var(--ui-shell-orbit-bleed); }
-.saturn-ui .ui-shell-sidebar :is(.ui-shell-agent-row,.ui-shell-favorite-row):has(> .ui-shell-avatar-working) { overflow: visible; }
+.saturn-ui .ui-shell-sidebar :is(.ui-shell-agent-row,.ui-shell-request-row,.ui-shell-favorite-row):has(> .ui-shell-avatar-working) { overflow: visible; }
 
 /* Scroll-edge treatment shared by the rail, favorites and spawned lists. */
 .saturn-ui .ui-shell-scroll-boundary { position: relative; min-height: 0; }

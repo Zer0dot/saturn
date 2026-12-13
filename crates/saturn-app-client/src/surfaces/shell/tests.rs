@@ -283,6 +283,47 @@ fn section_heading<'a>(html: &'a str, class: &str) -> &'a str {
 }
 
 #[test]
+fn needs_you_resolves_avatars_by_id_even_with_duplicate_names() {
+    let html = render(|| {
+        let needs_you = ["atlas", "unknown", "other"]
+            .into_iter()
+            .map(|id| NeedsYouRow {
+                agent_id: id.into(),
+                agent_name: "Atlas".into(),
+                pending_requests: 1,
+                oldest_request_id: format!("request-{id}"),
+                safe_preview: "Choose a layout".into(),
+            })
+            .collect();
+        let agents = vec![
+            AgentRow {
+                id: "other".into(),
+                ..agent()
+            },
+            AgentRow {
+                favorite: true,
+                avatar_src: Some("/api/v1/files/frog.png".into()),
+                ..agent()
+            },
+        ];
+        rsx! { ShellNavigation {
+            id: "requests", sidebar: SidebarState::default(), on_intent: |_| {},
+            navigation: NavigationModel { agents, needs_you, needs_open: true, favorites_open: true, ..Default::default() },
+        } }
+    });
+    let mut requests = html
+        .split("class=\"ui-shell-request-row\"")
+        .skip(1)
+        .map(|row| row.split_once("</button>").unwrap().0);
+    assert!(requests.next().unwrap().contains("/api/v1/files/frog.png"));
+    for _ in 0..2 {
+        let fallback = requests.next().unwrap();
+        assert!(fallback.contains("ui-shell-avatar-glyph\">A</span>"));
+        assert!(!fallback.contains("<img"));
+    }
+}
+
+#[test]
 fn heading_badges_omit_agents_and_only_summarize_collapsed_needs_you() {
     let expanded = render(|| counted_navigation(true, &[2, 1]));
     let collapsed = render(|| counted_navigation(false, &[2, 1]));

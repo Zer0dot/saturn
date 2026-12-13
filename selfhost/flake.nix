@@ -1,5 +1,5 @@
 {
-  description = "saturn-selfhost microVM toolchain (libkrun >= 1.17.4, pinned)";
+  description = "saturn-selfhost desktop and microVM toolchain (libkrun >= 1.17.4, pinned)";
 
   # Pinned for reproducibility. libkrun 1.18.1 / libkrunfw 5.5.0 at this rev are
   # cached. (libkrun 1.15.x panics on kernel >= 6.18 — don't downgrade.)
@@ -11,6 +11,21 @@
         nixpkgs.lib.genAttrs [ "x86_64-linux" "aarch64-linux" ]
           (system: f nixpkgs.legacyPackages.${system});
     in {
+      packages = forAllSystems (pkgs: {
+        saturn-window = pkgs.stdenv.mkDerivation {
+          name = "saturn-window";
+          src = ./package/linux-window.c;
+          dontUnpack = true;
+          nativeBuildInputs = [ pkgs.pkg-config pkgs.wrapGAppsHook3 ];
+          buildInputs = [ pkgs.webkitgtk_4_1 ];
+          buildPhase = ''
+            $CC -O2 -Wall -x c "$src" -o saturn-window $(pkg-config --cflags --libs webkit2gtk-4.1)
+          '';
+          installPhase = ''
+            install -Dm755 saturn-window "$out/bin/saturn-window"
+          '';
+        };
+      });
       devShells = forAllSystems (pkgs:
         let
           # nixpkgs builds libkrun without virtio-blk or virtio-net, so it lacks

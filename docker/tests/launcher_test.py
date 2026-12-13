@@ -41,6 +41,40 @@ stack_spec.loader.exec_module(stack_smoke)
 
 
 class Launchers(unittest.TestCase):
+    def test_dev_stages_desktop_only_for_display_launches(self):
+        with tempfile.TemporaryDirectory() as temp:
+            tools = Path(temp)
+            env = dict(os.environ, PATH=f'{tools}:{os.environ["PATH"]}', DISPLAY=':1',
+                       SATURN_NATIVE_BUNDLE=temp, CARGO_TARGET_DIR=temp)
+            for key in ('SATURN_NO_OPEN', 'SATURN_LAUNCHER', 'WAYLAND_DISPLAY'):
+                env.pop(key, None)
+            for name, body in {
+                'uname': 'echo Linux',
+                'grep': 'exit 1',  # non-WSL
+                'pkg-config': 'exit 1',
+                'cargo': 'exit 0',
+                'nix': 'mkdir -p "$CARGO_TARGET_DIR/debug/dev-desktop/webkit/bin"; '
+                       'touch "$CARGO_TARGET_DIR/debug/dev-desktop/webkit/bin/saturn-window"',
+                'debug/saturn-selfhost': 'echo "$0 $*"',
+            }.items():
+                tool = tools / name
+                tool.parent.mkdir(exist_ok=True)
+                tool.write_text('#!/bin/sh\n' + body + '\n')
+                tool.chmod(0o700)
+
+            def launch(*flags):
+                return subprocess.check_output(['bash', ROOT / 'dev.sh', *flags], env=env, text=True).strip()
+
+            for option in ['--browser', '--no-open']:
+                self.assertEqual(launch(option), f'{temp}/debug/saturn-selfhost up {option}')
+            env.pop('DISPLAY')
+            self.assertEqual(launch(), f'{temp}/debug/saturn-selfhost up')
+            desktop = tools / 'debug/dev-desktop'
+            self.assertFalse(desktop.exists())
+            env['WAYLAND_DISPLAY'] = 'wayland-1'
+            self.assertEqual(launch('--native'), f'{desktop}/bin/saturn up --native')
+            self.assertTrue((desktop / 'libexec/saturn-window').is_file())
+
     def fake_launcher(self, temp):
         launcher = Path(temp) / 'launcher'
         calls = Path(temp) / 'calls'
