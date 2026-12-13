@@ -2000,4 +2000,25 @@ fn typewriter_updates_only_the_live_assistant_in_a_stable_transcript() {
     let html = dioxus_ssr::render(&dom);
     assert!(html.contains("Saved reply"));
     assert_eq!(html.matches("First token and next").count(), 1);
+
+    let mut update = |value: &str| {
+        dom.in_runtime(|| LIVE.with(|slot| slot.get().unwrap().set(Some(value.to_owned()))));
+        dom.render_immediate(&mut dioxus::core::NoOpMutations);
+        dioxus_ssr::render(&dom)
+    };
+    assert!(update("[Read][ref]").contains("[Read][ref]"));
+    let prefix =
+        "[Read][ref]\n\n[ref]: https://example.org\n\n- First\n- Second\n\n```rust\n*literal*";
+    let partial = update(prefix);
+    assert!(partial.contains("href=\"https://example.org\""));
+    assert!(partial.contains("<ul") && partial.contains("Second"));
+    assert!(partial.contains("*literal*") && !partial.contains("<em "));
+    let complete = update(&format!(
+        "{prefix}\n```\n\n*outside*\n\n&#91;File: report.pdf (application/pdf)]"
+    ));
+    assert!(complete.contains("<em ") && complete.contains("outside"));
+    assert!(complete.contains("cv-sent-attachment"));
+    let replacement = update("New response");
+    assert!(replacement.contains("New response"));
+    assert!(!replacement.contains("https://example.org") && !replacement.contains("report.pdf"));
 }

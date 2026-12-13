@@ -28,6 +28,7 @@ pub fn agent_chat_target(href: &str) -> Option<&str> {
 mod code_block;
 use code_block::CodeBlock;
 
+#[derive(PartialEq)]
 pub enum MdNode {
     Paragraph(Vec<MdInline>),
     Heading(u8, Vec<MdInline>),
@@ -45,6 +46,7 @@ pub enum MdNode {
     },
 }
 
+#[derive(PartialEq)]
 pub enum MdInline {
     Text(String),
     Literal(String),
@@ -594,7 +596,11 @@ fn render_blocks(nodes: &[MdNode], text: Option<&dyn Fn(&str) -> Element>) -> El
     }
 }
 
-fn render_block(node: &MdNode, key: usize, text: Option<&dyn Fn(&str) -> Element>) -> Element {
+pub(crate) fn render_block(
+    node: &MdNode,
+    key: usize,
+    text: Option<&dyn Fn(&str) -> Element>,
+) -> Element {
     match node {
         MdNode::Paragraph(inlines) => rsx! {
             p { key: "{key}", class: "mb-2 leading-relaxed",

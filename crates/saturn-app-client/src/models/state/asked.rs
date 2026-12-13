@@ -72,14 +72,33 @@ impl AskedQuestionsState {
         fetched: Vec<AskedQuestion>,
         requested: usize,
     ) {
-        let returned = fetched.len();
-        let entries = self.by_target.entry(target_id.clone()).or_default();
-        Self::upsert_all(entries, fetched);
-        let page = self.pages.entry(target_id.clone()).or_default();
+        self.advance_page(&target_id, fetched.len(), requested);
+        Self::upsert_all(
+            self.by_target.entry(target_id.clone()).or_default(),
+            fetched,
+        );
+        *self.invalidations.entry(target_id).or_insert(0) += 1;
+    }
+
+    fn advance_page(&mut self, target: &str, returned: usize, requested: usize) {
+        let page = self.pages.entry(target.to_owned()).or_default();
         page.next_offset += returned;
         page.has_more = requested > 0 && returned == requested;
         page.initial_loaded = true;
-        *self.invalidations.entry(target_id).or_insert(0) += 1;
+    }
+
+    #[cfg(feature = "ui-production")]
+    pub fn apply_discovery(&mut self, target: String, rows: Vec<AskedQuestion>) {
+        if !self.pages.get(&target).is_some_and(|p| p.initial_loaded) {
+            self.advance_page(&target, rows.len(), ASKED_PAGE_SIZE);
+        }
+        // Don't restart discovery on its own writes. A newly found pending
+        // row may have missed resolution SSE before its id was known.
+        if rows.iter().any(|q| !q.status.is_terminal()) {
+            self.merge_refresh(target, rows);
+        } else {
+            Self::upsert_all(self.by_target.entry(target).or_default(), rows);
+        }
     }
 
     /// Upserts a fresh page-0 batch WITHOUT advancing the cursor — for a
@@ -250,6 +269,28 @@ mod asked_tests {
         assert_eq!(state.by_target["target"].len(), 1);
         state.merge_refresh("target".into(), vec![identified]);
         assert_eq!(state.invalidations["target"], before + 1);
+    }
+
+    #[cfg(feature = "ui-production")]
+    #[test]
+    fn discovery_skips_settled_rechecks_and_preserves_live_updates() {
+        let mut state = AskedQuestionsState::default();
+        state.apply_discovery("empty".into(), vec![]);
+        state.apply_discovery("t".into(), vec![q("done", resolved())]);
+        assert!(state.invalidations.is_empty());
+        assert!(state.pages["empty"].initial_loaded);
+        let pending = q("new", AskedQuestionStatus::Pending);
+        state.apply_discovery("t".into(), vec![pending.clone()]);
+        state.apply_discovery("t".into(), vec![pending.clone()]);
+        assert_eq!(state.invalidations["t"], 1);
+        state.update_status("new", resolved());
+        state.apply_discovery("t".into(), vec![pending]);
+        assert_eq!(state.invalidations["t"], 2);
+        assert_eq!(state.by_target["t"][1].status, resolved());
+        assert_eq!(state.pages["t"].next_offset, 1);
+        state.hydrate_page("t".into(), vec![q("older", resolved())], 1);
+        assert_eq!(state.invalidations["t"], 3);
+        assert_eq!(state.pages["t"].next_offset, 2);
     }
 
     #[test]

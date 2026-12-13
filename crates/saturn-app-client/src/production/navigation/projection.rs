@@ -78,22 +78,13 @@ fn rows(graph: &GraphState, favorites: &HashSet<String>, connected: bool) -> Vec
 }
 
 fn sorted(nodes: &mut [&NavigationNode]) {
-    nodes.sort_by(|a, b| {
-        a.title
-            .to_lowercase()
-            .cmp(&b.title.to_lowercase())
-            .then_with(|| a.id.cmp(&b.id))
-    });
+    nodes.sort_by_cached_key(|node| (node.title.to_lowercase(), node.id.as_str()));
 }
 pub(super) fn rows_from_nodes(
-    values: &HashMap<String, NavigationNode>,
+    nodes: &HashMap<String, NavigationNode>,
     favorites: &HashSet<String>,
     connected: bool,
 ) -> Vec<AgentRow> {
-    let nodes: HashMap<_, _> = values
-        .iter()
-        .map(|(id, node)| (id.as_str(), node))
-        .collect();
     let mut children: HashMap<&str, Vec<&NavigationNode>> = HashMap::new();
     let mut roots = Vec::new();
     for node in nodes.values() {
@@ -101,10 +92,10 @@ pub(super) fn rows_from_nodes(
             .ephemeral_parent_id
             .as_deref()
             .or(node.parent_id.as_deref());
-        if let Some(parent) = parent.filter(|p| *p != node.id && nodes.contains_key(p)) {
-            children.entry(parent).or_default().push(*node);
+        if let Some(parent) = parent.filter(|p| *p != node.id && nodes.contains_key(*p)) {
+            children.entry(parent).or_default().push(node);
         } else {
-            roots.push(*node);
+            roots.push(node);
         }
     }
     sorted(&mut roots);
@@ -171,7 +162,10 @@ pub(super) fn rows_from_nodes(
         );
     }
     // Corrupt cycles/orphaned lineage are still discoverable, once each. Stable order.
-    let mut remaining: Vec<_> = nodes.values().copied().collect();
+    let mut remaining: Vec<_> = nodes
+        .values()
+        .filter(|node| !visited.contains(&node.id))
+        .collect();
     sorted(&mut remaining);
     for node in remaining {
         if !visited.contains(&node.id) {

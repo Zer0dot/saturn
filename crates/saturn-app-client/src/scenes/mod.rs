@@ -279,18 +279,25 @@ pub fn Studio(mut deck: Deck) -> Element {
             }
         }
     });
-    use_future(move || async move {
-        loop {
-            TimeoutFuture::new(400).await;
-            if deck.windows.peek().iter().any(|(_, p)| p.closed()) {
-                deck.windows.write().retain(|(_, p)| {
-                    if p.closed() {
-                        p.dock();
-                        false
-                    } else {
-                        true
-                    }
-                });
+    // Only wake the shell to detect window closes while a popup exists.
+    let _popups = use_resource(move || {
+        let watching = !deck.windows.read().is_empty();
+        async move {
+            if !watching {
+                return;
+            }
+            loop {
+                TimeoutFuture::new(400).await;
+                if deck.windows.peek().iter().any(|(_, p)| p.closed()) {
+                    deck.windows.write().retain(|(_, p)| {
+                        if p.closed() {
+                            p.dock();
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                }
             }
         }
     });

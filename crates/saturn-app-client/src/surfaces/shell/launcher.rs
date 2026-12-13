@@ -2,17 +2,15 @@
 use super::{AgentAvatar, AgentRow, NavigationModel, ShellIntent};
 use dioxus::prelude::*;
 
-fn results(model: &NavigationModel) -> Vec<(AgentRow, bool)> {
+fn results(model: &NavigationModel) -> Vec<(&AgentRow, bool)> {
     let query = model.launcher_query.trim().to_lowercase();
     let mut rows = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     if query.is_empty() {
         for id in model.recent_agents.iter().take(5) {
             if let Some(agent) = model.agents.iter().find(|agent| &agent.id == id) {
-                if !rows
-                    .iter()
-                    .any(|(row, _): &(AgentRow, bool)| row.id == agent.id)
-                {
-                    rows.push((agent.clone(), true));
+                if seen.insert(agent.id.as_str()) {
+                    rows.push((agent, true));
                 }
             }
         }
@@ -20,24 +18,21 @@ fn results(model: &NavigationModel) -> Vec<(AgentRow, bool)> {
     let mut agents = model
         .agents
         .iter()
-        .filter(|agent| {
-            agent.name.to_lowercase().contains(&query) || agent.id.to_lowercase().contains(&query)
+        .filter_map(|agent| {
+            let name = agent.name.to_lowercase();
+            (name.contains(&query) || agent.id.to_lowercase().contains(&query))
+                .then_some((name, agent))
         })
         .collect::<Vec<_>>();
-    agents.sort_by(|a, b| {
-        a.name
-            .to_lowercase()
-            .cmp(&b.name.to_lowercase())
-            .then(a.id.cmp(&b.id))
-    });
-    for agent in agents {
-        if !rows.iter().any(|(row, _)| row.id == agent.id) {
-            rows.push((agent.clone(), false));
+    agents.sort_by(|(a, left), (b, right)| a.cmp(b).then_with(|| left.id.cmp(&right.id)));
+    for (_, agent) in agents {
+        if seen.insert(agent.id.as_str()) {
+            rows.push((agent, false));
         }
     }
     rows
 }
-fn can_create(model: &NavigationModel, rows: &[(AgentRow, bool)]) -> bool {
+fn can_create(model: &NavigationModel, rows: &[(&AgentRow, bool)]) -> bool {
     model.launcher_create && rows.is_empty() && !model.launcher_query.trim().is_empty()
 }
 fn step(index: usize, len: usize, backwards: bool) -> usize {
@@ -160,9 +155,9 @@ pub(super) fn AgentLauncher(
                         div { class: "ui-shell-launcher-empty", role: "status",
                             b { "No agents found" } "Try a different name or ID." }
                     }
-                    for (position, (agent, recent)) in rows.iter().enumerate() {
-                        if position == 0 || rows[position-1].1 != *recent {
-                            div { class: "ui-shell-launcher-group", if *recent { "Recent agents" }
+                    for (position, (agent, recent)) in rows.iter().copied().enumerate() {
+                        if position == 0 || rows[position-1].1 != recent {
+                            div { class: "ui-shell-launcher-group", if recent { "Recent agents" }
                                 else if query.trim().is_empty() { "Agents" } else { "Matching agents" } }
                         }
                         button { id: format!("{id}-result-{}", agent.id),
@@ -176,7 +171,7 @@ pub(super) fn AgentLauncher(
                                 let mut previous=*pointer_position.peek();
                                 if pointer_moved(&mut previous,(point.x,point.y)) {
                                     pointer_position.set(previous);
-                                    selected.set(position);
+                                    if *selected.peek() != position { selected.set(position); }
                                 }
                             },
                             onclick: { let agent_id=agent.id.clone(); move |_| on_intent.call(ShellIntent::SelectAgent(agent_id.clone())) },
@@ -284,6 +279,25 @@ mod tests {
         );
         model.launcher_query = "no matches".into();
         assert!(results(&model).is_empty());
+    }
+    #[test]
+    fn launcher_preserves_case_insensitive_order_id_ties_and_duplicate_suppression() {
+        let model = NavigationModel {
+            agents: vec![
+                agent("b", "Ágent"),
+                agent("a", "ágent"),
+                agent("a", "ágent"),
+                agent("c", "Beta"),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            results(&model)
+                .iter()
+                .map(|(row, _)| row.id.as_str())
+                .collect::<Vec<_>>(),
+            ["c", "a", "b"]
+        );
     }
     #[test]
     fn launcher_reuses_each_canonical_photo_or_fallback_without_changing_identity() {

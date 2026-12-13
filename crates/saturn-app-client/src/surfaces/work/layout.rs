@@ -197,7 +197,28 @@ fn improve(positions: &mut [Site], neighbors: &[BTreeSet<usize>]) {
     }
 }
 
-fn route(a: Site, b: Site, reciprocal: bool, positions: &[Site]) -> (f64, f64) {
+// Each edge tests up to 8 bends × 17 samples. Keep the small-map scan,
+// but narrow larger maps to label centers within 45px of the sample.
+struct Obstacles<'a> {
+    sites: &'a [Site],
+    sorted: bool,
+}
+
+impl Obstacles<'_> {
+    fn blocked(&self, x: f64, y: f64, a: Site, b: Site) -> bool {
+        let hit = |q: &Site| (q.y - y).abs() < 30. && *q != a && *q != b;
+        if !self.sorted {
+            return self.sites.iter().any(|q| (q.x - x).abs() < 45. && hit(q));
+        }
+        let first = self.sites.partition_point(|q| q.x - x <= -45.);
+        self.sites[first..]
+            .iter()
+            .take_while(|q| q.x - x < 45.)
+            .any(hit)
+    }
+}
+
+fn route(a: Site, b: Site, reciprocal: bool, obstacles: &Obstacles<'_>) -> (f64, f64) {
     let dx = b.x - a.x;
     let dy = b.y - a.y;
     let len = dx.hypot(dy);
@@ -225,10 +246,7 @@ fn route(a: Site, b: Site, reciprocal: bool, positions: &[Site]) -> (f64, f64) {
             let s = 1. - t;
             let x = a.x * s * s + 2. * cx * s * t + b.x * t * t;
             let y = a.y * s * s + 2. * cy * s * t + b.y * t * t;
-            if positions
-                .iter()
-                .any(|&q| (q.x - x).abs() < 45. && (q.y - y).abs() < 30. && q != a && q != b)
-            {
+            if obstacles.blocked(x, y, a, b) {
                 score += 100.;
                 if score >= low {
                     break;
@@ -301,6 +319,20 @@ pub fn layout(
             component[index[id]] = c;
         }
     }
+    let mut by_x;
+    let obstacles = if positions.len() < 64 {
+        Obstacles {
+            sites: &positions,
+            sorted: false,
+        }
+    } else {
+        by_x = positions.clone();
+        by_x.sort_unstable_by(|a, b| a.x.total_cmp(&b.x));
+        Obstacles {
+            sites: &by_x,
+            sorted: true,
+        }
+    };
     let mut edges = Vec::new();
     for (&from, targets) in &outgoing {
         for &to in targets {
@@ -312,9 +344,36 @@ pub fn layout(
                 cycle: component[i] == component[j],
                 start,
                 end,
-                control: route(start, end, outgoing[to].contains(from), &positions),
+                control: route(start, end, outgoing[to].contains(from), &obstacles),
             });
         }
     }
     MapLayout { nodes, edges }
+}
+
+#[test]
+fn indexed_routing_matches_full_scan_including_reciprocal_bends() {
+    let sites: Vec<_> = (1..=6)
+        .flat_map(|ring| sites(ring, 6 * ring, &[]))
+        .collect();
+    let mut by_x = sites.clone();
+    by_x.sort_unstable_by(|a, b| a.x.total_cmp(&b.x));
+    let scan = Obstacles {
+        sites: &sites,
+        sorted: false,
+    };
+    let index = Obstacles {
+        sites: &by_x,
+        sorted: true,
+    };
+    for &start in sites.iter().take(6) {
+        for &end in &sites[6..] {
+            for reciprocal in [true, false] {
+                assert_eq!(
+                    route(start, end, reciprocal, &scan),
+                    route(start, end, reciprocal, &index)
+                );
+            }
+        }
+    }
 }

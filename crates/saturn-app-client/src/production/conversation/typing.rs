@@ -7,7 +7,8 @@ struct Typing {
     key: Option<(String, HistoryEpoch, u64)>,
     target: Option<String>,
     live: bool,
-    visible: usize,
+    visible_bytes: usize,
+    ticking: bool,
     carry: f64,
 }
 impl Typing {
@@ -31,24 +32,27 @@ impl Typing {
                 .unwrap_or_default()
                 .starts_with(self.target.as_deref().unwrap_or_default())
         {
-            self.visible = 0;
+            self.visible_bytes = 0;
             self.carry = 0.0;
         }
         self.key = Some(key);
         self.target = target;
         self.live = live;
         if !enabled {
-            self.visible = self.target.as_deref().unwrap_or_default().chars().count();
+            self.visible_bytes = self.target.as_deref().unwrap_or_default().len();
         }
     }
+    fn pending(&self) -> bool {
+        self.visible_bytes < self.target.as_deref().unwrap_or_default().len()
+    }
     fn advance(&mut self, seconds: f64, ui: &UiState) -> bool {
-        let total = self.target.as_deref().unwrap_or_default().chars().count();
-        if self.visible >= total {
+        if !self.pending() {
             return false;
         }
-        let before = self.visible;
+        let target = self.target.as_deref().unwrap_or_default();
+        let before = self.visible_bytes;
         if !ui.typewriter_enabled {
-            self.visible = total;
+            self.visible_bytes = target.len();
         } else {
             self.carry += seconds.clamp(0.0, 0.1)
                 * ui.typewriter_rate_cps.clamp(30.0, 1500.0)
@@ -59,14 +63,18 @@ impl Typing {
                 };
             let count = self.carry.floor();
             self.carry -= count;
-            self.visible = self.visible.saturating_add(count as usize).min(total);
+            // Keep the cursor on a UTF-8 boundary without rescanning the prefix.
+            self.visible_bytes = target[before..]
+                .char_indices()
+                .nth(count as usize)
+                .map_or(target.len(), |(offset, _)| before + offset);
         }
-        self.visible != before
+        self.visible_bytes != before
     }
     fn text(&self) -> Option<String> {
         self.target
             .as_ref()
-            .map(|target| target.chars().take(self.visible).collect())
+            .map(|target| target[..self.visible_bytes].to_owned())
     }
 }
 
@@ -111,16 +119,19 @@ pub(super) fn use_typing(
         if *text.peek() != next {
             text.set(next);
         }
-    });
-    use_future(move || async move {
-        loop {
-            gloo_timers::future::TimeoutFuture::new(16).await;
-            if state.peek().target.is_none() {
-                continue;
-            }
-            if state.write().advance(0.016, &ui.peek()) {
-                text.set(state.peek().text());
-            }
+        // One task per burst. Chunks and handoffs update the target in place;
+        // restarting the timeout on every chunk could starve slow typing.
+        if state.peek().pending() && !state.peek().ticking {
+            state.write().ticking = true;
+            spawn(async move {
+                while state.peek().pending() {
+                    gloo_timers::future::TimeoutFuture::new(16).await;
+                    if state.write().advance(0.016, &ui.peek()) {
+                        text.set(state.peek().text());
+                    }
+                }
+                state.write().ticking = false;
+            });
         }
     });
     text
@@ -158,6 +169,31 @@ mod tests {
         state.advance(0.01, &ui);
         assert_eq!(state.text().unwrap().chars().count(), 100);
     }
+    #[test]
+    fn pending_survives_fractional_ticks_and_resumes_after_catching_up() {
+        let mut state = Typing::default();
+        let ui = UiState {
+            typewriter_enabled: true,
+            typewriter_rate_cps: 30.0,
+            ..UiState::default()
+        };
+        assert!(!state.pending());
+        state.observe(key(1), Some("界".into()), true, true);
+        assert!(!state.advance(0.016, &ui));
+        assert!(state.pending());
+        state.observe(key(1), Some("界🪐".into()), true, true);
+        assert!(!state.advance(0.016, &ui));
+        assert!(state.advance(0.016, &ui));
+        assert_eq!(state.text().as_deref(), Some("界"));
+        assert!(state.advance(0.032, &ui));
+        assert_eq!(state.text().as_deref(), Some("界🪐"));
+        assert!(!state.pending());
+        state.observe(key(1), Some("界🪐!".into()), true, true);
+        assert!(state.pending());
+        state.observe(key(1), None, false, true);
+        assert!(!state.pending());
+    }
+
     #[test]
     fn returning_to_a_live_agent_skips_retyping_the_existing_answer() {
         let mut state = Typing::default();

@@ -269,14 +269,26 @@ async fn fetch() -> Result<Snapshot, String> {
             }
         }
     }
+    let (custom, models, context) = futures_util::future::try_join3(
+        api::fetch_custom_providers(),
+        api::fetch_models(),
+        api::fetch_model_context(),
+    )
+    .await?;
+    let (tiers, default_tier, effort) = futures_util::future::try_join3(
+        api::fetch_tier_models(),
+        api::fetch_default_tier(),
+        api::fetch_default_reasoning_effort(),
+    )
+    .await?;
     Ok(Snapshot {
         keys,
-        custom: api::fetch_custom_providers().await?,
-        models: api::fetch_models().await?,
-        tiers: api::fetch_tier_models().await?,
-        default_tier: api::fetch_default_tier().await?,
-        effort: api::fetch_default_reasoning_effort().await?,
-        context: api::fetch_model_context().await?,
+        custom,
+        models,
+        tiers,
+        default_tier,
+        effort,
+        context,
         codex: api::fetch_codex_status().await?,
         claude: api::fetch_claude_status().await?,
         catalogs,

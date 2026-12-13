@@ -75,7 +75,7 @@ pub(super) fn handle_message_sent(
         .and_then(|w| w.document())
         .map(|d| d.hidden())
         .unwrap_or(false);
-    if !tab_hidden {
+    if !tab_hidden && !particles.peek().disabled {
         // Anchor particles to an ephemeral fork's parent — the fork's position
         // vanishes mid-flight on dissolve (~1s). Purely visual; routing unchanged.
         let (particle_from, particle_to) = {

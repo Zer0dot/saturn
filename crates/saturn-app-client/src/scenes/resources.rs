@@ -1,9 +1,10 @@
 use super::Scene;
 use gloo_net::http::Request;
-use js_sys::{Array, Uint8Array};
+use js_sys::{Array, ArrayBuffer};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use wasm_bindgen::JsValue;
+use wasm_bindgen::{JsCast, JsValue};
+use wasm_bindgen_futures::JsFuture;
 use web_sys::{AbortController, MessagePort, RequestCredentials, RequestMode, RequestRedirect};
 
 #[derive(Deserialize)]
@@ -37,7 +38,7 @@ impl Read {
         Some(body)
     }
 
-    async fn fetch(self, request: Request) -> Option<JsValue> {
+    async fn fetch(self, request: Request) -> Option<(String, ArrayBuffer)> {
         let response = request.send().await.ok()?;
         if response.status() != 200 {
             return None;
@@ -50,12 +51,15 @@ impl Read {
                 {}
             _ => return None,
         }
-        let bytes = response.binary().await.ok()?;
-        if bytes.len() > 2 * 1024 * 1024 {
-            return None;
-        }
-        let buffer = Uint8Array::from(bytes.as_slice()).buffer();
-        Some(Array::of2(&mime.into(), &buffer).into())
+        // Keep resource payloads out of the Wasm heap. The port transfers
+        // ownership of this same browser buffer to the trusted frame.
+        let response: web_sys::Response = response.into();
+        let buffer = JsFuture::from(response.array_buffer().ok()?)
+            .await
+            .ok()?
+            .dyn_into::<ArrayBuffer>()
+            .ok()?;
+        (buffer.byte_length() <= 2 * 1024 * 1024).then(|| (mime.to_owned(), buffer))
     }
 }
 
@@ -93,8 +97,16 @@ pub(super) fn respond(reads: Option<&Reads>, scene: &Scene, raw: &str, reply: Me
         return;
     };
     wasm_bindgen_futures::spawn_local(async move {
-        let result = read.fetch(request).await.unwrap_or(JsValue::NULL);
-        let _ = reply.post_message(&result);
+        if let Some((mime, buffer)) = read.fetch(request).await {
+            let payload = Array::of2(&mime.into(), &buffer);
+            if reply
+                .post_message_with_transferable(&payload, &Array::of1(&buffer))
+                .is_ok()
+            {
+                return;
+            }
+        }
+        let _ = reply.post_message(&JsValue::NULL);
     });
 }
 

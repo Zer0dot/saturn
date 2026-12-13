@@ -1006,19 +1006,7 @@ pub(super) fn use_asks(actions: Actions) -> Asks {
                 Ok(rows) => {
                     asks.state.write().history_errors.remove(&target);
                     let rows = rows.into_iter().map(Into::into).collect();
-                    let loaded = asks
-                        .asked
-                        .peek()
-                        .pages
-                        .get(&target)
-                        .is_some_and(|page| page.initial_loaded);
-                    if loaded {
-                        asks.asked.write().merge_refresh(target.clone(), rows);
-                    } else {
-                        asks.asked
-                            .write()
-                            .hydrate_page(target.clone(), rows, ASKED_PAGE_SIZE);
-                    }
+                    asks.asked.write().apply_discovery(target.clone(), rows);
                     let requests = exchange_requests(&asks.asked.peek(), &target, None);
                     for (id, fork) in requests {
                         asks.load_exchange(&read, id, fork).await;

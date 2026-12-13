@@ -96,7 +96,19 @@ fn App() -> Element {
     use_context_provider(|| Signal::new(ConnectionState::default()));
     use_context_provider(|| Signal::new(DispatcherState::default()));
     let mut workstreams = use_context_provider(|| Signal::new(WorkstreamState::default()));
-    use_context_provider(|| Signal::new(ParticleState::default()));
+    // The production root uses these same providers/bootstrap, never a second App.
+    #[cfg(feature = "ui-production")]
+    let production_ui_on = use_hook(production::requested) && production::ADAPTERS_READY;
+    #[cfg(not(feature = "ui-production"))]
+    let production_ui_on = false;
+
+    // Fixed for this page load: no producers without a graph to drain them.
+    use_context_provider(|| {
+        Signal::new(ParticleState {
+            disabled: production_ui_on,
+            ..Default::default()
+        })
+    });
     let _history_scroll = use_context_provider(HistoryScrollState::default);
     let mut history_stream = use_context_provider(|| Signal::new(HistoryStreamState::default()));
     let _history_requests = use_context_provider(net::api::HistoryRequests::default);
@@ -210,12 +222,6 @@ fn App() -> Element {
         let (chat, ask) = draft_texts();
         helpers::storage::set_json(&settings::drafts_key(), &DraftSettings { chat, ask });
     });
-
-    // The production root uses these same providers/bootstrap, never a second App.
-    #[cfg(feature = "ui-production")]
-    let production_ui_on = use_hook(production::requested) && production::ADAPTERS_READY;
-    #[cfg(not(feature = "ui-production"))]
-    let production_ui_on = false;
 
     // Bind on window (not the app div) so shortcuts fire regardless of focus.
     use_hook(|| {
@@ -871,9 +877,9 @@ fn App() -> Element {
         LoginScreen { visible: show_login }
         if !production_ui_on {
             LegacyRoot { visible: show_app, dev_panel_open }
+            SimLoop {}
         }
         {production_layer}
-        SimLoop { graph_mounted: !production_ui_on }
         Toasts {}
         Lightbox {}
         components::card::avatar_modal::AvatarModalHost {}

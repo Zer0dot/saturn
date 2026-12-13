@@ -13,7 +13,7 @@ type RafCallback = Rc<RefCell<Option<Closure<dyn FnMut()>>>>;
 
 /// Invisible component driving the force simulation via requestAnimationFrame.
 #[component]
-pub fn SimLoop(graph_mounted: ReadSignal<bool>) -> Element {
+pub fn SimLoop() -> Element {
     let graph = use_context::<Signal<GraphState>>();
     let asked_edges = use_context::<Signal<AskedEdgesState>>();
     let mut positions = use_context::<Signal<NodePositions>>();
@@ -73,7 +73,7 @@ pub fn SimLoop(graph_mounted: ReadSignal<bool>) -> Element {
                     let s = sim_state.read();
                     (s.running, !cache_c.borrow().ephemeral_ids.is_empty())
                 };
-                if !graph_frame_active(graph_mounted(), is_running, has_particles, has_ephemerals) {
+                if !is_running && !has_particles && !has_ephemerals {
                     schedule_next_frame(&cb_clone, &raf_id_clone);
                     return;
                 }
@@ -206,10 +206,6 @@ fn should_tick_forces(running: bool, authoritative: bool) -> bool {
     running && authoritative
 }
 
-fn graph_frame_active(mounted: bool, running: bool, particles: bool, ephemerals: bool) -> bool {
-    mounted && (running || particles || ephemerals)
-}
-
 fn schedule_next_frame(cb: &RafCallback, raf_id: &Rc<Cell<i32>>) {
     if let Some(window) = web_sys::window() {
         let cb_ref = cb.borrow();
@@ -271,26 +267,17 @@ mod tests {
     }
 
     #[test]
-    fn unmounted_graph_never_runs_frame_work_and_legacy_wakes() {
-        let mut graph_frames = 0;
-        for running in [false, true] {
-            for particles in [false, true] {
-                for ephemerals in [false, true] {
-                    if graph_frame_active(false, running, particles, ephemerals) {
-                        graph_frames += 1;
-                    }
-                    assert_eq!(
-                        graph_frame_active(true, running, particles, ephemerals),
-                        running || particles || ephemerals,
-                    );
-                }
-            }
-        }
-        assert_eq!(graph_frames, 0);
+    fn production_removals_do_not_queue_bursts_without_a_sim_loop() {
+        let mut particles = ParticleState {
+            disabled: true,
+            ..Default::default()
+        };
+        particles.spawn_burst(0., 0., "gold".into(), 0.);
+        assert!(particles.is_empty());
     }
 
     #[test]
-    fn particle_expiry_does_not_depend_on_a_mounted_graph() {
+    fn legacy_particle_expiry() {
         let mut particles = ParticleState::default();
         particles.particles.push(crate::models::ActiveParticle {
             key: 1,
@@ -304,12 +291,6 @@ mod tests {
         assert!(particles.front_expired(MSG_LIFETIME_MS));
         particles.sweep_expired(MSG_LIFETIME_MS);
         assert!(particles.is_empty());
-        assert!(!graph_frame_active(
-            false,
-            true,
-            !particles.is_empty(),
-            true
-        ));
     }
 
     #[test]

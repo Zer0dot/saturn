@@ -443,7 +443,7 @@ fn AssistantMessageView(
     let text = visible_stream.and_then(|stream| stream()).unwrap_or(text);
     rsx! {
         article { class: if latest { "cv-assistant cv-latest-assistant" } else { "cv-assistant" }, aria_label: agent_name,
-            MessageBody { text: text.clone(), attachments, on_intent }
+            MessageBody { text: text.clone(), attachments, on_intent, streaming }
             if streaming {
                 div { class: "cv-message-actions cv-message-status",
                     span { class: "cv-streaming", role: "status", "Writing…" }
@@ -520,26 +520,27 @@ fn message_copy_button(
 
 #[component]
 fn MessageBody(
+    #[props(default)] streaming: bool,
     text: String,
     attachments: Vec<AttachmentDisplay>,
     on_intent: EventHandler<ConversationIntent>,
 ) -> Element {
     let used = std::cell::RefCell::new(std::collections::HashSet::new());
-    let rendered = crate::ui::markdown::render_markdown_with_text(&text, &|text| {
-        // Check the decoded text run, so escaped/entity markers still work.
-        if !text.is_empty() && !text.contains("[File: ") && !text.contains("[attachment:") {
-            return rsx! { "{text}" };
-        }
-        let parts = super::content::parts(text, &attachments, &mut used.borrow_mut());
+    let rendered = if streaming && attachments.is_empty() {
+        // Reparse the whole prefix: a later fence, table delimiter or reference
+        // definition can still change earlier blocks. Only diff changed blocks;
+        // don't put one-use stream prefixes in the shared history cache.
+        let blocks = crate::ui::markdown::parse_markdown(&text);
         rsx! {
-            for part in parts {
-                match part {
-                    super::content::Part::Text(text) => rsx! { "{text}" },
-                    super::content::Part::File(attachment) => rsx! { SentAttachment { attachment, on_intent } },
-                }
+            for (index, block) in blocks.into_iter().enumerate() {
+                StreamingBlock { key: "{index}", index, block: std::rc::Rc::new(block), on_intent }
             }
         }
-    });
+    } else {
+        crate::ui::markdown::render_markdown_with_text(&text, &|text| {
+            message_run(text, &attachments, &used, on_intent)
+        })
+    };
     let trailing = attachments
         .into_iter()
         .filter(|file| !used.borrow().contains(&file.id))
@@ -549,6 +550,40 @@ fn MessageBody(
             {rendered}
             for attachment in trailing {
                 SentAttachment { attachment, on_intent }
+            }
+        }
+    }
+}
+
+#[component]
+fn StreamingBlock(
+    index: usize,
+    block: std::rc::Rc<crate::ui::markdown::MdNode>,
+    on_intent: EventHandler<ConversationIntent>,
+) -> Element {
+    crate::ui::markdown::render_block(
+        &block,
+        index,
+        Some(&|text| message_run(text, &[], &Default::default(), on_intent)),
+    )
+}
+
+fn message_run(
+    text: &str,
+    attachments: &[AttachmentDisplay],
+    used: &std::cell::RefCell<std::collections::HashSet<String>>,
+    on_intent: EventHandler<ConversationIntent>,
+) -> Element {
+    // Check the decoded text run, so escaped/entity markers still work.
+    if !text.is_empty() && !text.contains("[File: ") && !text.contains("[attachment:") {
+        return rsx! { "{text}" };
+    }
+    let parts = super::content::parts(text, attachments, &mut used.borrow_mut());
+    rsx! {
+        for part in parts {
+            match part {
+                super::content::Part::Text(text) => rsx! { "{text}" },
+                super::content::Part::File(attachment) => rsx! { SentAttachment { attachment, on_intent } },
             }
         }
     }
@@ -730,6 +765,7 @@ pub fn Composer(
     let input_id = format!("{}-text", display.id);
     let files_id = format!("{}-files", display.id);
     let scroll_input = input_id.clone();
+    let resize_input = input_id.clone();
     let mirror_input = input_id.clone();
     let reveal_menu = menu_id.clone();
     use_effect(use_reactive((&active_option,), move |(active_option,)| {
@@ -829,6 +865,9 @@ pub fn Composer(
             textarea { id: input_id, class: "cv-input cv-composer-text", placeholder, rows: "1", value: display.text,
                 "aria-description": ask_blocked,
                 onscroll: move |_| super::commands::sync_scroll(&scroll_input),
+                // Wrapping can add a scrollbar without scrolling. Observe the content box,
+                // including changes from panel resizes that do not resize the window.
+                onresize: move |_| super::commands::sync_scroll(&resize_input),
                 "data-composer-owner": focus_owner,
                 readonly: locked,
                 aria_controls: show_menu.then(|| menu_id.clone()), aria_expanded: show_menu.to_string(), aria_activedescendant: active_option,

@@ -124,7 +124,25 @@ impl Sizing {
                 return;
             };
             let style = element.style();
-            let height = match height(memory.empty, memory.manual) {
+            let mode = height(memory.empty, memory.manual);
+            // Native content sizing tracks wrapping, font loads and available width
+            // without cloning the draft and forcing layout on every keystroke.
+            // The composer CSS already sets the responsive min/max-height.
+            if mode == Height::Content {
+                if style.get_property_value("field-sizing").as_deref() == Ok("content") {
+                    return;
+                }
+                let _ = style.set_property("field-sizing", "content");
+                // Unsupported CSS properties are silently ignored by setProperty.
+                if style.get_property_value("field-sizing").as_deref() == Ok("content") {
+                    let _ = style.set_property("height", "auto");
+                    super::commands::sync_scroll(&memory.input);
+                    return;
+                }
+            } else {
+                let _ = style.remove_property("field-sizing");
+            }
+            let height = match mode {
                 Height::Css => {
                     // Empty inputs follow loaded responsive CSS, not early font metrics.
                     let _ = style.remove_property("height");

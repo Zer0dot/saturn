@@ -50,6 +50,7 @@ pub const BURST_PARTICLE_COUNT: usize = 18;
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ParticleState {
+    pub disabled: bool,
     pub particles: Vec<ActiveParticle>,
     pub bursts: Vec<BurstSpawn>,
     pub key_counter: u64,
@@ -68,6 +69,9 @@ impl ParticleState {
 
     /// Queue a node-removal dust burst at a canvas position.
     pub fn spawn_burst(&mut self, x: f64, y: f64, color: String, now_ms: f64) {
+        if self.disabled {
+            return;
+        }
         let dust = generate_dust(BURST_PARTICLE_COUNT);
         let key = self.next_key();
         self.bursts.push(BurstSpawn {

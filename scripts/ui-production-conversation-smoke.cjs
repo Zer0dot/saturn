@@ -6,8 +6,49 @@ const base=new URL(process.env.UI_PRODUCTION_URL||'http://127.0.0.1:8140/');
 assert.ok(['127.0.0.1','localhost'].includes(base.hostname),'loopback test transport only');
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 async function until(read,predicate,label){const end=Date.now()+12000;do{const v=await read();if(predicate(v))return v;await sleep(50);}while(Date.now()<end);throw new Error(`Timed out: ${label}`);}
+async function checkComposerSizing(page){
+  const input=page.locator('textarea.cv-composer-text');
+  const height=()=>input.evaluate(e=>e.clientHeight);
+  const single=await height();
+  await input.fill('One\nTwo\nThree\n');
+  await until(height,h=>h>single*2,'composer grows for multiline draft');
+  await page.locator('.cv-resize').press('ArrowUp');
+  const reset=page.locator('.cv-auto-size');await reset.waitFor();
+  const manual=await height();
+  await input.fill('Short');
+  assert.equal(await height(),manual,'shortening a draft preserves manual sizing');
+  await reset.click();
+  await until(height,h=>h===single,'reset restores single line');
+  if(await page.evaluate(()=>CSS.supports('field-sizing','content'))){
+    // An embedding panel can narrow without a resize event or another edit.
+    await input.fill('wrap '.repeat(32));
+    const wide=await height();
+    await input.evaluate(e=>e.style.width='390px');
+    await until(height,h=>h>wide,'composer reflows without another edit');
+    await input.evaluate(e=>e.style.removeProperty('width'));
+    await until(height,h=>h===wide,'composer shrinks with restored width');
+
+    // A classic scrollbar takes space from the transparent editor, not its mirror.
+    const style=await page.addStyleTag({content:'textarea.cv-composer-text::-webkit-scrollbar { width: 17px }'});
+    await input.fill('/ask '+'wrap '.repeat(96));
+    await input.evaluate(e=>e.setSelectionRange(0,0));
+    const panel=page.locator('.cv-composer-input');
+    const widths=()=>input.evaluate(e=>({
+      input:e.clientWidth, mirror:e.parentElement.querySelector('.cv-command-mirror').clientWidth,
+      gutter:e.offsetWidth-e.clientWidth, top:e.scrollTop,
+    }));
+    await until(widths,v=>v.gutter===0 && v.input===v.mirror,'no initial scrollbar');
+    await panel.evaluate(e=>e.style.width='330px');
+    await until(widths,v=>v.gutter>0 && v.input===v.mirror && v.top===0,'mirror accounts for scrollbar at top');
+    await panel.evaluate(e=>e.style.removeProperty('width'));
+    await until(widths,v=>v.gutter===0 && v.input===v.mirror,'mirror releases scrollbar space');
+    await style.evaluate(e=>e.remove());
+  }
+  await input.fill('');
+  await until(height,h=>h===single,'clearing restores responsive minimum');
+}
 (async()=>{
- const browser=await chromium.launch({headless:true,...(process.env.CHROMIUM_PATH?{executablePath:process.env.CHROMIUM_PATH}:{})});
+ const browser=await chromium.launch({headless:true,ignoreDefaultArgs:["--hide-scrollbars"],...(process.env.CHROMIUM_PATH?{executablePath:process.env.CHROMIUM_PATH}:{})});
  const context=await browser.newContext({viewport:{width:1440,height:900},timezoneId:'UTC'});
  await context.routeWebSocket('**/ws',socket=>{socket.send(JSON.stringify({type:'welcome',user_id:'test-user',positions:[],users:[]}));socket.onMessage(()=>{});});
  const control=async data=>{const r=await context.request.post(new URL('/__test/control',base).href,{data});assert.equal(r.status(),200);};
@@ -33,7 +74,9 @@ async function until(read,predicate,label){const end=Date.now()+12000;do{const v
   assert.equal(await needsHeading.locator('.ui-shell-count').count(),0,'expanded heading has no badge');
   await needsHeading.click();
   assert.equal(await needsHeading.locator('.ui-shell-count').innerText(),'4');
-  const input=page.locator('.cv-composer-text');await input.fill('Unrelated Atlas draft');
+  await checkComposerSizing(page);
+  const input=page.locator('.cv-composer-text');
+  await input.fill('Unrelated Atlas draft');
   const ordinary=page.locator('.cv-request').filter({hasText:'Approve the test launch?'});await ordinary.waitFor();
   // The working status fills a reserved slot above pending requests: starting or stopping work never moves them.
   const requestTop=()=>ordinary.evaluate(node=>node.getBoundingClientRect().top);const settledTop=async()=>{let previous=await requestTop();for(let i=0;i<20;i++){await page.waitForTimeout(250);const next=await requestTop();if(next===previous)return next;previous=next;}throw new Error('request position never settled');};
