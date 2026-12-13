@@ -17,6 +17,7 @@ class Canvas(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         if self.path == "/preview":
+            self.wfile.write(b"<title>Sign in</title><input type=password>")
             self.wfile.write(b"<script>parent.postMessage('preview', '*')</script>")
             return
         self.wfile.write(b'''<body><a id="setup" href="/mcp-setup" target="_blank">Setup</a><script>

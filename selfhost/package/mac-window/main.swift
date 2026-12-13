@@ -4,6 +4,7 @@ import WebKit
 @MainActor
 final class Saturn: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
     let session: Session
+    private lazy var shortcuts = WindowShortcuts(origin: session.origin)
     private let focusPort: CFMessagePort
     private(set) var windows: [NSWindow] = []
     private var nextPoint = NSPoint.zero
@@ -30,8 +31,9 @@ final class Saturn: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigat
         }
         submenu("Saturn").addItem(withTitle: "Quit Saturn", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         let file = submenu("File")
-        file.addItem(withTitle: "New Window", action: #selector(newWindow), keyEquivalent: "t").target = self
-        file.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        shortcuts.newItem.target = self
+        file.addItem(shortcuts.newItem)
+        file.addItem(shortcuts.closeItem)
         let edit = submenu("Edit")
         for (name, action, key) in [("Undo", "undo:", "z"), ("Cut", "cut:", "x"), ("Copy", "copy:", "c"),
                                     ("Paste", "paste:", "v"), ("Select All", "selectAll:", "a")] {
@@ -39,15 +41,9 @@ final class Saturn: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigat
         }
         NSApp.mainMenu = menu
         NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting(.capsLock)
-            guard flags == .control || flags == .command,
-                  let window = event.window, window.contentView is WKWebView,
-                  window.attachedSheet == nil else { return event }
-            switch event.charactersIgnoringModifiers {
-            case "t": if !event.isARepeat { self?.newWindow() }
-            case "w": if !event.isARepeat { window.performClose(nil) }
-            default: return event
-            }
+            guard let self, let window = event.window, window.contentView is WKWebView,
+                  window.attachedSheet == nil,
+                  self.shortcuts.handle(event, in: window, app: self) else { return event }
             return nil
         }
         show(makeView()).load(URLRequest(url: session.bootstrap!))
@@ -60,10 +56,15 @@ final class Saturn: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigat
         #endif
     }
 
+    func windowDidBecomeKey(_ notification: Notification) {
+        shortcuts.refresh(notification.object as? NSWindow)
+    }
+
     func windowWillClose(_ notification: Notification) {
         guard let window = notification.object as? NSWindow else { return }
         windows.removeAll { $0 === window }
         guard windows.isEmpty else { return }
+        shortcuts.refresh(nil)
         // Idle apps relinquish focus so a new launcher can authorize via stdin.
         DistributedNotificationCenter.default().addObserver(
             self, selector: #selector(retire(_:)), name: Notification.Name(name),
@@ -109,7 +110,10 @@ final class Saturn: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigat
 
     private func makeView(_ config: WKWebViewConfiguration? = nil) -> WKWebView {
         let configuration = config ?? WKWebViewConfiguration()
-        if config == nil { configuration.applicationNameForUserAgent = "SaturnDesktop/1" }
+        if config == nil {
+            configuration.applicationNameForUserAgent = "SaturnDesktop/1"
+            shortcuts.install(in: configuration.userContentController)
+        }
         let view = WKWebView(frame: .zero, configuration: configuration)
         view.navigationDelegate = self
         view.uiDelegate = self
@@ -230,6 +234,7 @@ final class Saturn: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigat
             webView.window?.title = "Saturn"
         }
         if popups.remove(webView) != nil { show(webView) }
+        if let window = webView.window { shortcuts.didCommit(in: window) }
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {

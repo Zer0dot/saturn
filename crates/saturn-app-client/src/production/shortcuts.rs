@@ -46,7 +46,10 @@ impl Routes {
             Action::EscapeOrSettings => self.escape(),
             // These legacy canvas actions are intentionally unavailable, not
             // silently reinterpreted as a new product operation.
-            Action::FitToViewport | Action::ToggleDevPanel => return false,
+            Action::NewWindow
+            | Action::CloseWindow
+            | Action::FitToViewport
+            | Action::ToggleDevPanel => return false,
         }
         true
     }

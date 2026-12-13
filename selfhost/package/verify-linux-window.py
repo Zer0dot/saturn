@@ -48,10 +48,37 @@ class Canvas(BaseHTTPRequestHandler):
             if (location.hash === '#operator=' + 'a_1-'.repeat(8)) {
                 page = document.cookie.includes('fixture=local') ? 'restored' : 'authorized';
                 document.cookie = 'fixture=local; Max-Age=600; SameSite=Strict; Path=/';
-                history.replaceState(null, '', '/');
+                history.replaceState(null, '', '/c/team_1-');
             } else if (!location.hash && document.cookie.includes('fixture=local')) {
                 page = location.pathname === '/' ? 'shared' : 'github';
             }
+            const html = document.documentElement;
+            const custom = JSON.stringify({
+                NewWindow: {key: 'j', ctrl: true, alt: false, shift: true},
+                CloseWindow: {key: '+', ctrl: false, alt: true, shift: false}
+            });
+            function sync() {
+                if (localStorage.map) html.dataset.saturnKeymap = localStorage.map;
+                else delete html.dataset.saturnKeymap;
+            }
+            sync();
+            addEventListener('storage', () => {
+                sync();
+                fetch('/paint/synced');
+            });
+            addEventListener('keydown', e => {
+                if (e.key === '1' || e.key === '2') {
+                    if (e.key === '1') localStorage.map = custom;
+                    else localStorage.removeItem('map');
+                    sync();
+                } else if (e.key === '3') {
+                    html.toggleAttribute('data-saturn-key-capture');
+                    fetch('/paint/toggled');
+                } else if (['t', 'w', 'J', '+'].includes(e.key)) {
+                    e.preventDefault();
+                    fetch('/paint/key-' + e.key);
+                }
+            });
             requestAnimationFrame(() => requestAnimationFrame(() => fetch('/paint/' + page)));
             </script>''')
 
@@ -105,6 +132,25 @@ def exercise(binary, port):
         xdo('windowfocus', first, 'key', 'ctrl+t')
         assert painted.get(timeout=15) == '/paint/shared'
         second, = windows() - {first}
+        xdo('windowfocus', first, 'key', '1')
+        assert painted.get(timeout=10) == '/paint/synced'
+        for key in ['t', 'w']:
+            xdo('windowfocus', second, 'key', 'ctrl+' + key)
+            assert painted.get(timeout=10) == '/paint/key-' + key
+        xdo('windowfocus', first, 'key', '3')
+        assert painted.get(timeout=10) == '/paint/toggled'
+        xdo('key', 'alt+KP_Add')
+        assert painted.get(timeout=10) == '/paint/key-+'
+        xdo('key', '3')
+        assert painted.get(timeout=10) == '/paint/toggled'
+        xdo('key', 'ctrl+shift+j')
+        assert painted.get(timeout=15) == '/paint/shared'
+        third, = windows() - {first, second}
+        close(third, 'alt+KP_Add')
+        xdo('windowfocus', second, 'key', '2')
+        assert painted.get(timeout=10) == '/paint/synced'
+        xdo('windowfocus', first, 'key', 'alt+KP_Add')
+        assert painted.get(timeout=10) == '/paint/key-+'
         close(second)
         # Observe only the test session's system browser handoff, not a real browser.
         rule = "type='method_call',interface='org.freedesktop.portal.OpenURI',member='OpenURI'"

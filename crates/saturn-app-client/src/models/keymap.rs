@@ -14,6 +14,8 @@ pub enum Action {
     ToggleAgentLauncher,
     CreateAgent,
     EscapeOrSettings,
+    NewWindow,
+    CloseWindow,
 }
 
 impl Action {
@@ -36,6 +38,8 @@ impl Action {
             Action::ToggleAgentLauncher => "Open agent launcher",
             Action::CreateAgent => "Create agent",
             Action::EscapeOrSettings => "Open settings / dismiss",
+            Action::NewWindow => "New Window",
+            Action::CloseWindow => "Close Window",
         }
     }
 }
@@ -100,6 +104,43 @@ pub struct Keymap {
 }
 
 impl Keymap {
+    pub fn actions(&self) -> impl Iterator<Item = Action> {
+        let desktop = self.bindings.contains_key(&Action::NewWindow);
+        Action::ALL.into_iter().chain(
+            [Action::NewWindow, Action::CloseWindow]
+                .into_iter()
+                .filter(move |_| desktop),
+        )
+    }
+
+    pub fn restore(mut stored: HashMap<Action, KeyBinding>, desktop: bool) -> Self {
+        let new = stored.remove(&Action::NewWindow);
+        let close = stored.remove(&Action::CloseWindow);
+        let mut map = Self::defaults();
+        map.merge(stored);
+        if desktop {
+            // Older keymaps may already use Ctrl+T/W. Preserve custom bindings
+            // and give each missing action the first available alternative.
+            for (action, saved, letter) in [
+                (Action::NewWindow, new, "t"),
+                (Action::CloseWindow, close, "w"),
+            ] {
+                let chord = saved
+                    .into_iter()
+                    .chain([
+                        KeyBinding::new(letter, true, false, false),
+                        KeyBinding::new(letter, true, true, false),
+                    ])
+                    .chain(
+                        ('a'..='z').map(|key| KeyBinding::new(key.to_string(), true, true, true)),
+                    )
+                    .find(|binding| map.lookup(binding).is_none())
+                    .expect("more chords than actions");
+                map.bindings.insert(action, chord);
+            }
+        }
+        map
+    }
     pub fn defaults() -> Self {
         let mut bindings = HashMap::new();
         bindings.insert(
@@ -131,16 +172,6 @@ impl Keymap {
             KeyBinding::new("Escape", false, false, false),
         );
         Self { bindings }
-    }
-
-    pub fn load() -> Self {
-        let mut map = Self::defaults();
-        if let Some(stored) = crate::helpers::storage::get_json::<HashMap<Action, KeyBinding>>(
-            crate::settings::KEYMAP_SETTINGS_KEY,
-        ) {
-            map.merge(stored);
-        }
-        map
     }
 
     /// Overlay persisted overrides; actions absent from `stored` keep their
@@ -177,7 +208,10 @@ impl Keymap {
     }
 
     pub fn reset(&mut self) {
-        *self = Self::defaults();
+        *self = Self::restore(
+            HashMap::new(),
+            self.bindings.contains_key(&Action::NewWindow),
+        );
     }
 }
 
@@ -249,6 +283,47 @@ pub fn resolve_escape(f: &OverlayFlags) -> EscapeOutcome {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn window_chords_share_conflicts_and_reset_only_in_desktop_maps() {
+        let mut map = Keymap::restore(HashMap::new(), true);
+        let new = KeyBinding::new("T", true, false, false);
+        let close = KeyBinding::new("W", true, false, false);
+        assert_eq!(map.lookup(&new), Some(Action::NewWindow));
+        assert_eq!(map.lookup(&close), Some(Action::CloseWindow));
+        assert_eq!(
+            map.rebind(Action::NewWindow, close.clone()),
+            Err(Action::CloseWindow)
+        );
+        assert_eq!(
+            map.rebind(Action::CreateAgent, new.clone()),
+            Err(Action::NewWindow)
+        );
+        let changed = KeyBinding::new("j", true, true, false);
+        map.rebind(Action::CloseWindow, changed.clone()).unwrap();
+        assert_eq!(map.lookup(&changed), Some(Action::CloseWindow));
+        assert_eq!(map.lookup(&close), None);
+        assert_eq!(Keymap::restore(map.bindings.clone(), true), map);
+        let mut browser = Keymap::restore(map.bindings.clone(), false);
+        assert_eq!(browser, Keymap::defaults());
+        browser.rebind(Action::CreateAgent, new).unwrap();
+        browser.reset();
+        assert_eq!(browser.actions().count(), Action::ALL.len());
+        map.reset();
+        assert_eq!(map.lookup(&close), Some(Action::CloseWindow));
+        assert_eq!(map.lookup(&changed), None);
+    }
+
+    #[test]
+    fn upgrading_preserves_preexisting_window_chord_overrides_without_duplicates() {
+        let mut old = Keymap::defaults();
+        let chord = KeyBinding::new("t", true, false, false);
+        old.rebind(Action::CreateAgent, chord.clone()).unwrap();
+        let map = Keymap::restore(old.bindings, true);
+        assert_eq!(map.lookup(&chord), Some(Action::CreateAgent));
+        for action in map.actions() {
+            assert_eq!(map.lookup(&map.binding(action)), Some(action));
+        }
+    }
     use super::*;
 
     fn no_overlays() -> OverlayFlags {

@@ -2,6 +2,7 @@ use dioxus::prelude::*;
 use std::collections::HashMap;
 use wasm_bindgen::{JsCast, JsValue};
 
+mod bindings;
 mod bootstrap;
 mod components;
 mod debug_transcript;
@@ -34,11 +35,11 @@ use models::{
     AvatarModalState, BoxSelectState, CameraState, ConnectionState, CurrentUserState,
     DispatcherState, DraftsState, Edge, EdgeKey, EscapeOutcome, FilesState, GithubAuthState,
     GithubPatState, GraphState, HistoryScrollState, HistoryStreamState, HostGrantsRevision,
-    InboxStreamState, IntegrationsState, KeyBinding, Keymap, LightboxState, ModelContextState,
-    ModelsState, NodePositions, OverlayFlags, ParticleState, PendingBuiltinKeysState,
-    PendingSendsState, PointerState, Position, PresenceState, ProviderKeysState, SimState,
-    StreamingState, TierModelsState, ToastKind, ToastState, TutorialState, UiState, UsersState,
-    WebSearchState, WorkstreamInfo, WorkstreamState,
+    InboxStreamState, IntegrationsState, KeyBinding, LightboxState, ModelContextState, ModelsState,
+    NodePositions, OverlayFlags, ParticleState, PendingBuiltinKeysState, PendingSendsState,
+    PointerState, Position, PresenceState, ProviderKeysState, SimState, StreamingState,
+    TierModelsState, ToastKind, ToastState, TutorialState, UiState, UsersState, WebSearchState,
+    WorkstreamInfo, WorkstreamState,
 };
 use net::{api::AuthError, github_grant::GithubGrantStatus};
 use settings::{DraftSettings, SimSettings, UiSettings, SIM_SETTINGS_KEY, UI_SETTINGS_KEY};
@@ -138,7 +139,7 @@ fn App() -> Element {
     use_context_provider(|| Signal::new(models::WorkState::default()));
     use_context_provider(|| Signal::new(models::RecentSendsState::default()));
     let tutorial = use_context_provider(|| Signal::new(TutorialState::load()));
-    let keymap = use_context_provider(|| Signal::new(Keymap::load()));
+    let keymap = bindings::use_keymap();
     let ws_socket: Signal<Option<web_sys::WebSocket>> =
         use_context_provider(|| Signal::new(None::<web_sys::WebSocket>));
     let sse_signals = net::sse::SseSignals::from_context();
@@ -199,14 +200,6 @@ fn App() -> Element {
         }
     });
 
-    use_effect(move || {
-        if !settings_loaded() {
-            return;
-        }
-        let bindings = keymap.read().bindings.clone();
-        helpers::storage::set_json(settings::KEYMAP_SETTINGS_KEY, &bindings);
-    });
-
     // Memo dedupes the text projection so file/height churn skips localStorage.
     let draft_texts = use_memo(move || drafts.read().persisted_texts());
     use_effect(move || {
@@ -261,6 +254,7 @@ fn App() -> Element {
                 return;
             };
             match action {
+                Action::NewWindow | Action::CloseWindow => (),
                 Action::ToggleDevPanel => {
                     let current = ui.read().dev_panel_open;
                     ui.write().dev_panel_open = !current;

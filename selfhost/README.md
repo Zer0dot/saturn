@@ -14,6 +14,8 @@ Run `saturn` or `saturn up` to open the packaged desktop client. Relaunch to
 focus an existing window or reopen one after closing the last. The runtime
 keeps running until `saturn down`. **Ctrl+T** opens a new window and
 **Ctrl+W** closes the current one. On macOS, **⌘T** and **⌘W** work too.
+Change either binding in **Settings → Keyboard Shortcuts**. Changes and resets
+apply to all open Saturn windows immediately, not your browser.
 
 - The Linux installer adds a Saturn entry for desktop menus (including drun).
   The AppImage and tarball include WebKitGTK; its sandbox needs unprivileged

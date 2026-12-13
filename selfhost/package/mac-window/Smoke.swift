@@ -33,7 +33,7 @@ func exerciseWindows(_ app: Saturn) {
                                     timestamp: ProcessInfo.processInfo.systemUptime,
                                     windowNumber: window.windowNumber, context: nil,
                                     characters: key, charactersIgnoringModifiers: key,
-                                    isARepeat: false, keyCode: key == "t" ? 17 : 13)!
+                                    isARepeat: false, keyCode: ["t": 17, "w": 13, "n": 45, "k": 40][key]!)!
         NSApp.sendEvent(event)
     }
 
@@ -71,6 +71,68 @@ func exerciseWindows(_ app: Saturn) {
             let restored = await ready(1, "Authorized")
             precondition(first === restored)
         }
+        @MainActor func waitForMenu(_ new: String, _ close: String) async {
+            let file = NSApp.mainMenu!.item(withTitle: "File")!.submenu!
+            let until = Date().addingTimeInterval(10)
+            while Date() < until {
+                if file.item(at: 0)?.keyEquivalent == new,
+                   file.item(at: 1)?.keyEquivalent == close { return }
+                await Task.yield()
+            }
+            fatalError("Expected File menu shortcuts \(new), \(close)")
+        }
+        _ = try! await view.evaluateJavaScript("""
+            const map = JSON.stringify({
+                NewWindow: {key:'n', ctrl:true, shift:false, alt:false},
+                CloseWindow: {key:'k', ctrl:true, shift:false, alt:false}
+            });
+            localStorage.setItem('saturn_settings_keymap', map);
+            document.documentElement.setAttribute('data-saturn-keymap', map);
+            true
+            """)
+        await waitForMenu("n", "k")
+        key("t", .command, in: first)
+        precondition(app.windows.count == 1)
+        key("n", .control, in: first)
+        let second = await ready(2, "Shared")
+        key("w", .command, in: second)
+        precondition(app.windows.count == 2)
+        let other = second.contentView as! WKWebView
+        _ = try! await other.evaluateJavaScript("document.documentElement.setAttribute('data-saturn-key-capture', ''); true")
+        await waitForMenu("", "")
+        key("k", .command, in: second)
+        precondition(app.windows.count == 2)
+        _ = try! await other.evaluateJavaScript("document.documentElement.removeAttribute('data-saturn-key-capture'); true")
+        await waitForMenu("n", "k")
+        key("k", .command, in: second)
+        _ = await ready(1, "Authorized")
+
+        key("n", .command, in: first)
+        let popup = await ready(2, "Shared")
+        let login = popup.contentView as! WKWebView
+        _ = try! await login.evaluateJavaScript("""
+            document.documentElement.setAttribute('data-saturn-keymap', JSON.stringify({
+                CloseWindow: {key:'k', ctrl:false, shift:false, alt:false}
+            }));
+            true
+            """)
+        await waitForMenu("t", "k")
+        login.load(URLRequest(url: session.origin.appendingPathComponent("preview")))
+        _ = await ready(2, "Sign in")
+        _ = try! await login.evaluateJavaScript("document.querySelector('input').focus(); true")
+        await waitForMenu("t", "")
+        key("k", [], in: popup)
+        precondition(app.windows.count == 2)
+        popup.performClose(nil)
+        _ = await ready(1, "Authorized")
+        _ = try! await view.evaluateJavaScript("""
+            localStorage.removeItem('saturn_settings_keymap');
+            document.documentElement.setAttribute('data-saturn-keymap', '{}');
+            true
+            """)
+        await waitForMenu("t", "w")
+        key("n", .command, in: first)
+        precondition(app.windows.count == 1)
         first.orderOut(nil)
         let child = Process()
         let input = Pipe(), output = Pipe()

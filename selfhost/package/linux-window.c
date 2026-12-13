@@ -163,20 +163,134 @@ static gboolean decide(WebKitWebView *view, WebKitPolicyDecision *decision,
     return TRUE;
 }
 
-static gboolean key_press(GtkWindow *window, GdkEventKey *key, gpointer data) {
-    (void)data;
-    if ((key->state & gtk_accelerator_get_default_mod_mask()) != GDK_CONTROL_MASK)
+typedef struct {
+    guint key;
+    guint modifiers;
+} Shortcut;
+
+static Shortcut new_window = { GDK_KEY_t, GDK_CONTROL_MASK };
+static Shortcut close_window = { GDK_KEY_w, GDK_CONTROL_MASK };
+
+static guint web_key(const char *name) {
+    if (g_utf8_strlen(name, -1) == 1)
+        return gdk_unicode_to_keyval(g_utf8_get_char(name));
+    static const struct { const char *name; guint key; } named[] = {
+        { "Enter", GDK_KEY_Return }, { "Backspace", GDK_KEY_BackSpace },
+        { "ArrowLeft", GDK_KEY_Left }, { "ArrowRight", GDK_KEY_Right },
+        { "ArrowUp", GDK_KEY_Up }, { "ArrowDown", GDK_KEY_Down },
+        { "PageUp", GDK_KEY_Page_Up }, { "PageDown", GDK_KEY_Page_Down },
+    };
+    for (size_t i = 0; i < G_N_ELEMENTS(named); i++)
+        if (!strcmp(name, named[i].name))
+            return named[i].key;
+    return gdk_keyval_from_name(name);
+}
+
+static Shortcut shortcut(JSCValue *message, guint index, guint fallback) {
+    g_autoptr(JSCValue) key = jsc_value_object_get_property_at_index(message, index);
+    g_autoptr(JSCValue) mask = jsc_value_object_get_property_at_index(message, index + 1);
+    if (!jsc_value_is_string(key))
+        return (Shortcut){ fallback, GDK_CONTROL_MASK };
+    g_autofree char *name = jsc_value_to_string(key);
+    int bits = jsc_value_to_int32(mask);
+    return (Shortcut){ web_key(name), (bits & 1 ? GDK_CONTROL_MASK : 0) |
+        (bits & 2 ? GDK_MOD1_MASK : 0) | (bits & 4 ? GDK_SHIFT_MASK : 0) };
+}
+
+static gboolean canvas_page(const char *uri) {
+    if (!uri || !g_str_has_prefix(uri, root))
         return FALSE;
-    switch (gdk_keyval_to_lower(key->keyval)) {
-    case GDK_KEY_t:
-        open_window(root, FALSE);
-        return TRUE;
-    case GDK_KEY_w:
-        gtk_window_close(window);
-        return TRUE;
-    default:
-        return FALSE;
+    const char *path = uri + strlen(root);
+    if (!g_str_has_prefix(path, "c/"))
+        return local_path(uri, "");
+    const char *id = path + 2;
+    size_t n = strspn(id, G_CSET_A_2_Z G_CSET_a_2_z G_CSET_DIGITS "_-");
+    const char *suffix = id + n;
+    if (*suffix == '/')
+        suffix++;
+    return n >= 1 && n <= 64 && (!*suffix || *suffix == '?' || *suffix == '#');
+}
+
+static void keymap_changed(WebKitUserContentManager *manager, WebKitJavascriptResult *result,
+                           WebKitWebView *view) {
+    (void)manager;
+    const char *uri = webkit_web_view_get_uri(view);
+    if (!canvas_page(uri))
+        return;
+    JSCValue *message = webkit_javascript_result_get_js_value(result);
+    g_autoptr(JSCValue) capture = jsc_value_object_get_property_at_index(message, 0);
+    g_autoptr(JSCValue) typing = jsc_value_object_get_property_at_index(message, 1);
+    g_object_set_data(G_OBJECT(view), "capture", GINT_TO_POINTER(jsc_value_to_boolean(capture)));
+    g_object_set_data(G_OBJECT(view), "typing", GINT_TO_POINTER(jsc_value_to_boolean(typing)));
+    if (jsc_value_object_has_property(message, "2")) {
+        new_window = shortcut(message, 2, GDK_KEY_t);
+        close_window = shortcut(message, 4, GDK_KEY_w);
     }
+}
+
+static void watch_keymap(WebKitWebView *view) {
+    // Only the isolated main-frame observer can post settings, never commands.
+    g_autofree char *source = g_strdup_printf(
+        "if (location.origin + '/' === '%s' && /^[/](c[/][A-Za-z0-9_-]{1,64}[/]?)?$/.test(location.pathname)) {"
+        "  const html = document.documentElement;"
+        "  const chord = b => [b?.key ?? null, b?.ctrl | b?.alt << 1 | b?.shift << 2];"
+        "  function sync(update) {"
+        "    const el = document.activeElement;"
+        "    const state = [html.hasAttribute('data-saturn-key-capture'),"
+        "      !!(el?.isContentEditable || el?.matches('input, textarea, select, iframe'))];"
+        "    if (update) {"
+        "      let map;"
+        "      try { map = JSON.parse(html.dataset.saturnKeymap); } catch {}"
+        "      state.push(...chord(map?.NewWindow), ...chord(map?.CloseWindow));"
+        "    }"
+        "    webkit.messageHandlers.keymap.postMessage(state);"
+        "  }"
+        "  new MutationObserver(records => sync(records.some(r => r.attributeName === 'data-saturn-keymap')))"
+        "    .observe(html, {attributeFilter:['data-saturn-keymap','data-saturn-key-capture']});"
+        "  for (const type of ['focusin','focusout']) document.addEventListener(type, () => sync(false), true);"
+        "  sync(html.hasAttribute('data-saturn-keymap'));"
+        "}", root);
+    WebKitUserContentManager *manager = webkit_web_view_get_user_content_manager(view);
+    g_signal_connect_object(manager, "script-message-received::keymap", G_CALLBACK(keymap_changed), view, 0);
+    webkit_user_content_manager_register_script_message_handler_in_world(manager, "keymap", "Saturn");
+    WebKitUserScript *script = webkit_user_script_new_for_world(source, WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
+        WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_END, "Saturn", NULL, NULL);
+    webkit_user_content_manager_add_script(manager, script);
+    webkit_user_script_unref(script);
+}
+
+static gboolean key_press(GtkWindow *window, GdkEventKey *key, WebKitWebView *view) {
+    guint mask = key->state & gtk_accelerator_get_default_mod_mask();
+    if (key->state & (GDK_META_MASK | GDK_SUPER_MASK | GDK_MOD4_MASK))
+        mask = (mask & ~(GDK_META_MASK | GDK_SUPER_MASK | GDK_MOD4_MASK)) | GDK_CONTROL_MASK;
+    const char *uri = webkit_web_view_get_uri(view);
+    gboolean canvas = canvas_page(uri);
+    if (canvas && g_object_get_data(G_OBJECT(view), "capture"))
+        return FALSE;
+    if (!(mask & (GDK_CONTROL_MASK | GDK_MOD1_MASK)) &&
+        (!canvas || g_object_get_data(G_OBJECT(view), "typing")))
+        return FALSE;
+    guint value = key->keyval;
+    if (value >= GDK_KEY_A && value <= GDK_KEY_Z)
+        value = gdk_keyval_to_lower(value);
+    else if (value == GDK_KEY_ISO_Left_Tab || value == GDK_KEY_KP_Tab)
+        value = GDK_KEY_Tab;
+    else if (value == GDK_KEY_KP_Enter)
+        value = GDK_KEY_Return;
+    else if (value == GDK_KEY_KP_Space)
+        value = GDK_KEY_space;
+    else if (value == GDK_KEY_KP_Equal)
+        value = GDK_KEY_equal;
+    else if (value >= GDK_KEY_KP_Multiply && value <= GDK_KEY_KP_9)
+        // Keypad operators and digits follow ASCII ordering from '*' to '9'.
+        value = GDK_KEY_asterisk + (value - GDK_KEY_KP_Multiply);
+    if (value == new_window.key && mask == new_window.modifiers)
+        open_window(root, FALSE);
+    else if (value == close_window.key && mask == close_window.modifiers)
+        gtk_window_close(window);
+    else
+        return FALSE;
+    return TRUE;
 }
 
 static void loaded(WebKitWebView *view, WebKitLoadEvent event, GtkWidget *window) {
@@ -208,14 +322,19 @@ static GtkWidget *create_view(WebKitWebView *parent, WebKitNavigationAction *act
     if (parent && g_object_get_data(G_OBJECT(parent), "github"))
         return NULL;
     GtkWidget *window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
-    GtkWidget *view = parent ? webkit_web_view_new_with_related_view(parent) : webkit_web_view_new();
+    // A popup needs its own content manager for per-window capture state.
+    g_autoptr(WebKitUserContentManager) manager = webkit_user_content_manager_new();
+    GtkWidget *view = parent ? g_object_new(WEBKIT_TYPE_WEB_VIEW, "related-view", parent,
+        "settings", webkit_web_view_get_settings(parent), "user-content-manager", manager, NULL)
+        : webkit_web_view_new_with_user_content_manager(manager);
     if (!parent)
         webkit_settings_set_user_agent_with_application_details(
             webkit_web_view_get_settings(WEBKIT_WEB_VIEW(view)), "SaturnDesktop", "1");
     gtk_window_set_title(GTK_WINDOW(window), "Saturn");
     gtk_window_set_default_size(GTK_WINDOW(window), 1280, 820);
     gtk_container_add(GTK_CONTAINER(window), view);
-    g_signal_connect(window, "key-press-event", G_CALLBACK(key_press), NULL);
+    watch_keymap(WEBKIT_WEB_VIEW(view));
+    g_signal_connect(window, "key-press-event", G_CALLBACK(key_press), view);
     g_signal_connect(view, "decide-policy", G_CALLBACK(decide), NULL);
     g_signal_connect(view, "create", G_CALLBACK(create_view), NULL);
     g_signal_connect(view, "load-changed", G_CALLBACK(loaded), window);
