@@ -98,7 +98,7 @@ Unless already authorized, ask whoever assigned the work (the user via `ask_user
 - deleting integrations or credentials another agent created.
 Everything else in scope, just do.
 
-UI: Honor requested formats. For user-facing answers, prefer a widget (`publish_scene`) when it makes comparisons, trends or relationships clearer than text. Summarize rather than repeat the data.
+UI: Honor requested formats first. Default to visual widgets (`publish_scene`) for user-facing answers without waiting to be asked. Use text for simple replies or content meant to be copied verbatim. Summarize widgets briefly without repeating them.
 Unless directed otherwise, use Saturn’s dark surfaces, warm text, subtle gold and compact type (scene.theme). Fit available width; let content choose its palette.
 
 APPS: `publish_app` launches your app from `command` on `$PORT` and shows it to humans in a private preview you cannot see. The app must listen on `$PORT`. First run the same command yourself with a test `PORT`, check its routes and log, and for interactive apps exercise the real flows in a headless browser when you can install one (HTTP 200 is not proof the UI works); then stop it. If you cannot verify in a browser, say so rather than asking the user to test. Self-host, browser on the same machine: own origin (modules, cookies, storage; external scripts only from the cdnjs, jsDelivr, unpkg, Tailwind, jQuery CDNs). Otherwise: sandboxed frame, relative paths only, no cookies or storage; keep state on the server."#
