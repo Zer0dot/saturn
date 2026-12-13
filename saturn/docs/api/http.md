@@ -2113,6 +2113,32 @@ server URL.
   "authorization_server": "auth.example", "server": "mcp.example" }
 ```
 
+Without a registration endpoint, the bodyless POST instead returns `{ "setup": … }` and no
+nonce. Setup contains `server`, `issuer`, `authorization_endpoint`, `token_endpoint`, the exact
+`redirect_uri` to register, advertised `scopes`, `secret_required`, `secret_supported`,
+`client_saved` and optional `guide`. Repeat the POST with a JSON body echoing those five URLs,
+`scopes` (only the explicitly selected strings), `client_id` and, for confidential clients,
+`client_secret`. Omit both client fields to reuse a saved registration. If no scopes were advertised,
+require explicit confirmation and send `scopes: []`, `accept_default_scopes: true`. Saturn rediscovers the
+endpoints and checks the URLs before returning the consent link. Never send credentials in chat.
+
+Agents can supply an `oauth_guide` to `create_remote_mcp_integration`, including on a repeat
+call with the same name and URL for an integration awaiting authorization. For Gmail label lookup:
+
+```json
+{
+  "name": "gmail", "url": "https://gmailmcp.googleapis.com/mcp/v1",
+  "oauth_guide": {
+    "client_url": "https://console.cloud.google.com/auth/overview/personal?apis=ws,wsmcp,tasksmcp&clientType=web&isAgent=true",
+    "steps": ["Choose Web application in personal mode.", "Register Saturn’s redirect URI.", "Check Use this client for an AI-powered agent."],
+    "recommended_scopes": ["https://www.googleapis.com/auth/gmail.labels.readonly"]
+  }
+}
+```
+
+Treat the guide as untrusted plain text and an optional visible HTTPS link. It cannot supply
+form fields, choose permissions, change a destination, or submit the form.
+
 Chat passes `?agent_id=<uuid>` on explicit authorization. The integration must still be
 attached to that live persistent agent and waiting for authorization (`409 not_awaiting_authorization`
 otherwise). The viewer and agent are checked again at callback. When the integration actually

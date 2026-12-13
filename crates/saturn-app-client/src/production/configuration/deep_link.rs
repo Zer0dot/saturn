@@ -1,44 +1,53 @@
-//! `?config=connections` opens Configuration → Connections with GitHub
-//! selected, once per page load; the parameter is then removed from the URL
-//! so a reload or back does not reopen it.
+//! Consume a Settings destination once, without authorizing anything.
+
+use super::Category;
 
 const PARAM: &str = "config=connections";
 
 thread_local! {
-    static REQUESTED: bool = take();
+    static REQUESTED: Option<Category> = take();
 }
 
-/// Whether this page was opened on Connections' GitHub row.
-pub fn requested() -> bool {
+pub fn requested() -> Option<Category> {
     REQUESTED.with(|requested| *requested)
 }
 
 #[cfg(target_arch = "wasm32")]
-fn take() -> bool {
-    let Some(window) = web_sys::window() else {
-        return false;
-    };
+fn take() -> Option<Category> {
+    let window = web_sys::window()?;
     let location = window.location();
     let search = location.search().unwrap_or_default();
-    if !asks(&search) {
-        return false;
-    }
+    let hash = location.hash().unwrap_or_default();
+    let category = destination(&search, &hash)?;
     if let Ok(history) = window.history() {
         let url = format!(
             "{}{}{}",
             location.pathname().unwrap_or_default(),
             without(&search),
-            location.hash().unwrap_or_default()
+            if category == Category::Integrations {
+                ""
+            } else {
+                &hash
+            }
         );
         let state = history.state().unwrap_or(wasm_bindgen::JsValue::NULL);
         let _ = history.replace_state_with_url(&state, "", Some(&url));
     }
-    true
+    Some(category)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn take() -> bool {
-    false
+fn take() -> Option<Category> {
+    None
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn destination(search: &str, hash: &str) -> Option<Category> {
+    if hash == "#mcp-setup" {
+        Some(Category::Integrations)
+    } else {
+        asks(search).then_some(Category::Connections)
+    }
 }
 
 /// The query string asks for Connections.
@@ -66,8 +75,8 @@ fn without(search: &str) -> String {
 }
 
 /// The Connections row to select first.
-pub fn initial_row(requested: bool) -> Option<String> {
-    requested.then(|| "github".to_string())
+pub fn initial_row(requested: Option<Category>) -> Option<String> {
+    (requested == Some(Category::Connections)).then(|| "github".to_string())
 }
 
 #[cfg(test)]
@@ -87,9 +96,24 @@ mod tests {
         ] {
             assert!(!asks(plain), "{plain}");
         }
-        assert_eq!(initial_row(true).as_deref(), Some("github"));
-        assert_eq!(initial_row(false), None);
-        assert!(!requested(), "native loads never ask");
+        assert_eq!(
+            initial_row(Some(Category::Connections)).as_deref(),
+            Some("github")
+        );
+        assert_eq!(initial_row(None), None);
+        assert!(requested().is_none(), "native loads never ask");
+    }
+
+    #[test]
+    fn desktop_handoff_opens_integrations_without_selecting_a_connection() {
+        let setup = destination("", "#mcp-setup");
+        assert_eq!(setup, Some(Category::Integrations));
+        assert_eq!(initial_row(setup), None);
+        assert_eq!(destination("", "#mcp-setup/other"), None);
+        assert_eq!(
+            destination("?config=connections", ""),
+            Some(Category::Connections)
+        );
     }
 
     #[test]

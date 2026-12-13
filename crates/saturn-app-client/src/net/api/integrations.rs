@@ -160,7 +160,6 @@ pub async fn test_http_integration(
     .await
 }
 
-#[cfg(feature = "ui-production")]
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct IntegrationInventoryEntry {
     pub id: String,
@@ -178,7 +177,6 @@ pub struct IntegrationInventoryEntry {
     pub artifact_owner_id: Option<String>,
 }
 
-#[cfg(feature = "ui-production")]
 pub async fn fetch_integration_inventory() -> Result<Vec<IntegrationInventoryEntry>, String> {
     api_call(
         get(&format!("{BASE_URL}/integrations")),
@@ -305,15 +303,40 @@ pub async fn fetch_safe_integration_detail(id: &str) -> Result<SafeIntegrationDe
     .await
 }
 
-/// A prepared remote MCP authorization: the consent URL and the hosts the
-/// user is about to trust.
-#[derive(Deserialize)]
-pub struct McpAuthorization {
-    pub authorization_url: String,
-    #[serde(default)]
-    pub authorization_server: String,
-    #[serde(default)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct McpGuide {
+    pub steps: Vec<String>,
+    pub client_url: Option<String>,
+    pub recommended_scopes: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct McpSetup {
     pub server: String,
+    pub issuer: String,
+    pub authorization_endpoint: String,
+    pub token_endpoint: String,
+    pub redirect_uri: String,
+    pub scopes: Vec<String>,
+    pub client_saved: bool,
+    pub secret_required: bool,
+    pub secret_supported: bool,
+    pub guide: Option<McpGuide>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub enum McpAuthorization {
+    Setup {
+        setup: Box<McpSetup>,
+    },
+    Ready {
+        authorization_url: String,
+        #[serde(default)]
+        authorization_server: String,
+        #[serde(default)]
+        server: String,
+    },
 }
 
 /// `POST /integrations/{id}/mcp/authorize`: prepares the provider consent
@@ -321,11 +344,43 @@ pub struct McpAuthorization {
 pub async fn authorize_mcp_integration(
     id: &str,
     agent_id: Option<&str>,
+    submission: Option<serde_json::Value>,
 ) -> Result<McpAuthorization, String> {
     let endpoint = format!("{BASE_URL}/integrations/{id}/mcp/authorize");
     let mut request = post(&endpoint);
     if let Some(agent) = agent_id {
         request = request.query([("agent_id", agent)]);
     }
-    api_call(request, None, "authorize_mcp_integration", true).await
+    let submitting = submission.is_some();
+    let response = match submission {
+        Some(body) => {
+            request
+                .json(&body)
+                .map_err(|_| "Check client details.")?
+                .send()
+                .await
+        }
+        None => request.send().await,
+    }
+    .map_err(|_| "Could not reach Saturn. Check your connection and retry.")?;
+    if !response.ok() {
+        return Err(authorization_failure(response.status(), submitting).into());
+    }
+    response
+        .json()
+        .await
+        .map_err(|_| "Unexpected OAuth response. Reload Saturn and retry.".into())
+}
+
+// Never echo a response body from a credential submission.
+fn authorization_failure(status: u16, submitting: bool) -> &'static str {
+    match status {
+        401 | 403 => "Reopen Saturn from the launcher and sign in again.",
+        404 | 409 => "Integration or callback unavailable. Refresh Integrations and retry.",
+        501 => "Remote MCP OAuth requires self-hosted Saturn.",
+        _ if submitting => {
+            "Reopen setup. Check the registered redirect URI, client details and scopes."
+        }
+        _ => "Could not prepare sign-in. Check the MCP server URL and OAuth support.",
+    }
 }

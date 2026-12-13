@@ -1,6 +1,6 @@
 //! User-driven OAuth for remote MCP integrations: `POST
-//! /integrations/{id}/mcp/authorize` mints the provider URL plus a browser
-//! nonce cookie; `GET /mcp/oauth/callback` redeems it and reconnects.
+//! /integrations/{id}/mcp/authorize` returns setup or a URL with a nonce
+//! cookie; `GET /mcp/oauth/callback` redeems it and reconnects.
 
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
@@ -59,6 +59,7 @@ async fn authorize(
     Query(query): Query<AuthorizeQuery>,
     headers: HeaderMap,
     jar: CookieJar,
+    body: axum::body::Bytes,
 ) -> Response {
     if crate::tools::ssrf_guard::running_on_fly() {
         return error_response(
@@ -67,9 +68,29 @@ async fn authorize(
             "Remote MCP OAuth is not available on hosted Saturn yet; use a bearer token",
         );
     }
-    if query.agent_id.is_some() && !super::operator::has_callback_authority(&state, &headers) {
+    if !super::operator::has_callback_authority(&state, &headers) {
         return super::operator::forbidden();
     }
+    // Never reflect a deserializer error containing submitted credentials.
+    let input = if body.is_empty() {
+        None
+    } else {
+        let json = headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(';').next())
+            .is_some_and(|t| t.trim().eq_ignore_ascii_case("application/json"));
+        match serde_json::from_slice::<oauth::ClientInput>(&body) {
+            Ok(client) if json => Some(client),
+            _ => {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_oauth_client",
+                    "Invalid OAuth client setup. Reopen setup and check the client details.",
+                )
+            }
+        }
+    };
     let row = match db::get_integration(&state.pool, &int_id).await {
         Ok(Some(row)) => row,
         Ok(None) => {
@@ -120,10 +141,24 @@ async fn authorize(
         server,
         &redirect,
         inline,
+        input,
     )
     .await
     {
-        Ok(started) => {
+        Ok(oauth::Start::Setup(setup)) => {
+            let mut setup = serde_json::json!(setup);
+            if let Some(guide) = row.config.get("oauth_guide").and_then(|value| {
+                crate::tools::create_remote_mcp_integration::validated_guide(value).ok()
+            }) {
+                setup["guide"] = guide;
+            }
+            (
+                [(header::CACHE_CONTROL, "no-store")],
+                Json(serde_json::json!({"setup":setup})),
+            )
+                .into_response()
+        }
+        Ok(oauth::Start::Ready(started)) => {
             let secure = redirect.starts_with("https://");
             let cookie = Cookie::build((cookie_name(&row.id), started.nonce))
                 .http_only(true)
@@ -177,7 +212,15 @@ fn page(status: StatusCode, title: &str, detail: &str) -> Response {
         escape(title),
         escape(detail)
     );
-    (status, Html(body)).into_response()
+    (
+        status,
+        [
+            (header::CACHE_CONTROL, "no-store"),
+            (header::REFERRER_POLICY, "no-referrer"),
+        ],
+        Html(body),
+    )
+        .into_response()
 }
 
 async fn callback(
@@ -218,8 +261,14 @@ async fn callback(
             inline_allowed,
         )
         .await;
-        let detail = format!("The provider returned “{error}”. Start again from Saturn.");
-        return page(StatusCode::BAD_REQUEST, "Authorization cancelled", &detail);
+        let detail = match error {
+            "invalid_client" | "unauthorized_client" | "redirect_uri_mismatch" =>
+                "Check the client type, client ID and exact redirect URI, then try again from Saturn.",
+            "invalid_scope" => "Review the selected permissions and try again from Saturn.",
+            "access_denied" => "Access was denied. Start again from Saturn to retry.",
+            _ => "The provider cancelled authorization. Start again from Saturn.",
+        };
+        return page(StatusCode::BAD_REQUEST, "Authorization cancelled", detail);
     }
     let Some(code) = query.code.as_deref().filter(|c| !c.is_empty()) else {
         return page(

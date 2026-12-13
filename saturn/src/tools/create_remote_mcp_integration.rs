@@ -3,6 +3,9 @@
 //! the user clicks Authorize; bearer tokens and `{credential:NAME}` URL
 //! secrets are collected via ask_user. Secrets never pass through the agent.
 
+mod guide;
+pub(crate) use guide::validated_guide;
+
 use super::create_mcp_integration::{
     check_mcp_name_free, clash_note, clashing_tool_names, mcp_name,
 };
@@ -10,7 +13,7 @@ use super::integration_auth::{create_attached_integration, request_integration_c
 use super::{ToolContext, ToolResult};
 use crate::api::integrations::{CredentialStatus, McpServerKind, McpStatus};
 use crate::db;
-use crate::events::IntegrationActor;
+use crate::events::{self, IntegrationActor, SystemEvent};
 use crate::mcp::remote::{self, net, url_secret, RemoteAuthMode, RemoteSpec, BEARER_ENV};
 use crate::mcp::McpError;
 use genai::chat::Tool;
@@ -20,12 +23,10 @@ use std::collections::HashMap;
 pub fn tool() -> Tool {
     Tool::new("create_remote_mcp_integration")
         .with_description(
-            "Connect a remote MCP server by Streamable HTTP URL; tools appear as \
-             `mcp_<name>_<tool>`. `oauth` (default) may return `needs_authorization`: \
-             the user clicks Authorize in Saturn, which runs OAuth. Never ask for or \
-             handle tokens or codes. `bearer` asks the user for a static token. A secret \
-             in the URL: write `{credential:NAME}` in its path or query; the user \
-             supplies it.",
+            "Streamable HTTP MCP → `mcp_<name>_<tool>`. OAuth (default): user clicks Authorize \
+             for `needs_authorization`. Supply verified public oauth_guide; repeat name/URL to \
+             update pending setup. Saturn prompts users for credentials. Never request or \
+             handle secrets or codes.",
         )
         .with_schema(json!({
             "type": "object",
@@ -33,6 +34,14 @@ pub fn tool() -> Tool {
                 "name": {"type": "string", "description": "Unique short name (alphanumeric, -, _)."},
                 "url": {"type": "string", "description": "https endpoint (http only for localhost); may hold `{credential:NAME}` in path/query."},
                 "auth": {"type": "string", "enum": ["oauth", "bearer"]},
+                "oauth_guide": {
+                    "type": "object", "additionalProperties": false,
+                    "properties": {
+                        "steps": {"type": "array", "maxItems": 12, "items": {"type": "string", "maxLength": 512}, "description": "Plain text setup steps, no URLs or secrets (512 bytes each)."},
+                        "client_url": {"type": "string", "maxLength": 2048, "description": "Public HTTPS client registration page, only public setup options (apis, clientType, isAgent), no fragment."},
+                        "recommended_scopes": {"type": "array", "maxItems": 32, "items": {"type": "string", "maxLength": 256}, "description": "Suggested scope names only. Does not grant or request access."}
+                    }
+                },
                 "token_prompt": {"type": "string", "description": "bearer: where to get the token."},
                 "credential_prompts": {"type": "object", "additionalProperties": {"type": "string"}, "description": "NAME → where the user gets each URL credential."}
             },
@@ -81,6 +90,33 @@ pub async fn exec(
             return ToolResult::Error(format!("auth must be 'oauth' or 'bearer', got '{other}'"))
         }
     };
+    let guide = match args.get("oauth_guide") {
+        None => None,
+        Some(_) if bearer => return ToolResult::Error("oauth_guide requires OAuth".into()),
+        Some(value) => {
+            let guide = match validated_guide(value) {
+                Ok(g) => g,
+                Err(msg) => return ToolResult::Error(msg),
+            };
+            match db::update_pending_mcp_guide(ctx.pool, ctx.agent_id, name, &url, &guide).await {
+                Ok(Some(id)) => {
+                    events::emit(
+                        ctx.events,
+                        SystemEvent::IntegrationUpdated {
+                            id: id.clone(),
+                            agent_id: ctx.agent_id.to_string(),
+                            kind: "mcp".into(),
+                            fields_changed: vec!["oauth_guide".into()],
+                            by: IntegrationActor::Agent(ctx.agent_id.to_string()),
+                        },
+                    );
+                    return needs_authorization(name, id, activity);
+                }
+                Ok(None) => Some(guide),
+                Err(e) => return ToolResult::Error(format!("Failed to update OAuth guide: {e}")),
+            }
+        }
+    };
     if let Err(msg) = check_mcp_name_free(ctx, name).await {
         return ToolResult::Error(msg);
     }
@@ -91,7 +127,7 @@ pub async fn exec(
     }
     secrets.extend(url_names.iter().cloned());
     let pending = !secrets.is_empty();
-    let config = json!({
+    let mut config = json!({
         "kind": "mcp",
         "server_target": url,
         "server_kind": McpServerKind::Http,
@@ -101,6 +137,9 @@ pub async fn exec(
         "auth": if bearer { "bearer" } else { "oauth" },
         "env_var_names": secrets,
     });
+    if let Some(guide) = guide {
+        config["oauth_guide"] = guide;
+    }
     let integration = match create_attached_integration(
         ctx.pool,
         ctx.events,
@@ -203,24 +242,30 @@ pub async fn exec(
                 ),
             }))
         }
-        Err(McpError::NeedsAuthorization(_)) => {
-            let note = if let Some(activity) = activity {
-                activity.awaiting_authorization.push(integration.id.clone());
-                format!("{name} needs the user to authorize it in chat. End your turn; Saturn will let you know when it connects.")
-            } else {
-                remote::needs_authorization_message(name)
-            };
-            ToolResult::Success(json!({
-                "status": McpStatus::NeedsAuthorization,
-                "integration_id": integration.id,
-                "note": note,
-            }))
-        }
+        Err(McpError::NeedsAuthorization(_)) => needs_authorization(name, integration.id, activity),
         Err(e) => ToolResult::Error(format!(
             "Remote MCP integration '{name}' was created but did not connect yet: {e}. \
              Saturn keeps retrying in the background; its tools appear once it connects."
         )),
     }
+}
+
+fn needs_authorization(
+    name: &str,
+    id: String,
+    activity: Option<&mut super::ToolActivity>,
+) -> ToolResult {
+    let note = if let Some(activity) = activity {
+        activity.awaiting_authorization.push(id.clone());
+        format!("{name} needs the user to authorize it in chat. End your turn; Saturn will let you know when it connects.")
+    } else {
+        remote::needs_authorization_message(name)
+    };
+    ToolResult::Success(json!({
+        "status": McpStatus::NeedsAuthorization,
+        "integration_id": id,
+        "note": note,
+    }))
 }
 
 #[cfg(test)]

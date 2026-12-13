@@ -350,3 +350,40 @@ pub async fn set_watcher_poll_cursor(
     .await?;
     Ok(())
 }
+
+/// Check inline authorization and patch only the guide under one write lock.
+pub(crate) async fn update_pending_mcp_guide(
+    pool: &SqlitePool,
+    agent_id: &str,
+    name: &str,
+    url: &str,
+    guide: &serde_json::Value,
+) -> Result<Option<String>, sqlx::Error> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let ids: Vec<String> = sqlx::query_scalar(
+        "SELECT i.id FROM integrations i JOIN agent_integrations ai ON ai.integration_id = i.id
+         WHERE i.kind = 'mcp' AND i.title = ? AND ai.agent_id = ? LIMIT 2",
+    )
+    .bind(name)
+    .bind(agent_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let [id] = ids.as_slice() else {
+        return Ok(None);
+    };
+    if !crate::mcp::remote::waiters::inline_agent_can_authorize(&mut *tx, id, agent_id, url).await?
+    {
+        return Ok(None);
+    }
+    sqlx::query(
+        "UPDATE integrations SET config = json_set(config, '$.oauth_guide', json(?)),
+         updated_at = ? WHERE id = ?",
+    )
+    .bind(guide.to_string())
+    .bind(now())
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Some(id.clone()))
+}

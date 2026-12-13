@@ -15,7 +15,7 @@ pub(crate) mod child_process;
 mod create_http_integration;
 mod create_inbound_webhook;
 mod create_mcp_integration;
-mod create_remote_mcp_integration;
+pub(crate) mod create_remote_mcp_integration;
 pub mod create_schedule;
 mod create_skill;
 pub mod create_watcher;

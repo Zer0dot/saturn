@@ -3,6 +3,9 @@
 //! PKCE, code exchange, refresh and revocation. Every request runs on the
 //! integration's guarded client; tokens live only in the encrypted record.
 
+mod setup;
+pub(crate) use setup::{ClientInput, Setup};
+
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, LazyLock, Weak};
@@ -37,6 +40,8 @@ const REFRESH_BUFFER_SECS: u64 = 30;
 /// encrypted, never returned by the API or shown to an agent.
 #[derive(Serialize, Deserialize)]
 pub struct OAuthRecord {
+    #[serde(default)]
+    attempt: String,
     pub metadata: AuthorizationMetadata,
     /// The authorization server this grant is bound to (RFC 8414 issuer).
     pub issuer: String,
@@ -133,12 +138,11 @@ fn store_error(e: String) -> AuthError {
     AuthError::InternalError(e)
 }
 
-/// A pending authorization: the PKCE verifier plus the authorization server
-/// and client it was started against.
+/// The PKCE verifier and its unique grant attempt, encrypted together.
 #[derive(Serialize, Deserialize)]
 struct Pending {
-    issuer: String,
-    client_id: String,
+    #[serde(default)]
+    attempt: String,
     state: StoredAuthorizationState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     inline: Option<InlineContext>,
@@ -158,8 +162,6 @@ struct DbStateStore {
     key: CredentialKey,
     integration_id: String,
     nonce_hash: String,
-    issuer: String,
-    client_id: String,
     inline: Option<InlineContext>,
 }
 
@@ -167,8 +169,7 @@ struct DbStateStore {
 impl StateStore for DbStateStore {
     async fn save(&self, csrf: &str, state: StoredAuthorizationState) -> Result<(), AuthError> {
         let pending = Pending {
-            issuer: self.issuer.clone(),
-            client_id: self.client_id.clone(),
+            attempt: self.nonce_hash.clone(),
             state,
             inline: self.inline.clone(),
         };
@@ -354,6 +355,7 @@ pub async fn discover(
         .scope
         .map(|s| s.split_whitespace().map(str::to_string).collect())
         .unwrap_or_default();
+    let mut resource_checked = false;
     let mut issuers = Vec::new();
     for prm in prm_urls {
         let Some(doc) = fetch_json(client, &prm, reach).await? else {
@@ -365,12 +367,11 @@ pub async fn discover(
                 "protected resource metadata names {resource:?}, not this server"
             ));
         }
+        resource_checked = true;
         if scopes.is_empty() {
-            if let Some(list) = doc.get("scopes_supported").and_then(|v| v.as_array()) {
-                scopes = list
-                    .iter()
-                    .filter_map(|s| s.as_str().map(str::to_string))
-                    .collect();
+            if let Some(list) = doc.get("scopes_supported") {
+                scopes = serde_json::from_value(list.clone())
+                    .map_err(|_| "Invalid OAuth scope list in resource metadata")?;
             }
         }
         if let Some(list) = doc.get("authorization_servers").and_then(|v| v.as_array()) {
@@ -389,6 +390,9 @@ pub async fn discover(
                 return Err(format!(
                     "authorization server metadata claims issuer {declared:?}, expected {issuer}"
                 ));
+            }
+            if metadata.registration_endpoint.is_none() && scopes.is_empty() && !resource_checked {
+                return Err("Could not verify the MCP server’s OAuth permissions".into());
             }
             validate_metadata(&metadata, &issuer, reach)?;
             prune_revocation(&mut metadata, &issuer_url, reach);
@@ -522,8 +526,12 @@ async fn register_client(
     Ok((registered.client_id, registered.client_secret))
 }
 
-/// Discovers, registers (reusing a registration with the same authorization
-/// server and redirect URI) and mints a PKCE URL bound to a browser nonce.
+pub(crate) enum Start {
+    Ready(Started),
+    Setup(Setup),
+}
+
+/// Re-discover on submission before accepting a client for this server.
 pub(crate) async fn start(
     pool: &SqlitePool,
     key: &CredentialKey,
@@ -531,52 +539,64 @@ pub(crate) async fn start(
     server_url: &str,
     redirect_uri: &str,
     inline: Option<InlineContext>,
-) -> Result<Started, String> {
+    input: Option<ClientInput>,
+) -> Result<Start, String> {
     let server = url::Url::parse(server_url).map_err(|e| e.to_string())?;
     let reach = Reach::for_server(&server);
     net::check_url(server_url, reach)?;
     let client = net::client(reach)?;
-    let found = discover(&client, &server, reach).await?;
+    let mut found = discover(&client, &server, reach).await?;
 
     let lock = grant_lock(integration_id);
     let _held = lock.lock().await;
-    let previous = load(pool, key, integration_id).await?;
+    if server_url_from_db(pool, integration_id).await? != server {
+        return Err("OAuth server changed; restart setup".into());
+    }
+    let mut previous = load(pool, key, integration_id).await?;
     let reusable = previous.as_ref().map(|s| &s.record).filter(|r| {
-        r.issuer == found.issuer
+        r.server == server_url
+            && r.issuer == found.issuer
+            && r.metadata.registration_endpoint == found.metadata.registration_endpoint
             && r.redirect_uri == redirect_uri
             && r.metadata.token_endpoint == found.metadata.token_endpoint
             && r.metadata.authorization_endpoint == found.metadata.authorization_endpoint
     });
 
-    let (client_id, client_secret) = match reusable {
-        Some(r) => (r.client_id.clone(), r.client_secret.clone()),
-        None => {
-            let endpoint =
-                found.metadata.registration_endpoint.as_deref().ok_or(
-                    "the authorization server does not support dynamic client registration",
-                )?;
-            register_client(&client, endpoint, redirect_uri, &found.scopes, reach).await?
+    let (client_id, client_secret) = if let Some(endpoint) = &found.metadata.registration_endpoint {
+        if input.is_some() {
+            return Err("OAuth registration changed; restart setup".into());
         }
+        match reusable {
+            Some(r) => (r.client_id.clone(), r.client_secret.clone()),
+            None => register_client(&client, endpoint, redirect_uri, &found.scopes, reach).await?,
+        }
+    } else {
+        if found.scopes.is_empty()
+            && previous
+                .as_ref()
+                .is_some_and(|old| !old.record.scopes.is_empty())
+        {
+            return Err("Previously selected OAuth scopes are no longer advertised".into());
+        }
+        let setup = Setup::new(&found, server_url, redirect_uri, reusable)?;
+        let Some(input) = input else {
+            return Ok(Start::Setup(setup));
+        };
+        let (id, secret, scopes) = setup.select(input, reusable)?;
+        found.scopes = scopes;
+        (id, secret)
     };
-    let kept = reusable.is_some();
-    if !kept {
-        if let Some(old) = previous.as_ref().map(|s| &s.record) {
-            if let Err(e) = revoke(old).await {
-                tracing::warn!(integration_id, error = %e, "mcp oauth: revocation failed");
-            }
-        }
-    }
+    let kept = reusable.is_some_and(|r| {
+        r.client_id == client_id && r.client_secret == client_secret && r.scopes == found.scopes
+    });
 
     let mut manager = AuthorizationManager::new(server_url)
         .await
         .map_err(|e| e.to_string())?;
     manager.with_client(client).map_err(|e| e.to_string())?;
     manager.set_metadata(found.metadata.clone());
-    let mut config =
+    let config =
         OAuthClientConfig::new(client_id.clone(), redirect_uri).with_scopes(found.scopes.clone());
-    if let Some(secret) = &client_secret {
-        config = config.with_client_secret(secret.clone());
-    }
     manager
         .configure_client(config)
         .map_err(|e| e.to_string())?;
@@ -587,8 +607,6 @@ pub(crate) async fn start(
         key: key.clone(),
         integration_id: integration_id.to_string(),
         nonce_hash: digest(&nonce),
-        issuer: found.issuer.clone(),
-        client_id: client_id.clone(),
         inline,
     });
     let scope_refs: Vec<&str> = found.scopes.iter().map(String::as_str).collect();
@@ -596,10 +614,11 @@ pub(crate) async fn start(
         .get_authorization_url(&scope_refs)
         .await
         .map_err(|e| e.to_string())?;
-    net::check_url(&authorization_url, reach)?;
-
+    let mut authorization_url = net::check_url(&authorization_url, reach)?;
+    setup::offline_access(&mut authorization_url, &found.issuer);
     let version = previous.as_ref().map(|s| s.version);
     let record = OAuthRecord {
+        attempt: digest(&nonce),
         metadata: found.metadata,
         issuer: found.issuer,
         server: server_url.to_string(),
@@ -607,17 +626,25 @@ pub(crate) async fn start(
         client_secret,
         redirect_uri: redirect_uri.to_string(),
         scopes: found.scopes,
-        credentials: previous.filter(|_| kept).and_then(|s| s.record.credentials),
+        credentials: previous
+            .as_mut()
+            .filter(|_| kept)
+            .and_then(|s| s.record.credentials.take()),
     };
     if !save(pool, key, integration_id, &record, version).await? {
         return Err("authorization changed concurrently; try again".into());
     }
-    Ok(Started {
+    if let Some(old) = previous.filter(|_| !kept) {
+        if let Err(e) = revoke(&old.record).await {
+            tracing::warn!(integration_id, error = %e, "mcp oauth: revocation failed");
+        }
+    }
+    Ok(Start::Ready(Started {
         authorization_server: host_of(&record.metadata.authorization_endpoint),
         server: host_of(server_url),
-        authorization_url,
+        authorization_url: authorization_url.to_string(),
         nonce,
-    })
+    }))
 }
 
 /// Why a callback was refused; never carries secrets.
@@ -726,13 +753,17 @@ pub(crate) async fn complete<F: Future<Output = bool>>(
         .map_err(CallbackError::Exchange)?
         .ok_or_else(|| CallbackError::Exchange("no authorization in progress".into()))?;
     let mut record = stored.record;
-    if pending_auth.issuer != record.issuer || pending_auth.client_id != record.client_id {
+    // Even a replacement with the same client ID supersedes older links.
+    if record.attempt.is_empty() || pending_auth.attempt != record.attempt {
         return Err(CallbackError::Superseded);
     }
     check_issuer(&record, iss)?;
-    let server = server_url(pool, &integration_id)
+    let server = server_url_from_db(pool, &integration_id)
         .await
         .map_err(CallbackError::Exchange)?;
+    if url::Url::parse(&record.server).ok().as_ref() != Some(&server) {
+        return Err(CallbackError::Superseded);
+    }
     if let Some(inline) = &pending_auth.inline {
         if url::Url::parse(&inline.server).ok().as_ref() != Some(&server) {
             return Err(CallbackError::Superseded);
@@ -763,6 +794,14 @@ pub(crate) async fn complete<F: Future<Output = bool>>(
         .scopes()
         .map(|s| s.iter().map(|s| s.to_string()).collect())
         .unwrap_or_else(|| record.scopes.clone());
+    if record.metadata.registration_endpoint.is_none()
+        && !record.scopes.is_empty()
+        && !setup::valid_selection(&record.scopes, &granted)
+    {
+        return Err(CallbackError::Exchange(
+            "Provider returned unexpected OAuth scopes".into(),
+        ));
+    }
     record.credentials = Some(StoredCredentials::new(
         record.client_id.clone(),
         Some(token),
@@ -920,18 +959,23 @@ fn exchange_error<RE: std::error::Error + 'static, T: oauth2::ErrorResponse>(
         oauth2::RequestTokenError::ServerResponse(r) => serde_json::to_value(r)
             .ok()
             .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_string))
+            .filter(|code| refusal_needs_user(code))
             .unwrap_or_else(|| "server error".into()),
-        oauth2::RequestTokenError::Request(_) => "request failed".into(),
+        oauth2::RequestTokenError::Request(_) | oauth2::RequestTokenError::Other(_) => {
+            "request failed".into()
+        }
         oauth2::RequestTokenError::Parse(_, _) => "unparseable token response".into(),
-        oauth2::RequestTokenError::Other(m) => m.clone(),
     }
 }
 
-async fn server_url(pool: &SqlitePool, integration_id: &str) -> Result<url::Url, String> {
+async fn server_url_from_db(pool: &SqlitePool, integration_id: &str) -> Result<url::Url, String> {
     let row = db::get_integration(pool, integration_id)
         .await
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "integration no longer exists".to_string())?;
+    if !super::is_oauth_remote(&row) {
+        return Err("integration no longer uses OAuth".into());
+    }
     let raw = row
         .config
         .get("server_target")
@@ -996,7 +1040,7 @@ impl Grant {
             .credentials
             .as_ref()
             .is_some_and(|c| c.token_response.is_some());
-        if !has_token {
+        if !has_token || stored.record.server != server_url {
             return Ok(None);
         }
         let server = url::Url::parse(server_url).map_err(|e| e.to_string())?;
@@ -1015,6 +1059,7 @@ impl Grant {
         load(&self.pool, &self.key, &self.integration_id)
             .await
             .map_err(GrantError::Transient)?
+            .filter(|s| url::Url::parse(&s.record.server).ok().as_ref() == Some(&self.server))
             .ok_or(GrantError::Reauthorize)
     }
 
@@ -1085,6 +1130,12 @@ impl Grant {
             .scopes()
             .map(|s| s.iter().map(|s| s.to_string()).collect())
             .unwrap_or(scopes);
+        if stored.record.metadata.registration_endpoint.is_none()
+            && !creds.granted_scopes.is_empty()
+            && !setup::valid_selection(&creds.granted_scopes, &granted)
+        {
+            return Err(GrantError::Reauthorize);
+        }
         let mut record = stored.record;
         record.credentials = Some(StoredCredentials::new(
             record.client_id.clone(),
@@ -1157,12 +1208,17 @@ async fn revoke(record: &OAuthRecord) -> Result<(), String> {
     if let Some(refresh) = oauth2::TokenResponse::refresh_token(token) {
         tokens.insert(0, (refresh.secret().clone(), "refresh_token"));
     }
+    // Manual client secrets are bound to the confirmed token endpoint only.
+    let secret = record
+        .client_secret
+        .as_ref()
+        .filter(|_| record.metadata.registration_endpoint.is_some());
     for (value, hint) in tokens {
         let body = {
             let mut form = url::form_urlencoded::Serializer::new(String::new());
             form.append_pair("token", &value)
                 .append_pair("token_type_hint", hint);
-            if record.client_secret.is_none() {
+            if secret.is_none() {
                 form.append_pair("client_id", &record.client_id);
             }
             form.finish()
@@ -1171,7 +1227,7 @@ async fn revoke(record: &OAuthRecord) -> Result<(), String> {
             .post(url.as_str())
             .timeout(std::time::Duration::from_secs(10))
             .header("Content-Type", "application/x-www-form-urlencoded");
-        if let Some(secret) = &record.client_secret {
+        if let Some(secret) = secret {
             request = request.basic_auth(&record.client_id, Some(secret));
         }
         let response = request
@@ -1221,6 +1277,7 @@ mod tests {
         .unwrap();
         let key = CredentialKey::from_secret("disposable-fixture-key");
         let mut record = OAuthRecord {
+            attempt: String::new(),
             metadata: Default::default(),
             issuer: "https://as.example".into(),
             server: server.into(),
@@ -1309,6 +1366,7 @@ mod tests {
         }))
         .unwrap();
         let record = OAuthRecord {
+            attempt: String::new(),
             metadata: Default::default(),
             issuer: "https://as.example".into(),
             server: "https://mcp.example/mcp".into(),
@@ -1353,6 +1411,7 @@ mod tests {
     #[test]
     fn callback_iss_is_checked_against_the_bound_issuer() {
         let mut record = OAuthRecord {
+            attempt: String::new(),
             metadata: Default::default(),
             issuer: "https://as.example".into(),
             server: "https://mcp.example/mcp".into(),

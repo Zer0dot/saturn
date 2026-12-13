@@ -873,6 +873,7 @@ fn App() -> Element {
         components::card::avatar_modal::AvatarModalHost {}
         if show_app && !production_ui_on {
             components::tutorial::TutorialOverlay {}
+            components::integrations::mcp_form::DesktopHandoff {}
         }
         {spotlight_demo}
     }

@@ -915,13 +915,14 @@ async fn callbacks_with_wrong_expired_or_foreign_state_are_refused() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "missing browser nonce");
     assert!(page.contains("different browser"), "{page}");
-    let (status, _) = callback(
+    let (status, page) = callback(
         &app,
         &cookie,
-        &format!("error=access_denied&state={state_param}"),
+        &format!("error=redirect_uri_mismatch&state={state_param}"),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(page.contains("exact redirect URI"));
 
     let (status, _) = callback(
         &common::test_app().await.0,
@@ -1708,4 +1709,195 @@ async fn deleting_stops_the_retry_loop_at_once() {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     panic!("retry loop still running after deregister");
+}
+
+fn public_client_input(setup: &Value, scope: &str) -> Value {
+    json!({
+        "server": setup["server"], "issuer": setup["issuer"],
+        "authorization_endpoint": setup["authorization_endpoint"],
+        "token_endpoint": setup["token_endpoint"],
+        "redirect_uri": setup["redirect_uri"],
+        "scopes": [scope], "client_id": "client-1"
+    })
+}
+
+#[tokio::test]
+async fn pre_registered_public_client_grants_only_selected_scope_and_reconnects() {
+    let mocks = mocks_with(None, |meta, resource| {
+        meta.as_object_mut()
+            .unwrap()
+            .remove("registration_endpoint");
+        resource["scopes_supported"] = json!(["labels.readonly", "send", "delete"]);
+    })
+    .await;
+    let (app, state) = app_with_announcing_mcp().await;
+    let cookie = common::make_test_cookie(&app, "owner").await.unwrap();
+    let (agent, mut row) = remote_row(&state.pool, &mocks.mcp_url).await;
+    row.config["oauth_guide"] = json!({
+        "client_url":"https://example.com/clients", "steps":["Create a web client"],
+        "recommended_scopes":["labels.readonly"]
+    });
+    db::update_integration(
+        &state.pool,
+        &row.id,
+        None,
+        Some(&row.config.to_string()),
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        state
+            .mcp
+            .register_remote_for_tool(spec(&row.id, &mocks.mcp_url))
+            .await,
+        Err(McpError::NeedsAuthorization(_))
+    ));
+    let response = authorize_request(&app, &cookie, &row.id, Some(&agent.id)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    assert!(!response.headers().contains_key("set-cookie"));
+    let setup = &common::body_json(response).await["setup"];
+    assert_eq!(setup["server"], mocks.mcp_url);
+    assert_eq!(setup["issuer"], format!("{}/", mocks._auth.uri()));
+    assert_eq!(
+        setup["redirect_uri"],
+        "http://localhost/api/v1/mcp/oauth/callback"
+    );
+    assert_eq!(setup["secret_required"], false);
+    assert_eq!(setup["client_saved"], false);
+    assert_eq!(setup["guide"], row.config["oauth_guide"]);
+    assert!(setup["scopes"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("delete")));
+    let url = format!(
+        "/api/v1/integrations/{}/mcp/authorize?agent_id={}",
+        row.id, agent.id
+    );
+    let post = |input: &Value| {
+        app.clone()
+            .oneshot(common::json_req(Method::POST, &url, &cookie, input))
+    };
+    let mut input = public_client_input(setup, "labels.readonly");
+    for (field, value) in [
+        ("scopes", json!(["labels.readonly send"])),
+        ("scopes", json!(["other"])),
+        ("token_endpoint", json!("https://other.example/token")),
+        ("redirect_uri", json!("https://other.example/callback")),
+        ("unexpected_field", json!(true)),
+    ] {
+        let mut invalid = input.clone();
+        invalid[field] = value;
+        let response = post(&invalid).await.unwrap();
+        assert!(!response.status().is_success(), "{field}");
+        assert!(!common::body_json(response)
+            .await
+            .to_string()
+            .contains("unexpected_field"));
+    }
+    assert!(db::get_mcp_oauth_record(&state.pool, &row.id)
+        .await
+        .unwrap()
+        .is_none());
+    let (auth, _) = read_authorization(post(&input).await.unwrap()).await;
+    assert_eq!(param(&auth, "scope"), "labels.readonly");
+    assert_eq!(param(&auth, "redirect_uri"), setup["redirect_uri"]);
+    let retry =
+        common::body_json(authorize_request(&app, &cookie, &row.id, Some(&agent.id)).await).await;
+    assert_eq!(retry["setup"]["client_saved"], true);
+    assert!(!retry.to_string().contains("client-1"));
+    input.as_object_mut().unwrap().remove("client_id");
+    let (auth, nonce) = read_authorization(post(&input).await.unwrap()).await;
+    *mocks.provider.challenge.lock().unwrap() = Some(param(&auth, "code_challenge"));
+    let (status, page) = callback(
+        &app,
+        &format!("{cookie}; {nonce}"),
+        &format!("code=good-code&state={}", param(&auth, "state")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(status_of(&state.pool, &row.id).await, "connected");
+    mocks.provider.valid.lock().unwrap().clear();
+    state.mcp.call_tool(&row.id, "echo", None).await.unwrap();
+    assert_eq!(*mocks.provider.refreshes.lock().unwrap(), 1);
+    let requests = mocks._auth.received_requests().await.unwrap();
+    assert!(requests.iter().all(|req| req.url.path() != "/register"));
+
+    Mock::given(method("GET"))
+        .and(path("/.well-known/oauth-protected-resource"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "resource": mocks.mcp_url, "authorization_servers": [mocks._auth.uri()]
+        })))
+        .with_priority(1)
+        .mount(&mocks._mcp)
+        .await;
+    let response = authorize_request(&app, &cookie, &row.id, None).await;
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    assert!(common::body_json(response).await.get("setup").is_none());
+}
+
+#[tokio::test]
+async fn confidential_client_setup_requires_credentials_and_never_registers() {
+    let mocks = mocks_with(None, |meta, resource| {
+        meta.as_object_mut()
+            .unwrap()
+            .remove("registration_endpoint");
+        meta["token_endpoint_auth_methods_supported"] =
+            json!(["client_secret_post", "client_secret_basic"]);
+        resource["scopes_supported"] = json!([
+            "https://www.googleapis.com/auth/gmail.labels.readonly",
+            "https://mail.google.com/"
+        ]);
+    })
+    .await;
+    let (app, state) = app_with_announcing_mcp().await;
+    let cookie = common::make_test_cookie(&app, "owner").await.unwrap();
+    let (_, row) = remote_row(&state.pool, &mocks.mcp_url).await;
+    let body = common::body_json(authorize_request(&app, &cookie, &row.id, None).await).await;
+    let setup = &body["setup"];
+    assert_eq!(setup["secret_required"], true);
+    assert_eq!(setup["secret_supported"], true);
+    assert!(body.get("authorization_url").is_none());
+    let request = common::json_req(
+        Method::POST,
+        &format!("/api/v1/integrations/{}/mcp/authorize", row.id),
+        &cookie,
+        &public_client_input(
+            setup,
+            "https://www.googleapis.com/auth/gmail.labels.readonly",
+        ),
+    );
+    let response = app.oneshot(request).await.unwrap();
+    assert!(!response.status().is_success());
+    assert!(mocks
+        ._auth
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .all(|req| req.method == Method::GET));
+    assert!(db::get_mcp_oauth_record(&state.pool, &row.id)
+        .await
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn malformed_scope_metadata_cannot_offer_default_access() {
+    for bad in [
+        json!(null),
+        json!(true),
+        json!([123]),
+        json!(["read", null]),
+    ] {
+        let mocks = mocks_with(None, |meta, resource| {
+            meta.as_object_mut()
+                .unwrap()
+                .remove("registration_endpoint");
+            resource["scopes_supported"] = bad.clone();
+        })
+        .await;
+        assert!(refused_authorization(&mocks).await.contains("scope list"));
+    }
 }
