@@ -153,6 +153,22 @@ pub struct NavigationModel {
     pub recent_sent: Vec<String>,
 }
 impl NavigationModel {
+    /// An eligible question already links to this agent. Keep that shortcut
+    /// until answered, then show the error if the agent still needs help.
+    pub fn needs_you_errors(&self) -> Vec<&AgentRow> {
+        self.agents
+            .iter()
+            .filter(|agent| {
+                agent.status == AgentStatus::Error
+                    && !agent.id.starts_with("local-")
+                    && !self
+                        .needs_you
+                        .iter()
+                        .any(|row| row.pending_requests > 0 && row.agent_id == agent.id)
+            })
+            .collect()
+    }
+
     /// Up to [`RECENT_VISIBLE`] agents the user last sent to that are still on the rail.
     pub fn recent_rows(&self) -> Vec<&AgentRow> {
         resolve_rows(&self.agents, &self.recent_sent, RECENT_VISIBLE)

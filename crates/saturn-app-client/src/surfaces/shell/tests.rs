@@ -283,6 +283,62 @@ fn section_heading<'a>(html: &'a str, class: &str) -> &'a str {
 }
 
 #[test]
+fn needs_you_keeps_one_shortcut_until_both_requests_and_error_clear() {
+    let mut navigation = NavigationModel {
+        agents: vec![AgentRow {
+            status: AgentStatus::Error,
+            ..agent()
+        }],
+        needs_you: vec![NeedsYouRow {
+            agent_id: "atlas".into(),
+            agent_name: "Atlas".into(),
+            pending_requests: 2,
+            oldest_request_id: "first".into(),
+            safe_preview: "Pick one".into(),
+        }],
+        ..Default::default()
+    };
+    assert!(navigation.needs_you_errors().is_empty());
+    navigation.needs_you.clear();
+    assert_eq!(navigation.needs_you_errors(), vec![&navigation.agents[0]]);
+    for status in [
+        AgentStatus::Reconnecting,
+        AgentStatus::Working,
+        AgentStatus::Idle,
+    ] {
+        navigation.agents[0].status = status;
+        assert!(navigation.needs_you_errors().is_empty());
+    }
+}
+
+#[test]
+fn needs_you_counts_an_error_alongside_pending_requests() {
+    let html = render(|| {
+        let navigation = NavigationModel {
+            agents: vec![AgentRow {
+                status: AgentStatus::Error,
+                ..agent()
+            }],
+            needs_open: false,
+            needs_you: vec![NeedsYouRow {
+                agent_id: "other".into(),
+                agent_name: "Other".into(),
+                pending_requests: 2,
+                oldest_request_id: "first".into(),
+                safe_preview: "Pick one".into(),
+            }],
+            ..Default::default()
+        };
+        rsx! { ShellNavigation { id: "errors", navigation, sidebar: SidebarState::default(), on_intent: |_| {} } }
+    });
+    let heading = section_heading(&html, "ui-shell-needs");
+    assert!(heading.contains("Needs you · 2 requests · 1 error"));
+    assert!(heading.contains("class=\"ui-shell-count\">3</span>"));
+    assert_eq!(html.matches("ui-shell-request-row").count(), 2);
+    assert!(html.contains("aria-label=\"Atlas · Error\""));
+}
+
+#[test]
 fn needs_you_resolves_avatars_by_id_even_with_duplicate_names() {
     let html = render(|| {
         let needs_you = ["atlas", "unknown", "other"]

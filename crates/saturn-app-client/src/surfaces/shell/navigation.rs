@@ -66,7 +66,14 @@ pub fn ShellNavigation(
     let needs_id = format!("{id}-needs");
     let tree_id = format!("{id}-agents");
     let favorites_id = format!("{id}-favorites");
-    let total = needs_you_total(&navigation.needs_you);
+    let errors = navigation.needs_you_errors();
+    let requests = needs_you_total(&navigation.needs_you);
+    let total = requests + errors.len();
+    let needs_label = match errors.len() {
+        0 => format!("Needs you · {requests} requests"),
+        1 => format!("Needs you · {requests} requests · 1 error"),
+        n => format!("Needs you · {requests} requests · {n} errors"),
+    };
     let recent_rows: Vec<AgentRow> = navigation.recent_rows().into_iter().cloned().collect();
     let recent_id = format!("{id}-recent");
     let branches = branch_rows(&navigation.agents);
@@ -104,7 +111,7 @@ pub fn ShellNavigation(
                 }
                 section { class: "ui-shell-needs", aria_label: "Needs you",
                     button { class: "ui-shell-section-toggle", aria_expanded: navigation.needs_open.to_string(), aria_controls: needs_id.clone(),
-                        aria_label: format!("Needs you · {total} requests"),
+                        aria_label: needs_label,
                         onclick: move |_| on_intent.call(ShellIntent::ToggleNeeds),
                         span { class: "ui-shell-disclosure", aria_hidden: "true", if navigation.needs_open { "⌄" } else { "›" } }
                         span { class: "ui-shell-label", "Needs you" }
@@ -126,6 +133,17 @@ pub fn ShellNavigation(
                                     names::AgentName { id: format!("{id}-request-detail-{}", request.agent_id), name: request.safe_preview.clone(), detail: true }
                                 }
                                 span { class: "ui-shell-count", "{request.pending_requests}" }
+                            }
+                        }
+                        for agent in errors {
+                            button { key: "{agent.id}", class: "ui-shell-request-row", title: "{agent.name} · Error",
+                                aria_label: "{agent.name} · Error",
+                                onclick: { let id = agent.id.clone(); move |_| on_intent.call(ShellIntent::SelectAgent(id.clone())) },
+                                AgentAvatar { agent: agent.clone() }
+                                span { class: "ui-shell-label ui-shell-request-text",
+                                    names::AgentName { id: format!("{id}-error-name-{}", agent.id), name: agent.name.clone() }
+                                    span { "Error" }
+                                }
                             }
                         }
                     }
