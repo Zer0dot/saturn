@@ -1,0 +1,22 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="color-scheme" content="dark light">
+<title>Opening sign-in…</title>
+<body>
+<noscript>Enable JavaScript and retry sign-in from the Saturn desktop app.</noscript>
+<script>
+(async () => {
+    const ticket = location.hash.slice(1);
+    history.replaceState(null, '', location.pathname);
+    if (!/^[a-f0-9]{64}$/.test(ticket)) throw Error();
+    const response = await fetch(location.pathname, {
+        method: 'POST', mode: 'same-origin', redirect: 'error', referrerPolicy: 'same-origin',
+        headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ticket})
+    });
+    if (!response.ok) throw Error();
+    const {authorization_url} = await response.json();
+    location.replace(authorization_url);
+})().catch(() => {
+    document.body.textContent = 'This sign-in link is unavailable. Retry authorization from the Saturn desktop app.';
+});
+</script>

@@ -340,7 +340,7 @@ pub enum McpAuthorization {
 }
 
 /// `POST /integrations/{id}/mcp/authorize`: prepares the provider consent
-/// link; also sets the browser nonce cookie the callback checks.
+/// link. Desktop must set the nonce in the system browser, not WebKit.
 pub async fn authorize_mcp_integration(
     id: &str,
     agent_id: Option<&str>,
@@ -348,6 +348,9 @@ pub async fn authorize_mcp_integration(
 ) -> Result<McpAuthorization, String> {
     let endpoint = format!("{BASE_URL}/integrations/{id}/mcp/authorize");
     let mut request = post(&endpoint);
+    if saturn_app_client::desktop_platform().0 {
+        request = request.query([("desktop", "true")]);
+    }
     if let Some(agent) = agent_id {
         request = request.query([("agent_id", agent)]);
     }

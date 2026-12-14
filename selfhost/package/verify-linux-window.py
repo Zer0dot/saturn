@@ -44,8 +44,13 @@ class Canvas(BaseHTTPRequestHandler):
             <a target="_blank" rel="noopener" href="/api/v1/auth/github/app/new?owner=test">GitHub</a>
             <a target="_blank" href="/attachment">Download</a>
             <a download="example.txt" id="file">Blob</a>
-            <a target="_blank" href="/mcp-setup">Setup</a>
+            <div style="display:flex">
+                <a target="_blank" rel="noopener noreferrer" href="/api/v1/mcp/oauth/launch">Connect</a>
+                <a target="_blank" rel="noopener noreferrer" href="/c/team_1-/api/v1/mcp/oauth/launch">Team</a>
+            </div>
             <script>
+            for (const link of document.querySelectorAll('a[rel~="noreferrer"]'))
+                link.hash = 'ab09'.repeat(16);
             for (const event of ['drawn', 'redocked'])
                 addEventListener(event, () => fetch('/paint/' + event), true);
             </script>''')
@@ -273,11 +278,13 @@ def exercise(binary, port):
                 lines = Queue()
                 Thread(target=lambda: [lines.put(line.strip()) for line in monitor.stdout], daemon=True).start()
                 assert 'NameAcquired' in lines.get(timeout=5)
-                xdo('windowfocus', first, 'mousemove', '--window', first, '50', '280', 'click', '1')
-                while 'member=OpenURI' not in lines.get(timeout=5):
-                    pass
-                assert lines.get(timeout=5) == 'string ""'
-                assert lines.get(timeout=5) == f'string "http://localhost:{port}/#mcp-setup"'
+                for x, prefix in [('50', ''), ('250', '/c/team_1-')]:
+                    xdo('windowfocus', first, 'mousemove', '--window', first, x, '280', 'click', '1')
+                    while 'member=OpenURI' not in lines.get(timeout=5):
+                        pass
+                    assert lines.get(timeout=5) == 'string ""'
+                    launch = f'http://localhost:{port}{prefix}/api/v1/mcp/oauth/launch#' + 'ab09' * 16
+                    assert lines.get(timeout=5) == f'string "{launch}"'
             finally:
                 monitor.terminate()
         xdo('windowfocus', first, 'mousemove', '--window', first, '50', '40', 'click', '1')

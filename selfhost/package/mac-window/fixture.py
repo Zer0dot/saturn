@@ -23,7 +23,9 @@ class Canvas(BaseHTTPRequestHandler):
         self.wfile.write((Path(__file__).parent.parent / "window-scene.html").read_bytes())
         if self.path.startswith("/?scene-window="):
             return
-        self.wfile.write(b'''<a id="setup" href="/mcp-setup" target="_blank">Setup</a><script>
+        self.wfile.write(b'''<a id="connect" target="_blank" rel="noopener noreferrer"
+            href="/c/team_1-/api/v1/mcp/oauth/launch">Connect</a><script>
+            document.getElementById('connect').hash = 'ab09'.repeat(16);
             let title = 'No authorization';
             if (location.hash === '#operator=' + 'a'.repeat(64)) {
                 document.cookie = 'fixture=local; SameSite=Strict; Path=/';

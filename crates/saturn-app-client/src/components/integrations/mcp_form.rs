@@ -39,21 +39,10 @@ pub fn McpAuthorizePanel(
     name: String,
     stage: AuthorizeStage,
     on_prepare: EventHandler<Option<serde_json::Value>>,
-    #[props(default)] desktop: bool,
     #[props(default)] compact: bool,
 ) -> Element {
     if status != McpStatus::NeedsAuthorization {
         return rsx! {};
-    }
-    if desktop {
-        return rsx! {
-            div { class: "text-xs",
-                a { class: "text-amber-300 underline", href: "/mcp-setup", target: "_blank", rel: "noopener noreferrer",
-                    "Authorize {name} in your browser"
-                }
-                p { "If prompted, run saturn --browser. Select this canvas and open the integration." }
-            }
-        };
     }
     let authorizing = stage == AuthorizeStage::Preparing;
     let cta = if compact {
@@ -171,17 +160,8 @@ pub fn McpAuthorize(
             }
         });
     };
-    #[cfg(target_arch = "wasm32")]
-    let desktop = web_sys::window()
-        .and_then(|w| w.navigator().user_agent().ok())
-        .is_some_and(|ua| {
-            ua.split_ascii_whitespace()
-                .any(|part| part == "SaturnDesktop/1")
-        });
-    #[cfg(not(target_arch = "wasm32"))]
-    let desktop = false;
     rsx! {
-        McpAuthorizePanel { status, name, stage, on_prepare, compact, desktop }
+        McpAuthorizePanel { status, name, stage, on_prepare, compact }
     }
 }
 

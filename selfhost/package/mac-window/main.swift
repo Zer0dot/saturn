@@ -188,9 +188,9 @@ final class Saturn: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigat
             return decisionHandler(allowsFrame(url, in: webView) ? .allow : .cancel)
         }
         guard action.sourceFrame.isMainFrame else { return decisionHandler(.cancel) }
-        if url.absoluteString == "\(session.origin)/mcp-setup" {
-            if action.navigationType == .linkActivated, let source = webView.url, session.local(source) {
-                openBrowser(URL(string: "\(session.origin)/#mcp-setup")!)
+        if session.startsMCPOAuth(url) {
+            if action.navigationType == .linkActivated, let source = webView.url, session.canvasPage(source) {
+                openBrowser(url)
             }
             return decisionHandler(.cancel)
         }

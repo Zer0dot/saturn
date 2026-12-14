@@ -74,7 +74,7 @@ pub(super) fn forbidden() -> Response {
     )
 }
 
-fn origin_rejected() -> Response {
+pub(super) fn origin_rejected() -> Response {
     error_response(
         StatusCode::FORBIDDEN,
         "management_origin_required",
@@ -200,7 +200,12 @@ pub(super) fn request_origin_from_headers(
     canonical_origin(&format!("{scheme}://{host}"))
 }
 
-fn same_origin(state: &AppState, headers: &HeaderMap, method: &Method, callback: bool) -> bool {
+pub(super) fn same_origin(
+    state: &AppState,
+    headers: &HeaderMap,
+    method: &Method,
+    callback: bool,
+) -> bool {
     let Some(expected) = request_origin(state, headers) else {
         return false;
     };
@@ -526,6 +531,11 @@ pub async fn require_authority(
         Err(error) => return super::db_error(error),
     }
     forbidden()
+}
+
+pub(super) fn local_launcher_expiry(state: &AppState, headers: &HeaderMap) -> Option<i64> {
+    let capability = launcher_authority(state, headers)?;
+    is_loopback_http(&capability.origin).then_some(capability.expires)
 }
 
 pub(super) fn has_callback_authority(state: &AppState, headers: &HeaderMap) -> bool {

@@ -647,6 +647,16 @@ pub(crate) async fn start(
     }))
 }
 
+/// A stale desktop link must not replace a newer browser nonce.
+pub(crate) async fn current_attempt(
+    pool: &SqlitePool,
+    key: &CredentialKey,
+    integration: &str,
+    nonce: &str,
+) -> bool {
+    matches!(load(pool, key, integration).await, Ok(Some(stored)) if stored.record.attempt == digest(nonce))
+}
+
 /// Why a callback was refused; never carries secrets.
 #[derive(Debug, thiserror::Error)]
 pub enum CallbackError {

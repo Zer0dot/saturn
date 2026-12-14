@@ -924,12 +924,7 @@ async fn callbacks_with_wrong_expired_or_foreign_state_are_refused() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(page.contains("exact redirect URI"));
 
-    let (status, _) = callback(
-        &common::test_app().await.0,
-        &nonce,
-        &format!("code=good-code&state={state_param}"),
-    )
-    .await;
+    let (status, _) = callback(&app, &nonce, &format!("code=good-code&state={state_param}")).await;
     assert_eq!(
         status,
         StatusCode::FORBIDDEN,
@@ -1900,4 +1895,97 @@ async fn malformed_scope_metadata_cannot_offer_default_access() {
         .await;
         assert!(refused_authorization(&mocks).await.contains("scope list"));
     }
+}
+
+#[tokio::test]
+async fn desktop_launch_binds_the_provider_callback_to_the_external_browser() {
+    let mocks = mocks(None).await;
+    let (app, state) = app_with_announcing_mcp().await;
+    let owner = common::make_test_cookie(&app, "owner").await.unwrap();
+    let (agent, row) = remote_row(&state.pool, &mocks.mcp_url).await;
+    assert!(matches!(
+        state
+            .mcp
+            .register_remote_for_tool(spec(&row.id, &mocks.mcp_url))
+            .await,
+        Err(McpError::NeedsAuthorization(_))
+    ));
+    let path = format!(
+        "/api/v1/integrations/{}/mcp/authorize?desktop=true&agent_id={}",
+        row.id, agent.id
+    );
+    let start = app
+        .clone()
+        .oneshot(common::req(Method::POST, &path, &owner))
+        .await
+        .unwrap();
+    assert_eq!(start.status(), StatusCode::OK);
+    assert!(!start.headers().contains_key("set-cookie"));
+    assert_eq!(start.headers()["cache-control"], "no-store");
+    let start = common::body_json(start).await;
+    let (launch, ticket) = start["authorization_url"]
+        .as_str()
+        .unwrap()
+        .split_once('#')
+        .unwrap();
+    assert_eq!(launch, "/api/v1/mcp/oauth/launch");
+    assert_eq!(ticket.len(), 64);
+    assert!(ticket
+        .bytes()
+        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+    assert_eq!(start["server"], "127.0.0.1");
+    let landing = app
+        .clone()
+        .oneshot(common::get_req(launch, ""))
+        .await
+        .unwrap();
+    assert_eq!(landing.status(), StatusCode::OK);
+    assert_eq!(landing.headers()["referrer-policy"], "no-referrer");
+    assert_eq!(landing.headers()["cache-control"], "no-store");
+    assert!(!landing.headers().contains_key("set-cookie"));
+    let redeem = |cookie: &str| {
+        app.clone().oneshot(common::json_req(
+            Method::POST,
+            launch,
+            cookie,
+            &json!({"ticket": ticket}),
+        ))
+    };
+    let mut foreign = common::json_req(Method::POST, launch, "", &json!({"ticket": ticket}));
+    foreign
+        .headers_mut()
+        .insert("origin", "https://foreign.example".parse().unwrap());
+    assert_eq!(
+        app.clone().oneshot(foreign).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    let response = redeem("").await.unwrap();
+    assert_eq!(response.headers().get_all("set-cookie").iter().count(), 1);
+    let (auth, nonce) = read_authorization(response).await;
+    assert!(nonce.starts_with(&format!("saturn_mcp_oauth_{}=", row.id)));
+    assert_eq!(
+        app.clone()
+            .oneshot(common::req(Method::POST, &path, &nonce))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(redeem("").await.unwrap().status(), StatusCode::GONE);
+    assert!(auth
+        .as_str()
+        .starts_with(&format!("{}/authorize?", mocks._auth.uri())));
+    *mocks.provider.challenge.lock().unwrap() = Some(param(&auth, "code_challenge"));
+    let query = format!("code=good-code&state={}", param(&auth, "state"));
+    assert_eq!(
+        callback(&app, &owner, &query).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(callback(&app, "", &query).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(callback(&app, &nonce, &query).await.0, StatusCode::OK);
+    assert_eq!(
+        callback(&app, &nonce, &query).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(status_of(&state.pool, &row.id).await, "connected");
 }

@@ -9,6 +9,15 @@ func exerciseWindows(_ app: Saturn) {
         let accepted = Session("\(session.origin)#operator=\(token)") != nil
         precondition(accepted == (32...1024).contains(length))
     }
+    let ticket = String(repeating: "ab09", count: 16)
+    let launch = "/api/v1/mcp/oauth/launch#\(ticket)"
+    precondition(session.startsMCPOAuth(URL(string: "\(session.origin)\(launch)")!))
+    for path in ["/c/a.b\(launch)", "/c/\(String(repeating: "a", count: 65))\(launch)",
+                 "/other\(launch)", "\(launch.dropLast())", "\(launch)0", "\(launch.dropLast())A",
+                 "/api/v1/mcp/oauth/launch?extra#\(ticket)", "/mcp-setup"] {
+        precondition(!session.startsMCPOAuth(URL(string: "\(session.origin)\(path)")!))
+    }
+    precondition(!session.startsMCPOAuth(URL(string: "https://example.invalid\(launch)")!))
     precondition(session.localBlob(URL(string: "blob:\(session.origin)/sample")!))
     precondition(!session.localBlob(URL(string: "blob:\(session.origin)@example.invalid/sample")!))
     precondition(!session.web(URL(string: "file:///tmp/test")!))
@@ -60,10 +69,10 @@ func exerciseWindows(_ app: Saturn) {
         var opened: [URL] = []
         app.openBrowser = { opened.append($0) }
         let view = first.contentView as! WKWebView
-        view.evaluateJavaScript("if (navigator.userAgent.includes('SaturnDesktop/1')) document.getElementById('setup').click()", completionHandler: nil)
-        let setupDeadline = Date().addingTimeInterval(10)
-        while opened.isEmpty && Date() < setupDeadline { await Task.yield() }
-        precondition(opened.map { $0.absoluteString } == ["\(session.origin)/#mcp-setup"])
+        view.evaluateJavaScript("if (navigator.userAgent.includes('SaturnDesktop/1')) document.getElementById('connect').click()", completionHandler: nil)
+        let launchDeadline = Date().addingTimeInterval(10)
+        while opened.isEmpty && Date() < launchDeadline { await Task.yield() }
+        precondition(opened.map { $0.absoluteString } == ["\(session.origin)/c/team_1-\(launch)"])
         for modifier: NSEvent.ModifierFlags in [.control, .command] {
             key("0", modifier, in: first)
             key("=", modifier, in: first)

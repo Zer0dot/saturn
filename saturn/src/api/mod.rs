@@ -320,6 +320,7 @@ pub fn router(state: AppState) -> Router {
     let max_upload_bytes = state.config.uploads.max_file_size_bytes;
 
     // `route_layer` only gates routes registered before it; later merges are ungated.
+    let mcp_launches = mcp_oauth::Launches::default();
     let authed = Router::new()
         .merge(agents::routes())
         .merge(demos::routes())
@@ -342,7 +343,7 @@ pub fn router(state: AppState) -> Router {
         .merge(skills::routes())
         .merge(files::routes())
         .merge(integrations::routes())
-        .merge(mcp_oauth::authed_routes())
+        .merge(mcp_oauth::authed_routes(mcp_launches.clone()))
         .merge(provider_keys::routes())
         .merge(host_grants::routes())
         .merge(mcp_commands::routes())
@@ -406,12 +407,7 @@ pub fn router(state: AppState) -> Router {
                 operator::require_callback_authority,
             )),
         )
-        .merge(
-            mcp_oauth::callback_routes().route_layer(middleware::from_fn_with_state(
-                state.clone(),
-                operator::require_callback_authority,
-            )),
-        )
+        .merge(mcp_oauth::callback_routes(mcp_launches))
         .merge(authed)
         // Pick up credential changes another canvas runtime made in the
         // shared user store before any handler reads the in-memory copies.

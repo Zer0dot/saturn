@@ -1,12 +1,14 @@
 //! User-driven OAuth for remote MCP integrations: `POST
-//! /integrations/{id}/mcp/authorize` returns setup or a URL with a nonce
+//! /integrations/{id}/mcp/authorize` returns setup or a URL. The browser gets a nonce
 //! cookie; `GET /mcp/oauth/callback` redeems it and reconnects.
+
+mod desktop;
 
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use axum_extra::extract::cookie::{Cookie, CookieJar, SameSite};
 use serde::Deserialize;
 
@@ -18,12 +20,19 @@ use crate::mcp::remote::{self, oauth};
 const NONCE_COOKIE: &str = "saturn_mcp_oauth_";
 pub const CALLBACK_PATH: &str = "/mcp/oauth/callback";
 
-pub fn authed_routes() -> Router<AppState> {
-    Router::new().route("/integrations/{int_id}/mcp/authorize", post(authorize))
+pub(super) use desktop::Launches;
+
+pub fn authed_routes(launches: Launches) -> Router<AppState> {
+    Router::new()
+        .route("/integrations/{int_id}/mcp/authorize", post(authorize))
+        .layer(Extension(launches))
 }
 
-pub fn callback_routes() -> Router<AppState> {
-    Router::new().route(CALLBACK_PATH, get(callback))
+pub fn callback_routes(launches: Launches) -> Router<AppState> {
+    Router::new()
+        .route(desktop::PATH, get(desktop::landing).post(desktop::redeem))
+        .route(CALLBACK_PATH, get(callback))
+        .layer(Extension(launches))
 }
 
 fn cookie_name(integration_id: &str) -> String {
@@ -49,16 +58,18 @@ fn redirect_uri(state: &AppState, headers: &HeaderMap) -> Result<String, String>
 
 #[derive(Deserialize)]
 struct AuthorizeQuery {
+    #[serde(default)]
+    desktop: bool,
     agent_id: Option<String>,
 }
 
 async fn authorize(
     State(state): State<AppState>,
     auth::CurrentUser(user): auth::CurrentUser,
+    Extension(launches): Extension<Launches>,
     Path(int_id): Path<String>,
     Query(query): Query<AuthorizeQuery>,
     headers: HeaderMap,
-    jar: CookieJar,
     body: axum::body::Bytes,
 ) -> Response {
     if crate::tools::ssrf_guard::running_on_fly() {
@@ -71,6 +82,14 @@ async fn authorize(
     if !super::operator::has_callback_authority(&state, &headers) {
         return super::operator::forbidden();
     }
+    let desktop_expiry = if query.desktop {
+        let Some(expiry) = super::operator::local_launcher_expiry(&state, &headers) else {
+            return super::operator::forbidden();
+        };
+        Some(expiry)
+    } else {
+        None
+    };
     // Never reflect a deserializer error containing submitted credentials.
     let input = if body.is_empty() {
         None
@@ -125,7 +144,7 @@ async fn authorize(
         return error_response(StatusCode::CONFLICT, "not_oauth", "Integration has no URL");
     };
     let inline = query.agent_id.map(|agent_id| oauth::InlineContext {
-        user_id: user.id,
+        user_id: user.id.clone(),
         agent_id,
         canvas_id: state.config.paths.canvas_id.clone(),
         server: server.to_string(),
@@ -158,32 +177,49 @@ async fn authorize(
             )
                 .into_response()
         }
-        Ok(oauth::Start::Ready(started)) => {
-            let secure = redirect.starts_with("https://");
-            let cookie = Cookie::build((cookie_name(&row.id), started.nonce))
-                .http_only(true)
-                .secure(secure)
-                .same_site(SameSite::Lax)
-                .path(cookie_path(&state))
-                .max_age(cookie::time::Duration::seconds(oauth::STATE_TTL_SECS))
-                .build();
-            (
-                jar.add(cookie),
-                [(header::CACHE_CONTROL, "no-store")],
-                Json(serde_json::json!({
-                    "authorization_url": started.authorization_url,
-                    "expires_in": oauth::STATE_TTL_SECS,
-                    "authorization_server": started.authorization_server,
-                    "server": started.server,
-                })),
-            )
-                .into_response()
-        }
+        Ok(oauth::Start::Ready(started)) => match desktop_expiry {
+            Some(expiry) => launches.prepare(&state, row.id, user.id, redirect, expiry, started),
+            None => provider_link(
+                &state,
+                &row.id,
+                &redirect,
+                CookieJar::from_headers(&headers),
+                started,
+            ),
+        },
         Err(msg) => {
             tracing::warn!(integration_id = %row.id, error = %msg, "mcp oauth: start failed");
             error_response(StatusCode::BAD_GATEWAY, "authorization_unavailable", &msg)
         }
     }
+}
+
+fn provider_link(
+    state: &AppState,
+    integration: &str,
+    redirect: &str,
+    jar: CookieJar,
+    started: oauth::Started,
+) -> Response {
+    let secure = redirect.starts_with("https://");
+    let cookie = Cookie::build((cookie_name(integration), started.nonce))
+        .http_only(true)
+        .secure(secure)
+        .same_site(SameSite::Lax)
+        .path(cookie_path(state))
+        .max_age(cookie::time::Duration::seconds(oauth::STATE_TTL_SECS))
+        .build();
+    (
+        jar.add(cookie),
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(serde_json::json!({
+            "authorization_url": started.authorization_url,
+            "expires_in": oauth::STATE_TTL_SECS,
+            "authorization_server": started.authorization_server,
+            "server": started.server,
+        })),
+    )
+        .into_response()
 }
 
 #[derive(Deserialize)]
@@ -225,10 +261,20 @@ fn page(status: StatusCode, title: &str, detail: &str) -> Response {
 
 async fn callback(
     State(state): State<AppState>,
+    Extension(launches): Extension<Launches>,
     Query(query): Query<CallbackQuery>,
     headers: HeaderMap,
     jar: CookieJar,
 ) -> Response {
+    if !super::operator::same_origin(&state, &headers, &axum::http::Method::GET, true) {
+        return super::operator::origin_rejected();
+    }
+    let desktop_user = launches
+        .callback_user(&state, &headers, &jar, query.state.as_deref())
+        .await;
+    if desktop_user.is_none() && !super::operator::has_callback_authority(&state, &headers) {
+        return super::operator::forbidden();
+    }
     let Some(state_param) = query.state.as_deref().filter(|s| !s.is_empty()) else {
         return page(
             StatusCode::BAD_REQUEST,
@@ -241,9 +287,10 @@ async fn callback(
             .map(|c| c.value().to_string())
     };
     let inline_allowed = |integration_id: String, inline: oauth::InlineContext| {
-        let (state, headers) = (&state, &headers);
+        let (state, headers, desktop_user) = (&state, &headers, desktop_user.as_deref());
         async move {
-            match check_inline_context(state, headers, &integration_id, &inline).await {
+            match check_inline_context(state, headers, desktop_user, &integration_id, &inline).await
+            {
                 Ok(allowed) => allowed,
                 Err(e) => {
                     tracing::warn!(error = %e, "mcp oauth: could not validate inline context");
@@ -351,17 +398,22 @@ async fn callback(
 async fn check_inline_context(
     state: &AppState,
     headers: &HeaderMap,
+    desktop_user: Option<&str>,
     integration_id: &str,
     inline: &oauth::InlineContext,
 ) -> Result<bool, sqlx::Error> {
-    let Some(user) = auth::session_user(state, headers).await? else {
-        return Ok(false);
+    let viewer = match desktop_user {
+        Some(id) => id.to_owned(),
+        None => match auth::session_user(state, headers).await? {
+            Some(user) => user.id,
+            None => return Ok(false),
+        },
     };
-    if user.id != inline.user_id || state.config.paths.canvas_id != inline.canvas_id {
+    if viewer != inline.user_id || state.config.paths.canvas_id != inline.canvas_id {
         return Ok(false);
     }
     if db::user_store::is_attached(&state.pool).await?
-        && !db::may_use_canvas(&state.pool, &state.config.paths.canvas_id, &user.id).await?
+        && !db::may_use_canvas(&state.pool, &state.config.paths.canvas_id, &viewer).await?
     {
         return Ok(false);
     }

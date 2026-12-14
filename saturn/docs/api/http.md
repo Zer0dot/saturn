@@ -4,8 +4,9 @@ All endpoints prefixed with `/api/v1`. See [models.md](models.md) for data schem
 
 Authentication has [two documented modes](models.md#authentication). Within `/api/v1`,
 `POST /login`, `GET /auth/github/callback`, and `GET /auth/github/app/callback` are public; the callbacks
-resolve the session themselves and redirect. Every other endpoint requires `__Host-saturn_session`
-(hosted/default features) or `saturn_user` (open/`--no-default-features`) and otherwise returns
+resolve the session themselves and redirect. The MCP OAuth launch and callback routes also
+check their own authorization, described below. Other authenticated endpoints require `__Host-saturn_session`
+(hosted/default features) or `saturn_user` (open/`--no-default-features`) and otherwise return
 `401 unauthorized`. Both modes reject the reserved `system` identity (case-insensitive) with
 `403 forbidden`; login also refuses the name. Open mode still requires `SATURN_SESSION__SECRET` for GitHub
 OAuth-state signing.
@@ -2219,11 +2220,19 @@ integration); `409 callback_base_unavailable` (no usable public base URL); `501
 oauth_unsupported_hosted` (hosted Fly); `502 authorization_unavailable` (discovery/registration
 failed, or a metadata endpoint failed the outbound policy).
 
-`GET /mcp/oauth/callback?code&state[&iss]` (operator authority; no JSON) is the redirect URI,
-built from the browser's Saturn origin (else `[api] external_base_url`). The state is
-single-use, expires after 10 minutes, and must match the nonce cookie of the browser that
-started it; a wrong, replayed, expired or foreign state answers `400` with an HTML page and
-stores nothing, and a callback without the matching nonce does not consume the state. When the
+Desktop adds `desktop=true` to the authorize query (requires loopback launcher authority).
+Setup and provider confirmation stay in the app. Instead of setting the nonce in WebKit, Saturn
+returns `/mcp/oauth/launch#<ticket>` under the canvas API base. Open it in the system browser
+within two minutes. The page strips the fragment, POSTs `{ "ticket": … }` to the same path,
+receives the nonce cookie and replaces itself with the provider sign-in page. The single-use
+ticket and callback authority are specific to this attempt and expire on runtime restart.
+The browser does not need or receive a Saturn login or operator session.
+
+`GET /mcp/oauth/callback?code&state[&iss]` is the redirect URI, built from the browser's Saturn
+origin (else `[api] external_base_url`). Without operator authority or a matching desktop attempt,
+including a replay in a fresh browser, the callback returns `403` JSON. Once authorized, invalid
+or expired state returns `400` HTML. State is single-use, expires after 10 minutes, and requires
+the matching browser nonce. A missing or wrong nonce does not consume valid state. When the
 authorization server advertises `authorization_response_iss_parameter_supported`, `iss` is
 required and must equal the bound issuer (RFC 9207). A link started before the issuer or client
 registration changed is refused. On success the code is exchanged (with the

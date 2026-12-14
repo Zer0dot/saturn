@@ -30,6 +30,19 @@ final class Session {
         url.absoluteString.hasPrefix("blob:\(origin)/")
     }
 
+    func canvasPage(_ url: URL) -> Bool {
+        local(url) && (url.path.isEmpty || url.path.range(
+            of: #"^/(c/[A-Za-z0-9_-]{1,64}/?)?\z"#, options: .regularExpression) != nil)
+    }
+
+    func startsMCPOAuth(_ url: URL) -> Bool {
+        let base = origin.absoluteString
+        guard url.absoluteString.hasPrefix(base) else { return false }
+        return String(url.absoluteString.dropFirst(base.count)).range(
+            of: #"^/(c/[A-Za-z0-9_-]{1,64}/)?api/v1/mcp/oauth/launch#[0-9a-f]{64}\z"#,
+            options: .regularExpression) != nil
+    }
+
     func startsGitHub(_ url: URL) -> Bool {
         local(url) && ["/api/v1/auth/github/start", "/api/v1/auth/github/app/new"].contains(url.path)
     }

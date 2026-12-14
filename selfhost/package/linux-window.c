@@ -88,6 +88,12 @@ static gboolean local_path(const char *uri, const char *path) {
     return length == strlen(path) && !strncmp(relative, path, length);
 }
 
+static gboolean mcp_launch(const char *uri) {
+    return g_str_has_prefix(uri, root) &&
+           g_regex_match_simple("^(c/[A-Za-z0-9_-]{1,64}/)?api/v1/mcp/oauth/launch#[0-9a-f]{64}\\z",
+                                uri + strlen(root), 0, 0);
+}
+
 static gboolean github_start(const char *uri) {
     return local_path(uri, "api/v1/auth/github/start") || local_path(uri, "api/v1/auth/github/app/new");
 }
@@ -146,12 +152,9 @@ static gboolean decide(WebKitWebView *view, WebKitPolicyDecision *decision,
                    !strcmp(uri, "about:srcdoc") && canvas_page(webkit_web_view_get_uri(view))) {
             // WebKitGTK asks for iframe srcdoc as a navigation, not a response.
             return FALSE;
-        } else if (ready && g_str_has_prefix(uri, root) && !strcmp(uri + strlen(root), "mcp-setup")) {
-            const char *source = webkit_web_view_get_uri(view);
-            if (source && g_str_has_prefix(source, root) && webkit_navigation_action_is_user_gesture(action)) {
-                g_autofree char *setup = g_strconcat(root, "#mcp-setup", NULL);
-                open_external(setup);
-            }
+        } else if (ready && mcp_launch(uri)) {
+            if (canvas_page(webkit_web_view_get_uri(view)) && webkit_navigation_action_is_user_gesture(action))
+                open_external(uri);
         } else if (ready && github_start(uri)) {
             // The manifest POST and callback need the same WebKit session.
             const char *source = webkit_web_view_get_uri(view);
