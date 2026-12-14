@@ -4,6 +4,7 @@ use super::flow::ReadIdentity;
 pub(super) struct Handoff {
     key: Option<ReadIdentity>,
     text: String,
+    reasoning: Option<String>,
     baseline: i64,
     ended: bool,
     serial: u64,
@@ -12,6 +13,19 @@ impl Handoff {
     pub fn text_for(&self, agent: &str) -> Option<&str> {
         (self.key.as_ref().is_some_and(|key| key.agent == agent) && !self.text.is_empty())
             .then_some(self.text.as_str())
+    }
+    // Keep the activity above held prose through the same bounded handoff.
+    // Reasoning-only attempts must not keep an extra row alive.
+    pub fn hold_reasoning(&mut self, reasoning: Option<&str>) {
+        self.reasoning = reasoning
+            .filter(|s| !self.text.is_empty() && !s.is_empty() && s.len() <= 256 * 1024)
+            .map(str::to_owned);
+    }
+    pub fn reasoning_for(&self, id: &ReadIdentity) -> Option<&str> {
+        if self.key.as_ref() != Some(id) {
+            return None;
+        }
+        self.reasoning.as_deref()
     }
     pub fn replacement_for(&self, agent: &str, sequence: i64) -> Option<i64> {
         self.key
@@ -28,6 +42,7 @@ impl Handoff {
     ) -> Option<u64> {
         if self.key != key {
             self.text.clear();
+            self.reasoning = None;
             self.ended = false;
             self.key = key;
             self.baseline = settled;
@@ -48,6 +63,7 @@ impl Handoff {
             };
         } else if canonical_present && settled > self.baseline {
             self.text.clear();
+            self.reasoning = None;
             self.ended = false;
             self.serial += 1;
         } else if !self.text.is_empty() && !self.ended {
@@ -60,6 +76,7 @@ impl Handoff {
     pub fn expire(&mut self, serial: u64) {
         if self.serial == serial && self.ended {
             self.text.clear();
+            self.reasoning = None;
         }
     }
 }
@@ -104,6 +121,26 @@ mod tests {
         assert_eq!(h.text_for("a"), None);
         h.expire(expiry);
         assert_eq!(h.text_for("a"), None);
+    }
+    #[test]
+    fn reasoning_retention_tracks_the_selected_answer_and_its_expiry() {
+        let mut state = Handoff::default();
+        let id = key(1).unwrap();
+        state.observe(key(1), Some("answer"), 12, false);
+        state.hold_reasoning(Some("activity"));
+        let timer = state.observe(key(1), None, 12, false).unwrap();
+        assert_eq!(state.reasoning_for(&id), Some("activity"));
+        assert_eq!(state.reasoning_for(&key(2).unwrap()), None);
+        let mut expired = state.clone();
+        expired.expire(timer);
+        assert_eq!(expired.reasoning_for(&id), None);
+        state.observe(key(1), None, 13, true);
+        assert_eq!(state.reasoning_for(&id), None);
+        state.hold_reasoning(Some("no prose"));
+        assert_eq!(state.reasoning_for(&id), None);
+        state.observe(key(1), Some("answer two"), 13, false);
+        state.hold_reasoning(Some(&"x".repeat(256 * 1024 + 1)));
+        assert_eq!(state.reasoning_for(&id), None);
     }
     #[test]
     fn end_before_history_holds_once_then_canonical_row_takes_over() {

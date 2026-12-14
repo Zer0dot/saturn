@@ -726,6 +726,9 @@ pub(super) fn use_history(actions: Actions) -> History {
             sequence,
             canonical_present,
         );
+        if agent_text.as_ref().is_some_and(|text| !text.is_empty()) {
+            next.hold_reasoning(handoff_history.live.read().reasoning.as_deref());
+        }
         if *handoff.peek() != next {
             handoff.set(next);
         }
@@ -825,7 +828,33 @@ pub(super) fn use_display(
         } else {
             None
         };
-        display(&history, text, transcript())
+        // Only bridge the gap between stream_end and canonical insertion.
+        // A new live reasoning attempt belongs *after* the previous held answer.
+        let snapshot = live.read();
+        let held = if text.is_some()
+            && snapshot.connected
+            && !snapshot.live
+            && snapshot.reasoning.is_none()
+        {
+            let view = history.view.read();
+            let replacement = preview().1;
+            let inserted = replacement
+                .is_some_and(|seq| view.snapshot.entries.iter().any(|row| row.seq == Some(seq)));
+            view.epoch.filter(|_| !inserted).and_then(|epoch| {
+                handoff
+                    .read()
+                    .reasoning_for(&ReadIdentity {
+                        agent: view.id.clone(),
+                        session: epoch.session,
+                        revision: epoch.revision,
+                        generation: view.generation,
+                    })
+                    .map(str::to_owned)
+            })
+        } else {
+            None
+        };
+        display(&history, text, transcript(), held)
     })
 }
 
@@ -833,6 +862,7 @@ fn display(
     history: &History,
     visible_stream: Option<String>,
     mut entries: Vec<TranscriptEntry>,
+    held: Option<String>,
 ) -> ConversationDisplay {
     let view = history.view.read();
     let identity = history.identity.read();
@@ -860,8 +890,8 @@ fn display(
         &mut entries,
         &view.id,
         visible_stream.as_deref(),
-        stream_snapshot.reasoning.as_deref(),
-        stream_snapshot.live,
+        stream_snapshot.reasoning.as_deref().or(held.as_deref()),
+        stream_snapshot.live || held.is_some(),
     );
     drop(stream_snapshot);
     let queue_session_current = view

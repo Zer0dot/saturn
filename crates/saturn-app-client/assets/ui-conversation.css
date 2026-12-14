@@ -177,7 +177,7 @@
     .saturn-ui .ui-conversation .cv-composer-text { height: 24px; min-height: var(--ui-composer-input-min-height,24px); padding: 0; }
     .saturn-ui .ui-conversation .cv-composer-footer { margin-top: 0; grid-template-columns: 24px minmax(0,1fr) auto; }
     .saturn-ui .ui-conversation .cv-composer-footer > .cv-file-picker { grid-column: 1; }
-    .saturn-ui .ui-conversation .cv-transcript { padding: 12px 4px 24px; max-height: 60dvh; }
+    .saturn-ui .ui-conversation .cv-transcript { padding: 12px 4px 40px; max-height: 60dvh; }
     .saturn-ui .ui-conversation.cv-fill-parent > .cv-scrollport > .cv-transcript { padding-inline:0; }
     .saturn-ui .ui-conversation .cv-human-bubble { max-width: 94%; }
     .saturn-ui .ui-conversation .cv-inline-edit { width: 100%; }
@@ -220,6 +220,12 @@
 .saturn-ui .cv-transcript-content { max-width:740px; margin:0 auto; }
 .saturn-ui .ui-shell-conversation .cv-transcript-content { width:var(--ui-shell-column); max-width:none; margin-left:var(--ui-shell-transcript-inset); margin-right:0; }
 .saturn-ui .ui-conversation .cv-working { display:flex; align-items:center; gap:8px; min-height:32px; color:var(--ui-muted); font-size:11px; padding:8px 0; }
+/* A trailing Working indicator occupies the existing bottom gutter, so
+   finishing a reply doesn't move the text. In-flow request/queue slots stay intact. */
+.saturn-ui .ui-conversation .cv-transcript:has(> .cv-transcript-content > .cv-working:last-child) { padding-bottom: 20px; }
+@media (max-width: 640px) {
+    .saturn-ui .ui-conversation .cv-transcript:has(> .cv-transcript-content > .cv-working:last-child) { padding-bottom: 8px; }
+}
 .saturn-ui .ui-conversation .cv-working-planet { position:relative; display:inline-block; width:22px; height:16px; flex:none; }
 .saturn-ui .cv-cassini-planet { display:block; width:22px; height:16px; overflow:visible; pointer-events:none; }
 .saturn-ui .ui-shell-exec-orbit.cv-cassini-avatar { animation:none; }

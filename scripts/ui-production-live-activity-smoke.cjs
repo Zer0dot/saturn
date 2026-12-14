@@ -50,6 +50,76 @@ async function scenario(browser, options) {
       await page.locator('.cv-transcript').evaluate(host => { host.scrollTop -= 300; });
       await page.getByRole('button', { name: /Jump to latest/ }).waitFor();
     }
+    if (options.handoff) {
+      // For followers keep the prompt on screen. A disappearing reasoning row
+      // shifts it even when the last line's bottom offset stays constant.
+      const reader = options.handoff === 'reader';
+      const thought = 'I should inspect the next file.';
+      await emit([event('status_changed', { id: 'atlas', status: 'executing' })]);
+      await page.locator('.cv-working').waitFor();
+      const answer = '## Findings\n\n' + '- **Section** with `code`\n- Another item\n\nA paragraph.\n\n'.repeat(reader ? 10 : 1)
+        + '**Reading marker**\n\n```js\nconst value = 42;\n```\n\n' + 'Another paragraph.\n\n'.repeat(reader ? 7 : 1) + '**Final marker**';
+      await emit([
+        event('reasoning_chunk', { agent_id: 'atlas', content: thought }),
+        event('stream_chunk', { agent_id: 'atlas', content: answer }),
+      ]);
+      const host = page.locator('.cv-transcript');
+      await host.getByText('Final marker', { exact: true }).waitFor();
+      if (reader) {
+        await host.evaluate(node => { node.scrollTop -= 260; });
+        await page.getByRole('button', { name: /Jump to latest/ }).waitFor();
+      }
+      await host.evaluate((node, reader) => {
+        window.handoffTrace = [];
+        const sample = () => {
+          if (!window.handoffTrace) return;
+          const markers = [...node.querySelectorAll('strong')].filter(el => el.textContent === (reader ? 'Reading marker' : 'Final marker'));
+          const marker = markers[0];
+          const offset = el => el?.getBoundingClientRect().top - node.getBoundingClientRect().top;
+          window.handoffTrace.push({ count: markers.length, marker: offset(marker),
+            prompt: offset(node.querySelector('[data-entry-id="history-39"]')), viewport: node.clientHeight,
+            top: node.scrollTop, gap: node.scrollHeight - node.clientHeight - node.scrollTop,
+            entry: marker?.closest('[data-entry-id]')?.dataset.entryId, reading: !!document.querySelector('.cv-jump') });
+          requestAnimationFrame(sample);
+        };
+        requestAnimationFrame(sample);
+      }, reader);
+      const frames = count => page.evaluate(async count => {
+        for (let i = 0; i < count; ++i) await new Promise(requestAnimationFrame);
+      }, count);
+      await frames(6);
+      await emit([event('stream_end', { agent_id: 'atlas' })]);
+      // Leave a visible gap between SSE deliveries, not a single batched render.
+      await frames(8);
+      await emit([event('history_updated', { agent_id: 'atlas', entry: row(40, 'assistant', [
+        { ReasoningContent: thought }, { Text: answer },
+      ]) })]);
+      await host.locator('[data-entry-id="history-40"]').filter({ hasText: 'Final marker' }).waitFor();
+      await frames(6);
+      await emit([event('status_changed', { id: 'atlas', status: 'idle' })]);
+      await page.locator('.cv-working').waitFor({ state: 'detached' });
+      await frames(18);
+      const trace = await page.evaluate(() => { const frames = window.handoffTrace; window.handoffTrace = null; return frames; });
+      if (process.env.UI_ACTIVITY_TRACE) fs.writeFileSync(`${process.env.UI_ACTIVITY_TRACE}-${options.name}.json`, JSON.stringify(trace));
+      const first = trace[0];
+      assert.equal(first.entry, 'atlas-stream');
+      assert.equal(trace.at(-1).entry, 'history-40');
+      assert.ok(first.marker > 0 && first.marker < first.viewport);
+      if (!reader) assert.ok(first.prompt > 0 && first.prompt < first.viewport);
+      for (const frame of trace) {
+        const label = `${options.name}: ${JSON.stringify(first)} → ${JSON.stringify(frame)}`;
+        assert.equal(frame.count, 1, label);
+        assert.equal(frame.reading, reader, label);
+        assert.ok(Math.abs(frame.marker - first.marker) <= 1, label);
+        if (!reader) {
+          assert.ok(Math.abs(frame.prompt - first.prompt) <= 1, label);
+          assert.ok(Math.abs(frame.gap) <= 1, label);
+        }
+      }
+      assert.deepEqual(errors, []);
+      console.log(`${options.name}: PASS (${trace.length} continuous frames)`);
+      return;
+    }
     if (options.scrollRace) {
       const host = page.locator('.cv-transcript');
       const jump = page.getByRole('button', { name: /Jump to latest/ });
@@ -144,7 +214,7 @@ async function scenario(browser, options) {
     }
     await stage('ended');
     await emit([event('stream_end', { agent_id: 'atlas' })]);
-    await reasoning.waitFor({ state: 'detached' });
+    await reasoning.waitFor({ state: options.text ? 'attached' : 'detached' });
     await settle('ended');
     await stage('canonical');
     await emit([
@@ -197,9 +267,11 @@ async function scenario(browser, options) {
   } finally { await context.close(); }
 }
 (async () => {
-  const browser = await chromium.launch({ headless: true });
+  const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROMIUM_PATH });
   try {
     for (const options of [
+      { name: 'answer-reader', separate: true, handoff: 'reader' },
+      { name: 'answer-following', separate: true, handoff: 'following' },
       { name: 'stream-scroll-race', scrollRace: true },
       { name: 'following' }, { name: 'empty-text-stream', emptyStream: true },
       { name: 'expanded', expanded: true }, { name: 'text-stream', text: true },
