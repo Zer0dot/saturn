@@ -13,3 +13,6 @@ pub use editor::{EditorState, StagedTextEditor};
 mod tests;
 
 pub mod file_markers;
+
+mod text_attachment;
+pub use text_attachment::text_attachment;

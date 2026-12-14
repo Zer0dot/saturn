@@ -27,6 +27,7 @@ pub fn agent_chat_target(href: &str) -> Option<&str> {
 
 mod code_block;
 use code_block::CodeBlock;
+pub(crate) use code_block::CopyButton;
 
 #[derive(PartialEq)]
 pub enum MdNode {

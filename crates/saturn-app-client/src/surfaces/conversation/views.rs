@@ -598,6 +598,11 @@ fn SentAttachment(
     let mut failed_src = use_signal(|| None::<String>);
     let unavailable = attachment.state == AttachmentState::Unavailable
         || failed_src().is_some_and(|src| attachment.image_src.as_ref() == Some(&src));
+    if attachment.state == AttachmentState::Ready && attachment.image_src.is_none() {
+        if let Some(preview) = crate::ui::text_attachment(&attachment.name, None) {
+            return preview;
+        }
+    }
     rsx! {
         span { class: "cv-attachment cv-sent-attachment",
             if unavailable {

@@ -46,10 +46,25 @@ fn write_clipboard(code: &str) -> Result<js_sys::Promise, wasm_bindgen::JsValue>
 
 #[component]
 pub(super) fn CodeBlock(lang: Option<String>, code: ReadSignal<String>) -> Element {
+    rsx! {
+        div { class: "mb-2 rounded bg-gray-950 border border-gray-700 overflow-hidden",
+            div { class: "flex items-center justify-between px-2 py-0.5 text-[10px] border-b border-gray-700",
+                span { class: "text-gray-500 font-mono", "{lang.as_deref().unwrap_or_default()}" }
+                CopyButton { code, label: "Copy code" }
+            }
+            pre { class: "p-2 text-xs font-mono text-gray-300 overflow-x-auto whitespace-pre-wrap",
+                code { "{code}" }
+            }
+        }
+    }
+}
+
+#[component]
+pub(crate) fn CopyButton(code: ReadSignal<String>, label: &'static str) -> Element {
     let mut feedback = use_signal(CopyFeedback::default);
     let state = feedback.read().state_for(&code.read());
-    let label = match state {
-        CopyState::Ready => "Copy code",
+    let status = match state {
+        CopyState::Ready => label,
         CopyState::Copying => "Copying…",
         CopyState::Copied => "Copied",
         CopyState::Failed => "Copy failed — retry",
@@ -61,56 +76,48 @@ pub(super) fn CodeBlock(lang: Option<String>, code: ReadSignal<String>) -> Eleme
     };
 
     rsx! {
-        div { class: "mb-2 rounded bg-gray-950 border border-gray-700 overflow-hidden",
-            div { class: "flex items-center justify-between px-2 py-0.5 text-[10px] border-b border-gray-700",
-                span { class: "text-gray-500 font-mono", "{lang.as_deref().unwrap_or_default()}" }
-                button {
-                    r#type: "button",
-                    class: "flex items-center gap-1 p-1 rounded hover:text-gray-200 focus-visible:outline focus-visible:outline-1 {color}",
-                    title: "{label}",
-                    aria_label: "Copy code",
-                    disabled: state == CopyState::Copying,
-                    onmousedown: move |event| event.stop_propagation(),
-                    onclick: move |event| {
-                        event.stop_propagation();
-                        let text = code();
-                        feedback.set(CopyFeedback { source: text.clone(), state: CopyState::Copying });
-                        // Start the write in the click handler to retain user activation.
-                        match write_clipboard(&text) {
-                            Ok(promise) => {
-                                spawn(async move {
-                                    let succeeded = wasm_bindgen_futures::JsFuture::from(promise).await.is_ok();
-                                    if let Ok(mut feedback) = feedback.try_write() {
-                                        feedback.finish(&text, succeeded);
-                                    }
-                                });
+        button {
+            r#type: "button",
+            class: "flex items-center gap-1 p-1 rounded hover:text-gray-200 focus-visible:outline focus-visible:outline-1 {color}",
+            title: "{status}",
+            aria_label: label,
+            disabled: state == CopyState::Copying,
+            onmousedown: move |event| event.stop_propagation(),
+            onclick: move |event| {
+                event.stop_propagation();
+                let text = code();
+                feedback.set(CopyFeedback { source: text.clone(), state: CopyState::Copying });
+                // Start the write in the click handler to retain user activation.
+                match write_clipboard(&text) {
+                    Ok(promise) => {
+                        spawn(async move {
+                            let succeeded = wasm_bindgen_futures::JsFuture::from(promise).await.is_ok();
+                            if let Ok(mut feedback) = feedback.try_write() {
+                                feedback.finish(&text, succeeded);
                             }
-                            Err(_) => feedback.write().finish(&text, false),
-                        }
-                    },
-                    svg {
-                        class: "w-3 h-3",
-                        "aria-hidden": "true",
-                        view_box: "0 0 24 24",
-                        fill: "none",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        stroke_linecap: "round",
-                        stroke_linejoin: "round",
-                        if state == CopyState::Copied {
-                            polyline { points: "20 6 9 17 4 12" }
-                        } else {
-                            rect { x: "9", y: "9", width: "13", height: "13", rx: "2", ry: "2" }
-                            path { d: "M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" }
-                        }
+                        });
                     }
-                    span { role: "status", aria_live: "polite",
-                        if state != CopyState::Ready { "{label}" }
-                    }
+                    Err(_) => feedback.write().finish(&text, false),
+                }
+            },
+            svg {
+                class: "w-3 h-3",
+                "aria-hidden": "true",
+                view_box: "0 0 24 24",
+                fill: "none",
+                stroke: "currentColor",
+                stroke_width: "2",
+                stroke_linecap: "round",
+                stroke_linejoin: "round",
+                if state == CopyState::Copied {
+                    polyline { points: "20 6 9 17 4 12" }
+                } else {
+                    rect { x: "9", y: "9", width: "13", height: "13", rx: "2", ry: "2" }
+                    path { d: "M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" }
                 }
             }
-            pre { class: "p-2 text-xs font-mono text-gray-300 overflow-x-auto whitespace-pre-wrap",
-                code { "{code}" }
+            span { role: "status", aria_live: "polite",
+                if state != CopyState::Ready { "{status}" }
             }
         }
     }

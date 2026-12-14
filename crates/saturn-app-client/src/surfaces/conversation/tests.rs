@@ -1246,6 +1246,25 @@ fn composer_resize_handle_has_no_visible_extend_glyph_but_retains_keyboard_label
 }
 
 #[test]
+fn assistant_text_file_starts_collapsed_with_download_and_leaves_pdf_alone() {
+    let html = render(|| {
+        let mut display = conversation();
+        display.entries.push(TranscriptEntry::Assistant {
+            id: "files".into(),
+            streaming: false,
+            text: "[File: notes.TXT (text/plain)] [File: report.pdf (application/pdf)]".into(),
+            attachments: vec![],
+        });
+        rsx! { Conversation { display, on_intent: |_| {} } }
+    });
+    assert!(html.contains("aria-label=\"Preview notes.TXT\""), "{html}");
+    assert!(html.contains("aria-expanded=\"false\""));
+    assert!(html.contains("download=\"notes.TXT\""));
+    assert!(!html.contains("Copy text"));
+    assert!(html.contains("Download report.pdf") && !html.contains("Preview report.pdf"));
+}
+
+#[test]
 fn attachment_substitution_preserves_markdown_structure_and_literal_contexts() {
     let html = render(|| {
         let mut display = conversation();

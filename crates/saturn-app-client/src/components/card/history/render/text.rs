@@ -395,6 +395,19 @@ mod message_scoped_file_url_tests {
     }
 
     #[test]
+    fn text_preview_download_keeps_canvas_and_message_scope() {
+        let mut entry = history_entry(Some(42));
+        entry.content = json!("[File: notes #1.txt (text/plain)]");
+        let html =
+            saturn_app_client::canvas::with_prefix("/c/work", || render_history_attachment(entry));
+        assert!(
+            html.contains("/c/work/api/v1/files/notes%20%231.txt?v=42"),
+            "{html}"
+        );
+        assert!(html.contains("aria-expanded=\"false\""));
+    }
+
+    #[test]
     fn message_scoped_file_url_distinguishes_reused_history_filenames() {
         let first = render_history_attachment(history_entry(Some(41)));
         let second = render_history_attachment(history_entry(Some(42)));
@@ -436,6 +449,9 @@ mod message_scoped_file_url_tests {
 #[component]
 fn FilePlaceholder(filename: String, mime_type: String, message_seq: Option<i64>) -> Element {
     let mut lightbox = use_context::<Signal<crate::models::LightboxState>>();
+    if let Some(preview) = saturn_app_client::ui::text_attachment(&filename, message_seq) {
+        return preview;
+    }
     let url = message_scoped_file_url(&filename, message_seq);
     let is_image = mime_type.starts_with("image/");
 
