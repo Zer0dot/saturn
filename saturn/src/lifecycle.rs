@@ -475,6 +475,7 @@ pub(crate) async fn stop_agent_with_finalization(
         return Err(StopError::AlreadyTerminated);
     }
 
+    let retired = crate::authorization::store::retire_conversation(pool, agent_id).await;
     let was_executing = matches!(
         agent.status,
         AgentStatus::Executing | AgentStatus::Reconnecting
@@ -506,6 +507,7 @@ pub(crate) async fn stop_agent_with_finalization(
         },
     );
 
+    retired?;
     Ok(StopOutcome {
         was_executing,
         obligations_failed,

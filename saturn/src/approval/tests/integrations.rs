@@ -111,6 +111,16 @@ async fn communication_reply_scope_is_direct_only_and_preserves_operator_denials
     .await;
     assert!(matches!(wrong.0, Prepared::Judge(_)) && wrong.1.http.is_none());
 
+    super::answers::restrict(&env, &id, true).await;
+    let (decision, _) = decide_scoped(&ctx, tool, &args, Some(&event)).await;
+    assert!(matches!(
+        decision,
+        Decision::Block {
+            source: DecisionSource::FailClosed,
+            ..
+        }
+    ));
+
     let mut rules = Rules::default();
     rules.deny.push(tool.into());
     save_settings(&env.pool, Mode::Auto, &rules, None)

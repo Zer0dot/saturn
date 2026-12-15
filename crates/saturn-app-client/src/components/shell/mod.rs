@@ -1,4 +1,5 @@
 mod add_provider_modal;
+pub(crate) mod authorization;
 mod dev_panel;
 pub mod inputs;
 mod modal_backdrop;

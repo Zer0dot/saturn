@@ -3,6 +3,7 @@ pub mod api;
 pub mod approval;
 pub mod approval_requests;
 mod ask_snapshot;
+pub(crate) mod authorization;
 pub mod backup;
 pub mod callback_answer;
 mod callback_delivery;

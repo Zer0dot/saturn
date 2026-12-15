@@ -2,6 +2,7 @@ mod agents;
 pub mod auth;
 pub mod auth_codex;
 mod auth_github;
+mod authorization;
 mod backup;
 mod callbacks;
 mod canvases;
@@ -336,6 +337,7 @@ pub fn router(state: AppState) -> Router {
         .merge(work::routes())
         .merge(events::routes())
         .merge(settings::routes())
+        .merge(authorization::routes())
         .merge(tool_approval::routes())
         .merge(rtk::routes())
         .merge(uploads::routes(max_upload_bytes))

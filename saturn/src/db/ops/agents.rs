@@ -1067,13 +1067,18 @@ pub async fn count_executing_agents(pool: &SqlitePool) -> Result<i64, sqlx::Erro
 /// Reset agents stuck mid-turn ('executing'/'reconnecting') to 'idle' on
 /// process resume (interrupted by a process death); returns the reset count.
 pub async fn reset_stuck_executing_agents(pool: &SqlitePool) -> Result<u64, sqlx::Error> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    sqlx::query("DELETE FROM authorization_turns")
+        .execute(&mut *tx)
+        .await?;
     let result = sqlx::query(
         "UPDATE agents SET status = 'idle', last_activity = ? \
          WHERE status IN ('executing', 'reconnecting')",
     )
     .bind(now())
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(result.rows_affected())
 }
 

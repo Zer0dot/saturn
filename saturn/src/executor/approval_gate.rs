@@ -123,7 +123,7 @@ pub fn launch_judges(
 }
 
 impl ExecutorContext {
-    fn approval_judges(&self) -> JudgeSource {
+    pub(crate) fn approval_judges(&self) -> JudgeSource {
         let state = ModelState {
             keys: self.provider_keys.clone(),
             overrides: self.models_overrides.clone(),
@@ -195,6 +195,12 @@ impl ExecutorContext {
                 self.recheck_approved_write(agent, &call, tool_ctx, transcript, mcp_tools)
                     .await
                     && self.approval_actor_current(agent, user).await
+                    && crate::authorization::lineage::current(
+                        &self.pool,
+                        &agent.id,
+                        &call.authorization,
+                    )
+                    .await
                     && Instant::now() < expires
             })
             .await

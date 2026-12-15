@@ -43,6 +43,28 @@ fn completion(content: &str) -> Value {
         "usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}})
 }
 
+fn scout_reply(body: &Value) -> Option<ResponseTemplate> {
+    if body["stream"] == true {
+        return None;
+    }
+    let message = body["messages"].as_array()?.last()?;
+    let batch: Value = serde_json::from_str(message["content"].as_str()?).ok()?;
+    let outputs: Vec<_> = batch["inputs"]
+        .as_array()?
+        .iter()
+        .map(|input| {
+            let addition = if input["text"] == APPROVAL {
+                "grant"
+            } else {
+                "none"
+            };
+            json!({"source": input["source"], "task":"same", "add":addition,
+            "revoke_active":[],"revoke_global":[]})
+        })
+        .collect();
+    Some(ResponseTemplate::new(200).set_body_json(completion(&json!(outputs).to_string())))
+}
+
 /// Agent alternates call → final; the classifier allows only after approval.
 #[derive(Clone)]
 struct Script {
@@ -53,14 +75,22 @@ struct Script {
 
 impl Respond for Script {
     fn respond(&self, request: &ModelRequest) -> ResponseTemplate {
+        let wire: Value = request.body_json().unwrap();
+        if let Some(response) = scout_reply(&wire) {
+            return response;
+        }
         let body = String::from_utf8_lossy(&request.body).into_owned();
-        if body.contains("Judge a call by concrete risk") {
+        if wire["stream"] != true {
             self.classifier_calls.fetch_add(1, Ordering::SeqCst);
-            let approved = body
-                .rfind("<user_messages_")
-                .map(|start| &body[start..])
-                .and_then(|rest| rest.split("</user_messages_").next())
-                .is_some_and(|users| users.contains(APPROVAL));
+            let data = wire["messages"].as_array().unwrap().last().unwrap()["content"]
+                .as_str()
+                .unwrap();
+            let approved = data
+                .split_once("<authorization_")
+                .and_then(|(_, rest)| rest.split_once('>'))
+                .and_then(|(_, rest)| rest.split_once("</authorization_"))
+                .and_then(|(record, _)| serde_json::from_str::<Value>(record).ok())
+                .is_some_and(|scopes| scopes["active"]["grants"] == json!([APPROVAL]));
             let verdict = if approved {
                 json!({"allow":true,"reason":"user approved it"})
             } else {
@@ -593,15 +623,45 @@ async fn user_approval_in_chat_lets_a_classifier_retry_pass() {
         .await;
     let ctx = executor(&state, format!("{}/", server.uri()));
 
-    user_message(&state.pool, &agent.id, "summarize the repo").await;
+    let inbox = format!("/api/v1/agents/{}/inbox", agent.id);
+    let send = |payload: &'static str| {
+        request(
+            &app,
+            &cookie,
+            Method::POST,
+            &inbox,
+            Some(json!({"payload":payload})),
+        )
+    };
+    assert_eq!(send("summarize the repo").await.0, StatusCode::CREATED);
     run_turn(&ctx, &agent).await;
-    user_message(&state.pool, &agent.id, APPROVAL).await;
+    assert_eq!(send("The city is Oslo").await.0, StatusCode::CREATED);
+    let (status, message) = send(APPROVAL).await;
+    assert_eq!(status, StatusCode::CREATED);
     let agent = db::get_agent(&state.pool, &agent.id)
         .await
         .unwrap()
         .unwrap();
     run_turn(&ctx, &agent).await;
 
+    let scout_calls = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|req| scout_reply(&req.body_json().unwrap()).is_some())
+        .count();
+    assert_eq!(scout_calls, 2);
+    let uri = format!("/api/v1/settings/authorization?conversation={}", agent.id);
+    let (status, context) = request(&app, &cookie, Method::GET, &uri, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(context["active"]["grants"], json!([APPROVAL]));
+    assert_eq!(context["global"]["grants"], json!([]));
+    assert!(context["history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["source"] == message["id"]));
     let bodies = script.agent_bodies.lock().unwrap().clone();
     assert_eq!(bodies.len(), 4);
     assert!(bodies[1].contains("user never asked for weather lookups"));
@@ -1048,6 +1108,9 @@ struct TypedRetry {
 impl Respond for TypedRetry {
     fn respond(&self, request: &ModelRequest) -> ResponseTemplate {
         let body: Value = serde_json::from_slice(&request.body).unwrap();
+        if let Some(response) = scout_reply(&body) {
+            return response;
+        }
         if body["stream"].as_bool() != Some(true) {
             self.classifier_calls.fetch_add(1, Ordering::SeqCst);
             return ResponseTemplate::new(200).set_body_json(completion(
@@ -1087,6 +1150,7 @@ async fn typed_approval_is_quiet_until_requested_and_only_retries_once() {
         "drift",
         "mode_changed",
         "actor_changed",
+        "authorization_changed",
     ] {
         let root = tempfile::tempdir().unwrap();
         let parent = root.path().join("original");
@@ -1201,6 +1265,22 @@ async fn typed_approval_is_quiet_until_requested_and_only_retries_once() {
                 )
                 .await
                 .unwrap();
+            }
+            if case == "authorization_changed" {
+                let settings = "/api/v1/settings/authorization";
+                let (_, current) = request(&app, &cookie, Method::GET, settings, None).await;
+                let (status, _) = request(
+                    &app,
+                    &cookie,
+                    Method::PUT,
+                    settings,
+                    Some(json!({
+                        "owner":current["owner"],"revision":current["revision"],
+                        "global":{"grants":[],"restrictions":["No further writes"]}
+                    })),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK);
             }
             if case == "actor_changed" {
                 assert!(db::transition_agent_status(
@@ -1341,7 +1421,10 @@ async fn skill_denials_survive_delegation_without_confusing_tool_errors_or_empty
         replies.extend([stream(answer, None), stream("done", None)]);
         let round = AtomicUsize::new(0);
         Mock::given(method("POST"))
-            .respond_with(move |_: &ModelRequest| {
+            .respond_with(move |req: &ModelRequest| {
+                if let Some(response) = scout_reply(&req.body_json().unwrap()) {
+                    return response;
+                }
                 ResponseTemplate::new(200)
                     .insert_header("content-type", "text/event-stream")
                     .set_body_string(&replies[round.fetch_add(1, Ordering::SeqCst)])
@@ -1375,7 +1458,13 @@ async fn skill_denials_survive_delegation_without_confusing_tool_errors_or_empty
             run_turn(&ctx, &fork).await;
         };
         tokio::join!(run_turn(&ctx, &caller), run_fork);
-        let calls = server.received_requests().await.unwrap();
+        let calls: Vec<_> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|req| req.body_json::<Value>().unwrap()["stream"] == true)
+            .collect();
         assert_eq!(calls.len(), if defer { 6 } else { 4 });
         let last: Value = calls.last().unwrap().body_json().unwrap();
         let output = last["messages"].as_array().unwrap().last().unwrap();

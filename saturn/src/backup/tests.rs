@@ -8,6 +8,9 @@ mod round_trip;
 mod staging;
 
 async fn assert_no_communication_authority(pool: &SqlitePool) {
+    let authority: i64 = sqlx::query_scalar("SELECT (SELECT COUNT(*) FROM authorization_global) + (SELECT COUNT(*) FROM authorization_history) + (SELECT COUNT(*) FROM authorization_inputs)")
+        .fetch_one(pool).await.unwrap();
+    assert_eq!(authority, 0);
     let remaining: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM settings WHERE key GLOB 'approval_communication_destination:*'",
     )
@@ -121,6 +124,25 @@ async fn seed_runtime_db(path: &str) -> SqlitePool {
         crate::db::create_agent(&pool, "Worker", None, None, None, None, None, None, false)
             .await
             .unwrap();
+    let initial = crate::authorization::store::view(&pool, "u1", Some(&worker.id))
+        .await
+        .unwrap();
+    let grant = crate::authorization::Context {
+        grants: vec!["Reserve the moonlight conservatory".into()],
+        restrictions: vec![],
+    };
+    let edit = crate::authorization::Edit {
+        owner: "u1".into(),
+        revision: initial.revision,
+        conversation: Some(worker.id.clone()),
+        active: Some(grant.clone()),
+        global: Some(grant),
+        prefilter: Some(true),
+    };
+    let stored = crate::authorization::store::edit(&pool, "u1", edit)
+        .await
+        .unwrap();
+    assert!(!stored.active.grants.is_empty());
     // Pinned to the managed model: the scrub drops that row, so the pin
     // must go with it or the restored canvas dispatches it on a BYOK key.
     sqlx::query("UPDATE agents SET model = ? WHERE id = ?")

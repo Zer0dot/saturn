@@ -39,6 +39,7 @@ pub(super) struct DeniedWrite {
     pub name: &'static str,
     pub args: Value,
     pub pin: WritePin,
+    pub authorization: Option<crate::authorization::Snapshot>,
     preview: String,
     fingerprint: [u8; 32],
 }
@@ -101,6 +102,7 @@ impl DeniedWrite {
             name,
             args: args.clone(),
             pin,
+            authorization: None,
             preview,
             fingerprint: digest.finalize().into(),
         })
@@ -198,7 +200,7 @@ impl BlockedWrites {
     pub(super) fn blocked(
         &mut self,
         decision: Decision,
-        target: Option<ApprovedTarget>,
+        scope: approval::CallScope,
         candidate: Option<DeniedWrite>,
     ) -> String {
         let candidate = candidate.filter(|call| {
@@ -208,11 +210,12 @@ impl BlockedWrites {
                     source: DecisionSource::Classifier,
                     ..
                 }
-            ) && matches!(&target, Some(ApprovedTarget::Exact(path)) if path == call.pin.path())
+            ) && !scope.restriction_only && matches!(&scope.file, Some(ApprovedTarget::Exact(path)) if path == call.pin.path())
         });
         let migrated = candidate.is_some();
         let id = self.0.record(
-            candidate.map(|call| {
+            candidate.map(|mut call| {
+                call.authorization = scope.authorization;
                 let fp = call.fingerprint;
                 (call, fp)
             }),

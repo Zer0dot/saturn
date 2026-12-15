@@ -6,6 +6,7 @@ mod common;
 mod approval_eval_cases;
 
 mod ask_exchange;
+mod authorization;
 mod compaction_options;
 mod compaction_tail;
 mod context_ingress;

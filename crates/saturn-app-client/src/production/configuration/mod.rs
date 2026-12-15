@@ -409,6 +409,7 @@ pub(super) fn use_configuration_with_controls(
         Category::ToolApproval => {
             let forward = approval.on_intent;
             let readonly = settings_data.readonly();
+            let show_authorization = !readonly && approval.data.loaded;
             Some(rsx! {
                 ToolApprovalView { data: approval.data, readonly, refresh_in_header: true, on_intent: move |intent| match intent {
                     ToolApprovalIntent::OpenProviders => on_settings.call(SettingsIntent::Navigate(Category::Models)),
@@ -416,6 +417,7 @@ pub(super) fn use_configuration_with_controls(
                     intent if !readonly => forward.call(intent),
                     _ => {},
                 } }
+                if show_authorization { crate::components::shell::authorization::AuthorizationSettings {} }
             })
         }
         Category::Skills => Some(

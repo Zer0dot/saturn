@@ -502,7 +502,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     saturn::approval::set_launch_judges(launch_judges.clone());
     saturn::approval::set_launch_protected(protected_paths.clone());
-    mcp.set_judges(launch_judges);
+    mcp.set_judges(launch_judges.clone());
 
     // Replay credentialed MCP integrations in the background so a slow
     // server doesn't block startup; not-yet-ready ones surface via list_tools.
@@ -525,6 +525,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     ));
 
     boot_reap(&pool, &events_tx, &config, &interrupt_map).await;
+    tokio::spawn(saturn::executor::recover_authorization(
+        pool.clone(),
+        events_tx.subscribe(),
+        config.selfhost.native,
+        launch_judges,
+    ));
 
     // Live dispatcher cap: `--max-concurrent` > stored setting > saturn.toml.
     // Settings writes land in the atomic; the loop reads it every tick.

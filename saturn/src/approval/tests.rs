@@ -8,7 +8,6 @@ mod gates;
 mod integrations;
 mod judges;
 mod launch;
-mod relay;
 
 async fn drift_of(
     env: &Env,
@@ -187,43 +186,6 @@ async fn message(
     .unwrap();
 }
 
-async fn callback(
-    pool: &SqlitePool,
-    id: &str,
-    from: &str,
-    question: &str,
-    options: Option<&str>,
-    subs: Option<&str>,
-    answer: &str,
-) {
-    sqlx::query(
-        "INSERT INTO callbacks (id, sender_kind, sender_id, status, created_at, question, \
-             options, sub_questions, response_payload) \
-             VALUES (?, 'agent', ?, 'fulfilled', 0, ?, ?, ?, ?)",
-    )
-    .bind(id)
-    .bind(from)
-    .bind(question)
-    .bind(options)
-    .bind(subs)
-    .bind(answer)
-    .execute(pool)
-    .await
-    .unwrap();
-}
-
-async fn answer(pool: &SqlitePool, to: &str, payload: &str, callback_id: Option<&str>) {
-    message(
-        pool,
-        crate::db::MessageSender::User("u".into()),
-        to,
-        crate::db::MessageType::CallbackResponse,
-        payload,
-        callback_id,
-    )
-    .await;
-}
-
 async fn say(pool: &SqlitePool, from: crate::db::MessageSender, to: &str, text: &str) {
     message(pool, from, to, crate::db::MessageType::Standard, text, None).await;
 }
@@ -242,9 +204,4 @@ async fn mcp_row(pool: &SqlitePool, title: &str) -> crate::db::Integration {
     )
     .await
     .unwrap()
-}
-
-fn relayed_lines(authority: &Authority) -> Vec<String> {
-    let line = |(agent, text): &(String, String)| format!("(to agent {agent}) {text}");
-    authority.relayed.iter().map(line).collect()
 }

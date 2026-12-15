@@ -425,3 +425,47 @@ mod tests {
         );
     }
 }
+
+#[derive(Clone, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
+pub struct AuthorizationContext {
+    pub grants: Vec<String>,
+    pub restrictions: Vec<String>,
+}
+
+#[derive(Clone, PartialEq, Deserialize)]
+pub struct AuthorizationHistory {
+    pub source: String,
+    pub text: String,
+    pub global: bool,
+    pub kind: String,
+}
+
+#[derive(Clone, PartialEq, Deserialize)]
+pub struct AuthorizationView {
+    pub owner: String,
+    pub revision: i64,
+    pub global: AuthorizationContext,
+    pub active: AuthorizationContext,
+    pub prefilter: bool,
+    pub history: Vec<AuthorizationHistory>,
+    pub blocked: bool,
+    pub pending: bool,
+}
+
+pub async fn fetch_authorization(conversation: Option<&str>) -> Result<AuthorizationView, String> {
+    let mut request = get(&format!("{BASE_URL}/settings/authorization"));
+    if let Some(id) = conversation {
+        request = request.query([("conversation", id)]);
+    }
+    api_call(request, None, "fetch_authorization", false).await
+}
+
+pub async fn save_authorization(body: &serde_json::Value) -> Result<AuthorizationView, String> {
+    api_call(
+        put(&format!("{BASE_URL}/settings/authorization")),
+        Some(body),
+        "save_authorization",
+        false,
+    )
+    .await
+}

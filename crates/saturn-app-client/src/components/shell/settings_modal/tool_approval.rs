@@ -338,6 +338,7 @@ pub fn ToolApprovalSection() -> Element {
             } else {
                 p { class: "sl-note", "Loading…" }
             }
+            if loaded { crate::components::shell::authorization::AuthorizationSettings {} }
             RecentDecisions { id: "legacy-tool-approval-decisions", state: decisions_view,
                 on_refresh: move |_| decisions.restart() }
         }

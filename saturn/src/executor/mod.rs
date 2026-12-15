@@ -2,6 +2,7 @@
 //! with tool loop → persist history → mark processed.
 
 mod approval_gate;
+pub use crate::authorization::lineage::recover_authorization;
 pub use approval_gate::launch_judges;
 mod cleanup;
 mod communication_reply;
@@ -318,10 +319,11 @@ impl ExecutorContext {
             .as_ref()
             .map(|messages| messages.iter().map(|m| m.id.clone()).collect::<Vec<_>>());
         let mut retry = llm_retry::RetryState::default();
-        match self
+        let result = self
             .execute_batch_inner(&agent, &mut interrupt_rx, accepted, &mut retry)
-            .await
-        {
+            .await;
+        crate::authorization::lineage::finish(&self.pool, &agent.id).await?;
+        match result {
             Err(ExecutorError::Interrupted { cause }) => {
                 self.emit_interrupt_notice(&agent.id, cause).await?;
                 self.consume_if_stopped(&agent, cause, ids).await?;
@@ -399,6 +401,16 @@ impl ExecutorContext {
         self.retry_read(&agent.id, retry, interrupt_rx, || async {
             self.check_provider_key_or_error(agent).map_or(Ok(()), Err)
         })
+        .await?;
+
+        let ids: Vec<_> = batch.iter().map(|item| item.message.id.as_str()).collect();
+        crate::authorization::lineage::start(
+            &self.pool,
+            &agent.id,
+            &ids,
+            self.selfhost_native,
+            || self.approval_judges(),
+        )
         .await?;
 
         let (history, aggregate_projected) = self

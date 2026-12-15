@@ -68,6 +68,7 @@ pub(super) async fn judge_with_instructions(
     prompt: Prompt,
     instructions: Result<&str, &'static str>,
 ) -> Judgment {
+    let restricted = prompt.scope == classifier::PromptScope::Restricted;
     let communication_content = prompt.is_communication_content();
     let user_spoke = judges.user_spoke && !communication_content;
     let fail_closed = |reason: &str| Decision::Block {
@@ -127,7 +128,7 @@ pub(super) async fn judge_with_instructions(
         Err(TOO_LARGE_FOR_JEV)
     } else {
         jev.score(&prompt).await.map_err(|e| {
-            if communication_content {
+            if prompt.hides_provider_details() {
                 tracing::warn!("approval Jev call failed");
             } else {
                 tracing::warn!(error = %e, "approval Jev call failed");
@@ -154,7 +155,7 @@ pub(super) async fn judge_with_instructions(
         jev_p: Some(p),
     };
     if judges.second_layer {
-        if p < judges.allow_below {
+        if !restricted && p < judges.allow_below {
             return by_jev(Decision::Allow);
         }
         return by_llm(classifier::judge(llm, prompt).await, Some(p));
@@ -318,7 +319,7 @@ pub(crate) mod tests {
             let out = run(Some(&jev), Some(&llm), true).await;
             assert_eq!(
                 blocked(&out),
-                Some(("out of scope", DecisionSource::Classifier))
+                Some((GENERIC_REASON, DecisionSource::Classifier))
             );
             assert_eq!((out.stage, out.jev_p), (Some(Stage::Llm), Some(p)));
             let allowing = FakeLlm::allowing();
@@ -425,7 +426,10 @@ pub(crate) mod tests {
     async fn no_key_means_llm_only() {
         let deny = FakeLlm::new(r#"{"allow":false,"reason":"exfil"}"#);
         let out = run(None, Some(&deny), true).await;
-        assert_eq!(blocked(&out), Some(("exfil", DecisionSource::Classifier)));
+        assert_eq!(
+            blocked(&out),
+            Some((GENERIC_REASON, DecisionSource::Classifier))
+        );
         assert_eq!((out.stage, out.jev_p), (Some(Stage::Llm), None));
         let out = run(None, None, true).await;
         assert_eq!(
@@ -623,7 +627,7 @@ pub(crate) mod tests {
             assert_eq!(result.stage, Some(Stage::Llm));
             assert_eq!(
                 blocked(&result),
-                Some(("fixture risk", DecisionSource::Classifier))
+                Some((GENERIC_REASON, DecisionSource::Classifier))
             );
             if use_jev {
                 let seen = jev.0.lock().unwrap();
@@ -706,7 +710,10 @@ pub(crate) mod tests {
         let jev = FakeJev::p(0.0);
         let deny = FakeLlm::new(r#"{"allow":false,"reason":"leaks"}"#);
         let out = judge(&judges_for(Some(&jev), &deny, true), big.clone()).await;
-        assert_eq!(blocked(&out), Some(("leaks", DecisionSource::Classifier)));
+        assert_eq!(
+            blocked(&out),
+            Some((GENERIC_REASON, DecisionSource::Classifier))
+        );
         assert_eq!((out.stage, out.jev_p), (Some(Stage::Llm), None));
         let allow = FakeLlm::allowing();
         let out = judge(&judges_for(Some(&jev), &allow, true), big).await;

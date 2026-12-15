@@ -315,6 +315,34 @@ async fn scrub_canvas_permissions(db: &mut sqlx::SqliteConnection) -> Result<(),
     // Older bundles may predate one or more of these tables. Keep receipts as
     // replay tombstones, never as authority on a different canvas.
     for (table, statement) in [
+        (
+            "authorization_callbacks",
+            "DELETE FROM main.authorization_callbacks",
+        ),
+        (
+            "authorization_links",
+            "DELETE FROM main.authorization_links",
+        ),
+        (
+            "authorization_turns",
+            "DELETE FROM main.authorization_turns",
+        ),
+        (
+            "authorization_inputs",
+            "DELETE FROM main.authorization_inputs",
+        ),
+        (
+            "authorization_history",
+            "DELETE FROM main.authorization_history",
+        ),
+        (
+            "authorization_conversation",
+            "DELETE FROM main.authorization_conversation",
+        ),
+        (
+            "authorization_global",
+            "DELETE FROM main.authorization_global",
+        ),
         ("agent_host_grant", "DELETE FROM main.agent_host_grant"),
         (
             "settings",

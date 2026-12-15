@@ -26,6 +26,8 @@ async fn export_scrubs_plaintext_secrets_and_keeps_data() {
     let raw = std::fs::read(&runtime).unwrap();
     let marker = OBSOLETE_GITHUB_TOKEN_MARKER.as_bytes();
     assert!(!raw.windows(marker.len()).any(|w| w == marker));
+    let marker = b"moonlight conservatory";
+    assert!(!raw.windows(marker.len()).any(|w| w == marker));
     let snap = open_readonly(&runtime).await.unwrap();
 
     integrity_check(&snap).await.unwrap();

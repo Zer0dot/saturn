@@ -12,6 +12,7 @@ pub mod redact;
 pub mod rules;
 pub mod targets;
 
+use crate::authorization::{lineage, Context, Snapshot as AuthorizationSnapshot};
 use crate::events::{self, SystemEvent};
 use crate::tools::agent_fs::ApprovedTarget;
 use crate::tools::http_integration::EffectPin;
@@ -37,7 +38,6 @@ pub const RULES_KEY: &str = "tool_approval_rules";
 pub const SECOND_LAYER_KEY: &str = "tool_approval_second_layer";
 pub const JEV_ALLOW_BELOW_KEY: &str = "tool_approval_jev_allow_below";
 pub const JEV_BLOCK_AT_KEY: &str = "tool_approval_jev_block_at";
-const AUTHORITY_MESSAGES: i64 = 20;
 const DECISIONS_RETAINED: i64 = 5_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -558,226 +558,35 @@ pub(crate) fn roots<'a>(ctx: &ApprovalCtx<'a>) -> rules::Roots<'a> {
         .with_path_additions(ctx.path_additions)
 }
 
-/// User words that carry authority, including answers to this agent's own
-/// `ask_user` questions, each quoted with the question it answers.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Authority {
-    pub messages: Vec<String>,
-    /// `(agent id, the user's words to it)` for each agent this one acts for.
-    pub relayed: Vec<(String, String)>,
+    global: Context,
+    active: Context,
     /// `(name, absolute path)` of the dirs Saturn set for this agent.
     pub dirs: Vec<(&'static str, String)>,
     /// Facts Saturn states about this call, outside the agent's untrusted text.
     pub facts: Vec<String>,
 }
 
-type AuthorityRow = (
-    String,
-    bool,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-);
-
-const QUESTION_CHARS: usize = 400;
-const OPTION_CHARS: usize = 120;
-const ANSWER_CHARS: usize = 800;
-
-/// Answers to this agent's own `ask_user` callbacks kept whatever their age.
-const LIFETIME_ANSWERS: i64 = 10;
-
-/// [`authored`] plus the user's latest answers to this agent's own callbacks.
-async fn user_authored(pool: &SqlitePool, agent_id: &str) -> Authority {
-    authored(pool, agent_id, LIFETIME_ANSWERS).await
+pub(crate) fn restricted(snapshot: Option<&AuthorizationSnapshot>) -> bool {
+    snapshot.is_some_and(|s| !s.active.restrictions.is_empty() || !s.global.restrictions.is_empty())
 }
 
-/// The user's own messages, plus their answers to callbacks this agent asked;
-/// a callback another sender asked never counts.
-async fn authored(pool: &SqlitePool, agent_id: &str, answers: i64) -> Authority {
-    let rows: Result<Vec<AuthorityRow>, _> = sqlx::query_as(
-        "SELECT m.payload, m.msg_type = 'callback_response', \
-         CASE WHEN c.sender_kind = 'agent' AND c.sender_id = m.to_agent \
-         THEN c.response_payload END, c.question, c.options, c.sub_questions \
-         FROM messages m LEFT JOIN callbacks c ON c.id = m.callback_id \
-         WHERE m.rowid IN (SELECT rowid FROM (SELECT rowid FROM messages \
-           WHERE to_agent = ?1 AND sender_kind = 'user' \
-           AND messages.id NOT IN (SELECT message_id FROM scene_actions) \
-           ORDER BY created_at DESC, rowid DESC LIMIT ?2) \
-         UNION SELECT rowid FROM (SELECT a.rowid FROM messages a \
-           JOIN callbacks k ON k.id = a.callback_id \
-           WHERE a.to_agent = ?1 AND a.sender_kind = 'user' \
-           AND a.msg_type = 'callback_response' \
-           AND k.sender_kind = 'agent' AND k.sender_id = ?1 \
-           ORDER BY a.created_at DESC, a.rowid DESC LIMIT ?3)) \
-         ORDER BY m.created_at, m.rowid",
-    )
-    .bind(agent_id)
-    .bind(AUTHORITY_MESSAGES)
-    .bind(answers)
-    .fetch_all(pool)
-    .await;
-    let mut out = Authority::default();
-    let rows = match rows {
-        Ok(rows) => rows,
-        Err(e) => {
-            tracing::warn!(agent_id = %agent_id, error = %e, "approval: user messages unreadable");
-            return out;
-        }
-    };
-    for (payload, is_answer, answer, question, options, subs) in rows {
-        match (is_answer, answer) {
-            (false, _) => out.messages.push(payload),
-            (true, Some(answer)) => classify_answers(
-                &answer,
-                question.as_deref(),
-                options.as_deref(),
-                subs.as_deref(),
-                &mut out,
-            ),
-            (true, None) => {}
+impl Authority {
+    fn from_snapshot(snapshot: &Option<AuthorizationSnapshot>) -> Self {
+        match snapshot {
+            Some(snapshot) => Self {
+                global: snapshot.global.clone(),
+                active: snapshot.active.clone(),
+                ..Default::default()
+            },
+            None => Self::default(),
         }
     }
-    out
 }
 
-fn string_list(value: Option<&Value>) -> Vec<String> {
-    value
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-/// Label, then each part quoted and capped so the overall bound never drops the
-/// structure; agent-written parts show only what every client surface renders.
-fn classify_answers(
-    stored: &str,
-    question: Option<&str>,
-    options: Option<&str>,
-    subs: Option<&str>,
-    out: &mut Authority,
-) {
-    let parse = |raw: Option<&str>| raw.and_then(|r| serde_json::from_str::<Value>(r).ok());
-    let single = || {
-        vec![(
-            stored.to_string(),
-            question.unwrap_or_default().to_string(),
-            string_list(parse(options).as_ref()),
-        )]
-    };
-    let answers: Vec<(String, String, Vec<String>)> = match subs {
-        None => single(),
-        Some(raw) => {
-            let subs = match serde_json::from_str::<Vec<Value>>(raw) {
-                Ok(subs) => subs,
-                Err(_) => return,
-            };
-            if subs.is_empty() {
-                single()
-            } else {
-                match batched(stored, &subs) {
-                    Some(answers) => answers,
-                    None => return,
-                }
-            }
-        }
-    };
-    for (answer, asked, offered) in answers {
-        let how = if offered.iter().any(|o| o.trim() == answer.trim()) {
-            "pick of an offered option"
-        } else {
-            "typed answer"
-        };
-        let bidi = std::iter::once(&answer)
-            .chain([&asked])
-            .chain(&offered)
-            .any(|text| plain::has_bidi(text) || plain::has_bidi(&plain::rendered(text)));
-        let shown = if how == "typed answer" {
-            plain::one_line(&answer)
-        } else {
-            plain::visible_text(&answer)
-        };
-        let mut line = format!(
-            "(user's {how} {} to the agent-written question {}",
-            quoted(&shown, ANSWER_CHARS),
-            quoted(&plain::visible_text(&asked), QUESTION_CHARS)
-        );
-        let mut budget = QUESTION_CHARS;
-        for (i, option) in offered.iter().enumerate() {
-            let option = quoted(&plain::visible_text(option), OPTION_CHARS);
-            if option.chars().count() > budget {
-                line.push_str(" | …");
-                break;
-            }
-            budget -= option.chars().count();
-            line.push_str(if i == 0 { " with options " } else { " | " });
-            line.push_str(&option);
-        }
-        if bidi {
-            line.push_str(" [contains bidi controls]");
-        }
-        line.push(')');
-        out.messages.push(line);
-    }
-}
-
-/// Agent-written text quoted with its quotes, parens and backslashes escaped,
-/// so it cannot close the quote or the label around it.
-fn quoted(text: &str, cap: usize) -> String {
-    let mut out = String::from("\"");
-    for c in crate::util::truncate(text, cap).chars() {
-        let c = match c {
-            '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{FF02}' => '"',
-            '\u{2018}' | '\u{2019}' => '\'',
-            '\u{FF08}' => '(',
-            '\u{FF09}' => ')',
-            other => other,
-        };
-        if matches!(c, '"' | '\\' | '(' | ')') {
-            out.push('\\');
-        }
-        out.push(c);
-    }
-    out.push('"');
-    out
-}
-
-/// Answer, question and offered options per sub-question; `None` when the
-/// stored answer is not exactly that shape.
-fn batched(stored: &str, subs: &[Value]) -> Option<Vec<(String, String, Vec<String>)>> {
-    let items = serde_json::from_str::<Vec<Value>>(stored).ok()?;
-    if items.len() != subs.len() {
-        return None;
-    }
-    items
-        .iter()
-        .zip(subs)
-        .map(|(item, sub)| {
-            let answer = item.get("answer")?.as_str()?.to_string();
-            let asked = sub
-                .get("question")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            Some((answer, asked.to_string(), string_list(sub.get("options"))))
-        })
-        .collect()
-}
-
-const RELAY_DEPTH: usize = 3;
-const RELAY_FANOUT: i64 = 8;
-const RELAY_AGENTS: usize = 16;
-
-/// The agent's own user words plus, relayed, those of the agents it acts
-/// for. A fork's own words come only from a user who asked it.
-async fn authority_messages(ctx: &ApprovalCtx<'_>) -> Authority {
-    authority_of(ctx.pool, ctx.agent_id).await
-}
+const AUTHORIZATION_CHANGED: &str =
+    "authorization is pending, unavailable or changed; retry after it settles";
 
 /// The dirs Saturn set for the judged agent and Saturn's own ports, so the
 /// judge can match absolute paths and listeners.
@@ -801,86 +610,6 @@ fn saturn_dirs(ctx: &ApprovalCtx<'_>) -> Vec<(&'static str, String)> {
     dirs.into_iter()
         .filter_map(|(name, dir)| dir.map(|d| (name, d)))
         .collect()
-}
-
-async fn authority_of(pool: &SqlitePool, agent_id: &str) -> Authority {
-    let mut out = user_authored(pool, agent_id).await;
-    relay(pool, agent_id, &mut out).await;
-    out
-}
-
-/// Live agents `agent_id` acts for, from runtime-written rows: its spawner,
-/// and agents that contacted it before it ever messaged them, so a reply to
-/// its own outreach never counts. A fork's `parent_id` is its target's.
-async fn delegators(pool: &SqlitePool, agent_id: &str) -> Vec<String> {
-    let lineage: Result<Option<(Option<String>, Option<String>)>, _> = sqlx::query_as(
-        "SELECT a.parent_id, a.ephemeral_parent_id FROM agents a \
-         LEFT JOIN agents p ON p.id = a.parent_id \
-         WHERE a.id = ? AND (p.id IS NULL OR p.status != 'terminated')",
-    )
-    .bind(agent_id)
-    .fetch_optional(pool)
-    .await;
-    let mut out: Vec<String> = match lineage {
-        Ok(Some((Some(spawner), None))) => vec![spawner],
-        Ok(_) => Vec::new(),
-        Err(e) => {
-            tracing::warn!(agent_id = %agent_id, error = %e, "approval: lineage unreadable");
-            Vec::new()
-        }
-    };
-    let senders: Result<Vec<(String,)>, _> = sqlx::query_as(
-        "SELECT m.sender_id FROM messages m JOIN agents s ON s.id = m.sender_id \
-         WHERE m.to_agent = ?1 AND m.sender_kind = 'agent' \
-         AND m.msg_type != 'callback_response' AND s.status != 'terminated' \
-         GROUP BY m.sender_id \
-         HAVING MIN(m.rowid) < COALESCE((SELECT MIN(r.rowid) FROM messages r \
-           WHERE r.sender_kind = 'agent' AND r.sender_id = ?1 \
-           AND r.to_agent = m.sender_id), 9223372036854775807) \
-         ORDER BY MAX(m.rowid) DESC LIMIT ?2",
-    )
-    .bind(agent_id)
-    .bind(RELAY_FANOUT)
-    .fetch_all(pool)
-    .await;
-    match senders {
-        Ok(rows) => out.extend(rows.into_iter().map(|(id,)| id)),
-        Err(e) => tracing::warn!(agent_id = %agent_id, error = %e, "approval: senders unreadable"),
-    }
-    out
-}
-
-/// Nearest delegators first, at most [`RELAY_DEPTH`] hops and
-/// [`RELAY_AGENTS`] agents; relayed lines share one [`AUTHORITY_MESSAGES`].
-async fn relay(pool: &SqlitePool, agent_id: &str, out: &mut Authority) {
-    let mut seen = std::collections::HashSet::from([agent_id.to_string()]);
-    let mut frontier = vec![agent_id.to_string()];
-    let mut room = AUTHORITY_MESSAGES as usize;
-    for _ in 0..RELAY_DEPTH {
-        let mut next = Vec::new();
-        for node in &frontier {
-            for delegator in delegators(pool, node).await {
-                if seen.len() > RELAY_AGENTS {
-                    break;
-                }
-                if seen.insert(delegator.clone()) {
-                    next.push(delegator);
-                }
-            }
-        }
-        for delegator in &next {
-            let words = authored(pool, delegator, 0).await;
-            let skip = words.messages.len().saturating_sub(room);
-            for message in words.messages.into_iter().skip(skip) {
-                out.relayed.push((delegator.clone(), message));
-                room -= 1;
-            }
-            if room == 0 {
-                return;
-            }
-        }
-        frontier = next;
-    }
 }
 
 const SHELL_WRITES_KEPT: usize = 8;
@@ -1673,6 +1402,10 @@ pub async fn launch_drift(launch: &Launch<'_>) -> Result<Option<PathBuf>, String
             "its command is blocked by auto mode rules ({reason})"
         ));
     }
+    // The owner turn is a stop barrier, not provenance for this command.
+    let barrier = lineage::snapshot(launch.pool, launch.owner)
+        .await
+        .map_err(|_| AUTHORIZATION_CHANGED)?;
     for attempt in 0..=REJUDGES {
         let scope = scope_of(launch.kind, launch.key, launch.launcher, &roots, &stored);
         if launch.kind == LaunchKind::Mcp && scope.launcher.is_none() {
@@ -1687,6 +1420,9 @@ pub async fn launch_drift(launch: &Launch<'_>) -> Result<Option<PathBuf>, String
         if changes.is_empty() && approved.launcher == now.launcher {
             if approved.absorb_fingerprints(&now) {
                 store_manifest(launch, &approved).await;
+            }
+            if !lineage::current(launch.pool, launch.owner, &barrier).await {
+                return Err(AUTHORIZATION_CHANGED.into());
             }
             return Ok(approved.launcher.map(|l| PathBuf::from(l.path)));
         }
@@ -1709,6 +1445,9 @@ pub async fn launch_drift(launch: &Launch<'_>) -> Result<Option<PathBuf>, String
             return Err(format!(
                 "{what}, and re-judging the change blocked it ({reason})"
             ));
+        }
+        if !lineage::current(launch.pool, launch.owner, &barrier).await {
+            return Err(AUTHORIZATION_CHANGED.into());
         }
         store_manifest(launch, &now).await;
         approved = now;
@@ -1814,7 +1553,7 @@ async fn store_manifest(launch: &Launch<'_>, manifest: &pin::Manifest) {
     }
 }
 
-/// Judges a changed scope with the production cascade, as its owner's call.
+/// Pins identify a command, not a task. Never borrow the owner's current turn.
 async fn rejudge(launch: &Launch<'_>, evidence: Evidence, changes: &pin::Changes) -> Decision {
     let tool = launch.kind.drift_tool();
     let judgment = match evidence {
@@ -1823,7 +1562,7 @@ async fn rejudge(launch: &Launch<'_>, evidence: Evidence, changes: &pin::Changes
                 Ok(Some(agent)) => agent.system_prompt.unwrap_or(agent.title),
                 _ => String::new(),
             };
-            let authority = authority_of(launch.pool, launch.owner).await;
+            let authority = Authority::default();
             let prompt = classifier::judged_prompt(&role, &authority, &[], tool, &subject);
             let judges = launch.judges.clone().unwrap_or_else(launch_judges);
             judge_with(launch.pool, launch.owner, &judges, prompt).await
@@ -2069,10 +1808,50 @@ pub async fn prepare_communication_fixture(
 pub(crate) struct CallScope {
     pub file: Option<ApprovedTarget>,
     pub http: Option<EffectPin>,
+    pub authorization: Option<AuthorizationSnapshot>,
     communication: bool,
+    guarded: bool,
+    pub(crate) restriction_only: bool,
+}
+
+// Inspection and clarification must still work while authority is unavailable.
+fn safe_without_authority(tool: &str) -> bool {
+    matches!(
+        tool,
+        "read_file"
+            | "read_upload"
+            | "ask_user"
+            | "search_agents"
+            | "list_pending_callbacks"
+            | "shell_read"
+            | "shell_list"
+            | "search_integrations"
+            | "list_http_integrations"
+            | "list_schedules"
+            | "list_watchers"
+            | "list_common_integrations"
+            | "get_timezone"
+            | "browse_skills"
+            | "read_skill"
+            | "browse_tools"
+    )
+}
+
+#[cfg(feature = "approval-eval")]
+pub async fn prepare_fixture(
+    ctx: &ApprovalCtx<'_>,
+    tool: &str,
+    args: &Value,
+    grants: Vec<String>,
+) -> Prepared {
+    prepare_scoped(ctx, tool, args, Dispatch::Fixture(grants), None)
+        .await
+        .0
 }
 
 enum Dispatch<'a> {
+    #[cfg(feature = "approval-eval")]
+    Fixture(Vec<String>),
     Unpinned,
     Direct(Option<&'a crate::db::CommunicationReplyEvent>),
 }
@@ -2108,6 +1887,24 @@ async fn prepare_scoped(
             .as_ref()
             .is_some_and(crate::tools::http_integration::is_communication_sender),
         ..Default::default()
+    };
+    scope.guarded = match verdict {
+        rules::Verdict::Allow => !safe_without_authority(tool),
+        rules::Verdict::Block(_) => false,
+        rules::Verdict::Judge(_) => true,
+    };
+    if scope.guarded {
+        scope.authorization = match lineage::snapshot(ctx.pool, ctx.agent_id).await {
+            Ok(snapshot) => snapshot,
+            Err(_) => return (Prepared::Settled(fail_closed(AUTHORIZATION_CHANGED)), scope),
+        };
+    }
+    let restrictions = restricted(scope.authorization.as_ref());
+    let verdict = if restrictions && matches!(verdict, rules::Verdict::Allow) {
+        scope.restriction_only = true;
+        rules::restricted_effect(tool, args, &roots, &mut scope.file)
+    } else {
+        verdict
     };
     let prepared = match verdict {
         rules::Verdict::Allow => Prepared::Allow,
@@ -2164,6 +1961,12 @@ async fn prepare_scoped(
                         };
                         tracing::debug!(consent, "approval: Communication destination consent");
                         if scope.http.is_some() {
+                            // Body-only safety review cannot weigh restrictions on the send.
+                            if restrictions {
+                                let blocked =
+                                    fail_closed("cannot verify the send against user restrictions");
+                                return (Prepared::Settled(blocked), scope);
+                            }
                             let prepared = if communication_fixed_ack(body) {
                                 Prepared::Allow
                             } else {
@@ -2174,7 +1977,11 @@ async fn prepare_scoped(
                     }
                 }
             }
-            let mut authority = authority_messages(ctx).await;
+            let mut authority = Authority::from_snapshot(&scope.authorization);
+            #[cfg(feature = "approval-eval")]
+            if let Dispatch::Fixture(grants) = dispatch {
+                authority.active.grants = grants;
+            }
             authority.dirs = saturn_dirs(ctx);
             authority.facts = saturn_facts(ctx, tool, args);
             authority.facts.extend(mcp_fact(ctx, tool).await);
@@ -2232,27 +2039,44 @@ async fn decide_for_dispatch(
     }
     let repaired = crate::tools::dispatch::repair_stringified_args(args);
     let args = repaired.as_ref().unwrap_or(args);
-    if let Some(launcher) = launch_target(tool, args) {
-        return (
-            decide_launcher(ctx, tool, args, &launcher).await,
-            CallScope::default(),
-        );
+    let (decision, scope) = if let Some(launcher) = launch_target(tool, args) {
+        decide_launcher(ctx, tool, args, &launcher).await
+    } else {
+        decide_call(ctx, tool, args, dispatch).await
+    };
+    if decision == Decision::Allow {
+        if scope.guarded && !lineage::current(ctx.pool, ctx.agent_id, &scope.authorization).await {
+            return (fail_closed(AUTHORIZATION_CHANGED), scope);
+        }
+        note_allowed(ctx, tool, args);
     }
+    (decision, scope)
+}
+
+async fn decide_call(
+    ctx: &ApprovalCtx<'_>,
+    tool: &str,
+    args: &Value,
+    dispatch: Dispatch<'_>,
+) -> (Decision, CallScope) {
     let started = chrono::Utc::now().timestamp();
     let (prepared, scope) = prepare_scoped(ctx, tool, args, dispatch, None).await;
     let judgment = match prepared {
-        Prepared::Allow => {
-            note_allowed(ctx, tool, args);
-            return (Decision::Allow, scope);
-        }
+        Prepared::Allow => return (Decision::Allow, scope),
         Prepared::Settled(decision) => settled(decision),
         Prepared::Judge(prompt) => judge(ctx, prompt).await,
     };
-    if judgment.decision == Decision::Allow {
-        note_allowed(ctx, tool, args);
-    }
+    let judgment = if judgment.decision == Decision::Allow
+        && !lineage::current(ctx.pool, ctx.agent_id, &scope.authorization).await
+    {
+        settled(fail_closed(AUTHORIZATION_CHANGED))
+    } else {
+        judgment
+    };
     let summary = if scope.communication {
         "Communication message (content withheld)".into()
+    } else if rules::tier(tool) == rules::Tier::Static {
+        format!("{tool} (arguments withheld)")
     } else {
         rules::summary(tool, args)
     };
@@ -2301,7 +2125,7 @@ async fn decide_launcher(
     tool: &str,
     args: &Value,
     target: &LaunchTarget,
-) -> Decision {
+) -> (Decision, CallScope) {
     let summary = rules::summary(tool, args);
     for _ in 0..=REJUDGES {
         let started = chrono::Utc::now().timestamp();
@@ -2315,7 +2139,7 @@ async fn decide_launcher(
             digest: &digest,
             moved: AtomicBool::new(false),
         };
-        let (prepared, _) =
+        let (prepared, scope) =
             prepare_scoped(ctx, tool, args, Dispatch::Unpinned, Some(&pinned)).await;
         if pinned.moved.load(Ordering::Relaxed) {
             continue;
@@ -2332,21 +2156,25 @@ async fn decide_launcher(
             continue;
         }
         if allowed {
-            note_allowed(ctx, tool, args);
+            if !lineage::current(ctx.pool, ctx.agent_id, &scope.authorization).await {
+                let judgment = settled(fail_closed(AUTHORIZATION_CHANGED));
+                record(ctx, tool, &summary, &judgment, started).await;
+                return (judgment.decision, scope);
+            }
             store_pin(ctx.pool, ctx.agent_id, target, &snap).await;
         }
         let Some(judgment) = judgment else {
-            return Decision::Allow;
+            return (Decision::Allow, scope);
         };
         record(ctx, tool, &summary, &judgment, started).await;
-        return judgment.decision;
+        return (judgment.decision, scope);
     }
     let judgment = settled(fail_closed(
         "its files kept changing while it was judged; retry once they are stable",
     ));
     let now = chrono::Utc::now().timestamp();
     record(ctx, tool, &summary, &judgment, now).await;
-    judgment.decision
+    (judgment.decision, CallScope::default())
 }
 
 /// Jev and the second layer as configured; an off layer never calls an LLM.
