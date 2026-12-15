@@ -85,12 +85,22 @@ async fn send(owner: &SceneKey, proposal: &Proposal) -> Result<(), &'static str>
     }
 }
 
+fn use_visibility(initial: bool) -> (bool, Callback<bool>) {
+    let mut visible = use_signal(|| initial);
+    let on_visibility = use_callback(move |next: bool| {
+        if *visible.peek() != next {
+            visible.set(next);
+        }
+    });
+    (visible(), on_visibility)
+}
+
 fn use_document_visible() -> bool {
     let document = web_sys::window().unwrap().document().unwrap();
-    let mut visible = use_signal(|| !document.hidden());
+    let (visible, on_visibility) = use_visibility(!document.hidden());
     let listener = use_hook(|| {
         let doc = document.clone();
-        let cb = Closure::<dyn FnMut()>::new(move || visible.set(!doc.hidden()));
+        let cb = Closure::<dyn FnMut()>::new(move || on_visibility.call(!doc.hidden()));
         let _ = document
             .add_event_listener_with_callback("visibilitychange", cb.as_ref().unchecked_ref());
         Rc::new(cb)
@@ -101,7 +111,7 @@ fn use_document_visible() -> bool {
             listener.as_ref().as_ref().unchecked_ref(),
         );
     });
-    visible()
+    visible
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -644,6 +654,29 @@ fn Toolbar(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn player_visibility_only_renders_on_transitions() {
+        use std::cell::Cell;
+        thread_local! {
+            static CHANGE: Cell<Option<Callback<bool>>> = const { Cell::new(None) };
+        }
+        let mut dom = VirtualDom::new(|| {
+            let (visible, change) = use_visibility(true);
+            CHANGE.set(Some(change));
+            let frame = dioxus::core::generation();
+            rsx! { "{visible}:{frame}" }
+        });
+        dom.rebuild_in_place();
+        let change = CHANGE.get().unwrap();
+        for visible in [false, true] {
+            change.call(visible);
+            assert!(!dom.render_immediate_to_vec().edits.is_empty());
+            assert!(dioxus_ssr::render(&dom).contains(&visible.to_string()));
+            change.call(visible);
+            assert!(dom.render_immediate_to_vec().edits.is_empty());
+        }
+    }
 
     #[test]
     fn overlays_only_suspend_the_players_they_cover() {

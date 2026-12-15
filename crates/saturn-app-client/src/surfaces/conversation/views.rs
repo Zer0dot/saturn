@@ -1141,6 +1141,7 @@ fn ActivityEventBody(
 
 #[component]
 fn AgentAskBody(ask: AgentAsk, on_intent: Option<EventHandler<ConversationIntent>>) -> Element {
+    let view_id = ask.open_id.as_ref().or(ask.continue_id.as_ref());
     match ask.presentation {
         AskPresentation::ContextQuestion => rsx! {
             div { class: "cv-ask-owned cv-ask-question", "{ask.question}" }
@@ -1166,17 +1167,21 @@ fn AgentAskBody(ask: AgentAsk, on_intent: Option<EventHandler<ConversationIntent
             }
         },
         AskPresentation::SeparateAnswer | AskPresentation::SeparateFailure => rsx! {
-            div { class: "cv-ask-body", "data-callback-id": ask.continue_id.clone(),
+            div { class: "cv-ask-body", "data-callback-id": view_id.cloned(),
                 if ask.presentation == AskPresentation::SeparateFailure {
                     div { class: "cv-ask-route", "{ask.respondent} → {ask.asker} · Ask failed" }
                     p { class: "cv-muted", {ask.failure.as_deref().unwrap_or("The ask did not complete")} }
-                    p { class: "cv-muted", "The read-only-context ask did not complete. Its retained history can be continued in a new agent." }
+                    if ask.continue_id.is_some() {
+                        p { class: "cv-muted", "The read-only-context ask did not complete. Its retained history can be continued in a new agent." }
+                    }
                 } else {
                     div { class: "cv-ask-route", "{ask.respondent} → {ask.asker} · Separate answer" }
                     div { class: "cv-ask-answer", "{ask.answer.as_deref().unwrap_or_default()}" }
                 }
-                if let (Some(callback), Some(on_intent)) = (&ask.continue_id, on_intent) {
+                if let (Some(callback), Some(on_intent)) = (view_id, on_intent) {
                     ActionButton { label: "View Ask", onclick: { let callback = callback.clone(); move |_| on_intent.call(ConversationIntent::OpenAsk(callback.clone())) } }
+                }
+                if let (Some(callback), Some(on_intent)) = (&ask.continue_id, on_intent) {
                     ActionButton { label: "Continue here", onclick: { let callback = callback.clone(); move |_| on_intent.call(ConversationIntent::ContinueAskHere(callback.clone())) } }
                     ActionButton { label:"Continue in new agent", onclick: { let callback = callback.clone(); move |_| on_intent.call(ConversationIntent::ContinueAsk(callback.clone())) } }
                 }

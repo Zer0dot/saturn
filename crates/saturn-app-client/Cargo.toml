@@ -5,7 +5,7 @@ authors = ["zer0dot <zer0dot.dev@gmail.com>"]
 edition = "2021"
 
 [dependencies]
-dioxus = { version = "0.7.9" }
+dioxus = { version = "0.7.9", default-features = false, features = ["launch", "logger", "lib"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 unicode-segmentation = "1"
@@ -82,7 +82,8 @@ dioxus-ssr = "0.7.9"
 proptest = { version = "1", default-features = false, features = ["std"] }
 
 [features]
-default = ["web", "hosted"]
+# Only dx serve has a hot-reload socket; dev.sh builds without defaults.
+default = ["web", "hosted", "dioxus/devtools"]
 web = ["dioxus/web"]
 # Edge-terminated Google sign-in on non-loopback hosts. Off = open auth
 # (selfhost image): the display-name form is the only door, on any host.

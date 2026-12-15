@@ -13,6 +13,7 @@ mod models;
 mod net;
 #[cfg(feature = "ui-production")]
 mod production;
+mod render_health;
 mod settings;
 mod sim;
 
@@ -68,6 +69,8 @@ fn main() {
         dioxus::launch(gallery::Gallery);
         return;
     }
+    #[cfg(target_arch = "wasm32")]
+    render_health::install_panic_hook();
     dioxus::launch(App);
 }
 
@@ -872,6 +875,7 @@ fn App() -> Element {
         document::Link { rel: "icon", r#type: "image/svg+xml", href: FAVICON }
         document::Stylesheet { href: MAIN_CSS }
         document::Stylesheet { href: TAILWIND_CSS }
+        render_health::RenderProbe {}
         saturn_app_client::scenes::Studio { deck }
         // Always rendered; avoids Dioxus VDOM error on conditional insert/remove.
         LoginScreen { visible: show_login }

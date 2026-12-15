@@ -212,12 +212,10 @@ impl AskExchangeResponse {
 }
 
 #[cfg(feature = "ui-production")]
-pub async fn fetch_ask_exchange(fork_id: &str) -> Result<AskExchangeResponse, String> {
-    api_call(
-        get(&format!("{BASE_URL}/agents/{fork_id}/ask-exchange")),
-        None,
+pub async fn fetch_ask_exchange(fork_id: &str) -> Result<Option<AskExchangeResponse>, String> {
+    super::api_get_optional(
+        &format!("{BASE_URL}/agents/{fork_id}/ask-exchange"),
         "fetch_ask_exchange",
-        false,
     )
     .await
 }
