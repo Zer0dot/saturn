@@ -1832,6 +1832,7 @@ fn safe_without_authority(tool: &str) -> bool {
     matches!(
         tool,
         "read_file"
+            | "search_files"
             | "read_upload"
             | "ask_user"
             | "search_agents"

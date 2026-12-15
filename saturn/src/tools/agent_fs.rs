@@ -599,6 +599,38 @@ fn open_walk(path: &Path, access: libc::c_int) -> std::io::Result<std::fs::File>
     )
 }
 
+// Search refuses links, including swaps after directory enumeration.
+pub(super) fn open_search(
+    path: &Path,
+    policy: &OpenPolicy,
+    dir: bool,
+) -> std::io::Result<std::fs::File> {
+    use crate::approval::rules::{is_credential_store, is_state_path};
+    use std::os::unix::fs::MetadataExt;
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    if policy.sandbox.enabled
+        && !policy
+            .sandbox
+            .allowed_roots
+            .iter()
+            .any(|root| path.starts_with(root))
+    {
+        return Err(bound_denied("search outside sandbox"));
+    }
+    if is_state_path(path, &policy.protected, home.as_deref()) || is_credential_store(path) {
+        return Err(bound_denied("search excludes state and credential stores"));
+    }
+    policy.check(path)?;
+    let file = open_no_symlinks(path, if dir { READ | libc::O_DIRECTORY } else { READ })?;
+    if !dir {
+        require_regular(&file)?;
+        if file.metadata()?.nlink() != 1 {
+            return Err(bound_denied("search excludes hard links"));
+        }
+    }
+    Ok(file)
+}
+
 /// [`read_regular`] through [`open_bound`].
 pub(crate) fn read_bound(path: &Path, policy: &OpenPolicy) -> std::io::Result<Vec<u8>> {
     use std::io::Read;

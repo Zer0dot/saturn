@@ -87,6 +87,8 @@ reqwest013 = { package = "reqwest", version = "0.13", features = ["json", "strea
 url = "2"
 # Auto-mode deny rules. Already locked transitively (regex 1.12 on crates.io).
 regex = "1"
+# https://crates.io/crates/ignore
+ignore = "0.4"
 # crates.io/crates/pulldown-cmark; the client renders questions with it.
 pulldown-cmark = { version = "0.13", default-features = false }
 

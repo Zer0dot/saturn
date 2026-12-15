@@ -116,16 +116,13 @@ pub fn tool() -> Tool {
             "properties": {
                 "path": {
                     "type": "string",
-                    "description": "Path to the file to edit. Relative paths resolve in your private workspace; use absolute paths for files elsewhere (e.g. the shared workspace)."
+                    "description": "Private workspace relative or absolute."
                 },
                 "old_string": {
                     "type": "string",
-                    "minLength": 1, "description": "Exact text to find and replace"
+                    "minLength": 1
                 },
-                "new_string": {
-                    "type": "string",
-                    "description": "Replacement text"
-                },
+                "new_string": {"type": "string"},
                 "edits": {
                     "type": "array", "minItems": 1, "maxItems": MAX_EDITS,
                     "items": {
@@ -139,12 +136,9 @@ pub fn tool() -> Tool {
                 },
                 "expected_hash": {
                     "type": "string",
-                    "description": "SHA256 hash from a prior read_file call"
+                    "description": "Latest read_file or search_files SHA256"
                 },
-                "replace_all": {
-                    "type": "boolean",
-                    "description": "Replace all occurrences (default: false)"
-                }
+                "replace_all": {"type": "boolean"}
             },
             "required": ["path", "expected_hash"]
         }))

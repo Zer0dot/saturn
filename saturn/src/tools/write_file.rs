@@ -18,15 +18,12 @@ pub fn tool() -> Tool {
             "properties": {
                 "path": {
                     "type": "string",
-                    "description": "Path to the file to write. Relative paths resolve in your private workspace; use absolute paths for files elsewhere (e.g. the shared workspace)."
+                    "description": "Private workspace relative or absolute."
                 },
-                "content": {
-                    "type": "string",
-                    "description": "Full file content to write"
-                },
+                "content": {"type": "string"},
                 "expected_hash": {
                     "type": "string",
-                    "description": "SHA256 hash from a prior read_file call (required if file already exists)"
+                    "description": "Latest read_file or search_files SHA256"
                 }
             },
             "required": ["path", "content"]

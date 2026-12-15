@@ -261,6 +261,7 @@ pub fn tier(tool: &str) -> Tier {
         | "shell_list"
         | "processes"
         | "read_upload"
+        | "search_files"
         | "search_web"
         | "search_integrations"
         | "show_integrations"
@@ -766,7 +767,7 @@ const CREDENTIAL_STORES: &[&[&str]] = &[
 ];
 
 /// A well-known user credential store; reads of it stay judged.
-pub(super) fn is_credential_store(canonical: &Path) -> bool {
+pub(crate) fn is_credential_store(canonical: &Path) -> bool {
     let names: Vec<String> = canonical
         .components()
         .filter_map(|c| match c {

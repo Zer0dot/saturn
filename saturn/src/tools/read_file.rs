@@ -15,26 +15,22 @@ use tracing::debug;
 pub fn tool() -> Tool {
     Tool::new("read_file")
         .with_description(
-            "Read a file's contents. Returns content, SHA256 hash, and metadata. \
-             The hash is used for optimistic concurrency: you must provide it when editing. \
-             Use offset/limit to read large files in windows (hash is always of the full file). \
-             Supports binary files (images: png/jpg/gif/webp, documents: pdf) — returns metadata \
-             and the binary content is automatically made visible to you.",
+            "Read text (offset/limit) with full-file SHA256 for edits. Images and PDFs include metadata and binary content.",
         )
         .with_schema(json!({
             "type": "object",
             "properties": {
                 "path": {
                     "type": "string",
-                    "description": "Path to the file to read. Relative paths resolve in your private workspace; use absolute paths for files elsewhere (e.g. the shared workspace)."
+                    "description": "Private workspace relative or absolute."
                 },
                 "offset": {
                     "type": "integer",
-                    "description": "Start line (1-based, default: 1)"
+                    "description": "First line (default 1)"
                 },
                 "limit": {
                     "type": "integer",
-                    "description": "Maximum number of lines to return (default: all, capped by config)"
+                    "description": "Line count (capped)"
                 }
             },
             "required": ["path"]
@@ -1261,5 +1257,125 @@ mod tests {
         let resolved = resolve_path_from("notes.md", None, None);
         let expected = std::env::current_dir().unwrap().join("notes.md");
         assert_eq!(resolved, expected);
+    }
+
+    #[tokio::test]
+    async fn search_files_tracks_only_returned_complete_matches_for_guarded_edits() {
+        use crate::tools::execute_tool;
+        use serde_json::json;
+        let (_db, pool, agent) = test_agent().await;
+        let fixture = Fixture::new(&pool, &[]);
+        let mut ctx = fixture.ctx(&pool, &agent.id);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        ctx.workspace_dir = Some(&root);
+        let original = "top\r\nmark α\r\nbottom\r\n";
+        let a = root.join("a.txt");
+        let b = root.join("b.txt");
+        std::fs::write(&a, original).unwrap();
+        std::fs::write(&b, format!("{}mark β", "π".repeat(18000))).unwrap();
+        let ToolResult::Success(first) =
+            execute_tool(&ctx, "search_files", &json!({"regex":"mark .", "limit":1})).await
+        else {
+            panic!("search failed")
+        };
+        let hit = &first["hits"][0];
+        assert_eq!(hit["path"], json!(a));
+        assert_eq!(hit["text"], original);
+        assert_eq!(hit["line"], 2);
+        assert_eq!(hit["expected_hash"], super::sha256_hex(original));
+        assert_eq!(first["next"], 1);
+        assert!(db::get_file_read(&pool, &agent.id, b.to_str().unwrap())
+            .await
+            .unwrap()
+            .is_none());
+        let ToolResult::Success(second) = execute_tool(
+            &ctx,
+            "search_files",
+            &json!({"regex":"mark .", "cursor":first["next"]}),
+        )
+        .await
+        else {
+            panic!("page failed")
+        };
+        let clipped = &second["hits"][0];
+        assert!(clipped["text"].as_str().unwrap().ends_with("mark β"));
+        assert_eq!(clipped["truncated"], true);
+        assert!(clipped.get("expected_hash").is_none());
+        assert!(db::get_file_read(&pool, &agent.id, b.to_str().unwrap())
+            .await
+            .unwrap()
+            .is_none());
+        let args = json!({"path":hit["path"],"expected_hash":hit["expected_hash"],"old_string":"mark α","new_string":"new"});
+        assert!(matches!(
+            execute_tool(&ctx, "edit_file", &args).await,
+            ToolResult::Success(_)
+        ));
+        assert_eq!(
+            std::fs::read_to_string(a).unwrap(),
+            "top\r\nnew\r\nbottom\r\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn search_files_respects_workspace_links_ignore_and_protection_in_both_modes() {
+        use crate::tools::execute_tool;
+        use serde_json::json;
+        use std::fs;
+        use std::os::unix::fs::symlink;
+        let (_db, pool, agent) = test_agent().await;
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let protected = root.join("protected.rs");
+        let fixture = Fixture::new(&pool, &[&protected]);
+        let mut ctx = fixture.ctx(&pool, &agent.id);
+        ctx.workspace_dir = Some(&root);
+        fs::create_dir_all(root.join("src/sub")).unwrap();
+        for path in [
+            "src/sub/ok.rs",
+            "src/skip.rs",
+            "src/foo.txt",
+            "protected.rs",
+            ".secret.rs",
+            "hidden.rs",
+        ] {
+            fs::write(root.join(path), "a.b").unwrap();
+        }
+        fs::write(root.join(".gitignore"), "hidden.rs\n").unwrap();
+        fs::write(root.join("src/.gitignore"), "skip.rs\n").unwrap();
+        fs::write(outside.path().join("secret.rs"), "a.b").unwrap();
+        symlink(outside.path(), root.join("linked")).unwrap();
+        symlink(outside.path().join("secret.rs"), root.join("link.rs")).unwrap();
+        fs::hard_link(&protected, root.join("hard.rs")).unwrap();
+        for args in [
+            json!({"root":"linked"}),
+            json!({"root":".."}),
+            json!({"root":outside.path()}),
+            json!({"rev":"HEAD"}),
+            json!({"regex":"("}),
+        ] {
+            assert!(matches!(
+                execute_tool(&ctx, "search_files", &args).await,
+                ToolResult::Error(_)
+            ));
+        }
+        let ok = root.join("src/sub/ok.rs");
+        for args in [
+            json!({"glob":"*.rs"}),
+            json!({"glob":"src/**/*.rs"}),
+            json!({"root":"./src/.","glob":"sub/*.rs"}),
+            json!({"glob":"*.rs","literal":"a.b"}),
+        ] {
+            let ToolResult::Success(page) = execute_tool(&ctx, "search_files", &args).await else {
+                panic!("search failed")
+            };
+            assert_eq!(page["hits"].as_array().unwrap().len(), 1, "{page}");
+            assert_eq!(page["hits"][0]["path"], json!(ok));
+            let tracked = db::get_file_read(&pool, &agent.id, ok.to_str().unwrap())
+                .await
+                .unwrap();
+            assert_eq!(tracked.is_some(), args.get("literal").is_some());
+        }
     }
 }

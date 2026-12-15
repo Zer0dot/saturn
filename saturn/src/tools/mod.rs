@@ -55,6 +55,7 @@ pub mod request_github_repo;
 pub mod request_private_host;
 pub mod sandbox;
 mod search_agents;
+mod search_files;
 mod search_integrations;
 mod send_message;
 mod shell;

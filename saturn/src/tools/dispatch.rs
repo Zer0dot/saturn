@@ -179,6 +179,7 @@ pub(crate) async fn execute_tool_with_activity(
         "publish_scene" => super::publish_scene::exec(ctx, args).await,
         "processes" => super::processes::exec(ctx, args).await,
         "read_file" => read_file::exec(ctx, args).await,
+        "search_files" => super::search_files::exec(ctx, args).await,
         "read_upload" => read_upload::exec(ctx, args).await,
         "edit_file" => edit_file::exec(ctx, args).await,
         "write_file" => write_file::exec(ctx, args).await,
