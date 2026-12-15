@@ -44,7 +44,7 @@ struct CanvasGrant {
 pub fn routes(_state: &AppState) -> Router<AppState> {
     let routes = Router::new().route("/operator/session", post(exchange));
     #[cfg(not(feature = "hosted"))]
-    let routes = if _state.config.selfhost.managed_vm
+    let routes = if (_state.config.selfhost.managed_vm || _state.config.selfhost.native)
         && _state.config.paths.canvas_id == crate::db::DEFAULT_CANVAS_ID
         && _state.config.api.path_prefix.is_empty()
     {
@@ -437,7 +437,7 @@ async fn check_canvas_grant(
     user: Option<&crate::db::User>,
 ) -> Result<bool, sqlx::Error> {
     let canvas = &state.config.paths.canvas_id;
-    if !state.config.selfhost.managed_vm
+    if !(state.config.selfhost.managed_vm || state.config.selfhost.native)
         || canvas == crate::db::DEFAULT_CANVAS_ID
         || state.config.api.path_prefix != format!("/c/{canvas}")
     {

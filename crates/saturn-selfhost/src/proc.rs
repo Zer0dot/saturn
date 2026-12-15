@@ -67,7 +67,6 @@ pub fn running_pid(pid_file: &Path) -> Option<i32> {
 
 /// Process start-time (clock ticks since boot) from `/proc/<pid>/stat` field
 /// 22, parsed from the last `)` since `comm` may hold spaces and parens.
-/// Linux-only; `None` elsewhere degrades the identity guard to liveness.
 #[cfg(target_os = "linux")]
 pub(crate) fn start_time(pid: i32) -> Option<u64> {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
@@ -81,7 +80,30 @@ pub(crate) fn start_time(pid: i32) -> Option<u64> {
         .ok()
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+fn process_info(pid: i32) -> Option<libc::proc_bsdinfo> {
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
+    // SAFETY: the kernel initializes exactly one proc_bsdinfo on full success.
+    unsafe {
+        let n = libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        );
+        (n == size).then(|| info.assume_init())
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn start_time(pid: i32) -> Option<u64> {
+    let info = process_info(pid)?;
+    Some(info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(crate) fn start_time(_pid: i32) -> Option<u64> {
     None
 }
@@ -232,8 +254,35 @@ pub fn session_members(sid: i32, min_start: u64) -> Vec<i32> {
         .collect()
 }
 
-/// `pgrep -s` lists the session; start-times are unavailable here.
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+pub fn session_members(sid: i32, min_start: u64) -> Vec<i32> {
+    let mut pids = vec![0i32; 4096];
+    loop {
+        let size = std::mem::size_of_val(pids.as_slice());
+        // SAFETY: libproc receives a writable buffer of exactly size bytes.
+        let count = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), size as i32) };
+        if count <= 0 {
+            return Vec::new();
+        }
+        if (count as usize) < pids.len() {
+            pids.truncate(count as usize);
+            break;
+        }
+        pids.resize(pids.len() * 2, 0);
+    }
+    pids.retain(|&pid| {
+        // SAFETY: getsid only queries process metadata.
+        pid > 1
+            && unsafe { libc::getsid(pid) } == sid
+            && process_info(pid).is_some_and(|info| {
+                info.pbi_status != libc::SZOMB
+                    && info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec >= min_start
+            })
+    });
+    pids
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn session_members(sid: i32, _min_start: u64) -> Vec<i32> {
     let Ok(out) = std::process::Command::new("pgrep")
         .args(["-s", &sid.to_string()])

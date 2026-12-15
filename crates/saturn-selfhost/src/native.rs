@@ -1,9 +1,10 @@
 //! Native backend: Saturn's processes run directly on the host as this user.
 //!
-//! A detached supervisor (forked from `up`, leader of its own session) runs
-//! `saturn-app-server`, `caddy` and `saturn` from a bundle directory, restarts
-//! only `saturn` on the canvas-import exit code, and stops everything else on
-//! any other exit. `down` signals the whole session.
+//! The detached supervisor starts Default and watches its registry for
+//! additional runtime/viz pairs. `down` stops all owned sessions.
+
+mod canvases;
+mod session;
 
 use std::fs;
 use std::net::Ipv4Addr;
@@ -330,13 +331,12 @@ fn app_binds(bind: Ipv4Addr) -> Vec<Ipv4Addr> {
     }
 }
 
-/// The native Caddyfile: the tenant routes minus the multi-canvas supervisor,
-/// plus `*.localhost` app-preview origins that only Saturn may answer.
 pub fn caddyfile(
     port: u16,
     bind: Ipv4Addr,
     api_port: u16,
     viz_port: u16,
+    router_port: u16,
     web: &Path,
 ) -> Result<String> {
     let web = web
@@ -356,6 +356,9 @@ pub fn caddyfile(
          :{port} {{\n\
          \tbind {binds}\n\n\
          \thandle /health {{\n\t\treverse_proxy 127.0.0.1:{api_port}\n\t}}\n\n\
+         \t@canvas path_regexp ^/c/[^/]+/(api/|webhooks/|ws$|health$)\n\thandle @canvas {{\n\t\treverse_proxy 127.0.0.1:{router_port} {{\n\
+         \t\t\theader_up X-Saturn-External-Proto http\n\
+         \t\t\tflush_interval -1\n\t\t}}\n\t}}\n\n\
          \thandle /api/* {{\n\t\treverse_proxy 127.0.0.1:{api_port} {{\n\
          \t\t\theader_up X-Saturn-External-Proto http\n\
          \t\t\tflush_interval -1\n\t\t}}\n\t}}\n\n\
@@ -609,10 +612,12 @@ pub fn orphans(cfg: &Config) -> Vec<i32> {
     if crate::proc::running_pid(&pid_file).is_some() {
         return Vec::new();
     }
-    match crate::proc::read_entry(&pid_file) {
+    let mut members = match crate::proc::read_entry(&pid_file) {
         Some((sid, start)) => crate::proc::session_members(sid, start),
         None => Vec::new(),
-    }
+    };
+    members.extend(session::orphans(cfg, false).unwrap_or_default());
+    members
 }
 
 /// Whether any part of a native stack, supervised or orphaned, is alive.
@@ -834,11 +839,13 @@ pub fn up(
         .with_context(|| format!("reading {}", bundle.config_template().display()))?;
     let config = runtime_config(&template, &cfg.mounts, &protected_paths(cfg, &layout))?;
     crate::fsutil::write_private_atomic(&layout.config(), config.as_bytes())?;
+    let listener = canvases::listener(&[cfg.port, ncfg.api_port, ncfg.viz_port])?;
     let caddyfile = caddyfile(
         cfg.port,
         cfg.bind,
         ncfg.api_port,
         ncfg.viz_port,
+        listener.local_addr()?.port(),
         &bundle.web(),
     )?;
     crate::fsutil::write_private_atomic(&layout.caddyfile(), caddyfile.as_bytes())?;
@@ -859,7 +866,7 @@ pub fn up(
         );
     }
     let pid_file = pid_file(&cfg);
-    let supervisor = spawn_supervisor(&plan, &pid_file, cfg.port)?;
+    let supervisor = spawn_supervisor(&plan, &pid_file, cfg.port, listener)?;
     if let Some(w) = crate::commands::bind_exposure_warning(cfg.bind, cfg.port) {
         eprintln!("{w}");
     }
@@ -896,7 +903,12 @@ fn child_exited(pid: i32) -> bool {
 }
 
 /// Fork the detached supervisor and record it; returns its pid.
-fn spawn_supervisor(plan: &Plan, pid_file: &Path, port: u16) -> Result<i32> {
+fn spawn_supervisor(
+    plan: &Plan,
+    pid_file: &Path,
+    port: u16,
+    listener: std::net::TcpListener,
+) -> Result<i32> {
     if let Some(parent) = plan.log.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -910,7 +922,7 @@ fn spawn_supervisor(plan: &Plan, pid_file: &Path, port: u16) -> Result<i32> {
     match unsafe { libc::fork() } {
         -1 => Err(std::io::Error::last_os_error()).context("forking the native supervisor"),
         0 => {
-            let code = run_supervisor_child(plan, &log, pid_file);
+            let code = run_supervisor_child(plan, &log, pid_file, listener);
             std::process::exit(code)
         }
         pid => {
@@ -926,7 +938,12 @@ extern "C" fn request_stop(_: libc::c_int) {
     STOP.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
-fn run_supervisor_child(plan: &Plan, log: &fs::File, pid_file: &Path) -> i32 {
+fn run_supervisor_child(
+    plan: &Plan,
+    log: &fs::File,
+    pid_file: &Path,
+    listener: std::net::TcpListener,
+) -> i32 {
     use std::os::fd::AsRawFd;
     // SAFETY: plain syscalls on fds we own, in the freshly forked child; the
     // handler only stores an atomic.
@@ -945,7 +962,7 @@ fn run_supervisor_child(plan: &Plan, log: &fs::File, pid_file: &Path) -> i32 {
         libc::signal(libc::SIGTERM, handler as libc::sighandler_t);
         libc::signal(libc::SIGINT, handler as libc::sighandler_t);
     }
-    let code = match supervise(plan) {
+    let code = match canvases::run(plan, listener) {
         Ok(code) => code,
         Err(e) => {
             eprintln!("[native] supervisor failed: {e:#}");
@@ -988,26 +1005,39 @@ fn command(
     Ok(cmd)
 }
 
-fn spawn(plan: &Plan, launch: &Launch) -> Result<Child> {
+fn prepare(plan: &Plan, launch: &Launch) -> Result<Command> {
     if let Some((path, body)) = &launch.secrets {
         crate::fsutil::write_private_atomic(path, body.as_bytes())?;
     }
     let inherited: Vec<_> = std::env::vars_os().collect();
-    command(plan, launch, &inherited)?
+    command(plan, launch, &inherited)
+}
+
+fn spawn(plan: &Plan, launch: &Launch) -> Result<Child> {
+    prepare(plan, launch)?
         .spawn()
         .with_context(|| format!("starting {}", launch.program.display()))
 }
 
 /// Run every child until one exits or a stop is requested; restart only
 /// `saturn` on exit code 75.
+#[cfg(test)]
 pub fn supervise(plan: &Plan) -> Result<i32> {
+    supervise_with(plan, || Ok(()))
+}
+
+fn supervise_with(plan: &Plan, tick: impl FnMut() -> Result<()>) -> Result<i32> {
     let mut kids: Vec<(usize, Child)> = Vec::new();
-    let result = run_children(plan, &mut kids);
+    let result = run_children(plan, &mut kids, tick);
     stop_children(&mut kids);
     result
 }
 
-fn run_children(plan: &Plan, kids: &mut Vec<(usize, Child)>) -> Result<i32> {
+fn run_children(
+    plan: &Plan,
+    kids: &mut Vec<(usize, Child)>,
+    mut tick: impl FnMut() -> Result<()>,
+) -> Result<i32> {
     for (i, launch) in plan.children.iter().enumerate() {
         kids.push((i, spawn(plan, launch)?));
     }
@@ -1018,6 +1048,7 @@ fn run_children(plan: &Plan, kids: &mut Vec<(usize, Child)>) -> Result<i32> {
             eprintln!("[native] stop requested; stopping the stack");
             return Ok(0);
         }
+        tick()?;
         for (i, child) in kids.iter_mut() {
             let i = *i;
             let Some(status) = child.try_wait()? else {
@@ -1061,16 +1092,15 @@ fn stop_children(kids: &mut [(usize, Child)]) {
 pub fn stop(cfg: &Config) -> Result<bool> {
     let pid_file = pid_file(cfg);
     let _ = fs::remove_file(secrets_file(cfg));
-    let Some((sid, start)) = crate::proc::read_entry(&pid_file) else {
-        crate::proc::clear(&pid_file);
-        return Ok(false);
-    };
-    let alive = has_live_stack(cfg);
-    if alive {
-        crate::proc::terminate_session(sid, start)?;
+    let mut alive = false;
+    if let Some((sid, start)) = crate::proc::read_entry(&pid_file) {
+        if !crate::proc::session_members(sid, start).is_empty() {
+            crate::proc::terminate_session(sid, start)?;
+            alive = true;
+        }
     }
     crate::proc::clear(&pid_file);
-    Ok(alive)
+    Ok(!session::orphans(cfg, true)?.is_empty() || alive)
 }
 
 pub fn status(cfg: &Config) -> Result<()> {

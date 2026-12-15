@@ -67,7 +67,7 @@ fn tombstone(conn: &Connection, id: &str) -> rusqlite::Result<bool> {
 /// Serialize the small spawn operation with the retirement intent. A stale
 /// process snapshot, backoff timer or completed health check cannot spawn a
 /// service after deletion commits.
-pub(crate) fn launch<T>(
+pub fn launch<T>(
     store: &Path,
     id: &str,
     spawn: impl FnOnce() -> std::io::Result<T>,
@@ -126,6 +126,10 @@ fn load(store: &Path, after: &str) -> rusqlite::Result<Snapshot> {
         .query_map((after, RETIREMENT_BATCH as u32), |row| row.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     Ok(Snapshot { active, pending })
+}
+
+pub fn registered(store: &Path) -> Result<Vec<Entry>, String> {
+    snapshot(store, "").map(|snapshot| snapshot.active)
 }
 
 fn active(conn: &Connection) -> rusqlite::Result<Vec<Entry>> {

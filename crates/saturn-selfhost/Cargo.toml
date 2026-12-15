@@ -10,6 +10,7 @@ name = "saturn-selfhost"
 path = "src/main.rs"
 
 [dependencies]
+saturn-supervisor = { path = "../saturn-supervisor" }
 # CLI. Verified on crates.io sparse index (clap 4.5.60).
 clap = { version = "4", features = ["derive"] }
 # Error context. Verified on crates.io (anyhow 1.0.101).
@@ -27,7 +28,7 @@ oci-spec = "0.9"
 # Registry creds the way `docker login` stored them. Verified on crates.io (docker_credential 1.4.0).
 docker_credential = "1"
 # Async runtime for the pull (oci-client is async); CLI stays sync via block_on.
-tokio = { version = "1", features = ["rt", "net", "time", "process", "io-util", "macros", "sync"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "process", "io-util", "macros", "sync"] }
 # Layer decompression + unpack. Verified on crates.io (flate2 1.1.9, tar 0.4.46).
 flate2 = "1"
 tar = "0.4"

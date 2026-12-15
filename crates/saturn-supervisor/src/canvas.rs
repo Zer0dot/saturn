@@ -513,6 +513,38 @@ fn spawn(mut command: Command) -> io::Result<Group> {
     Ok(Group { child, pgid })
 }
 
+/// Observe a child without releasing its group or session number.
+/// Returns -1 for signal death and None for a live child.
+pub fn child_exit(pid: libc::pid_t) -> io::Result<Option<i32>> {
+    let mut status = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+    // SAFETY: only observe our own child; WNOWAIT never reaps it.
+    let result = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid as _,
+            status.as_mut_ptr(),
+            libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
+        )
+    };
+    if result < 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    } else {
+        // SAFETY: waitid returns a valid siginfo_t when successful.
+        let status = unsafe { status.assume_init() };
+        if unsafe { status.si_pid() } != 0 {
+            return Ok(Some(if status.si_code == libc::CLD_EXITED {
+                unsafe { status.si_status() }
+            } else {
+                -1
+            }));
+        }
+    }
+    Ok(None)
+}
+
 impl Group {
     fn signal(&self, signal: libc::c_int) -> io::Result<()> {
         // SAFETY: this group ID is pinned by our unreaped child.
@@ -530,29 +562,8 @@ impl Group {
 
     async fn exited(&self) -> io::Result<Option<i32>> {
         loop {
-            let mut status = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
-            // SAFETY: only observe our own child; WNOWAIT never reaps it.
-            let result = unsafe {
-                libc::waitid(
-                    libc::P_PID,
-                    self.pgid as _,
-                    status.as_mut_ptr(),
-                    libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
-                )
-            };
-            if result < 0 {
-                let error = io::Error::last_os_error();
-                if error.kind() != io::ErrorKind::Interrupted {
-                    return Err(error);
-                }
-            } else {
-                // SAFETY: waitid returns a valid siginfo_t when successful.
-                let status = unsafe { status.assume_init() };
-                if unsafe { status.si_pid() } != 0 {
-                    return Ok(
-                        (status.si_code == libc::CLD_EXITED).then(|| unsafe { status.si_status() })
-                    );
-                }
+            if let Some(code) = child_exit(self.pgid)? {
+                return Ok((code >= 0).then_some(code));
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }

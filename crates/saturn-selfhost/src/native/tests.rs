@@ -232,7 +232,7 @@ fn layout_lives_under_the_data_dir_with_private_state() {
 #[test]
 fn caddyfile_binds_loopback_and_routes_like_the_tenant() {
     let web = Path::new("/opt/saturn bundle/web");
-    let file = caddyfile(8080, Ipv4Addr::LOCALHOST, 3000, 3100, web).unwrap();
+    let file = caddyfile(8080, Ipv4Addr::LOCALHOST, 3000, 3100, 3200, web).unwrap();
     assert!(file.contains(":8080 {\n\tbind 127.0.0.1\n"), "{file}");
     assert!(file.contains("handle /health {\n\t\treverse_proxy 127.0.0.1:3000"));
     assert!(file.contains("handle /api/* {\n\t\treverse_proxy 127.0.0.1:3000"));
@@ -242,7 +242,6 @@ fn caddyfile_binds_loopback_and_routes_like_the_tenant() {
     assert!(file.contains("root * \"/opt/saturn bundle/web\""));
     assert!(file.contains("try_files {path} /index.html"));
     assert!(file.contains("admin off"));
-    assert!(!file.contains("3200"), "no multi-canvas supervisor route");
     assert!(
         file.contains(
             "http://*.localhost:8080 {\n\tbind 127.0.0.1\n\treverse_proxy 127.0.0.1:3000 {"
@@ -251,13 +250,13 @@ fn caddyfile_binds_loopback_and_routes_like_the_tenant() {
     );
 
     let lan = Ipv4Addr::new(192, 168, 1, 5);
-    let file = caddyfile(9000, lan, 3000, 3100, web).unwrap();
+    let file = caddyfile(9000, lan, 3000, 3100, 3200, web).unwrap();
     assert!(file.contains("bind 127.0.0.1 192.168.1.5\n"), "{file}");
-    let file = caddyfile(9000, Ipv4Addr::UNSPECIFIED, 3000, 3100, web).unwrap();
+    let file = caddyfile(9000, Ipv4Addr::UNSPECIFIED, 3000, 3100, 3200, web).unwrap();
     assert!(file.contains("bind 0.0.0.0\n"), "{file}");
 
     for bad in ["/a\"b", "/a{path}", "/a\nb", "/a\\b"] {
-        assert!(caddyfile(8080, Ipv4Addr::LOCALHOST, 3000, 3100, Path::new(bad)).is_err());
+        assert!(caddyfile(8080, Ipv4Addr::LOCALHOST, 3000, 3100, 3200, Path::new(bad)).is_err());
     }
 }
 
@@ -274,7 +273,7 @@ fn caddyfile_is_accepted_by_a_real_caddy() {
     let path = dir.join("Caddyfile");
     let web = dir.join("web");
     fs::create_dir_all(&web).unwrap();
-    let body = caddyfile(18080, Ipv4Addr::LOCALHOST, 13000, 13100, &web).unwrap();
+    let body = caddyfile(18080, Ipv4Addr::LOCALHOST, 13000, 13100, 13200, &web).unwrap();
     fs::write(&path, body).unwrap();
     let out = Command::new(caddy)
         .args(["adapt", "--adapter", "caddyfile", "--config"])
@@ -336,6 +335,7 @@ fn real_caddy_sends_every_app_host_path_to_saturn_only() {
     let web = dir.join("web");
     fs::create_dir_all(&web).unwrap();
     fs::write(web.join("index.html"), "spa").unwrap();
+    let router = canned_upstream("router");
     let (api, viz) = (canned_upstream("api"), canned_upstream("viz"));
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -345,7 +345,7 @@ fn real_caddy_sends_every_app_host_path_to_saturn_only() {
     let path = dir.join("Caddyfile");
     fs::write(
         &path,
-        caddyfile(port, Ipv4Addr::LOCALHOST, api, viz, &web).unwrap(),
+        caddyfile(port, Ipv4Addr::LOCALHOST, api, viz, router, &web).unwrap(),
     )
     .unwrap();
     let mut child = Command::new(caddy)
@@ -371,6 +371,11 @@ fn real_caddy_sends_every_app_host_path_to_saturn_only() {
             (saturn.as_str(), "/ws", "viz"),
             (saturn.as_str(), "/api/v1/graph", "api"),
             (saturn.as_str(), "/", "spa"),
+            (saturn.as_str(), "/c/work/", "spa"),
+            (saturn.as_str(), "/c/work/health", "router"),
+            (saturn.as_str(), "/c/work/api/v1/me", "router"),
+            (saturn.as_str(), "/c/work/ws", "router"),
+            (saturn.as_str(), "/c/work/webhooks/token", "router"),
         ]
         .map(|(host, path, want)| (host, path, want, get_via(port, host, path)))
     });
@@ -875,4 +880,114 @@ fn only_vm_state_enters_the_user_namespace() {
     assert!(needs_userns(Some(&pick(Some(Mode::Native), true))));
     assert!(needs_userns(Some(&pick(Some(Mode::Vm), false))));
     assert!(needs_userns(None));
+}
+
+#[test]
+fn native_canvas_launch_isolates_storage_and_shares_the_catalog_and_login() {
+    let dir = scratch();
+    let cfg = cfg_at(&dir);
+    let layout = Layout::new(&cfg.data_dir);
+    layout.create().unwrap();
+    fs::write(layout.config(), "").unwrap();
+    fs::write(layout.log_file(), "").unwrap();
+    let bundle = Bundle::open(&fake_bundle(&dir)).unwrap();
+    let ncfg = NativeConfig::resolve(|_| None).unwrap();
+    let root = plan(&cfg, &ncfg, &bundle, &layout, &secrets()).unwrap();
+    let env = |p: &Plan, i: usize| {
+        command(p, &p.children[i], &[])
+            .unwrap()
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_str().unwrap().to_owned(),
+                    v.unwrap().to_str().unwrap().to_owned(),
+                )
+            })
+            .collect::<std::collections::HashMap<_, _>>()
+    };
+    let default = env(&root, 2);
+    let first = canvases::child_plan(&root, "first", 3201, 3202).unwrap();
+    let second = canvases::child_plan(&root, "second", 3203, 3204).unwrap();
+    let a = env(&first, 0);
+    let b = env(&second, 0);
+    assert_eq!(a["SATURN_API__PATH_PREFIX"], "/c/first");
+    assert_eq!(b["SATURN_PATHS__CANVAS_ID"], "second");
+    assert_eq!(a["SATURN_API__PORT"], "3201");
+    assert_eq!(env(&first, 1)["VIZ_SERVER_BIND"], "127.0.0.1:3202");
+    assert_eq!(
+        env(&first, 1)["VIZ_DB_PATH"],
+        a["SATURN_DATABASE__VIZ_PATH"]
+    );
+    assert_eq!(a["SATURN_PATHS__USER_STORE"], b["SATURN_PATHS__USER_STORE"]);
+    assert_eq!(a["SATURN_SKILLS__DIR"], default["SATURN_SKILLS__DIR"]);
+    for key in [
+        "SATURN_DATABASE__PATH",
+        "SATURN_DATABASE__VIZ_PATH",
+        "SATURN_UPLOADS__DIR",
+        "SATURN_WORKSPACE__ROOT",
+        "SATURN_TOOLS__BASH__WORKING_DIR",
+        "SATURN_LOGGING__DIR",
+        "SATURN_SELFHOST__SECRETS_FILE",
+    ] {
+        assert_ne!(a[key], default[key]);
+        assert_ne!(a[key], b[key]);
+    }
+    let restart = canvases::child_plan(&root, "first", 3211, 3212).unwrap();
+    assert_eq!(
+        env(&restart, 0)["SATURN_DATABASE__PATH"],
+        a["SATURN_DATABASE__PATH"]
+    );
+    for invalid in ["default", "../escape", "/absolute", ""] {
+        assert!(canvases::child_plan(&root, invalid, 3201, 3202).is_err());
+    }
+}
+
+#[tokio::test]
+async fn native_canvas_readiness_rejects_the_spa_fallback() {
+    let client = saturn_supervisor::router::Client::default();
+    assert!(
+        !client
+            .healthy(canned_upstream("<html>spa</html>"), "/c/work/health")
+            .await
+    );
+    assert!(
+        client
+            .healthy(canned_upstream("ok"), "/c/work/health")
+            .await
+    );
+}
+
+#[test]
+fn native_canvas_drains_agent_groups_and_recovers_orphans_without_stopping_siblings() {
+    let dir = scratch();
+    let cfg = cfg_at(&dir);
+    fs::create_dir_all(&cfg.run_dir).unwrap();
+    let mut sibling = Command::new("sleep");
+    sibling.arg("60");
+    let (mut other, other_record) = session::launch(sibling, &cfg.run_dir, "other").unwrap();
+    let mut cmd = Command::new("python3");
+    cmd.args([
+        "-c",
+        r#"
+import os, subprocess
+job = subprocess.Popen(['sleep','60'], preexec_fn=os.setpgrp, stdout=subprocess.DEVNULL)
+print(job.pid)
+"#,
+    ])
+    .stdout(Stdio::piped());
+    let (mut leader, record) = session::launch(cmd, &cfg.run_dir, "test").unwrap();
+    let mut line = String::new();
+    std::io::Read::read_to_string(&mut leader.stdout.take().unwrap(), &mut line).unwrap();
+    let job: i32 = line.trim().parse().unwrap();
+    assert!(crate::proc::session_members(leader.id() as i32, 0).contains(&job));
+    session::drain(&leader, &record);
+    leader.wait().unwrap();
+    assert!(!record.exists());
+    assert!(!crate::proc::session_members(leader.id() as i32, 0).contains(&job));
+    assert!(other.try_wait().unwrap().is_none());
+    assert!(orphans(&cfg).contains(&(other.id() as i32)));
+    assert!(stop(&cfg).unwrap());
+    other.wait().unwrap();
+    assert!(!other_record.exists());
+    assert!(orphans(&cfg).is_empty());
 }

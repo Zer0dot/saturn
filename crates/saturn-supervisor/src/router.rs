@@ -73,6 +73,15 @@ impl Client {
     /// Status of a loopback GET; `None` when nothing answered in time, so a
     /// runtime that accepts and then hangs cannot stall its caller.
     async fn get(&self, port: u16, path: &str, headers: HeaderMap) -> Option<StatusCode> {
+        Some(self.response(port, path, headers).await?.status())
+    }
+
+    async fn response(
+        &self,
+        port: u16,
+        path: &str,
+        headers: HeaderMap,
+    ) -> Option<axum::http::Response<Incoming>> {
         let mut request = Request::new(Body::empty());
         *request.uri_mut() = upstream(port, path)?;
         *request.headers_mut() = headers;
@@ -83,7 +92,21 @@ impl Client {
             );
         }
         let response = tokio::time::timeout(self.answer_timeout, self.http.request(request));
-        Some(response.await.ok()?.ok()?.status())
+        response.await.ok()?.ok()
+    }
+
+    /// A successful SPA fallback isn't a runtime health response.
+    pub async fn healthy(&self, port: u16, path: &str) -> bool {
+        let Some(reply) = self.response(port, path, HeaderMap::new()).await else {
+            return false;
+        };
+        if reply.status() != StatusCode::OK {
+            return false;
+        }
+        let bytes = axum::body::to_bytes(Body::new(reply.into_body()), 2);
+        tokio::time::timeout(self.answer_timeout, bytes)
+            .await
+            .is_ok_and(|result| result.is_ok_and(|body| body == "ok"))
     }
 
     /// Status of a loopback GET, or `None` when nothing answered.
@@ -105,6 +128,14 @@ pub struct Routes {
 struct Proxy {
     routes: Routes,
     checks: Arc<Semaphore>,
+}
+
+pub async fn serve(listener: tokio::net::TcpListener, routes: Routes) -> io::Result<()> {
+    axum::serve(
+        listener,
+        router(routes).into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await
 }
 
 pub fn router(routes: Routes) -> Router {

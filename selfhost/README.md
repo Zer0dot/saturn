@@ -56,8 +56,14 @@ readable through an agent shell.
   logs), and the generated `saturn.toml` + `Caddyfile`. Separate from the VM's
   data image; nothing migrates between the two.
 - **Processes:** a detached supervisor (pid in `<run dir>/native.pid`) runs the
-  three binaries, restarts only `saturn` on its canvas-import exit (75), and
-  stops the rest on any other exit. `saturn down` signals the whole session.
+  three binaries for Default. It restarts `saturn` on its canvas-import exit
+  (75) and stops the stack on other Default exits. `saturn down` stops the
+  whole stack, including each canvas's agent process groups.
+- **Other canvases:** each registered canvas runs its own runtime and app
+  server on dynamic loopback ports, including after a restart. Switching
+  doesn't stop them. DBs live in `state/canvases/<id>/`, uploads and workspaces
+  in `canvases/<id>/`. Login and skills are shared. Removing a canvas stops
+  its pair and revokes routing; files remain on disk.
 - **Ports:** the app on `--port` (default 8080, loopback plus `--bind`); the
   runtime and app server on loopback `SATURN_NATIVE_API_PORT` (3000) and
   `SATURN_NATIVE_VIZ_PORT` (3100).
@@ -70,8 +76,7 @@ readable through an agent shell.
   `down` also reaps a native stack whose supervisor died.
 - **Mounts:** `--mount` dirs are listed to agents by host path and passed to
   auto-approval as workspace-like dirs; `:ro` is refused (not enforceable).
-- Multi-canvas (`/c/<id>/…`, `saturn-supervisor`) and `saturn tailnet` are
-  VM-only for now.
+- Import as a new canvas and `saturn tailnet` are VM-only.
 
 
 ## Packaged release (Linux, x86_64)

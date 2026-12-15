@@ -90,7 +90,7 @@ class Selection(unittest.TestCase):
 
     def test_supervisor_changes_run_the_packaged_runtime_boundary(self):
         plan = checks.affected(['crates/saturn-supervisor/src/router.rs'])
-        self.assertEqual(plan['packages'], ['saturn-supervisor'])
+        self.assertEqual(plan['packages'], ['saturn-selfhost', 'saturn-supervisor'])
         self.assertTrue(plan['runtime'] and plan['isolation'])
         self.assertFalse(plan['harness'])
 

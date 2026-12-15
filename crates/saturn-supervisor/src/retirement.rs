@@ -435,7 +435,7 @@ fn open_at(parent: &File, name: &CStr, flags: libc::c_int, mode: libc::mode_t) -
             parent.as_raw_fd(),
             name.as_ptr(),
             flags | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
-            mode,
+            mode as libc::c_uint,
         )
     };
     check(fd)?;
@@ -488,7 +488,7 @@ fn open_base(path: &Path) -> io::Result<File> {
     while let Some(Component::Normal(part)) = parts.next() {
         let name = CString::new(part.as_bytes()).map_err(io::Error::other)?;
         let is_base = parts.peek().is_none();
-        let created = is_base && mkdir(&parent, &name, CANVAS_BASE_MODE)?;
+        let created = is_base && mkdir(&parent, &name, CANVAS_BASE_MODE as libc::mode_t)?;
         let child = open_at(&parent, &name, DIRECTORY, 0)?;
         let metadata = child.metadata()?;
         if is_base {
@@ -516,7 +516,7 @@ fn open_base(path: &Path) -> io::Result<File> {
 }
 
 fn private_dir(parent: &File, name: &CStr) -> io::Result<File> {
-    mkdir(parent, name, PRIVATE)?;
+    mkdir(parent, name, PRIVATE as libc::mode_t)?;
     let dir = open_at(parent, name, DIRECTORY, 0)?;
     check_dir(&dir, parent, true)?;
     Ok(dir)

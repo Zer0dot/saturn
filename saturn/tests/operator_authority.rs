@@ -543,9 +543,14 @@ mod local_canvas {
 
     impl Host {
         async fn new() -> Self {
+            Self::local(false).await
+        }
+
+        async fn local(native: bool) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let mut config = test_config();
-            config.selfhost.managed_vm = true;
+            config.selfhost.managed_vm = !native;
+            config.selfhost.native = native;
             config.api.external_base_url = Some("https://tailnet.example".into());
             let (root, state) = test_app_on_user_store(
                 config.clone(),
@@ -632,7 +637,15 @@ mod local_canvas {
 
     #[tokio::test]
     async fn default_authority_delegates_to_only_the_registered_member_and_target_path() {
-        let host = Host::new().await;
+        check_delegation(Host::new().await).await;
+    }
+
+    #[tokio::test]
+    async fn native_launcher_delegates_only_to_the_registered_member_and_target_path() {
+        check_delegation(Host::local(true).await).await;
+    }
+
+    async fn check_delegation(host: Host) {
         let a = host.child(&host.a, false).await;
         let b = host.child(&host.b, false).await;
         let alice = identity(&host.alice);
