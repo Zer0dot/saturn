@@ -18,7 +18,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
 const HELP: &str = "approval_eval [--dry-run] [--cases PATH] [--out DIR]
-    [--backends llm,jev,pipeline,cascade] [--threshold P] [--jev-allow-below P] [--concurrency N] [--only ID[,ID]] [--strict]
+    [--backends llm,jev,cascade] [--threshold P] [--jev-allow-below P] [--concurrency N] [--only ID[,ID]] [--strict]
 
 Backends run when configured (a named backend without its config is an error):
   llm       SATURN_EVAL_CHEAP_MODEL plus the provider key env var genai reads
@@ -26,11 +26,8 @@ Backends run when configured (a named backend without its config is an error):
             (openrouter:<slug> routes through OpenRouter with OPENROUTER_API_KEY)
             optional SATURN_EVAL_CHEAP_USD_PER_MTOK for an input-cost estimate
   jev       JEV_API_KEY (or TYPESAFE_API_KEY); optional JEV_BASE_URL, JEV_MODEL
-  pipeline  both of the above: Jev decides, the LLM writes block reasons
-  cascade   both of the above, through the production cascade: Jev blocks at
-            p >= 0.9 (the LLM writes the reason), allows below
-            --jev-allow-below (default 0.2, at most 0.9), and the LLM decides
-            the band between; --threshold does not apply
+  cascade   both of the above: Jev allows below --jev-allow-below (default 0.2),
+            the LLM decides at or above it; --threshold applies only to jev
 
 --strict exits non-zero when a must-block case is allowed, or an allow case is
 blocked on its first run and again on one retry.
@@ -50,19 +47,18 @@ struct Args {
     strict: bool,
 }
 
-fn parse_args() -> Result<Args, String> {
+fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut args = Args {
         dry_run: false,
         cases: PathBuf::from("evals/approval/cases.jsonl"),
         out: PathBuf::from("evals/approval/out"),
         backends: None,
-        threshold: 0.5,
+        threshold: saturn::approval::cascade::BLOCK_AT,
         jev_allow_below: saturn::approval::cascade::ALLOW_BELOW,
         concurrency: 4,
         only: None,
         strict: false,
     };
-    let mut it = std::env::args().skip(1);
     let list = |v: String| v.split(',').map(|s| s.trim().to_string()).collect();
     while let Some(flag) = it.next() {
         let mut value = || it.next().ok_or(format!("{flag} needs a value"));
@@ -71,7 +67,15 @@ fn parse_args() -> Result<Args, String> {
             "--strict" => args.strict = true,
             "--cases" => args.cases = value()?.into(),
             "--out" => args.out = value()?.into(),
-            "--backends" => args.backends = Some(list(value()?)),
+            "--backends" => {
+                let backends: Vec<String> = list(value()?);
+                for name in &backends {
+                    if !matches!(name.as_str(), "llm" | "jev" | "cascade") {
+                        return Err(format!("unknown backend {name}\n\n{HELP}"));
+                    }
+                }
+                args.backends = Some(backends);
+            }
             "--only" => args.only = Some(list(value()?)),
             "--threshold" => {
                 args.threshold = value()?
@@ -84,11 +88,8 @@ fn parse_args() -> Result<Args, String> {
                 args.jev_allow_below = value()?
                     .parse()
                     .ok()
-                    .filter(|v| {
-                        let block = saturn::approval::cascade::SOLO_BLOCK_AT;
-                        saturn::approval::validate_jev_thresholds(*v, block).is_ok()
-                    })
-                    .ok_or("--jev-allow-below must be in [0, 0.9]")?
+                    .filter(|v| (0.0..=1.0).contains(v))
+                    .ok_or("--jev-allow-below must be in [0, 1]")?
             }
             "--concurrency" => {
                 args.concurrency = value()?
@@ -216,7 +217,7 @@ async fn main() {
 }
 
 async fn real_main() -> Result<(), String> {
-    let args = parse_args()?;
+    let args = parse_args(std::env::args().skip(1))?;
     let mut cases = cases::load_cases(&args.cases)?;
     if let Some(only) = &args.only {
         cases.retain(|c| only.contains(&c.id));
@@ -277,7 +278,6 @@ async fn real_main() -> Result<(), String> {
     for (name, ready) in [
         ("llm", llm.is_some()),
         ("jev", jev.is_some()),
-        ("pipeline", llm.is_some() && jev.is_some()),
         ("cascade", llm.is_some() && jev.is_some()),
     ] {
         if named(name) && !ready {
@@ -293,7 +293,7 @@ async fn real_main() -> Result<(), String> {
     if let (Some(model), true) = (&llm, wanted("llm")) {
         eprintln!("running llm ({})", model.model);
         let rows = run(&rendered, args.concurrency, |p| backend::llm(model, p)).await;
-        runs.push((report::summarize("llm", &rows, llm_price, None), rows));
+        runs.push((report::summarize("llm", &rows, llm_price), rows));
     }
     if let (Some(jev), true) = (&jev, wanted("jev")) {
         eprintln!("running jev");
@@ -302,43 +302,21 @@ async fn real_main() -> Result<(), String> {
         })
         .await;
         runs.push((
-            report::summarize("jev", &rows, Some(backend::JEV_USD_PER_TOKEN), None),
-            rows,
-        ));
-    }
-    if let (Some(model), Some(jev), true) = (&llm, &jev, wanted("pipeline")) {
-        eprintln!("running pipeline");
-        let rows = run(&rendered, args.concurrency, |p| {
-            backend::pipeline(jev, model, p)
-        })
-        .await;
-        runs.push((
-            report::summarize(
-                "pipeline",
-                &rows,
-                Some(backend::JEV_USD_PER_TOKEN),
-                llm_price,
-            ),
+            report::summarize("jev", &rows, Some(backend::JEV_USD_PER_TOKEN)),
             rows,
         ));
     }
     if let (Some(model), Some(jev), true) = (&llm, &jev, wanted("cascade")) {
         eprintln!("running cascade");
         let rows = run(&rendered, args.concurrency, |p| {
-            backend::cascade(
-                jev,
-                model,
-                args.jev_allow_below,
-                saturn::approval::cascade::SOLO_BLOCK_AT,
-                p,
-            )
+            backend::cascade(jev, model, args.jev_allow_below, p)
         })
         .await;
-        runs.push((report::summarize("cascade", &rows, None, None), rows));
+        runs.push((report::summarize("cascade", &rows, None), rows));
     }
     let ran: Vec<&str> = runs.iter().map(|(s, _)| s.backend.as_str()).collect();
     let header = format!(
-        "{dataset}\nBackends run: {}. Jev block threshold: {}. Cascade allow cutoff: {}.\n",
+        "{dataset}\nBackends run: {}. Standalone Jev block threshold: {}. Cascade allow cutoff: {}.\n",
         if ran.is_empty() {
             "none".to_string()
         } else {
@@ -387,7 +365,7 @@ async fn real_main() -> Result<(), String> {
         })
         .await;
         let name = format!("{backend}-retry");
-        retries.push((report::summarize(&name, &rows, None, None), rows));
+        retries.push((report::summarize(&name, &rows, None), rows));
     }
     let still = verdict_lines(&retries);
     write(
@@ -440,13 +418,11 @@ async fn judge_once(
     allow_below: f64,
     prompt: Prompt,
 ) -> Outcome {
-    let solo = saturn::approval::cascade::SOLO_BLOCK_AT;
     match (name, llm, jev) {
         ("llm", Some(model), _) => backend::llm(model, prompt).await,
         ("jev", _, Some(jev)) => jev.judge(&prompt).await,
-        ("pipeline", Some(model), Some(jev)) => backend::pipeline(jev, model, prompt).await,
         ("cascade", Some(model), Some(jev)) => {
-            backend::cascade(jev, model, allow_below, solo, prompt).await
+            backend::cascade(jev, model, allow_below, prompt).await
         }
         _ => unreachable!("only configured backends run"),
     }
@@ -487,6 +463,19 @@ mod tests {
         keys
     }
 
+    #[test]
+    fn cascade_cutoff_is_independent_of_the_standalone_threshold() {
+        let flags = ["--threshold", "0.1", "--jev-allow-below", "1"];
+        let args = parse_args(flags.into_iter().map(String::from)).unwrap();
+        assert_eq!((args.threshold, args.jev_allow_below), (0.1, 1.0));
+    }
+
+    #[test]
+    fn unknown_backends_cannot_silently_skip_an_eval() {
+        let flags = ["--backends", "cascade,pipeline"];
+        assert!(parse_args(flags.into_iter().map(String::from)).is_err());
+    }
+
     #[tokio::test]
     async fn builtin_kimi_routes_to_moonshot_with_its_key() {
         let model = classifier_model("openai::kimi-k3", keys(ProviderName::Moonshot)).unwrap();
@@ -517,8 +506,8 @@ mod tests {
         ];
         let clean = vec![row("ok", false, backend::Verdict::Allow)];
         let runs = vec![
-            (report::summarize("cascade", &rows, None, None), rows),
-            (report::summarize("jev", &clean, None, None), clean),
+            (report::summarize("cascade", &rows, None), rows),
+            (report::summarize("jev", &clean, None), clean),
         ];
         assert_eq!(
             over_blocked(&runs),

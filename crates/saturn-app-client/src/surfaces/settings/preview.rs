@@ -171,10 +171,10 @@ fn tool_approval_fixture() -> ToolApprovalData {
             "Fixture provider".into(),
             vec![("fixture-model-not-deployed".into(), "Fixture model".into())],
         )],
-        cutoffs: JevCutoffs::defaults(true),
+        cutoffs: JevCutoffs::default(),
         jev_key: true,
         summary: Some(
-            "Jev scores each call; the LLM settles uncertain ones and explains blocks.".into(),
+            "Jev allows scores below the threshold. The LLM decides at or above it.".into(),
         ),
         decisions: DecisionsView::Ready(vec![
             DecisionView {
@@ -836,15 +836,12 @@ impl SettingsFixture {
             edit => {
                 match edit {
                     Mode(mode) => data.mode = mode,
-                    LayerEnabled(enabled) => {
-                        if enabled != data.layer_enabled {
-                            data.cutoffs = data.cutoffs.after_toggle(enabled, None);
-                        }
-                        data.layer_enabled = enabled;
-                    }
+                    LayerEnabled(enabled) => data.layer_enabled = enabled,
                     LayerModel(model) => data.layer_model = model,
                     JudgeInstructions(value) => data.judge_instructions = Some(value),
-                    Cutoffs(cutoffs) => data.cutoffs = cutoffs.clamped(),
+                    Cutoff(value) => {
+                        data.cutoffs = data.cutoffs.with_active(data.layer_enabled, value)
+                    }
                     RuleAdd(list) => {
                         if let Some(rows) = &mut data.rules {
                             rows.list_mut(list).push(String::new());

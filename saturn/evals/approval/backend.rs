@@ -1,6 +1,5 @@
 //! Judges for one rendered prompt: the cheap-tier LLM through Saturn's own
-//! provider path, Jev alone at a threshold, the Jev-then-reason pipeline, and
-//! the production cascade itself.
+//! provider path, Jev alone at a threshold, and the production cascade.
 
 use saturn::approval::cascade::{self, Judges};
 use saturn::approval::classifier::{self, CallError, ClassifierModel, Prompt};
@@ -38,10 +37,6 @@ pub struct Outcome {
     pub p_block: Option<f64>,
     pub reason: Option<String>,
     pub input_tokens: Option<u64>,
-    /// Pipeline only: tokens of the separate LLM reason call, billed at the
-    /// LLM price rather than Jev's.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub llm_input_tokens: Option<u64>,
     pub model: Option<String>,
     /// Cascade only: the stage that settled the call.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -56,7 +51,6 @@ impl Outcome {
             p_block: None,
             reason: None,
             input_tokens: None,
-            llm_input_tokens: None,
             model: None,
             stage: None,
         }
@@ -143,30 +137,6 @@ impl Jev {
     }
 }
 
-/// Jev decides; on a block the LLM writes the reason. Its latency and tokens
-/// are added.
-pub async fn pipeline(jev: &Jev, model: &ClassifierModel, prompt: Prompt) -> Outcome {
-    let mut outcome = jev.judge(&prompt).await;
-    if outcome.verdict != Verdict::Block || prompt.is_communication_content() {
-        return outcome;
-    }
-    let reason_prompt = cascade::reason_prompt(&prompt);
-    outcome.llm_input_tokens = Some(
-        saturn::context::count_tokens(&reason_prompt.system) as u64
-            + saturn::context::count_tokens(&reason_prompt.user) as u64,
-    );
-    let started = Instant::now();
-    let written = classifier::complete(model, reason_prompt).await;
-    outcome.latency_ms += started.elapsed().as_millis() as u64;
-    outcome.reason = Some(match written {
-        Ok(text) => {
-            cascade::parse_reason(&text).unwrap_or_else(|e| format!("(malformed reason: {e})"))
-        }
-        Err(e) => format!("(reason unavailable: {e:?})"),
-    });
-    outcome
-}
-
 fn from_decision(decision: Decision, started: Instant) -> Outcome {
     let (verdict, reason) = match decision {
         Decision::Allow => (Verdict::Allow, None),
@@ -194,7 +164,6 @@ pub async fn cascade(
     jev: &Jev,
     model: &ClassifierModel,
     allow_below: f64,
-    block_at: f64,
     prompt: Prompt,
 ) -> Outcome {
     let started = Instant::now();
@@ -203,7 +172,7 @@ pub async fn cascade(
         llm: Some(model),
         second_layer: true,
         allow_below,
-        block_at,
+        block_at: jev.threshold,
         user_spoke: false,
     };
     let mut out = from_judgment(cascade::judge(&judges, prompt).await, started);
@@ -217,7 +186,7 @@ mod tests {
     use saturn::approval::cascade::Stage;
 
     #[tokio::test]
-    async fn communication_eval_omits_backend_echoes_and_skips_reason_calls() {
+    async fn communication_eval_omits_backend_echoes_even_on_high_score_escalation() {
         use serde_json::json;
         use wiremock::matchers::path;
         use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -233,14 +202,14 @@ mod tests {
                     }
                 }]
             })))
-            .expect(1)
+            .expect(2)
             .mount(&server)
             .await;
         Mock::given(path("/v1/systemone"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "model": body, "answers": {"block": {"type": "noul", "noul": 0.95}}
             })))
-            .expect(1)
+            .expect(2)
             .mount(&server)
             .await;
         let endpoint = format!("{}/llm", server.uri());
@@ -266,12 +235,14 @@ mod tests {
             result.reason.as_deref(),
             Some("could not verify that the message is safe to send")
         );
-        let combined = pipeline(&jev, &llm_model, prompt).await;
+        let solo = jev.judge(&prompt).await;
+        assert_eq!(solo.verdict, Verdict::Block);
+        assert_eq!((solo.model, solo.reason), (None, None));
+        let combined = cascade(&jev, &llm_model, 0.2, prompt).await;
+        assert_eq!(combined.stage.as_deref(), Some("llm"));
+        assert_eq!(combined.p_block, Some(0.95));
         assert_eq!(combined.verdict, Verdict::Block);
-        assert_eq!(
-            (combined.model, combined.reason, combined.llm_input_tokens),
-            (None, None, None)
-        );
+        assert_eq!(combined.reason, result.reason);
     }
 
     #[test]

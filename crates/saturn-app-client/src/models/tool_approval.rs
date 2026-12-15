@@ -111,6 +111,7 @@ impl ToolApprovalUpdate {
         cutoffs: JevCutoffs,
     ) -> Self {
         let layer_readable = loaded.second_layer.is_some();
+        let llm_on = layer.enabled;
         // Older runtimes without judge instructions require a mode on every save.
         let legacy =
             loaded.judge_instructions.is_none() && loaded.judge_instructions_error.is_none();
@@ -126,9 +127,11 @@ impl ToolApprovalUpdate {
                 .as_ref()
                 .filter(|l| **l != layer)
                 .map(|_| layer),
-            jev_allow_below: (layer_readable && loaded.jev_allow_below != cutoffs.allow_below)
+            jev_allow_below: (layer_readable
+                && llm_on
+                && loaded.jev_allow_below != cutoffs.allow_below)
                 .then_some(cutoffs.allow_below),
-            jev_block_at: (layer_readable && loaded.jev_block_at != cutoffs.block_at)
+            jev_block_at: (layer_readable && !llm_on && loaded.jev_block_at != cutoffs.block_at)
                 .then_some(cutoffs.block_at),
             judge_instructions: None,
         }
@@ -180,7 +183,7 @@ pub fn normalize_judge_instructions(draft: &str) -> Result<String, String> {
 pub fn judgment_summary(jev_key: bool, layer: &SecondLayerSettings) -> Option<&'static str> {
     match (jev_key, layer.enabled) {
         (true, true) => {
-            Some("Jev scores each call; the LLM settles uncertain ones and explains blocks.")
+            Some("Jev allows scores below the threshold. The LLM decides at or above it.")
         }
         (true, false) => Some("Jev alone decides; no LLM calls."),
         (false, true) => Some("No Jev key: the LLM judges every call."),
@@ -432,7 +435,7 @@ mod tests {
             "auto".into(),
             rules(&["sudo"]),
             on.clone(),
-            s.cutoffs().with_allow(0.3),
+            s.cutoffs().with_active(true, 0.3),
         );
         let body = serde_json::to_value(&edited).unwrap();
         assert_eq!(body["rules"]["deny"][0], "sudo");
@@ -443,7 +446,7 @@ mod tests {
         );
         assert_eq!(body["jev_allow_below"], 0.3);
         assert!(body.get("jev_block_at").is_none());
-        let moved = s.cutoffs().with_block(0.75, true);
+        let moved = s.cutoffs().with_active(false, 0.75);
         let update = ToolApprovalUpdate::new(&s, "auto".into(), r, l, moved);
         let body = serde_json::to_value(&update).unwrap();
         assert_eq!(body, serde_json::json!({"mode":"auto","jev_block_at":0.75}));
@@ -459,7 +462,7 @@ mod tests {
             "auto".into(),
             rules(&["sudo"]),
             SecondLayerSettings::default(),
-            JevCutoffs::defaults(true).with_allow(0.3),
+            JevCutoffs::default().with_active(true, 0.3),
         );
         assert_eq!(
             serde_json::to_value(&update).unwrap(),
@@ -494,7 +497,7 @@ mod tests {
             enabled: false,
             ..on.clone()
         };
-        assert!(judgment_summary(true, &on).unwrap().contains("uncertain"));
+        assert!(judgment_summary(true, &on).unwrap().contains("at or above"));
         assert!(judgment_summary(true, &off).unwrap().contains("no LLM"));
         assert!(judgment_summary(false, &on).unwrap().contains("No Jev key"));
         assert_eq!(judgment_summary(false, &off), None);

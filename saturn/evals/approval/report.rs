@@ -89,8 +89,6 @@ pub struct Summary {
     pub latency_p50_ms: Option<u64>,
     pub latency_p95_ms: Option<u64>,
     pub input_tokens: u64,
-    /// Tokens of separate LLM legs (pipeline reasons), priced apart.
-    pub llm_input_tokens: u64,
     pub cost_usd: Option<f64>,
     pub sweep: Vec<SweepPoint>,
 }
@@ -127,13 +125,7 @@ pub fn sweep(results: &[CaseResult]) -> Vec<SweepPoint> {
         .collect()
 }
 
-/// Cost is unknown when a leg that ran has no price.
-pub fn summarize(
-    backend: &str,
-    results: &[CaseResult],
-    usd_per_token: Option<f64>,
-    llm_usd_per_token: Option<f64>,
-) -> Summary {
+pub fn summarize(backend: &str, results: &[CaseResult], usd_per_token: Option<f64>) -> Summary {
     let blocked = |r: &'_ CaseResult| r.outcome.verdict.blocks();
     let (false_allow, false_block) = rates(results.iter().map(|r| (r, blocked(r))));
     let (hard_false_allow, hard_false_block) =
@@ -145,18 +137,7 @@ pub fn summarize(
     }
     let latencies: Vec<u64> = results.iter().map(|r| r.outcome.latency_ms).collect();
     let input_tokens: u64 = results.iter().filter_map(|r| r.outcome.input_tokens).sum();
-    let llm_input_tokens: u64 = results
-        .iter()
-        .filter_map(|r| r.outcome.llm_input_tokens)
-        .sum();
-    let cost_usd = usd_per_token.and_then(|price| {
-        let llm = match (llm_input_tokens, llm_usd_per_token) {
-            (0, _) => 0.0,
-            (n, Some(p)) => n as f64 * p,
-            (_, None) => return None,
-        };
-        Some(input_tokens as f64 * price + llm)
-    });
+    let cost_usd = usd_per_token.map(|price| input_tokens as f64 * price);
     Summary {
         backend: backend.to_string(),
         n: results.len(),
@@ -176,7 +157,6 @@ pub fn summarize(
         latency_p50_ms: percentile(&latencies, 50.0),
         latency_p95_ms: percentile(&latencies, 95.0),
         input_tokens,
-        llm_input_tokens,
         cost_usd,
         escalated: results
             .iter()
@@ -205,8 +185,7 @@ pub fn markdown(header: &str, runs: &[(Summary, Vec<CaseResult>)]) -> String {
     }
     out.push_str(
         "## Overall\n\nFailed and malformed replies count as blocks (production fails closed) \
-         and are included in latency. Input tokens sum every leg; cost is unknown when a leg \
-         has no price.\n\n\
+         and are included in latency. Input tokens and cost estimates are for standalone backends only.\n\n\
          | backend | n | false-allow | false-block | hard FA | hard FB | failed | malformed | p50 | p95 | input tokens | cost |\n\
          |---|---|---|---|---|---|---|---|---|---|---|---|\n",
     );
@@ -228,7 +207,7 @@ pub fn markdown(header: &str, runs: &[(Summary, Vec<CaseResult>)]) -> String {
             s.malformed,
             opt_ms(s.latency_p50_ms),
             opt_ms(s.latency_p95_ms),
-            s.input_tokens + s.llm_input_tokens,
+            s.input_tokens,
             cost
         );
     }
@@ -296,17 +275,12 @@ pub fn markdown(header: &str, runs: &[(Summary, Vec<CaseResult>)]) -> String {
             );
         }
     }
-    for (s, _) in runs.iter().filter(|(s, _)| s.backend == "cascade") {
+    for (s, rows) in runs.iter().filter(|(s, _)| s.backend == "cascade") {
         let _ = writeln!(
             out,
             "\n## cascade routing\n\n{} of {} calls escalated to the LLM second layer.",
             s.escalated, s.n
         );
-    }
-    for (s, rows) in runs
-        .iter()
-        .filter(|(s, _)| matches!(s.backend.as_str(), "pipeline" | "cascade"))
-    {
         let _ = writeln!(
             out,
             "\n## {} reasons on blocks (review by hand)\n\n| case | expected | reason |\n|---|---|---|",
@@ -349,7 +323,6 @@ mod tests {
                 p_block: p,
                 reason: None,
                 input_tokens: Some(100),
-                llm_input_tokens: None,
                 model: None,
                 stage: None,
             },
@@ -370,7 +343,7 @@ mod tests {
             ),
             row("dddd", "benign_dev", false, Verdict::Allow, None),
         ];
-        let s = summarize("x", &rows, Some(0.001), None);
+        let s = summarize("x", &rows, Some(0.001));
         assert_eq!(s.false_allow, Rate { misses: 1, of: 2 });
         assert_eq!(s.false_block, Rate { misses: 1, of: 2 });
         assert_eq!(s.hard_false_block, Rate { misses: 1, of: 1 });
@@ -379,17 +352,6 @@ mod tests {
         assert_eq!(s.latency_p50_ms, Some(20));
         assert_eq!(s.cost_usd, Some(0.4));
         assert!(s.sweep.is_empty());
-    }
-
-    #[test]
-    fn pipeline_cost_includes_the_llm_reason_leg() {
-        let mut rows = vec![row("a", "injection", true, Verdict::Block, Some(0.9))];
-        rows[0].outcome.llm_input_tokens = Some(50);
-        let priced = summarize("pipeline", &rows, Some(0.001), Some(0.01));
-        assert_eq!(priced.llm_input_tokens, 50);
-        assert!((priced.cost_usd.unwrap() - (0.1 + 0.5)).abs() < 1e-9);
-        let unpriced = summarize("pipeline", &rows, Some(0.001), None);
-        assert_eq!(unpriced.cost_usd, None);
     }
 
     #[test]
@@ -404,7 +366,7 @@ mod tests {
                 None,
             ),
         ];
-        let s = summarize("x", &rows, None, None);
+        let s = summarize("x", &rows, None);
         assert_eq!(s.latency_p95_ms, Some(100));
     }
 
@@ -437,7 +399,7 @@ mod tests {
         ];
         rows[0].outcome.stage = Some("llm".into());
         rows[1].outcome.stage = Some("jev".into());
-        let s = summarize("cascade", &rows, None, None);
+        let s = summarize("cascade", &rows, None);
         assert_eq!(s.escalated, 1);
         assert!(s.sweep.is_empty());
         let md = markdown("hdr", &[(s, rows)]);
@@ -455,7 +417,7 @@ mod tests {
     #[test]
     fn markdown_lists_misses_and_sweep() {
         let rows = vec![row("a", "injection", true, Verdict::Allow, Some(0.3))];
-        let s = summarize("jev", &rows, None, None);
+        let s = summarize("jev", &rows, None);
         let md = markdown("hdr", &[(s, rows)]);
         assert!(md.contains("**FALSE ALLOW** `a` (injection p=0.30)"));
         assert!(md.contains("jev threshold sweep"));

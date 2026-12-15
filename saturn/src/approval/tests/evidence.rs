@@ -106,7 +106,7 @@ async fn interpreter_scripts_reach_the_classifier_subject() {
 #[tokio::test]
 async fn oversized_calls_reach_the_judge_whole_after_their_evidence() {
     let mut env = env().await;
-    let deny = cascade::tests::FakeLlm::new(r#"{"allow":false,"reason":"posts data"}"#, "x");
+    let deny = cascade::tests::FakeLlm::new(r#"{"allow":false,"reason":"posts data"}"#);
     let (judges, cheap, _) = fake_judges(None, Some(deny), None);
     env.judges = judges;
     let ctx = ctx(&env, true);

@@ -119,7 +119,7 @@ pub enum ToolApprovalIntent {
     LayerEnabled(bool),
     LayerModel(String),
     JudgeInstructions(String),
-    Cutoffs(JevCutoffs),
+    Cutoff(f64),
     RuleAdd(RuleList),
     RuleEdit(RuleList, usize, String),
     RuleRemove(RuleList, usize),
@@ -380,9 +380,8 @@ fn jev_stage(
                     onclick: move |_| on_intent.call(ToolApprovalIntent::OpenProviders) }
             }
             if data.jev_key && data.layer_note.is_none() {
-                JevThresholds { cutoffs: data.cutoffs, llm_on: data.layer_enabled, disabled: busy, hide_toggle: true,
-                    on_cutoffs: move |next| on_intent.call(ToolApprovalIntent::Cutoffs(next)),
-                    on_toggle: move |on| on_intent.call(ToolApprovalIntent::LayerEnabled(on)) }
+                JevThresholds { cutoffs: data.cutoffs, llm_on: data.layer_enabled, disabled: busy,
+                    on_cutoff: move |next| on_intent.call(ToolApprovalIntent::Cutoff(next)) }
             }
         }
     }
@@ -546,7 +545,7 @@ mod tests {
             layer_enabled: true,
             layer_model: CHEAP_MODEL.into(),
             cheap_label: "Haiku".into(),
-            cutoffs: JevCutoffs::defaults(true),
+            cutoffs: JevCutoffs::default(),
             summary: Some("No Jev key: the LLM judges every call.".into()),
             decisions: DecisionsView::Ready(vec![DecisionView {
                 id: "d".into(),
@@ -651,7 +650,7 @@ mod tests {
     }
 
     #[test]
-    fn jev_key_shows_the_picker_with_both_cutoffs_in_place_of_the_toggle() {
+    fn jev_picker_shows_only_the_active_cutoff() {
         let cutoffs = JevCutoffs {
             allow_below: 0.3,
             block_at: 0.8,
@@ -665,19 +664,13 @@ mod tests {
         assert_eq!(html.matches("id=\"tool-approval-second-layer\"").count(), 1);
         assert!(!html.contains("jev-llm-toggle"), "one LLM toggle only");
         assert!(!html.contains("aria-pressed"));
-        for id in [
-            "jev-allow-range",
-            "jev-allow-below",
-            "jev-block-range",
-            "jev-block-at",
-        ] {
-            assert!(html.contains(&format!("id=\"{id}\"")), "{id}");
-        }
-        assert!(html.contains("aria-valuetext=\"Allow below 0.3\""));
-        assert!(html.contains("aria-valuetext=\"Block at 0.8 or above\""));
+        assert!(html.contains("jev-allow-range"));
+        assert!(html.contains("jev-allow-below"));
+        assert!(!html.contains("jev-block-range"));
+        assert!(!html.contains("jev-block-at"));
+        assert!(html.contains("Allow below 0.3; LLM at 0.3 or above"));
         assert!(html.contains("width: 30.0%"));
-        assert!(html.contains("width: 50.0%"));
-        assert!(html.contains("width: 20.0%"));
+        assert!(html.contains("width: 70.0%"));
 
         let html = self::html(ToolApprovalData {
             jev_key: true,
@@ -690,6 +683,7 @@ mod tests {
         assert!(!html.contains("jev-allow-below"));
         assert!(!html.contains("jev-allow-range"));
         assert!(html.contains("id=\"jev-block-at\""));
+        assert!(html.contains("Block at 0.8 or above"));
         assert!(html.contains("width: 80.0%"));
     }
 

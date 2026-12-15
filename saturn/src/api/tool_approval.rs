@@ -36,7 +36,7 @@ struct Settings {
     #[serde(skip_serializing_if = "Option::is_none")]
     judge_instructions_error: Option<&'static str>,
     jev_allow_below: f64,
-    /// Jev scores at or above this block without the LLM verdict.
+    /// Jev-only block cutoff; ignored with the second layer on.
     jev_block_at: f64,
     /// Why stored rules are unusable; every judged call then fails closed.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -92,8 +92,7 @@ async fn current(state: &AppState) -> Settings {
         )),
         _ => None,
     };
-    let layer_on = second_layer.as_ref().is_none_or(|l| l.enabled);
-    let jev_block_at = approval::load_jev_block_at(&state.pool, layer_on).await;
+    let jev_block_at = approval::load_jev_block_at(&state.pool).await;
     let (judge_instructions, judge_instructions_error) = match instructions::load(&state.pool).await
     {
         Ok(text) => (Some(text), None),
@@ -274,7 +273,7 @@ async fn put_settings(
         allow_below: body.jev_allow_below,
         block_at: body.jev_block_at,
     };
-    if let Err(message) = approval::check_jev_cutoffs(&state.pool, cutoffs, layer.as_ref()).await {
+    if let Err(message) = approval::check_jev_cutoffs(cutoffs) {
         return error_response(StatusCode::BAD_REQUEST, "invalid_jev_threshold", &message);
     }
     if let Some(message) = unseen_replacement(&state, &body).await {

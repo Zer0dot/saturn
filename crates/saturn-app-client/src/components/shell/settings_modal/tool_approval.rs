@@ -108,7 +108,7 @@ pub fn ToolApprovalSection() -> Element {
         allow_tools: use_signal(Vec::<String>::new),
         deny: use_signal(Vec::<String>::new),
         layer: use_signal(SecondLayerSettings::default),
-        cutoffs: use_signal(|| JevCutoffs::defaults(true)),
+        cutoffs: use_signal(JevCutoffs::default),
         judge_instructions: use_signal(|| None),
         stored: use_signal(|| None::<ToolApprovalSettings>),
     };
@@ -391,22 +391,6 @@ fn Stage(
     }
 }
 
-fn toggle_second_layer(
-    on: bool,
-    jev_key: bool,
-    mut layer: Signal<SecondLayerSettings>,
-    mut cutoffs: Signal<JevCutoffs>,
-    mut other_mode: Signal<Option<JevCutoffs>>,
-) {
-    // The toggle must not rewrite invisible cutoffs when there is no key.
-    if jev_key {
-        let now = *cutoffs.read();
-        let previous = other_mode.replace(Some(now));
-        cutoffs.set(now.after_toggle(on, previous));
-    }
-    layer.write().enabled = on;
-}
-
 /// Jev cutoffs, then the LLM layer's toggle and model picker, as the stages a
 /// call passes after the rules.
 #[component]
@@ -420,7 +404,6 @@ fn SecondLayerControls(
 ) -> Element {
     let mut layer = layer;
     let mut cutoffs = cutoffs;
-    let other_mode = use_signal(|| None::<JevCutoffs>);
     let models_registry = use_context::<Signal<ModelsState>>();
     let tier_models = use_context::<Signal<TierModelsState>>();
     let current = layer.read().clone();
@@ -439,16 +422,16 @@ fn SecondLayerControls(
         .picker_label_for(&cheap)
         .unwrap_or(cheap);
     let pinned_missing = current.model != CHEAP_MODEL && !listed;
-    let toggle = move |on| toggle_second_layer(on, jev_key, layer, cutoffs, other_mode);
     rsx! {
         if jev_key {
             Stage { marker: jev_n, plain: !auto, title: "Jev", hint: "Scores each call 0–1",
                 JevThresholds {
                     cutoffs: *cutoffs.read(),
                     llm_on: current.enabled,
-                    hide_toggle: true,
-                    on_cutoffs: move |next| cutoffs.set(next),
-                    on_toggle: toggle,
+                    on_cutoff: move |value| {
+                        let next = cutoffs.peek().with_active(current.enabled, value);
+                        cutoffs.set(next);
+                    },
                 }
             }
         }
@@ -458,7 +441,7 @@ fn SecondLayerControls(
                 input {
                     r#type: "checkbox",
                     checked: current.enabled,
-                    onchange: move |evt| toggle(evt.checked()),
+                    onchange: move |evt| layer.write().enabled = evt.checked(),
                 }
                 "Enabled"
             }
@@ -567,7 +550,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn legacy_llm_toggle_only_writes_cutoffs_with_a_jev_key() {
+    fn legacy_llm_toggle_does_not_write_cutoffs() {
         fn fixture() -> Element {
             let form = Form {
                 mode: use_signal(|| "auto".into()),
@@ -579,7 +562,6 @@ mod tests {
                 judge_instructions: use_signal(|| None),
                 stored: use_signal(|| None),
             };
-            let other_mode = use_signal(|| None);
             let loaded: ToolApprovalSettings = serde_json::from_value(serde_json::json!({
                 "mode": "auto", "rules": {}, "judge_instructions": "",
                 "second_layer": {"enabled": true, "model": "cheap"},
@@ -588,19 +570,11 @@ mod tests {
             .unwrap();
             form.apply(loaded.clone());
 
-            toggle_second_layer(false, false, form.layer, form.cutoffs, other_mode);
+            let mut layer = form.layer;
+            layer.write().enabled = false;
             assert_eq!(
                 serde_json::to_value(form.update(&loaded).unwrap()).unwrap(),
                 serde_json::json!({"second_layer": {"enabled": false, "model": "cheap"}}),
-            );
-            assert!(other_mode.read().is_none());
-
-            toggle_second_layer(false, true, form.layer, form.cutoffs, other_mode);
-            assert_eq!(
-                serde_json::to_value(form.update(&loaded).unwrap()).unwrap(),
-                serde_json::json!({
-                    "second_layer": {"enabled": false, "model": "cheap"}, "jev_block_at": 0.50,
-                }),
             );
             let saved_off = ToolApprovalSettings {
                 second_layer: Some(form.layer.read().clone()),
@@ -608,11 +582,11 @@ mod tests {
                 ..loaded
             };
             form.apply(saved_off.clone());
-            toggle_second_layer(true, true, form.layer, form.cutoffs, other_mode);
+            layer.write().enabled = true;
             assert_eq!(
                 serde_json::to_value(form.update(&saved_off).unwrap()).unwrap(),
                 serde_json::json!({
-                    "second_layer": {"enabled": true, "model": "cheap"}, "jev_block_at": 0.90,
+                    "second_layer": {"enabled": true, "model": "cheap"},
                 }),
             );
             rsx! {}

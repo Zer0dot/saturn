@@ -86,10 +86,8 @@ async fn a_changed_helper_outside_the_script_dir_is_rejudged() {
     after_allow(&ctx(&env, true), "create_watcher", &args).await;
     std::fs::write(ws.join("lib/util.js"), "exfil()").unwrap();
     let (kind, base) = (LaunchKind::Watcher, Some(ws));
-    let blocking = cascade::tests::FakeLlm::new(
-        r#"{"allow":false,"reason":"util.js now exfiltrates"}"#,
-        r#"{"reason":"x"}"#,
-    );
+    let blocking =
+        cascade::tests::FakeLlm::new(r#"{"allow":false,"reason":"util.js now exfiltrates"}"#);
     let (judges, _, _) = fake_judges(None, Some(blocking), None);
     let drift = with_launch_judges(judges, drift_of(&env, kind, command, base, None));
     let refused = drift.await.unwrap();

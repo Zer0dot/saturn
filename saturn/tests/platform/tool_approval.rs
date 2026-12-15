@@ -446,14 +446,14 @@ async fn jev_allow_cutoff_round_trips_and_validates() {
     let rules = json!({"allow":[],"deny":[]});
     let (_, initial) = request(&app, &cookie, Method::GET, uri, None).await;
     assert_eq!(initial["jev_allow_below"], json!(0.2));
-    assert_eq!(initial["jev_block_at"], json!(0.9));
+    assert_eq!(initial["jev_block_at"], json!(0.5));
     let put = |body: Value| request(&app, &cookie, Method::PUT, uri, Some(body));
     let (status, stored) = put(json!({"mode":"auto","rules":rules,"jev_allow_below":0.35})).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(stored["jev_allow_below"], json!(0.35));
     let (_, kept) = put(json!({"mode":"auto","rules":rules})).await;
     assert_eq!(kept["jev_allow_below"], json!(0.35), "omitted keeps it");
-    for bad in [json!(-0.1), json!(0.95)] {
+    for bad in [json!(-0.1), json!(1.1)] {
         let (status, error) = put(json!({"mode":"auto","rules":rules,"jev_allow_below":bad})).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
         assert_eq!(error["code"], "invalid_jev_threshold");
@@ -478,11 +478,7 @@ async fn jev_allow_cutoff_round_trips_and_validates() {
         ),
         (json!(0.3), json!(0.7))
     );
-    for bad in [
-        json!({"jev_block_at":0.2}),
-        json!({"jev_block_at":1.5}),
-        json!({"jev_allow_below":0.8}),
-    ] {
+    for bad in [json!({"jev_block_at":-0.2}), json!({"jev_block_at":1.5})] {
         let mut body = bad.clone();
         body["mode"] = json!("auto");
         let (status, error) = put(body).await;
@@ -494,6 +490,10 @@ async fn jev_allow_cutoff_round_trips_and_validates() {
     }
     let (_, after) = request(&app, &cookie, Method::GET, uri, None).await;
     assert_eq!(after["jev_block_at"], json!(0.7));
+    let (status, independent) = put(json!({"jev_allow_below":0.95})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(independent["jev_block_at"], json!(0.7));
+    assert_eq!(independent["jev_allow_below"], json!(0.95));
 }
 
 #[tokio::test]

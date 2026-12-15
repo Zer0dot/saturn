@@ -400,14 +400,6 @@ pub async fn load_second_layer(pool: &SqlitePool) -> Result<SecondLayer, String>
 const SECOND_LAYER_UNREADABLE: &str =
     "the approval second-layer setting could not be read; fix it in tool approval settings";
 
-/// Ok when `0 <= allow_below <= block_at <= 1`.
-pub fn validate_jev_thresholds(allow_below: f64, block_at: f64) -> Result<(), String> {
-    if 0.0 <= allow_below && allow_below <= block_at && block_at <= 1.0 {
-        return Ok(());
-    }
-    Err("Jev thresholds must satisfy 0 <= jev_allow_below <= jev_block_at <= 1".into())
-}
-
 fn unit(raw: &str) -> Option<f64> {
     raw.parse::<f64>().ok().filter(|v| (0.0..=1.0).contains(v))
 }
@@ -428,11 +420,9 @@ pub async fn load_jev_allow_below(pool: &SqlitePool) -> f64 {
     }
 }
 
-/// Stored Jev block cutoff, else [`cascade::SOLO_BLOCK_AT`] with the second
-/// layer on and [`cascade::BLOCK_AT`] with it off; unreadable yields the latter.
-pub async fn load_jev_block_at(pool: &SqlitePool, second_layer: bool) -> f64 {
+/// Jev-only cutoff, independent of the currently enabled layer.
+pub async fn load_jev_block_at(pool: &SqlitePool) -> f64 {
     match crate::db::get_setting(pool, JEV_BLOCK_AT_KEY).await {
-        Ok(None) if second_layer => cascade::SOLO_BLOCK_AT,
         Ok(None) => cascade::BLOCK_AT,
         Ok(Some(raw)) => unit(&raw).unwrap_or_else(|| {
             tracing::warn!(%raw, "stored approval Jev block cutoff invalid");
@@ -445,34 +435,16 @@ pub async fn load_jev_block_at(pool: &SqlitePool, second_layer: bool) -> f64 {
     }
 }
 
-/// The block cutoff in force under the stored second layer.
-async fn effective_block_at(pool: &SqlitePool) -> f64 {
-    let on = !matches!(load_second_layer(pool).await, Ok(l) if !l.enabled);
-    load_jev_block_at(pool, on).await
-}
-
-/// Validates `cutoffs`, filling an omitted one with its effective value under
-/// `layer` (the one being saved, else the stored one).
-pub async fn check_jev_cutoffs(
-    pool: &SqlitePool,
-    cutoffs: JevCutoffs,
-    layer: Option<&SecondLayer>,
-) -> Result<(), String> {
-    if cutoffs.allow_below.is_none() && cutoffs.block_at.is_none() {
-        return Ok(());
+pub fn check_jev_cutoffs(cutoffs: JevCutoffs) -> Result<(), String> {
+    if [cutoffs.allow_below, cutoffs.block_at]
+        .into_iter()
+        .flatten()
+        .all(|v| (0.0..=1.0).contains(&v))
+    {
+        Ok(())
+    } else {
+        Err("Each Jev cutoff must be between 0 and 1 inclusive".into())
     }
-    let allow = match cutoffs.allow_below {
-        Some(v) => v,
-        None => load_jev_allow_below(pool).await,
-    };
-    let block = match cutoffs.block_at {
-        Some(v) => v,
-        None => match layer {
-            Some(layer) => load_jev_block_at(pool, layer.enabled).await,
-            None => effective_block_at(pool).await,
-        },
-    };
-    validate_jev_thresholds(allow, block)
 }
 
 /// Jev cutoffs to store; `None` keeps the stored value.
@@ -532,9 +504,7 @@ pub(crate) async fn save_all_settings(
     }
     let rules = rules.map(serde_json::to_string).transpose()?;
     let layer = second_layer.map(serde_json::to_string).transpose()?;
-    check_jev_cutoffs(pool, cutoffs, second_layer)
-        .await
-        .map_err(SettingsWriteError::Invalid)?;
+    check_jev_cutoffs(cutoffs).map_err(SettingsWriteError::Invalid)?;
     let allow = cutoffs.allow_below.map(|v| v.to_string());
     let block = cutoffs.block_at.map(|v| v.to_string());
     let mut pairs = Vec::new();
@@ -2465,14 +2435,18 @@ async fn judge_with(
     } else {
         Ok(instructions::JudgeInstructions::default())
     };
-    let block_at = load_jev_block_at(pool, layer.enabled).await;
+    let (allow_below, block_at) = if layer.enabled {
+        (load_jev_allow_below(pool).await, cascade::BLOCK_AT)
+    } else {
+        (cascade::ALLOW_BELOW, load_jev_block_at(pool).await)
+    };
     let judges = cascade::Judges {
         jev: source.jev.as_deref(),
         llm: llm.as_deref(),
         second_layer: layer.enabled,
-        allow_below: load_jev_allow_below(pool).await,
+        allow_below,
         block_at,
-        user_spoke: user_spoke_since_floor(pool, agent_id, block_at).await,
+        user_spoke: !layer.enabled && user_spoke_since_floor(pool, agent_id, block_at).await,
     };
     let instructions = instructions
         .as_ref()
@@ -2574,7 +2548,7 @@ async fn record_decision(
     .await;
     match inserted {
         Ok(done) if done.last_insert_rowid().rem_euclid(100) == 0 => {
-            prune(pool, DECISIONS_RETAINED, effective_block_at(pool).await).await
+            prune(pool, DECISIONS_RETAINED, load_jev_block_at(pool).await).await
         }
         Ok(_) => {}
         Err(e) => {
