@@ -113,9 +113,23 @@ pub(crate) struct ToolActivity {
     pub awaiting_authorization: Vec<String>,
 }
 
+#[derive(Default)]
+pub(crate) enum DispatchState {
+    #[default]
+    NotStarted,
+    Unknown,
+    Shell(std::sync::Arc<super::shell_sessions::Session>),
+}
+
+#[derive(Default)]
+pub(crate) struct Receipt<'a> {
+    pub call_id: &'a str,
+    pub state: DispatchState,
+}
+
 /// Route built-in or attached tools without a chat activity sink.
 pub async fn execute_tool(ctx: &ToolContext<'_>, name: &str, args: &Value) -> ToolResult {
-    execute_tool_with_activity(ctx, name, args, None, None).await
+    execute_tool_with_activity(ctx, name, args, None, None, &mut Receipt::default()).await
 }
 
 pub(crate) async fn execute_tool_with_activity(
@@ -124,6 +138,7 @@ pub(crate) async fn execute_tool_with_activity(
     args: &Value,
     activity: Option<&mut ToolActivity>,
     effect: Option<&http_integration::EffectPin>,
+    receipt: &mut Receipt<'_>,
 ) -> ToolResult {
     let repaired = repair_stringified_args(args);
     let args = repaired.as_ref().unwrap_or(args);
@@ -156,7 +171,7 @@ pub(crate) async fn execute_tool_with_activity(
         "enter_workstream" => workstream::exec_enter(ctx, args).await,
         "exit_workstream" => workstream::exec_exit(ctx, args).await,
         "invite_to_workstream" => workstream::exec_invite(ctx, args).await,
-        "bash" => bash::exec(ctx, args).await,
+        "bash" => bash::exec(ctx, args, receipt).await,
         "shell_read" | "shell_write" | "shell_kill" | "shell_list" => {
             super::shell::exec(ctx, name, args).await
         }

@@ -586,9 +586,14 @@ fn count_tools_def_tokens_scales_with_number_of_tools() {
 fn interrupted_tool_result_payload_carries_cause_and_interrupted_flag() {
     // Wire-shape regression: next-turn LLM sees these as structured tool
     // failures; visualizer surfaces them as "interrupted" rows.
-    let s = interrupted_tool_result_payload("bash", crate::interrupt::InterruptCause::OperatorStop)
-        .expect("OperatorStop must yield a synthetic payload");
+    let s = interrupted_tool_result_payload(
+        "bash",
+        crate::interrupt::InterruptCause::OperatorStop,
+        &crate::tools::DispatchState::NotStarted,
+    )
+    .expect("OperatorStop must yield a synthetic payload");
     let v: serde_json::Value = serde_json::from_str(&s).unwrap();
+    assert_eq!(v["state"], "not_started");
     assert_eq!(v["interrupted"], true);
     assert_eq!(v["cause"], "operator_stop");
     assert!(
@@ -604,9 +609,11 @@ fn interrupted_tool_result_payload_carries_cause_and_interrupted_flag() {
     let p = interrupted_tool_result_payload(
         "http_get",
         crate::interrupt::InterruptCause::PriorityMessage,
+        &crate::tools::DispatchState::Unknown,
     )
     .expect("PriorityMessage must yield a synthetic payload");
     let v: serde_json::Value = serde_json::from_str(&p).unwrap();
+    assert_eq!(v["state"], "unknown");
     assert_eq!(v["cause"], "priority_message");
 }
 
@@ -616,6 +623,7 @@ fn interrupted_tool_result_payload_is_none_for_terminated() {
     assert!(interrupted_tool_result_payload(
         "send_message",
         crate::interrupt::InterruptCause::Terminated,
+        &crate::tools::DispatchState::NotStarted,
     )
     .is_none());
 }

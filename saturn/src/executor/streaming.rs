@@ -941,22 +941,11 @@ impl ExecutorContext {
             let mut pending_binary_src_paths: Vec<String> = Vec::new();
             // Set if the tool loop breaks on interrupt; the post-loop block
             // writes the framing message and emits AgentInterrupted from this.
-            let mut tool_loop_interrupted: Option<crate::interrupt::InterruptCause> = None;
+            let mut tool_loop_interrupted = None;
 
-            for (idx, call) in tool_calls.iter().enumerate() {
-                // `Terminated` writes no synthetic tool_result: no next
-                // prompt needs the balance, and it would read as a tool error.
-                let pre_cause = super::llm_retry::latched_interrupt(interrupt_rx);
-                if let Some(cause) = pre_cause {
-                    tool_loop_interrupted = Some(cause);
-                    for remaining in &tool_calls[idx..] {
-                        if let Some(payload) =
-                            interrupted_tool_result_payload(&remaining.fn_name, cause)
-                        {
-                            tool_responses
-                                .push(ToolResponse::new(remaining.call_id.clone(), payload));
-                        }
-                    }
+            for call in &tool_calls {
+                if let Some(cause) = super::llm_retry::latched_interrupt(interrupt_rx) {
+                    tool_loop_interrupted = Some((cause, tools::DispatchState::NotStarted));
                     break;
                 }
 
@@ -971,6 +960,10 @@ impl ExecutorContext {
                 );
 
                 let call_fp = args_fingerprint(&call.fn_name, &dispatch_args);
+                let mut receipt = tools::Receipt {
+                    call_id: &call.call_id,
+                    ..Default::default()
+                };
                 let result = if cut_off.contains(&call.call_id) {
                     ToolResult::Error(CUT_OFF_TOOL_ERROR.to_string())
                 } else if let Some(err) = check_send_message_dup_cap(
@@ -1074,7 +1067,9 @@ impl ExecutorContext {
                     let activity = &mut activity;
                     let dispatch_args_ref = &dispatch_args;
                     let (tool_ctx, mcp_namespace_map) = (&tool_ctx, &mcp_namespace_map);
+                    let current = &mut receipt;
                     let dispatch = move |invocation| async move {
+                        current.state = tools::DispatchState::Unknown;
                         let retry;
                         let (name, args, approved, http, expires) = match invocation {
                             #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1105,6 +1100,7 @@ impl ExecutorContext {
                                 args,
                                 Some(activity),
                                 http.as_ref(),
+                                current,
                             ),
                         ));
                         if let Some(expires) = expires {
@@ -1130,19 +1126,7 @@ impl ExecutorContext {
                     match super::approval_gate::admit(interrupt_rx, verdict, dispatch).await {
                         super::approval_gate::Admitted::Done(r) => r,
                         super::approval_gate::Admitted::Interrupted(cause) => {
-                            tool_loop_interrupted = Some(cause);
-                            // The assistant message carries tool_use blocks
-                            // for this call and every un-started one.
-                            for remaining in &tool_calls[idx..] {
-                                if let Some(payload) =
-                                    interrupted_tool_result_payload(&remaining.fn_name, cause)
-                                {
-                                    tool_responses.push(ToolResponse::new(
-                                        remaining.call_id.clone(),
-                                        payload,
-                                    ));
-                                }
-                            }
+                            tool_loop_interrupted = Some((cause, receipt.state));
                             break;
                         }
                     }
@@ -1152,16 +1136,18 @@ impl ExecutorContext {
                     call_fp,
                     matches!(result, ToolResult::Error(_)),
                 );
-                if let (ToolResult::Success(v), "bash") = (&result, call.fn_name.as_str()) {
-                    if let (Some(handle), Some(command)) = (
-                        v.get("handle").and_then(|h| h.as_str()),
-                        dispatch_args.get("command").and_then(|c| c.as_str()),
-                    ) {
-                        crate::approval::note_shell_started(&agent.id, handle, command);
-                    }
-                }
-                let content = match &result {
+                let input_budget = self.input_budget().min(120_000);
+                let mut result = result;
+                let content = match &mut result {
                     ToolResult::Success(v) => {
+                        if matches!(receipt.state, tools::DispatchState::Shell(_))
+                            || matches!(
+                                call.fn_name.as_str(),
+                                "shell_read" | "shell_write" | "shell_kill"
+                            )
+                        {
+                            tools::shell_sessions::bound_preview(v, input_budget / 4);
+                        }
                         let s = v.to_string();
                         debug!("Tool result: {} -> ok ({}B)", call.fn_name, s.len());
                         s
@@ -1189,15 +1175,20 @@ impl ExecutorContext {
                     }
                     ToolResult::Error(e) => {
                         warn!("Tool result: {} -> ERROR: {}", call.fn_name, e);
-                        serde_json::json!({"error": e.to_string()}).to_string()
+                        let value = if let tools::DispatchState::Shell(session) = &receipt.state {
+                            let mut value = session.snapshot();
+                            value["error"] = serde_json::json!(e);
+                            tools::shell_sessions::bound_preview(&mut value, input_budget / 4);
+                            value
+                        } else {
+                            serde_json::json!({"error":e})
+                        };
+                        value.to_string()
                     }
                 };
 
-                let content = context::ingress::bound_text(
-                    &content,
-                    self.input_budget().min(120_000),
-                    Some(self.archive()),
-                )?;
+                let content =
+                    context::ingress::bound_text(&content, input_budget, Some(self.archive()))?;
                 let content = cap_tool_response(content, &call.fn_name);
                 // Scene receipts can be paginated separately from their calls.
                 let mut response = ToolResponse::new(call.call_id.clone(), content);
@@ -1223,6 +1214,20 @@ impl ExecutorContext {
                 }
             }
 
+            if let Some((cause, state)) = &tool_loop_interrupted {
+                for (index, remaining) in tool_calls[tool_responses.len()..].iter().enumerate() {
+                    let state = if index == 0 {
+                        state
+                    } else {
+                        &tools::DispatchState::NotStarted
+                    };
+                    if let Some(payload) =
+                        interrupted_tool_result_payload(&remaining.fn_name, *cause, state)
+                    {
+                        tool_responses.push(ToolResponse::new(remaining.call_id.clone(), payload));
+                    }
+                }
+            }
             // Save tool results (includes synthetic "interrupted" entries
             // when tool_loop_interrupted — keeps tool_use/tool_result balance).
             let tool_msg = build_tool_results_message(tool_responses.clone());
@@ -1256,7 +1261,7 @@ impl ExecutorContext {
             }
 
             // Assistant + tool_results are saved, so the balance already holds.
-            if let Some(cause) = tool_loop_interrupted {
+            if let Some((cause, _)) = tool_loop_interrupted {
                 info!(agent_id = %agent.id, tool_round, cause = ?cause, "Tool execution interrupted");
                 self.emit_interrupt_notice(&agent.id, cause).await?;
                 return Ok(TurnEnd::Interrupted(cause));

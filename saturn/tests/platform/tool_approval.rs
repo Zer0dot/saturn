@@ -1494,3 +1494,157 @@ async fn skill_denials_survive_delegation_without_confusing_tool_errors_or_empty
             .is_none());
     }
 }
+
+#[tokio::test]
+async fn priority_interrupt_returns_the_live_shell_and_skips_the_identical_next_call() {
+    use crate::common::{exec_tool_with, wait_until, WAIT_DEADLINE};
+    let mut config = crate::common::test_config();
+    config.tools.bash.yield_ms = 60_000;
+    config.tools.sandbox.enabled = false;
+    let (_app, state) = crate::common::test_app_with_config_and_state(config).await;
+    let agent = crate::common::create_test_agent(&state.pool, "writer", None).await;
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("effects");
+    let args = json!({"command":"printf A >>effects; read -r line && printf %s \"$line\" >>effects; exit 7"});
+    let calls: Vec<_> = (0..2).map(|i| json!({"index":i,"id":format!("call-{i}"),"type":"function","function":{"name":"bash","arguments":args.to_string()}})).collect();
+    let delta = json!({"choices":[{"index":0,"delta":{"tool_calls":calls},"finish_reason":null}]});
+    let finish = json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]});
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(format!(
+                    "data: {delta}\n\ndata: {finish}\n\ndata: [DONE]\n\n"
+                )),
+        )
+        .mount(&server)
+        .await;
+    let mut ctx = executor(&state, format!("{}/", server.uri()));
+    ctx.workspace_dir = Some(dir.path().to_owned());
+    user_message(&state.pool, &agent.id, "go").await;
+    let (tx, rx) = tokio::sync::watch::channel(None);
+    let signal = async {
+        wait_until("first write", WAIT_DEADLINE, || async {
+            std::fs::read(&marker).ok().as_deref() == Some(b"A")
+        })
+        .await;
+        tx.send(Some(saturn::interrupt::InterruptCause::PriorityMessage))
+            .unwrap();
+    };
+    let (result, ()) = tokio::join!(ctx.execute(agent.clone(), rx), signal);
+    result.unwrap();
+    let history = db::get_history_messages(&state.pool, &agent.id)
+        .await
+        .unwrap();
+    let receipts: Vec<Value> = history
+        .iter()
+        .flat_map(|m| m.content.tool_responses())
+        .map(|r| serde_json::from_str(&r.content).unwrap())
+        .collect();
+    assert_eq!(receipts.len(), 2);
+    assert_eq!(receipts[0]["state"], "running");
+    assert_eq!(receipts[0]["call_id"], "call-0");
+    assert_eq!(receipts[1]["state"], "not_started");
+    assert!(receipts[1].get("handle").is_none());
+    let handle = receipts[0]["handle"].as_str().unwrap();
+    let write = exec_tool_with(
+        &state.pool,
+        &agent.id,
+        &state.config,
+        "shell_write",
+        json!({"handle":handle,"input":"B\n","eof":true}),
+    )
+    .await;
+    assert!(matches!(write, saturn::tools::ToolResult::Success(_)));
+    let completions = || async {
+        sqlx::query_scalar::<_, String>(
+            "SELECT payload FROM messages WHERE to_agent=? AND payload LIKE 'Shell completion:%'",
+        )
+        .bind(&agent.id)
+        .fetch_all(&state.pool)
+        .await
+        .unwrap()
+    };
+    wait_until("completion", WAIT_DEADLINE, || async {
+        !completions().await.is_empty()
+    })
+    .await;
+    let pushed = completions().await;
+    assert_eq!(pushed.len(), 1);
+    let status: Value = serde_json::from_str(pushed[0].lines().nth(1).unwrap()).unwrap();
+    assert_eq!(status["handle"], handle);
+    assert_eq!(status["exit_code"], 7);
+    assert_eq!(status["state"], "exited");
+    assert_eq!(std::fs::read(marker).unwrap(), b"AB");
+}
+
+#[tokio::test]
+async fn clipped_shell_and_deadline_receipts_recover_original_streams() {
+    use crate::common::exec_tool_with;
+    let mut config = crate::common::test_config();
+    config.tools.bash.yield_ms = 60_000;
+    config.tools.sandbox.enabled = false;
+    let (_app, state) = crate::common::test_app_with_config_and_state(config).await;
+    for (name, args) in [
+        (
+            "exited",
+            json!({"command":"printf out; head -c 49999 /dev/zero | tr '\\0' '\"' >&2; printf '🌊' >&2; exit 9"}),
+        ),
+        (
+            "timed_out",
+            json!({"command":"printf out; read -r line","timeout_ms":1000}),
+        ),
+    ] {
+        let agent = crate::common::create_test_agent(&state.pool, name, None).await;
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(Script {
+                call: ("bash".into(), args),
+                agent_bodies: Default::default(),
+                classifier_calls: Default::default(),
+            })
+            .mount(&server)
+            .await;
+        let ctx = executor(&state, format!("{}/", server.uri()));
+        user_message(&state.pool, &agent.id, "go").await;
+        run_turn(&ctx, &agent).await;
+        let history = db::get_history_messages(&state.pool, &agent.id)
+            .await
+            .unwrap();
+        let response = history
+            .iter()
+            .flat_map(|m| m.content.tool_responses())
+            .next()
+            .unwrap();
+        let receipt: Value = serde_json::from_str(&response.content).unwrap();
+        assert_eq!(receipt["state"], name);
+        let handle = receipt["handle"].as_str().unwrap();
+        let read = |stream: &'static str, offset: usize| {
+            exec_tool_with(
+                &state.pool,
+                &agent.id,
+                &state.config,
+                "shell_read",
+                json!({"handle":handle,"stream":stream,"offset":offset}),
+            )
+        };
+        let saturn::tools::ToolResult::Success(stdout) = read("stdout", 0).await else {
+            panic!()
+        };
+        assert_eq!(stdout["output"], "out");
+        if name == "exited" {
+            assert_eq!(receipt["exit_code"], 9);
+            assert_eq!(receipt["stderr_truncated"], true);
+            let saturn::tools::ToolResult::Success(page) = read("stderr", 0).await else {
+                panic!()
+            };
+            assert_eq!(page["output"], "\"".repeat(49_999));
+            assert_eq!(page["next_offset"], 49_999);
+            let saturn::tools::ToolResult::Success(tail) = read("stderr", 49_999).await else {
+                panic!()
+            };
+            assert_eq!(tail["output"], "🌊");
+        }
+    }
+}

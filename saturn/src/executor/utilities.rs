@@ -217,18 +217,36 @@ const MAX_TOOL_RESPONSE_CHARS: usize = 30_000;
 pub(super) fn interrupted_tool_result_payload(
     tool_name: &str,
     cause: crate::interrupt::InterruptCause,
+    state: &crate::tools::DispatchState,
 ) -> Option<String> {
     if matches!(cause, crate::interrupt::InterruptCause::Terminated) {
         return None;
     }
-    Some(
-        serde_json::json!({
-            "error": format!("Tool '{}' was interrupted by {}", tool_name, cause.as_str()),
-            "interrupted": true,
-            "cause": cause.as_str(),
-        })
-        .to_string(),
-    )
+    use crate::tools::DispatchState;
+    use serde_json::json;
+    let mut payload = match state {
+        DispatchState::NotStarted => json!({"state":"not_started"}),
+        DispatchState::Unknown => {
+            json!({"state":"unknown", "next":"verify effects before retrying"})
+        }
+        DispatchState::Shell(session) => {
+            let mut status = session.status();
+            status["next"] = if status["running"] == true {
+                json!("await_completion")
+            } else {
+                json!("shell_read")
+            };
+            status
+        }
+    };
+    payload["error"] = json!(format!(
+        "Tool '{}' was interrupted by {}",
+        tool_name,
+        cause.as_str()
+    ));
+    payload["interrupted"] = json!(true);
+    payload["cause"] = json!(cause.as_str());
+    Some(payload.to_string())
 }
 
 /// Truncates an oversize tool response into a JSON envelope (head + hint).

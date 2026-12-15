@@ -6,7 +6,7 @@
 
 #[cfg(test)]
 use super::oneshot::run_oneshot;
-use super::oneshot::{OneshotError, OneshotOpts};
+use super::oneshot::OneshotOpts;
 use super::read_file::resolve_path_from;
 #[cfg(target_os = "macos")]
 use super::sandbox;
@@ -22,8 +22,7 @@ pub fn tool() -> Tool {
     Tool::new("bash")
         .with_description(
             "Returns stdout/stderr/exit code, or yields an agent-owned handle. Completion is pushed; do not poll. Piped stdin, no PTY; run long-lived commands in foreground. timeout_ms is a hard deadline. \
-             Stdout may be lossy, not complete proof. Same-call originals: read the latest \
-             matching command/cwd index in `$WS/.saturn-rtk/output/*.json`, then its streams; \
+             Interrupts need not stop commands. Use shell_read with the returned handle and stream stdout or stderr for retained originals; \
              never rerun side effects. \
              \
              Auto may isolate Cargo checks and Python tests offline; outputs temporary. Each call starts a fresh shell. \
@@ -44,7 +43,7 @@ pub fn tool() -> Tool {
                 },
                 "bypass_rtk": {
                     "type": "boolean",
-                    "description": "Only set true if RTK-filtered output omits or truncates information you genuinely need; otherwise leave false. Returns uncompressed stdout for this call; both streams remain capped at 50,000 characters."
+                    "description": "Only set true if RTK-filtered output omits or truncates information you genuinely need; otherwise leave false. Skips filtering; preview limits still apply."
                 },
                 "working_dir": {
                     "type": "string",
@@ -55,7 +54,12 @@ pub fn tool() -> Tool {
         }))
 }
 
-pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
+pub(super) async fn exec(
+    ctx: &ToolContext<'_>,
+    args: &Value,
+    receipt: &mut super::Receipt<'_>,
+) -> ToolResult {
+    receipt.state = super::DispatchState::NotStarted;
     let Some(command) = args.get("command").and_then(|v| v.as_str()) else {
         return ToolResult::Error("Missing 'command'".into());
     };
@@ -131,6 +135,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         .manager()
         .start(
             ctx,
+            receipt.call_id,
             OneshotOpts {
                 command,
                 timeout: Duration::from_millis(timeout_ms),
@@ -148,6 +153,8 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         Ok(session) => session,
         Err(error) => return ToolResult::Error(error),
     };
+    receipt.state = super::DispatchState::Shell(session.clone());
+    crate::approval::note_shell_started(ctx.agent_id, &session.id, command);
     let mut foreground = super::shell_sessions::Foreground(session.clone(), true);
     session
         .wait(Duration::from_millis(
@@ -155,7 +162,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         ))
         .await;
     let result = if session.done.load(std::sync::atomic::Ordering::SeqCst) {
-        session.result().await.map_err(OneshotError::Setup)
+        session.result().await
     } else {
         session.promote();
         foreground.1 = false;
@@ -174,6 +181,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
                 Duration::from_millis(timeout_ms),
             )
             .await;
+            let filtered = observation.is_some();
             if let Some(observation) = observation {
                 let budget = Duration::from_millis(timeout_ms)
                     .saturating_sub(started.elapsed())
@@ -200,8 +208,10 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
             };
 
             let mut payload = completed_payload(output.exit_code, &stdout, &stderr);
+            payload["filtered"] = json!(filtered);
             payload["handle"] = json!(session.id);
             payload["running"] = json!(false);
+            payload["state"] = json!("exited");
 
             debug!(
                 agent_id = %ctx.agent_id,
@@ -213,23 +223,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
 
             ToolResult::Success(payload)
         }
-        Err(OneshotError::Setup(message)) => ToolResult::Error(message),
-        Err(OneshotError::Timeout(_)) => {
-            debug!(
-                agent_id = %ctx.agent_id,
-                timeout_ms = %timeout_ms,
-                "bash: command timed out"
-            );
-            ToolResult::Error(format!("Command timed out after {}ms", timeout_ms))
-        }
-        Err(OneshotError::Spawn(e)) => {
-            debug!(agent_id = %ctx.agent_id, error = %e, "bash: spawn failed");
-            ToolResult::Error(format!("Failed to spawn command: {}", e))
-        }
-        Err(OneshotError::Wait(e)) => {
-            debug!(agent_id = %ctx.agent_id, error = %e, "bash: wait failed");
-            ToolResult::Error(format!("Failed to execute command: {}", e))
-        }
+        Err(message) => ToolResult::Error(message),
     };
     // Stay armed across full-artifact reads, RTK and accounting awaits: an
     // interrupt there must still push the already-completed result exactly once.

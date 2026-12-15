@@ -6,7 +6,7 @@ use std::time::Duration;
 
 pub fn definitions() -> Vec<Tool> {
     vec![
-        Tool::new("shell_read").with_description("Read owned output by byte offset, with bounded wait. Completion is pushed; do not poll.").with_schema(json!({"type":"object","properties":{"handle":{"type":"string"},"offset":{"type":"integer","minimum":0},"wait_ms":{"type":"integer","minimum":0,"maximum":20000}},"required":["handle"]})),
+        Tool::new("shell_read").with_description("Read retained original bytes; default merged. Continue at next_offset. Binary pages use base64. Completion is pushed; do not poll.").with_schema(json!({"type":"object","properties":{"handle":{"type":"string"},"stream":{"type":"string","enum":["stdout","stderr","merged"]},"offset":{"type":"integer","minimum":0},"wait_ms":{"type":"integer","minimum":0,"maximum":20000}},"required":["handle"]})),
         Tool::new("shell_write").with_description("Write owned piped stdin; eof closes it. No PTY.").with_schema(json!({"type":"object","properties":{"handle":{"type":"string"},"input":{"type":"string"},"eof":{"type":"boolean"}},"required":["handle","input"]})),
         Tool::new("shell_kill").with_description("Kill your shell process group and await cleanup.").with_schema(json!({"type":"object","properties":{"handle":{"type":"string"}},"required":["handle"]})),
         Tool::new("shell_list").with_description("List your shell handles. Completion is pushed; do not poll.").with_schema(json!({"type":"object","properties":{}})),
@@ -22,7 +22,7 @@ pub async fn exec(ctx: &ToolContext<'_>, name: &str, args: &Value) -> ToolResult
         return ToolResult::Error("Missing handle".into());
     };
     let Some(session) = manager.lookup(ctx.agent_id, id).await else {
-        return ToolResult::Error("Unknown shell handle".into());
+        return ToolResult::Error("Unknown shell handle (possibly evicted or runtime restarted); verify effects before retrying".into());
     };
     let result = match name {
         "shell_read" => {
@@ -31,7 +31,14 @@ pub async fn exec(ctx: &ToolContext<'_>, name: &str, args: &Value) -> ToolResult
             match (wait, offset) {
                 (Some(wait @ 0..=20_000), Some(offset)) => {
                     session.wait(Duration::from_millis(wait)).await;
-                    session.read(offset).await
+                    session
+                        .read(
+                            offset,
+                            args.get("stream")
+                                .and_then(Value::as_str)
+                                .unwrap_or("merged"),
+                        )
+                        .await
                 }
                 _ => Err("wait_ms must be 0..20000 and offset a nonnegative byte offset".into()),
             }

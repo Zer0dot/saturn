@@ -22,7 +22,9 @@ use tokio::{
     sync::{Mutex as AsyncMutex, Notify},
 };
 
+mod preview;
 mod process;
+pub(crate) use preview::bound_preview;
 use process::run;
 pub(crate) use process::Foreground;
 
@@ -120,12 +122,14 @@ impl Drop for Manager {
 struct CapturedOutput {
     stdout: Vec<u8>,
     stderr: Vec<u8>,
+    state: Option<&'static str>,
     exit_code: Option<i32>,
     error: Option<String>,
 }
 
 pub(crate) struct Session {
     pub id: String,
+    call_id: String,
     owner: String,
     leader: Option<u32>,
     last_used: Mutex<Instant>,
@@ -165,7 +169,9 @@ impl Session {
         if agent.status == db::AgentStatus::Terminated || self.pushed.swap(true, Ordering::SeqCst) {
             return;
         }
-        let payload = format!("Shell completion: {}\n{}\nUse shell_read only if more output is needed; do not poll running handles.", self.id, self.snapshot());
+        let mut snapshot = self.snapshot();
+        bound_preview(&mut snapshot, 28000);
+        let payload = format!("Shell completion: {}\n{}\nUse shell_read only if more output is needed; do not poll running handles.", self.id, snapshot);
         match db::create_message(
             &self.pool,
             &db::MessageSender::System,
@@ -192,18 +198,28 @@ impl Session {
         }
     }
     pub fn status(&self) -> serde_json::Value {
-        let out = self.output.lock().unwrap();
-        serde_json::json!({"handle":self.id,"running":!self.done.load(Ordering::SeqCst),
+        self.status_for(&self.output.lock().unwrap())
+    }
+    fn status_for(&self, out: &CapturedOutput) -> serde_json::Value {
+        serde_json::json!({"handle":self.id,"call_id":self.call_id,"state":out.state.unwrap_or("running"),"running":out.state.is_none(),
             "exit_code":out.exit_code,"error":out.error,"output_bytes":self.bytes.load(Ordering::SeqCst),
             "artifact":self.artifact.path().join("output")})
     }
     pub fn snapshot(&self) -> serde_json::Value {
         let out = self.output.lock().unwrap();
-        serde_json::json!({"handle":self.id,"running":!self.done.load(Ordering::SeqCst),
-            "exit_code":out.exit_code,"error":out.error,"stdout":String::from_utf8_lossy(&out.stdout),
-            "stderr":String::from_utf8_lossy(&out.stderr),"output_bytes":self.bytes.load(Ordering::SeqCst),
-            "artifact":self.artifact.path().join("output"),
-            "note":"Completion is pushed to your inbox. Do not poll. Long-lived commands must run in the foreground and retain their handle."})
+        let mut status = self.status_for(&out);
+        status["stdout"] = serde_json::json!(String::from_utf8_lossy(
+            &out.stdout[..out.stdout.len().min(PREVIEW)]
+        ));
+        status["stderr"] = serde_json::json!(String::from_utf8_lossy(
+            &out.stderr[..out.stderr.len().min(PREVIEW)]
+        ));
+        status["stdout_truncated"] = serde_json::json!(out.stdout.len() > PREVIEW);
+        status["stderr_truncated"] = serde_json::json!(out.stderr.len() > PREVIEW);
+        if out.state.is_none() {
+            status["note"] = serde_json::json!("Completion is pushed to your inbox. Do not poll. Long-lived commands must run in the foreground and retain their handle.");
+        }
+        status
     }
     pub async fn wait(&self, duration: Duration) {
         let notified = self.finished.notified();
@@ -241,20 +257,31 @@ impl Session {
             exit_code: code,
         })
     }
-    pub async fn read(&self, offset: u64) -> Result<serde_json::Value, String> {
+    pub async fn read(&self, offset: u64, stream: &str) -> Result<serde_json::Value, String> {
         use tokio::io::AsyncSeekExt;
-        let mut file = tokio::fs::File::open(self.artifact.path().join("output"))
+        let state = self.status();
+        let path = match stream {
+            "stdout" | "stderr" => stream,
+            "merged" => "output",
+            _ => return Err("stream must be stdout, stderr or merged".into()),
+        };
+        let mut file = tokio::fs::File::open(self.artifact.path().join(path))
             .await
             .map_err(|e| e.to_string())?;
         file.seek(std::io::SeekFrom::Start(offset))
             .await
             .map_err(|e| e.to_string())?;
-        let mut bytes = vec![0; PREVIEW];
-        let count = file.read(&mut bytes).await.map_err(|e| e.to_string())?;
-        Ok(
-            serde_json::json!({"handle":self.id,"offset":offset,"next_offset":offset+count as u64,
-            "output":String::from_utf8_lossy(&bytes[..count]),"state":self.status()}),
-        )
+        let mut bytes = Vec::new();
+        let total = file.metadata().await.map_err(|e| e.to_string())?.len();
+        file.take(PREVIEW as u64)
+            .read_to_end(&mut bytes)
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut page =
+            serde_json::json!({"handle":self.id,"offset":offset,"stream":stream,"state":state});
+        page["total_bytes"] = serde_json::json!(total);
+        preview::set_page(&mut page, &bytes);
+        Ok(page)
     }
     pub async fn close_stdin(&self) {
         *self.stdin.lock().await = None;
@@ -309,6 +336,7 @@ impl Manager {
     pub async fn start(
         self: &Arc<Self>,
         ctx: &ToolContext<'_>,
+        call_id: &str,
         opts: OneshotOpts<'_>,
     ) -> Result<Arc<Session>, String> {
         let _fence = crate::workspace::lock_agent_workspace(ctx.agent_id).await;
@@ -352,6 +380,7 @@ impl Manager {
         let mut child = super::oneshot::spawn_oneshot(&opts, true).map_err(|e| e.to_string())?;
         let session = Arc::new(Session {
             id: uuid::Uuid::new_v4().to_string(),
+            call_id: crate::util::truncate(call_id, 128),
             owner: ctx.agent_id.into(),
             leader: child.id(),
             last_used: Mutex::new(Instant::now()),
@@ -451,6 +480,7 @@ mod tests {
         let (events, mut public) = tokio::sync::broadcast::channel(8);
         let session = Arc::new(Session {
             id: uuid::Uuid::new_v4().to_string(),
+            call_id: "test".into(),
             owner: agent.id.clone(),
             leader: None,
             last_used: Mutex::new(Instant::now()),
@@ -463,6 +493,7 @@ mod tests {
             stdin: AsyncMutex::new(None),
             output: Mutex::new(CapturedOutput {
                 stdout: b"owner-private-completed-output".to_vec(),
+                state: Some("exited"),
                 exit_code: Some(0),
                 ..Default::default()
             }),

@@ -44,7 +44,7 @@ async fn capture<R: AsyncRead + Unpin>(
         } else {
             &mut out.stdout
         };
-        let keep = count.min(PREVIEW.saturating_sub(preview.len()));
+        let keep = count.min((PREVIEW + 1).saturating_sub(preview.len()));
         preview.extend_from_slice(&buffer[..keep]);
     }
 }
@@ -73,8 +73,10 @@ pub(super) async fn run(
     let mut exited = false;
     let mut drained = false;
     let mut error = None;
+    let mut state = "unknown";
     loop {
         if session.kill.load(Ordering::SeqCst) {
+            state = "cancelled";
             error = Some("shell process killed".into());
             break;
         }
@@ -82,13 +84,14 @@ pub(super) async fn run(
             child.terminate();
         }
         if exited && drained {
+            state = "exited";
             break;
         }
         tokio::select! {
             result=child.wait_exited(), if !exited => { match result { Ok(())=>exited=true,Err(e)=>{error=Some(e.to_string());break;} } }
             result=&mut readers, if !drained => { drained=true; match result { Ok(Ok(()))=>{},other=>{error=Some(format!("shell capture failed: {other:?}"));break;} } }
             _=session.changed.notified()=>{}
-            _=&mut deadline=>{error=Some(format!("Command timed out after {}ms",timeout.as_millis()));break;}
+            _=&mut deadline=>{state="timed_out";error=Some(format!("Command timed out after {}ms",timeout.as_millis()));break;}
         }
     }
     let code = if error.is_some() {
@@ -111,6 +114,7 @@ pub(super) async fn run(
     *session.stdin.lock().await = None;
     {
         let mut out = session.output.lock().unwrap();
+        out.state = Some(state);
         out.exit_code = Some(code);
         out.error = error;
     }
