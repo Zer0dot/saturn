@@ -513,7 +513,7 @@ impl HumanRequest {
         self.eligible
             && matches!(self.state, RequestState::Pending | RequestState::Failed(_))
             && matches!(&self.content, RequestContent::Questions(questions)
-                if !questions.is_empty() && questions.iter().all(|question| !question.draft.trim().is_empty() && !question.withholds(&question.draft)))
+                if !questions.is_empty() && questions.iter().all(|question| question.complete()))
     }
 }
 

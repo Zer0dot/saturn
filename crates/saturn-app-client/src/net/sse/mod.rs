@@ -786,7 +786,7 @@ fn update_timestamp(conn: &mut Signal<ConnectionState>) {
 
 #[cfg(test)]
 mod tests {
-    use super::EVENT_NAMES;
+    use super::*;
 
     #[test]
     fn committed_configuration_and_all_skill_mutations_are_subscribed() {
@@ -829,54 +829,101 @@ mod tests {
         }
     }
 
+    fn use_test_signals() -> SseSignals {
+        use_context_provider(|| Signal::new(GraphState::default()));
+        use_context_provider(|| Signal::new(NodePositions::default()));
+        use_context_provider(|| Signal::new(SimState::default()));
+        use_context_provider(|| Signal::new(ConnectionState::default()));
+        use_context_provider(|| Signal::new(DispatcherState::default()));
+        use_context_provider(|| Signal::new(WorkstreamState::default()));
+        use_context_provider(|| Signal::new(UiState::default()));
+        use_context_provider(|| Signal::new(ParticleState::default()));
+        use_context_provider(|| Signal::new(HistoryStreamState::default()));
+        use_context_provider(|| Signal::new(InboxStreamState::default()));
+        use_context_provider(|| Signal::new(StreamingState::default()));
+        use_context_provider(|| Signal::new(AskUserState::default()));
+        use_context_provider(|| Signal::new(AskedEdgesState::default()));
+        use_context_provider(|| Signal::new(AskedQuestionsState::default()));
+        use_context_provider(|| Signal::new(FilesState::default()));
+        use_context_provider(|| Signal::new(GithubAuthState::default()));
+        use_context_provider(|| Signal::new(GithubPatState::default()));
+        let user = use_context_provider(|| Signal::new(CurrentUserState::default()));
+        use_context_provider(|| GithubGrantStatus::new(user));
+        use_context_provider(|| Signal::new(ToastState::default()));
+        use_context_provider(|| Signal::new(UsersState::default()));
+        use_context_provider(|| Signal::new(IntegrationsState::default()));
+        use_context_provider(|| Signal::new(ProviderKeysState::default()));
+        use_context_provider(|| Signal::new(TierModelsState::default()));
+        use_context_provider(|| Signal::new(ModelsState::default()));
+        use_context_provider(|| Signal::new(None::<CodexStatus>));
+        use_context_provider(|| Signal::new(CodexStatusRequestRevision::default()));
+        use_context_provider(|| Signal::new(None::<ClaudeStatus>));
+        use_context_provider(|| Signal::new(ClaudeStatusRequestRevision::default()));
+        use_context_provider(|| Signal::new(ModelContextState::default()));
+        use_context_provider(|| Signal::new(WebSearchState::default()));
+        use_context_provider(|| Signal::new(PresenceState::default()));
+        use_context_provider(|| Signal::new(None::<web_sys::WebSocket>));
+        use_context_provider(|| Signal::new(DraftsState::default()));
+        use_context_provider(|| Signal::new(HostGrantsRevision::default()));
+        use_context_provider(|| Signal::new(SkillLoadoutRevision::default()));
+        use_context_provider(|| Signal::new(ToolApprovalRevision::default()));
+        use_context_provider(|| Signal::new(WorkState::default()));
+        use_context_provider(|| Signal::new(RecentSendsState::default()));
+        SseSignals::from_context()
+    }
+
+    #[test]
+    fn agent_errors_link_by_id_without_repeating_details_or_paired_events() {
+        fn root() -> Element {
+            let mut ctx = use_test_signals();
+            for id in ["a", "b"] {
+                ctx.graph.write().nodes.insert(
+                    id.into(),
+                    AgentNode::new(id.into(), "Atlas".into(), None, None, None),
+                );
+                dispatch(
+                    SseEvent::AgentProviderError {
+                        id: id.into(),
+                        detail: "provider detail".into(),
+                        retrying: false,
+                    },
+                    ctx,
+                );
+                dispatch(
+                    SseEvent::AgentErrored {
+                        id: id.into(),
+                        error_message: "turn detail".into(),
+                    },
+                    ctx,
+                );
+                assert_eq!(
+                    ctx.graph.peek().nodes[id].error_message.as_deref(),
+                    Some("turn detail")
+                );
+            }
+            let state = ctx.toasts.peek();
+            assert_eq!(state.toasts.len(), 2);
+            for (toast, id) in state.toasts.iter().zip(["a", "b"]) {
+                assert_eq!(toast.kind, ToastKind::Error);
+                assert_eq!(toast.message, "Atlas encountered an error");
+                assert_eq!(toast.agent_id.as_deref(), Some(id));
+            }
+            rsx! {}
+        }
+        VirtualDom::new(root).rebuild_in_place();
+    }
+
     #[test]
     fn tool_blocked_refreshes_decisions_without_a_toast() {
-        use super::*;
         fn root() -> Element {
-            use_context_provider(|| Signal::new(GraphState::default()));
-            use_context_provider(|| Signal::new(NodePositions::default()));
-            use_context_provider(|| Signal::new(SimState::default()));
-            use_context_provider(|| Signal::new(ConnectionState::default()));
-            use_context_provider(|| Signal::new(DispatcherState::default()));
-            use_context_provider(|| Signal::new(WorkstreamState::default()));
-            use_context_provider(|| Signal::new(UiState::default()));
-            use_context_provider(|| Signal::new(ParticleState::default()));
-            use_context_provider(|| Signal::new(HistoryStreamState::default()));
-            use_context_provider(|| Signal::new(InboxStreamState::default()));
-            use_context_provider(|| Signal::new(StreamingState::default()));
-            use_context_provider(|| Signal::new(AskUserState::default()));
-            use_context_provider(|| Signal::new(AskedEdgesState::default()));
-            use_context_provider(|| Signal::new(AskedQuestionsState::default()));
-            use_context_provider(|| Signal::new(FilesState::default()));
-            use_context_provider(|| Signal::new(GithubAuthState::default()));
-            use_context_provider(|| Signal::new(GithubPatState::default()));
-            let user = use_context_provider(|| Signal::new(CurrentUserState::default()));
-            use_context_provider(|| GithubGrantStatus::new(user));
-            let toasts = use_context_provider(|| Signal::new(ToastState::default()));
-            use_context_provider(|| Signal::new(UsersState::default()));
-            use_context_provider(|| Signal::new(IntegrationsState::default()));
-            use_context_provider(|| Signal::new(ProviderKeysState::default()));
-            use_context_provider(|| Signal::new(TierModelsState::default()));
-            use_context_provider(|| Signal::new(ModelsState::default()));
-            use_context_provider(|| Signal::new(None::<CodexStatus>));
-            use_context_provider(|| Signal::new(CodexStatusRequestRevision::default()));
-            use_context_provider(|| Signal::new(None::<ClaudeStatus>));
-            use_context_provider(|| Signal::new(ClaudeStatusRequestRevision::default()));
-            use_context_provider(|| Signal::new(ModelContextState::default()));
-            use_context_provider(|| Signal::new(WebSearchState::default()));
-            use_context_provider(|| Signal::new(PresenceState::default()));
-            use_context_provider(|| Signal::new(None::<web_sys::WebSocket>));
-            use_context_provider(|| Signal::new(DraftsState::default()));
-            use_context_provider(|| Signal::new(HostGrantsRevision::default()));
-            use_context_provider(|| Signal::new(SkillLoadoutRevision::default()));
-            let rev = use_context_provider(|| Signal::new(ToolApprovalRevision::default()));
-            use_context_provider(|| Signal::new(WorkState::default()));
-            use_context_provider(|| Signal::new(RecentSendsState::default()));
+            let ctx = use_test_signals();
+            let toasts = ctx.toasts;
+            let rev = ctx.tool_approval_rev;
             let event: SseEvent = serde_json::from_str(
                 r#"{"type":"tool_blocked","agent_id":"a","tool":"bash","reason":"denied"}"#,
             )
             .unwrap();
-            dispatch(event, SseSignals::from_context());
+            dispatch(event, ctx);
             assert!(toasts.peek().toasts.is_empty());
             assert_eq!(rev.peek().0, 1);
             rsx! {}

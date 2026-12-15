@@ -899,6 +899,23 @@ fn App() -> Element {
 /// opt-in controller tree. The authenticated App owns all shared providers.
 #[component]
 fn LegacyRoot(visible: bool, dev_panel_open: bool) -> Element {
+    let mut ui = use_context::<Signal<UiState>>();
+    let graph = use_context::<Signal<GraphState>>();
+    components::shell::use_toast_route(use_callback(move |id: String| {
+        if !visible
+            || graph
+                .peek()
+                .nodes
+                .get(&id)
+                .is_none_or(|node| node.status == models::AgentStatus::Terminated)
+        {
+            return false;
+        }
+        let mut ui = ui.write();
+        ui.agent_panel_open = true;
+        ui.selected_node = Some(id);
+        true
+    }));
     rsx! {
         div {
             class: if visible { "flex flex-col h-screen w-screen overflow-hidden bg-gray-950 text-white" } else { "hidden" },

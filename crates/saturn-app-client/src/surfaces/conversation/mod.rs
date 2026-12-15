@@ -6,6 +6,8 @@ mod commands;
 mod content;
 mod focus;
 mod model;
+mod questions;
+pub use questions::QuestionNavigation;
 mod model_picker;
 mod scene;
 mod scroll;

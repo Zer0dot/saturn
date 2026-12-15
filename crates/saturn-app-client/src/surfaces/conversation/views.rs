@@ -1,3 +1,4 @@
+use super::questions::{use_batches, Questions};
 use super::*;
 use crate::ui::markdown::render_markdown;
 use crate::ui::{ActionButton, ButtonTone, DialogFrame, Feedback, FeedbackState};
@@ -11,6 +12,7 @@ fn Styles() -> Element {
 #[component]
 pub fn Conversation(
     display: ConversationDisplay,
+    #[props(default)] question_navigation: Option<Signal<QuestionNavigation>>,
     #[props(default)] visible_stream: Option<Signal<Option<String>>>,
     #[props(default)] older_asks: Option<OlderAsksDisplay>,
     on_intent: EventHandler<ConversationIntent>,
@@ -135,7 +137,10 @@ pub fn Conversation(
     display.entries.retain(|entry| {
         !matches!(entry, TranscriptEntry::Request(request) if request.minimized_question_count().is_some())
     });
-    use_request_tab_focus(&display, &minimized);
+    let local = use_signal(QuestionNavigation::default);
+    let navigation = question_navigation.unwrap_or(local);
+    let restored = use_request_tab_focus(&display, &minimized);
+    let batches = use_batches(&mut display, navigation, &minimized, restored.as_ref());
     let latest_assistant = display.entries.iter().rev().find_map(|entry| match entry {
         TranscriptEntry::Assistant {
             id,
@@ -241,7 +246,8 @@ pub fn Conversation(
                             TranscriptEntry::Activity(block) => rsx! { ActivityView { block: block.clone(), on_intent: Some(on_intent) } },
                             TranscriptEntry::Scene { agent_id, scene, .. } => rsx! { SceneRow { agent_id: agent_id.clone(), scene: scene.clone() } },
                             TranscriptEntry::IntegrationEmbeds { integration_ids, .. } => integration_embeds.map(|render| render.call(integration_ids.clone())).unwrap_or_else(|| rsx! {}),
-                            TranscriptEntry::Request(request) => rsx! { RequestView { request: request.clone(), on_intent } },
+                            TranscriptEntry::Request(request) => rsx! { RequestView { request: request.clone(), on_intent, question_navigation: Some(navigation),
+                                batch_nav: batches.as_ref().filter(|(id,_)| *id == request.id).map(|(_, nav)| nav.clone()) } },
                             TranscriptEntry::FailedSend { id, text, error } => {
                                 let id = id.clone();
                                 rsx! { article { class: "cv-failed-send", aria_label: "Failed message",
@@ -667,7 +673,10 @@ fn request_tab_id(conversation_id: &str) -> String {
     format!("{conversation_id}-request-tab")
 }
 
-fn use_request_tab_focus(display: &ConversationDisplay, minimized: &[MinimizedRequest]) {
+fn use_request_tab_focus(
+    display: &ConversationDisplay,
+    minimized: &[MinimizedRequest],
+) -> Option<String> {
     use super::focus::FocusSnapshot;
     let previous =
         use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(Vec::<MinimizedRequest>::new())));
@@ -705,6 +714,7 @@ fn use_request_tab_focus(display: &ConversationDisplay, minimized: &[MinimizedRe
             }
         },
     ));
+    restored
 }
 
 #[component]
@@ -1222,7 +1232,14 @@ fn WorkingStatus(working: bool, compacting: Option<CompactingInfo>) -> Element {
 }
 
 #[component]
-pub fn RequestView(request: HumanRequest, on_intent: EventHandler<ConversationIntent>) -> Element {
+pub fn RequestView(
+    request: HumanRequest,
+    on_intent: EventHandler<ConversationIntent>,
+    #[props(default)] question_navigation: Option<Signal<QuestionNavigation>>,
+    #[props(default)] batch_nav: Option<Element>,
+) -> Element {
+    let local = use_signal(QuestionNavigation::default);
+    let navigation = question_navigation.unwrap_or(local);
     let id = request.id.clone();
     let focus = super::focus::FocusSnapshot::within(&id);
     use_effect(use_reactive(
@@ -1242,7 +1259,6 @@ pub fn RequestView(request: HumanRequest, on_intent: EventHandler<ConversationIn
     let ordinary = matches!(request.content, RequestContent::Questions(_));
     let minimize_id = id.clone();
     let decline_id = id.clone();
-    let can_submit = request.can_submit();
     if request.minimized_question_count().is_some() {
         return rsx! {};
     }
@@ -1287,59 +1303,8 @@ pub fn RequestView(request: HumanRequest, on_intent: EventHandler<ConversationIn
                     }
                 },
                 RequestContent::Questions(questions) => rsx! {
-                    for (index, question) in questions.iter().enumerate() {
-                        fieldset { class: "cv-question", disabled: blocked,
-                            legend { class: "cv-sr-only", "{crate::ui::markdown::markdown_to_plain(&question.prompt)}" }
-                            div { class: "cv-request-markdown cv-question-prompt", {render_markdown(&question.prompt)} }
-                            if let RequestState::Resolved { answers, .. } = &request.state {
-                                p { class: "cv-answer", "{answers.get(index).cloned().unwrap_or_default()}" }
-                            } else {
-                                div { class: "cv-options",
-                                    for option in &question.options {
-                                        div { class: "cv-option",
-                                            div { class: "cv-request-markdown cv-option-content", {render_markdown(option)} }
-                                            // A sibling selection target keeps Markdown links and code-copy
-                                            // controls out of a nested button and preserves the raw answer.
-                                            button { r#type: "button", class: "cv-option-select",
-                                                aria_label: crate::ui::markdown::markdown_to_plain(option),
-                                                aria_pressed: (question.draft == *option).to_string(),
-                                                disabled: question.withholds(option),
-                                                onclick: {
-                                                    let id = id.clone();
-                                                    let option = option.clone();
-                                                    move |_| on_intent.call(ConversationIntent::AnswerDraft { request_id: id.clone(), question: index, text: option.clone() })
-                                                },
-                                            }
-                                        }
-                                    }
-                                }
-                                label { class: "cv-sr-only", r#for: format!("{id}-answer-{index}"), "Answer: {crate::ui::markdown::markdown_to_plain(&question.prompt)}" }
-                                textarea { id: format!("{id}-answer-{index}"), class: "cv-input cv-answer-input", placeholder: "Your answer…", value: question.draft.clone(),
-                                    onkeydown: {
-                                        let id = id.clone();
-                                        move |event: KeyboardEvent| {
-                                            if event.key() == Key::Enter && answer_shortcut(event.modifiers().ctrl(), event.modifiers().shift() || event.modifiers().alt() || event.modifiers().meta(), event.is_auto_repeating(), event.is_composing()) {
-                                                event.prevent_default(); event.stop_propagation();
-                                                if can_submit { on_intent.call(ConversationIntent::SubmitAnswer(id.clone())); }
-                                            }
-                                        }
-                                    },
-                                    oninput: {
-                                        let id = id.clone();
-                                        move |event| on_intent.call(ConversationIntent::AnswerDraft { request_id: id.clone(), question: index, text: event.value() })
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if !answered {
-                        div { class: "cv-actions",
-                            ActionButton { label: "Submit answer", tone: ButtonTone::Primary,
-                                disabled: !can_submit,
-                                busy: request.state == RequestState::Submitting,
-                                onclick: move |_| on_intent.call(ConversationIntent::SubmitAnswer(id.clone())) }
-                        }
-                    }
+                    {batch_nav}
+                    Questions { id, questions: questions.clone(), state: request.state.clone(), blocked, navigation, on_intent }
                 },
             }
             match &request.state {

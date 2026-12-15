@@ -547,13 +547,22 @@ pub(super) fn handle_status_changed(ctx: SseSignals, id: String, status: String)
 }
 
 pub(super) fn handle_agent_errored(ctx: SseSignals, id: String, error_message: String) {
-    let SseSignals { mut graph, .. } = ctx;
+    let SseSignals {
+        mut graph,
+        mut toasts,
+        ..
+    } = ctx;
     let mut g = graph.write();
     if let Some(node) = g.nodes.get_mut(&id) {
         let prev = node.status.label();
         // Set both regardless of arrival order vs the paired status_changed{errored}.
         node.status = AgentStatus::Errored;
         node.error_message = Some(error_message);
+        toasts.write().push_agent(
+            ToastKind::Error,
+            format!("{} encountered an error", node.title),
+            id.clone(),
+        );
         // Belt-and-braces: compaction always emits a terminal event, but a
         // dropped SSE frame would otherwise leave the ring lit for good.
         node.clear_compaction();
@@ -565,7 +574,7 @@ pub(super) fn handle_agent_errored(ctx: SseSignals, id: String, error_message: S
 
 /// Provider failures the executor retries never reach `agent.errored`, so
 /// without a toast a retried 503 shows only as a blip through `reconnecting`.
-pub(super) fn handle_provider_error(ctx: SseSignals, id: String, detail: String, retrying: bool) {
+pub(super) fn handle_provider_error(ctx: SseSignals, id: String, _detail: String, retrying: bool) {
     let SseSignals {
         graph, mut toasts, ..
     } = ctx;
@@ -576,11 +585,11 @@ pub(super) fn handle_provider_error(ctx: SseSignals, id: String, detail: String,
         .map(|n| n.title.clone())
         .unwrap_or_else(|| "Agent".to_string());
     let msg = if retrying {
-        format!("{title}: provider error — {detail}. Retrying.")
+        format!("{title} encountered an error. Retrying…")
     } else {
-        format!("{title}: provider error — {detail}. Turn ended.")
+        format!("{title} encountered an error")
     };
-    toasts.write().push(ToastKind::Error, msg);
+    toasts.write().push_agent(ToastKind::Error, msg, id);
 }
 
 pub(super) fn handle_compaction_started(
@@ -654,11 +663,12 @@ pub(super) fn handle_compaction_failed(ctx: SseSignals, agent_id: String, reason
         clear_compacting(&mut g, &agent_id);
         g.nodes.get(&agent_id).map(|n| n.title.clone())
     };
-    if let Some(reason) = reason {
-        let who = title.unwrap_or(agent_id);
-        toasts.write().push(
+    if reason.is_some() {
+        let who = title.as_deref().unwrap_or("Agent");
+        toasts.write().push_agent(
             ToastKind::Error,
-            format!("Compaction failed for {who}: {reason}"),
+            format!("{who} encountered a compaction error"),
+            agent_id,
         );
     }
 }

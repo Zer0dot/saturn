@@ -2041,3 +2041,35 @@ fn typewriter_updates_only_the_live_assistant_in_a_stable_transcript() {
     assert!(replacement.contains("New response"));
     assert!(!replacement.contains("https://example.org") && !replacement.contains("report.pdf"));
 }
+
+#[test]
+fn concurrent_batches_render_only_one_editable_question_with_its_draft() {
+    let html = render(|| {
+        let mut display = conversation();
+        for id in ["first", "second"] {
+            display.entries.push(TranscriptEntry::Request(HumanRequest {
+                id: id.into(),
+                agent_name: "Atlas".into(),
+                eligible: true,
+                content: RequestContent::Questions(
+                    (1..=2)
+                        .map(|number| QuestionDisplay {
+                            prompt: format!("{id} question {number}"),
+                            options: vec![],
+                            draft: format!("{id} draft {number}"),
+                            withheld: vec![],
+                        })
+                        .collect(),
+                ),
+                state: RequestState::Pending,
+            }));
+        }
+        rsx! { Conversation { display, on_intent: |_| {} } }
+    });
+    assert_eq!(html.matches("cv-answer-input").count(), 1);
+    assert!(html.contains("Batch 1 of 2"));
+    assert!(html.contains("Question 2 of 2: first question 2"));
+    assert!(html.contains("first draft 1"));
+    assert!(!html.contains("first draft 2"));
+    assert!(!html.contains("second draft"));
+}

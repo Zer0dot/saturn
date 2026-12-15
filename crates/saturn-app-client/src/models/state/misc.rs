@@ -519,6 +519,7 @@ pub enum ToastKind {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Toast {
+    pub agent_id: Option<String>,
     pub id: u64,
     pub kind: ToastKind,
     pub message: String,
@@ -543,11 +544,20 @@ impl ToastState {
     /// replaced (fresh id, fresh deadline) rather than stacked; the replaced
     /// id's pending deadlines then find nothing to act on.
     pub fn push_with_id(&mut self, kind: ToastKind, message: impl Into<String>) -> u64 {
-        let message = message.into();
+        self.insert(kind, message.into(), None)
+    }
+
+    pub fn push_agent(&mut self, kind: ToastKind, message: String, agent_id: String) {
+        self.insert(kind, message, Some(agent_id));
+    }
+
+    fn insert(&mut self, kind: ToastKind, message: String, agent_id: Option<String>) -> u64 {
         let duplicates: Vec<u64> = self
             .toasts
             .iter()
-            .filter(|toast| toast.kind == kind && toast.message == message)
+            .filter(|toast| {
+                toast.kind == kind && toast.message == message && toast.agent_id == agent_id
+            })
             .map(|toast| toast.id)
             .collect();
         for id in duplicates {
@@ -556,6 +566,7 @@ impl ToastState {
         self.next_id += 1;
         self.toasts.push(Toast {
             id: self.next_id,
+            agent_id,
             kind,
             message,
         });
@@ -613,6 +624,7 @@ mod toast_state_tests {
     fn closing_the_top_host_falls_back_without_changing_notice_identity() {
         let mut state = ToastState::default();
         state.toasts.push(Toast {
+            agent_id: None,
             id: 1,
             kind: ToastKind::Success,
             message: "retained".into(),
@@ -632,6 +644,7 @@ mod toast_state_tests {
         let mut state = ToastState::default();
         for id in [1, 2] {
             state.toasts.push(Toast {
+                agent_id: None,
                 id,
                 kind: ToastKind::Info,
                 message: id.to_string(),

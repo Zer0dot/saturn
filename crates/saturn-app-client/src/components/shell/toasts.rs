@@ -61,7 +61,22 @@ fn dialog_stack_top(root_top: f64, stack: Area, header: Option<Area>) -> f64 {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ToastRoute(CopyValue<Option<Callback<String, bool>>>);
+
+// The stack lives outside both shells, including when hosted inside a dialog.
+pub fn use_toast_route(navigate: Callback<String, bool>) {
+    let ToastRoute(mut route) = use_context();
+    use_hook(move || route.set(Some(navigate)));
+    use_drop(move || {
+        if let Ok(mut slot) = route.try_write() {
+            *slot = None;
+        }
+    });
+}
+
 pub fn use_dialog_notification_host() {
+    use_context_provider(|| ToastRoute(CopyValue::new(None)));
     let mut toasts = use_context::<Signal<ToastState>>();
     let opened = use_callback(move |token| toasts.write().open_dialog_host(token));
     let closed = use_callback(move |token: String| toasts.write().close_dialog_host(&token));
@@ -263,6 +278,7 @@ fn place_in_dialog(
 #[component]
 fn ToastItem(toast: Toast) -> Element {
     let toasts = use_context::<Signal<ToastState>>();
+    let route = try_use_context::<ToastRoute>();
     let toast_id = toast.id;
     let exiting = toasts.read().is_exiting(toast_id);
     let (bg, border, icon) = match toast.kind {
@@ -276,8 +292,24 @@ fn ToastItem(toast: Toast) -> Element {
             class: if exiting { "opacity-0" } else { "opacity-100" },
             style: "min-width: min(280px, calc(100vw - 2rem)); max-width: min(420px, calc(100vw - 2rem));",
             "data-toast-id": toast_id.to_string(),
-            span { class: "text-sm font-bold flex-shrink-0", "{icon}" }
-            span { class: "flex-1 text-sm text-gray-100", style: "min-width: 0; overflow-wrap: anywhere; white-space: pre-line;", "{toast.message}" }
+            if let (Some(agent_id), Some(route)) = (toast.agent_id, route) {
+                button {
+                    r#type: "button",
+                    class: "flex items-start gap-3 flex-1 min-w-0 text-left text-sm text-gray-100 cursor-pointer hover:underline",
+                    disabled: exiting,
+                    onclick: move |_| {
+                        let navigate = *route.0.read();
+                        if navigate.is_some_and(|navigate| navigate.call(agent_id.clone())) {
+                            dismiss(toasts, toast_id);
+                        }
+                    },
+                    span { class: "font-bold flex-shrink-0", aria_hidden: "true", "{icon}" }
+                    span { style: "overflow-wrap: anywhere;", "{toast.message}" }
+                }
+            } else {
+                span { class: "text-sm font-bold flex-shrink-0", "{icon}" }
+                span { class: "flex-1 text-sm text-gray-100", style: "min-width: 0; overflow-wrap: anywhere; white-space: pre-line;", "{toast.message}" }
+            }
             button {
                 r#type: "button",
                 class: "text-gray-400 hover:text-gray-100 text-xs flex-shrink-0",
@@ -317,6 +349,7 @@ mod tests {
             let mut state = ToastState::default();
             for id in [1, 2] {
                 state.toasts.push(Toast {
+                    agent_id: None,
                     id,
                     kind: ToastKind::Success,
                     message: format!("notice {id}"),
@@ -337,6 +370,8 @@ mod tests {
 
     fn stack_root() -> Element {
         let state = use_context_provider(|| Signal::new(ToastState::default()));
+        use_dialog_notification_host();
+        use_toast_route(use_callback(|_: String| true));
         STATE.with(|slot| slot.set(Some(state)));
         rsx! { Toasts {} }
     }
@@ -423,9 +458,17 @@ mod tests {
         let mut state = STATE.with(Cell::get).unwrap();
         dom.in_runtime(|| {
             let mut toasts = state.write();
-            toasts.push(ToastKind::Info, "info");
+            toasts.push_agent(
+                ToastKind::Info,
+                "Atlas is asking a question".into(),
+                "a".into(),
+            );
             toasts.push(ToastKind::Success, "success");
-            toasts.push(ToastKind::Error, "error");
+            toasts.push_agent(
+                ToastKind::Error,
+                "Atlas encountered an error".into(),
+                "a".into(),
+            );
         });
         let snapshot = html(&mut dom);
         assert!(snapshot.contains(&format!("style=\"{STACK_STYLE}\"")));
@@ -439,6 +482,11 @@ mod tests {
                 .matches("aria-label=\"Dismiss notification\"")
                 .count(),
             3
+        );
+        assert_eq!(
+            snapshot.matches("<button").count(),
+            5,
+            "two actions and three dismiss buttons"
         );
         let mut timers = take_timers();
         let delays: Vec<i32> = timers.iter().map(|(delay, _)| *delay).collect();

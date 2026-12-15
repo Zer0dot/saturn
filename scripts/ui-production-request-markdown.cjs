@@ -18,7 +18,7 @@ const option='**Recommended** — use `safe`\n\n[Details](https://example.com)';
   const setup=await ctx.request.post(new URL('/__test/control',base).href,{data:{reset:true,callbacks:[
     {id:'markdown-question',asker,created_at:3,question:prompt,options:[option,'Plain option']},
     {id:'question-batch',asker,created_at:4,question:'Two follow-ups',options:[],sub_questions:[
-      {question:'First follow-up',options:[]},{question:'Second follow-up',options:[]}
+      {question:'First follow-up',options:[]},{question:'Second follow-up',options:['One','Two']}
     ]}
   ]}});
   assert(setup.ok());
@@ -48,7 +48,16 @@ const option='**Recommended** — use `safe`\n\n[Details](https://example.com)';
   const messageDraft=composer.getByRole('textbox',{name:'Message',exact:true});
   const tab=count=>composer.getByRole('button',{name:`Restore ${count} minimized ${count===1?'question':'questions'}`,exact:true});
   await messageDraft.fill('Unsent chat draft');
+  const nextBatch=card.getByRole('button',{name:'Next batch'});
+  const previousBatch=batch.getByRole('button',{name:'Previous batch'});
+  assert.equal(await page.locator('.cv-answer-input').count(),1);
+  await nextBatch.click();
   await batch.getByRole('textbox',{name:'Answer: First follow-up',exact:true}).fill('Unsent batch answer');
+  await batch.locator('textarea').press('Enter');
+  const second=batch.getByRole('textbox',{name:'Answer: Second follow-up'});
+  await second.fill('Second draft');
+  await previousBatch.click();
+  assert.equal(await draft.inputValue(),option);
   assert.equal(await composer.locator('.cv-request-tab').count(),0);
   const minimize=card.getByRole('button',{name:'Minimize request',exact:true});
   await minimize.focus();await page.keyboard.press('Enter');
@@ -66,7 +75,7 @@ const option='**Recommended** — use `safe`\n\n[Details](https://example.com)';
     const tab=document.querySelector('.cv-request-tab');
     if(!tab)return false;
     const t=tab.getBoundingClientRect(), c=tab.parentElement.getBoundingClientRect();
-    const gap=c.top-t.bottom;
+    const gap=c.top+tab.parentElement.clientTop-t.bottom;
     return t.left>=0&&t.right<=innerWidth&&c.right-t.right>=8&&c.right-t.right<=20&&gap>=6&&gap<=8;
   });
   await tab(3).click({trial:true});
@@ -74,6 +83,9 @@ const option='**Recommended** — use `safe`\n\n[Details](https://example.com)';
   await tab(3).waitFor({state:'detached'});
   await page.waitForFunction(()=>document.activeElement?.id==='markdown-question');
   await draft.waitFor();assert.equal(await draft.inputValue(),option);
+  await nextBatch.click();
+  assert.equal(await second.inputValue(),'Second draft');
+  await batch.getByRole('button',{name:/^Question 2 of 2:/}).press('ArrowLeft');
   assert.equal(await batch.getByRole('textbox',{name:'Answer: First follow-up',exact:true}).inputValue(),'Unsent batch answer');
   assert.equal(await messageDraft.inputValue(),'Unsent chat draft');
   assert.equal(await composer.locator('.cv-request-tab').count(),0);
@@ -97,6 +109,7 @@ const option='**Recommended** — use `safe`\n\n[Details](https://example.com)';
   await autoSize.click({trial:true});
   await tab(2).click();
   await batch.waitFor();
+  await previousBatch.click();
   assert.equal(await messageDraft.inputValue(),'/','restoring does not consume a command draft');
   await messageDraft.fill('Unsent chat draft');
   await card.getByRole('button',{name:'Plain option',exact:true}).focus();await page.keyboard.press('Enter');
@@ -106,8 +119,23 @@ const option='**Recommended** — use `safe`\n\n[Details](https://example.com)';
   await card.getByRole('button',{name:'Submit answer',exact:true}).click();
   const body=(await sent).postDataJSON();assert.equal(body.callback_id,'markdown-question');assert.equal(body.payload,'Custom **literal** answer');
   await page.waitForFunction(()=>!document.querySelector('[data-request-id="markdown-question"] .cv-answer-input'));
+  await batch.waitFor();
+  assert.equal(await batch.locator('textarea').inputValue(),'Unsent batch answer');
+  assert.equal(await page.locator('.cv-answer-input').count(),1);
   const state=await (await ctx.request.get(new URL('/__test/state',base).href)).json();
   assert.equal(state.inbox.atlas[0].callback_id,'markdown-question');
+  await batch.getByRole('button',{name:/^Question 2 of 2:/}).click();
+  await batch.getByRole('button',{name:'One',exact:true}).press('ArrowDown');
+  assert.equal(await batch.getByRole('button',{name:'Two',exact:true}).evaluate(el=>document.activeElement===el),true);
+  const batched=page.waitForRequest(r=>r.method()==='POST'&&r.url().endsWith('/agents/atlas/priority'));
+  await page.keyboard.press('Enter');
+  const response=(await batched).postDataJSON();
+  assert.equal(response.callback_id,'question-batch');
+  assert.deepEqual(JSON.parse(response.payload),[
+    {question:'First follow-up',answer:'Unsent batch answer'},
+    {question:'Second follow-up',answer:'Two'},
+  ]);
+  await batch.waitFor({state:'detached'});
   receipt.payload=body.payload;receipt.errors=errors;assert.deepEqual(errors,[]);
  }catch(e){receipt.failure=e.message;await capture('request-failure');throw e;}finally{if(out)await fs.writeFile(path.join(out,'request-markdown.json'),JSON.stringify(receipt,null,2));await browser.close();}
 })().catch(e=>{console.error(e);process.exitCode=1;});

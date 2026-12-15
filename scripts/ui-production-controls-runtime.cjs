@@ -134,6 +134,7 @@ async function until(read, predicate, label, timeout=20000) {
     try {
       await api('POST',`agents/${agent.id}/inbox`,{payload:marker});
       const request=await getPending(agent);await expanded(request.id).waitFor();
+      await expanded(request.id).getByRole('button',{name:/^Question 2 of 2:/}).click();
       await expanded(request.id).getByRole('textbox',{name:'Answer: Add a note',exact:true}).fill('Retained during live labels');
       await minimize(request.id);
       const current=page.locator('details.cv-activity > summary .cv-inline-tool-current[data-tool-label]').last();
@@ -184,6 +185,7 @@ async function until(read, predicate, label, timeout=20000) {
     await check('ordinary refusal resolves only its callback with the exact legacy decline',async()=>{
       const other=await ordinary('UI controls unaffected request');
       const selected=await ordinary('UI controls refused request');
+      await expanded(selected.request.id).getByRole('button',{name:/^Question 2 of 2:/}).click();
       await expanded(selected.request.id).getByRole('textbox',{name:'Answer: Add a note',exact:true}).fill('Do not submit this draft');
       await refuse(selected);
       assert.equal((await callback(other.request.id)).status,'pending','other ordinary callback is untouched');
@@ -197,7 +199,9 @@ async function until(read, predicate, label, timeout=20000) {
       await minimize(request.id);await shot('controls-02-minimized');
       const before=posts.length;await restore(request.id);assert.equal(posts.length,before,'restore is not a submission');
       assert.equal((await callback(request.id)).status,'pending');
+      await expanded(request.id).getByRole('button',{name:/^Question 1 of 2:/}).click();
       assert.equal(await expanded(request.id).getByRole('textbox',{name:'Answer: Choose a color',exact:true}).inputValue(),'Amber');
+      await expanded(request.id).getByRole('button',{name:/^Question 2 of 2:/}).click();
       assert.equal(await expanded(request.id).getByRole('textbox',{name:'Answer: Add a note',exact:true}).inputValue(),'Draft survives minimize');
       await idle(agent);
       const response=await withResponse(page,answerMatch(agent,request.id),()=>expanded(request.id).getByRole('button',{name:'Submit answer',exact:true}).click());

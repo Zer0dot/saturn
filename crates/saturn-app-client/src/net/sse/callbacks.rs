@@ -109,52 +109,27 @@ pub(super) fn handle_ask_user(
         if pending.purpose.as_deref() == Some(PURPOSE) {
             ctx.github_can_grant.refresh_for_ask();
         }
-        toasts
-            .write()
-            .push(ToastKind::Info, ask_user_toast_message(&pending));
+        toasts.write().push_agent(
+            ToastKind::Info,
+            ask_user_toast_message(&pending),
+            pending.agent_id,
+        );
     }
 }
 
-fn question_with_options(question: &str, options: &[String]) -> String {
-    if options.is_empty() {
-        question.to_string()
-    } else {
-        format!("{question} — {}", options.join(" / "))
-    }
-}
-
-/// Notification copy includes every question and selectable option.
 fn ask_user_toast_message(pending: &PendingQuestion) -> String {
-    if pending.is_tool_approval() {
-        return format!("{} requests tool approval", pending.agent_title);
-    }
-    let context = if pending.sub_questions.len() > 1 {
-        pending
-            .sub_questions
-            .iter()
-            .enumerate()
-            .map(|(index, sub)| {
-                format!(
-                    "{}. {}",
-                    index + 1,
-                    question_with_options(&sub.question, &sub.options)
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(" | ")
-    } else {
-        question_with_options(&pending.question, &pending.options)
-    };
-    let verb = if pending
+    let action = if pending.is_tool_approval() {
+        "requests tool approval"
+    } else if pending
         .purpose
         .as_deref()
         .is_some_and(|purpose| purpose.ends_with("_credential"))
     {
-        "requests \u{1F512}"
+        "requests a credential"
     } else {
-        "asks"
+        "is asking a question"
     };
-    format!("{} {verb}: {context}", pending.agent_title)
+    format!("{} {action}", pending.agent_title)
 }
 
 pub(super) fn handle_user_callback_fulfilled(ctx: SseSignals, user_id: String, response: String) {
@@ -217,15 +192,15 @@ mod tests {
     }
 
     #[test]
-    fn single_question_notification_includes_context_and_every_option() {
+    fn single_question_notification_names_only_the_agent_and_action() {
         assert_eq!(
             ask_user_toast_message(&pending()),
-            "Atlas asks: Which color? — Gold / Blue"
+            "Atlas is asking a question"
         );
     }
 
     #[test]
-    fn batched_notification_includes_every_question_and_option() {
+    fn batched_notification_omits_questions_and_options() {
         let mut question = pending();
         question.question.clear();
         question.options.clear();
@@ -241,18 +216,18 @@ mod tests {
         ];
         assert_eq!(
             ask_user_toast_message(&question),
-            "Atlas asks: 1. Which color? — Gold / Blue | 2. Which size? — Small / Large"
+            "Atlas is asking a question"
         );
     }
 
     #[test]
-    fn credential_notification_keeps_prompt_context() {
+    fn credential_notification_omits_prompt() {
         let mut question = pending();
         question.options.clear();
         question.purpose = Some("integration_credential".into());
         assert_eq!(
             ask_user_toast_message(&question),
-            "Atlas requests \u{1F512}: Which color?"
+            "Atlas requests a credential"
         );
     }
 }

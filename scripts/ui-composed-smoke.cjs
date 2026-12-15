@@ -161,7 +161,7 @@ const { chromium } = require('playwright-core');
       // before centering a target; Jump is an overlay and reserves no track.
       await history.evaluate(e => { e.scrollTop = 0; });
       await page.waitForTimeout(100);
-      const submit = history.getByRole('button', {name:'Submit answer',exact:true});
+      const submit = history.getByRole('button', {name:'Next',exact:true});
       await submit.evaluate(e => e.scrollIntoView({block:'center'}));
       const hit = await submit.evaluate(e => {
         const r=e.getBoundingClientRect(), h=e.closest('.cv-transcript').getBoundingClientRect();

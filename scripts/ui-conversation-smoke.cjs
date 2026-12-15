@@ -181,6 +181,7 @@ const { chromium } = require('playwright-core');
     await root.getByText('Protected flow placeholder · no credential is collected or stored in this preview', { exact: true }).waitFor();
     assert.equal(await root.locator('input[type=password]').count(), 0);
     await scenario('Requests');
+    await root.getByRole('button', { name: /^Question 2 of 2:/ }).click();
     const remoteAnswer = root.getByRole('textbox', { name: 'Answer: Anything else to keep in mind?', exact: true });
     await remoteAnswer.fill('Draft before remote answer.');
     await remoteAnswer.focus();

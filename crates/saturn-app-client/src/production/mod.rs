@@ -351,6 +351,7 @@ pub(crate) fn ProductionRoot() -> Element {
         }
         request.call((ShellIntent::SelectAgent(id), true))
     });
+    crate::components::shell::use_toast_route(navigate);
     use_context_provider(|| saturn_app_client::ui::markdown::AgentChatLinks {
         available,
         navigate,

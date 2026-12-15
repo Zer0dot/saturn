@@ -61,6 +61,7 @@ pub(super) fn use_conversation(
     let models = use_context::<Signal<ModelsState>>();
     let mut pending_questions = use_context::<Signal<AskUserState>>();
     let mut answer_state = use_signal(AnswerState::default);
+    let mut navigation = use_signal(QuestionNavigation::default);
     let mut toasts = use_context::<Signal<ToastState>>();
     let mut preview = use_signal(|| None::<AttachmentDisplay>);
     let streaming = use_context::<Signal<StreamingState>>();
@@ -81,6 +82,7 @@ pub(super) fn use_conversation(
         accepted.set(accepted::Accepted::default());
         echoes.set(echo::Echoes::default());
         answer_state.set(AnswerState::default());
+        navigation.set(QuestionNavigation::default());
         preview.set(None);
         clipboard.write().reset();
         if previous.is_some() {
@@ -150,6 +152,11 @@ pub(super) fn use_conversation(
                 })
                 .cloned()
             {
+                if !projection::protected(&question) && !question.is_tool_approval() {
+                    navigation
+                        .write()
+                        .select(format!("production-history-{agent_id}"), request_id.clone());
+                }
                 ui.write().selected_node = Some(agent_id);
                 pending_questions.write().set_deferred(&request_id, false);
                 if projection::protected(&question) {
@@ -598,7 +605,7 @@ pub(super) fn use_conversation(
         model_picker_ready,
         create: create_controls,
         files: files.content,
-        history: rsx! { Conversation { display: conversation, visible_stream: Some(visible_stream), older_asks, fill_parent: true, can_fork: !readonly, can_clear_queue: !readonly, on_intent: on_conversation, copy_feedback, on_copy, integration_embeds: Some(integration_embeds) } },
+        history: rsx! { Conversation { display: conversation, question_navigation: Some(navigation), visible_stream: Some(visible_stream), older_asks, fill_parent: true, can_fork: !readonly, can_clear_queue: !readonly, on_intent: on_conversation, copy_feedback, on_copy, integration_embeds: Some(integration_embeds) } },
         composer: rsx! {
             if let Some(error) = error { p { class: "cv-muted", role: "alert", "{error}" } }
             if removing { p { role: "status", "Removing queued message…" } }
