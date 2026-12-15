@@ -583,6 +583,14 @@ pub fn url_target(template: &str) -> String {
 
 fn write_subject(tool: &str, target: &str, args: &Value) -> String {
     let body = match tool {
+        "edit_file" if args.get("edits").is_some() => match crate::tools::edit_file::batch(args) {
+            Ok(edits) => edits
+                .into_iter()
+                .map(|edit| format!("replace:\n{}\nwith:\n{}", edit.old_string, edit.new_string))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            Err(error) => error,
+        },
         "edit_file" => format!(
             "replace:\n{}\nwith:\n{}",
             str_arg(args, "old_string").unwrap_or_default(),

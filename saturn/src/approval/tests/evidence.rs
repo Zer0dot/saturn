@@ -221,6 +221,12 @@ fn file_write_evidence_uses_only_the_field_consumed_by_the_tool() {
     assert_eq!(recent_writes(agent)[0].1, "write contents");
     note_file_tool_write(agent, "edit_file", &values);
     assert_eq!(recent_writes(agent)[0].1, "edit contents");
+    let batch = json!({"path":"fixture.txt","content":"unused","edits":[
+        {"old_string":"x","new_string":"first"},
+        {"old_string":"y","new_string":"second"}
+    ]});
+    note_file_tool_write(agent, "edit_file", &batch);
+    assert_eq!(recent_writes(agent)[0].1, "first\nsecond");
 }
 
 #[tokio::test]

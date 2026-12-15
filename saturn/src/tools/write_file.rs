@@ -11,9 +11,7 @@ use tracing::debug;
 pub fn tool() -> Tool {
     Tool::new("write_file")
         .with_description(
-            "Write content to a file. Creates the file (and parent directories) if it doesn't exist. \
-             If the file already exists, you must provide expected_hash from a prior read_file call \
-             for optimistic concurrency. Returns the new SHA256 hash for use in subsequent edits.",
+            "Omit expected_hash to create with parents; supply it to replace only. Returns new SHA256.",
         )
         .with_schema(json!({
             "type": "object",
@@ -42,7 +40,11 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     let Some(content) = args.get("content").and_then(|v| v.as_str()) else {
         return ToolResult::Error("Missing 'content'".into());
     };
-    let expected_hash = args.get("expected_hash").and_then(|v| v.as_str());
+    let expected_hash = match args.get("expected_hash") {
+        None => None,
+        Some(Value::String(hash)) => Some(hash.as_str()),
+        Some(_) => return ToolResult::Error("expected_hash must be a string".into()),
+    };
 
     let path = resolve_path(ctx, path_str);
     let abs_path = path.to_string_lossy().to_string();
@@ -87,6 +89,8 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
             Ok(verified) => WriteMode::Replace(verified),
             Err(e) => return e,
         }
+    } else if expected_hash.is_some() {
+        return ToolResult::Error("target_missing: cannot overwrite a missing file".into());
     } else {
         WriteMode::Create
     };

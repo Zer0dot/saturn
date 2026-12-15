@@ -976,6 +976,19 @@ async fn mcp_fact(ctx: &ApprovalCtx<'_>, tool: &str) -> Option<String> {
 pub(crate) fn note_file_tool_write(agent_id: &str, tool: &str, args: &Value) {
     let field = match tool {
         "write_file" => "content",
+        "edit_file" if args.get("edits").is_some() => {
+            if let (Some(path), Ok(edits)) =
+                (args["path"].as_str(), crate::tools::edit_file::batch(args))
+            {
+                let content = edits
+                    .into_iter()
+                    .map(|edit| edit.new_string)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                note_file_write(agent_id, path, &content);
+            }
+            return;
+        }
         "edit_file" => "new_string",
         _ => return,
     };

@@ -53,6 +53,14 @@ impl DeniedWrite {
         let args = repaired.as_ref().unwrap_or(args);
         let string = |key| args.get(key).and_then(Value::as_str);
         let (name, edit, bytes) = match name {
+            "edit_file" if args.get("edits").is_some() => {
+                let edits = tools::edit_file::batch(args).ok()?;
+                (
+                    "edit_file",
+                    true,
+                    edits.iter().map(|edit| edit.new_string.len()).sum(),
+                )
+            }
             "edit_file" => {
                 string("old_string")?;
                 ("edit_file", true, string("new_string")?.len())

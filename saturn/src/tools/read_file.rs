@@ -342,6 +342,11 @@ pub(super) async fn read_verified(
     action: &str,
 ) -> Result<Verified, ToolResult> {
     match db::get_file_read(ctx.pool, ctx.agent_id, abs_path).await {
+        Ok(Some(record)) if record.file_hash != expected => {
+            return Err(ToolResult::Error(
+                "expected_hash does not match your recorded read. Re-read the file.".into(),
+            ));
+        }
         Ok(Some(_)) => {}
         Ok(None) => {
             return Err(ToolResult::Error(format!(
@@ -797,6 +802,98 @@ mod tests {
                 watcher_runtime: &self.watchers,
             }
         }
+    }
+
+    #[tokio::test]
+    async fn batch_edits_validate_one_snapshot_and_refresh_the_guard() {
+        use crate::tools::execute_tool;
+        use serde_json::json;
+        let (dir, pool, agent) = test_agent().await;
+        let fixture = Fixture::new(&pool, &[]);
+        let ctx = fixture.ctx(&pool, &agent.id);
+        let file = dir.path().join("batch.txt");
+        let original = "左right\r\naaa";
+        let hash = super::sha256_hex(original);
+        std::fs::write(&file, original).unwrap();
+        let edits = json!([
+            {"old_string":"right", "new_string":"左"},
+            {"old_string":"左", "new_string":"right"}
+        ]);
+        let valid = json!({"path":file, "expected_hash":hash, "edits":edits});
+        assert!(matches!(
+            execute_tool(&ctx, "edit_file", &valid).await,
+            ToolResult::Error(_)
+        ));
+        assert!(matches!(
+            super::exec(&ctx, &json!({"path":file})).await,
+            ToolResult::Success(_)
+        ));
+        for bad in [
+            json!({"edits":[]}),
+            json!({"edits":edits,"replace_all":true}),
+            json!({"edits":edits,"old_string":"左","new_string":""}),
+            json!({"old_string":"","new_string":"!","replace_all":true}),
+            json!({"old_string":"aa","new_string":"X"}),
+            json!({"edits":[edits[0], {"old_string":"","new_string":"x"}]}),
+            json!({"edits":[edits[0], {"old_string":"missing","new_string":""}]}),
+            json!({"edits":[edits[0], {"old_string":"aa","new_string":"x"}]}),
+            json!({"edits":[edits[0], {"old_string":"左r","new_string":""}]}),
+            json!({"edits":[edits[0], edits[0]]}),
+        ] {
+            let mut args = bad;
+            args["path"] = json!(file);
+            args["expected_hash"] = json!(hash);
+            assert!(
+                matches!(
+                    execute_tool(&ctx, "edit_file", &args).await,
+                    ToolResult::Error(_)
+                ),
+                "{args}"
+            );
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+        }
+        let ToolResult::Success(updated) = execute_tool(&ctx, "edit_file", &valid).await else {
+            panic!("valid batch rejected")
+        };
+        let result = "right左\r\naaa";
+        assert_eq!(updated["new_hash"], super::sha256_hex(result));
+        assert_eq!(updated["replacements"], 2);
+        assert!(matches!(
+            execute_tool(&ctx, "edit_file", &valid).await,
+            ToolResult::Error(_)
+        ));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), result);
+        let follow = json!({"path":file,"expected_hash":updated["new_hash"],"old_string":"a","new_string":"","replace_all":true});
+        assert!(matches!(
+            execute_tool(&ctx, "edit_file", &follow).await,
+            ToolResult::Success(_)
+        ));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "right左\r\n");
+    }
+
+    #[tokio::test]
+    async fn guarded_overwrite_never_creates_or_accepts_an_unread_revision() {
+        use crate::tools::write_file::exec as write;
+        use serde_json::json;
+        let (dir, pool, agent) = test_agent().await;
+        let fixture = Fixture::new(&pool, &[]);
+        let ctx = fixture.ctx(&pool, &agent.id);
+        let path = dir.path().join("guarded.txt");
+        let create = json!({"path":path,"content":"old"});
+        assert!(matches!(write(&ctx, &create).await, ToolResult::Success(_)));
+        std::fs::write(&path, "external").unwrap();
+        let mut args =
+            json!({"path":path,"content":"new","expected_hash":super::sha256_hex("external")});
+        assert!(matches!(write(&ctx, &args).await, ToolResult::Error(_)));
+        assert_eq!(std::fs::read(&path).unwrap(), b"external");
+        std::fs::remove_file(&path).unwrap();
+        args["expected_hash"] = json!(super::sha256_hex("old"));
+        assert!(
+            matches!(write(&ctx,&args).await, ToolResult::Error(e) if e.contains("target_missing"))
+        );
+        args["expected_hash"] = json!(null);
+        assert!(matches!(write(&ctx, &args).await, ToolResult::Error(_)));
+        assert!(!path.exists());
     }
 
     #[tokio::test]

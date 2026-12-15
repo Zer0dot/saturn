@@ -97,6 +97,14 @@ fn writes_to_exec_bearing_paths_are_judged_with_their_content() {
         evaluate("edit_file", &edit, &Rules::default(), &r),
         Verdict::Judge(subject) if subject.ends_with("with:\nb: ; id")
     ));
+    let batch = json!({"path":"Makefile", "edits":[
+        {"old_string":"first", "new_string":"build"},
+        {"old_string":"second", "new_string":"clean"}
+    ]});
+    assert!(matches!(
+        evaluate("edit_file", &batch, &Rules::default(), &r),
+        Verdict::Judge(subject) if subject.contains("first\nwith:\nbuild") && subject.contains("second\nwith:\nclean")
+    ));
     let plain = json!({"path":"notes.md","content":"x"});
     assert_eq!(
         evaluate("write_file", &plain, &Rules::default(), &r),
