@@ -726,7 +726,11 @@ Stops current work without termination. It fails inbound callback obligations wi
 message plus an interrupt signal, and user askers also get `user.callback_failed`. A mid-turn stop
 later emits `agent.interrupted { cause: "operator_stop" }` at a pre-LLM, stream-connect, per-chunk,
 backoff, or tool checkpoint. Stop itself does not change status; executor cleanup returns it to idle.
-It preserves workspace and outgoing asks, so other agents' obligations to it remain valid.
+Stop preserves the workspace and unrelated outgoing asks. It interrupts attributable delegated
+turns and fails their pending agent requests with `responder_stopped` and `callback.failed`,
+without sending an inbox message that would restart stopped work. Auto-terminating responders
+are cleaned up. Mixed-origin turns without a unique conversation inherit no grants and cannot
+be stopped transitively by origin; stop the agent directly or use Stop All.
 
 ---
 

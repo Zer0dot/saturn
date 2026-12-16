@@ -1229,7 +1229,13 @@ async fn typed_approval_is_quiet_until_requested_and_only_retries_once() {
         let ctx = executor(&state, format!("{}/", server.uri()));
         let mut events = state.events.subscribe();
         let turn_agent = agent.clone();
-        let turn = tokio::spawn(async move { run_turn(&ctx, &turn_agent).await });
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        state
+            .interrupt_map
+            .lock()
+            .unwrap()
+            .insert(agent.id.clone(), tx.into());
+        let turn = tokio::spawn(async move { ctx.execute(turn_agent, rx).await.unwrap() });
         if case != "quiet" {
             let id = tokio::time::timeout(std::time::Duration::from_secs(20), async {
                 loop {
@@ -1299,6 +1305,24 @@ async fn typed_approval_is_quiet_until_requested_and_only_retries_once() {
                 )
                 .await;
                 assert_eq!(status, StatusCode::OK);
+                tokio::time::timeout(std::time::Duration::from_secs(20), turn)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(!path.exists());
+                assert!(request(
+                    &app,
+                    &cookie,
+                    Method::GET,
+                    "/api/v1/callbacks/pending",
+                    None
+                )
+                .await
+                .1
+                .as_array()
+                .unwrap()
+                .is_empty());
+                continue;
             }
             if case == "actor_changed" {
                 assert!(db::transition_agent_status(

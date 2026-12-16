@@ -85,5 +85,5 @@ async fn edit(
     if let Some(error) = validate(&state, edit.conversation.as_deref()).await {
         return error;
     }
-    result(store::edit(&state.pool, &user.id, edit).await)
+    result(store::edit_settings(&state.pool, &user.id, edit, &state.interrupt_map).await)
 }

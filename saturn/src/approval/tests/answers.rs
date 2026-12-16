@@ -50,7 +50,6 @@ async fn generated_scene_data_is_neither_user_authority_nor_retry_approval() {
 }
 
 struct InterruptingJudge {
-    stop: bool,
     pool: SqlitePool,
     agent: String,
 }
@@ -71,10 +70,10 @@ impl Completer for InterruptingJudge {
                 &self.pool,
                 crate::db::MessageSender::User("u".into()),
                 &self.agent,
-                if self.stop { "stop" } else { "status?" },
+                "status?",
             )
             .await;
-            if !self.stop {
+            {
                 let mut tx = self.pool.begin().await.unwrap();
                 let scope = crate::authorization::store::current(&mut tx, "u", &self.agent)
                     .await
@@ -103,7 +102,6 @@ async fn pending_input_and_scout_failure_do_not_veto_direct_or_brokered_calls() 
     env.judges.cheap = Some(std::sync::Arc::new(InterruptingJudge {
         pool: env.pool.clone(),
         agent: id.clone(),
-        stop: false,
     }));
     let mut ctx = ctx(&env, true);
     ctx.agent_id = &id;
@@ -118,52 +116,7 @@ async fn pending_input_and_scout_failure_do_not_veto_direct_or_brokered_calls() 
 }
 
 #[tokio::test]
-async fn direct_stop_interrupts_judgment_but_ambiguous_lineage_grants_nothing() {
-    let (mut env, id) = asker().await;
-    bind(&env, &id).await;
-    let before = lineage::checkpoint(&env.pool, &id).await.unwrap();
-    env.judges.cheap = Some(std::sync::Arc::new(InterruptingJudge {
-        pool: env.pool.clone(),
-        agent: id.clone(),
-        stop: true,
-    }));
-    let mut ctx = ctx(&env, true);
-    ctx.agent_id = &id;
-    let args = json!({"command": JUDGED});
-    assert_eq!(
-        decide(&ctx, "bash", &args).await,
-        fail_closed(AUTHORIZATION_CHANGED)
-    );
-    assert!(!lineage::uninterrupted(&env.pool, &id, &before).await);
-    sqlx::query("UPDATE authorization_turns SET origin='' WHERE agent=?")
-        .bind(&id)
-        .execute(&env.pool)
-        .await
-        .unwrap();
-    let path = env.ws.path().join("note.txt");
-    std::fs::write(&path, "note").unwrap();
-    assert_eq!(
-        decide(&ctx, "read_file", &json!({"path":path})).await,
-        Decision::Allow
-    );
-    assert_eq!(
-        decide(
-            &ctx,
-            "write_file",
-            &json!({"path":"new.txt","content":"note"})
-        )
-        .await,
-        Decision::Allow
-    );
-    let broker = OwnedApproval::from_ctx(&ctx);
-    assert_eq!(
-        with_broker(broker, decide_brokered(&env.pool, "bash", &args)).await,
-        Decision::Allow
-    );
-}
-
-#[tokio::test]
-async fn unreadable_context_is_optional_but_stop_controls_are_not() {
+async fn ordinary_decisions_need_neither_readable_context_nor_history() {
     let (env, id) = asker().await;
     bind(&env, &id).await;
     let mut ctx = ctx(&env, true);
@@ -178,10 +131,7 @@ async fn unreadable_context_is_optional_but_stop_controls_are_not() {
         .execute(&env.pool)
         .await
         .unwrap();
-    assert_eq!(
-        decide(&ctx, "write_file", &args).await,
-        fail_closed(CONTROLS_UNAVAILABLE)
-    );
+    assert_eq!(decide(&ctx, "write_file", &args).await, Decision::Allow);
 }
 
 async fn bind(env: &Env, id: &str) {

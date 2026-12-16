@@ -39,7 +39,6 @@ pub(super) struct DeniedWrite {
     pub name: &'static str,
     pub args: Value,
     pub pin: WritePin,
-    pub controls: Option<crate::authorization::lineage::Controls>,
     preview: String,
     fingerprint: [u8; 32],
 }
@@ -110,7 +109,6 @@ impl DeniedWrite {
             name,
             args: args.clone(),
             pin,
-            controls: None,
             preview,
             fingerprint: digest.finalize().into(),
         })
@@ -222,8 +220,7 @@ impl BlockedWrites {
         });
         let migrated = candidate.is_some();
         let id = self.0.record(
-            candidate.map(|mut call| {
-                call.controls = scope.controls;
+            candidate.map(|call| {
                 let fp = call.fingerprint;
                 (call, fp)
             }),

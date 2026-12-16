@@ -314,6 +314,21 @@ fn terminate_inner<'a>(
         let teardown = tokio::spawn(async move {
             let _guard = workspace_guard;
             let _ = signal_gate.await;
+            let signaling = async {
+                if !transitioned {
+                    return Ok(());
+                }
+                let mut tx = owned_pool.begin_with("BEGIN IMMEDIATE").await?;
+                crate::authorization::store::interrupt_turns(
+                    &mut tx,
+                    &owned_interrupts,
+                    None,
+                    Some(&id),
+                )
+                .await?;
+                tx.commit().await
+            }
+            .await;
             owned_workspace.shells.manager().terminate(&id).await;
             let obligations_failed = fail_obligations_and_emit(
                 &owned_pool,
@@ -339,6 +354,7 @@ fn terminate_inner<'a>(
             crate::agent_processes::reap_terminated(&owned_pool, &id).await;
             let (workspace_cleaned, workspace_removed) =
                 cleanup_workspace_locked(&owned_pool, &owned_workspace, &id).await;
+            signaling?;
             Ok::<_, sqlx::Error>(TerminateOutcome {
                 transitioned,
                 workspace_cleaned,
@@ -436,8 +452,28 @@ pub struct StopOutcome {
     pub obligations_failed: usize,
 }
 
+pub(crate) async fn finish_stopped_requests(
+    pool: &SqlitePool,
+    events_tx: &broadcast::Sender<SystemEvent>,
+    workspace: &WorkspaceConfig,
+    interrupt_map: &InterruptMap,
+    stopped: db::StoppedRequests,
+) {
+    for (id, target) in stopped {
+        emit_callback_failed_and_cascade(
+            pool,
+            events_tx,
+            &id,
+            db::ObligationFailReason::Stopped.as_str(),
+            Some((workspace, interrupt_map, &target)),
+        )
+        .await;
+    }
+}
+
 /// Halt without terminating: fail inbound obligations, interrupt the turn,
-/// emit `AgentStopped`; status, workspace and outgoing asks are untouched.
+/// emit `AgentStopped`. Preserve workspace and unrelated asks; linked
+/// delegations fail without sending the stopped asker new inbox traffic.
 /// `AlreadyTerminated` maps to 409, `NotFound` to 404.
 pub async fn stop_agent(
     pool: &SqlitePool,
@@ -475,7 +511,8 @@ pub(crate) async fn stop_agent_with_finalization(
         return Err(StopError::AlreadyTerminated);
     }
 
-    let retired = crate::authorization::store::retire_conversation(pool, agent_id).await;
+    let retired =
+        crate::authorization::store::retire_conversation(pool, agent_id, interrupt_map).await;
     let was_executing = matches!(
         agent.status,
         AgentStatus::Executing | AgentStatus::Reconnecting
@@ -507,7 +544,7 @@ pub(crate) async fn stop_agent_with_finalization(
         },
     );
 
-    retired?;
+    finish_stopped_requests(pool, events_tx, workspace, interrupt_map, retired?).await;
     Ok(StopOutcome {
         was_executing,
         obligations_failed,

@@ -19,12 +19,12 @@ pub(crate) async fn start(
     ids: &[&str],
     native: bool,
     judges: impl FnOnce() -> JudgeSource,
-) -> sqlx::Result<()> {
-    let users = bind(pool, agent, ids).await?;
+) -> sqlx::Result<Vec<String>> {
+    let (users, stopped) = bind(pool, agent, ids).await?;
     if !users.is_empty() {
         schedule(pool, users, native, judges());
     }
-    Ok(())
+    Ok(stopped)
 }
 
 fn schedule(pool: &SqlitePool, users: HashMap<String, i64>, native: bool, judges: JudgeSource) {
@@ -91,7 +91,12 @@ struct Binding {
     task: Option<String>,
 }
 
-async fn bind(pool: &SqlitePool, agent: &str, ids: &[&str]) -> sqlx::Result<HashMap<String, i64>> {
+async fn bind(
+    pool: &SqlitePool,
+    agent: &str,
+    ids: &[&str],
+) -> sqlx::Result<(HashMap<String, i64>, Vec<String>)> {
+    let mut stopped = Vec::new();
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let mut origins = BTreeSet::new();
     let mut users: HashMap<String, i64> = HashMap::new();
@@ -99,9 +104,10 @@ async fn bind(pool: &SqlitePool, agent: &str, ids: &[&str]) -> sqlx::Result<Hash
     let mut limits_only = false;
     for id in ids {
         let row: Option<Binding> = sqlx::query_as(
-            "SELECT coalesce(l.origin,i.message) AS message,i.user_id,i.conversation,i.seq,i.task FROM messages m
+            "SELECT coalesce(l.origin,i.message) AS message,i.user_id,i.conversation,i.seq,CASE WHEN a.status='terminated' THEN 'stopped' ELSE i.task END AS task FROM messages m
              LEFT JOIN authorization_links l ON l.message=m.id
              JOIN authorization_inputs i ON i.message=CASE WHEN l.origin LIKE 'limits:%' THEN substr(l.origin,8) ELSE COALESCE(l.origin,m.id) END
+             LEFT JOIN agents a ON a.id=i.conversation
              WHERE m.id=? AND m.to_agent=?",
         )
         .bind(id)
@@ -116,6 +122,10 @@ async fn bind(pool: &SqlitePool, agent: &str, ids: &[&str]) -> sqlx::Result<Hash
             task,
         }) = row
         {
+            if task.as_deref() == Some("stopped") {
+                stopped.push((*id).to_owned());
+                continue;
+            }
             limits_only |= origin.starts_with("limits:");
             let origin = origin.trim_start_matches("limits:").to_owned();
             if origin == *id && task.is_none() {
@@ -168,7 +178,7 @@ async fn bind(pool: &SqlitePool, agent: &str, ids: &[&str]) -> sqlx::Result<Hash
             .await?;
     }
     tx.commit().await?;
-    Ok(users)
+    Ok((users, stopped))
 }
 
 // Serialize per user in this process; revision checks also fence settings edits.
@@ -326,6 +336,24 @@ fn stop(text: &str) -> bool {
     )
 }
 
+pub(crate) async fn stop_on_input(
+    conn: &mut SqliteConnection,
+    interrupts: &crate::InterruptMap,
+    message: &str,
+    text: &str,
+) -> sqlx::Result<db::StoppedRequests> {
+    if !stop(text) {
+        return Ok(Vec::new());
+    }
+    let origin = sqlx::query_as::<_,(String,String)>(
+        "UPDATE authorization_inputs SET task='stopped' WHERE message=? RETURNING user_id,conversation",
+    ).bind(message).fetch_optional(&mut *conn).await?;
+    if let Some((user, conversation)) = origin {
+        return store::stop(conn, interrupts, Some(&user), &conversation).await;
+    }
+    Ok(Vec::new())
+}
+
 async fn drain(
     pool: &SqlitePool,
     user: &str,
@@ -447,68 +475,6 @@ async fn settle(conn: &mut SqliteConnection, rows: &[Pending], task: &str) -> Re
     Ok(())
 }
 
-// Only direct human controls may invalidate an in-flight decision.
-#[derive(Debug, PartialEq, Eq, sqlx::FromRow)]
-pub(crate) struct Controls {
-    origin: i64,
-    edit: i64,
-    stopped: bool,
-}
-
-async fn controls(conn: &mut SqliteConnection, agent: &str) -> sqlx::Result<Option<Controls>> {
-    sqlx::query_as(
-        "SELECT i.seq AS origin, (i.task IS 'stopped' OR EXISTS(
-         SELECT 1 FROM agents WHERE id=i.conversation AND status='terminated')) AS stopped, coalesce((SELECT max(h.id) FROM authorization_history h
-         WHERE h.user_id=i.user_id AND (h.conversation_id IS NULL OR h.conversation_id=i.conversation)
-         AND h.source IN ('settings','stop')),0) AS edit
-         FROM authorization_turns t JOIN authorization_inputs i ON i.message=CASE
-         WHEN t.origin LIKE 'limits:%' THEN substr(t.origin,8) ELSE t.origin END WHERE t.agent=?",
-    )
-    .bind(agent)
-    .fetch_optional(conn)
-    .await
-}
-
-pub(crate) async fn checkpoint(pool: &SqlitePool, agent: &str) -> sqlx::Result<Option<Controls>> {
-    let mut conn = pool.acquire().await?;
-    controls(&mut conn, agent).await
-}
-
-pub(crate) async fn uninterrupted(
-    pool: &SqlitePool,
-    agent: &str,
-    before: &Option<Controls>,
-) -> bool {
-    let Some(before) = before else { return true };
-    if before.stopped {
-        return false;
-    }
-    let Ok(mut tx) = pool.begin().await else {
-        return false;
-    };
-    if !matches!(controls(&mut tx, agent).await, Ok(Some(now)) if &now == before) {
-        return false;
-    }
-    // A direct stop applies even before background processing starts.
-    use futures::TryStreamExt;
-    let mut messages = sqlx::query_scalar::<_, String>(
-        "SELECT CASE WHEN m.msg_type='callback_response' THEN c.response_payload ELSE m.payload END
-         FROM authorization_inputs i JOIN authorization_inputs later ON later.user_id=i.user_id
-         AND later.conversation=i.conversation AND later.seq>=i.seq
-         JOIN messages m ON m.id=later.message LEFT JOIN callbacks c ON c.id=m.callback_id
-         WHERE i.seq=?",
-    )
-    .bind(before.origin)
-    .fetch(&mut *tx);
-    loop {
-        match messages.try_next().await {
-            Ok(Some(text)) if !stop(&text) => continue,
-            Ok(None) => return true,
-            _ => return false,
-        }
-    }
-}
-
 pub(crate) async fn snapshot(pool: &SqlitePool, agent: &str) -> Option<Snapshot> {
     let mut tx = pool.begin().await.ok()?;
     let (user, conversation, task) = sqlx::query_as::<_, (String, String, Option<String>)>(
@@ -593,7 +559,11 @@ mod tests {
         let request = send(&pool, human.clone(), &root).await;
         bind(&pool, &root, &[&request]).await.unwrap();
         let delegated = send(&pool, MessageSender::Agent(root.clone()), &child).await;
-        assert!(bind(&pool, &child, &[&delegated]).await.unwrap().is_empty());
+        assert!(bind(&pool, &child, &[&delegated])
+            .await
+            .unwrap()
+            .0
+            .is_empty());
         assert!(snapshot(&pool, &child).await.is_none());
         let first = accept(&pool, &root, true).await;
         let old = snapshot(&pool, &child).await;
@@ -656,13 +626,10 @@ mod tests {
         let mixed = snapshot(&pool, &root).await.unwrap();
         assert!(mixed.global.grants.is_empty() && mixed.active.grants.is_empty());
         assert_eq!(mixed.active.restrictions, active.restrictions);
-        assert!(checkpoint(&pool, &root).await.unwrap().is_some());
         let delegated = send(&pool, MessageSender::Agent(root.clone()), &child).await;
         bind(&pool, &child, &[&delegated]).await.unwrap();
         assert_eq!(snapshot(&pool, &child).await.unwrap(), mixed);
-        let before = checkpoint(&pool, &child).await.unwrap();
         accept(&pool, &root, true).await;
-        assert!(uninterrupted(&pool, &child, &before).await);
         assert!(snapshot(&pool, &child)
             .await
             .unwrap()
@@ -821,17 +788,22 @@ mod tests {
             store::view(&pool, "u", Some(&root)).await.unwrap().active,
             active.active
         );
-        store::retire_conversation(&pool, &root).await.unwrap();
+        store::retire_conversation(&pool, &root, &Default::default())
+            .await
+            .unwrap();
         assert!(snapshot(&pool, &child).await.is_none());
     }
 
     #[tokio::test]
     async fn mixed_users_cannot_share_a_turn_or_authority() {
-        let (pool, agent, _) = setup().await;
+        let (pool, agent, helper) = setup().await;
         let a = send(&pool, MessageSender::User("a".into()), &agent).await;
         let b = send(&pool, MessageSender::User("b".into()), &agent).await;
         let users = bind(&pool, &agent, &[&a, &b]).await.unwrap();
-        assert_eq!(users.len(), 2);
+        assert_eq!(users.0.len(), 2);
+        let job = send(&pool, MessageSender::Agent(agent.clone()), &helper).await;
+        bind(&pool, &helper, &[&job]).await.unwrap();
+        assert!(snapshot(&pool, &helper).await.is_none());
         assert!(snapshot(&pool, &agent).await.is_none());
         finish(&pool, &agent).await.unwrap();
         assert_eq!(snapshot(&pool, &agent).await, None);
@@ -938,60 +910,160 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn operator_stop_interrupts_delegates_even_before_first_scout_commit() {
-        let (pool, root, helper) = setup().await;
-        let message = send(&pool, MessageSender::User("u".into()), &root).await;
-        bind(&pool, &root, &[&message]).await.unwrap();
-        let job = send(&pool, MessageSender::Agent(root.clone()), &helper).await;
-        bind(&pool, &helper, &[&job]).await.unwrap();
-        let before = checkpoint(&pool, &helper).await.unwrap();
-        assert!(uninterrupted(&pool, &helper, &before).await);
-        store::retire_conversation(&pool, &root).await.unwrap();
-        assert!(!uninterrupted(&pool, &helper, &before).await);
-        let fresh = checkpoint(&pool, &helper).await.unwrap();
-        assert!(!uninterrupted(&pool, &helper, &fresh).await);
+    async fn direct_stops_interrupt_delegates_and_exclude_only_stopped_deliveries() {
+        use crate::interrupt::InterruptCause;
+        for text in [None, Some("STOP!"), Some("please pause"), Some("Wait.")] {
+            let (pool, root, helper) = setup().await;
+            let human = MessageSender::User("u".into());
+            let request = send(&pool, human.clone(), &root).await;
+            bind(&pool, &root, &[&request]).await.unwrap();
+            let job = send(&pool, MessageSender::Agent(root.clone()), &helper).await;
+            bind(&pool, &helper, &[&job]).await.unwrap();
+            let interrupts: crate::InterruptMap = Default::default();
+            let (tx, rx) = tokio::sync::watch::channel(None);
+            interrupts.lock().unwrap().insert(helper.clone(), tx.into());
+            if let Some(text) = text {
+                let (stop, _) = db::publish_user_message(
+                    &pool,
+                    None,
+                    Urgency::Normal,
+                    &human,
+                    &root,
+                    text,
+                    None,
+                    &interrupts,
+                )
+                .await
+                .unwrap();
+                assert_eq!(bind(&pool, &root, &[&stop.id]).await.unwrap().1, [stop.id]);
+            } else {
+                store::retire_conversation(&pool, &root, &interrupts)
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(*rx.borrow(), Some(InterruptCause::OperatorStop));
+            let fresh = send(&pool, human, &helper).await;
+            assert_eq!(
+                bind(&pool, &helper, &[&job, &fresh]).await.unwrap().1,
+                [job]
+            );
+        }
     }
 
     #[tokio::test]
-    async fn stop_expires_delegations_without_a_model_or_a_dispatch() {
+    async fn stopped_requests_settle_once_without_disturbing_other_obligations() {
         let (pool, root, helper) = setup().await;
-        let message = send(&pool, MessageSender::User("u".into()), &root).await;
-        bind(&pool, &root, &[&message]).await.unwrap();
-        let old = accept(&pool, &root, false).await;
-        let job = send(&pool, MessageSender::Agent(root.clone()), &helper).await;
-        bind(&pool, &helper, &[&job]).await.unwrap();
-        let old_view = checkpoint(&pool, &helper).await.unwrap();
-
-        for text in ["STOP!", "please pause", "Wait."] {
-            let stop = db::create_message(
+        let asker = MessageSender::Agent(root.clone());
+        let ask = || {
+            db::create_callback_request_message(
                 &pool,
-                &MessageSender::User("u".into()),
-                &root,
-                MessageType::Standard,
-                Urgency::Priority,
+                &asker,
+                &helper,
+                60,
                 None,
-                text,
+                Urgency::Normal,
+                "work",
                 None,
+            )
+        };
+        let unrelated = ask().await.unwrap().0.id;
+        let request = send(&pool, MessageSender::User("u".into()), &root).await;
+        bind(&pool, &root, &[&request]).await.unwrap();
+        let pending = ask().await.unwrap().0.id;
+        let racing = ask().await.unwrap().0.id;
+        let completed = ask().await.unwrap().0.id;
+        assert!(db::fulfill_callback(&pool, &completed).await.unwrap());
+        for id in [&pending, &unrelated] {
+            db::create_message(
+                &pool,
+                &MessageSender::System,
+                &helper,
+                MessageType::System,
+                Urgency::Normal,
+                None,
+                "reminder",
+                Some(id),
                 None,
             )
             .await
             .unwrap();
-            assert!(!uninterrupted(&pool, &helper, &old_view).await);
-            bind(&pool, &root, &[&stop.id]).await.unwrap();
-            let direct = checkpoint(&pool, &root).await.unwrap();
-            assert!(!uninterrupted(&pool, &root, &direct).await);
-            drain(&pool, "u", i64::MAX, true, &JudgeSource::default())
-                .await
-                .unwrap();
-            let fresh = checkpoint(&pool, &root).await.unwrap();
-            assert!(!uninterrupted(&pool, &root, &fresh).await);
-            assert!(snapshot(&pool, &helper).await.is_none());
-            let view = store::view(&pool, "u", Some(&root)).await.unwrap();
-            assert!(!view.blocked && !view.pending);
-            assert!(store::snapshot(&mut pool.acquire().await.unwrap(), &old)
-                .await
-                .is_err());
         }
+        let map = Default::default();
+        let (stop, answer) = tokio::join!(
+            store::retire_conversation(&pool, &root, &map),
+            db::fulfill_callback(&pool, &racing)
+        );
+        let stopped = stop.unwrap();
+        assert!(stopped.contains(&(pending.clone(), helper.clone())));
+        assert!(!db::fulfill_callback(&pool, &pending).await.unwrap());
+        use db::CallbackStatus::*;
+        for (id, status) in [
+            (&unrelated, Pending),
+            (&pending, Failed),
+            (&completed, Fulfilled),
+            (&racing, if answer.unwrap() { Fulfilled } else { Failed }),
+        ] {
+            assert_eq!(
+                db::get_callback(&pool, id).await.unwrap().unwrap().status,
+                status
+            );
+        }
+        assert_eq!(
+            sqlx::query_scalar::<_, String>(
+                "SELECT callback_id FROM messages WHERE msg_type='system'"
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap(),
+            [unrelated]
+        );
+    }
+
+    #[tokio::test]
+    async fn only_manual_revocation_interrupts_the_affected_turns() {
+        use crate::authorization::{Context, Edit};
+        let (pool, root, helper) = setup().await;
+        let human = MessageSender::User("u".into());
+        let request = send(&pool, human.clone(), &root).await;
+        bind(&pool, &root, &[&request]).await.unwrap();
+        accept(&pool, &root, false).await;
+        let other = send(&pool, human, &helper).await;
+        bind(&pool, &helper, &[&other]).await.unwrap();
+        accept(&pool, &helper, false).await;
+        let interrupts: crate::InterruptMap = Default::default();
+        let listen = |id: &str| {
+            let (tx, rx) = tokio::sync::watch::channel(None);
+            interrupts.lock().unwrap().insert(id.into(), tx.into());
+            rx
+        };
+        let (root_rx, other_rx) = (listen(&root), listen(&helper));
+        for grants in [vec!["Publish the report".into()], vec![]] {
+            let revision = store::view(&pool, "u", Some(&root)).await.unwrap().revision;
+            assert!(root_rx.borrow().is_none());
+            store::edit_settings(
+                &pool,
+                "u",
+                Edit {
+                    owner: "u".into(),
+                    conversation: Some(root.clone()),
+                    revision,
+                    global: None,
+                    active: Some(Context {
+                        grants,
+                        ..Default::default()
+                    }),
+                    prefilter: None,
+                },
+                &interrupts,
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(
+            *root_rx.borrow(),
+            Some(crate::interrupt::InterruptCause::OperatorStop)
+        );
+        assert!(other_rx.borrow().is_none());
     }
 
     #[tokio::test]

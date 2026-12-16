@@ -126,3 +126,67 @@ async fn stopping_a_conversation_retires_its_grants_without_widening_permission(
     assert_eq!(after["global"], global);
     assert_ne!(after["revision"], saved["revision"]);
 }
+
+#[tokio::test]
+async fn stop_reaps_idle_delegated_fork_without_waking_its_asker() {
+    use saturn::db::{self, AgentStatus, MessageSender, MessageType, Urgency};
+    let (app, pool) = test_app().await;
+    let cookie = make_test_cookie(&app, "operator").await.unwrap();
+    let root = create_test_agent(&pool, "root", None).await.id;
+    let target = create_test_agent(&pool, "target", None).await;
+    let input = db::create_message(
+        &pool,
+        &MessageSender::User("operator".into()),
+        &root,
+        MessageType::Standard,
+        Urgency::Normal,
+        None,
+        "investigate",
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO authorization_turns(agent,origin) VALUES (?,?)")
+        .bind(&root)
+        .bind(&input.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let ask = db::create_initial_ask(
+        &pool,
+        &target,
+        &MessageSender::Agent(root.clone()),
+        "investigate",
+        &[],
+        60,
+        None,
+    )
+    .await
+    .unwrap();
+    db::mark_messages_processed(&pool, &[input.id, ask.message.unwrap().id])
+        .await
+        .unwrap();
+    let response = app
+        .oneshot(json_req(
+            Method::POST,
+            &format!("/api/v1/agents/{root}/stop"),
+            &cookie,
+            &json!({}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        db::get_agent(&pool, &ask.fork.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        AgentStatus::Terminated
+    );
+    assert!(db::get_agent_inbox(&pool, &root, false)
+        .await
+        .unwrap()
+        .is_empty());
+}

@@ -666,7 +666,7 @@ pub struct CallbackInboxDelivery<'a> {
 #[derive(Debug)]
 pub enum CallbackAnswerPublication {
     Direct,
-    Inbox(Message),
+    Inbox(Box<Message>, StoppedRequests),
     RecipientGone,
 }
 
@@ -756,21 +756,31 @@ async fn publish_callback_answer_in_transaction(
                 delivery.recipient,
                 crate::interrupt::InterruptCause::PriorityMessage,
             );
-            CallbackAnswerPublication::Inbox(
-                messages::insert_message(
-                    conn,
-                    reserved_id.unwrap_or_else(new_id),
-                    delivery.sender,
-                    delivery.recipient,
-                    MessageType::CallbackResponse,
-                    Urgency::Normal,
-                    delivery.workstream,
-                    delivery.payload,
-                    Some(callback_id),
-                    delivery.attachments,
-                )
-                .await?,
+            let message = messages::insert_message(
+                &mut *conn,
+                reserved_id.unwrap_or_else(new_id),
+                delivery.sender,
+                delivery.recipient,
+                MessageType::CallbackResponse,
+                Urgency::Normal,
+                delivery.workstream,
+                delivery.payload,
+                Some(callback_id),
+                delivery.attachments,
             )
+            .await?;
+            let stopped = if matches!(delivery.sender, MessageSender::User(_)) {
+                crate::authorization::lineage::stop_on_input(
+                    conn,
+                    interrupt_map,
+                    &message.id,
+                    answer,
+                )
+                .await?
+            } else {
+                Vec::new()
+            };
+            CallbackAnswerPublication::Inbox(Box::new(message), stopped)
         } else {
             CallbackAnswerPublication::RecipientGone
         }
@@ -825,6 +835,29 @@ async fn mark_callback_failed(
         retract_callback_reminder(executor, id).await?;
     }
     Ok(failed)
+}
+
+/// (callback id, responder) for post-commit failure events and fork teardown.
+pub type StoppedRequests = Vec<(String, String)>;
+
+// Stop owns the writer transaction. Settle only agent asks from this lineage;
+// blocking waiters observe the terminal row. An inbox cascade would start a
+// new turn for the stopped asker.
+pub(crate) async fn stop_delegated_requests(
+    conn: &mut sqlx::SqliteConnection,
+    user: Option<&str>,
+    conversation: &str,
+) -> sqlx::Result<StoppedRequests> {
+    let ids: StoppedRequests = sqlx::query_as(
+        "SELECT c.id,c.to_agent FROM callbacks c JOIN authorization_callbacks a ON a.callback=c.id
+         JOIN authorization_inputs i ON i.message=CASE WHEN a.origin LIKE 'limits:%' THEN substr(a.origin,8) ELSE a.origin END
+         WHERE c.status='pending' AND c.to_agent IS NOT NULL
+         AND i.conversation=?1 AND (?2 IS NULL OR i.user_id=?2)",
+    ).bind(conversation).bind(user).fetch_all(&mut *conn).await?;
+    for (id, _) in &ids {
+        mark_callback_failed(conn, id, ObligationFailReason::Stopped.as_str()).await?;
+    }
+    Ok(ids)
 }
 
 pub async fn fail_callback(pool: &SqlitePool, id: &str, reason: &str) -> Result<bool, sqlx::Error> {
@@ -1756,7 +1789,8 @@ mod tests {
             .await
             .is_err());
             release.send(()).unwrap();
-            let CallbackAnswerPublication::Inbox(message) = worker.await.unwrap().unwrap().unwrap()
+            let CallbackAnswerPublication::Inbox(message, _) =
+                worker.await.unwrap().unwrap().unwrap()
             else {
                 panic!("expected inbox publication");
             };

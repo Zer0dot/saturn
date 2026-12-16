@@ -181,37 +181,45 @@ pub(super) async fn check_reserved_insert(
     Ok(())
 }
 
-pub(crate) async fn create_reserved_priority_message(
+pub(crate) async fn publish_user_message(
     pool: &SqlitePool,
-    message_id: String,
+    reserved_id: Option<String>,
+    urgency: Urgency,
     sender: &MessageSender,
     recipient: &str,
     payload: &str,
     attachments: Option<&[String]>,
     interrupt_map: &crate::InterruptMap,
-) -> Result<Message, ReservedMessageError> {
+) -> Result<(Message, crate::db::StoppedRequests), ReservedMessageError> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    check_reserved_insert(&mut tx, recipient, &message_id).await?;
-    crate::interrupt::signal(
-        interrupt_map,
-        recipient,
-        crate::interrupt::InterruptCause::PriorityMessage,
-    );
+    if let Some(id) = &reserved_id {
+        check_reserved_insert(&mut tx, recipient, id).await?;
+    }
+    if urgency.is_priority() {
+        crate::interrupt::signal(
+            interrupt_map,
+            recipient,
+            crate::interrupt::InterruptCause::PriorityMessage,
+        );
+    }
     let message = insert_message(
         &mut *tx,
-        message_id,
+        reserved_id.unwrap_or_else(new_id),
         sender,
         recipient,
         MessageType::Standard,
-        Urgency::Priority,
+        urgency,
         None,
         payload,
         None,
         attachments,
     )
     .await?;
+    let stopped =
+        crate::authorization::lineage::stop_on_input(&mut tx, interrupt_map, &message.id, payload)
+            .await?;
     tx.commit().await?;
-    Ok(message)
+    Ok((message, stopped))
 }
 
 /// Like `create_message`, but inserts only while the recipient exists and is

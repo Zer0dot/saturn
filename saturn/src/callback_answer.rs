@@ -204,7 +204,7 @@ pub async fn answer_callback(
             );
             let delivered = match published {
                 db::CallbackAnswerPublication::Direct => Delivered::SyncSkill,
-                db::CallbackAnswerPublication::Inbox(message) => {
+                db::CallbackAnswerPublication::Inbox(message, _) => {
                     events::emit_message_sent(ctx.events, &message);
                     Delivered::Inbox {
                         message_id: message.id,

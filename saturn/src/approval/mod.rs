@@ -585,9 +585,6 @@ impl Authority {
     }
 }
 
-pub(crate) const CONTROLS_UNAVAILABLE: &str = "cannot verify user stop or authorization edits";
-pub(crate) const AUTHORIZATION_CHANGED: &str = "user stopped the task or changed its authorization";
-
 /// The dirs Saturn set for the judged agent and Saturn's own ports, so the
 /// judge can match absolute paths and listeners.
 fn saturn_dirs(ctx: &ApprovalCtx<'_>) -> Vec<(&'static str, String)> {
@@ -1415,10 +1412,6 @@ pub async fn launch_drift(launch: &Launch<'_>) -> Result<Option<PathBuf>, String
             "its command is blocked by auto mode rules ({reason})"
         ));
     }
-    // The owner turn is a stop barrier, not provenance for this command.
-    let barrier = lineage::checkpoint(launch.pool, launch.owner)
-        .await
-        .map_err(|_| CONTROLS_UNAVAILABLE)?;
     for attempt in 0..=REJUDGES {
         let scope = scope_of(launch.kind, launch.key, launch.launcher, &roots, &stored);
         if launch.kind == LaunchKind::Mcp && scope.launcher.is_none() {
@@ -1433,9 +1426,6 @@ pub async fn launch_drift(launch: &Launch<'_>) -> Result<Option<PathBuf>, String
         if changes.is_empty() && approved.launcher == now.launcher {
             if approved.absorb_fingerprints(&now) {
                 store_manifest(launch, &approved).await;
-            }
-            if !lineage::uninterrupted(launch.pool, launch.owner, &barrier).await {
-                return Err(AUTHORIZATION_CHANGED.into());
             }
             return Ok(approved.launcher.map(|l| PathBuf::from(l.path)));
         }
@@ -1458,9 +1448,6 @@ pub async fn launch_drift(launch: &Launch<'_>) -> Result<Option<PathBuf>, String
             return Err(format!(
                 "{what}, and re-judging the change blocked it ({reason})"
             ));
-        }
-        if !lineage::uninterrupted(launch.pool, launch.owner, &barrier).await {
-            return Err(AUTHORIZATION_CHANGED.into());
         }
         store_manifest(launch, &now).await;
         approved = now;
@@ -1821,9 +1808,7 @@ pub async fn prepare_communication_fixture(
 pub(crate) struct CallScope {
     pub file: Option<ApprovedTarget>,
     pub http: Option<EffectPin>,
-    pub controls: Option<lineage::Controls>,
     communication: bool,
-    guarded: bool,
     pub(crate) restriction_only: bool,
 }
 
@@ -1902,16 +1887,12 @@ async fn prepare_scoped(
             .is_some_and(crate::tools::http_integration::is_communication_sender),
         ..Default::default()
     };
-    scope.guarded = match verdict {
+    let needs_context = match verdict {
         rules::Verdict::Allow => !safe_without_authority(tool),
         rules::Verdict::Block(_) => false,
         rules::Verdict::Judge(_) => true,
     };
-    let authorization = if scope.guarded {
-        let Ok(controls) = lineage::checkpoint(ctx.pool, ctx.agent_id).await else {
-            return (Prepared::Settled(fail_closed(CONTROLS_UNAVAILABLE)), scope);
-        };
-        scope.controls = controls;
+    let authorization = if needs_context {
         lineage::snapshot(ctx.pool, ctx.agent_id).await
     } else {
         None
@@ -2062,9 +2043,6 @@ async fn decide_for_dispatch(
         decide_call(ctx, tool, args, dispatch).await
     };
     if decision == Decision::Allow {
-        if scope.guarded && !lineage::uninterrupted(ctx.pool, ctx.agent_id, &scope.controls).await {
-            return (fail_closed(AUTHORIZATION_CHANGED), scope);
-        }
         note_allowed(ctx, tool, args);
     }
     (decision, scope)
@@ -2082,13 +2060,6 @@ async fn decide_call(
         Prepared::Allow => return (Decision::Allow, scope),
         Prepared::Settled(decision) => settled(decision),
         Prepared::Judge(prompt) => judge(ctx, prompt).await,
-    };
-    let judgment = if judgment.decision == Decision::Allow
-        && !lineage::uninterrupted(ctx.pool, ctx.agent_id, &scope.controls).await
-    {
-        settled(fail_closed(AUTHORIZATION_CHANGED))
-    } else {
-        judgment
     };
     let summary = if scope.communication {
         "Communication message (content withheld)".into()
@@ -2173,11 +2144,6 @@ async fn decide_launcher(
             continue;
         }
         if allowed {
-            if !lineage::uninterrupted(ctx.pool, ctx.agent_id, &scope.controls).await {
-                let judgment = settled(fail_closed(AUTHORIZATION_CHANGED));
-                record(ctx, tool, &summary, &judgment, started).await;
-                return (judgment.decision, scope);
-            }
             store_pin(ctx.pool, ctx.agent_id, target, &snap).await;
         }
         let Some(judgment) = judgment else {

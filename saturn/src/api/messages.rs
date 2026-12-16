@@ -327,43 +327,28 @@ async fn post_message_impl(
         Some(body.attachments.as_slice())
     };
     let sender = MessageSender::User(user.id.clone());
-    let delivered = if let Some(message_id) = reservation_id {
-        db::create_reserved_priority_message(
-            &state.pool,
-            message_id,
-            &sender,
-            &id,
-            &body.payload,
-            atts,
-            &state.interrupt_map,
-        )
-        .await
-        .map_err(reservations::delivery_error)
-    } else {
-        // A published row could dispatch a turn before we signal it.
-        if urgency.is_priority() {
-            crate::interrupt::signal(
-                &state.interrupt_map,
-                &id,
-                crate::interrupt::InterruptCause::PriorityMessage,
-            );
-        }
-        db::create_message(
-            &state.pool,
-            &sender,
-            &id,
-            MessageType::Standard,
-            urgency,
-            None,
-            &body.payload,
-            None,
-            atts,
-        )
-        .await
-        .map_err(db_error)
-    };
+    let delivered = db::publish_user_message(
+        &state.pool,
+        reservation_id,
+        urgency,
+        &sender,
+        &id,
+        &body.payload,
+        atts,
+        &state.interrupt_map,
+    )
+    .await
+    .map_err(reservations::delivery_error);
     match delivered {
-        Ok(msg) => {
+        Ok((msg, stopped)) => {
+            crate::lifecycle::finish_stopped_requests(
+                &state.pool,
+                &state.events,
+                &state.config.workspace,
+                &state.interrupt_map,
+                stopped,
+            )
+            .await;
             tracing::info!(
                 target: "saturn::api",
                 agent_id = %id,
@@ -512,7 +497,15 @@ async fn handle_callback_response(
             .map_err(db_error)
         };
         return match published {
-            Ok(Some(db::CallbackAnswerPublication::Inbox(message))) => {
+            Ok(Some(db::CallbackAnswerPublication::Inbox(message, stopped))) => {
+                crate::lifecycle::finish_stopped_requests(
+                    &state.pool,
+                    &state.events,
+                    &state.config.workspace,
+                    &state.interrupt_map,
+                    stopped,
+                )
+                .await;
                 events::emit(
                     &state.events,
                     SystemEvent::CallbackFulfilled {

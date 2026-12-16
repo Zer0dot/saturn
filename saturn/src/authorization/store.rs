@@ -2,23 +2,67 @@ use super::{Changes, Context, Edit, History, Input, Scope, Snapshot, View};
 use sqlx::{SqliteConnection, SqlitePool};
 use uuid::Uuid;
 
+// Signal while the writer transaction excludes turn binding and teardown.
+pub(crate) async fn interrupt_turns(
+    conn: &mut SqliteConnection,
+    interrupts: &crate::InterruptMap,
+    user: Option<&str>,
+    conversation: Option<&str>,
+) -> sqlx::Result<()> {
+    let agents = sqlx::query_scalar::<_, String>(
+        "SELECT t.agent FROM authorization_turns t JOIN authorization_inputs i
+         ON i.message=CASE WHEN t.origin LIKE 'limits:%' THEN substr(t.origin,8) ELSE t.origin END
+         WHERE (?1 IS NULL OR i.user_id=?1) AND (?2 IS NULL OR i.conversation=?2)",
+    )
+    .bind(user)
+    .bind(conversation)
+    .fetch_all(conn)
+    .await?;
+    for agent in agents {
+        crate::interrupt::signal(
+            interrupts,
+            &agent,
+            crate::interrupt::InterruptCause::OperatorStop,
+        );
+    }
+    Ok(())
+}
+
+pub(crate) async fn stop(
+    conn: &mut SqliteConnection,
+    interrupts: &crate::InterruptMap,
+    user: Option<&str>,
+    conversation: &str,
+) -> sqlx::Result<crate::db::StoppedRequests> {
+    sqlx::query(
+        "DELETE FROM authorization_roots WHERE conversation_id=?1 AND (?2 IS NULL OR user_id=?2)",
+    )
+    .bind(conversation)
+    .bind(user)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "UPDATE authorization_inputs SET task='stopped'
+        WHERE conversation=?1 AND (?2 IS NULL OR user_id=?2) AND task!='stopped'",
+    )
+    .bind(conversation)
+    .bind(user)
+    .execute(&mut *conn)
+    .await?;
+    let stopped = crate::db::stop_delegated_requests(conn, user, conversation).await?;
+    interrupt_turns(conn, interrupts, user, Some(conversation)).await?;
+    Ok(stopped)
+}
+
 pub(crate) async fn retire_conversation(
     pool: &SqlitePool,
     agent_id: &str,
-) -> Result<(), sqlx::Error> {
+    interrupts: &crate::InterruptMap,
+) -> sqlx::Result<crate::db::StoppedRequests> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    sqlx::query("DELETE FROM authorization_roots WHERE conversation_id=?")
-        .bind(agent_id)
-        .execute(&mut *tx)
-        .await?;
-    // A delegate can start another call after the operator stopped its root.
-    sqlx::query(
-        "UPDATE authorization_inputs SET task='stopped' WHERE conversation=? AND task!='stopped'",
-    )
-    .bind(agent_id)
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await
+    let stopped = stop(&mut tx, interrupts, None, agent_id).await?;
+    tx.commit().await?;
+    Ok(stopped)
 }
 
 pub(crate) async fn off(
@@ -339,7 +383,25 @@ async fn save_active(
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) async fn edit(pool: &SqlitePool, user: &str, edit: Edit) -> Result<View, String> {
+    edit_settings(pool, user, edit, &Default::default()).await
+}
+
+fn revokes(old: &Context, new: &Context) -> bool {
+    old.grants.iter().any(|g| !new.grants.contains(g))
+        || new
+            .restrictions
+            .iter()
+            .any(|r| !old.restrictions.contains(r))
+}
+
+pub(crate) async fn edit_settings(
+    pool: &SqlitePool,
+    user: &str,
+    edit: Edit,
+    interrupts: &crate::InterruptMap,
+) -> Result<View, String> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(db_error)?;
     initialize(&mut tx, user).await?;
     let conversation = edit.conversation.as_deref();
@@ -360,6 +422,14 @@ pub(crate) async fn edit(pool: &SqlitePool, user: &str, edit: Edit) -> Result<Vi
     } else if pending(&mut tx, user).await? {
         return Err("stale".into());
     }
+    let global_revoke = edit
+        .global
+        .as_ref()
+        .is_some_and(|new| revokes(&state.global, new));
+    let task_revoke = edit
+        .active
+        .as_ref()
+        .is_some_and(|new| revokes(&state.active.unwrap_or_default(), new));
     if let Some(global) = edit.global {
         validate_edit(&global)?;
         record(&mut tx, user, None, "settings", "replace", &encode(&global)).await?;
@@ -389,6 +459,16 @@ pub(crate) async fn edit(pool: &SqlitePool, user: &str, edit: Edit) -> Result<Vi
     )
     .await?;
     let result = read_view(&mut tx, user, conversation).await?;
+    if global_revoke || task_revoke {
+        interrupt_turns(
+            &mut tx,
+            interrupts,
+            Some(user),
+            if global_revoke { None } else { conversation },
+        )
+        .await
+        .map_err(db_error)?;
+    }
     tx.commit().await.map_err(db_error)?;
     Ok(result)
 }

@@ -383,7 +383,7 @@ impl ExecutorContext {
                 .await;
         }
 
-        let batch = match accepted {
+        let mut batch = match accepted {
             Some(messages) => {
                 self.retry_read(&agent.id, retry, interrupt_rx, || {
                     self.setup_messages(agent, messages.clone())
@@ -404,7 +404,7 @@ impl ExecutorContext {
         .await?;
 
         let ids: Vec<_> = batch.iter().map(|item| item.message.id.as_str()).collect();
-        crate::authorization::lineage::start(
+        let stopped = crate::authorization::lineage::start(
             &self.pool,
             &agent.id,
             &ids,
@@ -413,6 +413,14 @@ impl ExecutorContext {
         )
         .await?;
 
+        if !stopped.is_empty() {
+            self.consume_messages(&agent.id, &stopped).await?;
+            batch.retain(|item| !stopped.contains(&item.message.id));
+            if batch.is_empty() {
+                let end = TurnEnd::Interrupted(crate::interrupt::InterruptCause::OperatorStop);
+                return self.settle_fork_ask(agent, &end).await;
+            }
+        }
         let (history, aggregate_projected) = self
             .load_provider_history(&agent.id, false, retry, interrupt_rx)
             .await?;
