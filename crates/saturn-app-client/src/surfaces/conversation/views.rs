@@ -884,7 +884,7 @@ pub fn Composer(
                 onscroll: move |_| super::commands::sync_scroll(&scroll_input),
                 // Wrapping can add a scrollbar without scrolling. Observe the content box,
                 // including changes from panel resizes that do not resize the window.
-                onresize: move |_| super::commands::sync_scroll(&resize_input),
+                onresize: move |_| super::sizing::resized(&resize_input),
                 "data-composer-owner": focus_owner,
                 readonly: locked,
                 aria_controls: show_menu.then(|| menu_id.clone()), aria_expanded: show_menu.to_string(), aria_activedescendant: active_option,

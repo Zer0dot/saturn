@@ -152,6 +152,15 @@ async function until(read, check, label) {
     const dock=page.locator('.work-dock');
     assert.equal(await page.locator('.work-map').count(),1,'only one map with the drawer open');
     const priority=page.locator('.cv-priority input');
+    await dock.getByRole('button',{name:'Collapse work map'}).press('Enter');
+    await input.fill('Tall draft\n'.repeat(40));
+    await until(()=>input.evaluate(el=>el.offsetHeight),h=>h>=350,'tall draft grows with dock collapsed');
+    await dock.getByRole('button',{name:'Expand work map'}).press('Space');
+    await mapNode('Atlas').waitFor();
+    await until(()=>input.evaluate(el=>{
+      const form=el.closest('.cv-composer');
+      return form.querySelector('.cv-composer-footer').getBoundingClientRect().bottom <= form.getBoundingClientRect().bottom;
+    }),Boolean,'expanded dock leaves room for the send controls');
     await input.fill('Check this before shipping');
     await priority.check();
     await input.evaluate(el=>el.setSelectionRange(6,10,'backward'));

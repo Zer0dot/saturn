@@ -50,6 +50,46 @@ async function scenario(browser, options) {
       await page.locator('.cv-transcript').evaluate(host => { host.scrollTop -= 300; });
       await page.getByRole('button', { name: /Jump to latest/ }).waitFor();
     }
+    if (options.draft) {
+      const input = page.locator('textarea.cv-composer-text');
+      const host = page.locator('.cv-transcript');
+      const settle = () => page.evaluate(() => new Promise(done =>
+        requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+      await input.fill('one');
+      await input.press('Shift+Enter');
+      await input.press('x');
+      await settle();
+      const before = await host.evaluate(node => node.scrollTop);
+      await input.evaluate(field => {
+        const port = document.querySelector('.cv-transcript');
+        new MutationObserver(records => {
+          for (const record of records) for (const node of record.addedNodes) {
+            if (node.matches?.('.cv-jump')) window.flashing = true;
+          }
+        }).observe(port.parentElement, { childList: true, subtree: true });
+        // WebKit briefly lays out one fewer line before restoring the empty line.
+        field.addEventListener('beforeinput', () => {
+          const previous = field.style.height;
+          field.style.height = '0px';
+          window.transientTop = port.scrollTop;
+          field.style.height = previous;
+        }, { once: true });
+      });
+      await input.press('Backspace');
+      await settle();
+      assert.equal(await page.evaluate(() => window.transientTop), before);
+      assert.equal(await host.evaluate(node => node.scrollTop), before);
+      assert.equal(await input.inputValue(), 'one\n');
+      assert.equal(await input.evaluate(node => node.selectionStart), 4);
+      await input.press('Backspace');
+      await settle();
+      assert.equal(await input.inputValue(), 'one');
+      assert.equal(await page.evaluate(() => !!window.flashing), false);
+      assert.ok(await host.evaluate(node => Math.abs(node.scrollHeight - node.clientHeight - node.scrollTop) <= 1));
+      assert.deepEqual(errors, []);
+      console.log(`${options.name}: PASS`);
+      return;
+    }
     if (options.priorityHandoff) {
       const host = page.locator('.cv-transcript');
       const answer = '## Results\n\n- a\n- b\n\n|A|B|\n|-|-|\n|1|2|\n\n```\na\n→\nb\n```\n\n'.repeat(4) + 'Complete.';
@@ -319,6 +359,7 @@ async function scenario(browser, options) {
   const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROMIUM_PATH });
   try {
     for (const options of [
+      { name: 'draft-backspace', draft: true },
       { name: 'priority-handoff', separate: true, priorityHandoff: true },
       { name: 'answer-reader', separate: true, handoff: 'reader' },
       { name: 'answer-following', separate: true, handoff: 'following' },

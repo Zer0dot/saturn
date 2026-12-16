@@ -312,7 +312,7 @@
 .saturn-ui .cv-command-menu[data-pointer-active=true] .cv-command:hover { background:#2a2823; }
 .saturn-ui .cv-command-footer { flex:none; background:#151617; font-size:9px; color:#756f65; padding:8px 10px 5px; }
 .saturn-ui .cv-command-empty { padding:15px 10px; color:#a49b8e; font-size:12px; }
-.saturn-ui .ui-conversation .cv-composer-input { position:relative; flex:0 1 auto; min-width:0; min-height:0; }
+.saturn-ui .ui-conversation .cv-composer-input { position:relative; flex:0 1 auto; min-width:0; min-height:var(--cv-input-height,0px); }
 .saturn-ui .ui-conversation .cv-command-mirror { position:absolute; z-index:0; inset:0; height:100%; min-height:0; max-height:none; width:calc(100% - var(--cv-scrollbar,0px)); margin:0; border:0; overflow:hidden; white-space:pre-wrap; overflow-wrap:break-word; pointer-events:none; }
 .saturn-ui .ui-conversation .cv-composer-input > textarea { position:relative; z-index:1; }
 /* The footer row overlaps the textarea's last line. Stack it above the raised
@@ -422,10 +422,24 @@
 .saturn-ui .work-dock ~ .cv-model-pick { flex: none; }
 .saturn-ui .work-dock ~ .cv-composer:has(> .cv-auto-size) { margin-top: 10px; }
 .saturn-ui .work-dock ~ .cv-composer:has(> .cv-request-tab) { margin-top: var(--cv-request-tab-clearance); }
+/* An expanding Work map must still be able to shrink the input. Reserve
+   the previous height in the same shrinkable track, not as a minimum. */
 .saturn-ui .work-dock ~ .cv-composer .cv-composer-input {
-    display: flex;
-    flex-direction: column;
+    display: grid;
+    max-height: min(360px, 45dvh);
+    grid-template: minmax(0, 1fr) / minmax(0, 1fr);
     min-height: var(--ui-composer-input-min-height);
+}
+.saturn-ui .work-dock ~ .cv-composer .cv-composer-input::before {
+    content: "";
+    grid-area: 1 / 1;
+    height: var(--cv-input-height, 0px);
+    max-height: 100%;
+}
+.saturn-ui .work-dock ~ .cv-composer .cv-composer-input > textarea {
+    grid-area: 1 / 1;
+    align-self: start;
+    max-height: min(360px, 45dvh, 100%);
 }
 @media (max-height: 700px) {
     .saturn-ui .ui-shell-main:has(.work-dock) { grid-template-rows: 65px minmax(0, 1fr) minmax(0, max-content) 8px; }

@@ -78,6 +78,27 @@ pub(super) fn use_sizing(
     sizing
 }
 
+// WebKit can briefly drop the trailing empty line during Backspace,
+// clamping the transcript before the textarea returns to its original size.
+// Hold only the wrapper at the last settled height; the textarea remains
+// free to shrink and reports real line removals before paint.
+pub(super) fn resized(input: &str) {
+    #[cfg(target_arch = "wasm32")]
+    if let Some(textarea) = element(input) {
+        use wasm_bindgen::JsCast;
+        if let Some(wrapper) = textarea
+            .parent_element()
+            .and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok())
+        {
+            let height = textarea.get_bounding_client_rect().height().ceil();
+            let _ = wrapper
+                .style()
+                .set_property("--cv-input-height", &format!("{height}px"));
+        }
+    }
+    super::commands::sync_scroll(input);
+}
+
 impl Sizing {
     pub fn start(&self, y: f64) {
         #[cfg(target_arch = "wasm32")]
