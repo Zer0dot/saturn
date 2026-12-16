@@ -638,6 +638,25 @@ async fn user_approval_in_chat_lets_a_classifier_retry_pass() {
     assert_eq!(send("The city is Oslo").await.0, StatusCode::CREATED);
     let (status, message) = send(APPROVAL).await;
     assert_eq!(status, StatusCode::CREATED);
+    let judges = saturn::executor::launch_judges(
+        ctx.client.clone(),
+        ctx.provider_keys.clone(),
+        ctx.models_overrides.clone(),
+        ctx.model_context.clone(),
+        ctx.discovered_models.clone(),
+        ctx.config.clone(),
+        Arc::new(std::sync::RwLock::new((*ctx.resolved_tiers).clone())),
+    );
+    let (tx, rx) = tokio::sync::broadcast::channel(1);
+    drop(tx);
+    saturn::executor::recover_authorization(state.pool.clone(), rx, true, judges).await;
+    let uri = format!("/api/v1/settings/authorization?conversation={}", agent.id);
+    crate::common::wait_until(
+        "committed approval",
+        crate::common::WAIT_DEADLINE,
+        || async { request(&app, &cookie, Method::GET, &uri, None).await.1["pending"] == false },
+    )
+    .await;
     let agent = db::get_agent(&state.pool, &agent.id)
         .await
         .unwrap()
@@ -652,7 +671,6 @@ async fn user_approval_in_chat_lets_a_classifier_retry_pass() {
         .filter(|req| scout_reply(&req.body_json().unwrap()).is_some())
         .count();
     assert_eq!(scout_calls, 2);
-    let uri = format!("/api/v1/settings/authorization?conversation={}", agent.id);
     let (status, context) = request(&app, &cookie, Method::GET, &uri, None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(context["active"]["grants"], json!([APPROVAL]));

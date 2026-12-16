@@ -1,6 +1,4 @@
 //! A delivery names its original human input, never the sender's latest task.
-//! Publish the pending barrier with the message. Only release it in the same
-//! transaction that applies (or invalidates) the resulting context.
 use super::{scout, store, Changes, Input, Scope, Snapshot};
 use crate::approval::{plain, JudgeSource};
 use crate::db;
@@ -9,7 +7,7 @@ use sqlx::{SqliteConnection, SqlitePool};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 use tokio::sync::broadcast;
-use tokio::time::{sleep, timeout, Duration};
+use tokio::time::{sleep, Duration};
 
 fn db_error(_: sqlx::Error) -> String {
     "authorization state unavailable".into()
@@ -40,7 +38,7 @@ fn schedule(pool: &SqlitePool, users: HashMap<String, i64>, native: bool, judges
     }
 }
 
-// An idle, filtered or interrupted recipient must not strand a user's barrier.
+// An idle, filtered or interrupted recipient must not strand unprocessed input.
 pub async fn recover_authorization(
     pool: SqlitePool,
     mut events: broadcast::Receiver<SystemEvent>,
@@ -98,11 +96,12 @@ async fn bind(pool: &SqlitePool, agent: &str, ids: &[&str]) -> sqlx::Result<Hash
     let mut origins = BTreeSet::new();
     let mut users: HashMap<String, i64> = HashMap::new();
     let mut latest = None;
+    let mut limits_only = false;
     for id in ids {
         let row: Option<Binding> = sqlx::query_as(
-            "SELECT i.message,i.user_id,i.conversation,i.seq,i.task FROM messages m
+            "SELECT coalesce(l.origin,i.message) AS message,i.user_id,i.conversation,i.seq,i.task FROM messages m
              LEFT JOIN authorization_links l ON l.message=m.id
-             JOIN authorization_inputs i ON i.message=COALESCE(l.origin,m.id)
+             JOIN authorization_inputs i ON i.message=CASE WHEN l.origin LIKE 'limits:%' THEN substr(l.origin,8) ELSE COALESCE(l.origin,m.id) END
              WHERE m.id=? AND m.to_agent=?",
         )
         .bind(id)
@@ -117,6 +116,8 @@ async fn bind(pool: &SqlitePool, agent: &str, ids: &[&str]) -> sqlx::Result<Hash
             task,
         }) = row
         {
+            limits_only |= origin.starts_with("limits:");
+            let origin = origin.trim_start_matches("limits:").to_owned();
             if origin == *id && task.is_none() {
                 users
                     .entry(user.clone())
@@ -140,8 +141,18 @@ async fn bind(pool: &SqlitePool, agent: &str, ids: &[&str]) -> sqlx::Result<Hash
             }
         }
     }
-    let origin = if origins.len() > 1 {
+    // A mixed task may share limits but its grants cannot be attributed.
+    // Keep this distinction through delegation; message IDs are UUIDs.
+    let same_conversation = origins.iter().all(|origin| {
+        matches!(
+            (origin, origins.first()),
+            (Some((u,c,..)),Some(Some((user,conversation,..)))) if u==user && c==conversation
+        )
+    });
+    let origin = if origins.len() > 1 && !same_conversation {
         Some(String::new())
+    } else if limits_only || origins.len() > 1 {
+        latest.map(|(_, id)| format!("limits:{id}"))
     } else {
         latest.map(|(_, id)| id)
     };
@@ -436,55 +447,89 @@ async fn settle(conn: &mut SqliteConnection, rows: &[Pending], task: &str) -> Re
     Ok(())
 }
 
-enum State {
-    Pending,
-    Ready(Option<Snapshot>),
+// Only direct human controls may invalidate an in-flight decision.
+#[derive(Debug, PartialEq, Eq, sqlx::FromRow)]
+pub(crate) struct Controls {
+    origin: i64,
+    edit: i64,
+    stopped: bool,
 }
-type TurnRow = (Option<String>, Option<String>, Option<String>, bool);
 
-async fn read(pool: &SqlitePool, agent: &str) -> Result<State, String> {
-    let mut tx = pool.begin().await.map_err(db_error)?;
-    let row: Option<TurnRow> = sqlx::query_as(
-        "SELECT i.user_id,i.conversation,i.task,EXISTS(SELECT 1 FROM authorization_inputs p
-         WHERE p.user_id=i.user_id AND p.task IS NULL) FROM authorization_turns t
-         LEFT JOIN authorization_inputs i ON i.message=t.origin WHERE t.agent=?",
+async fn controls(conn: &mut SqliteConnection, agent: &str) -> sqlx::Result<Option<Controls>> {
+    sqlx::query_as(
+        "SELECT i.seq AS origin, (i.task IS 'stopped' OR EXISTS(
+         SELECT 1 FROM agents WHERE id=i.conversation AND status='terminated')) AS stopped, coalesce((SELECT max(h.id) FROM authorization_history h
+         WHERE h.user_id=i.user_id AND (h.conversation_id IS NULL OR h.conversation_id=i.conversation)
+         AND h.source IN ('settings','stop')),0) AS edit
+         FROM authorization_turns t JOIN authorization_inputs i ON i.message=CASE
+         WHEN t.origin LIKE 'limits:%' THEN substr(t.origin,8) ELSE t.origin END WHERE t.agent=?",
+    )
+    .bind(agent)
+    .fetch_optional(conn)
+    .await
+}
+
+pub(crate) async fn checkpoint(pool: &SqlitePool, agent: &str) -> sqlx::Result<Option<Controls>> {
+    let mut conn = pool.acquire().await?;
+    controls(&mut conn, agent).await
+}
+
+pub(crate) async fn uninterrupted(
+    pool: &SqlitePool,
+    agent: &str,
+    before: &Option<Controls>,
+) -> bool {
+    let Some(before) = before else { return true };
+    if before.stopped {
+        return false;
+    }
+    let Ok(mut tx) = pool.begin().await else {
+        return false;
+    };
+    if !matches!(controls(&mut tx, agent).await, Ok(Some(now)) if &now == before) {
+        return false;
+    }
+    // A direct stop applies even before background processing starts.
+    use futures::TryStreamExt;
+    let mut messages = sqlx::query_scalar::<_, String>(
+        "SELECT CASE WHEN m.msg_type='callback_response' THEN c.response_payload ELSE m.payload END
+         FROM authorization_inputs i JOIN authorization_inputs later ON later.user_id=i.user_id
+         AND later.conversation=i.conversation AND later.seq>=i.seq
+         JOIN messages m ON m.id=later.message LEFT JOIN callbacks c ON c.id=m.callback_id
+         WHERE i.seq=?",
+    )
+    .bind(before.origin)
+    .fetch(&mut *tx);
+    loop {
+        match messages.try_next().await {
+            Ok(Some(text)) if !stop(&text) => continue,
+            Ok(None) => return true,
+            _ => return false,
+        }
+    }
+}
+
+pub(crate) async fn snapshot(pool: &SqlitePool, agent: &str) -> Option<Snapshot> {
+    let mut tx = pool.begin().await.ok()?;
+    let (user, conversation, task) = sqlx::query_as::<_, (String, String, Option<String>)>(
+        "SELECT i.user_id,i.conversation,CASE WHEN t.origin LIKE 'limits:%' THEN 'mixed' ELSE i.task END
+         FROM authorization_turns t
+         JOIN authorization_inputs i ON i.message=CASE
+         WHEN t.origin LIKE 'limits:%' THEN substr(t.origin,8) ELSE t.origin END WHERE t.agent=?",
     )
     .bind(agent)
     .fetch_optional(&mut *tx)
     .await
-    .map_err(db_error)?;
-    let state = match row {
-        None => State::Ready(None),
-        Some((_, _, _, true)) => State::Pending,
-        Some((Some(user), Some(conversation), Some(task), false)) if !task.is_empty() => {
-            let scope = Scope {
-                user,
-                conversation,
-                task,
-            };
-            State::Ready(Some(store::snapshot(&mut tx, &scope).await?))
-        }
-        _ => return Err("ambiguous or expired authorization scope".into()),
-    };
-    tx.commit().await.map_err(db_error)?;
-    Ok(state)
-}
-
-pub(crate) async fn snapshot(pool: &SqlitePool, agent: &str) -> Result<Option<Snapshot>, String> {
-    timeout(Duration::from_secs(25), async {
-        loop {
-            match read(pool, agent).await? {
-                State::Ready(value) => return Ok(value),
-                State::Pending => sleep(Duration::from_millis(100)).await,
-            }
-        }
-    })
+    .ok()??;
+    store::evidence(
+        &mut tx,
+        Scope {
+            user,
+            conversation,
+            task: task.unwrap_or_default(),
+        },
+    )
     .await
-    .map_err(|_| "authorization update pending".to_string())?
-}
-
-pub(crate) async fn current(pool: &SqlitePool, agent: &str, snapshot: &Option<Snapshot>) -> bool {
-    matches!(read(pool,agent).await,Ok(State::Ready(now)) if &now==snapshot)
 }
 
 #[cfg(test)]
@@ -549,25 +594,81 @@ mod tests {
         bind(&pool, &root, &[&request]).await.unwrap();
         let delegated = send(&pool, MessageSender::Agent(root.clone()), &child).await;
         assert!(bind(&pool, &child, &[&delegated]).await.unwrap().is_empty());
-        assert!(matches!(read(&pool, &child).await.unwrap(), State::Pending));
+        assert!(snapshot(&pool, &child).await.is_none());
         let first = accept(&pool, &root, true).await;
-        let old = snapshot(&pool, &child).await.unwrap();
+        let old = snapshot(&pool, &child).await;
         assert_eq!(old.as_ref().unwrap().scope, first);
         let next = send(&pool, human, &root).await;
-        assert!(!current(&pool, &child, &old).await);
+        assert_eq!(snapshot(&pool, &child).await, old);
         bind(&pool, &root, &[&next]).await.unwrap();
         let second = accept(&pool, &root, true).await;
         assert_ne!(first, second);
-        assert!(snapshot(&pool, &child).await.is_err());
+        assert!(snapshot(&pool, &child).await.is_none());
         let automated = send(&pool, MessageSender::System, &child).await;
         bind(&pool, &child, &[&automated]).await.unwrap();
-        assert_eq!(snapshot(&pool, &child).await.unwrap(), None);
+        assert_eq!(snapshot(&pool, &child).await, None);
         let replacement = send(&pool, MessageSender::Agent(root.clone()), &child).await;
         bind(&pool, &child, &[&replacement]).await.unwrap();
-        assert_eq!(
-            snapshot(&pool, &child).await.unwrap().unwrap().scope,
-            second
-        );
+        assert_eq!(snapshot(&pool, &child).await.unwrap().scope, second);
+    }
+
+    #[tokio::test]
+    async fn pending_turn_uses_standing_grants_and_limits_but_not_previous_task_grants() {
+        use crate::authorization::{Context, Edit};
+        let (pool, root, child) = setup().await;
+        let human = MessageSender::User("u".into());
+        let first = send(&pool, human.clone(), &root).await;
+        bind(&pool, &root, &[&first]).await.unwrap();
+        accept(&pool, &root, false).await;
+        let prior = store::view(&pool, "u", Some(&root)).await.unwrap();
+        let global = Context {
+            grants: vec!["inspect".into()],
+            ..Default::default()
+        };
+        let active = Context {
+            grants: vec!["publish".into()],
+            restrictions: vec!["no deletes".into()],
+        };
+        store::edit(
+            &pool,
+            "u",
+            Edit {
+                owner: "u".into(),
+                conversation: Some(root.clone()),
+                revision: prior.revision,
+                global: Some(global.clone()),
+                active: Some(active.clone()),
+                prefilter: None,
+            },
+        )
+        .await
+        .unwrap();
+        let job = send(&pool, MessageSender::Agent(root.clone()), &child).await;
+        bind(&pool, &child, &[&job]).await.unwrap();
+        let next = send(&pool, human, &root).await;
+        bind(&pool, &root, &[&next]).await.unwrap();
+        assert_eq!(snapshot(&pool, &child).await.unwrap().active, active);
+        let pending = snapshot(&pool, &root).await.unwrap();
+        assert_eq!(pending.global, global);
+        assert!(pending.active.grants.is_empty());
+        assert_eq!(pending.active.restrictions, active.restrictions);
+        bind(&pool, &root, &[&first, &next]).await.unwrap();
+        let mixed = snapshot(&pool, &root).await.unwrap();
+        assert!(mixed.global.grants.is_empty() && mixed.active.grants.is_empty());
+        assert_eq!(mixed.active.restrictions, active.restrictions);
+        assert!(checkpoint(&pool, &root).await.unwrap().is_some());
+        let delegated = send(&pool, MessageSender::Agent(root.clone()), &child).await;
+        bind(&pool, &child, &[&delegated]).await.unwrap();
+        assert_eq!(snapshot(&pool, &child).await.unwrap(), mixed);
+        let before = checkpoint(&pool, &child).await.unwrap();
+        accept(&pool, &root, true).await;
+        assert!(uninterrupted(&pool, &child, &before).await);
+        assert!(snapshot(&pool, &child)
+            .await
+            .unwrap()
+            .active
+            .grants
+            .is_empty());
     }
 
     #[tokio::test]
@@ -713,7 +814,7 @@ mod tests {
         drain(&pool, "u", i64::MAX, true, &judges).await.unwrap();
         let delegated = send(&pool, MessageSender::Agent(root.clone()), &child).await;
         bind(&pool, &child, &[&delegated]).await.unwrap();
-        let active = snapshot(&pool, &child).await.unwrap().unwrap();
+        let active = snapshot(&pool, &child).await.unwrap();
         assert_ne!(active.scope, previous);
         assert_eq!(active.active.grants.len(), 1);
         assert_eq!(
@@ -721,7 +822,7 @@ mod tests {
             active.active
         );
         store::retire_conversation(&pool, &root).await.unwrap();
-        assert!(snapshot(&pool, &child).await.is_err());
+        assert!(snapshot(&pool, &child).await.is_none());
     }
 
     #[tokio::test]
@@ -731,9 +832,9 @@ mod tests {
         let b = send(&pool, MessageSender::User("b".into()), &agent).await;
         let users = bind(&pool, &agent, &[&a, &b]).await.unwrap();
         assert_eq!(users.len(), 2);
-        assert!(snapshot(&pool, &agent).await.is_err());
+        assert!(snapshot(&pool, &agent).await.is_none());
         finish(&pool, &agent).await.unwrap();
-        assert_eq!(snapshot(&pool, &agent).await.unwrap(), None);
+        assert_eq!(snapshot(&pool, &agent).await, None);
     }
 
     #[tokio::test]
@@ -833,7 +934,22 @@ mod tests {
             .unwrap();
         let after = store::view(&pool, "u", None).await.unwrap();
         assert!(after.blocked && !after.pending && after.global.grants.is_empty());
-        assert!(snapshot(&pool, &root).await.is_err());
+        assert!(snapshot(&pool, &root).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn operator_stop_interrupts_delegates_even_before_first_scout_commit() {
+        let (pool, root, helper) = setup().await;
+        let message = send(&pool, MessageSender::User("u".into()), &root).await;
+        bind(&pool, &root, &[&message]).await.unwrap();
+        let job = send(&pool, MessageSender::Agent(root.clone()), &helper).await;
+        bind(&pool, &helper, &[&job]).await.unwrap();
+        let before = checkpoint(&pool, &helper).await.unwrap();
+        assert!(uninterrupted(&pool, &helper, &before).await);
+        store::retire_conversation(&pool, &root).await.unwrap();
+        assert!(!uninterrupted(&pool, &helper, &before).await);
+        let fresh = checkpoint(&pool, &helper).await.unwrap();
+        assert!(!uninterrupted(&pool, &helper, &fresh).await);
     }
 
     #[tokio::test]
@@ -844,14 +960,8 @@ mod tests {
         let old = accept(&pool, &root, false).await;
         let job = send(&pool, MessageSender::Agent(root.clone()), &helper).await;
         bind(&pool, &helper, &[&job]).await.unwrap();
-        let old_view = snapshot(&pool, &helper).await.unwrap();
-        let (tx, rx) = broadcast::channel(16);
-        let handle = tokio::spawn(recover_authorization(
-            pool.clone(),
-            rx,
-            true,
-            Arc::new(JudgeSource::default),
-        ));
+        let old_view = checkpoint(&pool, &helper).await.unwrap();
+
         for text in ["STOP!", "please pause", "Wait."] {
             let stop = db::create_message(
                 &pool,
@@ -866,17 +976,22 @@ mod tests {
             )
             .await
             .unwrap();
-            assert!(!current(&pool, &helper, &old_view).await);
-            crate::events::emit_message_sent(&tx, &stop);
-            assert!(snapshot(&pool, &helper).await.is_err());
+            assert!(!uninterrupted(&pool, &helper, &old_view).await);
+            bind(&pool, &root, &[&stop.id]).await.unwrap();
+            let direct = checkpoint(&pool, &root).await.unwrap();
+            assert!(!uninterrupted(&pool, &root, &direct).await);
+            drain(&pool, "u", i64::MAX, true, &JudgeSource::default())
+                .await
+                .unwrap();
+            let fresh = checkpoint(&pool, &root).await.unwrap();
+            assert!(!uninterrupted(&pool, &root, &fresh).await);
+            assert!(snapshot(&pool, &helper).await.is_none());
             let view = store::view(&pool, "u", Some(&root)).await.unwrap();
             assert!(!view.blocked && !view.pending);
             assert!(store::snapshot(&mut pool.acquire().await.unwrap(), &old)
                 .await
                 .is_err());
         }
-        drop(tx);
-        handle.await.unwrap();
     }
 
     #[tokio::test]
@@ -888,7 +1003,7 @@ mod tests {
         let message = send(&pool, MessageSender::User("u".into()), &root).await;
         bind(&pool, &root, &[&message]).await.unwrap();
         db::reset_stuck_executing_agents(&pool).await.unwrap();
-        assert_eq!(snapshot(&pool, &root).await.unwrap(), None);
+        assert_eq!(snapshot(&pool, &root).await, None);
         db::set_setting(&pool, crate::approval::MODE_KEY, "auto")
             .await
             .unwrap();
@@ -896,7 +1011,7 @@ mod tests {
         drop(tx);
         recover_authorization(pool.clone(), rx, true, Arc::new(JudgeSource::default)).await;
         bind(&pool, &root, &[&message]).await.unwrap();
-        assert!(snapshot(&pool, &root).await.is_err());
+        assert!(snapshot(&pool, &root).await.is_none());
         let view = store::view(&pool, "u", Some(&root)).await.unwrap();
         assert!(!view.pending && !view.blocked);
         assert!(view.active.grants.is_empty());

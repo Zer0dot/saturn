@@ -6,11 +6,19 @@ pub(crate) async fn retire_conversation(
     pool: &SqlitePool,
     agent_id: &str,
 ) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     sqlx::query("DELETE FROM authorization_roots WHERE conversation_id=?")
         .bind(agent_id)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
-    Ok(())
+    // A delegate can start another call after the operator stopped its root.
+    sqlx::query(
+        "UPDATE authorization_inputs SET task='stopped' WHERE conversation=? AND task!='stopped'",
+    )
+    .bind(agent_id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await
 }
 
 pub(crate) async fn off(
@@ -191,6 +199,32 @@ pub(crate) async fn snapshot(
     validate(&active)?;
     Ok(Snapshot {
         scope: scope.clone(),
+        global,
+        active,
+        revision: state.revision,
+    })
+}
+
+pub(super) async fn evidence(conn: &mut SqliteConnection, scope: Scope) -> Option<Snapshot> {
+    let state = load(conn, &scope.user, Some(&scope.conversation))
+        .await
+        .ok()?;
+    let matched = state.check_task(&scope).is_ok();
+    let blocked = state.global_blocked || state.active_blocked;
+    let mut global = state.global.0;
+    let mut active = state.active.unwrap_or_default().0;
+    // An unassigned input can use standing consent, never another task's grants.
+    if blocked || (!matched && !scope.task.is_empty()) {
+        global.grants.clear();
+    }
+    if blocked || !matched {
+        active.grants.clear();
+    }
+    if global == Context::default() && active == Context::default() && (!matched || blocked) {
+        return None;
+    }
+    Some(Snapshot {
+        scope,
         global,
         active,
         revision: state.revision,

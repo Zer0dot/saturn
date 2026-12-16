@@ -195,10 +195,10 @@ impl ExecutorContext {
                 self.recheck_approved_write(agent, &call, tool_ctx, transcript, mcp_tools)
                     .await
                     && self.approval_actor_current(agent, user).await
-                    && crate::authorization::lineage::current(
+                    && crate::authorization::lineage::uninterrupted(
                         &self.pool,
                         &agent.id,
-                        &call.authorization,
+                        &call.controls,
                     )
                     .await
                     && Instant::now() < expires

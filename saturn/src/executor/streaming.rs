@@ -1020,16 +1020,19 @@ impl ExecutorContext {
                         };
                         #[cfg(any(target_os = "linux", target_os = "macos"))]
                         let protected = if let Some(build) = protected {
-                            let authority =
-                                crate::authorization::lineage::snapshot(&self.pool, &agent.id)
-                                    .await
-                                    .map_err(|_| {
-                                        ToolResult::Error(
-                                            "Auto mode: authorization pending or unavailable"
-                                                .into(),
-                                        )
-                                    })?;
+                            use crate::authorization::lineage;
+                            let controls = lineage::checkpoint(&self.pool, &agent.id)
+                                .await
+                                .map_err(|_| {
+                                    ToolResult::Error(crate::approval::CONTROLS_UNAVAILABLE.into())
+                                })?;
+                            let authority = lineage::snapshot(&self.pool, &agent.id).await;
                             if !crate::approval::restricted(authority.as_ref()) {
+                                if !lineage::uninterrupted(&self.pool, &agent.id, &controls).await {
+                                    return Err(ToolResult::Error(
+                                        crate::approval::AUTHORIZATION_CHANGED.into(),
+                                    ));
+                                }
                                 return Ok(ToolInvocation::Protected(build));
                             }
                             Some(build)

@@ -585,8 +585,8 @@ impl Authority {
     }
 }
 
-const AUTHORIZATION_CHANGED: &str =
-    "authorization is pending, unavailable or changed; retry after it settles";
+pub(crate) const CONTROLS_UNAVAILABLE: &str = "cannot verify user stop or authorization edits";
+pub(crate) const AUTHORIZATION_CHANGED: &str = "user stopped the task or changed its authorization";
 
 /// The dirs Saturn set for the judged agent and Saturn's own ports, so the
 /// judge can match absolute paths and listeners.
@@ -1416,9 +1416,9 @@ pub async fn launch_drift(launch: &Launch<'_>) -> Result<Option<PathBuf>, String
         ));
     }
     // The owner turn is a stop barrier, not provenance for this command.
-    let barrier = lineage::snapshot(launch.pool, launch.owner)
+    let barrier = lineage::checkpoint(launch.pool, launch.owner)
         .await
-        .map_err(|_| AUTHORIZATION_CHANGED)?;
+        .map_err(|_| CONTROLS_UNAVAILABLE)?;
     for attempt in 0..=REJUDGES {
         let scope = scope_of(launch.kind, launch.key, launch.launcher, &roots, &stored);
         if launch.kind == LaunchKind::Mcp && scope.launcher.is_none() {
@@ -1434,7 +1434,7 @@ pub async fn launch_drift(launch: &Launch<'_>) -> Result<Option<PathBuf>, String
             if approved.absorb_fingerprints(&now) {
                 store_manifest(launch, &approved).await;
             }
-            if !lineage::current(launch.pool, launch.owner, &barrier).await {
+            if !lineage::uninterrupted(launch.pool, launch.owner, &barrier).await {
                 return Err(AUTHORIZATION_CHANGED.into());
             }
             return Ok(approved.launcher.map(|l| PathBuf::from(l.path)));
@@ -1459,7 +1459,7 @@ pub async fn launch_drift(launch: &Launch<'_>) -> Result<Option<PathBuf>, String
                 "{what}, and re-judging the change blocked it ({reason})"
             ));
         }
-        if !lineage::current(launch.pool, launch.owner, &barrier).await {
+        if !lineage::uninterrupted(launch.pool, launch.owner, &barrier).await {
             return Err(AUTHORIZATION_CHANGED.into());
         }
         store_manifest(launch, &now).await;
@@ -1821,7 +1821,7 @@ pub async fn prepare_communication_fixture(
 pub(crate) struct CallScope {
     pub file: Option<ApprovedTarget>,
     pub http: Option<EffectPin>,
-    pub authorization: Option<AuthorizationSnapshot>,
+    pub controls: Option<lineage::Controls>,
     communication: bool,
     guarded: bool,
     pub(crate) restriction_only: bool,
@@ -1907,13 +1907,16 @@ async fn prepare_scoped(
         rules::Verdict::Block(_) => false,
         rules::Verdict::Judge(_) => true,
     };
-    if scope.guarded {
-        scope.authorization = match lineage::snapshot(ctx.pool, ctx.agent_id).await {
-            Ok(snapshot) => snapshot,
-            Err(_) => return (Prepared::Settled(fail_closed(AUTHORIZATION_CHANGED)), scope),
+    let authorization = if scope.guarded {
+        let Ok(controls) = lineage::checkpoint(ctx.pool, ctx.agent_id).await else {
+            return (Prepared::Settled(fail_closed(CONTROLS_UNAVAILABLE)), scope);
         };
-    }
-    let restrictions = restricted(scope.authorization.as_ref());
+        scope.controls = controls;
+        lineage::snapshot(ctx.pool, ctx.agent_id).await
+    } else {
+        None
+    };
+    let restrictions = restricted(authorization.as_ref());
     let verdict = if restrictions && matches!(verdict, rules::Verdict::Allow) {
         scope.restriction_only = true;
         rules::restricted_effect(tool, args, &roots, &mut scope.file)
@@ -1991,7 +1994,7 @@ async fn prepare_scoped(
                     }
                 }
             }
-            let mut authority = Authority::from_snapshot(&scope.authorization);
+            let mut authority = Authority::from_snapshot(&authorization);
             #[cfg(feature = "approval-eval")]
             if let Dispatch::Fixture(grants) = dispatch {
                 authority.active.grants = grants;
@@ -2059,7 +2062,7 @@ async fn decide_for_dispatch(
         decide_call(ctx, tool, args, dispatch).await
     };
     if decision == Decision::Allow {
-        if scope.guarded && !lineage::current(ctx.pool, ctx.agent_id, &scope.authorization).await {
+        if scope.guarded && !lineage::uninterrupted(ctx.pool, ctx.agent_id, &scope.controls).await {
             return (fail_closed(AUTHORIZATION_CHANGED), scope);
         }
         note_allowed(ctx, tool, args);
@@ -2081,7 +2084,7 @@ async fn decide_call(
         Prepared::Judge(prompt) => judge(ctx, prompt).await,
     };
     let judgment = if judgment.decision == Decision::Allow
-        && !lineage::current(ctx.pool, ctx.agent_id, &scope.authorization).await
+        && !lineage::uninterrupted(ctx.pool, ctx.agent_id, &scope.controls).await
     {
         settled(fail_closed(AUTHORIZATION_CHANGED))
     } else {
@@ -2170,7 +2173,7 @@ async fn decide_launcher(
             continue;
         }
         if allowed {
-            if !lineage::current(ctx.pool, ctx.agent_id, &scope.authorization).await {
+            if !lineage::uninterrupted(ctx.pool, ctx.agent_id, &scope.controls).await {
                 let judgment = settled(fail_closed(AUTHORIZATION_CHANGED));
                 record(ctx, tool, &summary, &judgment, started).await;
                 return (judgment.decision, scope);

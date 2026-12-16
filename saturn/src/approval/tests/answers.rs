@@ -37,7 +37,7 @@ async fn generated_scene_data_is_neither_user_authority_nor_retry_approval() {
     .await
     .unwrap();
     assert!(matches!(generated, crate::db::SceneAction::Delivered(_)));
-    assert_eq!(lineage::snapshot(pool, &id).await.unwrap(), None);
+    assert_eq!(lineage::snapshot(pool, &id).await, None);
     assert!(!user_spoke_since_floor(pool, &id, 0.9).await);
     say(
         pool,
@@ -50,6 +50,7 @@ async fn generated_scene_data_is_neither_user_authority_nor_retry_approval() {
 }
 
 struct InterruptingJudge {
+    stop: bool,
     pool: SqlitePool,
     agent: String,
 }
@@ -70,22 +71,61 @@ impl Completer for InterruptingJudge {
                 &self.pool,
                 crate::db::MessageSender::User("u".into()),
                 &self.agent,
-                "stop",
+                if self.stop { "stop" } else { "status?" },
             )
             .await;
+            if !self.stop {
+                let mut tx = self.pool.begin().await.unwrap();
+                let scope = crate::authorization::store::current(&mut tx, "u", &self.agent)
+                    .await
+                    .unwrap();
+                crate::authorization::store::apply(&mut tx, &scope, &[], Err("offline".into()))
+                    .await
+                    .unwrap();
+                tx.commit().await.unwrap();
+            }
             Ok(r#"{"allow":true,"reason":"ok"}"#.to_string())
         })
     }
 }
 
 #[tokio::test]
-async fn input_arriving_during_judgment_blocks_the_allow_and_brokered_retries() {
+async fn pending_input_and_scout_failure_do_not_veto_direct_or_brokered_calls() {
     let (mut env, id) = asker().await;
     bind(&env, &id).await;
-    let before = lineage::snapshot(&env.pool, &id).await.unwrap();
+    say(
+        &env.pool,
+        crate::db::MessageSender::User("u".into()),
+        &id,
+        "progress?",
+    )
+    .await;
     env.judges.cheap = Some(std::sync::Arc::new(InterruptingJudge {
         pool: env.pool.clone(),
         agent: id.clone(),
+        stop: false,
+    }));
+    let mut ctx = ctx(&env, true);
+    ctx.agent_id = &id;
+    let args = json!({"command": JUDGED});
+    assert_eq!(decide(&ctx, "bash", &args).await, Decision::Allow);
+    assert!(lineage::snapshot(&env.pool, &id).await.is_none());
+    let broker = OwnedApproval::from_ctx(&ctx);
+    assert_eq!(
+        with_broker(broker, decide_brokered(&env.pool, "bash", &args)).await,
+        Decision::Allow
+    );
+}
+
+#[tokio::test]
+async fn direct_stop_interrupts_judgment_but_ambiguous_lineage_grants_nothing() {
+    let (mut env, id) = asker().await;
+    bind(&env, &id).await;
+    let before = lineage::checkpoint(&env.pool, &id).await.unwrap();
+    env.judges.cheap = Some(std::sync::Arc::new(InterruptingJudge {
+        pool: env.pool.clone(),
+        agent: id.clone(),
+        stop: true,
     }));
     let mut ctx = ctx(&env, true);
     ctx.agent_id = &id;
@@ -94,7 +134,7 @@ async fn input_arriving_during_judgment_blocks_the_allow_and_brokered_retries() 
         decide(&ctx, "bash", &args).await,
         fail_closed(AUTHORIZATION_CHANGED)
     );
-    assert!(!lineage::current(&env.pool, &id, &before).await);
+    assert!(!lineage::uninterrupted(&env.pool, &id, &before).await);
     sqlx::query("UPDATE authorization_turns SET origin='' WHERE agent=?")
         .bind(&id)
         .execute(&env.pool)
@@ -113,12 +153,34 @@ async fn input_arriving_during_judgment_blocks_the_allow_and_brokered_retries() 
             &json!({"path":"new.txt","content":"note"})
         )
         .await,
-        fail_closed(AUTHORIZATION_CHANGED)
+        Decision::Allow
     );
     let broker = OwnedApproval::from_ctx(&ctx);
     assert_eq!(
         with_broker(broker, decide_brokered(&env.pool, "bash", &args)).await,
-        fail_closed(AUTHORIZATION_CHANGED)
+        Decision::Allow
+    );
+}
+
+#[tokio::test]
+async fn unreadable_context_is_optional_but_stop_controls_are_not() {
+    let (env, id) = asker().await;
+    bind(&env, &id).await;
+    let mut ctx = ctx(&env, true);
+    ctx.agent_id = &id;
+    let args = json!({"path":"new.txt","content":"note"});
+    sqlx::query("UPDATE authorization_global SET context='invalid' WHERE user_id='u'")
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    assert_eq!(decide(&ctx, "write_file", &args).await, Decision::Allow);
+    sqlx::query("DROP TABLE authorization_history")
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        decide(&ctx, "write_file", &args).await,
+        fail_closed(CONTROLS_UNAVAILABLE)
     );
 }
 
@@ -135,7 +197,7 @@ async fn bind(env: &Env, id: &str) {
         .await
         .unwrap();
     tx.commit().await.unwrap();
-    assert!(lineage::snapshot(&env.pool, id).await.unwrap().is_some());
+    assert!(lineage::snapshot(&env.pool, id).await.is_some());
 }
 
 pub(super) async fn restrict(env: &Env, id: &str, global: bool) {
