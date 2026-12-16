@@ -4,14 +4,15 @@
   # Pinned for reproducibility. libkrun 1.18.1 / libkrunfw 5.5.0 at this rev are
   # cached. (libkrun 1.15.x panics on kernel >= 6.18 — don't downgrade.)
   inputs.nixpkgs.url = "github:nixos/nixpkgs/567a49d1913ce81ac6e9582e3553dd90a955875f";
+  inputs.desktop.url = "github:nixos/nixpkgs/58ac2f0e900fb9d4929b18f4e4c5864aeabeb978";
 
-  outputs = { self, nixpkgs }:
+  outputs = { self, nixpkgs, desktop }:
     let
-      forAllSystems = f:
+      forAllSystems = input: f:
         nixpkgs.lib.genAttrs [ "x86_64-linux" "aarch64-linux" ]
-          (system: f nixpkgs.legacyPackages.${system});
+          (system: f input.legacyPackages.${system});
     in {
-      packages = forAllSystems (pkgs: {
+      packages = forAllSystems desktop (pkgs: {
         saturn-window = pkgs.stdenv.mkDerivation {
           name = "saturn-window";
           src = ./package/linux-window.c;
@@ -44,7 +45,7 @@
           '';
         };
       });
-      devShells = forAllSystems (pkgs:
+      devShells = forAllSystems nixpkgs (pkgs:
         let
           # nixpkgs builds libkrun without virtio-blk or virtio-net, so it lacks
           # krun_add_disk (the /data block device) and krun_add_net_unixstream
