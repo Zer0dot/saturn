@@ -50,6 +50,55 @@ async function scenario(browser, options) {
       await page.locator('.cv-transcript').evaluate(host => { host.scrollTop -= 300; });
       await page.getByRole('button', { name: /Jump to latest/ }).waitFor();
     }
+    if (options.priorityHandoff) {
+      const host = page.locator('.cv-transcript');
+      const answer = '## Results\n\n- a\n- b\n\n|A|B|\n|-|-|\n|1|2|\n\n```\na\n→\nb\n```\n\n'.repeat(4) + 'Complete.';
+      await emit([
+        event('status_changed', { id: 'atlas', status: 'executing' }),
+        event('stream_chunk', { agent_id: 'atlas', content: answer }),
+      ]);
+      const stream = host.locator('[data-entry-id="atlas-stream"]');
+      await stream.getByText('Complete.', { exact: true }).waitFor();
+      await page.locator('textarea.cv-composer-text').fill('ok ok');
+      // Force an intermediate layout clamp during send, not a scroll gesture.
+      await stream.evaluate(entry => {
+        const node = entry.closest('.cv-transcript');
+        const observer = new MutationObserver(() => {
+          if (!node.querySelector('[data-entry-id^="local-delivery-"]')) return;
+          observer.disconnect();
+          const start = node.scrollTop;
+          entry.style.display = 'none';
+          window.clamped = start - node.scrollTop;
+          entry.style.removeProperty('display');
+        });
+        observer.observe(node.querySelector('.cv-transcript-content'), { childList: true });
+      });
+      const sent = page.waitForResponse('**/agents/atlas/priority');
+      await page.locator('.cv-send').click();
+      const { id } = await (await sent).json();
+      await host.locator(`[data-entry-id="${id}"]`).waitFor();
+      assert.ok(Math.abs(await page.evaluate(() => window.clamped)) <= 1);
+      const append = entry => event('history_updated', { agent_id: 'atlas', entry });
+      await emit([
+        event('stream_end', { agent_id: 'atlas' }),
+        append(row(40, 'assistant', answer)),
+        append({ ...row(41, 'user', 'ok ok'), message_id: id }),
+        { name: 'message.processed', data: { type: 'message_processed', agent_id: 'atlas', id } },
+        append(row(42, 'assistant', 'Acknowledged.')),
+        event('status_changed', { id: 'atlas', status: 'idle' }),
+      ]);
+      await host.getByText('Acknowledged.', { exact: true }).waitFor();
+      const gap = await host.evaluate(async node => {
+        await new Promise(requestAnimationFrame);
+        await new Promise(requestAnimationFrame);
+        return node.scrollHeight - node.clientHeight - node.scrollTop;
+      });
+      assert.ok(Math.abs(gap) <= 1, `Lost following by ${gap}px`);
+      assert.equal(await page.locator('.cv-jump').count(), 0);
+      assert.deepEqual(errors, []);
+      console.log(`${options.name}: PASS`);
+      return;
+    }
     if (options.handoff) {
       // For followers keep the prompt on screen. A disappearing reasoning row
       // shifts it even when the last line's bottom offset stays constant.
@@ -270,6 +319,7 @@ async function scenario(browser, options) {
   const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROMIUM_PATH });
   try {
     for (const options of [
+      { name: 'priority-handoff', separate: true, priorityHandoff: true },
       { name: 'answer-reader', separate: true, handoff: 'reader' },
       { name: 'answer-following', separate: true, handoff: 'following' },
       { name: 'stream-scroll-race', scrollRace: true },

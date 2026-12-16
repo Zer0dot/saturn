@@ -181,6 +181,7 @@ pub fn Conversation(
                         on_intent.call(ConversationIntent::ReadingPositionChanged { conversation_id: scroll_id.clone(), following: at_bottom });
                     }
                 },
+                div { class: "cv-transcript-range",
                 div { class: "cv-transcript-content",
                 match &display.history {
                     HistoryState::Loading => rsx! { p { role: "status", class: "cv-muted", "Loading conversation…" } },
@@ -297,6 +298,7 @@ pub fn Conversation(
                             ActionButton { label: "Clear all", onclick: move |_| on_intent.call(ConversationIntent::ClearQueue) }
                         }
                     }
+                }
                 }
                 }
                 }

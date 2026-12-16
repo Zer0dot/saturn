@@ -16,6 +16,7 @@ struct Position {
     following: bool,
     anchor: Option<Anchor>,
     maximum: i32,
+    viewport: i32,
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -46,7 +47,7 @@ impl ScrollMemory {
 
     // Native scroll events can arrive after the next render or resize. With
     // CSS anchoring disabled only a range clamp explains movement we didn't write.
-    fn movement(&self, id: &str, top: i32, max: i32) -> Option<bool> {
+    fn movement(&self, id: &str, top: i32, max: i32, viewport: i32) -> Option<bool> {
         let previous = self.positions.get(id)?;
         // WebKit at fractional zoom can report an endpoint one pixel beyond
         // scrollHeight - clientHeight. Compare in range without treating the
@@ -60,6 +61,15 @@ impl ScrollMemory {
         // At fractional scale scrollTop truncates while the range rounds.
         // A tolerance outside a clamp would swallow one-pixel gestures.
         if previous.maximum > max && previous.top >= max && top.abs_diff(max) <= 1 {
+            return None;
+        }
+        // A cleared composer can expand the viewport before its echo arrives.
+        let growth = viewport - previous.viewport;
+        if previous.following
+            && growth > 0
+            && top < previous.top
+            && top.abs_diff((previous.maximum - growth).max(0)) <= 1
+        {
             return None;
         }
         // The stream may have grown since a downward gesture hit the end.
@@ -164,7 +174,7 @@ fn capture_movement(
     max: i32,
 ) -> Option<bool> {
     let top = element.scroll_top();
-    let following = memory.movement(id, top, max)?;
+    let following = memory.movement(id, top, max, element.client_height())?;
     if following && top < max {
         element.set_scroll_top(max);
     }
@@ -176,6 +186,7 @@ fn capture_movement(
 fn apply(memory: &std::cell::RefCell<ScrollMemory>, id: &str, following: bool) -> Option<bool> {
     let element = element(id)?;
     let mut memory = memory.borrow_mut();
+    sync_range(&element);
     let max = maximum(&element);
     if let Some(mode) = capture_movement(&mut memory, id, &element, max) {
         return (mode != following).then_some(mode);
@@ -204,6 +215,7 @@ fn apply(memory: &std::cell::RefCell<ScrollMemory>, id: &str, following: bool) -
         Position {
             top: element.scroll_top(),
             maximum: max,
+            viewport: element.client_height(),
             following: false,
             anchor: previous.and_then(|p| p.anchor.clone()),
         }
@@ -217,6 +229,7 @@ fn apply(memory: &std::cell::RefCell<ScrollMemory>, id: &str, following: bool) -
 #[cfg(target_arch = "wasm32")]
 struct GeometryWatch {
     id: String,
+    range: web_sys::HtmlElement,
     observer: web_sys::ResizeObserver,
     _callback: wasm_bindgen::closure::Closure<dyn FnMut(js_sys::Array, web_sys::ResizeObserver)>,
 }
@@ -230,6 +243,7 @@ impl GeometryWatch {
     ) -> Option<Self> {
         use wasm_bindgen::JsCast;
         let port = element(id)?;
+        let range = transcript_range(&port)?;
         let weak = std::rc::Rc::downgrade(memory);
         let identity = id.to_owned();
         let callback = wasm_bindgen::closure::Closure::wrap(Box::new(
@@ -260,6 +274,7 @@ impl GeometryWatch {
         }
         Some(Self {
             id: id.into(),
+            range,
             observer,
             _callback: callback,
         })
@@ -270,6 +285,7 @@ impl GeometryWatch {
 impl Drop for GeometryWatch {
     fn drop(&mut self) {
         self.observer.disconnect();
+        let _ = self.range.style().remove_property("min-height");
     }
 }
 
@@ -281,6 +297,31 @@ pub(super) fn element(id: &str) -> Option<web_sys::HtmlElement> {
         .get_element_by_id(id)?
         .dyn_into()
         .ok()
+}
+
+#[cfg(target_arch = "wasm32")]
+fn transcript_range(port: &web_sys::HtmlElement) -> Option<web_sys::HtmlElement> {
+    use wasm_bindgen::JsCast;
+    port.query_selector(":scope > .cv-transcript-range")
+        .ok()??
+        .dyn_into()
+        .ok()
+}
+
+#[cfg(target_arch = "wasm32")]
+fn sync_range(port: &web_sys::HtmlElement) {
+    // WebKit clamps scrollTop as keyed rows are removed, before insertion.
+    // Round up: offsetHeight truncation can still lose a pixel at zoom.
+    let Some(range) = transcript_range(port) else {
+        return;
+    };
+    let Some(content) = range.first_element_child() else {
+        return;
+    };
+    let height = content.get_bounding_client_rect().height().ceil();
+    let _ = range
+        .style()
+        .set_property("min-height", &format!("{height}px"));
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -325,6 +366,7 @@ fn measure(element: &web_sys::HtmlElement, following: bool, maximum: i32) -> Pos
         top: element.scroll_top(),
         following,
         maximum,
+        viewport: element.client_height(),
         anchor: if following {
             None
         } else {
@@ -341,6 +383,7 @@ mod tests {
         Position {
             top: 240,
             maximum: 900,
+            viewport: 600,
             following: false,
             anchor: Some(Anchor {
                 entry_id: "entry-4".into(),
@@ -368,7 +411,7 @@ mod tests {
         let mut memory = ScrollMemory::default();
         memory.remember("a", reading());
         assert!(memory.mode("a", true));
-        assert_eq!(memory.movement("a", 180, 180), None);
+        assert_eq!(memory.movement("a", 180, 180, 600), None);
         assert_eq!(
             target_top(memory.positions.get("a"), false, 1200, 240, Some(88.0)),
             340
@@ -377,28 +420,48 @@ mod tests {
             target_top(memory.positions.get("a"), false, 1200, 340, Some(-12.0)),
             340
         );
-        assert_eq!(memory.movement("a", 900, 960), Some(true));
+        assert_eq!(memory.movement("a", 900, 960, 600), Some(true));
+    }
+
+    #[test]
+    fn composer_collapse_before_echo_insertion_does_not_leave_follow_mode() {
+        let mut memory = ScrollMemory::default();
+        memory.remember(
+            "a",
+            Position {
+                top: 6659,
+                maximum: 6659,
+                viewport: 589,
+                following: true,
+                anchor: None,
+            },
+        );
+        assert_eq!(memory.movement("a", 6639, 6727, 610), None);
+        assert_eq!(memory.movement("a", 6638, 6727, 610), None);
+        assert_eq!(memory.movement("a", 6658, 6727, 610), Some(false));
+        assert_eq!(memory.movement("a", 6638, 6727, 589), Some(false));
     }
 
     #[test]
     fn webkit_wheel_endpoint_stays_following_until_the_reader_moves_up() {
         let mut memory = ScrollMemory::default();
         memory.remember("a", reading());
-        assert_eq!(memory.movement("a", 901, 900), Some(true));
+        assert_eq!(memory.movement("a", 901, 900, 600), Some(true));
         memory.remember(
             "a",
             Position {
                 top: 901,
                 maximum: 900,
+                viewport: 600,
                 following: true,
                 anchor: None,
             },
         );
-        assert_eq!(memory.movement("a", 901, 900), None);
-        assert_eq!(memory.movement("a", 901, 940), None);
-        assert_eq!(memory.movement("a", 900, 900), None);
-        assert_eq!(memory.movement("a", 900, 940), None);
-        assert_eq!(memory.movement("a", 899, 900), Some(false));
+        assert_eq!(memory.movement("a", 901, 900, 600), None);
+        assert_eq!(memory.movement("a", 901, 940, 600), None);
+        assert_eq!(memory.movement("a", 900, 900, 600), None);
+        assert_eq!(memory.movement("a", 900, 940, 600), None);
+        assert_eq!(memory.movement("a", 899, 900, 600), Some(false));
     }
 
     #[test]
@@ -409,16 +472,17 @@ mod tests {
             Position {
                 top: 450,
                 maximum: 450,
+                viewport: 600,
                 following: true,
                 anchor: None,
             },
         );
-        assert_eq!(memory.movement("a", 396, 397), None);
-        assert_eq!(memory.movement("a", 395, 397), Some(false));
-        assert_eq!(memory.movement("a", 449, 450), Some(false));
+        assert_eq!(memory.movement("a", 396, 397, 600), None);
+        assert_eq!(memory.movement("a", 395, 397, 600), Some(false));
+        assert_eq!(memory.movement("a", 449, 450, 600), Some(false));
         memory.remember("a", reading());
-        assert_eq!(memory.movement("a", 179, 180), None);
-        assert_eq!(memory.movement("a", 239, 800), Some(false));
+        assert_eq!(memory.movement("a", 179, 180, 600), None);
+        assert_eq!(memory.movement("a", 239, 800, 600), Some(false));
     }
 
     #[test]
@@ -429,14 +493,15 @@ mod tests {
             Position {
                 top: 900,
                 maximum: 900,
+                viewport: 600,
                 following: true,
                 anchor: None,
             },
         );
-        assert_eq!(memory.movement("a", 900, 960), None);
-        assert_eq!(memory.movement("a", 899, 960), Some(false));
-        assert_eq!(memory.movement("a", 790, 800), Some(false));
-        assert_eq!(memory.movement("b", 790, 800), None);
+        assert_eq!(memory.movement("a", 900, 960, 600), None);
+        assert_eq!(memory.movement("a", 899, 960, 600), Some(false));
+        assert_eq!(memory.movement("a", 790, 800, 600), Some(false));
+        assert_eq!(memory.movement("b", 790, 800, 600), None);
     }
 
     #[test]
@@ -460,6 +525,7 @@ mod tests {
             Position {
                 top: 900,
                 maximum: 900,
+                viewport: 600,
                 following: true,
                 anchor: None,
             },
