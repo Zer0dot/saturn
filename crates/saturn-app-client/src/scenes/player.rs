@@ -283,7 +283,7 @@ pub(super) fn Player(
             return;
         }
         match event {
-            Input::Ready => {}
+            Input::Ready | Input::Wheel { .. } => {}
             Input::Escape => {
                 if matches!(place, Place::Wings | Place::Immersive) {
                     if let Some(deck) = deck {

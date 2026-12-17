@@ -7,6 +7,8 @@ mod model;
 mod player;
 mod preview;
 mod rails;
+mod wheel;
+pub use wheel::column_wheel;
 mod window;
 use dioxus::prelude::*;
 use gloo_timers::future::TimeoutFuture;

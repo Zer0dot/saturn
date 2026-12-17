@@ -397,6 +397,7 @@ pub(crate) fn ProductionRoot() -> Element {
     rsx! {
         UiTheme {
             div { "data-production-ui": "opt-in",
+                onwheel: saturn_app_client::scenes::column_wheel,
                 // Shared foundation owns tokens/controls; this host owns only
                 // the viewport bound required by percentage-height Shell.
                 style: "height:100dvh;min-height:0;width:100%;overflow:hidden;--cv-scale:{font_scale};--ui-chat-width:{chat_width}px",

@@ -56,10 +56,23 @@ function listen(side, send) {
   canvas.addEventListener('wheel', e => {
     if (!gestures || stopped || e.metaKey || e.altKey || e.shiftKey || !e.deltaY) return;
     if (side === 'inline' && !e.ctrlKey && document.activeElement !== canvas) return;
+    e.stopPropagation();
     e.preventDefault();
     const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? canvas.clientHeight : 1;
     input({type:'wheel', x:e.offsetX, y:e.offsetY, deltaY:e.deltaY*unit, ctrlKey:e.ctrlKey});
   }, {passive:false});
+  // An unclaimed wheel cannot bubble across the sandbox boundary.
+  if (!port && (side === 'left' || side === 'right')) {
+    document.addEventListener('wheel', e => {
+      if (!e.isTrusted || e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey || !e.deltaY) return;
+      for (let el = e.target; el; el = el.parentElement) {
+        if (el.matches('input,select,textarea') || (el.scrollHeight > el.clientHeight &&
+            ['auto','scroll'].includes(getComputedStyle(el).overflowY))) return;
+      }
+      e.preventDefault();
+      tell({type:'wheel', mode:e.deltaMode, delta:e.deltaY});
+    }, {passive:false});
+  }
   canvas.addEventListener('dblclick', e => {
     if (gestures && !stopped) input({type:'dblclick', x:e.offsetX, y:e.offsetY});
   });

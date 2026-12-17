@@ -114,6 +114,7 @@ impl Place {
 pub(super) enum Event {
     Ready,
     Escape,
+    Wheel { mode: u32, delta: f64 },
     State { state: Value },
     Proposal { label: String, result: String },
     Error { message: String },
@@ -177,6 +178,13 @@ mod tests {
     }
 
     proptest! {
+        #[test]
+        fn frame_wheel_preserves_direction_and_units(mode in 0u32..=2, eighths in -8000i32..8000) {
+            let delta = f64::from(eighths) / 8.;
+            let msg = json!({"type":"wheel", "mode":mode, "delta":delta});
+            prop_assert!(Event::parse(&msg.to_string()) == Some(Event::Wheel {mode, delta}), "wheel changed");
+        }
+
         #[test]
         fn proposal_round_trips_plain_text(label in "[a-zA-Z]{1,20}", result in "[a-zA-Z0-9]{1,100}") {
             let msg=json!({"type":"proposal","label":label,"result":result});

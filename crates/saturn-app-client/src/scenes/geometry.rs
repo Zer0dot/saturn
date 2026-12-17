@@ -1,5 +1,7 @@
 use dioxus::prelude::*;
 
+pub(super) const RAIL_TOP: i32 = 65;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Geometry {
     pub(super) start: i32,
@@ -19,7 +21,7 @@ impl Geometry {
             start,
             left: (left.floor() as i32 - start).max(0),
             right: ((viewport - right).floor() as i32).max(0),
-            top: 65,
+            top: RAIL_TOP,
             ..Self::default()
         }
     }

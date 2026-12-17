@@ -131,7 +131,11 @@ pub(super) fn Frames(
             let Some(event) = Input::parse(&raw) else {
                 return;
             };
-            if event == Input::Ready {
+            if let Input::Wheel { mode, delta } = event {
+                if let Some(frame) = frame(&main) {
+                    super::wheel::from_frame(&frame, mode, delta);
+                }
+            } else if event == Input::Ready {
                 if ready.get() == expected {
                     return;
                 }
