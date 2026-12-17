@@ -204,7 +204,7 @@ async function until(read, predicate, label, timeout=20000) {
       await expanded(request.id).getByRole('button',{name:/^Question 2 of 2:/}).click();
       assert.equal(await expanded(request.id).getByRole('textbox',{name:'Answer: Add a note',exact:true}).inputValue(),'Draft survives minimize');
       await idle(agent);
-      const response=await withResponse(page,answerMatch(agent,request.id),()=>expanded(request.id).getByRole('button',{name:'Submit answer',exact:true}).click());
+      const response=await withResponse(page,answerMatch(agent,request.id),()=>expanded(request.id).getByRole('button',{name:'Submit answers',exact:true}).click());
       assert(response.ok());
       const row=await until(()=>callback(request.id),row=>row.status==='fulfilled','restored callback answer');
       assert.deepEqual(JSON.parse(row.response_payload),[

@@ -90,7 +90,7 @@ const { chromium } = require('playwright-core');
     const request = root.locator('#request-1');
     await request.getByRole('button', { name: 'Compact', exact: true }).click();
     await request.getByRole('textbox', { name: 'Answer: Anything else to keep in mind?', exact: true }).fill('Keep the reading position');
-    await request.getByRole('button', { name: 'Submit answer', exact: true }).click();
+    await request.getByRole('button', { name: 'Submit answers', exact: true }).click();
     await page.waitForFunction(() => document.activeElement?.id === 'request-1');
     await page.waitForFunction(() => document.querySelector('.ui-shell-request-row')?.textContent.includes('1'));
     await needs.click();

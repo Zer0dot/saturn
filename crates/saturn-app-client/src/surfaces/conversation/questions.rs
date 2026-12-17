@@ -123,6 +123,15 @@ fn next_open(questions: &[QuestionDisplay], current: usize) -> Option<usize> {
         .find(|&i| !questions[i].complete())
 }
 
+fn answer_enter(next: Option<usize>, modifiers: Modifiers, repeat: bool, composing: bool) -> bool {
+    answer_shortcut(
+        modifiers.ctrl() || (next.is_some() && modifiers.is_empty()),
+        modifiers.shift() || modifiers.alt() || modifiers.meta(),
+        repeat,
+        composing,
+    )
+}
+
 fn focus_control(id: &str) {
     #[cfg(target_arch = "wasm32")]
     {
@@ -249,7 +258,7 @@ pub(super) fn Questions(
                                         let option = option.clone();
                                         move |_| {
                                             on_intent.call(ConversationIntent::AnswerDraft { request_id: id.clone(), question: index, text: option.clone() });
-                                            if count > 1 && !option.trim().is_empty() { advance.call(()); }
+                                            if let Some(i) = next.filter(|_| !option.trim().is_empty()) { select.call(i); }
                                         }
                                     },
                                 }
@@ -259,10 +268,8 @@ pub(super) fn Questions(
                     label { class: "cv-sr-only", r#for: format!("{id}-answer-{index}"), "Answer: {crate::ui::markdown::markdown_to_plain(&question.prompt)}" }
                     textarea { id: format!("{id}-answer-{index}"), class: "cv-input cv-answer-input", placeholder: "Your answer…", value: question.draft.clone(),
                         onkeydown: move |event: KeyboardEvent| {
-                            let modifiers = event.modifiers();
-                            let shortcut = answer_shortcut(
-                                modifiers.ctrl() || (count > 1 && modifiers.is_empty()),
-                                modifiers.shift() || modifiers.alt() || modifiers.meta(),
+                            let shortcut = answer_enter(
+                                next, event.modifiers(),
                                 event.is_auto_repeating(), event.is_composing(),
                             );
                             if event.key() == Key::Enter && shortcut {
@@ -280,7 +287,7 @@ pub(super) fn Questions(
         }
         if !answered && count > 0 {
             div { class: "cv-actions",
-                ActionButton { label: if next.is_some() { "Next" } else { "Submit answer" }, tone: ButtonTone::Primary,
+                ActionButton { label: if next.is_some() { "Next" } else if count > 1 { "Submit answers" } else { "Submit answer" }, tone: ButtonTone::Primary,
                     disabled: !ready,
                     busy: state == RequestState::Submitting,
                     onclick: move |_| advance.call(()) }
@@ -300,6 +307,15 @@ mod tests {
             draft: draft.into(),
             withheld: vec!["Denied".into()],
         }
+    }
+
+    #[test]
+    fn plain_enter_advances_but_only_control_enter_can_submit_from_the_editor() {
+        let questions = [question("First"), question("Second")];
+        let next = next_open(&questions, 1);
+        assert!(!answer_enter(next, Modifiers::empty(), false, false));
+        assert!(answer_enter(next, Modifiers::CONTROL, false, false));
+        assert!(answer_enter(Some(0), Modifiers::empty(), false, false));
     }
 
     #[test]

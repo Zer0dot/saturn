@@ -127,13 +127,20 @@ const option='**Recommended** — use `safe`\n\n[Details](https://example.com)';
   await batch.getByRole('button',{name:/^Question 2 of 2:/}).click();
   await batch.getByRole('button',{name:'One',exact:true}).press('ArrowDown');
   assert.equal(await batch.getByRole('button',{name:'Two',exact:true}).evaluate(el=>document.activeElement===el),true);
-  const batched=page.waitForRequest(r=>r.method()==='POST'&&r.url().endsWith('/agents/atlas/priority'));
   await page.keyboard.press('Enter');
+  assert.equal(await second.inputValue(),'Two');
+  await second.press('Enter');
+  await batch.getByRole('button',{name:'One',exact:true}).click();
+  assert.equal(await second.inputValue(),'One');
+  const pending=await (await ctx.request.get(new URL('/__test/state',base).href)).json();
+  assert(pending.callbacks.some(c=>c.id==='question-batch'),'editing a complete batch leaves it pending');
+  const batched=page.waitForRequest(r=>r.method()==='POST'&&r.url().endsWith('/agents/atlas/priority'));
+  await batch.getByRole('button',{name:'Submit answers',exact:true}).click();
   const response=(await batched).postDataJSON();
   assert.equal(response.callback_id,'question-batch');
   assert.deepEqual(JSON.parse(response.payload),[
     {question:'First follow-up',answer:'Unsent batch answer'},
-    {question:'Second follow-up',answer:'Two'},
+    {question:'Second follow-up',answer:'One'},
   ]);
   await batch.waitFor({state:'detached'});
   receipt.payload=body.payload;receipt.errors=errors;assert.deepEqual(errors,[]);
