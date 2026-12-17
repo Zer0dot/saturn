@@ -7,7 +7,7 @@ mod management;
 mod navigation;
 mod rail;
 mod shortcuts;
-mod work;
+pub(crate) mod work;
 
 // Browsers opt in by query. Native desktop windows default to this shell.
 pub(crate) const ADAPTERS_READY: bool = true;
@@ -72,7 +72,9 @@ pub(crate) fn ProductionRoot() -> Element {
         slash_skills,
         model_writes,
     );
-    let (mut nav, launcher_snapshot) = navigation::use_navigation(chat.needs_you.clone());
+    let dock = work::use_dock();
+    let (mut nav, launcher_snapshot) =
+        navigation::use_navigation(chat.needs_you.clone(), dock.on_left());
     let mut launcher_creation = use_signal(LauncherCreation::default);
     let mut direct_create_revision = use_signal(|| 0u64);
     nav.navigation.launcher_create = true;
@@ -382,6 +384,7 @@ pub(crate) fn ProductionRoot() -> Element {
             on_chat.call(ShellIntent::NewChat);
         }
     });
+    let (work_map, workspace) = work::use_slots(dock, switch, navigate);
     let on_unhandled_escape = shortcuts::use_shortcuts(shortcuts::Routes {
         chat: route,
         navigation: route,
@@ -401,12 +404,12 @@ pub(crate) fn ProductionRoot() -> Element {
                 ShellFrame {
             direct_create_revision: *direct_create_revision.read(),
                 id: "production-shell", navigation: nav.navigation, header: nav.header,
-                workspace: rsx! { saturn_app_client::scenes::WorkspaceRails {} },
+                workspace,
                 sidebar: nav.sidebar, canvases: nav.canvases, phase: chat.phase, operation: chat.operation,
                 planet_src: APPROVED_PLANET_MOTION.to_string(),
                 planet_still_src: APPROVED_PLANET_STILL.to_string(),
                 reduced_motion: config.reduced_motion, loadout_open: config.loadout_open,
-                conversation: chat.history, composer: rsx! { work::WorkDock {} {chat.composer} {config.agent_picker} }, loadout: config.loadout,
+                conversation: chat.history, composer: rsx! { {work_map} {chat.composer} {config.agent_picker} }, loadout: config.loadout,
                 on_intent: route, switch,
                 keyboard_shortcuts: false, launcher_hint, show_hotkey_hints: show_hints, on_unhandled_escape,
             }

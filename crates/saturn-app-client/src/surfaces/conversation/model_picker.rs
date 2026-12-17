@@ -42,6 +42,20 @@ enum Side {
     Submenu,
 }
 
+/// Choose the edge that leaves more room for scrolling.
+#[cfg(any(target_arch = "wasm32", test))]
+fn vertical_anchor(side: Side, top: f64, bottom: f64, height: f64) -> (&'static str, f64) {
+    let (from_top, from_bottom) = match side {
+        Side::Trigger => (bottom + 6., height - top + 6.),
+        Side::Submenu => (top - 5., height - bottom - 5.),
+    };
+    if from_top <= from_bottom {
+        ("top", from_top)
+    } else {
+        ("bottom", from_bottom)
+    }
+}
+
 /// Top-layer popovers ignore positioned ancestors, so anchor them by rect.
 fn place(anchor: &str, popover: &str, side: Side) {
     #[cfg(target_arch = "wasm32")]
@@ -63,15 +77,9 @@ fn place(anchor: &str, popover: &str, side: Side) {
         };
         let (width, height) = (size(window.inner_width()), size(window.inner_height()));
         let rect = anchor.get_bounding_client_rect();
-        let style = match side {
-            Side::Trigger => {
-                let right = (width - rect.right()).max(8.);
-                if height - rect.bottom() >= 300. {
-                    format!("top:{}px;right:{right}px", rect.bottom() + 6.)
-                } else {
-                    format!("bottom:{}px;right:{right}px", height - rect.top() + 6.)
-                }
-            }
+        let (edge, inset) = vertical_anchor(side, rect.top(), rect.bottom(), height);
+        let (horizontal, offset) = match side {
+            Side::Trigger => ("right", width - rect.right()),
             Side::Submenu => {
                 let menu = anchor
                     .closest("[popover]")
@@ -79,19 +87,15 @@ fn place(anchor: &str, popover: &str, side: Side) {
                     .flatten()
                     .map(|menu| menu.get_bounding_client_rect())
                     .unwrap_or_else(|| rect.clone());
-                let horizontal = if width - menu.right() >= 250. {
-                    format!("left:{}px", menu.right() + 4.)
+                let space = width - menu.right();
+                if space >= 240. + 4. + 8. || space > menu.left() {
+                    ("left", menu.right() + 4.)
                 } else {
-                    format!("right:{}px", (width - menu.left() + 4.).max(8.))
-                };
-                let vertical = if height - rect.top() >= 260. {
-                    format!("top:{}px", rect.top() - 5.)
-                } else {
-                    format!("bottom:{}px", (height - rect.bottom() - 5.).max(8.))
-                };
-                format!("{horizontal};{vertical}")
+                    ("right", width - menu.left() + 4.)
+                }
             }
         };
+        let style = format!("--cv-x:{offset}px;--cv-y:{inset}px;{horizontal}:var(--cv-horizontal);{edge}:var(--cv-vertical)");
         let _ = popover.set_attribute("style", &style);
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -344,6 +348,23 @@ pub fn ModelPicker(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn picker_opens_toward_available_space_on_short_screens() {
+        assert_eq!(vertical_anchor(Side::Trigger, 60., 88., 360.), ("top", 94.));
+        assert_eq!(
+            vertical_anchor(Side::Trigger, 280., 308., 360.),
+            ("bottom", 86.)
+        );
+        assert_eq!(
+            vertical_anchor(Side::Submenu, 92., 124., 400.),
+            ("top", 87.)
+        );
+        assert_eq!(
+            vertical_anchor(Side::Submenu, 300., 332., 600.),
+            ("bottom", 263.)
+        );
+    }
 
     fn row(value: &str, selected: bool) -> ModelPickerRow {
         ModelPickerRow {

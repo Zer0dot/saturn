@@ -88,7 +88,7 @@ impl Draft {
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub(super) enum Place {
+pub enum Place {
     Inline,
     Left,
     Right,

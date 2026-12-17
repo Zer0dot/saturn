@@ -12,7 +12,7 @@ use std::{
 };
 
 /// One wait group, ready to draw. Selection only changes highlighting.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct WorkMapModel {
     /// DOM id prefix (unique per mounted map).
     pub instance: String,
@@ -160,6 +160,7 @@ pub fn WorkMap(
     /// Agent to highlight instead of `model.selected` (e.g. a pending switch).
     #[props(default)]
     highlight: Option<String>,
+    #[props(default)] controls: Option<Element>,
 ) -> Element {
     let (desktop, mac) = use_hook(crate::desktop_platform);
     let (modifier, zoom_modifier) = match (desktop, mac) {
@@ -423,6 +424,7 @@ pub fn WorkMap(
                             }
                         }
                     }
+                    {controls}
                     button {
                         r#type: "button",
                         aria_expanded: "{!collapsed}",

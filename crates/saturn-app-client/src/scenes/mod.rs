@@ -12,6 +12,7 @@ use dioxus::prelude::*;
 use gloo_timers::future::TimeoutFuture;
 use layout::Action;
 use layout::*;
+pub use model::Place;
 use model::*;
 use player::{DockButton, Player};
 use rails::Widget;
@@ -40,6 +41,10 @@ pub struct Deck {
     reveal: Signal<Option<String>>,
 }
 impl Deck {
+    pub fn show_lane(mut self, place: Place) {
+        self.drawer.set((place != Place::Inline).then_some(place));
+    }
+
     fn consent(mut self, owner: &SceneKey) -> Consent {
         self.consents
             .write()

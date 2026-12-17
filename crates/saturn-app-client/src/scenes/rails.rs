@@ -14,17 +14,21 @@ fn widget(id: &str) -> String {
 }
 
 #[component]
-pub fn WorkspaceRails() -> Element {
+pub fn WorkspaceRails(#[props(default)] dock: Option<(Place, Element)>) -> Element {
     let Some(deck) = try_consume_context::<Deck>() else {
         return rsx! {};
     };
     let room = (deck.room)();
     rsx! {
-        for room in room {Rails{key:"{room.user}:{room.agent}",deck}}
+        if let Some(room) = room {
+            Rails{key:"{room.user}:{room.agent}",deck,dock}
+        } else if dock.is_some() {
+            Rails{deck,dock}
+        }
     }
 }
 #[component]
-fn Rails(mut deck: Deck) -> Element {
+fn Rails(mut deck: Deck, dock: Option<(Place, Element)>) -> Element {
     let mut bounds = use_geometry();
     let drawer = (deck.drawer)();
     let tiles = (deck.tiles)();
@@ -44,9 +48,13 @@ fn Rails(mut deck: Deck) -> Element {
         (Place::Left, bounds.left, bounds.start),
         (Place::Right, bounds.right, bounds.end),
     ];
-    let open = rails.iter().any(|(side, width, _)| {
-        drawer == Some(*side) && *width < MIN_RAIL && visible.clone().any(|t| t.place == *side)
-    });
+    let occupied = |side| {
+        dock.as_ref().is_some_and(|(place, _)| *place == side)
+            || visible.clone().any(|t| t.place == side)
+    };
+    let open = rails
+        .iter()
+        .any(|(side, width, _)| drawer == Some(*side) && *width < MIN_RAIL && occupied(*side));
     let geometry = format!("top:{}px;bottom:{}px", bounds.top, bounds.bottom);
     use_effect(move || {
         if let Some(id) = (deck.reveal)() {
@@ -71,8 +79,8 @@ fn Rails(mut deck: Deck) -> Element {
     rsx! {
         if open {button{class:"workspace-shade",r#type:"button",aria_label:"Close widgets",onclick:move |_|deck.drawer.set(None)}}
         for (side,width,inset) in rails {
-            if visible.clone().any(|t|t.place==side){
-                Lane{key:"{side.name()}",side,width,inset,geometry:geometry.clone(),drawer:drawer==Some(side),tiles:visible.clone().filter(|t|t.place==side).cloned().collect::<Vec<_>>()}
+            if occupied(side){
+                Lane{key:"{side.name()}",side,width,inset,extra:dock.as_ref().filter(|(place,_)| *place==side).map(|(_,view)|view.clone()),geometry:geometry.clone(),drawer:drawer==Some(side),tiles:visible.clone().filter(|t|t.place==side).cloned().collect::<Vec<_>>()}
             }
         }
     }
@@ -85,6 +93,7 @@ fn Lane(
     geometry: String,
     drawer: bool,
     tiles: Vec<Tile>,
+    extra: Option<Element>,
 ) -> Element {
     let mut deck = use_context::<Deck>();
     let name = side.name();
@@ -101,7 +110,7 @@ fn Lane(
     };
     // Reparenting an iframe during a keyed reorder reloads its document.
     // Keep DOM order stable and move the existing surfaces visually.
-    let count = tiles.len();
+    let count = tiles.len() + usize::from(extra.is_some());
     let mut ordered: Vec<_> = tiles.into_iter().enumerate().collect();
     ordered.sort_by(|(_, a), (_, b)| a.owner.scene_id.cmp(&b.owner.scene_id));
     let title = if side == Place::Left {
@@ -117,6 +126,7 @@ fn Lane(
             aside{id:"workspace-lane-{name}",class:"workspace-lane {display} workspace-{name}",aria_label:title,style:"{geometry}{offset}",
                 onkeydown:move |e|if e.key()==Key::Escape{deck.drawer.set(None)},
                 if compact {header{strong{"{title}"}button{r#type:"button",onclick:move |_|deck.drawer.set(None),"Back to chat"}}}
+                {extra}
                 for (index,tile) in ordered {Widget{key:"{tile.owner.scene_id}",tile,index}}
             }
         }
@@ -237,5 +247,43 @@ fn Grip(owner: SceneKey) -> Element {
             "⠿"
         }
         if let Some(msg)=hint(){div{class:"workspace-hint","{msg}"}}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn map_alone_opens_either_compact_lane_and_leaves_no_empty_tab() {
+        fn root() -> Element {
+            let deck = use_deck(None, None);
+            let side = use_signal(|| Place::Left);
+            INPUT.set(Some((deck, side)));
+            let dock = (side() != Place::Inline).then(|| (side(), rsx! { strong { "Work map" } }));
+            rsx! { WorkspaceRails { dock } }
+        }
+        thread_local! {
+            static INPUT: std::cell::Cell<Option<(Deck, Signal<Place>)>> = const { std::cell::Cell::new(None) };
+        }
+        let mut dom = VirtualDom::new(root);
+        dom.rebuild_in_place();
+        let (deck, mut side) = INPUT.get().unwrap();
+        let tab = dioxus_ssr::render(&dom);
+        assert!(tab.contains("Left widgets (1)"));
+        for target in [Place::Left, Place::Right, Place::Inline] {
+            dom.in_runtime(|| {
+                side.set(target);
+                deck.show_lane(target);
+            });
+            dom.render_immediate(&mut dioxus::dioxus_core::NoOpMutations);
+            let html = dioxus_ssr::render(&dom);
+            if target == Place::Inline {
+                assert!(!html.contains("widgets") && !html.contains("Work map"));
+            } else {
+                assert!(html.contains(&format!("workspace-lane-{}", target.name())));
+                assert_eq!(html.matches("Work map").count(), 1);
+            }
+        }
     }
 }

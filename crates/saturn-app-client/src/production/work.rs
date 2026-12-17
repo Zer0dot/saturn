@@ -3,9 +3,9 @@
 use crate::models::{GraphState, UiState, WorkState};
 use crate::production::navigation::projection;
 use dioxus::prelude::*;
+use saturn_app_client::scenes::{Deck, Place, WorkspaceRails};
 use saturn_app_client::surfaces::shell::{AgentRow, AgentStatus, AgentSwitch, AvatarShape};
 use saturn_app_client::surfaces::work::{WorkMap, WorkMapModel};
-use saturn_app_client::ui::markdown::AgentChatLinks;
 use saturn_app_client::work_graph::WorkAgent;
 use std::collections::BTreeSet;
 
@@ -125,31 +125,95 @@ fn member_row(graph: &GraphState, agent: &WorkAgent) -> AgentRow {
     }
 }
 
-/// Node clicks take the guarded SelectAgent route, like rail rows, but are the
-/// only picks that play the agent-switch glass. While it covers, the map
-/// highlights its target from frame 0.
-#[component]
-pub(super) fn WorkDock() -> Element {
+pub(crate) mod window;
+
+#[derive(Clone, Copy)]
+pub(super) struct Dock {
+    place: Signal<Place>,
+    model: Memo<Option<WorkMapModel>>,
+}
+
+pub(super) fn use_dock() -> Dock {
     let ui = use_context::<Signal<UiState>>();
     let map = use_projection(try_use_context(), use_context(), ui);
-    let links = try_use_context::<AgentChatLinks>();
-    let switch = try_use_context::<AgentSwitch>();
-    let highlight = switch.and_then(|switch| switch.target());
-    let selected = ui.read().selected_node.clone();
-    let map = map.read();
-    let (Some(map), Some(selected)) = (map.as_ref(), selected) else {
-        return rsx! {};
-    };
-    let model = map.model("production", &selected);
-    rsx! {
-        WorkMap { model, highlight, on_select: move |id: String| {
-            let Some(links) = links else { return };
-            match switch {
-                Some(switch) => switch.from_work_map(|| links.navigate.call(id)),
-                None => links.navigate.call(id),
-            };
-        } }
+    let place = use_signal(|| Place::Inline);
+    let model = use_memo(move || {
+        let map = map.read();
+        let map = map.as_ref()?;
+        let selected = ui.read().selected_node.clone()?;
+        Some(map.model(&format!("production-{}", place().name()), &selected))
+    });
+    Dock { place, model }
+}
+
+impl Dock {
+    pub(super) fn on_left(self) -> bool {
+        (self.place)() == Place::Left && self.model.read().is_some()
     }
+}
+
+pub(super) fn use_slots(
+    dock: Dock,
+    switch: AgentSwitch,
+    navigate: Callback<String, bool>,
+) -> (Element, Element) {
+    let deck = use_context::<Deck>();
+    let mut place = dock.place;
+    let model = (dock.model)();
+    let highlight = switch.target();
+    let select = use_callback(move |id| {
+        switch.from_work_map(|| navigate.call(id));
+    });
+    let popup = window::use_window(model.clone(), highlight.clone(), select);
+    let current = place();
+    let view = model.map(|model| {
+        if popup.is_open() {
+            return rsx! {
+                div { class: "scene-link",
+                    strong { "Work map" }
+                    button { r#type: "button", onclick: move |_| popup.focus(), "Show ↗" }
+                    button { r#type: "button", onclick: move |_| popup.close(), "Return" }
+                }
+            };
+        }
+        rsx! {
+            WorkMap {
+                model, highlight, on_select: select,
+                controls: rsx! {
+                    button {
+                        class: "work-map-fit", r#type: "button", aria_label: "Pop out work map", title: "Pop out",
+                        onclick: move |_| popup.open(),
+                        svg { view_box: "0 0 20 20", width: "16", height: "16", "aria-hidden": "true",
+                            path { d: "M8 5H3v12h12v-5M10 10l7-7M11 3h6v6" }
+                        }
+                    }
+                    button {
+                        r#type: "button", title: "Work map options", aria_label: "Work map options",
+                        popovertarget: "work-placement", style: "anchor-name: --work-placement;",
+                        "⋯"
+                    }
+                    div { id: "work-placement", style: "position-anchor: --work-placement;", popover: "auto", class: "scene-menu", role: "group", aria_label: "Work map options",
+                        for (target, label) in [(Place::Left,"Move left"),(Place::Right,"Move right"),(Place::Inline,"Move inline")] {
+                            if target != current {
+                                button {
+                                    r#type: "button", popovertarget: "work-placement", popovertargetaction: "hide",
+                                    onclick: move |_| {
+                                        deck.show_lane(target);
+                                        place.set(target);
+                                    }, "{label}"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+    let (inline, dock) = match current {
+        Place::Inline => (view, None),
+        side => (None, view.map(|view| (side, view))),
+    };
+    (rsx! { {inline} }, rsx! { WorkspaceRails { dock } })
 }
 
 #[cfg(test)]

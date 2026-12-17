@@ -466,3 +466,14 @@
 /* The production width preference owns one shared transcript/composer column. */
 .saturn-ui [data-production-ui] .ui-shell-conversation .cv-entry,
 .saturn-ui [data-production-ui] .ui-shell-composer .cv-composer { max-width: none; }
+.saturn-ui.work-window { height:100dvh; }
+.saturn-ui.work-window .work-dock { height:100%; border:0; border-radius:0; }
+.saturn-ui.work-window .work-map { flex:1; }
+.saturn-ui .work-tools .scene-menu button { width:100%; justify-content:start; padding:0 12px; font:13px var(--ui-font); }
+@container work (max-width:410px) {
+    .saturn-ui .work-toolbar .work-count, .saturn-ui .work-tools span { display:none; }
+}
+@container work (max-width:295px) {
+    .saturn-ui .work-toolbar strong { display:none; }
+    .saturn-ui .work-toolbar { overflow-x:auto; scrollbar-width:thin; }
+}

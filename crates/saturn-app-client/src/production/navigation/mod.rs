@@ -78,6 +78,7 @@ struct Confirmation {
 
 pub(super) fn use_navigation(
     needs_you: Vec<NeedsYouRow>,
+    left_map: bool,
 ) -> (NavigationAdapter, Callback<(), (u64, bool, String)>) {
     let graph = use_context::<Signal<GraphState>>();
     let ui = use_context::<Signal<UiState>>();
@@ -86,7 +87,7 @@ pub(super) fn use_navigation(
     let users = use_context::<Signal<UsersState>>();
     let chat_width = crate::settings::chat_width(ui.read().chat_width);
     let selected = ui.read().selected_node.clone();
-    let has_left_widgets = saturn_app_client::scenes::use_has_left_widgets();
+    let has_left_widgets = saturn_app_client::scenes::use_has_left_widgets() || left_map;
     let mut presentation = use_signal(move || Presentation::new(chat_width));
     let mut launcher_epoch = use_signal(|| 0u64);
     let launcher_snapshot = use_callback(move |()| {

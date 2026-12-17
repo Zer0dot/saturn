@@ -59,6 +59,11 @@ fn main() {
         dioxus::launch(saturn_app_client::scenes::SceneWindow);
         return;
     }
+    #[cfg(feature = "ui-production")]
+    if production::work::window::detached() {
+        dioxus::launch(production::work::window::WorkWindow);
+        return;
+    }
     // Read-only stored-transcript debug root; the server's auth layer gates every row.
     if debug_transcript::requested().is_some() {
         dioxus::launch(debug_transcript::TranscriptViewer);
