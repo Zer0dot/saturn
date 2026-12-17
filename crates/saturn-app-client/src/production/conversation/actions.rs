@@ -672,16 +672,9 @@ impl Actions {
             job.serial = serial;
         }
         let session = self.flow.peek().session.clone();
-        if let Some(pending) = self
-            .drafts
-            .write()
-            .chat_mut(&key)
-            .files
-            .iter_mut()
-            .find(|file| file.local_id == local)
-        {
-            pending.status = UploadStatus::Uploading;
-        }
+        let Some(pending) = self.drafts.write().start_upload(&key, local) else {
+            return;
+        };
         spawn(async move {
             let Some(response) = super::dispatch::if_current(
                 || self.upload_current(&session, &key, local, serial),
@@ -704,9 +697,9 @@ impl Actions {
             self.drafts.write().set_upload_result(
                 &key,
                 local,
-                &file.name(),
-                file.size() as u64,
-                file.last_modified(),
+                &pending.name,
+                pending.size_bytes,
+                pending.last_modified,
                 status,
                 path,
             );

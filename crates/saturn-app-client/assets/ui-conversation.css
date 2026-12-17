@@ -51,6 +51,8 @@
 .saturn-ui .ui-conversation.cv-composer { position: relative; display: flex; flex-direction: column; justify-content: center; min-height: var(--ui-composer-min-height,48px); max-height: var(--ui-composer-max-height,none); max-width: 740px; margin: 0 auto; border: 1px solid var(--ui-composer-border,#393631); border-radius: var(--ui-composer-radius,8px); padding: 6px var(--ui-composer-pad-x,14px); background: var(--ui-composer-bg,var(--ui-surface)); transition: min-height 650ms cubic-bezier(.2,.75,.2,1), border-radius 650ms cubic-bezier(.2,.75,.2,1), background-color 650ms cubic-bezier(.2,.75,.2,1); }
 .saturn-ui .ui-conversation.cv-composer:focus-within { border-color: #74634b; }
 .saturn-ui .ui-conversation .cv-composer-text { flex: 0 1 auto; height: 34px; min-height: var(--ui-composer-input-min-height,34px); max-height: 320px; min-width: 0; padding: 6px 78px 6px 0; overflow: auto; resize: none; font: 400 var(--ui-composer-font-size,12.5px)/22px var(--ui-font); letter-spacing: -.015em; color: #e6e1d8; }
+/* WebKit can count the placeholder beyond the wrapped input width. */
+.saturn-ui .ui-conversation .cv-composer-text:placeholder-shown { overflow-x: hidden; }
 .saturn-ui .ui-conversation .cv-composer-text::placeholder { color: #89847c; opacity: 1; }
 .saturn-ui .ui-conversation .cv-composer-text:focus-visible { outline: none; }
 .saturn-ui .ui-conversation .cv-composer-footer { position: relative; flex: none; height: 34px; margin-top: -34px; display: grid; grid-template-columns: minmax(0,1fr) 24px auto; align-items: center; gap: 8px; pointer-events: none; }

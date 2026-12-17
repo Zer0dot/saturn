@@ -67,6 +67,8 @@ async function until(read, check, label) {
     assert.equal(await page.locator('html[data-ui-gallery]').count(),0,'real App, no gallery bypass');
     const input=page.locator('.cv-composer-text');
     assert.equal(await input.count(),1,'one persistent composer');
+    assert.ok(await input.evaluate(el => el.clientHeight === el.offsetHeight),
+      'empty composer leaves a full line unobstructed by scrollbars');
     const inputNode=await input.elementHandle();
     let snapshot=await state();
     assert.equal(snapshot.requests.filter(r=>r.path==='/me').length,1);

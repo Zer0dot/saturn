@@ -170,6 +170,21 @@ impl DraftsState {
         FileAdd::Added(local_id)
     }
 
+    // WebKit can return a new lastModified on every read of a pasted File.
+    #[cfg(feature = "ui-production")]
+    pub fn start_upload(&mut self, id: &str, local_id: usize) -> Option<PendingFile> {
+        let file = self
+            .chat
+            .get_mut(id)?
+            .files
+            .iter_mut()
+            .find(|f| f.local_id == local_id)?;
+        file.status = UploadStatus::Uploading;
+        let snapshot = file.clone();
+        self.bump_existing_chat(id);
+        Some(snapshot)
+    }
+
     /// False when the draft or file is gone (agent removed mid-upload) — the
     /// detached upload future treats that as a silent no-op. Matches identity
     /// (name/size/mtime) besides local_id: pruning can reset the id counter,
@@ -453,6 +468,35 @@ mod tests {
             UploadStatus::Done,
             Some("/up/b".into())
         ));
+    }
+
+    #[cfg(feature = "ui-production")]
+    #[test]
+    fn pasted_image_retry_keeps_the_original_upload_identity() {
+        let mut drafts = DraftsState::default();
+        drafts.add_file("a", "image.png".into(), "image/png".into(), 12, 1.0, None);
+        let first = drafts.start_upload("a", 0).unwrap();
+        assert!(drafts.set_upload_result(
+            "a",
+            0,
+            &first.name,
+            first.size_bytes,
+            first.last_modified,
+            UploadStatus::Error("retry".into()),
+            None,
+        ));
+        let retry = drafts.start_upload("a", 0).unwrap();
+        assert_eq!(retry.status, UploadStatus::Uploading);
+        assert!(drafts.set_upload_result(
+            "a",
+            0,
+            &retry.name,
+            retry.size_bytes,
+            retry.last_modified,
+            UploadStatus::Done,
+            Some("/up/image.png".into()),
+        ));
+        assert_eq!(drafts.chat["a"].files[0].status, UploadStatus::Done);
     }
 
     #[test]
