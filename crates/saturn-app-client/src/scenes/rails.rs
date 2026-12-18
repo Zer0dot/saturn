@@ -55,7 +55,6 @@ fn Rails(mut deck: Deck, dock: Option<(Place, Element)>) -> Element {
     let open = rails
         .iter()
         .any(|(side, width, _)| drawer == Some(*side) && *width < MIN_RAIL && occupied(*side));
-    let geometry = format!("top:{}px;bottom:{}px", bounds.top, bounds.bottom);
     use_effect(move || {
         if let Some(id) = (deck.reveal)() {
             if let Some(el) = element(&widget(&id)) {
@@ -80,7 +79,7 @@ fn Rails(mut deck: Deck, dock: Option<(Place, Element)>) -> Element {
         if open {button{class:"workspace-shade",r#type:"button",aria_label:"Close widgets",onclick:move |_|deck.drawer.set(None)}}
         for (side,width,inset) in rails {
             if occupied(side){
-                Lane{key:"{side.name()}",side,width,inset,extra:dock.as_ref().filter(|(place,_)| *place==side).map(|(_,view)|view.clone()),geometry:geometry.clone(),drawer:drawer==Some(side),tiles:visible.clone().filter(|t|t.place==side).cloned().collect::<Vec<_>>()}
+                Lane{key:"{side.name()}",side,width,inset,extra:dock.as_ref().filter(|(place,_)| *place==side).map(|(_,view)|view.clone()),geometry:bounds.rail_style(),drawer:drawer==Some(side),tiles:visible.clone().filter(|t|t.place==side).cloned().collect::<Vec<_>>()}
             }
         }
     }
@@ -103,10 +102,10 @@ fn Lane(
     } else {
         "workspace-rail"
     };
-    let offset = if compact {
-        ";top:0;bottom:0".to_string()
+    let style = if compact {
+        "top:0;bottom:0".to_string()
     } else {
-        format!(";{name}:{inset}px;width:{width}px")
+        format!("{geometry};{name}:{inset}px;width:{width}px")
     };
     // Reparenting an iframe during a keyed reorder reloads its document.
     // Keep DOM order stable and move the existing surfaces visually.
@@ -123,7 +122,7 @@ fn Lane(
         if compact && !drawer {
             button{r#type:"button",class:"workspace-tab workspace-{name}",title,aria_label:"{title} ({count})",onclick:move |_|deck.drawer.set(Some(side)),"{count}" b{"{mark}"}}
         }else{
-            aside{id:"workspace-lane-{name}",class:"workspace-lane {display} workspace-{name}",aria_label:title,style:"{geometry}{offset}",
+            aside{id:"workspace-lane-{name}",class:"workspace-lane {display} workspace-{name}",aria_label:title,style,
                 onkeydown:move |e|if e.key()==Key::Escape{deck.drawer.set(None)},
                 if compact {header{strong{"{title}"}button{r#type:"button",onclick:move |_|deck.drawer.set(None),"Back to chat"}}}
                 {extra}

@@ -9,7 +9,7 @@ pub(super) struct Geometry {
     pub(super) left: i32,
     pub(super) right: i32,
     pub(super) top: i32,
-    pub(super) bottom: i32,
+    bottom: Option<i32>,
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -32,8 +32,19 @@ impl Geometry {
             end: drawer.ceil() as i32,
             left: (available - drawer).max(0.).floor() as i32,
             top: top.ceil() as i32,
-            bottom: bottom.ceil() as i32,
+            bottom: Some(bottom.ceil() as i32),
             ..Self::default()
+        }
+    }
+}
+
+impl Geometry {
+    pub(super) fn rail_style(self) -> String {
+        let top = self.top;
+        match self.bottom {
+            Some(bottom) => format!("top:{top}px;bottom:{bottom}px"),
+            // Leave the transcript itself under the pointer below short rails.
+            None => format!("top:{top}px;max-height:calc(100% - {top}px)"),
         }
     }
 }
@@ -125,6 +136,14 @@ mod tests {
         assert_eq!((wide.left, wide.right), (174, 220));
         let mobile = Geometry::production(390., 82., 366.);
         assert_eq!((mobile.left, mobile.right), (36, 24));
+    }
+
+    #[test]
+    fn chat_rails_stop_at_their_content_or_the_viewport_edge() {
+        let chat = Geometry::production(1440., 370., 1070.);
+        assert_eq!(chat.rail_style(), "top:65px;max-height:calc(100% - 65px)");
+        let canvas = Geometry::legacy(256., 1184., 480., 92., 136.);
+        assert_eq!(canvas.rail_style(), "top:92px;bottom:136px");
     }
 
     #[test]

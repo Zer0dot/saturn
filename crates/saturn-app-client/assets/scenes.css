@@ -85,6 +85,9 @@
 .workspace-grip:active {cursor:grabbing;}
 .workspace-grip:hover {color:#e6b569;}
 .workspace-resize { bottom:-4px; cursor:ns-resize; height:10px; left:10%; right:10%; }
+/* Keep the resize target inside the rail without a trailing wheel trap. */
+.ui-shell .workspace-rail { padding-bottom:0; }
+.ui-shell .workspace-rail .workspace-resize { bottom:0; }
 .workspace-resize::before {content:""; width:42px; height:3px; border-radius:4px; background:#504d47;}
 .workspace-resize:hover::before,.workspace-resize:focus-visible::before {background:#e6b569;}
 .workspace-hint,.workspace-warning {z-index:10010; background:#292824; color:#ebc17c; padding:8px 16px; border-radius:12px; border:1px solid #5b5040;}
