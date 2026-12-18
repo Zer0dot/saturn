@@ -365,3 +365,132 @@ async fn native_tool_job_refuses_a_workspace_symlinked_into_a_protected_dir() {
         .unwrap_err();
     assert!(error.contains("protected workspace"), "{error}");
 }
+
+#[cfg(target_os = "linux")]
+mod recursive_remove {
+    use super::*;
+    use std::{fs, os::unix::fs::symlink};
+
+    async fn remove(n: &Native, path: &str) -> ToolResult {
+        n.tool("recursive_remove", json!({"path":path})).await
+    }
+
+    #[tokio::test]
+    async fn private_cleanup_unlinks_only_literal_entries_and_never_follows_links() {
+        let n = Native::new().await;
+        let target = n.ws.join("repo/target");
+        fs::create_dir_all(target.join("deep")).unwrap();
+        fs::write(target.join("deep/out"), "build").unwrap();
+        let outside = n.shared.join("canary");
+        fs::write(&outside, "keep").unwrap();
+        symlink(&n.shared, target.join("link")).unwrap();
+        symlink(&n.shared, n.ws.join("alias")).unwrap();
+        for name in ["*", "keep"] {
+            fs::write(n.ws.join(name), "literal").unwrap();
+        }
+        error(remove(&n, "alias/canary").await);
+        if !crate::tools::recursive_remove_available() {
+            error(remove(&n, "repo/target").await);
+            assert!(target.exists());
+            return;
+        }
+        for path in ["*", "alias", "repo/target", "repo/target", "missing/child"] {
+            success(remove(&n, path).await);
+            assert!(n.ws.join(path).symlink_metadata().is_err());
+        }
+        assert!(n.ws.join("repo").is_dir());
+        assert!(n.ws.join("keep").is_file());
+        assert_eq!(fs::read_to_string(outside).unwrap(), "keep");
+    }
+
+    #[tokio::test]
+    async fn private_cleanup_rejects_root_escape_protected_borrowed_and_dead_workspaces() {
+        let mut n = Native::new().await;
+        let keep = n.ws.join("keep");
+        fs::write(&keep, "keep").unwrap();
+        for path in [
+            "",
+            ".",
+            "./.",
+            "..",
+            "dir/../keep",
+            "keep\0",
+            keep.to_str().unwrap(),
+        ] {
+            error(remove(&n, path).await);
+        }
+        error(
+            n.tool("recursive_remove", json!({"path":"keep", "force":true}))
+                .await,
+        );
+        let vault = n.ws.join("build/vault");
+        fs::create_dir_all(&vault).unwrap();
+        fs::write(vault.join("data"), "keep").unwrap();
+        n.protected = crate::tools::protected::ProtectedPaths::from_config(&[vault
+            .to_string_lossy()
+            .into_owned()]);
+        error(remove(&n, "build").await);
+        error(remove(&n, "build/vault/data").await);
+        error(remove(&n, "keep").await);
+        n.protected = Default::default();
+        let mut ctx = n.ctx();
+        let args = json!({"path":"keep"});
+        ctx.ephemeral_parent_id = Some("parent");
+        error(crate::tools::execute_tool(&ctx, "recursive_remove", &args).await);
+        ctx.ephemeral_parent_id = None;
+        ctx.workspace_dir = Some(&n.shared);
+        error(crate::tools::execute_tool(&ctx, "recursive_remove", &args).await);
+        n.config.workspace.enabled = false;
+        error(remove(&n, "keep").await);
+        n.config.workspace.enabled = true;
+        let moved = n.shared.join("moved");
+        fs::rename(&n.ws, &moved).unwrap();
+        error(remove(&n, "keep").await);
+        symlink(&moved, &n.ws).unwrap();
+        error(remove(&n, "keep").await);
+        fs::remove_file(&n.ws).unwrap();
+        fs::rename(&moved, &n.ws).unwrap();
+        db::force_terminate_agent(&n.pool, &n.agent.id)
+            .await
+            .unwrap();
+        error(remove(&n, "keep").await);
+        assert_eq!(fs::read_to_string(keep).unwrap(), "keep");
+        assert_eq!(fs::read_to_string(vault.join("data")).unwrap(), "keep");
+    }
+
+    #[tokio::test]
+    async fn private_cleanup_kernel_rejects_parent_moved_after_final_check() {
+        if !crate::tools::recursive_remove_available() {
+            return;
+        }
+        for whole_workspace in [false, true] {
+            let n = Native::new().await;
+            let dir = n.ws.join("build");
+            let moved = n.shared.join("moved");
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("canary"), "keep").unwrap();
+            let (go, wait) = std::sync::mpsc::channel();
+            let dest = moved.clone();
+            let dir = if whole_workspace { n.ws.clone() } else { dir };
+            let swap = std::thread::spawn(move || {
+                wait.recv().unwrap();
+                fs::rename(dir, dest).unwrap();
+            });
+            crate::tools::agent_fs::seam::before(
+                "before_unlink",
+                &n.ws.join("build/canary"),
+                move || {
+                    go.send(()).unwrap();
+                    swap.join().unwrap();
+                },
+            );
+            error(remove(&n, "build").await);
+            let moved = if whole_workspace {
+                moved.join("build")
+            } else {
+                moved
+            };
+            assert_eq!(fs::read_to_string(moved.join("canary")).unwrap(), "keep");
+        }
+    }
+}

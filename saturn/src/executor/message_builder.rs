@@ -106,10 +106,10 @@ APPS: `publish_app` launches your app from `command` on `$PORT` and shows it to 
 }
 
 const WORKSPACE: &str = r#"WORKSPACE:
-- Work in `$WS`, your private workspace. File tools and `bash` start here; relative paths and `working_dir` resolve here. Each `bash` call has both variables and a fresh shell, so `cd` does not persist.
-- `$SHARED` holds shared docs and canonical clones. Edit repositories only in your own worktree.
+- `$WS` is private. File tools and `bash` resolve relative paths and `working_dir` there. Each call gets a fresh shell, so `cd` does not persist.
+- `$SHARED` holds shared docs and canonical clones. Edit only in your own worktree."#;
 
-GIT FLOW (for repository changes):
+const GIT_FLOW: &str = r#"GIT FLOW (for repository changes):
 1. Clone if missing: `cd "$SHARED" && gh repo clone <owner>/<repo>`.
 2. From the intended base: `cd "$SHARED"/<repo> && git worktree add "$WS"/<repo> -b <branch> <base>`.
 3. Use `working_dir: "<repo>"`. Commit logical changes within scope.
@@ -194,7 +194,15 @@ pub(super) fn build_system_prompt(
         ),
         if workspace {
             let native = crate::tools::agent_ns::is_native();
-            format!("{WORKSPACE}\n\n{}", machine_block(native))
+            let cleanup = if crate::tools::recursive_remove_available() {
+                "\n- Private cleanup: `recursive_remove`."
+            } else {
+                ""
+            };
+            format!(
+                "{WORKSPACE}{cleanup}\n\n{GIT_FLOW}\n\n{}",
+                machine_block(native)
+            )
         } else {
             LEGACY_ENVIRONMENT.to_string()
         },

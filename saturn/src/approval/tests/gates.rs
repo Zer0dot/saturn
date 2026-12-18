@@ -1,5 +1,29 @@
 use super::*;
 
+#[tokio::test]
+async fn private_cleanup_skips_judgment_but_respects_operator_denies() {
+    let mut env = env().await;
+    let (judges, judge) = NeedleJudge::source("never");
+    env.judges = judges;
+    let ctx = ctx(&env, true);
+    let args = json!({"path": "repo/target"});
+    assert_eq!(
+        decide(&ctx, "recursive_remove", &args).await,
+        Decision::Allow
+    );
+    crate::db::set_setting(&env.pool, RULES_KEY, r#"{"deny":["^recursive_remove "]}"#)
+        .await
+        .unwrap();
+    assert!(matches!(
+        decide(&ctx, "recursive_remove", &args).await,
+        Decision::Block {
+            source: DecisionSource::Rule,
+            ..
+        }
+    ));
+    assert_eq!(*judge.calls.lock().unwrap(), 0);
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
 #[ignore = "requires local Docker with the pinned offline image"]

@@ -82,6 +82,10 @@ pub fn get_tool_definitions() -> Vec<Tool> {
         detach_skill::tool(),
         super::recommend_skill::tool(),
     ];
+    #[cfg(target_os = "linux")]
+    if super::recursive_remove_available() {
+        tools.push(super::recursive_remove::tool());
+    }
     tools.extend(super::shell::definitions());
     tools.extend(super::tool_package::definitions());
     tools
@@ -116,6 +120,7 @@ pub fn builtin_tool_names() -> &'static [&'static str] {
         "read_upload",
         "edit_file",
         "write_file",
+        "recursive_remove",
         "search_web",
         "search_integrations",
         "show_integrations",
@@ -169,6 +174,7 @@ pub fn is_ephemeral_disabled(name: &str) -> bool {
             "publish_app"
             | "publish_scene"
             | "write_file"
+            | "recursive_remove"
             | "edit_file"
             | "ask_user"
             | "request_tool_approval"
@@ -237,11 +243,14 @@ mod tests {
             .iter()
             .map(|tool| tool.name.to_string())
             .collect();
-        let listed: std::collections::BTreeSet<String> = super::builtin_tool_names()
+        let mut listed: std::collections::BTreeSet<String> = super::builtin_tool_names()
             .iter()
             .map(|name| name.to_string())
             .collect();
         assert_eq!(listed.len(), super::builtin_tool_names().len());
+        if !crate::tools::recursive_remove_available() {
+            assert!(listed.remove("recursive_remove"));
+        }
         assert_eq!(defined, listed);
     }
 
@@ -251,6 +260,7 @@ mod tests {
     fn gated_tools_are_disabled() {
         for name in [
             "write_file",
+            "recursive_remove",
             "publish_app",
             "publish_scene",
             "edit_file",
@@ -332,6 +342,7 @@ mod tests {
         assert!(ephemeral_tool_denied("fork_skill", true, true));
         assert!(ephemeral_tool_denied("use_skill", true, true));
         assert!(ephemeral_tool_denied("write_file", true, true));
+        assert!(ephemeral_tool_denied("recursive_remove", true, true));
         // Non-scout forks get no carve-out at all.
         assert!(ephemeral_tool_denied("create_skill", true, false));
         assert!(ephemeral_tool_denied("update_skill", true, false));

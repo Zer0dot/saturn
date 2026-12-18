@@ -183,6 +183,15 @@ pub(crate) async fn execute_tool_with_activity(
         "read_upload" => read_upload::exec(ctx, args).await,
         "edit_file" => edit_file::exec(ctx, args).await,
         "write_file" => write_file::exec(ctx, args).await,
+        #[cfg(target_os = "linux")]
+        "recursive_remove"
+            if ctx.workspace_dir.is_some()
+                && ctx.shared_dir.is_some()
+                && super::recursive_remove_available() =>
+        {
+            super::recursive_remove::exec(ctx, args).await
+        }
+        "recursive_remove" => ToolResult::Error("Private workspace cleanup unavailable".into()),
         "search_web" => web_search::exec(ctx, args).await,
         "search_integrations" => search_integrations::exec(ctx, args).await,
         "show_integrations" => {

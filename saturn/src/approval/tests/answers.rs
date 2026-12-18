@@ -197,6 +197,7 @@ async fn restrictions_require_independent_review_even_for_static_and_low_risk_ef
         let mut events = env.events.subscribe();
         for (tool, args) in [
             ("write_file", write.clone()),
+            ("recursive_remove", json!({"path":"repo/target"})),
             ("create_schedule", json!({"message":"report"})),
             ("bash", json!({"command":JUDGED})),
         ] {
@@ -208,9 +209,9 @@ async fn restrictions_require_independent_review_even_for_static_and_low_risk_ef
                 }
             ));
         }
-        assert_eq!(llm.unwrap().calls(), 3);
+        assert_eq!(llm.unwrap().calls(), 4);
         let records = recent_decisions(&env.pool, 10).await.unwrap();
-        assert_eq!(records.len(), 3);
+        assert_eq!(records.len(), 4);
         let masked = format!("[LLM judge] {}", cascade::GENERIC_REASON);
         assert!(records.iter().all(|row| row.reason == masked));
         assert!(

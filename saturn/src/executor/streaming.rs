@@ -139,10 +139,15 @@ impl ExecutorContext {
         std::collections::HashSet<String>,
     ) {
         let mut tools_def = tools::get_tool_definitions();
+        if self.workspace_dir.is_none() || self.shared_dir.is_none() {
+            tools_def.retain(|tool| tool.name.as_str() != "recursive_remove");
+        }
         // Dedup tool names across injection paths (colliding names cause a
         // 400 loop) — defense-in-depth beyond validate_http_integration_tool_name.
-        let mut seen_tool_names: std::collections::HashSet<String> =
-            tools_def.iter().map(|t| t.name.to_string()).collect();
+        let mut seen_tool_names: std::collections::HashSet<String> = tools::builtin_tool_names()
+            .iter()
+            .map(|name| name.to_string())
+            .collect();
         // Ephemeral forks inherit the parent's integration tools via this
         // lookup (rows aren't copied) so defs stay byte-identical for cache hits.
         let lookup_id = agent.ephemeral_parent_id.as_deref().unwrap_or(&agent.id);

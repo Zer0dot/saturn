@@ -50,6 +50,8 @@ pub mod read_file;
 mod read_skill;
 mod read_upload;
 pub(crate) mod recommend_skill;
+#[cfg(target_os = "linux")]
+mod recursive_remove;
 mod registry;
 pub mod request_github_repo;
 pub mod request_private_host;
@@ -82,6 +84,17 @@ pub mod web_search;
 mod worker_mount_policy;
 mod workstream;
 mod write_file;
+
+pub(crate) fn recursive_remove_available() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        recursive_remove::available()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
 
 pub use dispatch::{execute_tool, validate_http_integration_tool_name};
 pub(crate) use dispatch::{execute_tool_with_activity, DispatchState, Receipt, ToolActivity};

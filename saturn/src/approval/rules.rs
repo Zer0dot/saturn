@@ -261,6 +261,7 @@ pub fn tier(tool: &str) -> Tier {
         | "shell_list"
         | "processes"
         | "read_upload"
+        | "recursive_remove"
         | "search_files"
         | "search_web"
         | "search_integrations"
@@ -376,6 +377,14 @@ fn shell_quote(word: &str) -> String {
 /// The static pipeline; never touches the network.
 pub fn evaluate(tool: &str, args: &Value, rules: &Rules, roots: &Roots<'_>) -> Verdict {
     match tier(tool) {
+        // Removal enforces its own private root at execution. File classification
+        // would follow the final link instead of judging removal of the link.
+        Tier::Static if tool == "recursive_remove" => {
+            match rules.deny_match(&format!("{tool} {args}")) {
+                Some(pattern) => Verdict::Block(format!("matches deny rule `{pattern}`")),
+                None => Verdict::Allow,
+            }
+        }
         Tier::Static => Verdict::Allow,
         Tier::File => match str_arg(args, "path") {
             Some(path) => evaluate_file(tool, path, args, roots).0,

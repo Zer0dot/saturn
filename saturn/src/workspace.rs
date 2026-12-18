@@ -271,7 +271,7 @@ fn macos_system_alias(path: &Path) -> PathBuf {
 
 /// The entire route from `/` to `agents/` must resist agent-side renames.
 #[cfg(unix)]
-fn protected_ancestry(dir: &Path) -> bool {
+pub(crate) fn protected_ancestry(dir: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
     // SAFETY: geteuid is thread-safe and infallible.
     let owner = unsafe { libc::geteuid() };

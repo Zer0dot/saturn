@@ -57,6 +57,17 @@ Writable shared files and deliberately exposed network services remain shared;
 the boundary does not make a package's output trusted or hide data its caller
 explicitly gives it. A managed domain never runs a package natively.
 
+## Private workspace cleanup
+
+`recursive_remove` takes one literal path below the calling persistent agent’s
+`$WS`. It unlinks symlinks without following them and refuses mount crossings.
+It requires Linux `openat2` and Landlock; no shell or macOS fallback. The
+tool rejects workspaces overlapping protected roots. Two Landlock layers
+require both the pinned `agents/` container and the pinned workspace at unlink.
+Native mode trusts those identities, not immutable names: a same-UID process
+can rename the entire hierarchy or change entries during cleanup. Rechecks
+stop on detected moves but cannot undo an unlink. Errors can leave partial trees.
+
 ## Native mode
 
 `selfhost.native = true` (with a launcher-issued operator token, and with no
