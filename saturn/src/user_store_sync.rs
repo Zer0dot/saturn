@@ -21,7 +21,6 @@ struct Inner {
     models_overrides: Arc<RwLock<ModelOverridesMap>>,
     github_reconcile: ReconcileCache,
     github_pat_reconcile: PatReconcileCache,
-    /// Reconciles this canvas's managed model limits on reload.
     /// Generation the in-memory state was last loaded at.
     seen: AtomicI64,
     reload: tokio::sync::Mutex<()>,
@@ -88,13 +87,6 @@ impl Inner {
         if generation == self.seen.load(Ordering::Acquire) {
             return Ok(());
         }
-        let claude_login = self
-            .claude_login
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
-        // Before the rebuild, so a turn dispatched after this reload sees
-        // the limits of the catalog it dispatches against.
         let keys = db::get_system_provider_keys(&self.pool, &self.credential_key).await?;
         *self
             .provider_keys

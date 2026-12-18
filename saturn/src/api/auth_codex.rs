@@ -324,7 +324,7 @@ async fn sign_out(state: &AppState) -> Result<(), sqlx::Error> {
     // Before the delete: a callback that has already exchanged its code is
     // about to write a credential this sign-out is meant to remove.
     state.codex_login.begin_sign_out();
-    let models = super::custom_providers::managed_model_names(state, MANAGED_BY);
+    let models = super::custom_providers::codex_model_names(state);
     // One transaction: a half-applied logout leaves a never-refreshed provider
     // dispatching while `/status` reports disconnected.
     db::delete_codex_login(&state.pool, MANAGED_BY).await?;

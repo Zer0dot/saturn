@@ -325,24 +325,6 @@ pub async fn delete_custom_discovery(
     delete_setting(pool, &format!("{CUSTOM_DISCOVERY_PREFIX}{provider_id}")).await
 }
 
-pub const CLAUDE_LOGIN_LIMITS_KEY: &str = "claude_login_model_limits";
-
-/// managed limits plus the shared catalog they were fetched for.
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct ClaudeLoginLimits {
-    /// Sorted managed model ids at fetch time; a different shared catalog
-    /// means this canvas must refetch.
-    #[serde(default)]
-    pub catalog: Vec<String>,
-    /// `claude_auth` generation at fetch time: another canvas's login or
-    /// refresh (even with the same ids) rewrites it, so this canvas refetches.
-    #[serde(default)]
-    pub generation: String,
-    /// Bare model id → reported limits; only ids in `catalog`.
-    #[serde(default)]
-    pub limits: std::collections::BTreeMap<String, crate::config::ModelLimits>,
-}
-
 /// Tier overrides from `settings`, per-key fallback to `saturn.toml [tiers]`
 /// on miss or when a stored alias no longer resolves (WARN + fallback).
 /// `discovered` extends validity so a tier pinned to a discovered model

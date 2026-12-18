@@ -1,6 +1,4 @@
-//! Tier self-heal: after any provider-key or custom-provider mutation (and
-//! once at startup), re-points tiers whose model can no longer dispatch at a
-//! dispatchable one, so tier defaults never resolve to a keyless model.
+//! Heal tiers missing a key, but never bill a replacement for a retired pin.
 
 use super::AppState;
 use crate::config::BUILTIN_MODELS;
@@ -14,7 +12,7 @@ const TIERS: [(&str, &str); 3] = [
     ("powerful", db::TIER_KEY_POWERFUL),
 ];
 
-/// Re-point every tier stuck on an un-dispatchable model. No-op when all
+/// Re-point every tier stuck on an model missing a key. No-op when all
 /// tiers dispatch or no dispatchable candidate exists; errors are logged,
 /// never propagated — the triggering mutation already succeeded. Settings
 /// writes are last-write-wins with concurrent explicit tier POSTs (same
@@ -48,9 +46,7 @@ pub async fn heal_broken_tiers(state: &AppState) {
     // agent with no recovery — a keyless row, a reserved name the built-in
     // permanently outranks, and a managed model whose sign-in is off.
     let withheld: std::collections::HashSet<String> =
-        match db::keyed_custom_model_names(&state.pool, state.config.selfhost.managed_providers())
-            .await
-        {
+        match db::keyed_custom_model_names(&state.pool, state.config.selfhost.codex_oauth).await {
             Ok(names) => names
                 .into_iter()
                 .filter(|n| !state.config.genai_name_is_reserved(n))
@@ -82,9 +78,10 @@ pub async fn heal_broken_tiers(state: &AppState) {
         };
         let broken: Vec<usize> = (0..3)
             .filter(|&i| {
-                check_provider_key_required(&resolved[i], &state.provider_keys, &overrides)
-                    .is_some()
-                    && !withheld.contains(&resolved[i])
+                matches!(
+                    check_provider_key_required(&resolved[i], &state.provider_keys, &overrides),
+                    Some(crate::executor::ExecutorError::MissingProviderKey { .. })
+                ) && !withheld.contains(&resolved[i])
             })
             .collect();
         // Candidacy must pass the exact dispatch gate — a keyed custom row can
@@ -203,8 +200,7 @@ async fn candidate_rows(state: &AppState) -> Result<Vec<(String, Option<String>)
         }
     }
     for m in
-        db::list_custom_models_for_discovery(&state.pool, state.config.selfhost.managed_providers())
-            .await?
+        db::list_custom_models_for_discovery(&state.pool, state.config.selfhost.codex_oauth).await?
     {
         // A reserved name loses the override slot to the built-in, so healing
         // onto it would spend that entry's key, not this provider's.

@@ -459,16 +459,14 @@ async fn attempt(
     prompt: &Prompt,
     options: &ChatOptions,
 ) -> Result<Reply, genai::Error> {
-    let mut request = ChatRequest::new(vec![ChatMessage::user(prompt.user.clone())])
+    let request = ChatRequest::new(vec![ChatMessage::user(prompt.user.clone())])
         .with_system(prompt.system.clone());
-    let mut options = options.clone();
     if crate::context::requires_streaming(&model.model) {
-        return crate::context::stream_summary(&model.client, &model.model, request, &options)
-            .await;
+        return crate::context::stream_summary(&model.client, &model.model, request, options).await;
     }
     let response = model
         .client
-        .exec_chat(&model.model, request, Some(&options))
+        .exec_chat(&model.model, request, Some(options))
         .await?;
     Ok((
         response.first_text().map(str::to_string),
@@ -737,7 +735,7 @@ mod tests {
             ))
             .build()
             .unwrap();
-        let model = ClassifierModel::new(client, "gpt-4o-mini".into(), None, false);
+        let model = ClassifierModel::new(client, "gpt-4o-mini".into(), None);
         let prompt = communication_content_prompt(&body);
         let nonce = &prompt.nonce;
         let result = complete(&model, prompt.clone()).await;
@@ -794,7 +792,6 @@ mod tests {
             genai::Client::builder().build().unwrap(),
             "openai_resp::gpt-6.1-terra".into(),
             None,
-            false,
         );
         assert_eq!(model.options.temperature, None);
     }

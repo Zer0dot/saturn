@@ -18,8 +18,6 @@ use state::{inputs_target, Snapshot, State};
 struct Context {
     state: Signal<State>,
     input: Signal<SectionsInput>,
-    claude_status: Signal<Option<crate::models::ClaudeStatus>>,
-    claude_revision: Signal<crate::models::ClaudeStatusRequestRevision>,
 }
 impl Context {
     fn live(&self) -> bool {
@@ -35,11 +33,7 @@ impl Context {
             && self.input.peek().accepts(expected)
     }
     fn current(&self, expected: &SectionSession, target: &str, ticket: u64) -> bool {
-        self.accepts(expected)
-            && self.state.peek().guards.current(target, ticket)
-            && (target != "claude:login"
-                || self.state.peek().claude_epoch
-                    == self.claude_revision.peek().invalidation_epoch())
+        self.accepts(expected) && self.state.peek().guards.current(target, ticket)
     }
     fn reload(self) {
         if !self.live() || self.state.peek().loading || self.state.peek().guards.busy() {
@@ -241,13 +235,6 @@ impl Context {
                 let dirty = draft.dirty();
                 state.guards.edit(&format!("context:{key}"), dirty);
             }
-            ClaudeCode(value) => {
-                let mut state = self.state;
-                let mut state = state.write();
-                if state.guards.edit("claude:login", !value.is_empty()) {
-                    state.claude_code = value;
-                }
-            }
             CodexRedirect(value) => {
                 let mut state = self.state;
                 let mut state = state.write();
@@ -290,7 +277,6 @@ async fn fetch() -> Result<Snapshot, String> {
         effort,
         context,
         codex: api::fetch_codex_status().await?,
-        claude: api::fetch_claude_status().await?,
         catalogs,
     })
 }
@@ -304,19 +290,7 @@ pub fn use_sections(input: SectionsInput) -> SectionsOutput {
     let context = Context {
         state,
         input: latest,
-        claude_status: use_context(),
-        claude_revision: use_context(),
     };
-    let mut observed_claude_epoch =
-        use_signal(|| context.claude_revision.read().invalidation_epoch());
-    use_effect(move || {
-        let epoch = context.claude_revision.read().invalidation_epoch();
-        if epoch != observed_claude_epoch() {
-            observed_claude_epoch.set(epoch);
-            let mut state = state;
-            state.write().invalidate_claude();
-        }
-    });
     use_effect(move || {
         let input = latest.read().clone();
         if state.peek().session != input.session {
@@ -347,7 +321,6 @@ pub fn use_sections(input: SectionsInput) -> SectionsOutput {
             || target.starts_with("context:")
             || target.starts_with("tier:")
             || target.starts_with("codex:")
-            || target.starts_with("claude:")
             || target.starts_with("models:")
             || target.starts_with("discover:")
         {
@@ -373,19 +346,7 @@ pub fn use_sections(input: SectionsInput) -> SectionsOutput {
     };
     targets.extend(connections.targets);
     let data = if context.live() {
-        let mut snapshot_state = state.read().clone();
-        if context
-            .claude_status
-            .read()
-            .as_ref()
-            .is_some_and(|s| s.needs_relogin)
-        {
-            if let Some(snapshot) = &mut snapshot_state.snapshot {
-                snapshot.claude =
-                    crate::models::status_after_auth_invalidation(snapshot.claude.take());
-            }
-        }
-        project::project(&snapshot_state)
+        project::project(&state.read())
     } else {
         Default::default()
     };

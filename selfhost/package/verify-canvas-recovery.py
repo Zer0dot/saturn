@@ -55,7 +55,7 @@ def vm_check(root, state, args):
 
     def cli(launcher, env, *command, expect=True):
         print(launcher.parent.parent.name, command[0], flush=True)
-        proc = subprocess.run([launcher, *command, "--no-open", "--no-codex-oauth", "--no-claude-oauth"],
+        proc = subprocess.run([launcher, *command, "--no-open", "--no-codex-oauth"],
                               cwd=root, env=env, text=True, stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT, timeout=600)
         if (proc.returncode == 0) != expect:

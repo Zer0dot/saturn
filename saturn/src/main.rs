@@ -324,7 +324,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             saturn::db::list_custom_model_overrides(
                 &pool,
                 &credential_key,
-                config.selfhost.managed_providers(),
+                config.selfhost.codex_oauth,
             )
             .await?,
         );
@@ -460,7 +460,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let custom_models = saturn::db::list_custom_model_overrides(
         &pool,
         &credential_key,
-        config.selfhost.managed_providers(),
+        config.selfhost.codex_oauth,
     )
     .await?;
     saturn::config::overlay_custom_models(&mut overrides_map, custom_models);

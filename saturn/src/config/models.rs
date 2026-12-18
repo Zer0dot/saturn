@@ -49,8 +49,10 @@ impl Config {
         id: &str,
     ) -> bool {
         let model = self.resolve_model(id);
+        if let Some(entry) = overrides.get(&model) {
+            return !entry.retired;
+        }
         !model.contains("::")
-            || overrides.contains_key(&model)
             || self.genai_name_is_reserved(&model)
             || crate::model_discovery::find_discovered(discovered, &model).is_some()
     }
@@ -127,8 +129,8 @@ pub struct ModelOverride {
     pub resolved_key: Option<String>,
     /// Registered but unusable: never fall through to the native BYOK slot.
     pub deny: bool,
-    /// Limits the managed catalog reported for this model.
-    pub limits: ModelLimits,
+    /// Retired provider pins need explicit reselection, even with a native key.
+    pub retired: bool,
     /// What the custom provider's model listing reported; unset = unreported.
     pub input_modalities: crate::media_capabilities::Modalities,
 }
@@ -210,15 +212,6 @@ impl MediaInputs {
             (bare != model).then(|| lookup(bare)).flatten()
         })
     }
-}
-
-/// Provider-reported token limits for one model.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct ModelLimits {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_input_tokens: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_output_tokens: Option<usize>,
 }
 
 impl std::fmt::Debug for ModelOverride {
@@ -514,7 +507,7 @@ pub fn build_models_overrides(models: &HashMap<String, ModelConfig>) -> ModelOve
                     byok_provider: mc.byok_provider,
                     resolved_key: None,
                     deny: false,
-                    limits: ModelLimits::default(),
+                    retired: false,
                     input_modalities: Default::default(),
                 },
             )
@@ -527,6 +520,10 @@ pub fn build_models_overrides(models: &HashMap<String, ModelConfig>) -> ModelOve
 /// custom provider can't shadow e.g. `kimi-k3`.
 pub fn overlay_custom_models(base: &mut ModelOverridesMap, custom: Vec<(String, ModelOverride)>) {
     for (genai_name, ovr) in custom {
+        if ovr.retired {
+            base.insert(genai_name, ovr);
+            continue;
+        }
         match base.get(&genai_name) {
             // An incumbent naming no key source at all would dispatch on the
             // adapter's BYOK slot — the wrong account pays for a model only

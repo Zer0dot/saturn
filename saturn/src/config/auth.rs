@@ -65,7 +65,7 @@ pub fn resolve_byok_auth(
 ) -> Option<AuthData> {
     if let Some(ovr) = overrides.get(model_name) {
         // Denied ownership must never spend the adapter's native BYOK key.
-        if ovr.deny {
+        if ovr.deny || ovr.retired {
             return Some(AuthData::None);
         }
         // DB-backed custom-provider model: uses its own decrypted key.

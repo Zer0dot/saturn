@@ -315,27 +315,3 @@ mod tests {
         assert_eq!(zen.action.tag(), "preset");
     }
 }
-
-#[cfg(test)]
-mod claude_catalog_tests {
-    use super::*;
-    #[test]
-    fn claude_and_codex_oauth_entries_remain_distinct_and_opt_in() {
-        let entries = catalog(
-            &[],
-            &[],
-            &[("Codex", true), ("Claude", false)],
-        );
-        let codex = entries.iter().find(|e| e.label == "Codex").unwrap();
-        let claude = entries
-            .iter()
-            .find(|e| e.label == "Claude")
-            .unwrap();
-        assert!(codex.configured);
-        assert!(!claude.configured);
-        assert_eq!(claude.action, CatalogAction::OAuth);
-        assert!(!catalog(&[], &[], &[])
-            .iter()
-            .any(|e| e.label.contains("Claude")));
-    }
-}

@@ -502,6 +502,33 @@ mod tests {
     }
 
     #[test]
+    fn missing_subscription_pin_requires_explicit_byok_selection() {
+        let mut models = models();
+        let tiers = tiers();
+        let byok = models
+            .models
+            .iter_mut()
+            .find(|m| m.provider == "anthropic")
+            .unwrap();
+        byok.id = "claude-opus-4-8".into();
+        byok.genai_name = byok.id.clone();
+        byok.dispatchable = true;
+        let pin = "anthropic::claude-opus-4-8";
+        let bound = existing(Some(pin), None, None);
+        let view = display(&bound, &models, &tiers, false);
+        assert_eq!(view.label, pin);
+        assert!(view.tiers.iter().all(|row| !row.selected));
+        assert!(view
+            .groups
+            .iter()
+            .flat_map(|g| &g.models)
+            .all(|row| !row.selected));
+        let intent = ModelPickerIntent::Model("claude-opus-4-8".into());
+        let change = patch(&bound, &intent, &models, &tiers).unwrap();
+        assert_eq!(override_ref(&change.model), Some(Some("claude-opus-4-8")));
+    }
+
+    #[test]
     fn stored_genai_names_share_catalog_capabilities_without_rewriting_the_pin() {
         let mut models = models();
         models

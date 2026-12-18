@@ -1,6 +1,4 @@
-//! Pieces shared by the managed sign-in flows (Codex, Claude) and the GitHub
-//! install flow: random tokens, PKCE, the pending-login slot, and the tail
-//! every managed-catalog change runs.
+//! Codex sign-in helpers and random tokens shared with GitHub.
 
 use super::AppState;
 use crate::db;
@@ -9,7 +7,6 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use rand::RngCore;
 use sha2::{Digest, Sha256};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 
@@ -72,37 +69,6 @@ pub(crate) fn take_matching(slot: &mut Option<PendingLogin>, state: &str) -> Opt
     }
 }
 
-/// A single pending-login slot; a second `start` replaces the first.
-#[derive(Clone, Default)]
-pub(crate) struct PendingSlot(Arc<Mutex<Option<PendingLogin>>>);
-
-impl PendingSlot {
-    fn lock(&self) -> std::sync::MutexGuard<'_, Option<PendingLogin>> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    pub fn put(&self, login: PendingLogin) {
-        *self.lock() = Some(login);
-    }
-
-    pub fn clear(&self) {
-        *self.lock() = None;
-    }
-
-    pub fn take_matching(&self, state: &str) -> Option<PendingLogin> {
-        take_matching(&mut self.lock(), state)
-    }
-
-    /// Whether a live login is parked; drops an expired one.
-    pub fn has_live(&self) -> bool {
-        let mut slot = self.lock();
-        if slot.as_ref().is_some_and(|p| !p.is_live()) {
-            *slot = None;
-        }
-        slot.is_some()
-    }
-}
-
 /// Republishes the override map after a managed catalog write; listeners and
 /// tiers only move when the catalog actually `changed`.
 pub(crate) async fn publish_models(state: &AppState, changed: bool) -> Result<(), sqlx::Error> {
@@ -154,28 +120,5 @@ mod tests {
     fn random_tokens_do_not_repeat() {
         assert_ne!(new_pkce().verifier, new_pkce().verifier);
         assert_ne!(random_token(), random_token());
-    }
-
-    fn pending(state: &str) -> PendingLogin {
-        PendingLogin::new(state.into(), "private".into())
-    }
-
-    #[test]
-    fn state_is_exact_one_shot_expiring_and_replaceable() {
-        let slot = PendingSlot::default();
-        slot.put(pending("first"));
-        assert!(slot.take_matching("First").is_none());
-        slot.put(pending("second"));
-        assert!(slot.take_matching("first").is_none());
-        assert!(slot.take_matching("second").is_some());
-        assert!(slot.take_matching("second").is_none());
-        let mut expired = pending("expired");
-        expired.started = Instant::now() - LOGIN_TTL;
-        slot.put(expired);
-        assert!(slot.take_matching("expired").is_none());
-        assert!(!slot.has_live());
-        slot.put(pending("logout"));
-        slot.clear();
-        assert!(slot.take_matching("logout").is_none());
     }
 }

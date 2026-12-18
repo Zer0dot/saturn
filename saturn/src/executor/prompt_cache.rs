@@ -205,24 +205,6 @@ mod tests {
         assert!(options.cache_control.is_none());
     }
 
-    #[test]
-    fn claude_subscription_framing_keeps_the_static_boundary_and_marker_limit() {
-        let history = vec![
-            ChatMessage::system("standing"),
-            ChatMessage::user("question"),
-            ChatMessage::assistant("answer"),
-            ChatMessage::user("follow up"),
-            ChatMessage::tool(vec![ToolResponse::new("call", "result")]),
-        ];
-        let mut request = genai::chat::ChatRequest::new(with_cache_breakpoints(history));
-        let mut options = ChatOptions::default();
-        let systems = &options.extra_body.as_ref().unwrap()["system"];
-        assert_eq!(systems.as_array().unwrap().len(), 2);
-        assert!(systems[0].get("cache_control").is_none());
-        assert_eq!(systems[1]["cache_control"]["type"], "ephemeral");
-        assert_eq!(marked(&request.messages).len(), 4);
-    }
-
     #[tokio::test]
     async fn openai_tool_continuation_retains_lookup_and_write_boundaries_on_the_wire() {
         use futures::StreamExt;

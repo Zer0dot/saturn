@@ -537,7 +537,7 @@ fn build_overrides(
                     byok_provider: None,
                     resolved_key: None,
                     deny: false,
-                    limits: Default::default(),
+                    retired: false,
                     input_modalities: Default::default(),
                 },
             )
@@ -921,7 +921,7 @@ fn pre_llm_gate_passes_when_custom_api_key_env_routes_through_mapped_adapter() {
             byok_provider: None,
             resolved_key: None,
             deny: false,
-            limits: Default::default(),
+            retired: false,
             input_modalities: Default::default(),
         },
     );
@@ -946,7 +946,7 @@ fn pre_llm_gate_still_halts_for_mapped_adapter_without_custom_env_override() {
             byok_provider: None,
             resolved_key: None,
             deny: false,
-            limits: Default::default(),
+            retired: false,
             input_modalities: Default::default(),
         },
     );
@@ -1080,7 +1080,7 @@ fn kimi_alias_overrides() -> HashMap<String, saturn::config::ModelOverride> {
             byok_provider: Some(ProviderName::Moonshot),
             resolved_key: None,
             deny: false,
-            limits: Default::default(),
+            retired: false,
             input_modalities: Default::default(),
         },
     );

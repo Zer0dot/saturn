@@ -45,7 +45,7 @@ pub fn halt_message_for_error(err: &crate::executor::ExecutorError) -> Option<St
             "no provider key set for '{}' — visit /settings/provider-keys",
             adapter
         )),
-        err @ crate::executor::ExecutorError::ClaudeSubscriptionUnavailable
+        err @ crate::executor::ExecutorError::RetiredProvider
         | err @ crate::executor::ExecutorError::Refusal { .. }
         | err @ crate::executor::ExecutorError::StreamTruncated { .. }
         | err @ crate::executor::ExecutorError::Attachment(_) => Some(err.to_string()),
@@ -100,32 +100,30 @@ pub fn resolve_agent_model_binding(
 
 /// Effective per-turn context config for the agent's *resolved* model, per
 /// field: override (exact key, else the other spelling) > API-key discovery
-/// > managed catalog > built-in family default > global `[context]`.
+/// > built-in family default > global `[context]`.
 pub fn resolve_agent_context_config(
     resolved_model: &str,
     overrides: &crate::config::ModelContextOverrides,
     discovered: &crate::model_discovery::DiscoveredModels,
-    models: &crate::config::ModelOverridesMap,
     global: &crate::config::ContextConfig,
 ) -> crate::config::ContextConfig {
-    context_limits(resolved_model, overrides, discovered, models, global).0
+    context_limits(resolved_model, overrides, discovered, global).0
 }
 
 fn context_limits(
     model: &str,
     overrides: &crate::config::ModelContextOverrides,
     discovered: &[crate::model_discovery::DiscoveredModel],
-    models: &crate::config::ModelOverridesMap,
     global: &crate::config::ContextConfig,
 ) -> (crate::config::ContextConfig, Option<u32>) {
     let settings = crate::config::context_override_for(overrides, model);
-    let seeded = crate::model_discovery::seeded_context_window(discovered, models, model);
+    let seeded = crate::model_discovery::seeded_context_window(discovered, model);
     let context = crate::config::effective_context_config(model, global, settings.as_ref(), seeded);
     (context, settings.and_then(|o| o.max_output_tokens))
 }
 
 /// A judge's window: an override, a reported window, or the family default
-/// for a model Anthropic or a Claude login serves; `None` when unknown.
+/// for a model Anthropic serves; `None` when unknown.
 pub fn known_context_window(
     resolved_model: &str,
     overrides: &crate::config::ModelContextOverrides,
@@ -143,9 +141,7 @@ pub fn known_context_window(
     };
     crate::config::context_override_for(overrides, resolved_model)
         .and_then(|o| o.max_tokens)
-        .or_else(|| {
-            crate::model_discovery::reported_context_window(discovered, models, resolved_model)
-        })
+        .or_else(|| crate::model_discovery::reported_context_window(discovered, resolved_model))
         .or_else(|| {
             anthropic()
                 .then(|| crate::config::builtin_context_window(resolved_model))
@@ -463,10 +459,6 @@ fn build_turn_context(
             .discovered_models
             .read()
             .unwrap_or_else(|p| p.into_inner());
-        let models = turn
-            .models_overrides
-            .read()
-            .unwrap_or_else(|p| p.into_inner());
         // One catalog lookup keeps effort and both limits on the same revision.
         let matched = crate::model_discovery::find_discovered_for_model(&discovered, &agent_model)
             .map(std::slice::from_ref)
@@ -479,14 +471,9 @@ fn build_turn_context(
             &tiers_snapshot,
             matched,
         );
-        let (context, output_override) = context_limits(
-            &agent_model,
-            &overrides,
-            matched,
-            &models,
-            &turn.config.context,
-        );
-        let cap = crate::model_discovery::seeded_max_output_tokens(matched, &models, &agent_model);
+        let (context, output_override) =
+            context_limits(&agent_model, &overrides, matched, &turn.config.context);
+        let cap = crate::model_discovery::seeded_max_output_tokens(matched, &agent_model);
         (effort, context, cap, output_override)
     };
     let token_ratio = crate::context::calibration::TokenRatio::for_agent(

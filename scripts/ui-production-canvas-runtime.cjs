@@ -23,9 +23,6 @@ const row = id => `.ui-shell-agent-row[data-agent-id="${id}"]`;
 const notMember = 'You are not a member of this canvas; ask a member for an invite link';
 // A saved position only this canvas's viz server holds; its Welcome frame proves the socket's far end.
 const marker = 'ui-canvas-marker-' + crypto.randomBytes(6).toString('hex');
-// Sign-in status probes for provider logins this open-auth runtime is built
-// without: they 404 on every canvas, the root included.
-const UNBUILT = new Set(['auth/codex/status', 'auth/claude/status']);
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 async function until(read, predicate, label, timeout=30000) {
   const end = Date.now() + timeout;
@@ -111,7 +108,8 @@ function welcome(socket) {
     assert.deepEqual(strays,[],'requests left '+(prefix||'the root canvas'));
     assert(dynamic.length>2,'the client made its own API calls');
     assert(!seen.sockets.some(row=>row.path!==prefix+'/ws'),'a socket outside '+(prefix||'the root'));
-    const unbuilt=row=>row.status===404&&row.path.startsWith(api)&&UNBUILT.has(row.path.slice(api.length));
+    // Codex sign-in is disabled on this open-auth runtime.
+    const unbuilt=row=>row.status===404&&row.path===api+'auth/codex/status';
     const failed=seen.responses.filter(row=>row.status>=400&&!unbuilt(row));
     assert.deepEqual(failed,[],'failed responses');
     const expected=new Set(seen.responses.filter(unbuilt).map(row=>row.path));

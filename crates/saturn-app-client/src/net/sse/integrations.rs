@@ -214,18 +214,13 @@ fn tier_heal_notice(tier: &str, model: Option<&str>, set_by_user_id: &str) -> Op
 
 /// Start an authoritative status read. A monotonic ticket makes this the only
 /// writer if a pre-disconnect/poll request completes later.
-pub(super) fn refetch_status<S, F, Fut>(
-    mut status: Signal<Option<S>>,
-    mut revision: Signal<StatusRequestRevision<S>>,
-    fetch: F,
-) where
-    S: 'static,
-    F: FnOnce() -> Fut + 'static,
-    Fut: std::future::Future<Output = Result<Option<S>, String>> + 'static,
-{
+pub(super) fn refetch_codex_status(
+    mut status: Signal<Option<CodexStatus>>,
+    mut revision: Signal<CodexStatusRequestRevision>,
+) {
     let ticket = revision.write().begin();
     wasm_bindgen_futures::spawn_local(async move {
-        if let Ok(next) = fetch().await {
+        if let Ok(next) = crate::net::api::fetch_codex_status().await {
             let current = revision
                 .try_read()
                 .map(|r| r.is_current(ticket))
@@ -239,44 +234,18 @@ pub(super) fn refetch_status<S, F, Fut>(
 
 /// `*.auth_invalidated`: the background refresh loop latched needs-relogin.
 /// Fail the shared status closed at once, then refetch to reconcile the rest.
-fn handle_auth_invalidated<S, F, Fut>(
-    mut status: Signal<Option<S>>,
-    mut revision: Signal<StatusRequestRevision<S>>,
-    mut toasts: Signal<ToastState>,
-    toast: &str,
-    fetch: F,
-) where
-    S: SignInStatus + Clone + 'static,
-    F: FnOnce() -> Fut + 'static,
-    Fut: std::future::Future<Output = Result<Option<S>, String>> + 'static,
-{
-    revision.write().invalidate();
+pub(super) fn handle_codex_auth_invalidated(mut ctx: SseSignals) {
+    let mut status = ctx.codex_status;
     let current = status.try_read().map(|s| s.clone()).unwrap_or(None);
     let closed = status_after_auth_invalidation(current);
     if closed.is_some() {
         let _ = status.try_write().map(|mut w| *w = closed);
-        toasts.write().push(ToastKind::Info, toast.to_string());
+        ctx.toasts.write().push(
+            ToastKind::Info,
+            "ChatGPT sign-in expired — reconnect Codex from Settings.".to_string(),
+        );
     }
-    refetch_status(status, revision, fetch);
-}
-
-pub(super) fn handle_codex_auth_invalidated(ctx: SseSignals) {
-    handle_auth_invalidated(
-        ctx.codex_status,
-        ctx.codex_status_revision,
-        ctx.toasts,
-        "ChatGPT sign-in expired — reconnect Codex from Settings.",
-        crate::net::api::fetch_codex_status,
-    );
-}
-
-pub(super) fn handle_claude_auth_invalidated(ctx: SseSignals) {
-    handle_auth_invalidated(
-        ctx.claude_status,
-        ctx.claude_status_revision,
-        ctx.toasts,
-        crate::net::api::fetch_claude_status,
-    );
+    refetch_codex_status(status, ctx.codex_status_revision);
 }
 
 /// `models.updated` fires when the server-computed `dispatchable` set may have

@@ -35,6 +35,10 @@ fn codex_sign_in_adds_the_registered_callback_forward_and_env() {
         .env
         .iter()
         .any(|(k, v)| k == "SATURN_SELFHOST__CODEX_OAUTH" && v == "true"));
+    assert!(!spec
+        .env
+        .iter()
+        .any(|(key, _)| key == "SATURN_SELFHOST__CLAUDE_OAUTH"));
 }
 
 /// The Codex callback forward is fixed by OpenAI's client registration to

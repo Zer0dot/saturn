@@ -74,23 +74,8 @@ pub fn ProvidersAndModelsSection() -> Element {
     let codex_waiting = use_signal(|| false);
     // Pasted `localhost:1455` address, for a browser that isn't on the host.
     let mut codex_redirect = use_signal(String::new);
-    let claude_revision = use_context::<Signal<crate::models::ClaudeStatusRequestRevision>>();
-    let claude_busy = use_signal(|| false);
-    let mut claude_url = use_signal(|| None::<String>);
-    let mut claude_code = use_signal(String::new);
-    let mut observed_claude_epoch = use_signal(|| claude_revision.read().invalidation_epoch());
-    use_effect(move || {
-        let epoch = claude_revision.read().invalidation_epoch();
-        if epoch != observed_claude_epoch() {
-            observed_claude_epoch.set(epoch);
-            claude_code.set(String::new());
-            claude_url.set(None);
-        }
-    });
-    let claude_pending = claude.read().as_ref().is_some_and(|s| s.pending_login);
     let codex_pending = codex.read().as_ref().is_some_and(|s| s.pending_login);
     let codex_flow = codex_waiting() || codex_pending;
-    let claude_flow = claude_url.read().is_some() || claude_pending;
 
     // Custom ids known when a create flow opened; the first id outside it is
     // the provider just created, and gets selected once the refetch lands.
@@ -99,26 +84,18 @@ pub fn ProvidersAndModelsSection() -> Element {
     let mut want_managed = use_signal(|| None::<&'static str>);
     // A sign-in that starts takes the selection (its temporary row holds the
     // completion step); one that ends hands it to the subscription's row.
-    let mut flow_seen = use_signal(|| (false, false));
+    let mut flow_seen = use_signal(|| false);
     use_effect(move || {
         let codex_on = codex_waiting() || codex.read().as_ref().is_some_and(|s| s.pending_login);
-        let claude_on =
-            claude_url.read().is_some() || claude.read().as_ref().is_some_and(|s| s.pending_login);
-        let (codex_was, claude_was) = *flow_seen.peek();
-        if (codex_on, claude_on) == (codex_was, claude_was) {
+        if codex_on == *flow_seen.peek() {
             return;
         }
-        flow_seen.set((codex_on, claude_on));
-        if codex_on && !codex_was {
+        flow_seen.set(codex_on);
+        if codex_on {
             want_managed.set(None);
             selected.set(Some(SIGN_IN_CODEX.to_string()));
-        } else if claude_on && !claude_was {
-            want_managed.set(None);
-            selected.set(Some(SIGN_IN_CLAUDE.to_string()));
-        } else if codex_was && !codex_on {
+        } else {
             want_managed.set(Some("codex"));
-        } else if claude_was && !claude_on {
-            want_managed.set(Some("claude"));
         }
     });
     use_effect(move || {
@@ -242,18 +219,10 @@ pub fn ProvidersAndModelsSection() -> Element {
             "Sign-in in progress".to_string(),
         ));
     }
-    if claude_flow {
-        entries.push((
-            SIGN_IN_CLAUDE.to_string(),
-            SIGN_IN_CLAUDE.to_string(),
-            "Sign-in in progress".to_string(),
-        ));
-    }
     let keys: Vec<String> = entries.iter().map(|entry| entry.0.clone()).collect();
     let current = effective_selection(&keys, selected.read().as_deref()).map(str::to_string);
     let is_current = |key: &str| current.as_deref() == Some(key);
     let codex_flow_active = is_current(SIGN_IN_CODEX);
-    let claude_flow_active = is_current(SIGN_IN_CLAUDE);
     // Every listed provider keeps its inspector mounted; only the selected
     // one is shown. Key drafts and in-flight saves survive switching.
     let shown_builtin: Vec<(bool, ProviderView)> = builtin_views
@@ -362,11 +331,6 @@ pub fn ProvidersAndModelsSection() -> Element {
                                 codex_status: codex,
                                 codex_status_revision,
                                 codex_waiting,
-                                claude_status: claude,
-                                claude_revision,
-                                claude_busy,
-                                claude_url,
-                                claude_code,
                                 reload,
                             }
                         }
@@ -412,27 +376,6 @@ pub fn ProvidersAndModelsSection() -> Element {
                             }
                         }
                     }
-                    if claude_flow {
-                        div {
-                            class: "sl-inspector-slot",
-                            "data-active": if claude_flow_active { "true" } else { "false" },
-                            div {
-                                class: "sl-inspector",
-                                div {
-                                    class: "sl-inspector-head",
-                                    span { class: "sl-pill", "In progress" }
-                                }
-                                div { class: "sl-flow",
-                                    strong { class: "text-xs text-cream", "Claude" }
-                                    if let Some(url) = claude_url.read().clone() {
-                                        a { class: "text-xs text-gold", href: "{url}", target: "_blank", rel: "noopener noreferrer", "Open Claude authorization" }
-                                    }
-                                    p { class: "text-[11px] text-mute", "Copy the displayed code#state after authorization. Paste the code, not a callback URL." }
-                                    input { r#type: "password", autocomplete: "off", aria_label: "Claude authorization code", placeholder: "code#state", value: "{claude_code}", disabled: claude_busy(), oninput: move |event| claude_code.set(event.value()) }
-                                }
-                            }
-                        }
-                    }
                 }
             }
             if show_catalog() {
@@ -446,11 +389,7 @@ pub fn ProvidersAndModelsSection() -> Element {
                         .iter()
                         .map(|c| c.display_name.clone())
                         .collect::<Vec<_>>(),
-                    oauth: {
-                        let mut offers = codex.read().as_ref().map(|s| vec![("Codex", codex_catalog_configured(s))]).unwrap_or_default();
-                        if let Some(status) = claude.read().as_ref() { offers.push(("Claude", status.connected && !status.needs_relogin)); }
-                        offers
-                    },
+                    oauth: codex.read().as_ref().map(|s| vec![("Codex", codex_catalog_configured(s))]).unwrap_or_default(),
                     on_close: move |_| show_catalog.set(false),
                     on_pick_builtin: move |id: &'static str| {
                         show_catalog.set(false);
@@ -466,12 +405,9 @@ pub fn ProvidersAndModelsSection() -> Element {
                         known_custom.set(Some(known_ids.clone()));
                         add_prefill.set(Some((name, url)));
                     },
-                    on_pick_oauth: move |label: String| {
+                    on_pick_oauth: move |_| {
                         show_catalog.set(false);
                         search.set(String::new());
-                        if label == "Claude" {
-                            return;
-                        }
                         super::codex_sign_in::start_sign_in(
                             codex,
                             codex_status_revision,
@@ -513,7 +449,6 @@ fn custom_key(id: &str) -> String {
 
 /// Temporary rows for a subscription sign-in that is still in progress.
 const SIGN_IN_CODEX: &str = "signin:codex";
-const SIGN_IN_CLAUDE: &str = "signin:claude";
 
 /// The provider the inspector shows: the user's pick while it is still
 /// listed (search or removal can drop it), otherwise the first listed row.
@@ -717,8 +652,8 @@ fn codex_catalog_configured(status: &crate::models::CodexStatus) -> bool {
 /// Retire manual-refresh progress when the authoritative shared status stops
 /// being authenticated. The status read deliberately lives inside the effect,
 /// making invalidation a Dioxus dependency for an already-mounted row.
-fn use_refresh_progress_guard<S: crate::models::SignInStatus + 'static>(
-    status: Signal<Option<S>>,
+fn use_refresh_progress_guard(
+    status: Signal<Option<crate::models::CodexStatus>>,
     mut refreshing_models: Signal<bool>,
     enabled: bool,
 ) {
@@ -726,7 +661,7 @@ fn use_refresh_progress_guard<S: crate::models::SignInStatus + 'static>(
         if !enabled {
             return;
         }
-        let authenticated = status.read().as_ref().is_some_and(S::is_authenticated);
+        let authenticated = status.read().as_ref().is_some_and(codex_catalog_configured);
         if !authenticated && refreshing_models() {
             refreshing_models.set(false);
         }
@@ -746,11 +681,6 @@ fn CustomProviderRow(
     codex_status: Signal<Option<crate::models::CodexStatus>>,
     codex_status_revision: Signal<crate::models::CodexStatusRequestRevision>,
     codex_waiting: Signal<bool>,
-    claude_status: Signal<Option<crate::models::ClaudeStatus>>,
-    claude_revision: Signal<crate::models::ClaudeStatusRequestRevision>,
-    claude_busy: Signal<bool>,
-    claude_url: Signal<Option<String>>,
-    claude_code: Signal<String>,
     mut reload: Signal<u32>,
 ) -> Element {
     let mut removing = use_signal(|| false);
@@ -777,13 +707,6 @@ fn CustomProviderRow(
     );
     let mut toasts = use_context::<Signal<ToastState>>();
     let managed = provider.managed_by.is_some();
-    let managed_claude = provider.managed_by.as_deref() == Some("claude");
-    let (claude_connected, claude_relogin) = claude_status
-        .read()
-        .as_ref()
-        .map(|s| (s.connected && !s.needs_relogin, s.needs_relogin))
-        .unwrap_or_default();
-    use_refresh_progress_guard(claude_status, refreshing_models, managed_claude);
     let pid = provider.id.clone();
     let pname = provider.display_name.clone();
     let on_remove = move |_| {
@@ -886,16 +809,7 @@ fn CustomProviderRow(
                 }
             }
             if !force_open {
-                        // An OAuth-owned row has no key to paste and no models
-                        // to curate; the sign-in owns both, so Disconnect is
-                        // the only action — the others answer 409 anyway.
-                        if managed_claude {
-                            div { class: "sl-actions", style: "flex-direction:column;align-items:flex-start;",
-                                if claude_connected {
-                                } else if claude_relogin {
-                                }
-                            }
-                        } else if managed {
+                        if provider.managed_by.as_deref() == Some("codex") {
                             div {
                                 class: "sl-actions",
                                 if codex_connected {
@@ -932,7 +846,7 @@ fn CustomProviderRow(
                                     "Disconnect"
                                 }
                             }
-                        } else {
+                        } else if !managed {
                             if show_update() {
                                 CustomKeyUpdateRow {
                                     provider: provider.clone(),
@@ -1175,7 +1089,7 @@ fn ProviderCatalogDialog(
     on_close: EventHandler<()>,
     on_pick_builtin: EventHandler<&'static str>,
     on_pick_custom: EventHandler<(String, String)>,
-    on_pick_oauth: EventHandler<String>,
+    on_pick_oauth: EventHandler<()>,
 ) -> Element {
     use crate::components::shell::ModalBackdrop;
 
@@ -1236,14 +1150,13 @@ fn ProviderCatalogDialog(
                                 disabled: entry.configured,
                                 onclick: {
                                     let action = entry.action.clone();
-                                    let label = entry.label;
                                     move |_| match &action {
                                         CatalogAction::Builtin { id } => on_pick_builtin.call(id),
                                         CatalogAction::Preset { name, base_url } => {
                                             on_pick_custom.call((name.to_string(), base_url.to_string()))
                                         }
                                         CatalogAction::Custom => on_pick_custom.call((String::new(), String::new())),
-                                        CatalogAction::OAuth => on_pick_oauth.call(label.to_string()),
+                                        CatalogAction::OAuth => on_pick_oauth.call(()),
                                     }
                                 },
                                 span { class: "text-xs text-cream truncate", "{entry.label}" }

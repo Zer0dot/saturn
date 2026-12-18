@@ -438,13 +438,7 @@ fn agent_gets_context_override_stored_under_namespaced_model() {
     );
 
     let agent_model = resolve_agent_model(Some("kimi-k2.6"), &cfg, "default-fallback");
-    let eff = resolve_agent_context_config(
-        &agent_model,
-        &overrides,
-        &Vec::new(),
-        &Default::default(),
-        &cfg.context,
-    );
+    let eff = resolve_agent_context_config(&agent_model, &overrides, &Vec::new(), &cfg.context);
     assert_eq!(eff.max_tokens, 131_072);
     assert_eq!(eff.compact_threshold, 100_000);
     assert_eq!(eff.compact_tail_tokens, 20_000);
@@ -455,13 +449,7 @@ fn unoverridden_model_outside_a_known_family_gets_global_context_config() {
     let cfg = Config::default();
     let overrides = crate::config::ModelContextOverrides::new();
     let agent_model = resolve_agent_model(Some("claude-sonnet-4-6"), &cfg, "default-fallback");
-    let eff = resolve_agent_context_config(
-        &agent_model,
-        &overrides,
-        &Vec::new(),
-        &Default::default(),
-        &cfg.context,
-    );
+    let eff = resolve_agent_context_config(&agent_model, &overrides, &Vec::new(), &cfg.context);
     assert_eq!(eff, cfg.context);
 }
 
@@ -477,41 +465,23 @@ fn reported(id: &str, window: usize, output: usize) -> crate::model_discovery::D
 }
 
 #[test]
-fn context_window_precedence_runs_override_key_discovery_login_family_global() {
+fn context_window_precedence_runs_override_key_discovery_family_global() {
     let cfg = Config::default();
     let model = "anthropic::claude-opus-5-5";
     let none = crate::config::ModelContextOverrides::new();
     let resolve = |overrides: &crate::config::ModelContextOverrides,
-                   discovered: &crate::model_discovery::DiscoveredModels,
-                   login: &crate::config::ModelOverridesMap| {
-        resolve_agent_context_config(model, overrides, discovered, login, &cfg.context)
+                   discovered: &crate::model_discovery::DiscoveredModels| {
+        resolve_agent_context_config(model, overrides, discovered, &cfg.context)
     };
 
     // Nothing reported: the claude-opus-* family default, compacting at
     // the 400k Claude cap.
-    let eff = resolve(&none, &Vec::new(), &Default::default());
+    let eff = resolve(&none, &Vec::new());
     assert_eq!(eff.max_tokens, 1_000_000);
     assert_eq!(eff.compact_threshold, 400_000);
 
-    // A managed 1M window seeds the same 400k.
-    let eff = resolve(
-        &none,
-        &Vec::new(),
-    );
-    assert_eq!(eff.compact_threshold, 400_000);
-
-    // A managed window beats the family default, even when smaller;
-    // 200k windows keep the standard seeding (136k).
-    let eff = resolve(&none, &Vec::new(), &login);
-    assert_eq!(eff.max_tokens, 200_000);
-    assert_eq!(eff.compact_threshold, 136_000);
-
-    // A login entry that reported no window keeps the family default.
-    assert_eq!(eff.max_tokens, 1_000_000);
-
-    // API-key discovery beats the login window.
     let discovered = vec![reported("claude-opus-5-5", 300_000, 64_000)];
-    let eff = resolve(&none, &discovered, &login);
+    let eff = resolve(&none, &discovered);
     assert_eq!(eff.max_tokens, 300_000);
 
     // An override beats every reported window.
@@ -522,7 +492,7 @@ fn context_window_precedence_runs_override_key_discovery_login_family_global() {
             ..Default::default()
         },
     )]);
-    let eff = resolve(&overrides, &discovered, &login);
+    let eff = resolve(&overrides, &discovered);
     assert_eq!(eff.max_tokens, 150_000);
     assert_eq!(
         eff.compact_threshold,
@@ -538,14 +508,7 @@ fn context_override_matches_either_spelling_and_exact_key_wins() {
         ..Default::default()
     };
     let resolve = |overrides: &crate::config::ModelContextOverrides, model: &str| {
-        resolve_agent_context_config(
-            model,
-            overrides,
-            &Vec::new(),
-            &Default::default(),
-            &cfg.context,
-        )
-        .max_tokens
+        resolve_agent_context_config(model, overrides, &Vec::new(), &cfg.context).max_tokens
     };
     let bare = crate::config::ModelContextOverrides::from([(
         "claude-opus-5-5".to_string(),
@@ -596,19 +559,13 @@ fn context_override_resolves_per_field_across_spellings() {
         "anthropic::claude-opus-5-5",
         &overrides,
         &Vec::new(),
-        &Default::default(),
         &cfg.context,
     );
     assert_eq!(eff.max_tokens, 300_000);
     assert_eq!(eff.compact_threshold, 200_000, "exact field wins");
     assert_eq!(eff.compact_tail_tokens, 40_000);
-    let eff = resolve_agent_context_config(
-        "claude-opus-5-5",
-        &overrides,
-        &Vec::new(),
-        &Default::default(),
-        &cfg.context,
-    );
+    let eff =
+        resolve_agent_context_config("claude-opus-5-5", &overrides, &Vec::new(), &cfg.context);
     assert_eq!(
         (
             eff.max_tokens,
@@ -617,6 +574,46 @@ fn context_override_resolves_per_field_across_spellings() {
         ),
         (300_000, 250_000, 50_000)
     );
+}
+
+#[tokio::test]
+async fn turn_context_matches_the_bare_discovery_for_namespaced_opus() {
+    let pool = memory_pool().await;
+    let model = "anthropic::claude-opus-5-5";
+    let agent = crate::db::create_agent(
+        &pool,
+        "discovery capped",
+        None,
+        None,
+        None,
+        None,
+        Some(model),
+        None,
+        false,
+    )
+    .await
+    .expect("create agent");
+    let config = Arc::new(Config::default());
+    let tiers = crate::db::get_tier_settings(&pool, &config, &Vec::new(), &Default::default())
+        .await
+        .expect("tiers");
+    let deps = test_turn_deps(pool, config, Default::default());
+    let sandbox = Arc::new(SandboxPolicy {
+        enabled: false,
+        allowed_roots: vec![],
+    });
+
+    let ctx = build_turn_context(&deps, &agent, tiers.clone(), sandbox.clone(), None, None);
+    assert_eq!(ctx.max_output_tokens, None);
+    assert_eq!(ctx.context_config.max_tokens, 1_000_000);
+
+    deps.discovered_models
+        .write()
+        .unwrap()
+        .push(reported("claude-opus-5-5", 600_000, 32_000));
+    let ctx = build_turn_context(&deps, &agent, tiers, sandbox, None, None);
+    assert_eq!(ctx.max_output_tokens, Some(32_000));
+    assert_eq!(ctx.context_config.max_tokens, 600_000);
 }
 
 #[test]
@@ -634,13 +631,7 @@ fn agent_gets_discovered_context_seed_for_its_model() {
         supports_thinking: None,
     }];
     let agent_model = resolve_agent_model(Some("claude-opus-4-8"), &cfg, "default-fallback");
-    let eff = resolve_agent_context_config(
-        &agent_model,
-        &overrides,
-        &discovered,
-        &Default::default(),
-        &cfg.context,
-    );
+    let eff = resolve_agent_context_config(&agent_model, &overrides, &discovered, &cfg.context);
     assert_eq!(eff.max_tokens, 500_000);
     assert_eq!(eff.compact_threshold, 400_000);
     assert_eq!(eff.compact_tail_tokens, cfg.context.compact_tail_tokens);

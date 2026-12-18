@@ -57,11 +57,6 @@ async fn export_scrubs_plaintext_secrets_and_keeps_data() {
         .await
         .unwrap();
     assert_eq!(codex, 0, "codex refresh token must be scrubbed");
-    let claude: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM claude_auth")
-        .fetch_one(&snap)
-        .await
-        .unwrap();
-    assert_eq!(claude, 0, "Claude refresh token must be scrubbed");
     let managed: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM custom_providers WHERE managed_by IS NOT NULL")
             .fetch_one(&snap)

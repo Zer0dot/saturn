@@ -146,8 +146,6 @@ fn App() -> Element {
     // fail a mounted Settings closed. None until loaded / on hosted builds.
     use_context_provider(|| Signal::new(None::<models::CodexStatus>));
     use_context_provider(|| Signal::new(models::CodexStatusRequestRevision::default()));
-    use_context_provider(|| Signal::new(None::<models::ClaudeStatus>));
-    use_context_provider(|| Signal::new(models::ClaudeStatusRequestRevision::default()));
     let model_context = use_context_provider(|| Signal::new(ModelContextState::default()));
     use_context_provider(|| Signal::new(WebSearchState::default()));
     let presence = use_context_provider(|| Signal::new(PresenceState::default()));

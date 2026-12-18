@@ -2,7 +2,7 @@
 //! the host, attached to each canvas connection as schema `us`.
 //!
 //! It holds what belongs to the person rather than to one canvas — login
-//! (users, sessions), provider credentials (system keys, Claude/Codex OAuth,
+//! (users, sessions), provider credentials (system keys, Codex OAuth,
 //! custom providers and models), GitHub identity, and the skill/tool catalogs.
 //! Those tables exist only in `us` once adopted, so the unqualified SQL in
 //! `db::ops` resolves to them unchanged. A pool opened without a user store
@@ -22,7 +22,7 @@ pub const SCHEMA: &str = "us";
 
 /// Highest user-store migration this binary applies. A store recording a
 /// higher id was written by a newer binary and refuses to open.
-pub const LATEST_USER_STORE_MIGRATION_ID: i64 = 5;
+pub const LATEST_USER_STORE_MIGRATION_ID: i64 = 6;
 
 /// Prefix of a canvas table kept (renamed) after its rows were adopted.
 pub const LEGACY_PREFIX: &str = "legacy_p2_";
@@ -53,12 +53,13 @@ const MOVED: &[Moved] = &[
     moved("users", false, false),
     moved("sessions", false, false),
     moved("user_credentials", true, true),
-    moved("claude_auth", true, true),
     moved("codex_auth", true, true),
     moved("github_app", true, true),
     moved("github_installation", true, true),
     moved("github_pat", true, true),
     moved("github_connection", true, true),
+    // Append-only; MIGRATION_6 installs its generation trigger.
+    moved("retired_model_names", false, false),
     moved("custom_providers", false, true),
     moved("custom_models", false, true),
     moved("skills", false, false),
@@ -446,6 +447,20 @@ WHEN EXISTS (SELECT 1 FROM retired_canvases WHERE id=NEW.canvas)
 BEGIN SELECT RAISE(ABORT,'canvas is retired'); END;
 "#;
 
+const MIGRATION_6: &str = r#"
+CREATE TABLE retired_model_names (name TEXT PRIMARY KEY NOT NULL);
+CREATE TRIGGER gen_retired_model_names_ai AFTER INSERT ON retired_model_names BEGIN
+    UPDATE store_generation SET gen = gen + 1 WHERE id = 1;
+END;
+INSERT OR IGNORE INTO retired_model_names (name)
+    SELECT p.wire_protocol || '::' || m.model_id FROM custom_providers p
+    JOIN custom_models m ON p.id=m.provider_id WHERE p.managed_by='claude';
+DROP TABLE IF EXISTS claude_auth;
+DELETE FROM custom_providers WHERE managed_by = 'claude';
+DELETE FROM refresh_leases WHERE name = 'claude';
+DELETE FROM adopted_tables WHERE table_name = 'claude_auth';
+"#;
+
 fn generation_triggers() -> String {
     let mut sql = String::new();
     for table in MOVED.iter().filter(|t| t.cached) {
@@ -537,6 +552,12 @@ async fn migrate_store_on(conn: &mut SqliteConnection) -> Result<(), UserStoreEr
             .execute(&mut *tx)
             .await?;
     }
+    if found < 6 {
+        sqlx::raw_sql(MIGRATION_6).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO schema_migrations VALUES (6,unixepoch())")
+            .execute(&mut *tx)
+            .await?;
+    }
     tx.commit().await?;
     Ok(())
 }
@@ -612,6 +633,13 @@ async fn copy_into_store(
             None
         };
         let Some(source) = source else { continue };
+        if !live
+            && name == "custom_providers"
+            && main_table_exists(&mut tx, "legacy_p2_recovery_names").await?
+        {
+            sqlx::query("INSERT OR IGNORE INTO us.retired_model_names SELECT name FROM main.legacy_p2_recovery_names")
+                .execute(&mut *tx).await?;
+        }
 
         let store_rows = count(&mut tx, &format!("us.\"{name}\"")).await?;
         if !(table.empty_only && store_rows > 0) {

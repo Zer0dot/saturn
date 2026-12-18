@@ -752,7 +752,7 @@ impl ExecutorContext {
                     .unwrap_or_else(|e| e.into_inner());
                 crate::config::resolve_dispatch_provider(&overrides, self.model.as_str())
             };
-            let mut chat_req = ChatRequest::new(prepare_request_messages(
+            let chat_req = ChatRequest::new(prepare_request_messages(
                 messages.clone(),
                 dispatch_provider,
                 self.model.as_str(),

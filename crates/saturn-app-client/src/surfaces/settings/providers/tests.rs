@@ -89,15 +89,8 @@ fn nested(selected: &str) -> ModelsProvidersData {
             models: 1,
             ..Default::default()
         },
-        claude: ClaudeView {
-            available: true,
-            connected: true,
-            models: 1,
-            ..Default::default()
-        },
         contexts: vec![
             context("codex-model", "codex", true),
-            context("claude-model", "claude", false),
             context("managed-model", "models-only:custom:m1", false),
         ],
         models_only: vec![ModelsOnlyRow {
@@ -114,20 +107,16 @@ fn subscription_and_models_only_rows_nest_only_their_own_overrides() {
         render(|| rsx! { ModelsProvidersView { data: nested("codex"), on_intent: |_| {} } });
     assert!(codex.contains("aria-label=\"Overrides for codex-model\""));
     assert!(codex.contains("Override set"));
-    assert!(!codex.contains("Overrides for claude-model"));
     assert!(!codex.contains("Overrides for managed-model"));
     assert!(!codex.contains("provider-model-check"));
     assert!(codex.contains("aria-expanded=\"false\""));
     assert!(!codex.contains("Apply overrides"));
-    let claude =
-        render(|| rsx! { ModelsProvidersView { data: nested("claude"), on_intent: |_| {} } });
-    assert!(claude.contains("Overrides for claude-model"));
-    assert!(!claude.contains("Overrides for codex-model"));
     let managed = render(
         || rsx! { ModelsProvidersView { data: nested("models-only:custom:m1"), on_intent: |_| {} } },
     );
     assert!(managed.contains("Models only · 1 models"));
     assert!(managed.contains("Overrides for managed-model"));
+    assert!(!managed.contains("Overrides for codex-model"));
     assert!(managed.contains("Read only"));
     for mutation in ["type=\"password\"", "Remove", "Disconnect", "Apply key"] {
         assert!(!managed.contains(mutation), "{mutation}");
@@ -183,38 +172,27 @@ fn external_refresh_moves_the_button_out_and_keeps_it_through_load_and_error() {
 }
 
 #[test]
-fn claude_absent_route_is_hidden_and_expired_account_is_honestly_labelled() {
-    let absent = render(
-        || rsx! { ModelsProvidersView { data: ModelsProvidersData { loaded: true, chosen: "claude".into(), ..Default::default() }, on_intent: |_| {} } },
-    );
-    assert!(!absent.contains("Claude"));
-    assert!(!absent.contains("Connect / reconnect Claude"));
-    let expired = render(
-        || rsx! { ModelsProvidersView { data: ModelsProvidersData { loaded: true, chosen: "claude".into(), claude: ClaudeView { available: true, connected: true, needs_relogin: true, pending_login: true, ..Default::default() }, ..Default::default() }, on_intent: |_| {} } },
-    );
-    for copy in [
-        "Claude",
-        "No API-key fallback",
-        "Authorization code#state",
-        "not paste a callback URL",
-        "Sign-in expired; reconnect required.",
-    ] {
-        assert!(expired.contains(copy), "missing {copy}");
-    }
-    assert!(expired.contains("type=\"password\""));
-    let refresh = expired
-        .split("Refresh Claude models")
-        .next()
+fn provider_catalog_offers_anthropic_keys_and_only_codex_sign_in() {
+    let html = render(|| {
+        let mut data = nested("codex");
+        data.catalog.push(("anthropic".into(), "Anthropic".into()));
+        rsx! { ModelsProvidersView { data, on_intent: |_| {} } }
+    });
+    let catalog = html
+        .split_once("id=\"provider-catalog\"")
         .unwrap()
-        .rsplit("<button")
-        .next()
-        .unwrap();
-    assert!(
-        refresh.contains("disabled"),
-        "expired account must not refresh: {refresh}"
-    );
-    assert!(!expired.contains("localhost:"));
+        .1
+        .split_once("</select>")
+        .unwrap()
+        .0;
+    let values: Vec<_> = catalog
+        .split("value=\"")
+        .skip(1)
+        .map(|option| option.split_once('"').unwrap().0)
+        .collect();
+    assert_eq!(values, ["", "anthropic", "custom", "codex"]);
 }
+
 fn ladder_fixture() -> LadderData {
     let levels = |l: &[&str]| l.iter().map(|x| x.to_string()).collect::<Vec<_>>();
     let model = |id: &str, efforts: Vec<String>| LadderModel {

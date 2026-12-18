@@ -216,47 +216,20 @@ pub(crate) async fn rebuild_overrides(
     let merged = config.merged_models();
     let mut map = crate::config::build_models_overrides(&merged);
     let custom =
-        db::list_custom_model_overrides(pool, credential_key, config.selfhost.managed_providers())
-            .await?;
+        db::list_custom_model_overrides(pool, credential_key, config.selfhost.codex_oauth).await?;
     crate::config::overlay_custom_models(&mut map, custom);
-    let mut guard = models_overrides.write().unwrap_or_else(|e| e.into_inner());
-    // Executing clients retain their resolved model through tool rounds and
-    // compaction. Keep removed Claude names denied for this process lifetime:
-    // dropping their ownership here would silently spend Anthropic's BYOK key.
-    // A fresh login's live row naturally replaces its tombstone.
-    for (name, previous) in guard.iter() {
-        if previous.claude_oauth && !map.contains_key(name) {
-            map.insert(
-                name.clone(),
-                crate::config::ModelOverride {
-                    deny: true,
-                    ..Default::default()
-                },
-            );
-        }
-    }
-    *guard = map;
+    *models_overrides.write().unwrap_or_else(|e| e.into_inner()) = map;
     Ok(())
 }
 
-/// Which managed sign-in owns an override entry, live or tombstoned.
-fn managed_owner(entry: &crate::config::ModelOverride) -> Option<&'static str> {
+pub(super) fn codex_model_names(state: &AppState) -> std::collections::HashSet<String> {
     let codex = crate::config::normalize_base_url(crate::codex_oauth::BASE_URL);
-    (entry.endpoint.as_deref() == Some(codex.as_str())).then_some(super::auth_codex::MANAGED_BY)
-}
-
-/// Every override-map name `managed_by` owns, tombstones included: the set a
-/// sign-out interrupts, whatever routed the turn there.
-pub(super) fn managed_model_names(
-    state: &AppState,
-    managed_by: &str,
-) -> std::collections::HashSet<String> {
     state
         .models_overrides
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .iter()
-        .filter(|(_, entry)| managed_owner(entry) == Some(managed_by))
+        .filter(|(_, entry)| entry.endpoint.as_deref() == Some(codex.as_str()))
         .map(|(name, _)| name.clone())
         .collect()
 }

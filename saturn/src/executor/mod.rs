@@ -227,8 +227,8 @@ pub enum ExecutorError {
     /// Pre-LLM gate: no BYOK key; dispatcher flips the agent to `Errored`.
     #[error("No provider key set for '{adapter}' — set one in /settings/provider-keys")]
     MissingProviderKey { adapter: String },
-    #[error("Claude account sign-in is unavailable — reconnect Claude in Settings → Providers")]
-    ClaudeSubscriptionUnavailable,
+    #[error("This provider was removed. Choose a different model for the agent or its tier, then retry.")]
+    RetiredProvider,
     /// Classifier decline (`stop_reason:"refusal"`, HTTP 200, empty content);
     /// terminal — any configured server-side fallback declined too.
     #[error("model '{model}' declined the request (safety refusal)")]

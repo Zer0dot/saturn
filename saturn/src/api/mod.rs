@@ -123,15 +123,16 @@ impl AppState {
     /// an entry the name has no endpoint or key of its own and would dispatch
     /// on the adapter's BYOK slot.
     pub fn is_valid_model_value(&self, value: &str) -> bool {
-        if self.config.is_valid_model_value(value) {
-            return true;
-        }
-        if self
+        let model = self.config.resolve_model(value);
+        if let Some(entry) = self
             .models_overrides
             .read()
             .unwrap_or_else(|p| p.into_inner())
-            .contains_key(value)
+            .get(&model)
         {
+            return !entry.retired;
+        }
+        if self.config.is_valid_model_value(value) {
             return true;
         }
         let guard = self

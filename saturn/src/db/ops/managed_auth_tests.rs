@@ -1,5 +1,5 @@
 use super::*;
-use crate::credentials::{decrypt, CredentialKey};
+use crate::credentials::CredentialKey;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::SqlitePool;
 
@@ -21,16 +21,13 @@ async fn pool() -> SqlitePool {
     pool
 }
 
-async fn login(pool: &SqlitePool, owner: &str, access: &str, refresh: &str) -> String {
-    let (wire, endpoint, model) = match owner {
-        "codex" => (
-            "openai_resp",
-            "https://chatgpt.com/backend-api/codex/",
-            "gpt-test",
-        ),
-        "claude" => ("anthropic", "https://api.anthropic.com/", "claude-test"),
-        _ => panic!("unsupported test owner"),
-    };
+async fn login(pool: &SqlitePool) -> String {
+    let owner = "codex";
+    let endpoint = "https://chatgpt.com/backend-api/codex/";
+    let wire = "openai_resp";
+    let model = "gpt-test";
+    let access = "codex-access";
+    let refresh = "codex-refresh";
     save_managed_provider_login(
         pool,
         &key(),
@@ -54,244 +51,39 @@ async fn login(pool: &SqlitePool, owner: &str, access: &str, refresh: &str) -> S
     .unwrap()
 }
 
-async fn refresh(pool: &SqlitePool, generation: &str, access: &str, token: &str) -> Option<String> {
-    save_managed_provider_login(
-        pool,
-        &key(),
-        "claude",
-        "Claude",
-        "https://api.anthropic.com/",
-        "anthropic",
-        access,
-        None,
-        false,
-        CodexRefresh {
-            token,
-            account_id: None,
-            plan: None,
-            expires_at: 200,
-            expect_generation: Some(generation),
-        },
-    )
-    .await
-    .unwrap()
-}
-
 #[tokio::test]
-async fn claude_migration_preserves_codex_and_enforces_single_account() {
-    let pool = pool().await;
-    login(&pool, "codex", "codex-access", "codex-refresh").await;
-    sqlx::raw_sql("DROP TABLE claude_auth; DELETE FROM schema_migrations WHERE id = 28;")
-        .execute(&pool)
-        .await
-        .unwrap();
-
-    crate::db::run_migrations(&pool).await.unwrap();
-    crate::db::run_migrations(&pool).await.unwrap();
-    assert_eq!(
-        get_codex_refresh_state(&pool, &key())
-            .await
-            .unwrap()
-            .unwrap()
-            .0,
-        "codex-refresh"
-    );
-    assert!(get_claude_auth(&pool).await.unwrap().is_none());
-    login(&pool, "claude", "access", "refresh").await;
-    assert!(sqlx::query("INSERT INTO claude_auth SELECT 2, encrypted_refresh, account_id, plan, expires_at, refresh_failed, generation, updated_at FROM claude_auth")
-        .execute(&pool).await.is_err());
-    let applied: i64 = sqlx::query_scalar("SELECT MAX(id) FROM schema_migrations")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert_eq!(applied, crate::db::LATEST_MIGRATION_ID);
-}
-
-#[tokio::test]
-async fn claude_rotation_encrypts_both_tokens_and_preserves_identity_and_catalog() {
-    let pool = pool().await;
-    let id = login(&pool, "claude", "access-one", "refresh-one").await;
-    let codex_id = login(&pool, "codex", "codex-access", "codex-refresh").await;
-    let (_, generation) = get_claude_refresh_state(&pool, &key())
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(mark_claude_refresh_failed_for(&pool, &generation)
-        .await
-        .unwrap());
-    assert_eq!(
-        refresh(&pool, &generation, "access-two", "refresh-two").await,
-        Some(id.clone())
-    );
-
-    let (token, updated_generation) = get_claude_refresh_state(&pool, &key())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(token, "refresh-two");
-    assert_ne!(generation, updated_generation);
-    let blob: Vec<u8> =
-        sqlx::query_scalar("SELECT encrypted_refresh FROM claude_auth WHERE id = 1")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert_ne!(blob, b"refresh-two");
-    assert_eq!(decrypt(&key(), &blob).unwrap(), "refresh-two");
-    let access_blob: Vec<u8> =
-        sqlx::query_scalar("SELECT encrypted_key FROM custom_providers WHERE id = ?")
-            .bind(&id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert_ne!(access_blob, b"access-two");
-    assert_eq!(decrypt(&key(), &access_blob).unwrap(), "access-two");
-    let auth = get_claude_auth(&pool).await.unwrap().unwrap();
-    assert_eq!(auth.account_id.as_deref(), Some("claude"));
-    assert_eq!(auth.plan.as_deref(), Some("subscription"));
-    assert_eq!(auth.expires_at, 200);
-    assert!(!auth.refresh_failed);
-    let public_auth = serde_json::to_value(auth).unwrap();
-    assert_eq!(public_auth.as_object().unwrap().len(), 5);
-    assert!(public_auth.get("encrypted_refresh").is_none());
-    assert!(public_auth.get("generation").is_none());
-    assert_eq!(list_custom_models(&pool, &id).await.unwrap().len(), 1);
-    assert_eq!(list_custom_models(&pool, &codex_id).await.unwrap().len(), 1);
-    assert_eq!(
-        get_managed_provider_access_token(&pool, &key(), "codex")
-            .await
-            .unwrap()
-            .as_deref(),
-        Some("codex-access")
-    );
-}
-
-#[tokio::test]
-async fn stale_claude_refresh_cannot_overwrite_relogin_or_resurrect_logout() {
-    let pool = pool().await;
-    login(&pool, "claude", "old-access", "old-refresh").await;
-    login(&pool, "codex", "codex-access", "codex-refresh").await;
-    let (_, old_generation) = get_claude_refresh_state(&pool, &key())
-        .await
-        .unwrap()
-        .unwrap();
-    delete_codex_login(&pool, "claude").await.unwrap();
-    login(&pool, "claude", "new-access", "new-refresh").await;
-
-    assert!(
-        refresh(&pool, &old_generation, "stale-access", "stale-refresh")
-            .await
-            .is_none()
-    );
-    assert!(!mark_claude_refresh_failed_for(&pool, &old_generation)
-        .await
-        .unwrap());
-    assert!(
-        !get_claude_auth(&pool)
-            .await
-            .unwrap()
-            .unwrap()
-            .refresh_failed
-    );
-    assert_eq!(
-        get_managed_provider_access_token(&pool, &key(), "claude")
-            .await
-            .unwrap()
-            .as_deref(),
-        Some("new-access")
-    );
-    assert_eq!(
-        get_claude_refresh_state(&pool, &key())
-            .await
-            .unwrap()
-            .unwrap()
-            .0,
-        "new-refresh"
-    );
-    delete_codex_login(&pool, "claude").await.unwrap();
-    assert!(
-        refresh(&pool, &old_generation, "stale-access", "stale-refresh")
-            .await
-            .is_none()
-    );
-    assert!(get_claude_auth(&pool).await.unwrap().is_none());
-    assert!(get_managed_provider_access_token(&pool, &key(), "claude")
-        .await
-        .unwrap()
-        .is_none());
-    assert!(get_codex_auth(&pool).await.unwrap().is_some());
-}
-
-#[tokio::test]
-async fn orphaned_claude_refresh_cleanup_does_not_remove_codex_auth() {
-    let pool = pool().await;
-    login(&pool, "claude", "access", "refresh").await;
-    login(&pool, "codex", "codex-access", "codex-refresh").await;
-    let (_, generation) = get_claude_refresh_state(&pool, &key())
-        .await
-        .unwrap()
-        .unwrap();
-    delete_managed_provider(&pool, "claude").await.unwrap();
-    assert!(get_claude_auth(&pool).await.unwrap().is_some());
-    assert!(refresh(&pool, &generation, "stale-access", "stale-refresh")
-        .await
-        .is_none());
-    assert!(get_claude_auth(&pool).await.unwrap().is_none());
-    assert_eq!(
-        get_codex_refresh_state(&pool, &key())
-            .await
-            .unwrap()
-            .unwrap()
-            .0,
-        "codex-refresh"
-    );
-}
-
-#[tokio::test]
-async fn managed_deletions_clear_only_the_owners_credential_and_model_pins() {
-    for owner in ["claude", "codex"] {
-        for by_id in [false, true] {
-            let pool = pool().await;
-            let claude = login(&pool, "claude", "access", "refresh").await;
-            let codex = login(&pool, "codex", "codex-access", "codex-refresh").await;
-            let (removed, kept, model) = match owner {
-                "claude" => (&claude, &codex, "anthropic::claude-test"),
-                _ => (&codex, &claude, "openai_resp::gpt-test"),
-            };
-            sqlx::query("INSERT INTO agents (id, title, model, last_activity, created_at) VALUES ('pinned', 'Pinned', ?, 0, 0)")
+async fn managed_deletions_clear_credential_and_model_pins() {
+    for by_id in [false, true] {
+        let pool = pool().await;
+        let removed = login(&pool).await;
+        let model = "openai_resp::gpt-test";
+        sqlx::query("INSERT INTO agents (id, title, model, last_activity, created_at) VALUES ('pinned', 'Pinned', ?, 0, 0)")
                 .bind(model).execute(&pool).await.unwrap();
-            if by_id {
-                assert!(delete_provider_with_credential(&pool, removed)
-                    .await
-                    .unwrap());
-            } else {
-                delete_codex_login(&pool, owner).await.unwrap();
-            }
-            assert_eq!(
-                get_codex_auth(&pool).await.unwrap().is_some(),
-                owner != "codex"
-            );
-            assert_eq!(
-                get_claude_auth(&pool).await.unwrap().is_some(),
-                owner != "claude"
-            );
-            let providers = list_custom_providers_with_key_status(&pool).await.unwrap();
-            assert_eq!(providers.len(), 1);
-            assert_eq!(&providers[0].0.id, kept);
-            let model: Option<String> =
-                sqlx::query_scalar("SELECT model FROM agents WHERE id = 'pinned'")
-                    .fetch_one(&pool)
-                    .await
-                    .unwrap();
-            assert!(model.is_none());
+        if by_id {
+            assert!(delete_provider_with_credential(&pool, &removed)
+                .await
+                .unwrap());
+        } else {
+            delete_codex_login(&pool, "codex").await.unwrap();
         }
+        assert!(get_codex_auth(&pool).await.unwrap().is_none());
+        assert!(list_custom_providers_with_key_status(&pool)
+            .await
+            .unwrap()
+            .is_empty());
+        let model: Option<String> =
+            sqlx::query_scalar("SELECT model FROM agents WHERE id = 'pinned'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(model.is_none());
     }
 }
 
 #[tokio::test]
-async fn managed_model_filters_independently_withhold_owners_without_byok_fallback() {
+async fn managed_model_filters_withhold_codex_without_byok_fallback() {
     let pool = pool().await;
-    login(&pool, "claude", "claude-access", "claude-refresh").await;
-    login(&pool, "codex", "codex-access", "codex-refresh").await;
+    login(&pool).await;
     let byok = insert_custom_provider(
         &pool,
         &key(),
@@ -305,127 +97,42 @@ async fn managed_model_filters_independently_withhold_owners_without_byok_fallba
     insert_custom_model(&pool, &byok, "byok-test", "BYOK", None)
         .await
         .unwrap();
-    for codex in [false, true] {
-        for claude in [false, true] {
-            let enabled = ManagedProviders { codex, claude };
-            let overrides = list_custom_model_overrides(&pool, &key(), enabled)
-                .await
-                .unwrap();
-            assert_eq!(overrides.len(), 3);
-            let discovery = list_custom_models_for_discovery(&pool, enabled)
-                .await
-                .unwrap();
-            let keyed = keyed_custom_model_names(&pool, enabled).await.unwrap();
-            for (name, is_enabled, is_claude) in [
-                ("anthropic::claude-test", claude, true),
-                ("openai_resp::gpt-test", codex, false),
-                ("openai::byok-test", true, false),
-            ] {
-                let (_, value) = overrides.iter().find(|(n, _)| n == name).unwrap();
-                assert_eq!(value.deny, !is_enabled, "{name}");
-                assert_eq!(value.resolved_key.is_some(), is_enabled, "{name}");
-                assert_eq!(value.claude_oauth, is_claude, "{name}");
-                if !is_enabled {
-                    assert!(value.endpoint.is_none());
-                    assert!(value.byok_provider.is_none());
-                    assert!(value.api_key_env.is_none());
-                }
-                assert_eq!(
-                    discovery.iter().any(|m| m.genai_name == name),
-                    is_enabled,
-                    "{name}"
-                );
-                assert_eq!(keyed.iter().any(|n| n == name), is_enabled, "{name}");
+    for enabled in [false, true] {
+        let overrides = list_custom_model_overrides(&pool, &key(), enabled)
+            .await
+            .unwrap();
+        assert_eq!(overrides.len(), 2);
+        let discovery = list_custom_models_for_discovery(&pool, enabled)
+            .await
+            .unwrap();
+        let keyed = keyed_custom_model_names(&pool, enabled).await.unwrap();
+        for (name, is_enabled) in [
+            ("openai_resp::gpt-test", enabled),
+            ("openai::byok-test", true),
+        ] {
+            let (_, value) = overrides.iter().find(|(n, _)| n == name).unwrap();
+            assert_eq!(value.deny, !is_enabled, "{name}");
+            assert_eq!(value.resolved_key.is_some(), is_enabled, "{name}");
+            if !is_enabled {
+                assert!(value.endpoint.is_none());
+                assert!(value.byok_provider.is_none());
+                assert!(value.api_key_env.is_none());
             }
+            assert_eq!(
+                discovery.iter().any(|m| m.genai_name == name),
+                is_enabled,
+                "{name}"
+            );
+            assert_eq!(keyed.iter().any(|n| n == name), is_enabled, "{name}");
         }
     }
-    assert_eq!(
-        list_custom_models_for_discovery(&pool, true)
-            .await
-            .unwrap()
-            .len(),
-        3
-    );
-    assert_eq!(
-        list_custom_models_for_discovery(&pool, false)
-            .await
-            .unwrap()
-            .len(),
-        1
-    );
-    assert_eq!(
-        keyed_custom_model_names(&pool, true).await.unwrap().len(),
-        3
-    );
-    assert_eq!(
-        keyed_custom_model_names(&pool, false).await.unwrap().len(),
-        1
-    );
-    assert!(ManagedProviders::from(true).enabled("claude"));
-    assert!(ManagedProviders::from(true).enabled("codex"));
-    assert!(!ManagedProviders::from(true).enabled("unknown"));
-    assert_eq!(
-        list_custom_model_overrides(&pool, &key(), false)
-            .await
-            .unwrap()
-            .iter()
-            .filter(|(_, value)| value.deny)
-            .count(),
-        2
-    );
-}
-
-#[tokio::test]
-async fn unusable_claude_credentials_fail_closed_without_affecting_codex() {
-    let pool = pool().await;
-    let claude = login(&pool, "claude", "claude-access", "claude-refresh").await;
-    login(&pool, "codex", "codex-access", "codex-refresh").await;
-    let wrong_key = CredentialKey::from_secret("unrelated-key");
-    assert!(get_claude_refresh_state(&pool, &wrong_key)
-        .await
-        .unwrap()
-        .is_none());
-    assert!(
-        get_claude_auth(&pool)
-            .await
-            .unwrap()
-            .unwrap()
-            .refresh_failed
-    );
-    assert!(!get_codex_auth(&pool).await.unwrap().unwrap().refresh_failed);
-    sqlx::query("UPDATE custom_providers SET encrypted_key = X'00' WHERE id = ?")
-        .bind(&claude)
-        .execute(&pool)
-        .await
-        .unwrap();
-    let overrides = list_custom_model_overrides(&pool, &key(), true)
-        .await
-        .unwrap();
-    let (_, claude) = overrides
-        .iter()
-        .find(|(n, _)| n == "anthropic::claude-test")
-        .unwrap();
-    assert!(claude.deny);
-    assert!(claude.claude_oauth);
-    assert!(claude.resolved_key.is_none());
-    assert!(get_managed_provider_access_token(&pool, &key(), "claude")
-        .await
-        .unwrap()
-        .is_none());
-    let (_, codex) = overrides
-        .iter()
-        .find(|(n, _)| n == "openai_resp::gpt-test")
-        .unwrap();
-    assert!(!codex.deny);
-    assert_eq!(codex.resolved_key.as_deref(), Some("codex-access"));
 }
 
 #[tokio::test]
 async fn unsupported_managed_owners_cannot_select_auth_tables_or_dispatch() {
     let pool = pool().await;
-    login(&pool, "codex", "codex-access", "codex-refresh").await;
-    login(&pool, "claude", "claude-access", "claude-refresh").await;
-    let unknown = "claude_auth; DELETE FROM codex_auth";
+    login(&pool).await;
+    let unknown = "unknown; DELETE FROM codex_auth";
     assert!(save_managed_provider_login(
         &pool,
         &key(),
@@ -474,7 +181,6 @@ async fn unsupported_managed_owners_cannot_select_auth_tables_or_dispatch() {
         .find(|(n, _)| n == "anthropic::unknown-model")
         .unwrap();
     assert!(value.deny);
-    assert!(!value.claude_oauth);
     assert!(value.resolved_key.is_none());
     assert!(list_custom_models_for_discovery(&pool, true)
         .await
@@ -495,12 +201,89 @@ async fn unsupported_managed_owners_cannot_select_auth_tables_or_dispatch() {
             .0,
         "codex-refresh"
     );
+}
+
+#[tokio::test]
+async fn retired_login_preserves_pins_without_letting_new_providers_inherit_them() {
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    crate::db::run_migrations_through(&pool, 46).await.unwrap();
+    sqlx::raw_sql("INSERT INTO custom_providers VALUES ('a','Claude','https://api.anthropic.com','anthropic',x'01',1,'claude');
+        INSERT INTO custom_models VALUES ('m','a','model-a','A',NULL,1);
+        INSERT INTO settings (key,value) VALUES ('tier_normal','anthropic::model-a');
+        INSERT INTO agents (id,title,model,last_activity,created_at) VALUES ('pinned','Pinned','anthropic::model-a',0,0);
+        CREATE TABLE legacy_p2_custom_providers_123 AS SELECT * FROM custom_providers;
+        CREATE TABLE legacy_p2_custom_models_123 AS SELECT * FROM custom_models;
+        UPDATE legacy_p2_custom_models_123 SET model_id='inactive-only';
+        CREATE TABLE legacy_p2_claude_auth_123 AS SELECT * FROM claude_auth;
+        INSERT INTO custom_providers VALUES ('b','Custom','https://example.com','anthropic',x'02',2,NULL);
+        INSERT INTO custom_models VALUES ('n','b','model-a','A',NULL,1);")
+        .execute(&pool).await.unwrap();
+    crate::db::run_migrations(&pool).await.unwrap();
+    assert!(sqlx::query_scalar::<_, bool>(
+        "SELECT NOT EXISTS(SELECT 1 FROM legacy_p2_custom_providers_123)
+        AND NOT EXISTS(SELECT 1 FROM legacy_p2_custom_models_123)
+        AND NOT EXISTS(SELECT 1 FROM sqlite_master WHERE name='legacy_p2_claude_auth_123')
+        AND EXISTS(SELECT 1 FROM custom_providers WHERE id='b' AND encrypted_key=x'02')
+        AND EXISTS(SELECT 1 FROM custom_models WHERE id='n')
+        AND EXISTS(SELECT 1 FROM agents WHERE model='anthropic::model-a')
+        AND EXISTS(SELECT 1 FROM settings WHERE key='tier_normal' AND value='anthropic::model-a')"
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap());
+    let overrides = list_custom_model_overrides(&pool, &key(), false)
+        .await
+        .unwrap();
+    assert_eq!(overrides.len(), 1);
+    let (name, entry) = &overrides[0];
+    assert_eq!(name, "anthropic::model-a");
+    assert!(entry.retired && entry.deny);
+    assert!(entry.resolved_key.is_none() && entry.endpoint.is_none());
+    assert!(list_custom_models_for_discovery(&pool, true)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(delete_provider_with_credential(&pool, "b").await.unwrap());
     assert_eq!(
-        get_claude_refresh_state(&pool, &key())
-            .await
-            .unwrap()
-            .unwrap()
-            .0,
-        "claude-refresh"
+        get_setting(&pool, "tier_normal").await.unwrap().as_deref(),
+        Some("anthropic::model-a")
     );
+    let config = crate::config::Config::default();
+    let custom = insert_custom_provider(
+        &pool,
+        &key(),
+        "Claude",
+        "https://example.com/",
+        "anthropic",
+        Some("byok"),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        insert_custom_model_checked(&pool, &config, &custom, "model-a", "A", None).await,
+        Err(CustomModelMutationError::NameTaken)
+    ));
+    insert_custom_model_checked(&pool, &config, &custom, "model-b", "B", None)
+        .await
+        .unwrap();
+    let other = insert_custom_provider(
+        &pool,
+        &key(),
+        "Other",
+        "https://example.com/",
+        "openai",
+        Some("byok"),
+    )
+    .await
+    .unwrap();
+    insert_custom_model_checked(&pool, &config, &other, "model-a", "A", None)
+        .await
+        .unwrap();
+    assert!(wire_protocol_change_collides(&pool, &other, "anthropic")
+        .await
+        .unwrap());
 }

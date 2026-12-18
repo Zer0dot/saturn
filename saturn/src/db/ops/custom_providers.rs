@@ -3,7 +3,7 @@ use crate::db::models::*;
 use sqlx::{SqliteConnection, SqlitePool};
 use tracing::warn;
 
-use super::{codex_auth::ManagedAuth, new_id, now};
+use super::{new_id, now};
 
 // User-registered OpenAI-compatible providers; key encrypted like credentials.
 // Models fold into the live override map at startup and on every mutation.
@@ -226,32 +226,6 @@ pub async fn list_custom_models(
     .await
 }
 
-/// Enabled managed sign-ins; unknown owners are always withheld.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ManagedProviders {
-    pub codex: bool,
-    pub claude: bool,
-}
-
-impl ManagedProviders {
-    pub fn enabled(&self, owner: &str) -> bool {
-        match owner {
-            "codex" => self.codex,
-            "claude" => self.claude,
-            _ => false,
-        }
-    }
-}
-
-impl From<bool> for ManagedProviders {
-    fn from(enabled: bool) -> Self {
-        Self {
-            codex: enabled,
-            claude: enabled,
-        }
-    }
-}
-
 /// Loads `(genai_name, ModelOverride)` pairs for the override map;
 /// `genai_name` = `<wire_protocol>::<model_id>` pins the genai adapter. Bad
 /// rows without a usable key retain denied ownership.
@@ -260,9 +234,8 @@ impl From<bool> for ManagedProviders {
 pub async fn list_custom_model_overrides(
     pool: &SqlitePool,
     credential_key: &CredentialKey,
-    include_managed: impl Into<ManagedProviders>,
+    include_codex: bool,
 ) -> Result<Vec<(String, crate::config::ModelOverride)>, sqlx::Error> {
-    let include_managed = include_managed.into();
     // Deterministic order so a `<wire>::<model>` claimed by two providers
     // resolves to the same one every rebuild — `overlay_custom_models` keeps
     // the first, and a flip-flopping winner silently changes which account
@@ -282,18 +255,18 @@ pub async fn list_custom_model_overrides(
     )> = sqlx::query_as(
         "SELECT p.id, p.wire_protocol, p.base_url, p.encrypted_key, m.model_id, p.managed_by \
          FROM custom_models m JOIN custom_providers p ON m.provider_id = p.id \
+         WHERE NOT EXISTS (SELECT 1 FROM retired_model_names r WHERE r.name = p.wire_protocol || '::' || m.model_id) \
          ORDER BY p.created_at, p.rowid, m.created_at, m.rowid",
     )
     .fetch_all(pool)
     .await?;
 
-    let claude_limits = super::get_claude_login_limits(pool).await?;
     let mut discoveries = std::collections::HashMap::new();
     let mut out = Vec::with_capacity(rows.len());
     for (provider_id, wire_protocol, base_url, encrypted_key, model_id, managed_by) in rows {
         if managed_by
             .as_deref()
-            .is_some_and(|owner| !include_managed.enabled(owner))
+            .is_some_and(|owner| owner != "codex" || !include_codex)
         {
             out.push((
                 format!("{}::{}", wire_protocol, model_id),
@@ -312,14 +285,6 @@ pub async fn list_custom_model_overrides(
             }
         });
         let deny = resolved_key.is_none();
-        let limits = match claude_oauth {
-            true => claude_limits
-                .limits
-                .get(&model_id)
-                .copied()
-                .unwrap_or_default(),
-            false => Default::default(),
-        };
         if !discoveries.contains_key(&provider_id) {
             let meta = super::get_custom_discovery(pool, &provider_id).await?;
             discoveries.insert(provider_id.clone(), meta);
@@ -337,16 +302,37 @@ pub async fn list_custom_model_overrides(
             format!("{}::{}", wire_protocol, model_id),
             crate::config::ModelOverride {
                 endpoint: Some(crate::config::normalize_base_url(&base_url)),
-                api_key_env: None,
-                byok_provider: None,
                 resolved_key,
                 deny,
-                limits,
                 input_modalities,
+                ..Default::default()
+            },
+        ));
+    }
+    // No credential, endpoint, or discovery entry survives retirement.
+    let retired: Vec<String> = sqlx::query_scalar("SELECT name FROM retired_model_names")
+        .fetch_all(pool)
+        .await?;
+    for name in retired {
+        out.push((
+            name,
+            crate::config::ModelOverride {
+                deny: true,
+                retired: true,
+                ..Default::default()
             },
         ));
     }
     Ok(out)
+}
+
+fn require_codex(owner: &str) -> Result<(), sqlx::Error> {
+    if owner != "codex" {
+        return Err(sqlx::Error::Protocol(
+            "unsupported managed provider owner".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Decrypt the access token for the provider owned by `managed_by`.
@@ -356,6 +342,7 @@ pub async fn get_managed_provider_access_token(
     credential_key: &CredentialKey,
     managed_by: &str,
 ) -> Result<Option<String>, sqlx::Error> {
+    require_codex(managed_by)?;
     let blob: Option<Option<Vec<u8>>> =
         sqlx::query_scalar("SELECT encrypted_key FROM custom_providers WHERE managed_by = ?")
             .bind(managed_by)
@@ -390,22 +377,20 @@ pub struct CustomModelDiscovery {
 /// rowid tiebreakers keep order deterministic — `created_at` is
 /// second-precision, and tier heal's fallback pick is order-sensitive.
 ///
-/// `include_managed` must match what `list_custom_model_overrides` was given,
+/// `include_codex` must match what `list_custom_model_overrides` was given,
 /// or the catalog advertises a model dispatch withholds.
 pub async fn list_custom_models_for_discovery(
     pool: &SqlitePool,
-    include_managed: impl Into<ManagedProviders>,
+    include_codex: bool,
 ) -> Result<Vec<CustomModelDiscovery>, sqlx::Error> {
-    let include_managed = include_managed.into();
     let rows: Vec<(String, String, bool, String, String, String, Option<String>)> = sqlx::query_as(
         "SELECT p.id, p.display_name, (p.encrypted_key IS NOT NULL), p.wire_protocol, m.model_id, m.display_label, m.tier_hint \
          FROM custom_models m JOIN custom_providers p ON m.provider_id = p.id \
-         WHERE p.managed_by IS NULL OR (p.managed_by = 'codex' AND ?) \
-           OR (p.managed_by = 'claude' AND ?) \
+         WHERE (p.managed_by IS NULL OR (p.managed_by = 'codex' AND ?)) \
+         AND NOT EXISTS (SELECT 1 FROM retired_model_names r WHERE r.name = p.wire_protocol || '::' || m.model_id) \
          ORDER BY p.created_at, p.rowid, m.created_at, m.rowid",
     )
-    .bind(include_managed.codex)
-    .bind(include_managed.claude)
+    .bind(include_codex)
     .fetch_all(pool)
     .await?;
     Ok(rows
@@ -490,7 +475,7 @@ pub async fn save_managed_provider_login(
     create_if_missing: bool,
     refresh: CodexRefresh<'_>,
 ) -> Result<Option<String>, SaveLoginError> {
-    let auth_table = ManagedAuth::for_owner(managed_by)?.table();
+    require_codex(managed_by)?;
     let encrypted = encrypt(credential_key, api_key);
     let encrypted_refresh = encrypt(credential_key, refresh.token);
     // IMMEDIATE, not deferred: this reads the generation and then writes it.
@@ -511,7 +496,7 @@ pub async fn save_managed_provider_login(
     // Gated on the caller's intent, never on `models`: a refresh carries a
     // catalog too whenever the fetch succeeded.
     if existing.is_none() && !create_if_missing {
-        sqlx::query(&format!("DELETE FROM {auth_table}"))
+        sqlx::query("DELETE FROM codex_auth")
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
@@ -523,7 +508,7 @@ pub async fn save_managed_provider_login(
     // write rather than overwrite the account the user is now signed in as.
     if let Some(expected) = refresh.expect_generation {
         let current: Option<String> =
-            sqlx::query_scalar(&format!("SELECT generation FROM {auth_table} WHERE id = 1"))
+            sqlx::query_scalar("SELECT generation FROM codex_auth WHERE id = 1")
                 .fetch_optional(&mut *tx)
                 .await?;
         if current.as_deref() != Some(expected) {
@@ -636,15 +621,15 @@ pub async fn save_managed_provider_login(
 
     // COALESCE, not overwrite: a refresh response carries no id_token, and a
     // NULL there would blank the plan the UI shows.
-    sqlx::query(&format!(
-        "INSERT INTO {auth_table} (id, encrypted_refresh, account_id, plan, expires_at, refresh_failed, generation, updated_at) \
+    sqlx::query(
+        "INSERT INTO codex_auth (id, encrypted_refresh, account_id, plan, expires_at, refresh_failed, generation, updated_at) \
          VALUES (1, ?, ?, ?, ?, 0, ?, ?) \
          ON CONFLICT(id) DO UPDATE SET encrypted_refresh = excluded.encrypted_refresh, \
-           account_id = COALESCE(excluded.account_id, {auth_table}.account_id), \
-           plan = COALESCE(excluded.plan, {auth_table}.plan), \
+           account_id = COALESCE(excluded.account_id, codex_auth.account_id), \
+           plan = COALESCE(excluded.plan, codex_auth.plan), \
            expires_at = excluded.expires_at, refresh_failed = 0, \
            generation = excluded.generation, updated_at = excluded.updated_at",
-    ))
+    )
     .bind(encrypted_refresh)
     .bind(refresh.account_id)
     .bind(refresh.plan)
@@ -707,6 +692,17 @@ pub async fn unpin_models(
     genai_names: &[String],
 ) -> Result<(), sqlx::Error> {
     for name in genai_names {
+        // A conflicting custom row can be removed without reviving old pins
+        // on the default tier. The retired name still owns them.
+        if sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM retired_model_names WHERE name=?)",
+        )
+        .bind(name)
+        .fetch_one(&mut *conn)
+        .await?
+        {
+            continue;
+        }
         sqlx::query("UPDATE agents SET model = NULL WHERE model = ?")
             .bind(name)
             .execute(&mut *conn)
@@ -749,17 +745,16 @@ async fn genai_name_taken_on(
     provider_id: &str,
     model_id: &str,
 ) -> Result<bool, sqlx::Error> {
-    let count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM custom_models m JOIN custom_providers p ON m.provider_id = p.id \
-         WHERE m.model_id = ? AND p.id != ? AND p.wire_protocol = \
-           (SELECT wire_protocol FROM custom_providers WHERE id = ?)",
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM custom_models m JOIN custom_providers p ON m.provider_id = p.id
+         WHERE m.model_id = ?1 AND p.id != ?2 AND p.wire_protocol = mine.wire_protocol)
+         OR EXISTS(SELECT 1 FROM retired_model_names WHERE name = mine.wire_protocol || '::' || ?1)
+         FROM custom_providers mine WHERE mine.id = ?2",
     )
     .bind(model_id)
     .bind(provider_id)
-    .bind(provider_id)
     .fetch_one(conn)
-    .await?;
-    Ok(count > 0)
+    .await
 }
 
 /// Whether re-minting `provider_id`'s models under `wire_protocol` would
@@ -791,18 +786,18 @@ async fn wire_protocol_change_collides_on(
     if current.as_deref() == Some(wire_protocol) {
         return Ok(false);
     }
-    let count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM custom_models mine \
-         JOIN custom_models other ON other.model_id = mine.model_id \
-         JOIN custom_providers op ON other.provider_id = op.id \
-         WHERE mine.provider_id = ? AND op.id != ? AND op.wire_protocol = ?",
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM custom_models mine
+         JOIN custom_models other ON other.model_id = mine.model_id
+         JOIN custom_providers op ON other.provider_id = op.id
+         WHERE mine.provider_id = ?1 AND op.id != ?1 AND op.wire_protocol = ?2)
+         OR EXISTS(SELECT 1 FROM custom_models mine JOIN retired_model_names r
+         ON r.name = ?2 || '::' || mine.model_id WHERE mine.provider_id = ?1)",
     )
-    .bind(provider_id)
     .bind(provider_id)
     .bind(wire_protocol)
     .fetch_one(conn)
-    .await?;
-    Ok(count > 0)
+    .await
 }
 
 /// `<wire_protocol>::<model_id>` for every registered custom model.
@@ -811,7 +806,7 @@ async fn wire_protocol_change_collides_on(
 pub async fn all_custom_model_names(pool: &SqlitePool) -> Result<Vec<String>, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT p.wire_protocol || '::' || m.model_id FROM custom_models m \
-         JOIN custom_providers p ON m.provider_id = p.id",
+         JOIN custom_providers p ON m.provider_id = p.id UNION ALL SELECT name FROM retired_model_names",
     )
     .fetch_all(pool)
     .await
@@ -824,22 +819,21 @@ pub async fn all_custom_model_names(pool: &SqlitePool) -> Result<Vec<String>, sq
 /// removed, so callers keep pins pointed at it. A keyless row is genuinely
 /// broken and is deliberately excluded.
 ///
-/// `include_managed` must be false while that sign-in is disabled: those
+/// `include_codex` must be false while that sign-in is disabled: those
 /// models cannot come back this boot, and treating them as transient strands
 /// every agent whose tier resolves to one.
 pub async fn keyed_custom_model_names(
     pool: &SqlitePool,
-    include_managed: impl Into<ManagedProviders>,
+    include_codex: bool,
 ) -> Result<Vec<String>, sqlx::Error> {
-    let include_managed = include_managed.into();
     sqlx::query_scalar(
         "SELECT p.wire_protocol || '::' || m.model_id FROM custom_models m \
          JOIN custom_providers p ON m.provider_id = p.id \
          WHERE p.encrypted_key IS NOT NULL AND (p.managed_by IS NULL \
-           OR (p.managed_by = 'codex' AND ?) OR (p.managed_by = 'claude' AND ?))",
+           OR (p.managed_by = 'codex' AND ?)) \
+         AND NOT EXISTS (SELECT 1 FROM retired_model_names r WHERE r.name = p.wire_protocol || '::' || m.model_id)",
     )
-    .bind(include_managed.codex)
-    .bind(include_managed.claude)
+    .bind(include_codex)
     .fetch_all(pool)
     .await
 }
@@ -908,8 +902,8 @@ pub async fn delete_provider_with_credential(
             .fetch_optional(&mut *tx)
             .await?;
     if let Some(owner) = managed.flatten() {
-        let auth_table = ManagedAuth::for_owner(&owner)?.table();
-        sqlx::query(&format!("DELETE FROM {auth_table}"))
+        require_codex(&owner)?;
+        sqlx::query("DELETE FROM codex_auth")
             .execute(&mut *tx)
             .await?;
     }
@@ -926,7 +920,7 @@ pub async fn delete_provider_with_credential(
 /// (models cascade) and the stored refresh credential. A half-applied logout
 /// would leave a never-refreshed provider dispatching.
 pub async fn delete_codex_login(pool: &SqlitePool, managed_by: &str) -> Result<(), sqlx::Error> {
-    let auth_table = ManagedAuth::for_owner(managed_by)?.table();
+    require_codex(managed_by)?;
     // IMMEDIATE: reads then writes — see save_managed_provider_login.
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let ids: Vec<String> =
@@ -941,7 +935,7 @@ pub async fn delete_codex_login(pool: &SqlitePool, managed_by: &str) -> Result<(
         .bind(managed_by)
         .execute(&mut *tx)
         .await?;
-    sqlx::query(&format!("DELETE FROM {auth_table}"))
+    sqlx::query("DELETE FROM codex_auth")
         .execute(&mut *tx)
         .await?;
     tx.commit().await

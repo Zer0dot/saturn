@@ -738,15 +738,20 @@ async fn get_model_context(State(state): State<AppState>) -> Response {
             .iter()
             .map(|m| m.id.as_str())
             .chain(crate::config::BUILTIN_MODELS.iter().map(|b| b.genai_name))
-            .chain(models.keys().map(String::as_str));
+            .chain(
+                models
+                    .iter()
+                    .filter(|(_, entry)| !entry.retired)
+                    .map(|(name, _)| name.as_str()),
+            );
         let mut map = serde_json::Map::new();
         for name in names {
             if map.contains_key(name) {
                 continue;
             }
             let (own, inherited) = crate::config::both_spellings(&overrides, name);
-            let seeded = crate::model_discovery::seeded_context_window(&guard, &models, name);
-            let reported = crate::model_discovery::seeded_max_output_tokens(&guard, &models, name);
+            let seeded = crate::model_discovery::seeded_context_window(&guard, name);
+            let reported = crate::model_discovery::seeded_max_output_tokens(&guard, name);
             if inherited.is_none() && seeded.is_none() && reported.is_none() {
                 continue;
             }
@@ -903,13 +908,9 @@ async fn post_model_context(
             .discovered_models
             .read()
             .unwrap_or_else(|p| p.into_inner());
-        let models = state
-            .models_overrides
-            .read()
-            .unwrap_or_else(|p| p.into_inner());
         (
-            crate::model_discovery::seeded_context_window(&guard, &models, &canonical),
-            crate::model_discovery::seeded_max_output_tokens(&guard, &models, &canonical),
+            crate::model_discovery::seeded_context_window(&guard, &canonical),
+            crate::model_discovery::seeded_max_output_tokens(&guard, &canonical),
         )
     };
     let effective_max = {

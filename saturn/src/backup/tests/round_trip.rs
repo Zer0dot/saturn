@@ -236,3 +236,32 @@ async fn export_with_user_store_strips_legacy_copies_and_round_trips() {
     assert_eq!(rows, 0);
     restored.close().await;
 }
+
+#[tokio::test]
+async fn imported_split_catalog_retires_old_login_even_without_cascades() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = dir.path().join("canvas.sqlite");
+    let user = dir.path().join("catalog.sqlite");
+    for (path, setup) in [
+        (&runtime, "CREATE TABLE settings (key TEXT, value TEXT);"),
+        (&user, "CREATE TABLE claude_auth AS SELECT x'01' AS encrypted_refresh;
+            CREATE TABLE custom_providers AS SELECT 'p' AS id, 'claude' AS managed_by, 'anthropic' AS wire_protocol, x'02' AS encrypted_key;
+            CREATE TABLE custom_models AS SELECT 'p' AS provider_id, 'legacy' AS model_id;"),
+    ] {
+        let pool = SqlitePoolOptions::new().connect_with(SqliteConnectOptions::new().filename(path).create_if_missing(true)).await.unwrap();
+        sqlx::raw_sql(setup).execute(&pool).await.unwrap();
+        pool.close().await;
+    }
+    fold_user_tables(&runtime, &user).await.unwrap();
+    scrub_imported_grants(&runtime).await.unwrap();
+    let pool = open_readonly(&runtime).await.unwrap();
+    assert!(sqlx::query_scalar::<_, bool>(
+        "SELECT NOT EXISTS(SELECT 1 FROM sqlite_master WHERE name='claude_auth')
+        AND NOT EXISTS(SELECT 1 FROM custom_providers)
+        AND NOT EXISTS(SELECT 1 FROM custom_models)
+        AND EXISTS(SELECT 1 FROM retired_model_names WHERE name='anthropic::legacy')"
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap());
+}

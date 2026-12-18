@@ -90,26 +90,6 @@ async fn seed_runtime_db(path: &str) -> SqlitePool {
     )
     .await
     .unwrap();
-    crate::db::save_managed_provider_login(
-        &pool,
-        &key,
-        "claude",
-        "Claude",
-        crate::claude_oauth::BASE_URL,
-        "anthropic",
-        "claude-access",
-        Some(&["claude-opus-4-8".into()]),
-        true,
-        crate::db::CodexRefresh {
-            token: "claude-refresh",
-            account_id: None,
-            plan: None,
-            expires_at: 0,
-            expect_generation: None,
-        },
-    )
-    .await
-    .unwrap();
     crate::db::insert_custom_provider(
         &pool,
         &key,

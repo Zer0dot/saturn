@@ -8,7 +8,6 @@ mod backup;
 mod callbacks;
 #[cfg(feature = "ui-production")]
 mod canvases;
-pub(crate) mod claude;
 mod codex;
 mod dispatcher;
 mod files;
@@ -36,7 +35,6 @@ pub use backup::*;
 pub use callbacks::*;
 #[cfg(feature = "ui-production")]
 pub use canvases::*;
-pub use claude::*;
 pub use codex::*;
 pub use dispatcher::*;
 pub use files::*;

@@ -424,9 +424,7 @@ fn runtime_env_selects_native_without_isolation_keys() {
         get("SATURN_TOOLS__BASH__WORKING_DIR"),
         Some(format!("{root}/workspace"))
     );
-    assert_eq!(
-        Some("true")
-    );
+    assert_eq!(get("SATURN_SELFHOST__CLAUDE_OAUTH"), None);
     assert_eq!(get("SATURN_SELFHOST__MANAGED_VM"), None);
     assert!(
         !env.iter()

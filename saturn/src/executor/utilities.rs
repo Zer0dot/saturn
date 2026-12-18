@@ -479,11 +479,7 @@ impl ExecutorContext {
         }
     }
 
-    /// Budget for the history, standing context and tools a turn sends. The
-    /// outgoing request may add the managed system prefix and a
-    /// synthetic continue turn, so this leaves room for both. Otherwise a
-    /// history just under the provider budget skips compaction and is then
-    /// rejected once framed.
+    /// Reserve room for a synthetic continue turn before compaction.
     pub(super) fn input_budget(&self) -> usize {
         self.round_budgets().1
     }
@@ -512,8 +508,7 @@ impl ExecutorContext {
 
     /// Upper bound on the tokens the outgoing request adds to the history.
     fn request_framing_tokens(&self) -> usize {
-        let mut framing = vec![ChatMessage::user(CONTINUE_PROMPT)];
-        crate::context::count_history_tokens(&framing)
+        crate::context::count_history_tokens(&[ChatMessage::user(CONTINUE_PROMPT)])
     }
 
     /// Counted token count at which compaction runs. A configured threshold

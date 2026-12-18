@@ -733,7 +733,7 @@ async fn classifier_timeout_and_garbage_fail_closed() {
     let client = super::tool_argument_stream::client_builder(format!("{}/", server.uri()))
         .build()
         .unwrap();
-    let mut model = approval::ClassifierModel::new(client.clone(), MODEL.into(), None, false);
+    let mut model = approval::ClassifierModel::new(client.clone(), MODEL.into(), None);
     model.timeout = std::time::Duration::from_millis(200);
     assert_eq!(
         approval::classifier::judge(
@@ -761,7 +761,7 @@ async fn classifier_timeout_and_garbage_fail_closed() {
     let client = super::tool_argument_stream::client_builder(format!("{}/", garbage.uri()))
         .build()
         .unwrap();
-    let model = approval::ClassifierModel::new(client.clone(), MODEL.into(), None, false);
+    let model = approval::ClassifierModel::new(client.clone(), MODEL.into(), None);
     assert!(matches!(
         approval::classifier::judge(
             Some(&model),
@@ -822,7 +822,7 @@ async fn openrouter_classifier_disables_reasoning_and_fails_closed_when_cut_off(
         .build()
         .unwrap();
     let model = "openai::z-ai/glm-5.3-flash";
-    let classifier = approval::ClassifierModel::new(client, model.into(), None, false)
+    let classifier = approval::ClassifierModel::new(client, model.into(), None)
         .with_endpoint(Some("https://openrouter.ai/api/v1/"));
     let prompt =
         approval::classifier::judged_prompt("r", &approval::Authority::default(), &[], "t", "x");
@@ -876,7 +876,7 @@ async fn classifier_retries_without_reasoning_off_when_the_provider_rejects_it()
             .build()
             .unwrap();
         let classifier =
-            approval::ClassifierModel::new(client, "openai::openai/o4-mini".into(), None, false)
+            approval::ClassifierModel::new(client, "openai::openai/o4-mini".into(), None)
                 .with_endpoint(endpoint);
         let prompt = approval::classifier::judged_prompt(
             "r",
@@ -919,8 +919,7 @@ async fn classifier_sends_no_temperature() {
     let client = super::tool_argument_stream::client_builder(format!("{}/", server.uri()))
         .build()
         .unwrap();
-    let classifier =
-        approval::ClassifierModel::new(client, "openai::reasoning-model".into(), None, false);
+    let classifier = approval::ClassifierModel::new(client, "openai::reasoning-model".into(), None);
     for _ in 0..2 {
         let prompt = approval::classifier::judged_prompt(
             "r",
@@ -1689,4 +1688,38 @@ async fn clipped_shell_and_deadline_receipts_recover_original_streams() {
             assert_eq!(tail["output"], "🌊");
         }
     }
+}
+
+#[tokio::test]
+async fn retired_second_layer_pin_is_unroutable_and_cannot_be_selected() {
+    let (app, state) =
+        crate::common::test_app_with_config_and_state(crate::common::test_config()).await;
+    let cookie = crate::common::make_test_cookie(&app, "approval-user")
+        .await
+        .unwrap();
+    let pin = "anthropic::claude-opus-4-8";
+    state.models_overrides.write().unwrap().insert(
+        pin.into(),
+        saturn::config::ModelOverride {
+            deny: true,
+            retired: true,
+            ..Default::default()
+        },
+    );
+    let layer = json!({"enabled":true, "model":pin});
+    db::set_setting(&state.pool, approval::SECOND_LAYER_KEY, &layer.to_string())
+        .await
+        .unwrap();
+    let uri = "/api/v1/settings/tool-approval";
+    let (status, body) = request(&app, &cookie, Method::GET, uri, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["second_layer"], layer);
+    assert!(body["second_layer_unroutable"].is_string());
+    let update = json!({"mode":"auto", "second_layer":layer});
+    assert_eq!(
+        request(&app, &cookie, Method::PUT, uri, Some(update))
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
 }

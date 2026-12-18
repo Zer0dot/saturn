@@ -671,9 +671,9 @@ async fn refresh_lease_is_exclusive_across_canvases() {
         .await
         .unwrap();
 
-    let held = acquire_refresh_lease(&pool_a, "claude").await.unwrap();
+    let held = acquire_refresh_lease(&pool_a, "test-owner").await.unwrap();
     assert!(held.is_some());
-    assert!(acquire_refresh_lease(&pool_b, "claude")
+    assert!(acquire_refresh_lease(&pool_b, "test-owner")
         .await
         .unwrap()
         .is_none());
@@ -682,19 +682,19 @@ async fn refresh_lease_is_exclusive_across_canvases() {
     other.unwrap().release().await;
 
     held.unwrap().release().await;
-    let next = acquire_refresh_lease(&pool_b, "claude").await.unwrap();
+    let next = acquire_refresh_lease(&pool_b, "test-owner").await.unwrap();
     assert!(next.is_some());
 
     // A holder that died without releasing only blocks until expiry.
-    sqlx::query("UPDATE us.refresh_leases SET expires_at = 0 WHERE name = 'claude'")
+    sqlx::query("UPDATE us.refresh_leases SET expires_at = 0 WHERE name = 'test-owner'")
         .execute(&pool_a)
         .await
         .unwrap();
-    let taken_over = acquire_refresh_lease(&pool_a, "claude").await.unwrap();
+    let taken_over = acquire_refresh_lease(&pool_a, "test-owner").await.unwrap();
     assert!(taken_over.is_some());
     // The stale holder's late release must not free the new holder's lease.
     next.unwrap().release().await;
-    assert!(acquire_refresh_lease(&pool_b, "claude")
+    assert!(acquire_refresh_lease(&pool_b, "test-owner")
         .await
         .unwrap()
         .is_none());
@@ -703,11 +703,11 @@ async fn refresh_lease_is_exclusive_across_canvases() {
     let solo = open(&database(dir.path(), "solo.db"), None, "solo")
         .await
         .unwrap();
-    assert!(acquire_refresh_lease(&solo, "claude")
+    assert!(acquire_refresh_lease(&solo, "test-owner")
         .await
         .unwrap()
         .is_some());
-    assert!(acquire_refresh_lease(&solo, "claude")
+    assert!(acquire_refresh_lease(&solo, "test-owner")
         .await
         .unwrap()
         .is_some());
@@ -924,7 +924,7 @@ async fn a_fresh_store_has_the_canvas_registry_and_the_default_canvas() {
 
 #[tokio::test]
 async fn canvas_lifecycle_upgrades_preserve_previous_registry_rows() {
-    for previous in [2_i64, 3, 4] {
+    for previous in [2_i64, 3, 4, 5] {
         let dir = tempfile::tempdir().unwrap();
         let db = store(dir.path());
         let mut conn = store_options(&db, Duration::from_secs(5))
@@ -943,6 +943,7 @@ async fn canvas_lifecycle_upgrades_preserve_previous_registry_rows() {
             (2, MIGRATION_2),
             (3, MIGRATION_3),
             (4, MIGRATION_4),
+            (5, MIGRATION_5),
         ] {
             if id > previous {
                 break;
@@ -957,6 +958,13 @@ async fn canvas_lifecycle_upgrades_preserve_previous_registry_rows() {
         sqlx::raw_sql("INSERT INTO canvases VALUES ('live','Existing team',2,'members','alice',42);
                        INSERT INTO canvas_members VALUES ('live','alice','owner',NULL,42);
                        INSERT INTO canvas_invites VALUES ('test-hash','live','alice',42,420,NULL,NULL,NULL);")
+            .execute(&mut *seed).await.unwrap();
+        sqlx::raw_sql("INSERT INTO claude_auth (id, encrypted_refresh, expires_at, updated_at) VALUES (1, x'01', 1, 1);
+                       INSERT INTO codex_auth (id, encrypted_refresh, expires_at, updated_at) VALUES (1, x'02', 1, 1);
+                       INSERT INTO custom_providers VALUES ('a','Claude','https://api.anthropic.com','anthropic',x'01',1,'claude'),
+                                                           ('b','Claude','https://api.anthropic.com','anthropic',x'02',2,NULL);
+                       INSERT INTO custom_models VALUES ('m','a','model-a','A',NULL,1), ('n','b','model-b','B',NULL,1);
+                       INSERT INTO refresh_leases VALUES ('claude','a',99), ('codex','b',99);")
             .execute(&mut *seed).await.unwrap();
         let archived = "INSERT INTO retired_canvases VALUES ('retired',1,41,'alice',NULL)";
         if previous >= 3 {
@@ -978,11 +986,24 @@ async fn canvas_lifecycle_upgrades_preserve_previous_registry_rows() {
                 .await
                 .unwrap();
         }
-        sqlx::raw_sql(MIGRATION_5)
+        if previous < 5 {
+            sqlx::raw_sql(MIGRATION_5)
+                .execute(&mut *pending)
+                .await
+                .unwrap();
+        }
+        sqlx::raw_sql(MIGRATION_6)
             .execute(&mut *pending)
             .await
             .unwrap();
         pending.rollback().await.unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM claude_auth")
+                .fetch_one(&mut conn)
+                .await
+                .unwrap(),
+            1
+        );
         conn.close().await.unwrap();
 
         for _ in 0..2 {
@@ -999,6 +1020,23 @@ async fn canvas_lifecycle_upgrades_preserve_previous_registry_rows() {
                 .unwrap(),
             LATEST_USER_STORE_MIGRATION_ID
         );
+        let remaining: Vec<String> = sqlx::query_scalar("SELECT model_id FROM custom_models")
+            .fetch_all(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(remaining, ["model-b"]);
+        assert!(sqlx::query_scalar::<_, bool>(
+            "SELECT NOT EXISTS(SELECT 1 FROM sqlite_master WHERE name='claude_auth')
+            AND EXISTS(SELECT 1 FROM retired_model_names WHERE name='anthropic::model-a')
+            AND NOT EXISTS(SELECT 1 FROM custom_providers WHERE managed_by='claude')
+            AND EXISTS(SELECT 1 FROM custom_providers WHERE id='b' AND encrypted_key=x'02')
+            AND EXISTS(SELECT 1 FROM codex_auth WHERE encrypted_refresh=x'02')
+            AND NOT EXISTS(SELECT 1 FROM refresh_leases WHERE name='claude')
+            AND EXISTS(SELECT 1 FROM refresh_leases WHERE name='codex')"
+        )
+        .fetch_one(&mut conn)
+        .await
+        .unwrap());
         assert_eq!(sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM canvases WHERE (id='default' AND access='open') OR (id='live' AND name='Existing team' AND ordinal=2 AND created_at=42)")
             .fetch_one(&mut conn).await.unwrap(), 2);
         assert_eq!(sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM canvas_members WHERE canvas_id='live' AND user_id='alice' AND role='owner'")
@@ -1256,4 +1294,59 @@ async fn a_canvas_with_other_secrets_is_refused_before_anything_is_adopted() {
         .await
         .unwrap();
     assert!(user_names(&pool).await.contains(&"mallory".to_string()));
+}
+
+#[tokio::test]
+async fn inactive_login_copy_only_blocks_names_during_store_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = database(dir.path(), "fixture.sqlite");
+    let store = store(dir.path());
+    let pool = db::create_pool(&database).await.unwrap();
+    db::run_migrations_through(&pool, 46).await.unwrap();
+    sqlx::raw_sql("INSERT INTO custom_providers VALUES ('a','Claude','https://api.anthropic.com','anthropic',x'01',1,'claude');
+        INSERT INTO custom_models VALUES ('m','a','old','Old',NULL,1);
+        INSERT INTO settings VALUES ('claude_login_model_limits','{\"catalog\":[\"claude-offline\"]}'),('tier_normal','anthropic::claude-offline');
+        ALTER TABLE custom_providers RENAME TO legacy_p2_custom_providers;
+        ALTER TABLE custom_models RENAME TO legacy_p2_custom_models;
+        ALTER TABLE claude_auth RENAME TO legacy_p2_claude_auth;")
+        .execute(&pool).await.unwrap();
+    pool.close().await;
+    let timeout = Duration::from_secs(5);
+    migrate_store(&store, timeout).await.unwrap();
+    let mut conn = store_options(&store, timeout).connect().await.unwrap();
+    sqlx::query("INSERT INTO adopted_tables VALUES ('default','custom_providers',1), ('default','custom_models',1)")
+        .execute(&mut conn).await.unwrap();
+    conn.close().await.unwrap();
+    let pool = open(&database, Some(&store), "default").await.unwrap();
+    assert_eq!(
+        db::all_custom_model_names(&pool).await.unwrap(),
+        ["anthropic::claude-offline"]
+    );
+    assert!(
+        db::list_custom_model_overrides(&pool, &CredentialKey::from_secret("fixture"), false)
+            .await
+            .unwrap()[0]
+            .1
+            .retired
+    );
+    assert!(sqlx::query_scalar::<_, bool>(
+        "SELECT NOT EXISTS(SELECT 1 FROM main.legacy_p2_custom_providers)
+        AND NOT EXISTS(SELECT 1 FROM main.legacy_p2_custom_models)
+        AND NOT EXISTS(SELECT 1 FROM main.sqlite_master WHERE name='legacy_p2_claude_auth')"
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap());
+    pool.close().await;
+    let replacement = dir.path().join("replacement.sqlite");
+    let pool = open(&database, replacement.to_str(), "default")
+        .await
+        .unwrap();
+    let mut names = db::all_custom_model_names(&pool).await.unwrap();
+    names.sort();
+    assert_eq!(names, ["anthropic::claude-offline", "anthropic::old"]);
+    assert!(db::list_custom_providers_with_key_status(&pool)
+        .await
+        .unwrap()
+        .is_empty());
 }

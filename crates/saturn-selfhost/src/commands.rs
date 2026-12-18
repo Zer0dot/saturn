@@ -210,7 +210,6 @@ pub(crate) fn push_runtime_knobs(cfg: &Config, env: &mut Vec<(String, String)>) 
     if codex_enabled(cfg) {
         env.push(("SATURN_SELFHOST__CODEX_OAUTH".into(), "true".into()));
     }
-
 }
 
 /// The boot-env carrier: a virtio-fs share on Linux, a virtio-block image on

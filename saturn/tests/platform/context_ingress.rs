@@ -2163,9 +2163,6 @@ async fn compaction_runs_before_a_threshold_above_the_input_budget() {
     assert!(signed_loop_completes(26_000, 30_000, 16, 1, 3).await >= 1);
 }
 
-/// Anthropic stand-in for a growing tool loop whose streamed responses report
-/// prompt usage as `numerator / denominator` of the request body's bytes;
-/// `None` keeps the fixture's implausible 3 tokens (no reading).
 #[derive(Clone)]
 struct UsageLoop {
     rounds: Arc<Mutex<VecDeque<String>>>,
@@ -2288,8 +2285,8 @@ async fn usage_loop(
 async fn real_prompt_usage_triggers_compaction_cl100k_alone_misses() {
     // Usage reports ~2.3-2.5x the counted request: the history never reaches
     // a 60k threshold in cl100k, but the provider's own count does.
-    assert_eq!(usage_loop(60_000, None, 1.0, false).await, (0, 1.0));
-    let (summaries, ratio) = usage_loop(60_000, Some((1, 2)), 1.0, false).await;
+    assert_eq!(usage_loop(60_000, None, 1.0).await, (0, 1.0));
+    let (summaries, ratio) = usage_loop(60_000, Some((1, 2)), 1.0).await;
     assert!(summaries >= 1);
     assert!(ratio > 2.0, "{ratio}");
 }
@@ -2298,8 +2295,8 @@ async fn real_prompt_usage_triggers_compaction_cl100k_alone_misses() {
 async fn real_prompt_usage_below_cl100k_defers_compaction() {
     // Usage reports ~0.6x the counted request: cl100k alone crosses a 25k
     // threshold, but the provider's own count stays under it.
-    assert!(usage_loop(25_000, None, 1.0, false).await.0 >= 1);
-    let (summaries, ratio) = usage_loop(25_000, Some((1, 8)), 1.0, false).await;
+    assert!(usage_loop(25_000, None, 1.0).await.0 >= 1);
+    let (summaries, ratio) = usage_loop(25_000, Some((1, 8)), 1.0).await;
     assert_eq!(summaries, 0);
     assert!(ratio < 1.0, "{ratio}");
 }

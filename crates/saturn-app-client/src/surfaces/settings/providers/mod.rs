@@ -125,18 +125,6 @@ pub struct CodexView {
     pub status: FormStatus,
 }
 #[derive(Clone, Default, PartialEq)]
-pub struct ClaudeView {
-    pub available: bool,
-    pub connected: bool,
-    pub pending_login: bool,
-    pub needs_relogin: bool,
-    pub plan: Option<String>,
-    pub models: usize,
-    pub code: String,
-    pub authorize_url: Option<String>,
-    pub status: FormStatus,
-}
-#[derive(Clone, Default, PartialEq)]
 pub struct ModelsProvidersData {
     pub loaded: bool,
     pub error: Option<String>,
@@ -147,7 +135,6 @@ pub struct ModelsProvidersData {
     pub custom: Vec<CustomProviderRow>,
     pub new_custom: CustomProviderDraft,
     pub codex: CodexView,
-    pub claude: ClaudeView,
     pub ladder: LadderData,
     pub contexts: Vec<ContextRow>,
     /// Read-only providers whose models keep their overrides reachable.
@@ -183,11 +170,6 @@ pub enum ProviderIntent {
     AddManual(String),
     SaveModels(String),
     Rediscover(String),
-    ClaudeCode(String),
-    ClaudeStart,
-    ClaudeComplete,
-    ClaudeRefresh,
-    ClaudeLogout,
     CodexRedirect(String),
     CodexStart,
     CodexComplete,
@@ -271,21 +253,6 @@ pub fn provider_rows(data: &ModelsProvidersData) -> Vec<ListRow> {
             checked: None,
         });
     }
-    let claude = &data.claude;
-    if claude.available
-        && (claude.connected
-            || claude.needs_relogin
-            || claude.pending_login
-            || data.chosen == "claude")
-    {
-        rows.push(ListRow {
-            id: "claude".into(),
-            name: "Claude".into(),
-            status: account(claude.connected, claude.needs_relogin, claude.models),
-            mark: "C".into(),
-            checked: None,
-        });
-    }
     for row in &data.models_only {
         if rows.iter().any(|listed| listed.id == row.id) {
             continue;
@@ -355,7 +322,6 @@ pub fn ModelsProvidersView(
             option { value: "", selected: true, "+ Add provider" }
             for (id, label) in data.catalog.clone() { option { value: id, "{label}" } }
             option { value: "custom", "Custom compatible provider" }
-            if data.claude.available { option { value: "claude", "Claude" } }
             if data.codex.available { option { value: "codex", "ChatGPT subscription (Codex)" } }
         }
     };
@@ -595,39 +561,6 @@ fn inspector(
                     }
                     FormFeedback { status: codex.status.clone() }
                     ProviderModels { row: "codex", overrides, pick, on_intent }
-                }
-            }
-        }
-        "claude" => {
-            let claude = data.claude.clone();
-            rsx! {
-                section { class: "provider-card", h3 { "Claude" }
-                    p { if claude.needs_relogin { "Sign-in expired; reconnect required." }
-                        else if claude.connected { "Connected · {claude.models} models" }
-                        else { "Not connected" } }
-                    if let Some(plan) = claude.plan { p { "Plan: {plan}" } }
-                    div { class: "ui-actions",
-                        ActionButton { label: "Connect / reconnect Claude", busy: claude.status.pending,
-                            onclick: move |_| on_intent.call(ProviderIntent::ClaudeStart) }
-                        if claude.connected {
-                            ActionButton { label: "Refresh Claude models", disabled: claude.status.pending || claude.needs_relogin,
-                                onclick: move |_| on_intent.call(ProviderIntent::ClaudeRefresh) }
-                            ActionButton { label: "Disconnect Claude…", tone: ButtonTone::Danger, disabled: claude.status.pending,
-                                onclick: move |_| on_intent.call(ProviderIntent::ClaudeLogout) }
-                        }
-                    }
-                    if let Some(url) = claude.authorize_url {
-                        a { class: "ui-button", href: url, target: "_blank", rel: "noopener noreferrer", "Open Claude authorization" }
-                    }
-                    if claude.pending_login {
-                        p { class: "settings-help", "Copy the displayed code#state after authorization; do not paste a callback URL." }
-                        Field { id: "claude-code", label: "Authorization code#state", value: claude.code.clone(), secret: true,
-                            disabled: claude.status.pending, oninput: move |value| on_intent.call(ProviderIntent::ClaudeCode(value)) }
-                        ActionButton { label: "Complete Claude login", busy: claude.status.pending, disabled: claude.code.trim().is_empty(),
-                            onclick: move |_| on_intent.call(ProviderIntent::ClaudeComplete) }
-                    }
-                    FormFeedback { status: claude.status.clone() }
-                    ProviderModels { row: "claude", overrides, pick, on_intent }
                 }
             }
         }

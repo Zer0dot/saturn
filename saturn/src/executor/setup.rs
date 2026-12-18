@@ -28,9 +28,9 @@ pub fn check_provider_key_required(
     use genai::adapter::AdapterKind;
     if models_overrides
         .get(model)
-        .is_some_and(|entry| entry.claude_oauth && (entry.deny || entry.resolved_key.is_none()))
+        .is_some_and(|entry| entry.retired)
     {
-        return Some(ExecutorError::ClaudeSubscriptionUnavailable);
+        return Some(ExecutorError::RetiredProvider);
     }
     let adapter = AdapterKind::from_model(model).ok()?;
     let provider = crate::config::resolve_missing_byok_provider(

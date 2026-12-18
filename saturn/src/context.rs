@@ -373,12 +373,10 @@ pub(crate) async fn compact_history_with_reconciliation(
 
     let archive_reference =
         (user_prompt != full_prompt).then(|| user_prompt.lines().next().unwrap_or("").to_owned());
-    let mut chat_req =
-        ChatRequest::new(crate::executor::prompt_cache::with_cache_breakpoints(vec![
-            ChatMessage::system(system_prompt),
-            ChatMessage::user(user_prompt.clone()),
-        ]));
-    let mut chat_options = chat_options.clone();
+    let chat_req = ChatRequest::new(crate::executor::prompt_cache::with_cache_breakpoints(vec![
+        ChatMessage::system(system_prompt),
+        ChatMessage::user(user_prompt.clone()),
+    ]));
     let messages = &chat_req.messages;
 
     debug!(
@@ -419,9 +417,9 @@ pub(crate) async fn compact_history_with_reconciliation(
             let (summary, stop_reason) = if pretail.is_empty() {
                 (Some("Recent working history retained. tool#/result# are historical records; output bodies omitted; never replay automatically.".to_string()), None)
             } else if requires_streaming(model) {
-                stream_summary(client, model, chat_req.clone(), &chat_options).await?
+                stream_summary(client, model, chat_req.clone(), chat_options).await?
             } else {
-                let response = client.exec_chat(model, chat_req.clone(), Some(&chat_options)).await?;
+                let response = client.exec_chat(model, chat_req.clone(), Some(chat_options)).await?;
                 (response.first_text().map(str::to_string), response.stop_reason)
             };
             if crate::executor::is_refusal_stop(stop_reason.as_ref()) {
@@ -593,7 +591,6 @@ pub async fn compact_history_in_workspace(
         interrupt_rx,
         interrupt_map,
         &mut crate::executor::llm_retry::RetryState::default(),
-        false,
     )
     .await
     .map(|(history, _)| history)
@@ -624,7 +621,6 @@ pub async fn compact_history(
         interrupt_rx,
         interrupt_map,
         &mut crate::executor::llm_retry::RetryState::default(),
-        false,
     )
     .await
     .map(|(history, _)| history)
@@ -774,7 +770,7 @@ mod tests {
     use genai::chat::{ContentPart, MessageContent};
 
     #[tokio::test]
-    async fn oauth_compaction_keeps_native_summary_prompt_after_standalone_wire_prefix() {
+    async fn anthropic_summary_caches_system_and_history() {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
@@ -800,8 +796,8 @@ mod tests {
                     target.auth = genai::resolver::AuthData::RequestOverride {
                         url: url.clone(),
                         headers: genai::Headers::from((
-                            "authorization".to_string(),
-                            "Bearer fake".to_string(),
+                            "x-api-key".to_string(),
+                            "fake".to_string(),
                         )),
                     };
                     Ok(target)
@@ -811,74 +807,57 @@ mod tests {
             .unwrap();
         let (events, _) = broadcast::channel(64);
         let archive = tempfile::tempdir().unwrap();
-        for oauth in [true, false] {
-            let agent = db::create_agent(
-                &pool,
-                if oauth {
-                    "OAuth summary"
-                } else {
-                    "BYOK summary"
-                },
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                false,
-            )
-            .await
-            .unwrap();
-            for _ in 0..8 {
-                db::append_history_message(
-                    &pool,
-                    &agent.id,
-                    &ChatMessage::user("Earlier durable work and pending tasks. ".repeat(30)),
-                    None,
-                    None,
-                )
-                .await
-                .unwrap();
-            }
-            let (_sender, mut interrupt) = watch::channel(None);
-            compact_history_with_reconciliation(
+        let agent = db::create_agent(
+            &pool,
+            "BYOK summary",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        for _ in 0..8 {
+            db::append_history_message(
                 &pool,
                 &agent.id,
-                "anthropic::claude-opus-4-8",
-                &client,
-                &events,
-                50,
-                Some(20_000),
-                Some(ingress::Archive::Workspace(archive.path())),
-                &genai::chat::ChatOptions::default(),
-                Some(&mut interrupt),
+                &ChatMessage::user("Earlier durable work and pending tasks. ".repeat(30)),
                 None,
-                &mut crate::executor::llm_retry::RetryState::default(),
-                oauth,
+                None,
             )
             .await
             .unwrap();
         }
+        let (_sender, mut interrupt) = watch::channel(None);
+        compact_history_with_reconciliation(
+            &pool,
+            &agent.id,
+            "anthropic::claude-opus-4-8",
+            &client,
+            &events,
+            50,
+            Some(20_000),
+            Some(ingress::Archive::Workspace(archive.path())),
+            &genai::chat::ChatOptions::default(),
+            Some(&mut interrupt),
+            None,
+            &mut crate::executor::llm_retry::RetryState::default(),
+        )
+        .await
+        .unwrap();
         let requests = server.received_requests().await.unwrap();
-        assert_eq!(requests.len(), 2);
-        let oauth: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
-        let byok: serde_json::Value = serde_json::from_slice(&requests[1].body).unwrap();
+        assert_eq!(requests.len(), 1);
+        let request: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+        let system = request["system"].as_array().unwrap().last().unwrap();
+        assert_eq!(system["cache_control"]["type"], "ephemeral");
+        let content = request["messages"][0]["content"].as_array().unwrap();
         assert_eq!(
-            oauth["system"][0],
-            serde_json::json!({"type":"text", "text":crate::claude_oauth::SYSTEM_PREFIX})
+            content.last().unwrap()["cache_control"]["type"],
+            "ephemeral"
         );
-        assert_eq!(oauth["system"][1], byok["system"][0]);
-        let system = byok["system"][0]["text"].as_str().unwrap();
-        assert!(system.starts_with("You are a context compaction system."));
-        for request in [&oauth, &byok] {
-            let system = request["system"].as_array().unwrap().last().unwrap();
-            assert_eq!(system["cache_control"]["type"], "ephemeral");
-            let content = request["messages"][0]["content"].as_array().unwrap();
-            assert_eq!(
-                content.last().unwrap()["cache_control"]["type"],
-                "ephemeral"
-            );
-        }
     }
 
     #[test]

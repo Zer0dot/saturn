@@ -101,7 +101,6 @@ class ProtocolTests(unittest.TestCase):
                                                'app_port': 8123})
         self.assertNotIn('GITHUB_TOKEN', env)
         self.assertNotIn('ANTHROPIC_API_KEY', env)
-        self.assertEqual(env['SATURN_CLAUDE_OAUTH'], '0')
         self.assertEqual(env['SATURN_CODEX_OAUTH'], '0')
         self.assertEqual(env['CANVAS_BASE_URL'], 'http://localhost:8123')
         self.assertEqual(env['SSL_CERT_FILE'], '/owned/tls/ca.crt')

@@ -492,3 +492,59 @@ async fn heal_moving_default_tier_effort_emits_legacy_effort_event() {
     }
     assert_eq!(legacy_events, vec![after]);
 }
+
+#[tokio::test]
+async fn retired_tier_requires_explicit_reselection_even_with_an_anthropic_key() {
+    use genai::{adapter::AdapterKind, resolver::AuthData};
+    use saturn::{config, db, executor};
+    let (app, state) = crate::common::test_app_with_config_and_state(Default::default()).await;
+    let cookie = crate::common::make_test_cookie(&app, "operator")
+        .await
+        .unwrap();
+    let retired = "anthropic::claude-haiku-4-5";
+    let byok = "claude-haiku-4-5";
+    db::set_setting(&state.pool, db::TIER_KEY_NORMAL, retired)
+        .await
+        .unwrap();
+    state.models_overrides.write().unwrap().insert(
+        retired.into(),
+        config::ModelOverride {
+            retired: true,
+            deny: true,
+            ..Default::default()
+        },
+    );
+    set_key(&app, &cookie, "anthropic").await;
+    assert_eq!(tiers(&app, &cookie).await.1, retired);
+    {
+        let overrides = state.models_overrides.read().unwrap();
+        let keys = &state.provider_keys;
+        assert!(matches!(
+            executor::check_provider_key_required(retired, keys, &overrides),
+            Some(executor::ExecutorError::RetiredProvider)
+        ));
+        assert!(matches!(
+            config::resolve_byok_auth(&overrides, keys, retired, AdapterKind::Anthropic),
+            Some(AuthData::None)
+        ));
+        assert!(matches!(
+            config::resolve_byok_auth(&overrides, keys, byok, AdapterKind::Anthropic),
+            Some(AuthData::Key(_))
+        ));
+    }
+    for model in [retired, byok] {
+        let response = post_json(
+            app.clone(),
+            TIER_MODELS,
+            &cookie,
+            serde_json::json!({"normal":model}),
+        )
+        .await;
+        if model == retired {
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        } else {
+            assert!(response.status().is_success());
+        }
+    }
+    assert_eq!(tiers(&app, &cookie).await.1, byok);
+}

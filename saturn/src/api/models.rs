@@ -224,11 +224,8 @@ async fn list_models(state: &AppState) -> Result<Vec<ModelEntry>, sqlx::Error> {
                 .is_some_and(|ids| ids.contains(&m.id))
     });
 
-    let rows = db::list_custom_models_for_discovery(
-        &state.pool,
-        state.config.selfhost.managed_providers(),
-    )
-    .await?;
+    let rows = db::list_custom_models_for_discovery(&state.pool, state.config.selfhost.codex_oauth)
+        .await?;
     let overrides = state
         .models_overrides
         .read()
@@ -245,11 +242,6 @@ async fn list_models(state: &AppState) -> Result<Vec<ModelEntry>, sqlx::Error> {
         let reserved = state.config.genai_name_is_reserved(&row.genai_name);
         let input_modalities = ModalitiesView::of(media.target(&overrides, &row.genai_name));
         let reasoning_efforts = model_reasoning_efforts(&row.genai_name, &discovered_snapshot);
-        let limits = overrides
-            .get(&row.genai_name)
-            .filter(|_| owns_name)
-            .map(|o| o.limits)
-            .unwrap_or_default();
         models.push(ModelEntry {
             id: row.genai_name.clone(),
             genai_name: row.genai_name,
@@ -262,8 +254,8 @@ async fn list_models(state: &AppState) -> Result<Vec<ModelEntry>, sqlx::Error> {
             recommended: false,
             dispatchable: owns_name && row.has_key && usable && !reserved,
             supports_images: input_modalities.image.enabled,
-            max_input_tokens: limits.max_input_tokens,
-            max_output_tokens: limits.max_output_tokens,
+            max_input_tokens: None,
+            max_output_tokens: None,
             reasoning_efforts,
             input_modalities,
         });

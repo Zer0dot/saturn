@@ -99,9 +99,8 @@ struct Cli {
     /// the `codex` CLI (overrides SATURN_CODEX_OAUTH; on by default).
     #[arg(long = "no-codex-oauth", global = true)]
     no_codex_oauth: bool,
-    /// Disable Claude account sign-in (overrides SATURN_CLAUDE_OAUTH; on by default).
-    /// Claude uses a pasted code, not a localhost callback port.
-    #[arg(long = "no-claude-oauth", global = true)]
+    // Keep older launch scripts working without advertising the obsolete switch.
+    #[arg(long = "no-claude-oauth", global = true, hide = true)]
     no_claude_oauth: bool,
     /// Print the launcher's own version and the installed image's version
     /// (recorded at pull, refreshed by `update`).
@@ -175,7 +174,6 @@ fn main() -> Result<()> {
         cli.no_codex_oauth,
         cli.bind,
     )?;
-    cfg.claude_oauth &= !cli.no_claude_oauth;
 
     // After cfg resolution: the record lives beside the rootfs the cfg locates.
     if cli.version {
@@ -338,7 +336,7 @@ mod tests {
     }
 
     #[test]
-    fn claude_optout_parses_globally_and_has_no_callback_port() {
+    fn legacy_optout_does_not_disable_codex() {
         for args in [
             vec!["saturn", "--no-claude-oauth"],
             vec!["saturn", "up", "--no-claude-oauth"],
@@ -347,11 +345,6 @@ mod tests {
             assert!(cli.no_claude_oauth);
             assert!(!cli.no_codex_oauth);
         }
-        assert!(
-            !super::Cli::try_parse_from(["saturn", "up"])
-                .unwrap()
-                .no_claude_oauth
-        );
     }
 
     #[test]

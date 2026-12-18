@@ -203,7 +203,6 @@ async fn build_app_on(
         github_pat_reconcile,
         user_store,
         codex_login: saturn::api::auth_codex::CodexLoginState::default(),
-        // Hermetic: a limits reconcile must never reach the real Claude API.
     };
     let app = router(state.clone()).layer(axum::middleware::from_fn(synthetic_browser_metadata));
     (app, pool, events_tx, watcher, state)

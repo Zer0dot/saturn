@@ -59,7 +59,7 @@ fn classifier_for(
         },
     );
     Some(
-        ClassifierModel::new(client.clone(), model.to_string(), provider, claude_oauth)
+        ClassifierModel::new(client.clone(), model.to_string(), provider)
             .with_endpoint(endpoint.as_deref())
             .with_context_tokens(context_tokens),
     )

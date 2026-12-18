@@ -261,7 +261,7 @@ def launcher_env(root, state):
            "SATURN_HOME": str(root / "data"), "SATURN_BIND": "127.0.0.1", "SATURN_MODE": "vm",
            "SATURN_PORT": str(state["app_port"]), "SATURN_IMAGE": state["image"],
            "SATURN_CPUS": "2", "SATURN_MEM_MIB": "3072", "SATURN_DATA_SIZE_GIB": "8",
-           "SATURN_CLAUDE_OAUTH": "0", "SATURN_CODEX_OAUTH": "0",
+           "SATURN_CODEX_OAUTH": "0",
            "SSL_CERT_FILE": str(root / "tls/ca.crt"), "DISPLAY": ":99",
            "CANVAS_BASE_URL": f'http://localhost:{state["app_port"]}',
            "CANVAS_INITIAL_URL_FILE": str(root / "initial-url")}
@@ -402,7 +402,7 @@ def run_browser(root, state, node_path, receipt):
     binary.chmod(0o700)
     state["boot_attempted"] = True
     atomic_json(root / "state.json", state)
-    command([str(root / "saturn/AppRun"), "up", "--browser", "--no-codex-oauth", "--no-claude-oauth"],
+    command([str(root / "saturn/AppRun"), "up", "--browser", "--no-codex-oauth"],
             root, env=env, timeout=600)
     wait_for(lambda: (root / "initial-url").is_file(), 60)
     browser_env = {"PATH": os.defpath, "HOME": str(root / "home"), "LANG": "C.UTF-8",

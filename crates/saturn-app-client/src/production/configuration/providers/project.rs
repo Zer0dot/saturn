@@ -229,16 +229,6 @@ fn row_owner(state: &State, snapshot: &Snapshot, model: &ModelEntry) -> RowOwner
         {
             account("codex", "ChatGPT subscription")
         }
-        Some("claude")
-            if snapshot.claude.as_ref().is_some_and(|claude| {
-                claude.connected
-                    || claude.needs_relogin
-                    || claude.pending_login
-                    || state.chosen == "claude"
-            }) =>
-        {
-            account("claude", "Claude")
-        }
         Some(_) => models_only(
             &format!("custom:{}", provider.id),
             provider.display_name.clone(),
@@ -419,19 +409,6 @@ pub fn project(state: &State) -> ModelsProvidersData {
             redirect: state.redirect.clone(),
             authorize_url: state.authorize_url.clone(),
             status: state.status("codex:login"),
-        };
-    }
-    if let Some(claude) = &snapshot.claude {
-        data.claude = ClaudeView {
-            available: true,
-            connected: claude.connected,
-            pending_login: claude.pending_login,
-            needs_relogin: claude.needs_relogin,
-            plan: claude.plan.clone(),
-            models: claude.models.len(),
-            code: state.claude_code.clone(),
-            authorize_url: state.claude_authorize_url.clone(),
-            status: state.status("claude:login"),
         };
     }
     data.ladder = ladder(state, snapshot);

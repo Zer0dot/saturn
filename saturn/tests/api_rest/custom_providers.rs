@@ -356,7 +356,7 @@ fn resolve_byok_auth_uses_custom_resolved_key_over_adapter_slot() {
             byok_provider: None,
             resolved_key: Some("sk-custom-wins".to_string()),
             deny: false,
-            limits: Default::default(),
+            retired: false,
             input_modalities: Default::default(),
         },
     );
@@ -564,7 +564,7 @@ fn pre_llm_gate_passes_for_custom_provider_resolved_key() {
             byok_provider: None,
             resolved_key: Some("sk-go".to_string()),
             deny: false,
-            limits: Default::default(),
+            retired: false,
             input_modalities: Default::default(),
         },
     );
@@ -935,4 +935,36 @@ async fn modality_overrides_round_trip_and_beat_discovery() {
     )
     .await;
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn legacy_selfhost_settings_do_not_restore_claude_account_routes() {
+    let config = saturn::config::Config {
+        selfhost: serde_json::from_value(serde_json::json!({
+            "claude_oauth": true, "codex_oauth": true
+        }))
+        .unwrap(),
+        ..Default::default()
+    };
+    let (app, _pool) = crate::common::test_app_with_config(config).await;
+    let cookie = crate::common::make_test_cookie(&app, "operator")
+        .await
+        .unwrap();
+    assert_eq!(
+        get(app.clone(), "/api/v1/auth/codex/status", &cookie)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        get(app.clone(), "/api/v1/auth/claude/status", &cookie)
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    for action in ["start", "complete", "refresh-models", "logout"] {
+        let uri = format!("/api/v1/auth/claude/{action}");
+        let response = post(app.clone(), &uri, &cookie, serde_json::json!({})).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{uri}");
+    }
 }

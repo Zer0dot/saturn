@@ -1,7 +1,9 @@
 pub mod models;
 pub mod ops;
+mod retire_claude;
 pub mod user_store;
 mod watcher_priority_upgrade;
+pub(crate) use retire_claude::scrub_retired_login;
 
 #[cfg(test)]
 mod migration_ladder;
@@ -33,7 +35,7 @@ pub async fn create_pool(config: &DatabaseConfig) -> Result<SqlitePool, sqlx::Er
 
 /// Highest canvas migration id this binary supports. The SQL and data
 /// migrations in [`run_migrations`] must match this ceiling.
-pub const LATEST_MIGRATION_ID: i64 = 46;
+pub const LATEST_MIGRATION_ID: i64 = 47;
 
 #[derive(Debug, thiserror::Error)]
 pub enum MigrationError {
@@ -437,6 +439,7 @@ pub(crate) async fn run_migrations_through(
             include_str!("../../migrations/045_navigation_indexes.sql"),
         ),
         (46, include_str!("../../migrations/046_authorization.sql")),
+        (retire_claude::ID, ""),
     ];
 
     for (id, schema) in migrations {
@@ -454,6 +457,10 @@ pub(crate) async fn run_migrations_through(
                 .fetch_optional(pool)
                 .await?;
         if already.is_some() {
+            continue;
+        }
+        if *id == retire_claude::ID {
+            retire_claude::run(pool).await?;
             continue;
         }
         sqlx::raw_sql(schema).execute(pool).await?;

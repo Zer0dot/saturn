@@ -31,7 +31,7 @@ FIXTURE = Path('/opt/probe/pre-user-store')
 FIXTURE_KEY = '5a' * 32
 GITHUB_LOGIN = 'probe-octocat'
 # Tables the user store owns, and canvas tables it must never hold.
-MOVED = {'users', 'sessions', 'claude_auth', 'codex_auth', 'custom_providers', 'custom_models', 'github_app',
+MOVED = {'users', 'sessions', 'retired_model_names', 'codex_auth', 'custom_providers', 'custom_models', 'github_app',
          'github_installation', 'github_pat', 'github_connection', 'skills'}
 CANVAS_CORE = {'agents', 'agent_history', 'messages', 'callbacks', 'integrations', 'settings'}
 PER_CANVAS = CANVAS_CORE | {'agent_history_seq', 'agent_integrations', 'agent_skills', 'credentials',
@@ -299,7 +299,7 @@ def upgrade():
         db.executescript((FIXTURE / 'saturn.sql').read_text())
         before = tables(state / 'saturn.db')
         user = db.execute("SELECT id FROM users WHERE id != 'system'").fetchall()
-    assert MOVED <= before and len(user) == 1, 'the fixture is not a database from before the user store'
+    assert (MOVED - {'retired_model_names'}) | {'claude_auth'} <= before and len(user) == 1, 'the fixture is not a database from before the user store'
     seen = []
     for boot in range(3):
         old.start()
@@ -370,9 +370,11 @@ def shared():
     c.stop()
     d.stop()
     store = tables(STORE)
+    assert 'claude_auth' not in store
     assert MOVED <= store and not store & PER_CANVAS, f'user store tables: {sorted(store)}'
     for mine in (c, d):
         canvas = tables(mine.root / 'state/saturn.db')
+        assert 'claude_auth' not in canvas
         assert CANVAS_CORE <= canvas and not canvas & MOVED, f'{mine.name} canvas tables: {sorted(canvas)}'
         assert not (mine.root / 'state/user.db').exists() and not any((mine.root / 'skills').glob('*/SKILL.md'))
     after = tree(VOLUME, c.root, d.root, STORE.parent, CATALOG)

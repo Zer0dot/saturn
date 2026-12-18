@@ -335,7 +335,6 @@ class Handler(SimpleHTTPRequestHandler):
                 if route == "/provider-keys": return self.json({"openai": True, "anthropic": True})
                 if route == "/models": return self.json({"models": data["models"]})
                 if route == "/custom-providers": return self.json({"providers": []})
-                if route == "/auth/claude/status": return self.json({"error": "capability unavailable in test"}, 404)
                 if route in data["settings"]: return self.json(data["settings"][route])
                 if route == "/dispatcher/status": return self.json({"paused": False})
                 if route == "/auth/github/status": return self.json({"connected": False})

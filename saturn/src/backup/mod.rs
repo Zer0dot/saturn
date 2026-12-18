@@ -373,6 +373,8 @@ async fn scrub_imported_grants(staged: &Path) -> Result<(), BackupError> {
         .await?;
     let result = async {
         let mut db = conn.acquire().await?;
+        // A split bundle can pair a current canvas with older user tables.
+        crate::db::scrub_retired_login(&mut db).await?;
         scrub_canvas_permissions(&mut db).await
     }
     .await;
@@ -546,9 +548,6 @@ async fn scrub_plaintext_secrets(
             .await?;
         // OAuth snapshots must not retain account credentials or orphaned pins.
         sqlx::query("DELETE FROM codex_auth")
-            .execute(&mut *conn)
-            .await?;
-        sqlx::query("DELETE FROM claude_auth")
             .execute(&mut *conn)
             .await?;
         let orphaned: Vec<String> = sqlx::query_scalar(
