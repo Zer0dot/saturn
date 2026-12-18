@@ -161,6 +161,80 @@ async fn bodies(server: &MockServer) -> Vec<String> {
 }
 
 #[tokio::test]
+async fn both_scouts_reuse_the_parent_request_through_its_history_breakpoint() {
+    use genai::resolver::{AuthData, ServiceTargetResolver};
+    use saturn::skills::scout::{spawn_scout_fork, Review};
+
+    for model in ["anthropic::claude-opus-4-8", "openai::gpt-5.6"] {
+        let (_dir, server, _, mut ctx, parent) = fixture().await;
+        ctx.model = Arc::new(model.into());
+        ctx.skills_config.enabled = true;
+        ctx.workspace_config.enabled = false;
+        ctx.provider_keys.write().unwrap().set(
+            saturn::provider_keys::ProviderName::Anthropic,
+            "hermetic-key".into(),
+        );
+        // Preserve the official OpenAI dialect but send only to the local fake.
+        let openai = model.starts_with("openai::");
+        if openai {
+            let url = format!("{}/chat/completions", server.uri());
+            ctx.client = genai::Client::builder()
+                .with_service_target_resolver(ServiceTargetResolver::from_resolver_fn(
+                    move |mut target: genai::ServiceTarget| {
+                        target.auth = AuthData::RequestOverride {
+                            url: url.clone(),
+                            headers: genai::Headers::from(("content-type", "application/json")),
+                        };
+                        Ok(target)
+                    },
+                ))
+                .build()
+                .unwrap();
+        }
+        create_test_message(&ctx.pool, &parent.id, "Review the task").await;
+        execute(&ctx, &parent).await;
+        for review in [Review::Skill, Review::Tool { pins: vec![] }] {
+            let id = spawn_scout_fork(
+                review,
+                &ctx.pool,
+                &ctx.events,
+                &ctx.interrupt_map,
+                &ctx.workspace_config,
+                &parent,
+                60,
+            )
+            .await
+            .unwrap();
+            let fork = db::get_agent(&ctx.pool, &id).await.unwrap().unwrap();
+            assert_ne!(fork.title, parent.title);
+            execute(&ctx, &fork).await;
+        }
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 3);
+        let chat: Value = requests[0].body_json().unwrap();
+        let prefix = chat["messages"].as_array().unwrap();
+        let boundary = &prefix.last().unwrap()["content"][0];
+        if openai {
+            assert_eq!(chat["prompt_cache_key"], parent.id);
+            assert_eq!(boundary["prompt_cache_breakpoint"]["mode"], "explicit");
+        } else {
+            assert_eq!(chat["system"][0]["cache_control"]["type"], "ephemeral");
+            assert_eq!(boundary["cache_control"]["type"], "ephemeral");
+        }
+        for request in &requests[1..] {
+            let scout: Value = request.body_json().unwrap();
+            for field in ["tools", "system", "prompt_cache_key"] {
+                assert_eq!(chat[field], scout[field], "{model}: {field}");
+            }
+            let messages = scout["messages"].as_array().unwrap();
+            assert!(messages.starts_with(prefix));
+            assert_eq!(messages[prefix.len()]["role"], "assistant");
+            assert_eq!(messages[prefix.len() + 1]["role"], "user");
+        }
+    }
+}
+
+#[tokio::test]
 async fn activity_dispatches_two_independent_reviews_that_answer_and_terminate() {
     use saturn::skills::scout::{set_interval, ScoutKind};
     let (_dir, _server, provider, mut ctx, parent) = fixture().await;

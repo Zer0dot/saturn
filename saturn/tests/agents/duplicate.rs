@@ -101,6 +101,10 @@ async fn decorate_source(pool: &sqlx::SqlitePool, source_id: &str) {
             reasoning_effort: Some(Some("high".into())),
             skill_scout_model: Some(Some("scout-model-x".into())),
             skill_scout_reasoning_effort: Some(Some("low".into())),
+            tool_scout_model: Some(Some("cheap".into())),
+            tool_scout_reasoning_effort: Some(Some("medium".into())),
+            approval_scout_model: Some(Some("normal".into())),
+            approval_scout_reasoning_effort: Some(Some("high".into())),
             avatar_path: Some(Some("/files/ava.png".into())),
             avatar_source_path: Some(Some("/files/ava-src.png".into())),
             avatar_transform: Some(Some(db::AvatarTransform {
@@ -210,6 +214,10 @@ async fn duplicate_clones_config_history_and_appends_notice() {
     assert_eq!(row.idle_timeout_secs, Some(777));
     assert_eq!(row.skill_scout_model.as_deref(), Some("scout-model-x"));
     assert_eq!(row.skill_scout_reasoning_effort.as_deref(), Some("low"));
+    assert_eq!(row.tool_scout_model.as_deref(), Some("cheap"));
+    assert_eq!(row.tool_scout_reasoning_effort.as_deref(), Some("medium"));
+    assert_eq!(row.approval_scout_model.as_deref(), Some("normal"));
+    assert_eq!(row.approval_scout_reasoning_effort.as_deref(), Some("high"));
     assert_eq!(row.avatar_path.as_deref(), Some("/files/ava.png"));
     assert_eq!(
         row.avatar_source_path.as_deref(),

@@ -1,4 +1,5 @@
 use crate::approval::{self, ApprovalCtx, CallScope, ClassifierModel, JudgeSource, OwnedApproval};
+use crate::authorization::scout;
 use crate::db::{self, Agent, AgentStatus};
 use crate::interrupt::InterruptCause;
 use crate::provider_keys::{ProviderKeys, ProviderName};
@@ -28,6 +29,7 @@ fn classifier_for(
     client: &genai::Client,
     state: &ModelState,
     model: &str,
+    scout_effort: Option<&str>,
 ) -> Option<ClassifierModel> {
     let model = model.trim();
     if model.is_empty() {
@@ -42,13 +44,13 @@ fn classifier_for(
         .get(model)
         .and_then(|entry| entry.endpoint.clone());
     drop(overrides);
-    let context_tokens = crate::dispatcher::known_context_window(
+    let window = crate::dispatcher::known_context_window(
         model,
         &state.context.read().unwrap_or_else(|e| e.into_inner()),
         &state.discovered.read().unwrap_or_else(|e| e.into_inner()),
         &state.overrides.read().unwrap_or_else(|e| e.into_inner()),
-    )
-    .unwrap_or(
+    );
+    let context_tokens = window.unwrap_or(
         if matches!(
             genai::adapter::AdapterKind::from_model(model),
             Ok(genai::adapter::AdapterKind::Ollama)
@@ -58,16 +60,78 @@ fn classifier_for(
             approval::classifier::UNKNOWN_CONTEXT_TOKENS
         },
     );
-    Some(
-        ClassifierModel::new(client.clone(), model.to_string(), provider)
-            .with_endpoint(endpoint.as_deref())
-            .with_context_tokens(context_tokens),
-    )
+    let mut classifier = ClassifierModel::new(client.clone(), model.to_string(), provider)
+        .with_endpoint(endpoint.as_deref())
+        .with_context_tokens(context_tokens);
+    if let Some(effort) = scout_effort {
+        let options = super::provider_chat_options(
+            effort,
+            provider,
+            crate::config::model_supports_thinking_disable(model),
+            model,
+        );
+        let options =
+            super::with_openrouter_reasoning_off(options, effort, model, endpoint.as_deref());
+        let extra = crate::config::anthropic_legacy_thinking_budget(model, effort);
+        // Unknown windows already have a fixed conservative prompt cap.
+        if let Some(window) = window {
+            classifier.context_tokens = window.saturating_sub(extra as usize);
+        }
+        classifier.options = if endpoint
+            .as_deref()
+            .is_some_and(crate::codex_oauth::is_endpoint)
+        {
+            options
+        } else {
+            options.with_max_tokens(approval::classifier::MAX_OUTPUT_TOKENS + extra)
+        };
+        // Judge reasoning-off retries must not override a scout's effort.
+        classifier.fallback = None;
+    }
+    Some(classifier)
+}
+
+fn jev(keys: &RwLock<ProviderKeys>) -> Option<Arc<dyn approval::Scorer>> {
+    keys.read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(ProviderName::Jev)
+        .map(|key| Arc::new(approval::JevClient::new(key.to_string())) as _)
+}
+
+fn scout_source(
+    client: &genai::Client,
+    state: &ModelState,
+    tiers: &crate::config::ResolvedTiers,
+    agent: &Agent,
+) -> scout::Source {
+    let binding = crate::skills::scout::binding(
+        agent,
+        agent.approval_scout_model.as_deref(),
+        agent.approval_scout_reasoning_effort.as_deref(),
+    );
+    let model = crate::dispatcher::resolve_agent_model_binding(
+        binding.model,
+        binding.tier,
+        &state.config,
+        tiers,
+    );
+    let effort = crate::dispatcher::resolve_agent_binding_reasoning_effort(
+        binding.effort,
+        binding.model,
+        binding.tier,
+        &model,
+        tiers,
+        &state.discovered.read().unwrap_or_else(|e| e.into_inner()),
+    );
+    scout::Source {
+        model: classifier_for(client, state, &model, Some(&effort)).map(|m| Arc::new(m) as _),
+        jev: jev(&state.keys),
+    }
 }
 
 /// Cheap tier (a resolved genai name), pinned-model resolver and Jev.
 fn judges(client: &genai::Client, state: &ModelState, cheap_model: &str) -> JudgeSource {
-    let cheap = classifier_for(client, state, cheap_model);
+    let cheap = classifier_for(client, state, cheap_model, None);
     let (client, resolve_state) = (client.clone(), state.clone());
     let resolve: approval::ModelResolver = Arc::new(move |id: &str| {
         let state = &resolve_state;
@@ -80,23 +144,18 @@ fn judges(client: &genai::Client, state: &ModelState, cheap_model: &str) -> Judg
             return None;
         }
         let model = state.config.resolve_model(id);
-        classifier_for(&client, state, &model).map(|m| Arc::new(m) as Arc<dyn approval::Completer>)
+        classifier_for(&client, state, &model, None)
+            .map(|m| Arc::new(m) as Arc<dyn approval::Completer>)
     });
-    let keys = &state.keys;
-    let jev = keys
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(ProviderName::Jev)
-        .map(|key| Arc::new(approval::JevClient::new(key.to_string())) as _);
     JudgeSource {
         cheap: cheap.map(|m| Arc::new(m) as _),
         resolve: Some(resolve),
-        jev,
+        jev: jev(&state.keys),
     }
 }
 
-/// Judges for launch re-judgments, read live from the shared keys and tiers.
-pub fn launch_judges(
+/// Independent tool judges and recovery scouts with live keys and tiers.
+pub fn launch_classifiers(
     client: genai::Client,
     keys: Arc<RwLock<ProviderKeys>>,
     overrides: Arc<RwLock<crate::config::ModelOverridesMap>>,
@@ -104,7 +163,7 @@ pub fn launch_judges(
     discovered: Arc<RwLock<crate::model_discovery::DiscoveredModels>>,
     config: Arc<crate::config::Config>,
     tiers: Arc<RwLock<crate::config::ResolvedTiers>>,
-) -> Arc<dyn Fn() -> JudgeSource + Send + Sync> {
+) -> (approval::JudgeFactory, scout::Factory) {
     let state = ModelState {
         keys,
         overrides,
@@ -112,26 +171,52 @@ pub fn launch_judges(
         discovered,
         config,
     };
-    Arc::new(move || {
-        let cheap = tiers
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .cheap
-            .clone();
-        judges(&client, &state, &cheap)
-    })
+    let scouts: scout::Factory = {
+        let (tiers, client, state) = (tiers.clone(), client.clone(), state.clone());
+        Arc::new(move |agent| {
+            let tiers = tiers.read().unwrap_or_else(|e| e.into_inner()).clone();
+            scout_source(&client, &state, &tiers, agent)
+        })
+    };
+    (
+        Arc::new(move || {
+            let cheap = tiers
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .cheap
+                .clone();
+            judges(&client, &state, &cheap)
+        }),
+        scouts,
+    )
 }
 
 impl ExecutorContext {
-    pub(crate) fn approval_judges(&self) -> JudgeSource {
-        let state = ModelState {
+    fn model_state(&self) -> ModelState {
+        ModelState {
             keys: self.provider_keys.clone(),
             overrides: self.models_overrides.clone(),
             context: self.model_context.clone(),
             discovered: self.discovered_models.clone(),
             config: self.config.clone(),
-        };
-        judges(&self.client, &state, &self.resolved_tiers.cheap)
+        }
+    }
+
+    pub(super) fn approval_scouts(&self) -> scout::Factory {
+        let (client, state, tiers) = (
+            self.client.clone(),
+            self.model_state(),
+            self.resolved_tiers.clone(),
+        );
+        Arc::new(move |agent| scout_source(&client, &state, &tiers, agent))
+    }
+
+    pub(crate) fn approval_judges(&self) -> JudgeSource {
+        judges(
+            &self.client,
+            &self.model_state(),
+            &self.resolved_tiers.cheap,
+        )
     }
 
     pub(super) fn approval_ctx<'a>(
@@ -385,6 +470,63 @@ mod tests {
         assert!(resolve("gpt-4o").is_none(), "no OpenAI key");
         keys.write().unwrap().remove(ProviderName::Jev);
         assert!(build("claude-haiku-4-5").jev.is_none());
+    }
+
+    #[tokio::test]
+    async fn approval_scout_respects_subscription_and_thinking_output_limits() {
+        use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(422))
+            .mount(&server)
+            .await;
+        let url = server.uri();
+        let client = genai::Client::builder()
+            .with_service_target_resolver(genai::resolver::ServiceTargetResolver::from_resolver_fn(
+                move |mut target: genai::ServiceTarget| {
+                    target.auth = genai::resolver::AuthData::RequestOverride {
+                        url: url.clone(),
+                        headers: genai::Headers::from((
+                            "authorization".to_string(),
+                            "Bearer fixture".to_string(),
+                        )),
+                    };
+                    Ok(target)
+                },
+            ))
+            .build()
+            .unwrap();
+        let keys = Arc::new(RwLock::new(ProviderKeys::empty()));
+        keys.write()
+            .unwrap()
+            .set(ProviderName::Anthropic, "fixture".into());
+        let state = state(&keys, &Default::default(), &Default::default());
+        let codex = "openai_resp::gpt-5.6";
+        state.overrides.write().unwrap().insert(
+            codex.into(),
+            crate::config::ModelOverride {
+                endpoint: Some(crate::codex_oauth::BASE_URL.into()),
+                resolved_key: Some("fixture".into()),
+                ..Default::default()
+            },
+        );
+        for id in [codex, "claude-haiku-4-5"] {
+            let model = classifier_for(&client, &state, id, Some("high")).unwrap();
+            let prompt = approval::classifier::scout_prompt("classify", "input".into());
+            assert!(approval::classifier::too_large_for(&model, &prompt)
+                .await
+                .is_none());
+            assert!(approval::classifier::complete(&model, prompt)
+                .await
+                .is_err());
+        }
+        let requests = server.received_requests().await.unwrap();
+        let responses: Value = requests[0].body_json().unwrap();
+        assert_eq!(responses["stream"], true);
+        assert!(responses.get("max_output_tokens").is_none());
+        let anthropic: Value = requests[1].body_json().unwrap();
+        let thinking = anthropic["thinking"]["budget_tokens"].as_u64().unwrap();
+        assert!(anthropic["max_tokens"].as_u64().unwrap() > thinking);
     }
 
     #[test]

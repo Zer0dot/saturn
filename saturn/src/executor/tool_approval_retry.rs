@@ -20,6 +20,8 @@ const MAX_HELD: usize = 8;
 const MAX_OPENED: usize = 8;
 const MAX_ARGUMENT_BYTES: usize = 256 * 1024;
 
+/// Forks advertise the shared schema for cache reuse, but cannot hold a
+/// denied write or request its retry, even on a human-originated turn.
 pub(super) fn turn_user<'a>(agent: &Agent, batch: &'a [BatchItem]) -> Option<&'a str> {
     if agent.ephemeral_parent_id.is_some() || agent.is_skill_scout {
         return None;

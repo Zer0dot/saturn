@@ -115,6 +115,11 @@ pub struct AppState {
 }
 
 impl AppState {
+    fn is_valid_scout_model(&self, value: &str) -> bool {
+        matches!(value, "cheap" | "normal" | "powerful")
+            || (value != "@chat" && self.is_valid_model_value(value))
+    }
+
     /// Registry validation (`Config::is_valid_model_value`) extended with
     /// runtime-discovered Anthropic ids, so new releases dispatch without a
     /// rebuild, and with the custom-provider models that exist right now.

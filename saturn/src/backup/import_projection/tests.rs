@@ -91,7 +91,9 @@ async fn projects_current_archive_without_identity_admission_or_work() {
         "UPDATE agents SET parent_id = ?1, ephemeral_parent_id = ?1,
               auto_terminate_after_callback = 1, spawn_callback_id = 'callback',
               ephemeral_history_snapshot_rowid = 5, avatar_path = '/fixture/avatar',
-              skill_scout_model = 'fixture-model', reasoning_effort = 'high'
+              skill_scout_model = 'fixture-model', reasoning_effort = 'high',
+              tool_scout_model = 'cheap', tool_scout_reasoning_effort = 'low',
+              approval_scout_model = 'normal', approval_scout_reasoning_effort = 'medium'
               WHERE id = ?2",
     )
     .bind(PARENT)
@@ -203,6 +205,10 @@ async fn projects_current_archive_without_identity_admission_or_work() {
         child.ephemeral_history_snapshot_rowid.is_none() && !child.auto_terminate_after_callback
     );
     assert!(child.avatar_path.is_none() && child.skill_scout_model.is_none());
+    assert!(child.tool_scout_model.is_none() && child.tool_scout_reasoning_effort.is_none());
+    assert!(
+        child.approval_scout_model.is_none() && child.approval_scout_reasoning_effort.is_none()
+    );
     assert!(db::list_ready_agent_candidates(&runtime)
         .await
         .unwrap()

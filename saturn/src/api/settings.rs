@@ -34,10 +34,14 @@ pub fn routes() -> axum::Router<AppState> {
             "/settings/reasoning-effort",
             get(get_reasoning_effort).post(post_reasoning_effort),
         )
-        .route("/settings/scouts", get(get_scout_intervals))
+        .route("/settings/scouts", get(get_scout_settings))
         .route(
             "/settings/scouts/{kind}",
             axum::routing::put(put_scout_interval),
+        )
+        .route(
+            "/settings/scouts/{kind}/model",
+            axum::routing::put(put_scout_model),
         )
         .route(
             "/settings/dispatcher-cap",
@@ -55,9 +59,80 @@ pub fn routes() -> axum::Router<AppState> {
         )
 }
 
-async fn get_scout_intervals(State(state): State<AppState>) -> Response {
-    match scout::intervals(&state.pool, &state.config.skills, &state.config.tools).await {
-        Ok(intervals) => Json(intervals).into_response(),
+#[derive(serde::Serialize)]
+struct ScoutSettings {
+    #[serde(flatten)]
+    intervals: scout::Intervals,
+    skill_scout_model: Option<String>,
+    tool_scout_model: Option<String>,
+    approval_scout_model: Option<String>,
+}
+
+async fn get_scout_settings(State(state): State<AppState>) -> Response {
+    match tokio::try_join!(
+        scout::intervals(&state.pool, &state.config.skills, &state.config.tools),
+        db::get_setting(&state.pool, "skill_scout_model"),
+        db::get_setting(&state.pool, "tool_scout_model"),
+        db::approval_scout_model(&state.pool),
+    ) {
+        Ok((intervals, skill_scout_model, tool_scout_model, approval_scout_model)) => {
+            Json(ScoutSettings {
+                intervals,
+                skill_scout_model,
+                tool_scout_model,
+                approval_scout_model,
+            })
+            .into_response()
+        }
+        Err(e) => db_error(e),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct ScoutModelRequest {
+    // Required but nullable: a missing field must not silently clear an override.
+    #[serde(deserialize_with = "serde::Deserialize::deserialize")]
+    model: Option<String>,
+}
+
+async fn put_scout_model(
+    State(state): State<AppState>,
+    Path(kind): Path<String>,
+    Json(body): Json<ScoutModelRequest>,
+) -> Response {
+    let key = match kind.as_str() {
+        "skill" => "skill_scout_model",
+        "tool" => "tool_scout_model",
+        "approval" => db::APPROVAL_SCOUT_MODEL_KEY,
+        _ => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_scout",
+                "Expected skill, tool or approval.",
+            )
+        }
+    };
+    let result = match body.model.as_deref() {
+        Some("cheap") if key == db::APPROVAL_SCOUT_MODEL_KEY => {
+            db::delete_setting(&state.pool, key).await
+        }
+        None if key == db::APPROVAL_SCOUT_MODEL_KEY => {
+            db::set_setting(&state.pool, key, "@chat").await
+        }
+        Some(model) if state.is_valid_scout_model(model) => {
+            db::set_setting(&state.pool, key, model).await
+        }
+        Some(_) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "unknown_model",
+                "Expected a model, tier or null.",
+            )
+        }
+        None => db::delete_setting(&state.pool, key).await,
+    };
+    match result {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => db_error(e),
     }
 }
@@ -1046,4 +1121,18 @@ async fn reload_and_swap_tiers(state: &AppState) -> Result<(), sqlx::Error> {
     let mut guard = state.tiers.write().expect("tiers RwLock poisoned");
     *guard = new_tiers;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ScoutModelRequest;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn scout_model_request_preserves_explicit_null_or_model(model in any::<Option<String>>()) {
+            let request: ScoutModelRequest = serde_json::from_value(serde_json::json!({"model": model})).unwrap();
+            prop_assert_eq!(request.model, model);
+        }
+    }
 }

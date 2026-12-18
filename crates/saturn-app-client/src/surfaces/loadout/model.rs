@@ -10,7 +10,8 @@ pub struct Choice {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ModelSelection {
-    CanvasDefault,
+    Inherit,
+    Chat,
     Tier(String),
     Direct(String),
 }
@@ -75,6 +76,77 @@ impl AttachmentPicker {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scout {
+    Skill,
+    Tool,
+    Approval,
+}
+
+impl Scout {
+    pub const ALL: [Self; 3] = [Self::Skill, Self::Tool, Self::Approval];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Skill => "Skill Scout",
+            Self::Tool => "Tool Scout",
+            Self::Approval => "Approval Scout",
+        }
+    }
+
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::Skill => "skill",
+            Self::Tool => "tool",
+            Self::Approval => "approval",
+        }
+    }
+}
+
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
+pub struct ScoutConfig<T> {
+    pub model: T,
+    pub effort: T,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Scouts<T> {
+    pub skill: T,
+    pub tool: T,
+    pub approval: T,
+}
+
+impl<T> Scouts<T> {
+    pub fn from_fn(mut f: impl FnMut(Scout) -> T) -> Self {
+        Self {
+            skill: f(Scout::Skill),
+            tool: f(Scout::Tool),
+            approval: f(Scout::Approval),
+        }
+    }
+}
+
+impl<T> std::ops::Index<Scout> for Scouts<T> {
+    type Output = T;
+    fn index(&self, scout: Scout) -> &T {
+        match scout {
+            Scout::Skill => &self.skill,
+            Scout::Tool => &self.tool,
+            Scout::Approval => &self.approval,
+        }
+    }
+}
+
+impl<T> std::ops::IndexMut<Scout> for Scouts<T> {
+    fn index_mut(&mut self, scout: Scout) -> &mut T {
+        match scout {
+            Scout::Skill => &mut self.skill,
+            Scout::Tool => &mut self.tool,
+            Scout::Approval => &mut self.approval,
+        }
+    }
+}
+
 #[derive(Clone, PartialEq)]
 pub struct LoadoutModel {
     pub instance_id: String,
@@ -82,7 +154,7 @@ pub struct LoadoutModel {
     pub name: String,
     pub role: String,
     pub model: ModelControls,
-    pub scout: ModelControls,
+    pub scouts: Scouts<ModelControls>,
     pub instructions: String,
     pub saved_instructions: String,
     pub instruction_state: EditorState,
@@ -107,9 +179,9 @@ pub enum LoadoutIntent {
     Model(ModelSelection),
     Effort(EffortSelection),
     Fallback(FallbackSelection),
-    ScoutModel(ModelSelection),
-    ScoutEffort(EffortSelection),
-    ScoutFallback(FallbackSelection),
+    ScoutModel(Scout, ModelSelection),
+    ScoutEffort(Scout, EffortSelection),
+    ScoutFallback(Scout, FallbackSelection),
     Instructions(String),
     ApplyInstructions,
     ResetInstructions,

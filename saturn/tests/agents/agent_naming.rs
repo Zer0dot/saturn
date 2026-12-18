@@ -350,6 +350,8 @@ async fn committed_configuration_invalidates_both_subscribers_with_metadata_only
     let mut second = events.subscribe();
     for payload in [
         serde_json::json!({"title":"After"}),
+        serde_json::json!({"tool_scout_model":"powerful"}),
+        serde_json::json!({"approval_scout_reasoning_effort":"high"}),
         serde_json::json!({"system_prompt":"private prompt", "role":"reviewer", "reasoning_effort":"high", "skill_scout_model":"cheap", "skill_scout_reasoning_effort":"low", "idle_timeout_secs":99}),
         serde_json::json!({"reasoning_effort":null, "skill_scout_model":null, "skill_scout_reasoning_effort":null}),
     ] {

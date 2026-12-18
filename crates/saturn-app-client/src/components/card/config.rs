@@ -1,3 +1,4 @@
+use saturn_app_client::surfaces::loadout::{ScoutConfig, Scouts};
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -366,7 +367,10 @@ pub fn ConfigView(agent_id: String) -> Element {
     // Scout picker accepts tier keywords (resolved at fork time) or any
     // registry id; a stored unknown value surfaces disabled, like the model picker.
     let scout_stored_known = scout_model.is_empty()
-        || matches!(scout_model.as_str(), "cheap" | "normal" | "powerful")
+        || matches!(
+            scout_model.as_str(),
+            "@chat" | "cheap" | "normal" | "powerful"
+        )
         || grouped_entries
             .iter()
             .any(|(_, v)| v.iter().any(|(id, _, _)| id == &scout_model));
@@ -517,7 +521,8 @@ pub fn ConfigView(agent_id: String) -> Element {
                         }
                         mark_dirty();
                     },
-                    option { value: "", selected: scout_model.is_empty(), "Default (canvas scout model)" }
+                    option { value: "", selected: scout_model.is_empty(), "Global – inherited" }
+                    option { value: "@chat", selected: scout_model == "@chat", "Identical to chat" }
                     if !scout_stored_known {
                         option {
                             value: "{scout_model}",
@@ -662,9 +667,15 @@ pub(crate) async fn save_agent(sig: SaveSignals, id: String) -> Result<Option<St
             Some(&title),
             addendum.as_deref(),
             legacy_model_write(config_loaded, model_binding_edited, model.as_deref()),
+            None,
             config_loaded.then_some(reasoning_effort.as_deref()),
-            config_loaded.then_some(scout_model.as_deref()),
-            config_loaded.then_some(scout_effort.as_deref()),
+            Scouts {
+                skill: ScoutConfig {
+                    model: config_loaded.then_some(scout_model.as_deref()),
+                    effort: config_loaded.then_some(scout_effort.as_deref()),
+                },
+                ..Default::default()
+            },
         )
         .await
     };

@@ -228,15 +228,13 @@ impl State {
     }
 }
 
-pub(crate) async fn snapshot(
+// Scout only: a blocked scope can still receive restrictions and revocations.
+pub(super) async fn snapshot(
     conn: &mut SqliteConnection,
     scope: &Scope,
 ) -> Result<Snapshot, String> {
     let state = load(conn, &scope.user, Some(&scope.conversation)).await?;
     state.check_task(scope)?;
-    if state.global_blocked || state.active_blocked {
-        return Err("authorization needs review".into());
-    }
     let global = state.global.0;
     let active = state.active.ok_or("missing task")?.0;
     validate(&global)?;
@@ -281,11 +279,24 @@ async fn read_view(
     conversation: Option<&str>,
 ) -> Result<View, String> {
     let state = load(conn, user, conversation).await?;
-    let rows: Vec<(String,String,bool,String)>=sqlx::query_as(
+    // Show the first source of each global block, before limiting history.
+    let rows: Vec<(String, String, bool, String)> = sqlx::query_as(
         "SELECT source,text,conversation_id IS NULL,kind
-         FROM authorization_history WHERE user_id=? AND (conversation_id IS NULL OR conversation_id=?)
-         ORDER BY id DESC LIMIT 100")
-        .bind(user).bind(conversation).fetch_all(&mut *conn).await.map_err(db_error)?;
+         FROM authorization_history h
+         WHERE user_id=? AND (conversation_id IS NULL OR conversation_id=?)
+           AND (kind!='blocked' OR conversation_id IS NOT NULL OR NOT coalesce((
+               SELECT prev.kind='blocked' AND prev.text=h.text
+               FROM authorization_history prev
+               WHERE prev.user_id=h.user_id AND prev.conversation_id IS NULL AND prev.id<h.id
+               ORDER BY prev.id DESC LIMIT 1
+           ),0))
+         ORDER BY id DESC LIMIT 100",
+    )
+    .bind(user)
+    .bind(conversation)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(db_error)?;
     Ok(View {
         owner: user.into(),
         pending: pending(conn, user).await?,
@@ -527,7 +538,11 @@ pub(crate) async fn apply(
     let global = &mut state.global.0;
     let mut active = state.active.ok_or("missing task")?.0;
     let source = inputs.last().map_or("scout", |input| input.id.as_str());
-    if let Some(changes) = changes.ok().filter(|c| admissible(c, inputs, &active)) {
+    if let Some(mut changes) = changes.ok().filter(|c| admissible(c, inputs, &active)) {
+        if state.global_blocked || state.active_blocked {
+            changes.add.retain(|entry| entry.restriction);
+            changes.revoke.retain(|entry| !entry.restriction);
+        }
         if changes.new_task || changes.retire {
             record(
                 conn,
@@ -594,15 +609,17 @@ pub(crate) async fn apply(
         state.active_blocked |= validate(&active).is_err();
     } else {
         // The missed instruction could revoke either scope.
-        record(
-            conn,
-            &scope.user,
-            None,
-            source,
-            "blocked",
-            "Scout unavailable",
-        )
-        .await?;
+        if !state.global_blocked {
+            record(
+                conn,
+                &scope.user,
+                None,
+                source,
+                "blocked",
+                "Authorization update could not be verified",
+            )
+            .await?;
+        }
         state.global_blocked = true;
         state.active_blocked = true;
     }
@@ -720,7 +737,6 @@ mod tests {
 
     #[tokio::test]
     async fn missed_revocation_and_unauthorized_expansion_require_settings_recovery() {
-        let (pool, scope) = setup().await;
         for changes in [
             Err("provider failure".into()),
             Ok(Changes {
@@ -728,17 +744,125 @@ mod tests {
                 ..Default::default()
             }),
         ] {
+            let (pool, scope) = setup().await;
             ingest(&pool, &scope, changes).await;
             ingest(&pool, &scope, Ok(Changes::default())).await;
-            assert!(snapshot(&mut pool.acquire().await.unwrap(), &scope)
+            assert!(evidence(&mut pool.acquire().await.unwrap(), scope.clone())
                 .await
-                .is_err());
+                .is_none());
             let state = view(&pool, "user", Some("agent")).await.unwrap();
             assert!(state.blocked);
             assert!(state.global.grants.is_empty());
             let result = edit(&pool, "user", settings(state.revision)).await.unwrap();
             assert!(!result.blocked);
+            ingest(
+                &pool,
+                &scope,
+                Ok(Changes {
+                    add: vec![entry("local only", false, true)],
+                    ..Default::default()
+                }),
+            )
+            .await;
+            let reviewed = view(&pool, "user", Some("agent")).await.unwrap();
+            assert!(!reviewed.blocked);
+            assert_eq!(reviewed.active.restrictions, ["local only"]);
         }
+    }
+
+    #[tokio::test]
+    async fn blocked_task_still_accepts_restrictions_and_standing_revocations() {
+        let (pool, scope) = setup().await;
+        ingest(&pool, &scope, Err("missed input".into())).await;
+        let mut review = settings(view(&pool, "user", None).await.unwrap().revision);
+        review.active = None;
+        review
+            .global
+            .as_mut()
+            .unwrap()
+            .grants
+            .push("publish".into());
+        assert!(edit(&pool, "user", review).await.unwrap().blocked);
+        let scout = snapshot(&mut pool.acquire().await.unwrap(), &scope)
+            .await
+            .unwrap();
+        assert_eq!(scout.global.grants, ["publish"]);
+        assert!(evidence(&mut pool.acquire().await.unwrap(), scope.clone())
+            .await
+            .is_none());
+        ingest(
+            &pool,
+            &scope,
+            Ok(Changes {
+                add: vec![
+                    entry("write", false, false),
+                    entry("local only", false, true),
+                ],
+                revoke: vec![entry("publish", true, false)],
+                ..Default::default()
+            }),
+        )
+        .await;
+        let state = view(&pool, "user", Some("agent")).await.unwrap();
+        assert!(state.blocked);
+        assert!(!view(&pool, "user", None).await.unwrap().blocked);
+        assert_eq!(state.active.restrictions, ["local only"]);
+        assert!(state.active.grants.is_empty() && state.global.grants.is_empty());
+        assert!(!state.history.iter().any(|h| h.kind == "grant"));
+    }
+
+    #[tokio::test]
+    async fn failed_updates_record_only_the_transition_to_blocked() {
+        let (pool, scope) = setup().await;
+        for _ in 0..2 {
+            ingest(&pool, &scope, Err("provider failure".into())).await;
+        }
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM authorization_history")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+        let state = view(&pool, "user", Some("agent")).await.unwrap();
+        edit(&pool, "user", settings(state.revision)).await.unwrap();
+        ingest(&pool, &scope, Err("provider failure".into())).await;
+        let history = view(&pool, "user", None).await.unwrap().history;
+        assert_eq!(
+            history.iter().map(|h| h.kind.as_str()).collect::<Vec<_>>(),
+            ["blocked", "replace", "blocked"]
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_block_repeats_do_not_hide_earlier_instructions() {
+        let (pool, scope) = setup().await;
+        let mut conn = pool.acquire().await.unwrap();
+        record(
+            &mut conn,
+            "user",
+            Some(&scope),
+            "msg",
+            "restriction",
+            "local only",
+        )
+        .await
+        .unwrap();
+        for i in 0..101 {
+            record(
+                &mut conn,
+                "user",
+                None,
+                &i.to_string(),
+                "blocked",
+                "Scout unavailable",
+            )
+            .await
+            .unwrap();
+        }
+        drop(conn);
+        let history = view(&pool, "user", Some("agent")).await.unwrap().history;
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].source, "0");
+        assert_eq!(history[1].text, "local only");
     }
 
     #[tokio::test]
@@ -796,9 +920,9 @@ mod tests {
         review.conversation = None;
         review.active = None;
         assert!(!edit(&pool, "user", review).await.unwrap().blocked);
-        assert!(snapshot(&mut pool.acquire().await.unwrap(), &scope)
+        assert!(evidence(&mut pool.acquire().await.unwrap(), scope.clone())
             .await
-            .is_err());
+            .is_none());
         assert!(view(&pool, "user", Some("agent"))
             .await
             .unwrap()

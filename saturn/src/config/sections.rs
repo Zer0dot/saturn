@@ -626,11 +626,6 @@ pub struct SkillsScoutConfig {
     /// forks ever spawn regardless of `interval_turns`.
     #[serde(default = "default_scout_enabled")]
     pub enabled: bool,
-    /// Default model (tier or alias) for the scout fork absent a per-agent
-    /// `skill_scout_model` override; resolved via `Config::resolve_model`
-    /// at fork time. Defaults to the cheap tier since the scout fires often.
-    #[serde(default = "default_scout_model")]
-    pub default_model: String,
     /// Fire the scout after every N completed turns per agent. Higher values
     /// = cheaper but stale; lower values = more responsive but more LLM cost.
     #[serde(default = "default_scout_interval_turns")]
@@ -1053,10 +1048,6 @@ fn default_scout_enabled() -> bool {
     true
 }
 
-fn default_scout_model() -> String {
-    "cheap".into()
-}
-
 fn default_scout_interval_turns() -> u32 {
     10
 }
@@ -1276,7 +1267,6 @@ impl Default for SkillsScoutConfig {
     fn default() -> Self {
         Self {
             enabled: default_scout_enabled(),
-            default_model: default_scout_model(),
             interval_turns: default_scout_interval_turns(),
             detach_min_age_secs: default_scout_detach_min_age_secs(),
         }

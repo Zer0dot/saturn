@@ -18,8 +18,20 @@ impl AgentValues {
             model: response.model,
             model_tier: response.model_tier,
             effort: response.reasoning_effort,
-            scout_model: response.skill_scout_model,
-            scout_effort: response.skill_scout_reasoning_effort,
+            scouts: Scouts {
+                skill: ScoutConfig {
+                    model: response.skill_scout_model,
+                    effort: response.skill_scout_reasoning_effort,
+                },
+                tool: ScoutConfig {
+                    model: response.tool_scout_model,
+                    effort: response.tool_scout_reasoning_effort,
+                },
+                approval: ScoutConfig {
+                    model: response.approval_scout_model,
+                    effort: response.approval_scout_reasoning_effort,
+                },
+            },
         }
     }
 }
@@ -121,6 +133,7 @@ impl AgentDraft {
         models: &ModelsState,
         tiers: &TierModelsState,
         busy: bool,
+        globals: Option<&Scouts<Option<String>>>,
     ) -> LoadoutModel {
         let feedback = if let Some(notice) = &self.notice {
             FeedbackState::Error(notice.clone())
@@ -135,27 +148,43 @@ impl AgentDraft {
                 _ => FeedbackState::Idle,
             }
         };
+        let model = model_controls(
+            &self.values.model,
+            self.values.model_tier.as_deref(),
+            &self.values.effort,
+            models,
+            tiers,
+            None,
+        );
+        let scouts = Scouts::from_fn(|kind| {
+            let scout = &self.values.scouts[kind];
+            let binding = match scout.model.as_deref() {
+                Some("@chat") => &None,
+                None => globals.map_or(&None, |settings| &settings[kind]),
+                Some(_) => &scout.model,
+            };
+            let mut controls =
+                model_controls(binding, None, &scout.effort, models, tiers, Some(&model));
+            match scout.model.as_deref() {
+                None => {
+                    controls.selection = ModelSelection::Inherit;
+                    if globals.is_none() {
+                        controls.effective = "Global model unavailable".into();
+                        controls.inherited_effort = "Global default".into();
+                    }
+                }
+                Some("@chat") => controls.selection = ModelSelection::Chat,
+                Some(_) => {}
+            }
+            controls
+        });
         LoadoutModel {
             instance_id: format!("production-loadout-{id}"),
             agent_id: id.into(),
             name: self.values.name.clone(),
             role: String::new(),
-            model: model_controls(
-                &self.values.model,
-                self.values.model_tier.as_deref(),
-                &self.values.effort,
-                models,
-                tiers,
-                false,
-            ),
-            scout: model_controls(
-                &self.values.scout_model,
-                None,
-                &self.values.scout_effort,
-                models,
-                tiers,
-                true,
-            ),
+            model,
+            scouts,
             instructions: self.values.instructions.clone(),
             saved_instructions: self.baseline.instructions.clone(),
             instruction_state: if busy {
@@ -177,8 +206,7 @@ impl AgentDraft {
                 model: self.values.model != self.baseline.model
                     || self.values.model_tier != self.baseline.model_tier
                     || self.values.effort != self.baseline.effort,
-                advanced: self.values.scout_model != self.baseline.scout_model
-                    || self.values.scout_effort != self.baseline.scout_effort,
+                advanced: self.values.scouts != self.baseline.scouts,
             },
         }
     }
@@ -225,26 +253,24 @@ fn model_controls(
     effort: &Option<String>,
     models: &ModelsState,
     tiers: &TierModelsState,
-    scout: bool,
+    chat: Option<&ModelControls>,
 ) -> ModelControls {
-    // Scout retains its existing string-tier contract. Main model pins do not.
-    let tier = model_tier.or_else(|| {
-        scout
-            .then_some(model.as_deref())
-            .flatten()
-            .filter(|value| matches!(*value, "cheap" | "normal" | "powerful"))
-    });
+    // Scout tier keywords are reserved; chat pins may use those names.
+    let scout_tier = |id: &str| chat.is_some() && matches!(id, "cheap" | "normal" | "powerful");
+    let tier = model_tier.or_else(|| model.as_deref().filter(|id| scout_tier(id)));
     let selection = if let Some(value) = tier {
         ModelSelection::Tier(value.into())
     } else if let Some(value) = model {
         ModelSelection::Direct(value.clone())
     } else {
-        ModelSelection::CanvasDefault
+        ModelSelection::Inherit
     };
     let mut configurations: Vec<_> = models
         .models
         .iter()
-        .filter(|model| model.dispatchable)
+        .filter(|model| {
+            model.dispatchable && !scout_tier(&model.id) && (chat.is_none() || model.id != "@chat")
+        })
         .map(|model| Choice {
             id: model.id.clone(),
             label: model.picker_label(),
@@ -272,7 +298,11 @@ fn model_controls(
             Some("cheap") => tiers.tiers.cheap.clone(),
             Some("normal") => tiers.tiers.normal.clone(),
             Some("powerful") => tiers.tiers.powerful.clone(),
-            _ => tiers.effective_model(model.as_deref()),
+            _ => tiers.effective_model(
+                model
+                    .as_deref()
+                    .or_else(|| chat.map(|m| m.effective.as_str())),
+            ),
         },
         effort: effort
             .clone()
@@ -285,8 +315,13 @@ fn model_controls(
                 label: id.into(),
             })
             .collect(),
-        inherited_effort: if scout {
-            "Agent effort".into()
+        inherited_effort: if let Some(chat) = chat {
+            match &chat.effort {
+                EffortSelection::Explicit(value) => format!("Chat · {value}"),
+                EffortSelection::Inherit if model.is_none() => "Chat effort".into(),
+                EffortSelection::Inherit if tier.is_some() => "Tier default".into(),
+                EffortSelection::Inherit => "Model default".into(),
+            }
         } else if let Some(tier) = model_tier {
             match tiers.tiers.efforts.as_ref() {
                 Some(efforts) => match tier {
@@ -622,16 +657,20 @@ mod tests {
         let mut draft = AgentDraft::new(&node);
         let models = ModelsState::default();
         let tiers = TierModelsState::default();
-        assert!(draft.project(&node.id, &models, &tiers, false).readonly);
+        assert!(
+            draft
+                .project(&node.id, &models, &tiers, false, None)
+                .readonly
+        );
 
         draft.hydrated = true;
         draft.loading = false;
-        let pending = draft.project(&node.id, &models, &tiers, true);
+        let pending = draft.project(&node.id, &models, &tiers, true, None);
         assert!(pending.saving);
         assert!(!pending.readonly);
         assert!(pending.instruction_state.is_busy());
         assert!(matches!(pending.feedback, FeedbackState::Saving));
-        assert!(!draft.project(&node.id, &models, &tiers, false).saving);
+        assert!(!draft.project(&node.id, &models, &tiers, false, None).saving);
     }
 
     fn request(id: &str) -> EditorRequest {
@@ -818,6 +857,69 @@ mod tests {
     }
 
     #[test]
+    fn inherited_scout_models_track_chat_tier_and_direct_edits_without_becoming_pins() {
+        let mut agent = canonical_agent("high", "low");
+        let mut tiers = TierModelsState::default();
+        tiers.tiers.powerful = "opus".into();
+        agent.values.model_tier = Some("powerful".into());
+        let globals = Scouts::default();
+        let project = |draft: &AgentDraft| {
+            draft.project(
+                "atlas",
+                &ModelsState::default(),
+                &tiers,
+                false,
+                Some(&globals),
+            )
+        };
+        let view = project(&agent);
+        for kind in Scout::ALL {
+            assert_eq!(view.scouts[kind].selection, ModelSelection::Inherit);
+            assert_eq!(view.scouts[kind].effective, "opus");
+        }
+        assert!(!view.changed.advanced);
+        agent.values.scouts.approval.model = Some("powerful".into());
+        agent.values.model_tier = None;
+        agent.values.model = Some("astra".into());
+        let view = project(&agent);
+        assert_eq!(view.scouts.skill.effective, "astra");
+        assert_eq!(view.scouts.tool.effective, "astra");
+        assert_eq!(view.scouts.approval.effective, "opus");
+        assert_eq!(view.scouts.approval.inherited_effort, "Chat · high");
+        assert!(view.changed.advanced);
+        agent.values.effort = None;
+        let view = project(&agent);
+        assert_eq!(view.scouts.approval.inherited_effort, "Tier default");
+        assert_eq!(view.scouts.tool.inherited_effort, "Chat effort");
+    }
+
+    #[test]
+    fn inherited_global_models_and_explicit_chat_have_distinct_bindings() {
+        let mut agent = canonical_agent("high", "low");
+        agent.values.model = Some("astra".into());
+        agent.values.scouts.tool.model = Some("@chat".into());
+        let globals = Scouts {
+            skill: Some("opus".into()),
+            tool: Some("opus".into()),
+            approval: Some("cheap".into()),
+        };
+        let mut tiers = TierModelsState::default();
+        tiers.tiers.cheap = "mini".into();
+        let view = agent.project(
+            "atlas",
+            &ModelsState::default(),
+            &tiers,
+            false,
+            Some(&globals),
+        );
+        assert_eq!(view.scouts.skill.selection, ModelSelection::Inherit);
+        assert_eq!(view.scouts.skill.effective, "opus");
+        assert_eq!(view.scouts.tool.selection, ModelSelection::Chat);
+        assert_eq!(view.scouts.tool.effective, "astra");
+        assert_eq!(view.scouts.approval.effective, "mini");
+    }
+
+    #[test]
     fn canonical_extended_efforts_are_selected_and_offered_for_agent_and_scout() {
         let agent = canonical_agent("xhigh", "max");
         let projected = agent.project(
@@ -825,16 +927,17 @@ mod tests {
             &ModelsState::default(),
             &TierModelsState::default(),
             false,
+            None,
         );
         assert_eq!(
             projected.model.effort,
             EffortSelection::Explicit("xhigh".into())
         );
         assert_eq!(
-            projected.scout.effort,
+            projected.scouts.skill.effort,
             EffortSelection::Explicit("max".into())
         );
-        for control in [projected.model, projected.scout] {
+        for control in [projected.model, projected.scouts.skill] {
             assert!(control.efforts.iter().any(|choice| choice.id == "xhigh"));
             assert!(control.efforts.iter().any(|choice| choice.id == "max"));
         }
@@ -850,30 +953,34 @@ mod tests {
             .patch(&agent.baseline, true, SavePart::Configuration)
             .unwrap();
         assert_eq!(rename.effort, Override::Omit);
-        assert_eq!(rename.scout_effort, Override::Omit);
+        assert_eq!(rename.scouts.skill.effort, Override::Omit);
         agent.values.effort = Some("max".into());
         let patch = agent
             .values
             .patch(&agent.baseline, true, SavePart::Configuration)
             .unwrap();
         assert_eq!(patch.effort, Override::Set("max".into()));
-        assert_eq!(patch.scout_effort, Override::Omit);
+        assert_eq!(patch.scouts.skill.effort, Override::Omit);
         let reloaded = canonical_agent("max", "max");
         let model = reloaded.project(
             "agent-a",
             &ModelsState::default(),
             &TierModelsState::default(),
             false,
+            None,
         );
         assert_eq!(model.model.effort, EffortSelection::Explicit("max".into()));
-        assert_eq!(model.scout.effort, EffortSelection::Explicit("max".into()));
+        assert_eq!(
+            model.scouts.skill.effort,
+            EffortSelection::Explicit("max".into())
+        );
         agent = canonical_agent("xhigh", "max");
-        agent.values.scout_effort = Some("xhigh".into());
+        agent.values.scouts.skill.effort = Some("xhigh".into());
         let patch = agent
             .values
             .patch(&agent.baseline, true, SavePart::Configuration)
             .unwrap();
-        assert_eq!(patch.scout_effort, Override::Set("xhigh".into()));
+        assert_eq!(patch.scouts.skill.effort, Override::Set("xhigh".into()));
         assert_eq!(patch.effort, Override::Omit);
         let reloaded = canonical_agent("xhigh", "xhigh");
         let model = reloaded.project(
@@ -881,13 +988,14 @@ mod tests {
             &ModelsState::default(),
             &TierModelsState::default(),
             false,
+            None,
         );
         assert_eq!(
             model.model.effort,
             EffortSelection::Explicit("xhigh".into())
         );
         assert_eq!(
-            model.scout.effort,
+            model.scouts.skill.effort,
             EffortSelection::Explicit("xhigh".into())
         );
     }

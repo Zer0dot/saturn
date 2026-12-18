@@ -4,68 +4,34 @@
 use crate::db::{self, Agent, MessageSender, MessageType, SqlitePool};
 use crate::events::{self, SystemEvent};
 use crate::InterruptMap;
-use genai::chat::{ChatMessage, ChatRole, MessageContent};
+use genai::chat::ChatMessage;
 use tokio::sync::broadcast;
 use tracing::warn;
 
 mod cadence;
 pub use cadence::*;
 
-/// Raw model pick: per-agent override → canvas default, verbatim. Split
-/// from [`resolve_scout_model_value`] so a raw alias survives tier resolution.
-pub fn pick_scout_model(per_agent_override: Option<String>, default: &str) -> String {
-    per_agent_override.unwrap_or_else(|| default.to_string())
+pub(crate) struct Binding<'a> {
+    pub model: Option<&'a str>,
+    pub tier: Option<&'a str>,
+    pub effort: Option<&'a str>,
 }
 
-/// Concrete model for a scout fork: override-or-default, then tier keyword
-/// resolved via the tier table (raw aliases pass through — the scout is the
-/// only agent whose default may be a bare tier keyword).
-pub fn resolve_scout_model_value(
-    per_agent_override: Option<String>,
-    default: &str,
-    tiers: &crate::config::ResolvedTiers,
-) -> String {
-    let picked = pick_scout_model(per_agent_override, default);
-    match picked.as_str() {
-        "cheap" => tiers.cheap.clone(),
-        "normal" => tiers.normal.clone(),
-        "powerful" => tiers.powerful.clone(),
-        _ => picked,
-    }
-}
-
-/// Effort for a scout fork: per-agent override → the parent's own effort
-/// (`None` there = global default at dispatch, like any agent).
-pub fn resolve_scout_effort(
-    per_agent_override: Option<String>,
-    parent_effort: Option<&str>,
-) -> Option<String> {
-    per_agent_override.or_else(|| parent_effort.map(str::to_string))
-}
-
-/// Fork-spawn config for `parent`'s next scout, read fresh from the DB at
-/// fire time so a mid-turn PUT (overrides or agent effort) wins over the
-/// dispatched snapshot; on read failure the snapshot is the fallback.
-pub async fn resolve_scout_overrides(
-    pool: &SqlitePool,
-    parent: &Agent,
-    default_model: &str,
-    tiers: &crate::config::ResolvedTiers,
-) -> (String, Option<String>) {
-    let (model_override, effort_override, agent_effort) = match db::get_skill_scout_overrides(
-        pool, &parent.id,
-    )
-    .await
-    {
-        Ok(o) => o,
-        Err(e) => {
-            warn!(agent_id = %parent.id, error = %e, "skill scout: overrides read failed, falling back");
-            (None, None, parent.reasoning_effort.clone())
-        }
+pub(crate) fn binding<'a>(
+    parent: &'a Agent,
+    model: Option<&'a str>,
+    effort: Option<&'a str>,
+) -> Binding<'a> {
+    let (model, tier) = match model {
+        None | Some("@chat") => (parent.model.as_deref(), parent.model_tier.as_deref()),
+        Some("cheap" | "normal" | "powerful") => (None, model),
+        Some(_) => (model, None),
     };
-    let model = resolve_scout_model_value(model_override, default_model, tiers);
-    let effort = resolve_scout_effort(effort_override, agent_effort.as_deref());
-    (model, effort)
+    Binding {
+        model,
+        tier,
+        effort: effort.or(parent.reasoning_effort.as_deref()),
+    }
 }
 
 /// Compact "3d ago" / "5h ago" phrasing for the scout's usage table.
@@ -180,9 +146,7 @@ fn build_scout_brief(
 }
 
 /// Create + seed + wire a scout fork for `parent`; terminates the
-/// partial fork on post-creation failure to avoid an orphan. `model` and
-/// `reasoning_effort` are stored verbatim and resolved like any agent's.
-#[allow(clippy::too_many_arguments)]
+/// partial fork on post-creation failure to avoid an orphan.
 pub async fn spawn_scout_fork(
     review: Review,
     pool: &SqlitePool,
@@ -190,8 +154,6 @@ pub async fn spawn_scout_fork(
     interrupt_map: &InterruptMap,
     workspace: &crate::config::WorkspaceConfig,
     parent: &Agent,
-    model: Option<&str>,
-    reasoning_effort: Option<&str>,
     callback_ping_interval: u64,
 ) -> Result<String, String> {
     if parent.ephemeral_parent_id.is_some() {
@@ -202,14 +164,42 @@ pub async fn spawn_scout_fork(
         .await
         .map_err(|e| format!("snapshot rowid read failed: {}", e))?;
 
-    let fork = db::create_ephemeral_agent(
+    // Re-read Loadout after the turn, retaining tier identity until dispatch.
+    let current = db::get_agent(pool, &parent.id)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or("missing scout parent")?;
+    let (model, effort) = match kind {
+        ScoutKind::Skill => (
+            &current.skill_scout_model,
+            &current.skill_scout_reasoning_effort,
+        ),
+        ScoutKind::Tool => (
+            &current.tool_scout_model,
+            &current.tool_scout_reasoning_effort,
+        ),
+    };
+    let global = if model.is_none() {
+        db::get_setting(pool, &format!("{}_model", kind.purpose()))
+            .await
+            .map_err(|e| e.to_string())?
+    } else {
+        None
+    };
+    let choice = binding(
+        &current,
+        model.as_deref().or(global.as_deref()),
+        effort.as_deref(),
+    );
+    let fork = db::create_ephemeral_agent_with_model_tier(
         pool,
         &format!("{}: {}", kind.purpose().replace('_', "-"), parent.title),
         parent.role.as_deref(),
         parent.parent_id.as_deref(),
         parent.system_prompt.as_deref(),
-        model,
-        reasoning_effort,
+        choice.model,
+        choice.tier,
+        choice.effort,
         parent.workstream.as_deref(),
         &parent.id,
         snapshot_rowid,
@@ -330,11 +320,9 @@ async fn setup_scout_fork(
         Review::Skill => skill_brief(pool, parent).await?,
         Review::Tool { pins } => tool_brief(parent, &pins),
     };
-    let marker = ChatMessage {
-        role: ChatRole::System,
-        content: MessageContent::from_text(brief),
-        options: None,
-    };
+    // System provenance, not human authorization. Use the conversational
+    // role so providers don't hoist this ahead of the inherited history.
+    let marker = ChatMessage::user(brief);
     db::append_history_message(pool, &fork.id, &marker, None, Some("system"))
         .await
         .map_err(|e| format!("scout brief insert failed: {}", e))?;
@@ -414,80 +402,6 @@ async fn setup_scout_fork(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn pick_scout_model_prefers_override_verbatim() {
-        // Verbatim pick; tier resolution happens in resolve_scout_model_value.
-        assert_eq!(
-            pick_scout_model(Some("claude-haiku-4-5".into()), "cheap"),
-            "claude-haiku-4-5"
-        );
-        assert_eq!(pick_scout_model(Some("cheap".into()), "powerful"), "cheap");
-        // No override → canvas default.
-        assert_eq!(pick_scout_model(None, "cheap"), "cheap");
-    }
-
-    fn test_tiers() -> crate::config::ResolvedTiers {
-        crate::config::ResolvedTiers {
-            cheap: "openai::kimi-k2.6".into(),
-            normal: "claude-sonnet-4-6".into(),
-            powerful: "claude-opus-4-8".into(),
-            default_model: "openai::kimi-k2.6".into(),
-            cheap_alias: "kimi-k2.6".into(),
-            normal_alias: "claude-sonnet-4-6".into(),
-            powerful_alias: "claude-opus-4-8".into(),
-            default_tier: "cheap".into(),
-            reasoning_effort: "medium".into(),
-            efforts: Default::default(),
-        }
-    }
-
-    #[test]
-    fn resolve_scout_model_value_resolves_tier_keywords() {
-        let tiers = test_tiers();
-        // Regression pin: default "cheap" must resolve to a concrete model,
-        // not reach genai as the bare keyword "cheap".
-        assert_eq!(
-            resolve_scout_model_value(None, "cheap", &tiers),
-            "openai::kimi-k2.6"
-        );
-        // A per-agent tier override resolves through the tier table too.
-        assert_eq!(
-            resolve_scout_model_value(Some("powerful".into()), "cheap", &tiers),
-            "claude-opus-4-8"
-        );
-    }
-
-    #[test]
-    fn resolve_scout_model_value_passes_non_tier_through() {
-        let tiers = test_tiers();
-        // A bare model-id override is not a tier keyword → passes through
-        // untouched (the dispatcher's resolve_agent_model handles ids).
-        assert_eq!(
-            resolve_scout_model_value(Some("claude-haiku-4-5".into()), "cheap", &tiers),
-            "claude-haiku-4-5"
-        );
-        // A namespaced genai model passes through as well.
-        assert_eq!(
-            resolve_scout_model_value(Some("openai::gpt-4o".into()), "cheap", &tiers),
-            "openai::gpt-4o"
-        );
-    }
-
-    #[test]
-    fn resolve_scout_effort_override_wins_else_inherits_parent() {
-        assert_eq!(
-            resolve_scout_effort(Some("low".into()), Some("high")),
-            Some("low".into())
-        );
-        // No override → the scout runs at the parent's effort.
-        assert_eq!(
-            resolve_scout_effort(None, Some("high")),
-            Some("high".into())
-        );
-        // Neither set → None on the fork row = global default at dispatch.
-        assert_eq!(resolve_scout_effort(None, None), None);
-    }
 
     fn stub_attached(name: &str, by: crate::db::AttachedBy) -> crate::db::AttachedSkill {
         crate::db::AttachedSkill {

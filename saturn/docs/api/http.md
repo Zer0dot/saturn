@@ -616,15 +616,19 @@ Update an agent's mutable fields. Partial update — only provided fields are ch
   "model": "string | null",        // optional, concrete/operator pin
   "model_tier": "string | null",   // optional, cheap|normal|powerful
   "reasoning_effort": "string | null", // optional, tri-state: "off"|"low"|"medium"|"high"|"xhigh"|"max" (null = inherit tier/model default)
-  "skill_scout_model": "string | null",   // optional, tri-state: tier keyword OR model id (null = canvas default)
-  "skill_scout_reasoning_effort": "string | null", // optional, tri-state: same enum as reasoning_effort (null = inherit the agent's effort)
+  "skill_scout_model": "string | null",
+  "skill_scout_reasoning_effort": "string | null",
+  "tool_scout_model": "string | null",
+  "tool_scout_reasoning_effort": "string | null",
+  "approval_scout_model": "string | null",
+  "approval_scout_reasoning_effort": "string | null",
   "avatar_path": "string | null",         // optional, tri-state (see below)
   "avatar_source_path": "string | null",  // optional, tri-state
   "avatar_transform": {}                  // optional AvatarTransform | null, tri-state
 }
 ```
 
-`model`, `model_tier`, `reasoning_effort`, both `skill_scout_*` fields, and all three `avatar_*` fields are
+`model`, `model_tier`, `reasoning_effort`, all six scout fields, and all three `avatar_*` fields are
 tri-state: omitted leaves unchanged, `null` clears, and a value sets. Other fields are
 omitted-or-value.
 
@@ -640,10 +644,11 @@ omitted-or-value.
   Tier-aware clients send `{"model":null,"model_tier":"cheap"}` for a tier and
   `{"model":"cheap","model_tier":null}` for an operator alias named cheap.
 - `reasoning_effort` accepts `off`/`low`/`medium`/`high`/`xhigh`/`max`; null inherits the tier/model default (see `POST /settings/tier-models` dispatch resolution).
-- `skill_scout_model` accepts those model values plus `cheap`/`normal`/`powerful`, resolved at fork
-  time; null restores `config.skills.scout.default_model`.
-- `skill_scout_reasoning_effort` uses the effort enum; null makes scouts inherit the agent's effort
-  and, transitively, the global default.
+- Skill, Tool and Approval scouts have independent overrides. Each `*_scout_model` accepts a
+  model value, `cheap`/`normal`/`powerful`, or `@chat` to follow the chat's model at dispatch
+  even when the canvas pins a model. `null` inherits that scout's canvas setting (`GET /settings/scouts`).
+  Each `*_scout_reasoning_effort` accepts the `reasoning_effort` enum; `null` uses the chat’s explicit effort, otherwise the selected model or tier’s default.
+  Approval Scout overrides do not change the tool approval judge.
 
 **Response:** `Agent`
 
@@ -1055,7 +1060,7 @@ when applicable. Hidden follow-up forks never become listed persistent agents.
 ### POST /agents/{id}/duplicate
 
 Clones a **live persistent** agent's config (`role`, `workstream`, `system_prompt`, `model`,
-`reasoning_effort`, `idle_timeout_secs`, `skill_scout_model`, `skill_scout_reasoning_effort`, and
+`reasoning_effort`, `idle_timeout_secs`, all scout model and effort overrides, and
 avatar), settled history, HTTP/MCP integrations, and skill loadout. It trims a trailing unanswered prompt and does not copy
 that message. Schedule/webhook/watcher attachments stay behind to avoid doubling autonomous fires.
 The copy has no question or fork guidance, only a final duplicate notice identifying it as a
@@ -2766,7 +2771,11 @@ Boot resolution: the `--max-concurrent <n>` CLI flag > stored setting > `saturn.
 
 ### GET /settings/scouts
 
-Returns `{skill_turns, tool_turns, skill_enabled}` for this canvas. Each interval counts completed turns per persistent agent and requires tool activity since the last review. `0` disables that scout. `skill_enabled` reflects the `[skills]` and `[skills.scout]` master switches.
+Returns `{skill_turns, tool_turns, skill_enabled, skill_scout_model, tool_scout_model, approval_scout_model}` for this canvas. Each model is a tier, model value or `null` (identical to chat). Skill and Tool default to `null`; Approval defaults to `cheap`. Each interval counts completed turns per persistent agent and requires tool activity since the last review. `0` disables that scout. `skill_enabled` reflects the `[skills]` and `[skills.scout]` master switches.
+
+### PUT /settings/scouts/{kind}/model
+
+`kind`: `skill`, `tool` or `approval`. Body: `{ "model": "powerful" }`. Accepts `cheap`/`normal`/`powerful` or a model value. `{ "model": null }` makes each inheriting chat use its own current model. Reset Approval to its default with `{ "model": "cheap" }`. The field is required. Returns 204. This does not change intervals, effort or the tool approval judge.
 
 ### PUT /settings/scouts/{kind}
 
@@ -2778,7 +2787,7 @@ Operator session required. GET accepts optional `?conversation=<persistent agent
 
 **Response:** `{owner: string, revision: number, global: Context, active: Context, prefilter: boolean, history: [{source: string, text: string, global: boolean, kind: string}], blocked: boolean, pending: boolean}`. `Context` is `{grants: string[], restrictions: string[]}`. Each scope has a separate budget of about 500 tokens. History is not permission. The active scope belongs to the current task in that conversation, including delegated work. Permanent grants require a direct Settings edit. A grant establishes permission only within its terms; it never overrides a restriction, a hard block or the need to judge the action’s safety.
 
-In Auto mode a cheap-tier scout processes batches of human messages and answers, not tool calls. The optional Jev prefilter (off by default) is separate from tool risk scoring. When enabled it can skip clearly irrelevant input; uncertainty or unavailability falls back to the scout. Context and relevant input may be sent to the configured models; do not put secrets here. Tool decisions use applicable committed context without waiting for the scout. A pending task cannot borrow an earlier task’s grants, and a scout update cannot interrupt an in-flight decision. Missing or blocked context grants nothing; ordinary approval rules still apply. Review blocked contexts in Settings. A missed withdrawal can affect standing permission, so an unreadable update can block both contexts. Human input while Auto is off is not scouted or replayed; it clears standing and affected task grants, preserving restrictions.
+In Auto mode the Approval Scout processes batches of human messages and answers, not tool calls. The optional Jev prefilter (off by default) is separate from tool risk scoring. When enabled it can skip clearly irrelevant input; uncertainty or unavailability falls back to the scout. Context and relevant input may be sent to the configured models; do not put secrets here. Tool decisions use applicable committed context without waiting for the scout. A pending task cannot borrow an earlier task’s grants, and a scout update cannot interrupt an in-flight decision. Missing or blocked context grants nothing; ordinary approval rules still apply. Review blocked contexts in Settings. A missed withdrawal can affect standing permission, so an unreadable update can block both contexts. Human input while Auto is off is not scouted or replayed; it clears standing and affected task grants, preserving restrictions.
 
 ### GET /settings/tool-approval
 

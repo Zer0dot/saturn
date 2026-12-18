@@ -441,3 +441,50 @@ async fn production_ui_tier_bindings() {
     assert!(agents[0].model.is_none());
     assert_eq!(agents[0].model_tier.as_deref(), Some("cheap"));
 }
+
+#[tokio::test]
+async fn scout_overrides_patch_independently_and_reject_invalid_batches() {
+    let (app, pool, cookie) = test_app_authed().await;
+    let agent = create_test_agent(&pool, "Scout overrides", None).await;
+    let path = format!("/api/v1/agents/{}", agent.id);
+    let mut expected = json!({});
+    for patch in [
+        json!({"skill_scout_model":"cheap", "skill_scout_reasoning_effort":"low"}),
+        json!({"tool_scout_model":"normal", "tool_scout_reasoning_effort":"medium",
+               "approval_scout_model":"claude-sonnet-4-6", "approval_scout_reasoning_effort":"high"}),
+        json!({"skill_scout_model":"@chat", "tool_scout_model":"@chat", "approval_scout_model":"@chat"}),
+        json!({"skill_scout_model":"cheap", "tool_scout_model":null, "approval_scout_reasoning_effort":null}),
+        json!({"approval_scout_model":null, "tool_scout_reasoning_effort":null}),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(json_req(Method::PUT, &path, &cookie, &patch))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(response).await;
+        expected
+            .as_object_mut()
+            .unwrap()
+            .extend(patch.as_object().unwrap().clone());
+        for (field, value) in expected.as_object().unwrap() {
+            assert_eq!(body.get(field), Some(value), "{field}");
+        }
+    }
+    for field in [
+        "tool_scout_model",
+        "tool_scout_reasoning_effort",
+        "approval_scout_model",
+        "approval_scout_reasoning_effort",
+    ] {
+        let patch = json!({"skill_scout_model":null, (field):"invalid"});
+        let response = app
+            .clone()
+            .oneshot(json_req(Method::PUT, &path, &cookie, &patch))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{field}");
+    }
+    let fresh = body_json(app.oneshot(get_req(&path, &cookie)).await.unwrap()).await;
+    assert_eq!(fresh["skill_scout_model"], "cheap");
+}

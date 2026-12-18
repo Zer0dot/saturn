@@ -2,7 +2,7 @@ use dioxus::prelude::*;
 use saturn_app_client::ui::{ActionButton, ButtonTone};
 use wasm_bindgen::JsCast;
 
-use super::{Controller, CAP, IMPORT, NAME, PAUSE, SKILL, TOOL};
+use super::{model_id, Controller, Scout, CAP, IMPORT, NAME, PAUSE, SKILL, TOOL};
 use crate::{
     helpers::format::{connection_status_label, last_event_label},
     models::{ConnectionState, GraphState},
@@ -55,6 +55,13 @@ pub(super) fn runtime(mut controller: Controller) -> Element {
     let import_confirm = controller.clone();
     let cap_pending = state.pending.contains(CAP);
     let scout_controller = controller.clone();
+    let models = consume_context::<Signal<crate::models::ModelsState>>();
+    let registry = models.read();
+    let tiers = [
+        ("cheap", "Cheap tier"),
+        ("normal", "Normal tier"),
+        ("powerful", "Powerful tier"),
+    ];
     let api_base = crate::net::api::BASE_URL;
     rsx! {
         section { class: "settings-section", id: "settings-execution",
@@ -74,6 +81,46 @@ pub(super) fn runtime(mut controller: Controller) -> Element {
             }
             for id in [CAP, PAUSE] {
                 if let Some(error) = state.errors.get(id) { p { class: "ui-error", role: "alert", "{error}" } }
+            }
+        }
+        section { class: "settings-section", id: "settings-scout-models",
+            h3 { "Scout models" }
+            if let Some(error) = &state.scout_error { p { class: "ui-error", role: "alert", "{error}" } }
+            for kind in Scout::ALL {
+                {
+                    let id = model_id(kind);
+                    let mut edit = scout_controller.clone();
+                    let save = scout_controller.clone();
+                    let pending = state.pending.contains(id);
+                    let value = state.model_inputs[kind].as_deref().unwrap_or_default();
+                    let is_tier = |id: &str| tiers.iter().any(|(tier, _)| *tier == id);
+                    let unknown = !value.is_empty() && !is_tier(value) && !registry.models.iter().any(|m| m.dispatchable && m.id == value);
+                    rsx! {
+                        label { r#for: id, "{kind.label()}" }
+                        select { id, class: "ui-select", value, disabled: pending || state.scouts.is_none(),
+                            onchange: move |event| {
+                                if edit.live() {
+                                    let value = event.value();
+                                    edit.state.write().model_inputs[kind] = (!value.is_empty()).then_some(value);
+                                }
+                            },
+                            option { value: "", selected: value.is_empty(), "Identical to chat" }
+                            if unknown { option { value, selected: true, disabled: true, "{value} · current override" } }
+                            optgroup { label: "Tiers",
+                                for (tier, label) in tiers { option { value: tier, selected: value == tier, "{label}" } }
+                            }
+                            optgroup { label: "Models",
+                                for model in registry.models.iter().filter(|m| m.dispatchable && m.id != "@chat" && !is_tier(&m.id)) {
+                                    option { value: model.id.clone(), selected: value == model.id, "{model.picker_label()}" }
+                                }
+                            }
+                        }
+                        ActionButton { label: format!("Save {} model", kind.label()), busy: pending,
+                            disabled: state.scouts.is_none() || state.unknown.contains(id) || state.scout_models[kind] == state.model_inputs[kind],
+                            onclick: move |_| save.clone().save_scout_model(kind) }
+                        if let Some(error) = state.errors.get(id) { p { class: "ui-error", role: "alert", "{error}" } }
+                    }
+                }
             }
         }
         section { class: "settings-section", id: "settings-scouts",

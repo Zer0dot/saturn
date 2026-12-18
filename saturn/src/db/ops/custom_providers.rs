@@ -685,8 +685,7 @@ pub async fn delete_managed_provider(
 /// A pinned `<wire>::<model>` whose override entry disappears does not stop
 /// dispatching — it resolves to the adapter's own BYOK slot and silently
 /// bills the user's own key at the adapter's endpoint. Agents fall back to
-/// the default tier (NULL); a tier setting pinned to one is dropped, so it
-/// re-resolves from config.
+/// the default tier (NULL); tier and scout settings revert to defaults.
 pub async fn unpin_models(
     conn: &mut sqlx::SqliteConnection,
     genai_names: &[String],
@@ -707,16 +706,20 @@ pub async fn unpin_models(
             .bind(name)
             .execute(&mut *conn)
             .await?;
-        sqlx::query("UPDATE agents SET skill_scout_model = NULL WHERE skill_scout_model = ?")
-            .bind(name)
-            .execute(&mut *conn)
-            .await?;
+        for sql in [
+            "UPDATE agents SET skill_scout_model = NULL WHERE skill_scout_model = ?",
+            "UPDATE agents SET tool_scout_model = NULL WHERE tool_scout_model = ?",
+            "UPDATE agents SET approval_scout_model = NULL WHERE approval_scout_model = ?",
+        ] {
+            sqlx::query(sql).bind(name).execute(&mut *conn).await?;
+        }
         sqlx::query("UPDATE skills SET model = NULL WHERE model = ?")
             .bind(name)
             .execute(&mut *conn)
             .await?;
         sqlx::query(
-            "DELETE FROM settings WHERE key IN ('tier_cheap', 'tier_normal', 'tier_powerful') \
+            "DELETE FROM settings WHERE key IN ('tier_cheap', 'tier_normal', 'tier_powerful', \
+             'skill_scout_model', 'tool_scout_model', 'approval_scout_model') \
              AND value = ?",
         )
         .bind(name)
@@ -838,11 +841,13 @@ pub async fn keyed_custom_model_names(
     .await
 }
 
-/// Every distinct non-null model pin across agents (both slots).
+/// Every distinct non-null model pin across agents and their scouts.
 pub async fn distinct_agent_model_pins(pool: &SqlitePool) -> Result<Vec<String>, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT model FROM agents WHERE model IS NOT NULL \
-         UNION SELECT skill_scout_model FROM agents WHERE skill_scout_model IS NOT NULL",
+         UNION SELECT skill_scout_model FROM agents WHERE skill_scout_model IS NOT NULL \
+         UNION SELECT tool_scout_model FROM agents WHERE tool_scout_model IS NOT NULL \
+         UNION SELECT approval_scout_model FROM agents WHERE approval_scout_model IS NOT NULL",
     )
     .fetch_all(pool)
     .await

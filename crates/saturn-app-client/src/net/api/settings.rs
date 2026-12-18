@@ -157,12 +157,39 @@ pub struct ScoutIntervals {
 }
 
 #[cfg(feature = "ui-production")]
-pub async fn fetch_scout_intervals() -> Result<ScoutIntervals, String> {
+#[derive(Deserialize)]
+pub struct ScoutSettings {
+    #[serde(flatten)]
+    pub intervals: ScoutIntervals,
+    pub skill_scout_model: Option<String>,
+    pub tool_scout_model: Option<String>,
+    #[serde(default = "default_approval_model")]
+    pub approval_scout_model: Option<String>,
+}
+
+#[cfg(feature = "ui-production")]
+fn default_approval_model() -> Option<String> {
+    Some("cheap".into())
+}
+
+#[cfg(feature = "ui-production")]
+pub async fn fetch_scout_settings() -> Result<ScoutSettings, String> {
     api_call(
         get(&format!("{BASE_URL}/settings/scouts")),
         None,
-        "fetch_scout_intervals",
+        "fetch_scout_settings",
         false,
+    )
+    .await
+}
+
+#[cfg(feature = "ui-production")]
+pub async fn set_scout_model(kind: &str, model: Option<&str>) -> Result<(), String> {
+    api_call_unit(
+        put(&format!("{BASE_URL}/settings/scouts/{kind}/model")),
+        Some(&serde_json::json!({"model":model})),
+        "set_scout_model",
+        true,
     )
     .await
 }
@@ -389,6 +416,19 @@ pub async fn fetch_tool_approval_decisions(
 #[cfg(test)]
 mod tests {
     use super::encode_path_segment;
+
+    #[cfg(feature = "ui-production")]
+    #[test]
+    fn missing_approval_model_defaults_to_cheap_but_null_follows_chat() {
+        let mut data = serde_json::json!({"skill_turns":10, "tool_turns":10, "skill_enabled":true});
+        let initial: super::ScoutSettings = serde_json::from_value(data.clone()).unwrap();
+        assert_eq!(initial.approval_scout_model.as_deref(), Some("cheap"));
+        assert_eq!(initial.tool_scout_model, None);
+        assert_eq!(initial.skill_scout_model, None);
+        data["approval_scout_model"] = serde_json::Value::Null;
+        let changed: super::ScoutSettings = serde_json::from_value(data).unwrap();
+        assert_eq!(changed.approval_scout_model, None);
+    }
 
     #[cfg(feature = "ui-production")]
     #[test]

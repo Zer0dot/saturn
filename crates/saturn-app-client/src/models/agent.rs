@@ -46,7 +46,7 @@ pub struct AgentNode {
     pub model_binding_edited: bool,
     /// Per-agent reasoning effort override; `None` = inherit global default.
     pub reasoning_effort: Option<String>,
-    /// Skill-scout fork model (tier keyword or model id); `None` = canvas default.
+    /// Skill Scout: `None` inherits global, `@chat` follows the chat.
     pub skill_scout_model: Option<String>,
     /// Skill-scout fork effort; `None` = inherit this agent's effort.
     pub skill_scout_reasoning_effort: Option<String>,

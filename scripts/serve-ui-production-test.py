@@ -27,7 +27,9 @@ def agent(agent_id, title):
     return {"id": agent_id, "title": title, "role": "Test agent", "status": "idle",
             "workstream": None, "parent_id": None, "system_prompt": None,
             "model": None, "reasoning_effort": None, "skill_scout_model": None,
-            "skill_scout_reasoning_effort": None}
+            "skill_scout_reasoning_effort": None, "tool_scout_model": None,
+            "tool_scout_reasoning_effort": None, "approval_scout_model": None,
+            "approval_scout_reasoning_effort": None}
 
 
 def model(model_id, label, provider, group, efforts, dispatchable=True):
@@ -94,7 +96,9 @@ def seed():
                                                    "efforts": {"cheap": None, "normal": "high", "powerful": "xhigh"}},
                          "/settings/models/default": {"tier": "normal"},
                          "/settings/reasoning-effort": {"value": "medium"},
-                         "/settings/scouts": {"skill_turns": 10, "tool_turns": 10, "skill_enabled": True},
+                         "/settings/scouts": {"skill_turns": 10, "tool_turns": 10, "skill_enabled": True,
+                                              "skill_scout_model": None, "tool_scout_model": None,
+                                              "approval_scout_model": "cheap"},
                          "/settings/dispatcher-cap": {"value": 4, "config_default": 4},
                          "/settings/model-context": {}},
             "models": copy.deepcopy(MODELS), "sse_total": 0,
@@ -336,6 +340,9 @@ class Handler(SimpleHTTPRequestHandler):
                 if route == "/models": return self.json({"models": data["models"]})
                 if route == "/custom-providers": return self.json({"providers": []})
                 if route in data["settings"]: return self.json(data["settings"][route])
+                if route == "/canvas/rtk-savings":
+                    return self.json({"canvas_id": "test", "observations": 0, "input_bytes": 0,
+                                      "output_bytes": 0, "estimated_saved_tokens": 0})
                 if route == "/dispatcher/status": return self.json({"paused": False})
                 if route == "/auth/github/status": return self.json({"connected": False})
                 if route == "/auth/codex/status": return self.json({"error": "capability unavailable in test"}, 404)
@@ -434,6 +441,10 @@ class Handler(SimpleHTTPRequestHandler):
             if method == "PUT" and route == "/me":
                 data["user"]["display_name"] = body["display_name"]
                 return self.json(data["user"])
+            scout = re.fullmatch(r"/settings/scouts/(skill|tool|approval)/model", route)
+            if method == "PUT" and scout and set(body) == {"model"}:
+                data["settings"]["/settings/scouts"][scout[1] + "_scout_model"] = body["model"]
+                return self.json(None, 204)
             if method == "POST" and route == "/settings/tier-models":
                 error = apply_tier_settings(data, body)
                 if error: return self.json(error, 400)

@@ -55,8 +55,8 @@ async fn spawn_creates_marked_fork_inheriting_history_and_brief() {
         ..Default::default()
     };
 
-    // Raw model alias must be stored verbatim on the fork so the dispatcher
-    // resolves tier-or-alias at dispatch — must not be pre-resolved away.
+    sqlx::query("UPDATE agents SET skill_scout_model='some-scout-alias', skill_scout_reasoning_effort='low' WHERE id=?")
+        .bind(&parent.id).execute(&pool).await.unwrap();
     let scout_id = scout::spawn_scout_fork(
         scout::Review::Skill,
         &pool,
@@ -64,8 +64,6 @@ async fn spawn_creates_marked_fork_inheriting_history_and_brief() {
         &crate::common::empty_interrupt_map(),
         &workspace,
         &parent,
-        Some("some-scout-alias"),
-        Some("low"),
         60,
     )
     .await
@@ -94,6 +92,12 @@ async fn spawn_creates_marked_fork_inheriting_history_and_brief() {
     let hist = db::get_history_messages(&pool, &scout_id).await.unwrap();
     assert_eq!(hist.len(), 3, "2 inherited parent rows + 1 brief row");
     // The last row is the scout brief (appended after the inherited snapshot).
+    assert_eq!(hist.last().unwrap().role, genai::chat::ChatRole::User);
+    let origin: (String, Option<String>) = sqlx::query_as(
+        "SELECT from_label, message_id FROM agent_history WHERE agent_id=? ORDER BY rowid DESC LIMIT 1",
+    ).bind(&scout_id).fetch_one(&pool).await.unwrap();
+    assert_eq!(origin, ("system".into(), None));
+
     let brief: String = hist
         .last()
         .unwrap()
@@ -111,6 +115,18 @@ async fn spawn_creates_marked_fork_inheriting_history_and_brief() {
         brief.contains("existing — Already covered."),
         "brief must list existing skills for dedup"
     );
+
+    // Promotion edits the runtime seed but not a human quoting it verbatim.
+    db::append_history_message(&pool, &scout_id, &hist[2], None, Some("user:u1:Ada"))
+        .await
+        .unwrap();
+    let promoted = db::materialize_persistent_fork(&pool, &fork, "Continued")
+        .await
+        .unwrap();
+    let rows = db::get_history_messages(&pool, &promoted.id).await.unwrap();
+    assert!(!rows[2].content.is_empty());
+    assert_ne!(rows[2].content.first_text(), hist[2].content.first_text());
+    assert_eq!(rows[3].content.first_text(), hist[2].content.first_text());
 
     // Overlap-skip sees it as live.
     assert!(db::has_live_skill_scout(&pool, &parent.id).await.unwrap());
@@ -134,8 +150,6 @@ async fn has_live_scout_clears_after_termination() {
         &crate::common::empty_interrupt_map(),
         &workspace,
         &parent,
-        None,
-        None,
         60,
     )
     .await
@@ -150,74 +164,84 @@ async fn has_live_scout_clears_after_termination() {
 }
 
 #[tokio::test]
-async fn resolve_scout_overrides_reads_db_and_falls_back_to_parent_effort() {
+async fn scout_forks_track_current_chat_binding_and_independent_overrides() {
     let pool = test_pool().await;
-    let agent = crate::common::create_test_agent(&pool, "a", None).await;
-    // Only in the DB, not on the dispatched snapshot: the fallback must read
-    // fresh so a mid-turn PUT of the agent's effort reaches the scout.
-    sqlx::query("UPDATE agents SET reasoning_effort = 'high' WHERE id = ?")
-        .bind(&agent.id)
+    let parent = crate::common::create_test_agent(&pool, "p", None).await;
+    let (events, _) = broadcast::channel(16);
+    let spawn = async |review| {
+        let id = scout::spawn_scout_fork(
+            review,
+            &pool,
+            &events,
+            &Default::default(),
+            &saturn::config::WorkspaceConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            &parent,
+            60,
+        )
+        .await
+        .unwrap();
+        let fork = db::get_agent(&pool, &id).await.unwrap().unwrap();
+        (fork.model, fork.model_tier, fork.reasoning_effort)
+    };
+    let tool = || scout::Review::Tool { pins: vec![] };
+    sqlx::query("UPDATE agents SET model='astra', reasoning_effort='high', skill_scout_model='powerful', approval_scout_model='cheap' WHERE id=?").bind(&parent.id).execute(&pool).await.unwrap();
+    assert_eq!(
+        spawn(tool()).await,
+        (Some("astra".into()), None, Some("high".into()))
+    );
+    assert_eq!(
+        spawn(scout::Review::Skill).await,
+        (None, Some("powerful".into()), Some("high".into()))
+    );
+    sqlx::query("UPDATE agents SET model=NULL, model_tier='normal', skill_scout_model=NULL, tool_scout_model='opus', tool_scout_reasoning_effort='low' WHERE id=?").bind(&parent.id).execute(&pool).await.unwrap();
+    assert_eq!(
+        spawn(tool()).await,
+        (Some("opus".into()), None, Some("low".into()))
+    );
+    assert_eq!(
+        spawn(scout::Review::Skill).await,
+        (None, Some("normal".into()), Some("high".into()))
+    );
+    sqlx::query(
+        "UPDATE agents SET tool_scout_model=NULL, tool_scout_reasoning_effort=NULL WHERE id=?",
+    )
+    .bind(&parent.id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        spawn(tool()).await,
+        (None, Some("normal".into()), Some("high".into()))
+    );
+    db::set_setting(&pool, "tool_scout_model", "cheap")
+        .await
+        .unwrap();
+    db::set_setting(&pool, "skill_scout_model", "astra")
+        .await
+        .unwrap();
+    assert_eq!(
+        spawn(tool()).await,
+        (None, Some("cheap".into()), Some("high".into()))
+    );
+    assert_eq!(
+        spawn(scout::Review::Skill).await,
+        (Some("astra".into()), None, Some("high".into()))
+    );
+    sqlx::query("UPDATE agents SET tool_scout_model='@chat', skill_scout_model='cheap' WHERE id=?")
+        .bind(&parent.id)
         .execute(&pool)
         .await
         .unwrap();
-    let tiers = saturn::config::ResolvedTiers {
-        cheap: "cheap-model".into(),
-        normal: "normal-model".into(),
-        powerful: "powerful-model".into(),
-        default_model: "cheap-model".into(),
-        cheap_alias: "cheap-model".into(),
-        normal_alias: "normal-model".into(),
-        powerful_alias: "powerful-model".into(),
-        default_tier: "cheap".into(),
-        reasoning_effort: "medium".into(),
-        efforts: Default::default(),
-    };
-
-    // No overrides: config-default model, effort inherited from the parent.
-    let (model, effort) = scout::resolve_scout_overrides(&pool, &agent, "cheap", &tiers).await;
-    assert_eq!(model, "cheap-model");
-    assert_eq!(effort.as_deref(), Some("high"));
-
-    // DB overrides win over both the config default and the parent's effort.
-    sqlx::query(
-        "UPDATE agents SET skill_scout_model = ?, skill_scout_reasoning_effort = ? WHERE id = ?",
-    )
-    .bind("powerful")
-    .bind("low")
-    .bind(&agent.id)
-    .execute(&pool)
-    .await
-    .unwrap();
-    let (model, effort) = scout::resolve_scout_overrides(&pool, &agent, "cheap", &tiers).await;
-    assert_eq!(model, "powerful-model");
-    assert_eq!(effort.as_deref(), Some("low"));
-}
-
-#[tokio::test]
-async fn per_agent_scout_overrides_read_back() {
-    let pool = test_pool().await;
-    let agent = crate::common::create_test_agent(&pool, "a", None).await;
     assert_eq!(
-        db::get_skill_scout_overrides(&pool, &agent.id)
-            .await
-            .unwrap(),
-        (None, None, None)
+        spawn(tool()).await,
+        (None, Some("normal".into()), Some("high".into()))
     );
-    // Set the per-agent columns directly (the resolution path reads them).
-    sqlx::query(
-        "UPDATE agents SET skill_scout_model = ?, skill_scout_reasoning_effort = ? WHERE id = ?",
-    )
-    .bind("powerful")
-    .bind("low")
-    .bind(&agent.id)
-    .execute(&pool)
-    .await
-    .unwrap();
     assert_eq!(
-        db::get_skill_scout_overrides(&pool, &agent.id)
-            .await
-            .unwrap(),
-        (Some("powerful".into()), Some("low".into()), None)
+        spawn(scout::Review::Skill).await,
+        (None, Some("cheap".into()), Some("high".into()))
     );
 }
 
@@ -259,8 +283,6 @@ impl ReceiptHarness {
             &interrupts,
             &workspace,
             &parent,
-            None,
-            None,
             60,
         )
         .await

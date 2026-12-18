@@ -795,16 +795,26 @@ async fn logout_unpins_agents_and_tiers_from_its_models() {
     let (app, pool, cookie) = selfhost_app().await;
     seed_connected(&pool, &["gpt-5.5"]).await;
     let agent = common::create_test_agent(&pool, "Pinned", None).await;
-    sqlx::query("UPDATE agents SET model = ?, skill_scout_model = ? WHERE id = ?")
+    sqlx::query("UPDATE agents SET model = ?, skill_scout_model = ?, tool_scout_model = ?, approval_scout_model = ? WHERE id = ?")
+        .bind("openai_resp::gpt-5.5")
+        .bind("openai_resp::gpt-5.5")
         .bind("openai_resp::gpt-5.5")
         .bind("openai_resp::gpt-5.5")
         .bind(&agent.id)
         .execute(&pool)
         .await
         .unwrap();
-    saturn::db::set_setting(&pool, "tier_powerful", "openai_resp::gpt-5.5")
-        .await
-        .unwrap();
+    let keys = [
+        "tier_powerful",
+        "skill_scout_model",
+        "tool_scout_model",
+        "approval_scout_model",
+    ];
+    for key in keys {
+        saturn::db::set_setting(&pool, key, "openai_resp::gpt-5.5")
+            .await
+            .unwrap();
+    }
 
     let resp = app
         .oneshot(req(Method::POST, "/api/v1/auth/codex/logout", &cookie))
@@ -812,21 +822,31 @@ async fn logout_unpins_agents_and_tiers_from_its_models() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::NO_CONTENT);
 
-    let (model, scout): (Option<String>, Option<String>) =
-        sqlx::query_as("SELECT model, skill_scout_model FROM agents WHERE id = ?")
-            .bind(&agent.id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert_eq!(model, None, "agent must fall back to the default tier");
-    assert_eq!(scout, None);
+    let agent = saturn::db::get_agent(&pool, &agent.id)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(
-        saturn::db::get_setting(&pool, "tier_powerful")
-            .await
-            .unwrap(),
-        None,
-        "the tier must re-resolve from config, not stay pinned"
+        agent.model, None,
+        "agent must fall back to the default tier"
     );
+    assert_eq!(agent.skill_scout_model, None);
+    assert_eq!(agent.tool_scout_model, None);
+    assert_eq!(agent.approval_scout_model, None);
+    assert_eq!(
+        saturn::db::approval_scout_model(&pool)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("cheap")
+    );
+    for key in keys {
+        assert_eq!(
+            saturn::db::get_setting(&pool, key).await.unwrap(),
+            None,
+            "{key}"
+        );
+    }
 }
 
 /// The unpin keys on the removed provider's own models — an unrelated pin is
@@ -1163,14 +1183,15 @@ fn stale_pins_are_empty_when_everything_resolves() {
     assert!(saturn::db::stale_namespaced_pins(pins, |_| true).is_empty());
 }
 
-/// Both agent slots are swept, and the boot heal reads them through here.
 #[tokio::test]
-async fn distinct_pins_covers_both_agent_model_slots() {
+async fn distinct_pins_covers_all_agent_model_slots() {
     let (_app, pool) = test_app_with_config(selfhost_config()).await;
     let agent = common::create_test_agent(&pool, "Pinned", None).await;
-    sqlx::query("UPDATE agents SET model = ?, skill_scout_model = ? WHERE id = ?")
+    sqlx::query("UPDATE agents SET model = ?, skill_scout_model = ?, tool_scout_model = ?, approval_scout_model = ? WHERE id = ?")
         .bind("openai_resp::a")
         .bind("openai_resp::b")
+        .bind("openai_resp::c")
+        .bind("openai_resp::d")
         .bind(&agent.id)
         .execute(&pool)
         .await
@@ -1179,7 +1200,15 @@ async fn distinct_pins_covers_both_agent_model_slots() {
     let mut pins = saturn::db::distinct_agent_model_pins(&pool).await.unwrap();
     pins.sort();
 
-    assert_eq!(pins, vec!["openai_resp::a", "openai_resp::b"]);
+    assert_eq!(
+        pins,
+        vec![
+            "openai_resp::a",
+            "openai_resp::b",
+            "openai_resp::c",
+            "openai_resp::d"
+        ]
+    );
 }
 
 /// The boot heal asks this whether a pin still names something. It must read

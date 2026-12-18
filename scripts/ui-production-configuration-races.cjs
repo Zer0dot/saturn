@@ -55,13 +55,14 @@ try{
  await scenario('canonical xhigh/max efforts remain visible and sparse across saves/reload',async({page,control,state,open})=>{
   const agents=(await state()).agents;agents.atlas.reasoning_effort='xhigh';agents.atlas.skill_scout_reasoning_effort='max';
   agents.atlas.model='test-model';agents.atlas.skill_scout_model='test-model';await control({agents});await open();
-  const panel=page.locator('.ui-shell-loadout'),name=panel.getByLabel('Name',{exact:true});
-  await until(()=>name.isEnabled(),v=>v,'canonical hydration');await panel.locator('summary').filter({hasText:'Advanced'}).click();
-  const effort=panel.locator('#production-loadout-atlas-model-effort'),scout=panel.locator('#production-loadout-atlas-scout-effort');
+  const panel=page.locator('.ui-shell-loadout'),name=panel.locator('#production-loadout-atlas-name');
+  await until(()=>name.isEnabled(),v=>v,'canonical hydration');await panel.locator('[data-section="advanced"] .loadout-disclosure-toggle').click();
+  const effort=panel.locator('#production-loadout-atlas-model-effort'),scout=panel.locator('#production-loadout-atlas-skill-scout-effort');
   assert.equal(await effort.inputValue(),'xhigh');assert.equal(await scout.inputValue(),'max');
+  await panel.locator('[data-section="agent"] .loadout-disclosure-toggle').click();
   await name.fill('Sparse effort rename');await panel.getByRole('button',{name:'Apply name, model and effort',exact:true}).click();
   await until(state,s=>s.agents.atlas.title==='Sparse effort rename','rename write observed');
-  await until(()=>panel.getByRole('button',{name:'Apply name, model and effort',exact:true}).getAttribute('aria-busy'),v=>v==='false','rename canonical refetch');
+  await panel.locator('.loadout-panel > .ui-feedback',{hasText:'Saved'}).waitFor();
   assert.deepEqual((await state()).requests.filter(r=>r.method==='PUT'&&r.path==='/agents/atlas').at(-1).body,{title:'Sparse effort rename'});
   await effort.selectOption('max');await scout.selectOption('xhigh');
   await panel.getByRole('button',{name:'Apply name, model and effort',exact:true}).click();
@@ -69,7 +70,7 @@ try{
   assert.deepEqual((await state()).requests.filter(r=>r.method==='PUT'&&r.path==='/agents/atlas').at(-1).body,{reasoning_effort:'max',skill_scout_reasoning_effort:'xhigh'});
   await page.reload();await page.locator('[data-production-ui="opt-in"]').waitFor();
   await page.locator('.ui-shell-agent-row').filter({hasText:'Sparse effort rename'}).first().click();await page.getByRole('button',{name:'Open Loadout',exact:true}).click();
-  await until(()=>name.isEnabled(),v=>v,'reloaded hydration');await panel.locator('summary').filter({hasText:'Advanced'}).click();
+  await until(()=>name.isEnabled(),v=>v,'reloaded hydration');await panel.locator('[data-section="advanced"] .loadout-disclosure-toggle').click();
   assert.equal(await effort.inputValue(),'max');assert.equal(await scout.inputValue(),'xhigh');
  });
  await scenario('manual revert consumes stale guard without close; unrelated pending target still blocks discard',async({page,control,state})=>{

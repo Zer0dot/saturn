@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 fn model_controls() -> ModelControls {
     ModelControls {
-        selection: ModelSelection::CanvasDefault,
+        selection: ModelSelection::Inherit,
         tiers: choices(&[
             ("balanced-fixture", "Balanced · fixture tier"),
             ("deep-fixture", "Deep work · fixture tier"),
@@ -93,7 +93,7 @@ pub fn fixture_loadout(agent: &str) -> LoadoutModel {
         .into(),
         role: "Research and synthesis".into(),
         model: model_controls(),
-        scout: model_controls(),
+        scouts: Scouts::from_fn(|_| model_controls()),
         instructions: "Be precise about evidence and uncertainty.".into(),
         saved_instructions: "Be precise about evidence and uncertainty.".into(),
         instruction_state: EditorState::Ready,
@@ -207,15 +207,28 @@ impl LoadoutFixture {
             LoadoutIntent::Model(v) => {
                 model.model.effective = selection_label(&v);
                 model.model.selection = v;
+                for scout in Scout::ALL {
+                    if matches!(
+                        model.scouts[scout].selection,
+                        ModelSelection::Inherit | ModelSelection::Chat
+                    ) {
+                        model.scouts[scout].effective = model.model.effective.clone();
+                    }
+                }
             }
             LoadoutIntent::Effort(v) => model.model.effort = v,
             LoadoutIntent::Fallback(v) => model.model.fallback = v,
-            LoadoutIntent::ScoutModel(v) => {
-                model.scout.effective = selection_label(&v);
-                model.scout.selection = v;
+            LoadoutIntent::ScoutModel(scout, v) => {
+                model.scouts[scout].effective =
+                    if matches!(v, ModelSelection::Inherit | ModelSelection::Chat) {
+                        model.model.effective.clone()
+                    } else {
+                        selection_label(&v)
+                    };
+                model.scouts[scout].selection = v;
             }
-            LoadoutIntent::ScoutEffort(v) => model.scout.effort = v,
-            LoadoutIntent::ScoutFallback(v) => model.scout.fallback = v,
+            LoadoutIntent::ScoutEffort(scout, v) => model.scouts[scout].effort = v,
+            LoadoutIntent::ScoutFallback(scout, v) => model.scouts[scout].fallback = v,
             LoadoutIntent::Instructions(v) if !model.instruction_state.is_busy() => {
                 model.instructions = v;
                 if model.instruction_state != EditorState::Conflict {
@@ -302,7 +315,9 @@ impl LoadoutFixture {
 
 fn selection_label(selection: &ModelSelection) -> String {
     match selection {
-        ModelSelection::CanvasDefault => "Canvas default · Balanced (fixture)".into(),
+        ModelSelection::Inherit | ModelSelection::Chat => {
+            "Canvas default · Balanced (fixture)".into()
+        }
         ModelSelection::Tier(id) => format!("Explicit tier · {id} (fixture)"),
         ModelSelection::Direct(id) => format!("Direct configuration · {id} (fixture)"),
     }

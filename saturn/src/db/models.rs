@@ -96,12 +96,19 @@ pub struct Agent {
     pub error_message: Option<String>,
     // True = ephemeral skill-scout fork; grants narrow create_skill carve-out
     pub is_skill_scout: bool,
-    // Scout-fork model override (tier keyword or model id); NULL = canvas default
+    // Scout models: NULL inherits the canvas, @chat follows the agent, otherwise tier or id.
     #[serde(default)]
     pub skill_scout_model: Option<String>,
-    // Scout-fork effort override; NULL = inherit the agent's reasoning_effort
     #[serde(default)]
     pub skill_scout_reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub tool_scout_model: Option<String>,
+    #[serde(default)]
+    pub tool_scout_reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub approval_scout_model: Option<String>,
+    #[serde(default)]
+    pub approval_scout_reasoning_effort: Option<String>,
     // Cropped avatar upload path (POST /files); NULL = no picture
     #[serde(default)]
     pub avatar_path: Option<String>,
@@ -683,6 +690,10 @@ pub struct AgentRow {
     pub is_skill_scout: i64, // INTEGER 0/1, converted to bool
     pub skill_scout_model: Option<String>,
     pub skill_scout_reasoning_effort: Option<String>,
+    pub tool_scout_model: Option<String>,
+    pub tool_scout_reasoning_effort: Option<String>,
+    pub approval_scout_model: Option<String>,
+    pub approval_scout_reasoning_effort: Option<String>,
     pub avatar_path: Option<String>,
     pub avatar_source_path: Option<String>,
     pub avatar_transform: Option<String>, // JSON AvatarTransform

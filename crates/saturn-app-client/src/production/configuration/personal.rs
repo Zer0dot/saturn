@@ -6,7 +6,10 @@ mod view;
 use std::collections::BTreeSet;
 
 use dioxus::prelude::*;
-use saturn_app_client::surfaces::settings::Category;
+use saturn_app_client::surfaces::{
+    loadout::{Scout, Scouts},
+    settings::Category,
+};
 
 use super::sections::{SectionGuardCommand, SectionSession, SectionTarget, SectionsInput};
 use crate::{
@@ -21,6 +24,18 @@ const TOOL: &str = "runtime:tool-scout";
 const PAUSE: &str = "runtime:dispatcher";
 const IMPORT: &str = "runtime:import";
 
+fn model_id(kind: Scout) -> &'static str {
+    match kind {
+        Scout::Skill => "skill-scout-model",
+        Scout::Tool => "tool-scout-model",
+        Scout::Approval => "approval-scout-model",
+    }
+}
+
+fn scout_setting(id: &str) -> bool {
+    matches!(id, SKILL | TOOL) || Scout::ALL.into_iter().any(|kind| model_id(kind) == id)
+}
+
 #[derive(Clone, Default)]
 struct State {
     session: Option<SectionSession>,
@@ -29,6 +44,11 @@ struct State {
     cap: Option<api::DispatcherCapResponse>,
     cap_input: String,
     scouts: Option<api::ScoutIntervals>,
+    scout_models: Scouts<Option<String>>,
+    model_inputs: Scouts<Option<String>>,
+    scout_generation: u64,
+    scout_loading: bool,
+    scout_error: Option<String>,
     skill_input: String,
     tool_input: String,
     pending: BTreeSet<String>,
@@ -72,6 +92,17 @@ impl State {
             needs_guard: self.unknown.contains(id),
             error: self.errors.get(id).cloned(),
         })
+        .chain(Scout::ALL.into_iter().map(|kind| {
+            let id = model_id(kind);
+            SectionTarget {
+                id: id.into(),
+                label: format!("{} model", kind.label()),
+                dirty: self.model_inputs[kind] != self.scout_models[kind],
+                pending: self.pending.contains(id),
+                needs_guard: self.unknown.contains(id),
+                error: self.errors.get(id).cloned(),
+            }
+        }))
         .collect()
     }
 
@@ -101,7 +132,12 @@ impl State {
                     .unwrap_or_default()
             }
             PAUSE | IMPORT => {}
-            _ => return false,
+            _ => {
+                let Some(kind) = Scout::ALL.into_iter().find(|&k| model_id(k) == id) else {
+                    return false;
+                };
+                self.model_inputs[kind] = self.scout_models[kind].clone();
+            }
         }
         self.unknown.remove(id);
         self.errors.remove(id);
@@ -130,6 +166,8 @@ fn rename_error(error: api::AuthError) -> String {
 }
 
 pub(super) struct PersonalOutput {
+    pub scout_models: Option<Scouts<Option<String>>>,
+    pub refresh_scouts: Callback<()>,
     pub content: Option<Element>,
     pub targets: Vec<SectionTarget>,
     pub read_targets: Callback<(), Vec<SectionTarget>>,
@@ -140,6 +178,7 @@ pub(super) fn use_personal(
     input: SectionsInput,
     on_sign_out: EventHandler<()>,
     signing_out: bool,
+    loadout_agent: Option<String>,
 ) -> PersonalOutput {
     let mut state = use_signal(State::default);
     let user = use_context::<Signal<CurrentUserState>>();
@@ -194,6 +233,18 @@ pub(super) fn use_personal(
             },
         )
     });
+    let refresh_scouts = use_callback({
+        let controller = controller.clone();
+        move |_| controller.clone().load_scouts()
+    });
+    use_effect(use_reactive(
+        (&input.session, &loadout_agent),
+        move |(_, agent)| {
+            if agent.is_some() {
+                refresh_scouts.call(());
+            }
+        },
+    ));
     let content = match input.active {
         Some(Category::General) => Some(rsx! { preferences::Preferences {} }),
         Some(Category::Keyboard) => Some(rsx! { keyboard::Keyboard {} }),
@@ -202,7 +253,13 @@ pub(super) fn use_personal(
         _ => None,
     };
     let targets = state.read().targets();
+    let current = state.read();
     PersonalOutput {
+        scout_models: current
+            .scouts
+            .filter(|_| current.session == input.session && current.scout_error.is_none())
+            .map(|_| current.scout_models.clone()),
+        refresh_scouts,
         content,
         targets,
         read_targets: use_callback(move |_| {

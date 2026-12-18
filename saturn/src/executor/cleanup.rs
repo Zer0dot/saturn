@@ -159,7 +159,7 @@ impl ExecutorContext {
     }
 
     async fn fire_scout(&self, agent: &Agent, kind: ScoutKind) -> Result<(), String> {
-        let (review, model, effort) = match kind {
+        let review = match kind {
             ScoutKind::Skill => {
                 if db::has_live_skill_scout(&self.pool, &agent.id)
                     .await
@@ -167,14 +167,7 @@ impl ExecutorContext {
                 {
                     return Ok(());
                 }
-                let (model, effort) = scout::resolve_scout_overrides(
-                    &self.pool,
-                    agent,
-                    &self.skills_config.scout.default_model,
-                    &self.resolved_tiers,
-                )
-                .await;
-                (Review::Skill, model, effort)
+                Review::Skill
             }
             ScoutKind::Tool => {
                 if db::has_live_tool_scout(&self.pool, &agent.id)
@@ -189,11 +182,7 @@ impl ExecutorContext {
                         .into_iter()
                         .map(|pin| (pin.name, pin.description))
                         .collect();
-                (
-                    Review::Tool { pins },
-                    self.resolved_tiers.cheap.clone(),
-                    agent.reasoning_effort.clone(),
-                )
+                Review::Tool { pins }
             }
         };
         let scout_id = scout::spawn_scout_fork(
@@ -203,8 +192,6 @@ impl ExecutorContext {
             &self.interrupt_map,
             &self.workspace_config,
             agent,
-            Some(&model),
-            effort.as_deref(),
             self.tools_config.callback_ping_interval_secs,
         )
         .await?;

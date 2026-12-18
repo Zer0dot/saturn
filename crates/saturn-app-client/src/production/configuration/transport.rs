@@ -762,7 +762,8 @@ impl Context {
                     }
                     LoadoutIntent::Model(model) => {
                         let (direct, tier) = match model {
-                            ModelSelection::CanvasDefault => (None, None),
+                            ModelSelection::Inherit => (None, None),
+                            ModelSelection::Chat => return,
                             ModelSelection::Tier(value) => (None, Some(value)),
                             ModelSelection::Direct(value) => (Some(value), None),
                         };
@@ -770,11 +771,11 @@ impl Context {
                         draft.values.model_tier = tier;
                     }
                     LoadoutIntent::Effort(effort) => draft.values.effort = effort_value(effort),
-                    LoadoutIntent::ScoutModel(model) => {
-                        draft.values.scout_model = model_value(model)
+                    LoadoutIntent::ScoutModel(kind, model) => {
+                        draft.values.scouts[kind].model = model_value(model)
                     }
-                    LoadoutIntent::ScoutEffort(effort) => {
-                        draft.values.scout_effort = effort_value(effort)
+                    LoadoutIntent::ScoutEffort(kind, effort) => {
+                        draft.values.scouts[kind].effort = effort_value(effort)
                     }
                     _ => return,
                 }
@@ -865,15 +866,17 @@ impl Context {
             if !self.before_write(&ticket) {
                 return;
             }
-            let write = api::update_agent_with_tier(
+            let write = api::update_agent(
                 &id,
                 patch.name.as_deref(),
                 patch.instructions.as_deref(),
                 override_ref(&patch.model),
                 override_ref(&patch.model_tier),
                 override_ref(&patch.effort),
-                override_ref(&patch.scout_model),
-                override_ref(&patch.scout_effort),
+                Scouts::from_fn(|kind| ScoutConfig {
+                    model: override_ref(&patch.scouts[kind].model),
+                    effort: override_ref(&patch.scouts[kind].effort),
+                }),
             )
             .await;
             if !self.valid(&ticket, true) {
@@ -915,8 +918,8 @@ impl Context {
                             node.model_tier = fresh.model_tier;
                             node.model_binding_edited = false;
                             node.reasoning_effort = fresh.effort;
-                            node.skill_scout_model = fresh.scout_model;
-                            node.skill_scout_reasoning_effort = fresh.scout_effort;
+                            node.skill_scout_model = fresh.scouts.skill.model;
+                            node.skill_scout_reasoning_effort = fresh.scouts.skill.effort;
                             node.config_loaded = true;
                         }
                     }
@@ -935,7 +938,8 @@ impl Context {
 
 fn model_value(value: ModelSelection) -> Option<String> {
     match value {
-        ModelSelection::CanvasDefault => None,
+        ModelSelection::Inherit => None,
+        ModelSelection::Chat => Some("@chat".into()),
         ModelSelection::Tier(value) | ModelSelection::Direct(value) => Some(value),
     }
 }

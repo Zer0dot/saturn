@@ -569,7 +569,7 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
         discovered_models,
         user_store,
     } = deps;
-    crate::approval::set_launch_judges(crate::executor::launch_judges(
+    let (judges, _) = crate::executor::launch_classifiers(
         client.clone(),
         provider_keys.clone(),
         models_overrides.clone(),
@@ -577,7 +577,8 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
         discovered_models.clone(),
         config.clone(),
         resolved_tiers.clone(),
-    ));
+    );
+    crate::approval::set_launch_judges(judges);
     let scout_tracker = crate::skills::scout::new_tracker();
     let skills_prompt_cache = crate::skills::prompt_cache::new_cache();
     let sync_parked = crate::skills::sync_wait::new_parked();

@@ -297,7 +297,11 @@ fn loadout_uses_one_panel_and_preserves_inherit_separate_from_explicit_off() {
     assert!(html.contains("Keep workspace"));
     assert!(html.contains("Inherit · tier effort"));
     assert!(html.contains("Off · explicit"));
-    assert!(html.contains("Skill Scout"));
+    for scout in Scout::ALL {
+        assert!(html.contains(scout.label()));
+    }
+    assert_eq!(html.matches("Global – inherited").count(), 3);
+    assert_eq!(html.matches("Identical to chat").count(), 3);
     assert!(!html.contains("Idle timeout"));
     assert!(!html.contains("role=\"tab\""));
     assert!(!html.contains("Overview"));

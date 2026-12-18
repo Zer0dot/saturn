@@ -213,8 +213,18 @@ pub(super) fn use_configuration_with_controls(
             context.navigate(Destination::SignOut);
         }
     });
-    let personal =
-        personal::use_personal(section_input.clone(), sign_out, state.read().signing_out);
+    let loadout_agent = context
+        .ui
+        .read()
+        .selected_node
+        .clone()
+        .filter(|_| state.read().loadout);
+    let personal = personal::use_personal(
+        section_input.clone(),
+        sign_out,
+        state.read().signing_out,
+        loadout_agent,
+    );
     let precreate = precreate::use_precreate(section_input.clone(), create);
     let management = management::use_management(section_input.clone(), on_management_committed);
     let members = members::use_members(section_input.clone());
@@ -336,7 +346,13 @@ pub(super) fn use_configuration_with_controls(
         .and_then(|id| snapshot.agents.get(id).map(|draft| (id, draft)))
     {
         let busy = snapshot.life.busy(&Target::Agent(id.clone()));
-        let mut model = draft.project(id, &models.read(), &tiers.read(), busy);
+        let mut model = draft.project(
+            id,
+            &models.read(),
+            &tiers.read(),
+            busy,
+            personal.scout_models.as_ref(),
+        );
         let inactive = context.graph.read().nodes.get(id).is_none_or(|node| {
             node.status == crate::models::AgentStatus::Terminated || node.is_ephemeral()
         });
@@ -360,6 +376,7 @@ pub(super) fn use_configuration_with_controls(
         let reset_id = id.clone();
         let save_id = id.clone();
         let refresh_id = id.clone();
+        let refresh_scouts = personal.refresh_scouts;
         let unapplied = draft.dirty() || busy;
         rsx! {
             LoadoutView { model, show_heading: false, on_intent: on_loadout, name_can_apply,
@@ -380,7 +397,7 @@ pub(super) fn use_configuration_with_controls(
             }
             div { class: "ui-actions",
                 ActionButton { label: "Refresh Loadout", disabled: busy,
-                    onclick: move |_| { if context.in_session(session) { context.load_agent(refresh_id.clone(), true); } } }
+                    onclick: move |_| { if context.in_session(session) { refresh_scouts.call(()); context.load_agent(refresh_id.clone(), true); } } }
             }
             if !draft.hydrated && !draft.loading {
                 ActionButton { label: "Retry Loadout", onclick: {
@@ -557,6 +574,12 @@ fn personal_controls() -> Vec<saturn_app_client::surfaces::settings::ControlDest
         }
     }
     controls.extend([
+        ControlDestination {
+            category: Category::Runtime,
+            id: "scout-models",
+            label: "Scout models",
+            keywords: "skill tool approval identical chat global",
+        },
         ControlDestination {
             category: Category::Runtime,
             id: "scouts",

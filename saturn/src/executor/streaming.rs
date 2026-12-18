@@ -192,9 +192,6 @@ impl ExecutorContext {
                 (integration_id.clone(), t.name.to_string()),
             );
         }
-        if agent.ephemeral_parent_id.is_some() || agent.is_skill_scout {
-            tools_def.retain(|tool| tool.name.as_str() != tool_approval_retry::TOOL);
-        }
         if matches!(
             genai::adapter::AdapterKind::from_model(self.model.as_str()),
             Ok(genai::adapter::AdapterKind::OpenAIResp)

@@ -1,6 +1,6 @@
 //! A delivery names its original human input, never the sender's latest task.
 use super::{scout, store, Changes, Input, Scope, Snapshot};
-use crate::approval::{plain, JudgeSource};
+use crate::approval::plain;
 use crate::db;
 use crate::events::SystemEvent;
 use sqlx::{SqliteConnection, SqlitePool};
@@ -18,20 +18,23 @@ pub(crate) async fn start(
     agent: &str,
     ids: &[&str],
     native: bool,
-    judges: impl FnOnce() -> JudgeSource,
+    factory: impl FnOnce() -> scout::Factory,
 ) -> sqlx::Result<Vec<String>> {
     let (users, stopped) = bind(pool, agent, ids).await?;
     if !users.is_empty() {
-        schedule(pool, users, native, judges());
+        schedule(pool, users, native, factory());
     }
     Ok(stopped)
 }
 
-fn schedule(pool: &SqlitePool, users: HashMap<String, i64>, native: bool, judges: JudgeSource) {
+fn schedule(pool: &SqlitePool, users: HashMap<String, i64>, native: bool, factory: scout::Factory) {
     for (user, through) in users {
-        let (pool, judges) = (pool.clone(), judges.clone());
+        let (pool, factory) = (pool.clone(), factory.clone());
         tokio::spawn(async move {
-            if drain(&pool, &user, through, native, &judges).await.is_err() {
+            if drain(&pool, &user, through, native, &factory)
+                .await
+                .is_err()
+            {
                 tracing::warn!("authorization scout could not settle pending input");
             }
         });
@@ -43,7 +46,7 @@ pub async fn recover_authorization(
     pool: SqlitePool,
     mut events: broadcast::Receiver<SystemEvent>,
     native: bool,
-    judges: Arc<dyn Fn() -> JudgeSource + Send + Sync>,
+    factory: scout::Factory,
 ) {
     loop {
         let users = sqlx::query_as::<_, (String, i64)>(
@@ -53,7 +56,7 @@ pub async fn recover_authorization(
         .await;
         match users {
             Ok(rows) if !rows.is_empty() => {
-                schedule(&pool, rows.into_iter().collect(), native, judges())
+                schedule(&pool, rows.into_iter().collect(), native, factory.clone())
             }
             Ok(_) => (),
             Err(_) => tracing::warn!("authorization recovery unavailable"),
@@ -359,7 +362,7 @@ async fn drain(
     user: &str,
     through: i64,
     native: bool,
-    judges: &JudgeSource,
+    factory: &scout::Factory,
 ) -> Result<(), String> {
     let _guard = lock(user).lock_owned().await;
     loop {
@@ -429,11 +432,21 @@ async fn drain(
         } else {
             scope
         };
+        let mut agent = db::get_agent(&mut *tx, conversation)
+            .await
+            .map_err(db_error)?;
+        // Snapshot the policy for this recipient, not the chat that started recovery.
+        if let Some(chat) = agent.as_mut().filter(|a| a.approval_scout_model.is_none()) {
+            chat.approval_scout_model =
+                db::approval_scout_model(&mut *tx).await.map_err(db_error)?;
+        }
         let before = store::snapshot(&mut tx, &scope).await;
         let prefilter = store::prefilter(&mut tx, user).await?;
         tx.commit().await.map_err(db_error)?;
-        let changes = match (&before, &batch) {
-            (Ok(snapshot), Ok(inputs)) => scout::run(judges, snapshot, inputs, prefilter).await,
+        let changes = match (&before, &batch, agent) {
+            (Ok(snapshot), Ok(inputs), Some(agent)) => {
+                scout::run(&factory(&agent), snapshot, inputs, prefilter).await
+            }
             _ => Err("authorization context unavailable".into()),
         };
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(db_error)?;
@@ -774,11 +787,11 @@ mod tests {
             .pop()
             .unwrap();
         bind(&pool, &root, &[&msg.message]).await.unwrap();
-        let judges = JudgeSource {
-            cheap: Some(Arc::new(Grant)),
-            ..Default::default()
-        };
-        drain(&pool, "u", i64::MAX, true, &judges).await.unwrap();
+        let factory: scout::Factory = Arc::new(|_| scout::Source {
+            model: Some(Arc::new(Grant)),
+            jev: None,
+        });
+        drain(&pool, "u", i64::MAX, true, &factory).await.unwrap();
         let delegated = send(&pool, MessageSender::Agent(root.clone()), &child).await;
         bind(&pool, &child, &[&delegated]).await.unwrap();
         let active = snapshot(&pool, &child).await.unwrap();
@@ -901,9 +914,15 @@ mod tests {
         )
         .await
         .unwrap();
-        drain(&pool, "u", i64::MAX, true, &JudgeSource::default())
-            .await
-            .unwrap();
+        drain(
+            &pool,
+            "u",
+            i64::MAX,
+            true,
+            &(Arc::new(|_: &db::Agent| scout::Source::default()) as scout::Factory),
+        )
+        .await
+        .unwrap();
         let after = store::view(&pool, "u", None).await.unwrap();
         assert!(after.blocked && !after.pending && after.global.grants.is_empty());
         assert!(snapshot(&pool, &root).await.is_none());
@@ -1081,7 +1100,13 @@ mod tests {
             .unwrap();
         let (tx, rx) = broadcast::channel(1);
         drop(tx);
-        recover_authorization(pool.clone(), rx, true, Arc::new(JudgeSource::default)).await;
+        recover_authorization(
+            pool.clone(),
+            rx,
+            true,
+            Arc::new(|_| scout::Source::default()),
+        )
+        .await;
         bind(&pool, &root, &[&message]).await.unwrap();
         assert!(snapshot(&pool, &root).await.is_none());
         let view = store::view(&pool, "u", Some(&root)).await.unwrap();

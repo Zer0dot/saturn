@@ -3,7 +3,7 @@
 
 mod approval_gate;
 pub use crate::authorization::lineage::recover_authorization;
-pub use approval_gate::launch_judges;
+pub use approval_gate::launch_classifiers;
 mod cleanup;
 mod communication_reply;
 mod gif;
@@ -61,6 +61,10 @@ pub fn render_default_system_prompt(workspace_mode: bool, uploads_dir: &str) -> 
         is_skill_scout: false,
         skill_scout_model: None,
         skill_scout_reasoning_effort: None,
+        tool_scout_model: None,
+        tool_scout_reasoning_effort: None,
+        approval_scout_model: None,
+        approval_scout_reasoning_effort: None,
         avatar_path: None,
         avatar_source_path: None,
         avatar_transform: None,
@@ -409,7 +413,7 @@ impl ExecutorContext {
             &agent.id,
             &ids,
             self.selfhost_native,
-            || self.approval_judges(),
+            || self.approval_scouts(),
         )
         .await?;
 

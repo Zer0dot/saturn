@@ -280,15 +280,14 @@ impl Picker {
                 {
                     return Err("Model options changed. Choose again.");
                 }
-                api::update_agent_with_tier(
+                api::update_agent(
                     &id,
                     None,
                     None,
                     override_ref(&expected.model),
                     override_ref(&expected.model_tier),
                     override_ref(&expected.effort),
-                    None,
-                    None,
+                    Default::default(),
                 )
                 .await
                 .map(|response| Some(AgentValues::from_response(current.name, response)))
@@ -395,15 +394,16 @@ mod tests {
     }
 
     fn existing(model: Option<&str>, tier: Option<&str>, effort: Option<&str>) -> AgentValues {
-        AgentValues {
+        let mut values = AgentValues {
             name: "Agent".into(),
             model: model.map(String::from),
             model_tier: tier.map(String::from),
             effort: effort.map(String::from),
             instructions: "Keep these instructions.".into(),
-            scout_model: Some("scorer".into()),
             ..Default::default()
-        }
+        };
+        values.scouts.skill.model = Some("scorer".into());
+        values
     }
 
     #[test]
@@ -434,7 +434,7 @@ mod tests {
         assert_eq!(override_ref(&change.model_tier), Some(None));
         assert_eq!(override_ref(&change.effort), None);
         assert!(change.instructions.is_none());
-        assert_eq!(override_ref(&change.scout_model), None);
+        assert_eq!(override_ref(&change.scouts.skill.model), None);
     }
 
     #[test]

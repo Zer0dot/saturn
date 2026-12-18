@@ -49,6 +49,14 @@ pub(super) struct UpdateAgentRequest {
     #[serde(default, deserialize_with = "deserialize_some")]
     skill_scout_reasoning_effort: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_some")]
+    tool_scout_model: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    tool_scout_reasoning_effort: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    approval_scout_model: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    approval_scout_reasoning_effort: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_some")]
     avatar_path: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_some")]
     avatar_source_path: Option<Option<String>>,
@@ -221,23 +229,35 @@ pub(super) async fn update_agent_handler(
         }
     }
 
-    if let Some(Some(e)) = body.reasoning_effort.as_ref() {
-        if !crate::config::is_valid_reasoning_effort(e) {
-            return invalid_reasoning_effort_error("reasoning_effort");
+    for (field, effort) in [
+        ("reasoning_effort", &body.reasoning_effort),
+        (
+            "skill_scout_reasoning_effort",
+            &body.skill_scout_reasoning_effort,
+        ),
+        (
+            "tool_scout_reasoning_effort",
+            &body.tool_scout_reasoning_effort,
+        ),
+        (
+            "approval_scout_reasoning_effort",
+            &body.approval_scout_reasoning_effort,
+        ),
+    ] {
+        if let Some(Some(e)) = effort {
+            if !crate::config::is_valid_reasoning_effort(e) {
+                return invalid_reasoning_effort_error(field);
+            }
         }
     }
 
-    if let Some(Some(e)) = body.skill_scout_reasoning_effort.as_ref() {
-        if !crate::config::is_valid_reasoning_effort(e) {
-            return invalid_reasoning_effort_error("skill_scout_reasoning_effort");
-        }
-    }
-
-    // Tier keywords are valid here too — the scout resolver
-    // handles them (`resolve_scout_model_value`). `null` clears to default.
-    if let Some(Some(m)) = body.skill_scout_model.as_ref() {
-        let is_tier = matches!(m.as_str(), "cheap" | "normal" | "powerful");
-        if !is_tier && !state.is_valid_model_value(m) {
+    for model in [
+        &body.skill_scout_model,
+        &body.tool_scout_model,
+        &body.approval_scout_model,
+    ] {
+        let Some(Some(m)) = model else { continue };
+        if m != "@chat" && !state.is_valid_scout_model(m) {
             return unknown_model_error(m);
         }
     }
@@ -252,6 +272,10 @@ pub(super) async fn update_agent_handler(
         reasoning_effort: body.reasoning_effort,
         skill_scout_model: body.skill_scout_model,
         skill_scout_reasoning_effort: body.skill_scout_reasoning_effort,
+        tool_scout_model: body.tool_scout_model,
+        tool_scout_reasoning_effort: body.tool_scout_reasoning_effort,
+        approval_scout_model: body.approval_scout_model,
+        approval_scout_reasoning_effort: body.approval_scout_reasoning_effort,
         avatar_path: body.avatar_path,
         avatar_source_path: body.avatar_source_path,
         avatar_transform: body.avatar_transform,
@@ -295,6 +319,10 @@ pub(super) async fn update_agent_handler(
                 || updated.reasoning_effort != agent.reasoning_effort
                 || updated.skill_scout_model != agent.skill_scout_model
                 || updated.skill_scout_reasoning_effort != agent.skill_scout_reasoning_effort
+                || updated.tool_scout_model != agent.tool_scout_model
+                || updated.tool_scout_reasoning_effort != agent.tool_scout_reasoning_effort
+                || updated.approval_scout_model != agent.approval_scout_model
+                || updated.approval_scout_reasoning_effort != agent.approval_scout_reasoning_effort
                 || updated.idle_timeout_secs != agent.idle_timeout_secs
                 || updated.avatar_path != agent.avatar_path
                 || updated.avatar_source_path != agent.avatar_source_path
@@ -1365,4 +1393,33 @@ pub(super) async fn terminate_agent(
         })),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::UpdateAgentRequest;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn scout_patch_preserves_omitted_null_and_explicit_values(values in any::<[Option<Option<String>>; 6]>()) {
+            let mut payload = serde_json::json!({});
+            let fields = [
+                "skill_scout_model", "skill_scout_reasoning_effort",
+                "tool_scout_model", "tool_scout_reasoning_effort",
+                "approval_scout_model", "approval_scout_reasoning_effort",
+            ];
+            for (key, value) in fields.into_iter().zip(&values) {
+                if let Some(value) = value {
+                    payload[key] = serde_json::json!(value);
+                }
+            }
+            let request: UpdateAgentRequest = serde_json::from_value(payload).unwrap();
+            prop_assert_eq!([
+                request.skill_scout_model, request.skill_scout_reasoning_effort,
+                request.tool_scout_model, request.tool_scout_reasoning_effort,
+                request.approval_scout_model, request.approval_scout_reasoning_effort,
+            ], values);
+        }
+    }
 }

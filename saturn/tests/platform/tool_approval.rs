@@ -122,6 +122,7 @@ fn executor(state: &saturn::api::AppState, endpoint: String) -> saturn::executor
     );
     let mut tiers = (*ctx.resolved_tiers).clone();
     tiers.cheap = MODEL.into();
+    tiers.default_model = MODEL.into();
     ctx.resolved_tiers = Arc::new(tiers);
     ctx.skills_config.enabled = false;
     ctx
@@ -146,6 +147,9 @@ async fn request(
         .await
         .unwrap();
     let status = response.status();
+    if status == StatusCode::NO_CONTENT {
+        return (status, Value::Null);
+    }
     (status, crate::common::body_json(response).await)
 }
 
@@ -596,6 +600,145 @@ async fn rule_block_returns_tool_error_and_the_turn_continues() {
 }
 
 #[tokio::test]
+async fn approval_scout_routes_each_pending_chat_independently_of_the_judge() {
+    let (app, state) =
+        crate::common::test_app_with_config_and_state(crate::common::test_config()).await;
+    let cookie = crate::common::make_test_cookie(&app, "scout-user")
+        .await
+        .unwrap();
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(|r: &ModelRequest| scout_reply(&r.body_json().unwrap()).unwrap())
+        .mount(&server)
+        .await;
+    let ctx = executor(&state, format!("{}/", server.uri()));
+    let mut tiers = (*ctx.resolved_tiers).clone();
+    tiers.cheap = "openai::gpt-5".into();
+    tiers.powerful = "openai::gpt-5.1".into();
+    tiers.normal = "openai::gpt-5.2".into();
+    let (judges, scouts) = saturn::executor::launch_classifiers(
+        ctx.client.clone(),
+        ctx.provider_keys.clone(),
+        ctx.models_overrides.clone(),
+        ctx.model_context.clone(),
+        ctx.discovered_models.clone(),
+        ctx.config.clone(),
+        Arc::new(std::sync::RwLock::new(tiers)),
+    );
+    let a = crate::common::create_test_agent(&state.pool, "alpha", None).await;
+    let b = crate::common::create_test_agent(&state.pool, "beta", None).await;
+    for (id, patch, global_update) in [
+        (
+            &a.id,
+            json!({"model_tier":"powerful","skill_scout_model":"cheap","tool_scout_model":"cheap","reasoning_effort":"low"}),
+            None,
+        ),
+        (
+            &b.id,
+            json!({"model_tier":"powerful","approval_scout_model":"normal","approval_scout_reasoning_effort":"high"}),
+            Some(Value::Null),
+        ),
+        (&a.id, json!({"model_tier":"normal"}), None),
+        (
+            &b.id,
+            json!({"approval_scout_model":null,"approval_scout_reasoning_effort":null,"reasoning_effort":"medium"}),
+            None,
+        ),
+        (
+            &b.id,
+            json!({"approval_scout_model":null}),
+            Some(json!("normal")),
+        ),
+        (&b.id, json!({"approval_scout_model":"@chat"}), None),
+        (
+            &b.id,
+            json!({"approval_scout_model":null}),
+            Some(Value::Null),
+        ),
+        (
+            &b.id,
+            json!({"approval_scout_model":null}),
+            Some(json!("cheap")),
+        ),
+    ] {
+        if let Some(model) = global_update {
+            assert_eq!(
+                request(
+                    &app,
+                    &cookie,
+                    Method::PUT,
+                    "/api/v1/settings/scouts/approval/model",
+                    Some(json!({"model": model}))
+                )
+                .await
+                .0,
+                StatusCode::NO_CONTENT
+            );
+        }
+        let path = format!("/api/v1/agents/{id}");
+        assert_eq!(
+            request(&app, &cookie, Method::PUT, &path, Some(patch))
+                .await
+                .0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            request(
+                &app,
+                &cookie,
+                Method::POST,
+                &format!("{path}/inbox"),
+                Some(json!({"payload":"Review the current draft"}))
+            )
+            .await
+            .0,
+            StatusCode::CREATED
+        );
+        let (tx, rx) = tokio::sync::broadcast::channel(1);
+        drop(tx);
+        saturn::executor::recover_authorization(state.pool.clone(), rx, true, scouts.clone()).await;
+        crate::common::wait_until("scout batches", crate::common::WAIT_DEADLINE, || async {
+            request(
+                &app,
+                &cookie,
+                Method::GET,
+                "/api/v1/settings/authorization",
+                None,
+            )
+            .await
+            .1["pending"]
+                == false
+        })
+        .await;
+    }
+    let wires: Vec<Value> = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|req| req.body_json().unwrap())
+        .collect();
+    let routes: Vec<_> = wires
+        .iter()
+        .map(|wire| (&wire["model"], &wire["reasoning_effort"]))
+        .collect();
+    assert_eq!(
+        routes,
+        vec![
+            (&json!("gpt-5"), &json!("low")),
+            (&json!("gpt-5.2"), &json!("high")),
+            (&json!("gpt-5.2"), &json!("low")),
+            (&json!("gpt-5.1"), &json!("medium")),
+            (&json!("gpt-5.2"), &json!("medium")),
+            (&json!("gpt-5.1"), &json!("medium")),
+            (&json!("gpt-5.1"), &json!("medium")),
+            (&json!("gpt-5"), &json!("medium"))
+        ]
+    );
+    assert_eq!(judges().cheap.unwrap().model(), "openai::gpt-5");
+}
+
+#[tokio::test]
 async fn user_approval_in_chat_lets_a_classifier_retry_pass() {
     let (app, state) =
         crate::common::test_app_with_config_and_state(crate::common::test_config()).await;
@@ -638,7 +781,7 @@ async fn user_approval_in_chat_lets_a_classifier_retry_pass() {
     assert_eq!(send("The city is Oslo").await.0, StatusCode::CREATED);
     let (status, message) = send(APPROVAL).await;
     assert_eq!(status, StatusCode::CREATED);
-    let judges = saturn::executor::launch_judges(
+    let (_, scouts) = saturn::executor::launch_classifiers(
         ctx.client.clone(),
         ctx.provider_keys.clone(),
         ctx.models_overrides.clone(),
@@ -649,7 +792,7 @@ async fn user_approval_in_chat_lets_a_classifier_retry_pass() {
     );
     let (tx, rx) = tokio::sync::broadcast::channel(1);
     drop(tx);
-    saturn::executor::recover_authorization(state.pool.clone(), rx, true, judges).await;
+    saturn::executor::recover_authorization(state.pool.clone(), rx, true, scouts).await;
     let uri = format!("/api/v1/settings/authorization?conversation={}", agent.id);
     crate::common::wait_until(
         "committed approval",

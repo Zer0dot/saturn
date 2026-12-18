@@ -24,8 +24,26 @@ impl ExecutorContext {
         interrupt_rx: &mut tokio::sync::watch::Receiver<Option<crate::interrupt::InterruptCause>>,
     ) -> Result<(Vec<ChatMessage>, usize, StandingInstructions), ExecutorError> {
         let mode = crate::approval::mode_for(&self.pool, self.selfhost_native).await;
+        // Scouts have distinct display titles. Render the shared opening as
+        // the parent; leave the fork identity intact for tools and history.
+        let scout_parent = if let Some(id) = &agent.ephemeral_parent_id {
+            self.retry_read(&agent.id, retry, interrupt_rx, || async {
+                if agent.is_skill_scout
+                    || db::live_tool_scout_parent(&self.pool, &agent.id)
+                        .await?
+                        .is_some()
+                {
+                    db::get_agent(&self.pool, id).await
+                } else {
+                    Ok(None)
+                }
+            })
+            .await?
+        } else {
+            None
+        };
         let system_prompt = build_system_prompt(
-            agent,
+            scout_parent.as_ref().unwrap_or(agent),
             self.workspace_dir.as_deref(),
             self.shared_dir.as_deref(),
             github,
@@ -374,6 +392,21 @@ mod tests {
         )
         .await
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn shared_approval_schema_never_grants_forks_a_retry() {
+        use super::super::tool_approval_retry::turn_user;
+        let pool = mem_pool().await;
+        let id = make_agent(&pool).await;
+        let mut agent = db::get_agent(&pool, &id).await.unwrap().unwrap();
+        let batch = [batch_item(user_msg(&pool, &id, "work").await)];
+        assert_eq!(turn_user(&agent, &batch), Some("u1"));
+        agent.ephemeral_parent_id = Some("parent".into());
+        assert_eq!(turn_user(&agent, &batch), None);
+        agent.ephemeral_parent_id = None;
+        agent.is_skill_scout = true;
+        assert_eq!(turn_user(&agent, &batch), None);
     }
 
     #[test]

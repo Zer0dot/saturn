@@ -491,7 +491,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // writes reach the dispatcher on the very next turn.
     let model_context = saturn::db::get_model_context_overrides(&pool).await?;
     let model_context = std::sync::Arc::new(std::sync::RwLock::new(model_context));
-    let launch_judges = saturn::executor::launch_judges(
+    let (launch_judges, scouts) = saturn::executor::launch_classifiers(
         client.clone(),
         provider_keys.clone(),
         models_overrides.clone(),
@@ -502,7 +502,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     saturn::approval::set_launch_judges(launch_judges.clone());
     saturn::approval::set_launch_protected(protected_paths.clone());
-    mcp.set_judges(launch_judges.clone());
+    mcp.set_judges(launch_judges);
 
     // Replay credentialed MCP integrations in the background so a slow
     // server doesn't block startup; not-yet-ready ones surface via list_tools.
@@ -529,7 +529,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         pool.clone(),
         events_tx.subscribe(),
         config.selfhost.native,
-        launch_judges,
+        scouts,
     ));
 
     // Live dispatcher cap: `--max-concurrent` > stored setting > saturn.toml.

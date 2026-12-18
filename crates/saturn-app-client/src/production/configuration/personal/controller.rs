@@ -18,8 +18,11 @@ impl Controller {
         }
         let mut state = self.state.write();
         // A poll admitted before this write cannot overwrite its canonical ACK.
-        // Invalidate the entire joined read, including delayed dispatcher/status.
-        if matches!(id, CAP | PAUSE | SKILL | TOOL) {
+        if scout_setting(id) {
+            state.scout_generation += 1;
+            state.scout_loading = false;
+        }
+        if matches!(id, CAP | PAUSE) {
             state.generation += 1;
             state.loading = false;
         }
@@ -44,6 +47,7 @@ impl Controller {
     }
 
     pub(super) fn load(mut self) {
+        self.clone().load_scouts();
         if !self.live()
             || self.state.peek().loading
             || self
@@ -51,7 +55,7 @@ impl Controller {
                 .peek()
                 .pending
                 .iter()
-                .any(|id| matches!(id.as_str(), CAP | PAUSE | SKILL | TOOL))
+                .any(|id| matches!(id.as_str(), CAP | PAUSE))
         {
             return;
         }
@@ -65,11 +69,10 @@ impl Controller {
             if !self.live() {
                 return;
             }
-            let (cap, status, stats, scouts) = futures_util::future::join4(
+            let (cap, status, stats) = futures_util::future::join3(
                 api::fetch_dispatcher_cap(),
                 api::fetch_dispatcher_status(),
                 api::fetch_canvas_rtk_savings(),
-                api::fetch_scout_intervals(),
             )
             .await;
             if !self.live() || self.state.peek().generation != generation {
@@ -94,26 +97,6 @@ impl Controller {
                     }
                 }
             }
-            match scouts {
-                Ok(intervals) => {
-                    if !dirty(SKILL) {
-                        state.skill_input = intervals.skill_turns.to_string();
-                    }
-                    if !dirty(TOOL) {
-                        state.tool_input = intervals.tool_turns.to_string();
-                    }
-                    state.scouts = Some(intervals);
-                    for id in [SKILL, TOOL] {
-                        state.unknown.remove(id);
-                        if !dirty(id) {
-                            state.errors.remove(id);
-                        }
-                    }
-                }
-                Err(error) => {
-                    state.errors.insert(SKILL.into(), error);
-                }
-            }
             state.stats = stats.ok();
             if !state.pending.contains(PAUSE) {
                 if let Ok(status) = status {
@@ -131,6 +114,92 @@ impl Controller {
                     state.unknown.insert(PAUSE.into());
                 }
             }
+        });
+    }
+
+    pub(super) fn load_scouts(mut self) {
+        if !self.live()
+            || self.state.peek().scout_loading
+            || self.state.peek().pending.iter().any(|id| scout_setting(id))
+        {
+            return;
+        }
+        let generation = {
+            let mut state = self.state.write();
+            state.scout_loading = true;
+            state.scout_generation += 1;
+            state.scout_generation
+        };
+        spawn(async move {
+            if !self.live() {
+                return;
+            }
+            let scouts = api::fetch_scout_settings().await;
+            if !self.live() || self.state.peek().scout_generation != generation {
+                return;
+            }
+            let mut state = self.state.write();
+            let targets = state.targets();
+            let dirty = |id| targets.iter().any(|t| t.id == id && t.dirty);
+            state.scout_loading = false;
+            match scouts {
+                Ok(settings) => {
+                    state.scout_error = None;
+                    let intervals = settings.intervals;
+                    state.scout_models = Scouts {
+                        skill: settings.skill_scout_model,
+                        tool: settings.tool_scout_model,
+                        approval: settings.approval_scout_model,
+                    };
+                    for kind in Scout::ALL {
+                        let id = model_id(kind);
+                        if !dirty(id) {
+                            state.model_inputs[kind] = state.scout_models[kind].clone();
+                            state.errors.remove(id);
+                        }
+                        state.unknown.remove(id);
+                    }
+                    if !dirty(SKILL) {
+                        state.skill_input = intervals.skill_turns.to_string();
+                    }
+                    if !dirty(TOOL) {
+                        state.tool_input = intervals.tool_turns.to_string();
+                    }
+                    state.scouts = Some(intervals);
+                    for id in [SKILL, TOOL] {
+                        state.unknown.remove(id);
+                        if !dirty(id) {
+                            state.errors.remove(id);
+                        }
+                    }
+                }
+                Err(error) => {
+                    state.scout_error = Some(error);
+                }
+            }
+        });
+    }
+
+    pub(super) fn save_scout_model(mut self, kind: Scout) {
+        let id = model_id(kind);
+        if self.state.peek().scouts.is_none() || !self.begin(id) {
+            return;
+        }
+        let value = self.state.peek().model_inputs[kind].clone();
+        spawn(async move {
+            if !self.live() {
+                return;
+            }
+            let result = api::set_scout_model(kind.slug(), value.as_deref()).await;
+            if !self.live() {
+                return;
+            }
+            if result.is_ok() {
+                self.state.write().scout_models[kind] = value;
+            } else {
+                self.state.write().unknown.insert(id.into());
+            }
+            self.finish(id, result);
         });
     }
 

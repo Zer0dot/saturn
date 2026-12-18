@@ -220,7 +220,7 @@ fn Editor(
             }
         }
         if view.blocked {
-            p { role: "alert", class: "text-red-400", "Authorization is blocked. Review all displayed scopes before replacing them." }
+            p { role: "alert", class: "text-red-400", "Stored grants are not in use because an authorization update could not be verified. Review the displayed grants and restrictions before replacing them. Tool approval rules still apply." }
         }
         fieldset { class: "flex flex-col gap-3 min-w-0", disabled: busy,
             fieldset { class: "min-w-0", disabled: wait_for_task,

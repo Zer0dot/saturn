@@ -34,6 +34,10 @@ pub(super) fn row_to_agent(r: AgentRow) -> Agent {
         is_skill_scout: r.is_skill_scout != 0,
         skill_scout_model: r.skill_scout_model,
         skill_scout_reasoning_effort: r.skill_scout_reasoning_effort,
+        tool_scout_model: r.tool_scout_model,
+        tool_scout_reasoning_effort: r.tool_scout_reasoning_effort,
+        approval_scout_model: r.approval_scout_model,
+        approval_scout_reasoning_effort: r.approval_scout_reasoning_effort,
         avatar_path: r.avatar_path,
         avatar_source_path: r.avatar_source_path,
         avatar_transform: r
@@ -43,9 +47,9 @@ pub(super) fn row_to_agent(r: AgentRow) -> Agent {
     }
 }
 
-pub(super) const AGENT_COLUMNS: &str = "id, title, role, workstream, status, last_activity, parent_id, idle_timeout_secs, system_prompt, model, model_tier, reasoning_effort, created_at, auto_terminate_after_callback, spawn_callback_id, ephemeral_parent_id, ephemeral_history_snapshot_rowid, error_message, is_skill_scout, skill_scout_model, skill_scout_reasoning_effort, avatar_path, avatar_source_path, avatar_transform";
+pub(super) const AGENT_COLUMNS: &str = "id, title, role, workstream, status, last_activity, parent_id, idle_timeout_secs, system_prompt, model, model_tier, reasoning_effort, created_at, auto_terminate_after_callback, spawn_callback_id, ephemeral_parent_id, ephemeral_history_snapshot_rowid, error_message, is_skill_scout, skill_scout_model, skill_scout_reasoning_effort, tool_scout_model, tool_scout_reasoning_effort, approval_scout_model, approval_scout_reasoning_effort, avatar_path, avatar_source_path, avatar_transform";
 
-pub(super) const AGENT_COLUMNS_A: &str = "a.id, a.title, a.role, a.workstream, a.status, a.last_activity, a.parent_id, a.idle_timeout_secs, a.system_prompt, a.model, a.model_tier, a.reasoning_effort, a.created_at, a.auto_terminate_after_callback, a.spawn_callback_id, a.ephemeral_parent_id, a.ephemeral_history_snapshot_rowid, a.error_message, a.is_skill_scout, a.skill_scout_model, a.skill_scout_reasoning_effort, a.avatar_path, a.avatar_source_path, a.avatar_transform";
+pub(super) const AGENT_COLUMNS_A: &str = "a.id, a.title, a.role, a.workstream, a.status, a.last_activity, a.parent_id, a.idle_timeout_secs, a.system_prompt, a.model, a.model_tier, a.reasoning_effort, a.created_at, a.auto_terminate_after_callback, a.spawn_callback_id, a.ephemeral_parent_id, a.ephemeral_history_snapshot_rowid, a.error_message, a.is_skill_scout, a.skill_scout_model, a.skill_scout_reasoning_effort, a.tool_scout_model, a.tool_scout_reasoning_effort, a.approval_scout_model, a.approval_scout_reasoning_effort, a.avatar_path, a.avatar_source_path, a.avatar_transform";
 
 /// Max length for agent titles + user display names (single-line render cap).
 pub const MAX_AGENT_TITLE_LEN: usize = 64;
@@ -281,6 +285,10 @@ pub async fn create_agent_with_model_tier(
         is_skill_scout: false,
         skill_scout_model: None,
         skill_scout_reasoning_effort: None,
+        tool_scout_model: None,
+        tool_scout_reasoning_effort: None,
+        approval_scout_model: None,
+        approval_scout_reasoning_effort: None,
         avatar_path: None,
         avatar_source_path: None,
         avatar_transform: None,
@@ -414,6 +422,10 @@ where
         is_skill_scout: false,
         skill_scout_model: None,
         skill_scout_reasoning_effort: None,
+        tool_scout_model: None,
+        tool_scout_reasoning_effort: None,
+        approval_scout_model: None,
+        approval_scout_reasoning_effort: None,
         avatar_path: None,
         avatar_source_path: None,
         avatar_transform: None,
@@ -441,13 +453,15 @@ fn is_fork_notice(message_json: &str) -> bool {
 
 /// Skill and scout seeds carry the procedure the promoted agent still needs,
 /// so only their one-turn sentence is cut. `None` when nothing matched.
-fn strip_one_turn_sentence(message_json: &str) -> Option<String> {
+fn strip_one_turn_sentence(message_json: &str, runtime_seed: bool) -> Option<String> {
     use crate::fork_guidance::{SCOUT_BRIEF_EPHEMERAL_LINE, SKILL_SEED_EPHEMERAL_LINE};
 
     let Ok(mut msg) = serde_json::from_str::<ChatMessage>(message_json) else {
         return None;
     };
-    if msg.role != ChatRole::System {
+    // Scout seeds use the conversational role on the wire. Never rewrite
+    // actual inbound messages, even if they quote the same procedure.
+    if !(msg.role == ChatRole::System || (runtime_seed && msg.role == ChatRole::User)) {
         return None;
     }
     let mut changed = false;
@@ -681,7 +695,8 @@ pub(super) async fn materialize_fork_on(
             .into_iter()
             .filter(|(json, _, _, _, _)| !is_fork_notice(json))
             .map(|(json, message_id, from_label, created_at, origin)| {
-                let json = strip_one_turn_sentence(&json).unwrap_or(json);
+                let runtime_seed = message_id.is_none() && from_label.as_deref() == Some("system");
+                let json = strip_one_turn_sentence(&json, runtime_seed).unwrap_or(json);
                 (json, message_id, from_label, created_at, origin)
             }),
     );
@@ -722,8 +737,8 @@ pub async fn duplicate_persistent_agent(
     // Config binds from the caller's fetched struct so the row written and
     // the caller's view agree even if the source is updated mid-request.
     sqlx::query(
-        "INSERT INTO agents (id, title, role, workstream, status, last_activity, parent_id, idle_timeout_secs, system_prompt, model, model_tier, reasoning_effort, created_at, auto_terminate_after_callback, skill_scout_model, skill_scout_reasoning_effort, avatar_path, avatar_source_path, avatar_transform)
-         VALUES (?, ?, ?, ?, 'idle', ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)",
+        "INSERT INTO agents (id, title, role, workstream, status, last_activity, parent_id, idle_timeout_secs, system_prompt, model, model_tier, reasoning_effort, created_at, auto_terminate_after_callback, skill_scout_model, skill_scout_reasoning_effort, tool_scout_model, tool_scout_reasoning_effort, approval_scout_model, approval_scout_reasoning_effort, avatar_path, avatar_source_path, avatar_transform)
+         VALUES (?, ?, ?, ?, 'idle', ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&new_agent_id)
     .bind(new_title)
@@ -739,6 +754,10 @@ pub async fn duplicate_persistent_agent(
     .bind(ts)
     .bind(&source.skill_scout_model)
     .bind(&source.skill_scout_reasoning_effort)
+    .bind(&source.tool_scout_model)
+    .bind(&source.tool_scout_reasoning_effort)
+    .bind(&source.approval_scout_model)
+    .bind(&source.approval_scout_reasoning_effort)
     .bind(&source.avatar_path)
     .bind(&source.avatar_source_path)
     .bind(
@@ -770,23 +789,6 @@ pub async fn mark_skill_scout(pool: &SqlitePool, agent_id: &str) -> Result<(), s
         .execute(pool)
         .await?;
     Ok(())
-}
-
-/// Skill-scout spawn inputs `(model_override, effort_override, agent_effort)`,
-/// one fresh read so all three see any mid-turn PUT. `None` model = config
-/// default; `None` effort override = inherit `agent_effort`.
-pub async fn get_skill_scout_overrides(
-    pool: &SqlitePool,
-    agent_id: &str,
-) -> Result<(Option<String>, Option<String>, Option<String>), sqlx::Error> {
-    let row: Option<(Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT skill_scout_model, skill_scout_reasoning_effort, reasoning_effort \
-         FROM agents WHERE id = ?",
-    )
-    .bind(agent_id)
-    .fetch_optional(pool)
-    .await?;
-    Ok(row.unwrap_or((None, None, None)))
 }
 
 /// True if a live skill-scout fork exists for this parent — the overlap-skip
@@ -1350,6 +1352,10 @@ pub struct UpdateAgentFields {
     pub reasoning_effort: Option<Option<String>>,
     pub skill_scout_model: Option<Option<String>>,
     pub skill_scout_reasoning_effort: Option<Option<String>>,
+    pub tool_scout_model: Option<Option<String>>,
+    pub tool_scout_reasoning_effort: Option<Option<String>>,
+    pub approval_scout_model: Option<Option<String>>,
+    pub approval_scout_reasoning_effort: Option<Option<String>>,
     pub avatar_path: Option<Option<String>>,
     pub avatar_source_path: Option<Option<String>>,
     pub avatar_transform: Option<Option<AvatarTransform>>,
@@ -1393,11 +1399,27 @@ pub async fn update_agent_with_model_tier(
     if fields.reasoning_effort.is_some() {
         sets.push("reasoning_effort = ?");
     }
-    if fields.skill_scout_model.is_some() {
-        sets.push("skill_scout_model = ?");
-    }
-    if fields.skill_scout_reasoning_effort.is_some() {
-        sets.push("skill_scout_reasoning_effort = ?");
+    let scout_fields = [
+        ("skill_scout_model = ?", &fields.skill_scout_model),
+        (
+            "skill_scout_reasoning_effort = ?",
+            &fields.skill_scout_reasoning_effort,
+        ),
+        ("tool_scout_model = ?", &fields.tool_scout_model),
+        (
+            "tool_scout_reasoning_effort = ?",
+            &fields.tool_scout_reasoning_effort,
+        ),
+        ("approval_scout_model = ?", &fields.approval_scout_model),
+        (
+            "approval_scout_reasoning_effort = ?",
+            &fields.approval_scout_reasoning_effort,
+        ),
+    ];
+    for (set, value) in scout_fields {
+        if value.is_some() {
+            sets.push(set);
+        }
     }
     if fields.avatar_path.is_some() {
         sets.push("avatar_path = ?");
@@ -1445,11 +1467,10 @@ pub async fn update_agent_with_model_tier(
     if let Some(inner) = &fields.reasoning_effort {
         query = query.bind(inner.clone());
     }
-    if let Some(inner) = &fields.skill_scout_model {
-        query = query.bind(inner.clone());
-    }
-    if let Some(inner) = &fields.skill_scout_reasoning_effort {
-        query = query.bind(inner.clone());
+    for (_, value) in scout_fields {
+        if let Some(inner) = value {
+            query = query.bind(inner);
+        }
     }
     if let Some(inner) = &fields.avatar_path {
         query = query.bind(inner.clone());

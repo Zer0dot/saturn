@@ -1,9 +1,12 @@
 use sqlx::{SqliteConnection, SqlitePool};
 
-pub async fn get_setting(pool: &SqlitePool, key: &str) -> Result<Option<String>, sqlx::Error> {
+pub async fn get_setting<'e>(
+    executor: impl sqlx::Executor<'e, Database = sqlx::Sqlite>,
+    key: &str,
+) -> Result<Option<String>, sqlx::Error> {
     sqlx::query_scalar("SELECT value FROM settings WHERE key = ?")
         .bind(key)
-        .fetch_optional(pool)
+        .fetch_optional(executor)
         .await
 }
 
@@ -22,6 +25,22 @@ pub async fn delete_setting(pool: &SqlitePool, key: &str) -> Result<(), sqlx::Er
         .execute(pool)
         .await?;
     Ok(())
+}
+
+pub const APPROVAL_SCOUT_MODEL_KEY: &str = "approval_scout_model";
+
+/// Unlike Skill and Tool, Approval defaults to cheap. Explicit chat inheritance
+/// must survive a reload, so it has its own stored value.
+pub async fn approval_scout_model<'e>(
+    executor: impl sqlx::Executor<'e, Database = sqlx::Sqlite>,
+) -> Result<Option<String>, sqlx::Error> {
+    Ok(
+        match get_setting(executor, APPROVAL_SCOUT_MODEL_KEY).await? {
+            None => Some("cheap".into()),
+            Some(model) if model == "@chat" => None,
+            model => model,
+        },
+    )
 }
 
 /// Setting keys for the tier-model surface; centralized to prevent drift.

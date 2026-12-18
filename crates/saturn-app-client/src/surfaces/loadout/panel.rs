@@ -89,11 +89,17 @@ pub fn LoadoutView(
                         on_add: move |_| open_picker(PickerKind::Integrations, true), }
                 }
                 Section { prefix: prefix.clone(), id: SectionId::Advanced, summary: None, changed: changed(SectionId::Advanced),
-                    h4 { class: "loadout-subheading", "Skill Scout" }
-                    ModelFields { prefix: format!("{prefix}-scout"), model: model.scout.clone(), disabled: blocked, allow_fallback: capabilities.fallback,
-                        on_model: move |v| on_intent.call(LoadoutIntent::ScoutModel(v)),
-                        on_effort: move |v| on_intent.call(LoadoutIntent::ScoutEffort(v)),
-                        on_fallback: move |v| on_intent.call(LoadoutIntent::ScoutFallback(v)), }
+                    for scout in Scout::ALL {
+                        h4 { class: "loadout-subheading", "{scout.label()}" }
+                        ModelFields {
+                            prefix: format!("{prefix}-{}-scout", scout.slug()),
+                            model: model.scouts[scout].clone(), disabled: blocked, allow_fallback: capabilities.fallback,
+                            scout: true,
+                            on_model: move |v| on_intent.call(LoadoutIntent::ScoutModel(scout, v)),
+                            on_effort: move |v| on_intent.call(LoadoutIntent::ScoutEffort(scout, v)),
+                            on_fallback: move |v| on_intent.call(LoadoutIntent::ScoutFallback(scout, v)),
+                        }
+                    }
                 }
                 Feedback { state: model.feedback.clone() }
             }
@@ -163,15 +169,24 @@ fn ModelFields(
     on_effort: EventHandler<EffortSelection>,
     on_fallback: EventHandler<FallbackSelection>,
     allow_fallback: bool,
+    #[props(default)] scout: bool,
 ) -> Element {
     let (mode, selected) = match &model.selection {
-        ModelSelection::CanvasDefault => ("default", String::new()),
+        ModelSelection::Inherit => ("default", String::new()),
+        ModelSelection::Chat => ("chat", String::new()),
         ModelSelection::Tier(id) => ("tier", id.clone()),
         ModelSelection::Direct(id) => ("direct", id.clone()),
     };
     let first_tier = model.tiers.first().map(|c| c.id.clone());
     let first_config = model.configurations.first().map(|c| c.id.clone());
-    let mut modes = choices(&[("default", "Canvas default")]);
+    let mut modes = if scout {
+        choices(&[
+            ("default", "Global – inherited"),
+            ("chat", "Identical to chat"),
+        ])
+    } else {
+        choices(&[("default", "Canvas default")])
+    };
     if first_tier.is_some() {
         modes.extend(choices(&[("tier", "Choose tier")]));
     }
@@ -203,7 +218,8 @@ fn ModelFields(
     rsx! {
         SelectField { id: format!("{prefix}-mode"), label: "Model selection", value: mode, options: modes, disabled,
             onchange: move |v: String| match v.as_str() {
-                "default" => on_model.call(ModelSelection::CanvasDefault),
+                "default" => on_model.call(ModelSelection::Inherit),
+                "chat" if scout => on_model.call(ModelSelection::Chat),
                 "tier" => { if let Some(id) = &first_tier { on_model.call(ModelSelection::Tier(id.clone())); } },
                 "direct" => { if let Some(id) = &first_config { on_model.call(ModelSelection::Direct(id.clone())); } },
                 _ => {},

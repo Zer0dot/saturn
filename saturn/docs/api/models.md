@@ -121,6 +121,10 @@ A persistent, agent-visible human identity on the canvas.
   "is_skill_scout": "bool",
   "skill_scout_model": "string | null",
   "skill_scout_reasoning_effort": "string | null",
+  "tool_scout_model": "string | null",
+  "tool_scout_reasoning_effort": "string | null",
+  "approval_scout_model": "string | null",
+  "approval_scout_reasoning_effort": "string | null",
   "avatar_path": "string | null",
   "avatar_source_path": "string | null",
   "avatar_transform": "AvatarTransform | null"
@@ -140,8 +144,11 @@ A persistent, agent-visible human identity on the canvas.
 - `ephemeral_history_snapshot_rowid`: optional inherited-row bound used by trigger/skill and legacy forks. Side Asks instead copy a frozen public context into owned history and leave this null, so receiver compaction or later output cannot change an existing exchange.
 - `error_message`: populated when `status == "errored"`. Holds the `Display` rendering of the halt cause (LLM error, missing provider key, safety refusal, or an unrecoverable history-compaction failure). Cleared atomically with the status transition on `POST /agents/{id}/retry`.
 - `is_skill_scout`: `true` only on skill-scout ephemeral forks (grants their curation-tool carve-out).
-- `skill_scout_model`: per-agent model override for this agent's skill-scout forks — a tier keyword (`cheap`/`normal`/`powerful`) or concrete model value. `null` = `config.skills.scout.default_model`. Set via `PUT /agents/{id}`.
-- `skill_scout_reasoning_effort`: per-agent effort override for this agent's skill-scout forks, same enum as `reasoning_effort`. `null` = the scout inherits the agent's own `reasoning_effort`. Set via `PUT /agents/{id}`.
+- Skill, Tool and Approval scouts have independent overrides. Each `*_scout_model` accepts a
+  model value, `cheap`/`normal`/`powerful`, or `@chat` to follow the chat's model at dispatch
+  even when the canvas pins a model. `null` inherits that scout's canvas setting (`GET /settings/scouts`).
+  Each `*_scout_reasoning_effort` accepts the `reasoning_effort` enum; `null` uses the chat’s explicit effort, otherwise the selected model or tier’s default.
+  Approval Scout overrides do not change the tool approval judge.
 - `avatar_path`: cropped profile picture — a `POST /files` upload path; serve via `GET /files/{filename}` (basename). `null` = no picture.
 - `avatar_source_path`: the original upload the crop was cut from; lets clients re-open the crop editor on the full image.
 - `avatar_transform`: crop state over the original (see `AvatarTransform`). All three avatar fields are set/cleared together by clients; the runtime treats them as opaque.

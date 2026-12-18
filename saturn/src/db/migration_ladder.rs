@@ -411,7 +411,7 @@ async fn communication_reply_migration_marker_failure_rolls_back_table() {
 
 #[tokio::test]
 async fn schema_migration_marker_failure_rolls_back_schema() {
-    for version in [42, 43, 44, 45, 46, 47] {
+    for version in [42, 43, 44, 45, 46, 47, 48] {
         let dir = tempfile::tempdir().unwrap();
         let cfg = DatabaseConfig {
             path: dir.path().join("schema.db").to_string_lossy().into_owned(),

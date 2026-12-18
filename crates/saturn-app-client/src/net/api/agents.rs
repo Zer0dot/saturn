@@ -1,3 +1,4 @@
+use saturn_app_client::surfaces::loadout::{Scout, ScoutConfig, Scouts};
 use serde::{Deserialize, Serialize};
 
 use super::{api_call, api_call_unit, get, post, put, BASE_URL};
@@ -56,59 +57,22 @@ pub fn create_agent_body(
     body
 }
 
+type ScoutUpdates<'a> = Scouts<ScoutConfig<Option<Option<&'a str>>>>;
+
 /// Update an existing agent via PUT /agents/{id}. Partial update.
 /// Tri-state model/effort/scout fields: outer `None` omits the field
 /// (unchanged), `Some(None)` sends null (clear to default), `Some(Some(v))`
 /// sets it.
-#[allow(clippy::too_many_arguments)]
 pub async fn update_agent(
-    id: &str,
-    title: Option<&str>,
-    system_prompt: Option<&str>,
-    model: Option<Option<&str>>,
-    reasoning_effort: Option<Option<&str>>,
-    skill_scout_model: Option<Option<&str>>,
-    skill_scout_reasoning_effort: Option<Option<&str>>,
-) -> Result<AgentResponse, String> {
-    let body = update_agent_body(
-        title,
-        system_prompt,
-        model,
-        reasoning_effort,
-        skill_scout_model,
-        skill_scout_reasoning_effort,
-    );
-    api_call(
-        put(&format!("{BASE_URL}/agents/{id}")),
-        Some(&body),
-        "update_agent",
-        // Verbose: propagates rename's 409 `name_collision` for inline message.
-        true,
-    )
-    .await
-}
-
-/// Production Loadout's explicit tier binding, separate from legacy model pins.
-#[cfg(feature = "ui-production")]
-#[allow(clippy::too_many_arguments)]
-pub async fn update_agent_with_tier(
     id: &str,
     title: Option<&str>,
     system_prompt: Option<&str>,
     model: Option<Option<&str>>,
     model_tier: Option<Option<&str>>,
     reasoning_effort: Option<Option<&str>>,
-    skill_scout_model: Option<Option<&str>>,
-    skill_scout_reasoning_effort: Option<Option<&str>>,
+    scouts: ScoutUpdates<'_>,
 ) -> Result<AgentResponse, String> {
-    let mut body = update_agent_body(
-        title,
-        system_prompt,
-        model,
-        reasoning_effort,
-        skill_scout_model,
-        skill_scout_reasoning_effort,
-    );
+    let mut body = update_agent_body(title, system_prompt, model, reasoning_effort, scouts);
     if let Some(tier) = model_tier {
         body["model_tier"] = serde_json::json!(tier);
     }
@@ -128,8 +92,7 @@ fn update_agent_body(
     system_prompt: Option<&str>,
     model: Option<Option<&str>>,
     reasoning_effort: Option<Option<&str>>,
-    skill_scout_model: Option<Option<&str>>,
-    skill_scout_reasoning_effort: Option<Option<&str>>,
+    scouts: ScoutUpdates<'_>,
 ) -> serde_json::Value {
     let mut body = serde_json::json!({});
     if let Some(t) = title {
@@ -144,11 +107,14 @@ fn update_agent_body(
     if let Some(inner) = reasoning_effort {
         body["reasoning_effort"] = serde_json::json!(inner);
     }
-    if let Some(inner) = skill_scout_model {
-        body["skill_scout_model"] = serde_json::json!(inner);
-    }
-    if let Some(inner) = skill_scout_reasoning_effort {
-        body["skill_scout_reasoning_effort"] = serde_json::json!(inner);
+    for kind in Scout::ALL {
+        let scout = &scouts[kind];
+        if let Some(model) = scout.model {
+            body[format!("{}_scout_model", kind.slug())] = serde_json::json!(model);
+        }
+        if let Some(effort) = scout.effort {
+            body[format!("{}_scout_reasoning_effort", kind.slug())] = serde_json::json!(effort);
+        }
     }
     body
 }
@@ -328,6 +294,14 @@ pub struct AgentResponse {
     pub skill_scout_model: Option<String>,
     #[serde(default)]
     pub skill_scout_reasoning_effort: Option<String>,
+    #[cfg(feature = "ui-production")]
+    pub tool_scout_model: Option<String>,
+    #[cfg(feature = "ui-production")]
+    pub tool_scout_reasoning_effort: Option<String>,
+    #[cfg(feature = "ui-production")]
+    pub approval_scout_model: Option<String>,
+    #[cfg(feature = "ui-production")]
+    pub approval_scout_reasoning_effort: Option<String>,
     #[allow(dead_code)]
     #[serde(default)]
     pub avatar_path: Option<String>,
@@ -510,8 +484,13 @@ mod tests {
             None,
             Some(None),
             Some(Some("high")),
-            Some(None),
-            Some(Some("low")),
+            Scouts {
+                skill: ScoutConfig {
+                    model: Some(None),
+                    effort: Some(Some("low")),
+                },
+                ..Default::default()
+            },
         );
         // contains_key first: indexing a missing key also yields Null, which
         // would let an omit-on-clear regression pass silently.
@@ -524,9 +503,45 @@ mod tests {
         assert_eq!(obj["skill_scout_reasoning_effort"], "low");
     }
 
+    proptest::proptest! {
+        #[test]
+        fn scout_updates_distinguish_omitted_cleared_and_set_fields(
+            changes in proptest::array::uniform6(0..=2u8),
+        ) {
+            let values = [None, Some(None), Some(Some("pin"))];
+            let mut changes = changes.into_iter().map(|i| values[i as usize]);
+            let scouts = Scouts::from_fn(|_| ScoutConfig {
+                model: changes.next().unwrap(), effort: changes.next().unwrap(),
+            });
+            let body = update_agent_body(None, None, None, None, scouts.clone());
+            for (key, expected) in [
+                ("skill_scout_model", scouts.skill.model),
+                ("skill_scout_reasoning_effort", scouts.skill.effort),
+                ("tool_scout_model", scouts.tool.model),
+                ("tool_scout_reasoning_effort", scouts.tool.effort),
+                ("approval_scout_model", scouts.approval.model),
+                ("approval_scout_reasoning_effort", scouts.approval.effort),
+            ] {
+                proptest::prop_assert_eq!(body.get(key).cloned(), expected.map(|v| serde_json::json!(v)));
+            }
+        }
+    }
+
     #[test]
     fn scout_effort_clear_sends_null() {
-        let body = update_agent_body(None, None, None, None, None, Some(None));
+        let body = update_agent_body(
+            None,
+            None,
+            None,
+            None,
+            Scouts {
+                skill: ScoutConfig {
+                    model: None,
+                    effort: Some(None),
+                },
+                ..Default::default()
+            },
+        );
         let obj = body.as_object().unwrap();
         assert!(obj.contains_key("skill_scout_reasoning_effort"));
         assert!(obj["skill_scout_reasoning_effort"].is_null());
@@ -534,7 +549,7 @@ mod tests {
 
     #[test]
     fn unhydrated_save_omits_model_fields_entirely() {
-        let body = update_agent_body(Some("renamed"), None, None, None, None, None);
+        let body = update_agent_body(Some("renamed"), None, None, None, Default::default());
         let obj = body.as_object().unwrap();
         assert!(!obj.contains_key("model"));
         assert!(!obj.contains_key("reasoning_effort"));

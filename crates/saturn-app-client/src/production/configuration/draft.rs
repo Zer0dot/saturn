@@ -1,4 +1,5 @@
 use super::lifecycle::{changed_override, Override};
+use saturn_app_client::surfaces::loadout::{Scout, ScoutConfig, Scouts};
 
 pub const REASONING_EFFORTS: [&str; 6] =
     saturn_app_client::surfaces::settings::providers::ladder::effort_ids();
@@ -10,8 +11,7 @@ pub struct AgentValues {
     pub model: Option<String>,
     pub model_tier: Option<String>,
     pub effort: Option<String>,
-    pub scout_model: Option<String>,
-    pub scout_effort: Option<String>,
+    pub scouts: Scouts<ScoutConfig<Option<String>>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,8 +29,7 @@ pub struct AgentPatch {
     pub model: Override<String>,
     pub model_tier: Override<String>,
     pub effort: Override<String>,
-    pub scout_model: Override<String>,
-    pub scout_effort: Override<String>,
+    pub scouts: Scouts<ScoutConfig<Override<String>>>,
 }
 
 impl AgentPatch {
@@ -64,16 +63,13 @@ impl AgentPatch {
             || field(&self.model, &baseline.model, &current.model)
             || field(&self.model_tier, &baseline.model_tier, &current.model_tier)
             || field(&self.effort, &baseline.effort, &current.effort)
-            || field(
-                &self.scout_model,
-                &baseline.scout_model,
-                &current.scout_model,
-            )
-            || field(
-                &self.scout_effort,
-                &baseline.scout_effort,
-                &current.scout_effort,
-            )
+            || Scout::ALL.into_iter().any(|kind| {
+                let patch = &self.scouts[kind];
+                let old = &baseline.scouts[kind];
+                let new = &current.scouts[kind];
+                field(&patch.model, &old.model, &new.model)
+                    || field(&patch.effort, &old.effort, &new.effort)
+            })
     }
 }
 
@@ -95,9 +91,7 @@ impl AgentValues {
                 && (self.model != baseline.model
                     || self.model_tier != baseline.model_tier
                     || self.effort != baseline.effort)
-            || config
-                && (self.scout_model != baseline.scout_model
-                    || self.scout_effort != baseline.scout_effort);
+            || config && self.scouts != baseline.scouts;
         if !changed {
             return None;
         }
@@ -118,8 +112,14 @@ impl AgentValues {
             model: binding_patch(binding_changed, &self.model),
             model_tier: binding_patch(binding_changed, &self.model_tier),
             effort: changed_override(model, &baseline.effort, &self.effort),
-            scout_model: changed_override(config, &baseline.scout_model, &self.scout_model),
-            scout_effort: changed_override(config, &baseline.scout_effort, &self.scout_effort),
+            scouts: Scouts::from_fn(|kind| {
+                let old = &baseline.scouts[kind];
+                let new = &self.scouts[kind];
+                ScoutConfig {
+                    model: changed_override(config, &old.model, &new.model),
+                    effort: changed_override(config, &old.effort, &new.effort),
+                }
+            }),
         })
     }
 
@@ -162,11 +162,16 @@ impl AgentValues {
         if part == SavePart::Configuration || self.effort == old.effort {
             self.effort = canonical.effort.clone();
         }
-        if part == SavePart::Configuration || self.scout_model == old.scout_model {
-            self.scout_model = canonical.scout_model.clone();
-        }
-        if part == SavePart::Configuration || self.scout_effort == old.scout_effort {
-            self.scout_effort = canonical.scout_effort.clone();
+        for kind in Scout::ALL {
+            let draft = &mut self.scouts[kind];
+            let previous = &old.scouts[kind];
+            let fresh = &canonical.scouts[kind];
+            if part == SavePart::Configuration || draft.model == previous.model {
+                draft.model.clone_from(&fresh.model);
+            }
+            if part == SavePart::Configuration || draft.effort == previous.effort {
+                draft.effort.clone_from(&fresh.effort);
+            }
         }
     }
 }
@@ -221,8 +226,13 @@ mod tests {
             model: Some("powerful".into()),
             model_tier: None,
             effort: Some("high".into()),
-            scout_model: Some("cheap".into()),
-            scout_effort: None,
+            scouts: Scouts {
+                skill: ScoutConfig {
+                    model: Some("cheap".into()),
+                    effort: None,
+                },
+                ..Default::default()
+            },
         }
     }
     #[test]
@@ -279,8 +289,13 @@ mod tests {
             model: Some("new-model".into()),
             model_tier: None,
             effort: Some("high".into()),
-            scout_model: Some("scout-model".into()),
-            scout_effort: Some("low".into()),
+            scouts: Scouts {
+                skill: ScoutConfig {
+                    model: Some("scout-model".into()),
+                    effort: Some("low".into()),
+                },
+                ..Default::default()
+            },
         };
         let patch = draft.patch(&baseline, true, SavePart::Name).unwrap();
         assert_eq!(patch.name.as_deref(), Some("Renamed"));
@@ -288,8 +303,8 @@ mod tests {
         for value in [
             &patch.model,
             &patch.effort,
-            &patch.scout_model,
-            &patch.scout_effort,
+            &patch.scouts.skill.model,
+            &patch.scouts.skill.effort,
         ] {
             assert_eq!(value, &Override::Omit);
         }
@@ -302,8 +317,8 @@ mod tests {
         assert_eq!(draft.instructions, "Uncommitted instructions");
         assert_eq!(draft.model.as_deref(), Some("new-model"));
         assert_eq!(draft.effort.as_deref(), Some("high"));
-        assert_eq!(draft.scout_model.as_deref(), Some("scout-model"));
-        assert_eq!(draft.scout_effort.as_deref(), Some("low"));
+        assert_eq!(draft.scouts.skill.model.as_deref(), Some("scout-model"));
+        assert_eq!(draft.scouts.skill.effort.as_deref(), Some("low"));
         assert!(draft.patch(&canonical, true, SavePart::Name).is_none());
         assert!(draft
             .patch(&canonical, true, SavePart::Configuration)
@@ -328,38 +343,36 @@ mod tests {
     fn extended_agent_and_scout_efforts_survive_sparse_save_and_canonical_reload() {
         assert!(REASONING_EFFORTS.contains(&"xhigh"));
         assert!(REASONING_EFFORTS.contains(&"max"));
-        let baseline = AgentValues {
-            effort: Some("xhigh".into()),
-            scout_effort: Some("max".into()),
-            ..saved()
-        };
+        let mut baseline = saved();
+        baseline.effort = Some("xhigh".into());
+        baseline.scouts.skill.effort = Some("max".into());
         let mut draft = baseline.clone();
         draft.name = "Renamed".into();
         let rename = draft
             .patch(&baseline, true, SavePart::Configuration)
             .unwrap();
         assert_eq!(rename.effort, Override::Omit);
-        assert_eq!(rename.scout_effort, Override::Omit);
+        assert_eq!(rename.scouts.skill.effort, Override::Omit);
         let canonical = AgentValues {
             name: "Canonical rename".into(),
             ..baseline.clone()
         };
         draft.reconcile(&baseline, &canonical, SavePart::Configuration);
         assert_eq!(draft.effort.as_deref(), Some("xhigh"));
-        assert_eq!(draft.scout_effort.as_deref(), Some("max"));
+        assert_eq!(draft.scouts.skill.effort.as_deref(), Some("max"));
         let mut change = canonical.clone();
         change.effort = Some("max".into());
         let agent = change
             .patch(&canonical, true, SavePart::Configuration)
             .unwrap();
         assert_eq!(agent.effort, Override::Set("max".into()));
-        assert_eq!(agent.scout_effort, Override::Omit);
+        assert_eq!(agent.scouts.skill.effort, Override::Omit);
         change = canonical.clone();
-        change.scout_effort = Some("xhigh".into());
+        change.scouts.skill.effort = Some("xhigh".into());
         let scout = change
             .patch(&canonical, true, SavePart::Configuration)
             .unwrap();
-        assert_eq!(scout.scout_effort, Override::Set("xhigh".into()));
+        assert_eq!(scout.scouts.skill.effort, Override::Set("xhigh".into()));
         assert_eq!(scout.effort, Override::Omit);
     }
 
@@ -392,8 +405,8 @@ mod tests {
         assert_eq!(patch.instructions, None);
         assert_eq!(patch.model, Override::Omit);
         assert_eq!(patch.effort, Override::Omit);
-        assert_eq!(patch.scout_model, Override::Omit);
-        assert_eq!(patch.scout_effort, Override::Omit);
+        assert_eq!(patch.scouts.skill.model, Override::Omit);
+        assert_eq!(patch.scouts.skill.effort, Override::Omit);
     }
     #[test]
     fn unhydrated_edits_never_form_a_put() {
