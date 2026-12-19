@@ -72,7 +72,7 @@ impl AskedQuestionsState {
         fetched: Vec<AskedQuestion>,
         requested: usize,
     ) {
-        self.advance_page(&target_id, fetched.len(), requested);
+        self.advance_page(&target_id, &fetched, requested);
         Self::upsert_all(
             self.by_target.entry(target_id.clone()).or_default(),
             fetched,
@@ -80,9 +80,11 @@ impl AskedQuestionsState {
         *self.invalidations.entry(target_id).or_insert(0) += 1;
     }
 
-    fn advance_page(&mut self, target: &str, returned: usize, requested: usize) {
+    fn advance_page(&mut self, target: &str, rows: &[AskedQuestion], requested: usize) {
+        let returned = rows.len();
         let page = self.pages.entry(target.to_owned()).or_default();
         page.next_offset += returned;
+        page.oldest_ms = rows.last().map(|row| row.asked_at as i64);
         page.has_more = requested > 0 && returned == requested;
         page.initial_loaded = true;
     }
@@ -90,7 +92,7 @@ impl AskedQuestionsState {
     #[cfg(feature = "ui-production")]
     pub fn apply_discovery(&mut self, target: String, rows: Vec<AskedQuestion>) {
         if !self.pages.get(&target).is_some_and(|p| p.initial_loaded) {
-            self.advance_page(&target, rows.len(), ASKED_PAGE_SIZE);
+            self.advance_page(&target, &rows, ASKED_PAGE_SIZE);
         }
         // Don't restart discovery on its own writes. A newly found pending
         // row may have missed resolution SSE before its id was known.
@@ -156,6 +158,7 @@ pub const ASKED_PAGE_SIZE: usize = 50;
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct AskedPage {
     pub next_offset: usize,
+    pub oldest_ms: Option<i64>,
     pub has_more: bool,
     pub initial_loaded: bool,
 }
@@ -169,7 +172,7 @@ pub struct AskedQuestion {
     pub fork_id: String,
     pub question: String,
     pub options: Vec<String>,
-    /// Seconds since epoch (matches `helpers::format::relative_time`).
+    /// Milliseconds since epoch.
     pub asked_at: f64,
     pub status: AskedQuestionStatus,
 }

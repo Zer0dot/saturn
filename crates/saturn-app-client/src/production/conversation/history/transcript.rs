@@ -11,6 +11,19 @@ pub(super) struct Canonical {
     pub(super) dates: HashMap<String, RecordedMessageDate>,
 }
 
+impl Canonical {
+    // Dense callbacks can run out mid-transcript, well above the list start.
+    pub(super) fn boundary(&self, asks: &[(f64, TranscriptEntry)], at: f64) -> Option<String> {
+        self.rows
+            .iter()
+            .map(|(time, _, entry)| (time * 1000.0, entry))
+            .chain(asks.iter().map(|(time, entry)| (*time, entry)))
+            .filter(|(time, entry)| *time >= at && !matches!(entry, TranscriptEntry::Activity(_)))
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, entry)| entry.id().to_owned())
+    }
+}
+
 #[cfg(test)]
 pub(in super::super) fn entries_with_stream(
     rows: &[crate::models::HistoryEntry],

@@ -14,6 +14,7 @@ pub fn Conversation(
     display: ConversationDisplay,
     #[props(default)] question_navigation: Option<Signal<QuestionNavigation>>,
     #[props(default)] visible_stream: Option<Signal<Option<String>>>,
+    #[props(default)] older_failed: bool,
     #[props(default)] older_asks: Option<OlderAsksDisplay>,
     on_intent: EventHandler<ConversationIntent>,
     #[props(default)] can_fork: bool,
@@ -79,8 +80,9 @@ pub fn Conversation(
             &display.older_cursor,
             &matches!(display.scroll, ScrollState::Following),
             &older_asks,
+            &older_failed,
         ),
-        move |(id, history, older_cursor, following, older_asks)| {
+        move |(id, history, older_cursor, following, older_asks, older_failed)| {
             if !matches!(history, HistoryState::Ready { .. }) {
                 effect_scroll.suspend();
                 return;
@@ -99,37 +101,43 @@ pub fn Conversation(
                     loading_older: false
                 }
             );
-            if effect_older.borrow_mut().admit(
+            if effect_scroll.preload(
+                &mut effect_older.borrow_mut(),
                 &id,
                 older_cursor.as_ref(),
-                ready,
-                effect_scroll.near_start(&id),
+                ready && !older_failed,
+                None,
             ) {
                 on_intent.call(ConversationIntent::LoadOlder);
             }
             if let Some(page) = older_asks.as_ref() {
-                if effect_asks.borrow_mut().admit(
+                if effect_scroll.preload(
+                    &mut effect_asks.borrow_mut(),
                     &id,
                     Some(&page.cursor),
                     page.ready(),
-                    effect_scroll.near_start(&id),
+                    page.boundary.as_deref(),
                 ) {
                     on_intent.call(ConversationIntent::LoadOlderAsks);
                 }
             }
         },
     ));
+    let manual_history = older.clone();
+    let manual_asks = ask_loader.clone();
+    let asks_paused = ask_loader.borrow().paused();
     let scroll_asks = older_asks.clone();
     let scroll_id = display.id.clone();
     let jump_id = display.id.clone();
     let user_scroll = scroll.clone();
-    let auto_older_ready = matches!(
-        display.history,
-        HistoryState::Ready {
-            has_older: true,
-            loading_older: false
-        }
-    );
+    let auto_older_ready = !older_failed
+        && matches!(
+            display.history,
+            HistoryState::Ready {
+                has_older: true,
+                loading_older: false
+            }
+        );
     let auto_older_cursor = display.older_cursor.clone();
     let reading_ready = matches!(display.history, HistoryState::Ready { .. });
     let minimized = display.minimized_requests();
@@ -169,16 +177,16 @@ pub fn Conversation(
             div { class: "cv-transcript", id: display.id.clone(), tabindex: "0", aria_label: "Message history",
                 onscroll: move |_| {
                     if !reading_ready { return; }
-                    if older.borrow_mut().admit(&scroll_id, auto_older_cursor.as_ref(), auto_older_ready, user_scroll.near_start(&scroll_id)) {
+                    if let Some(at_bottom) = user_scroll.scrolled(&scroll_id) {
+                        on_intent.call(ConversationIntent::ReadingPositionChanged { conversation_id: scroll_id.clone(), following: at_bottom });
+                    }
+                    if user_scroll.preload(&mut older.borrow_mut(), &scroll_id, auto_older_cursor.as_ref(), auto_older_ready, None) {
                         on_intent.call(ConversationIntent::LoadOlder);
                     }
                     if let Some(page) = scroll_asks.as_ref() {
-                        if ask_loader.borrow_mut().admit(&scroll_id, Some(&page.cursor), page.ready(), user_scroll.near_start(&scroll_id)) {
+                        if user_scroll.preload(&mut ask_loader.borrow_mut(), &scroll_id, Some(&page.cursor), page.ready(), page.boundary.as_deref()) {
                             on_intent.call(ConversationIntent::LoadOlderAsks);
                         }
-                    }
-                    if let Some(at_bottom) = user_scroll.scrolled(&scroll_id) {
-                        on_intent.call(ConversationIntent::ReadingPositionChanged { conversation_id: scroll_id.clone(), following: at_bottom });
                     }
                 },
                 div { class: "cv-transcript-range",
@@ -191,8 +199,8 @@ pub fn Conversation(
                     },
                     HistoryState::Ready { has_older: true, loading_older } => rsx! {
                         div { class: "cv-older cv-history-start",
-                            ActionButton { label: if *loading_older { "Loading older…" } else { "Load older messages" }, busy: *loading_older,
-                                onclick: move |_| on_intent.call(ConversationIntent::LoadOlder) }
+                            ActionButton { label: if *loading_older { "Loading older…" } else if older_failed { "Retry loading older messages" } else { "Load older messages" }, busy: *loading_older,
+                                onclick: move |_| { manual_history.borrow_mut().resume(); on_intent.call(ConversationIntent::LoadOlder); } }
                         }
                     },
                     _ => rsx! {},
@@ -200,10 +208,12 @@ pub fn Conversation(
                 if let Some(page) = older_asks.as_ref() {
                     if page.loading {
                         p { class: "cv-older-asks cv-muted", role: "status", "Loading older asks…" }
+                    } else if asks_paused && page.ready() {
+                        ActionButton { label: "Load older asks", onclick: move |_| { manual_asks.borrow_mut().resume(); on_intent.call(ConversationIntent::LoadOlderAsks); } }
                     } else if let Some(error) = page.error.as_ref() {
                         div { class: "cv-older-asks", role: "alert",
                             p { "{error}" }
-                            ActionButton { label: "Retry loading older asks", onclick: move |_| on_intent.call(ConversationIntent::LoadOlderAsks) }
+                            ActionButton { label: "Retry loading older asks", onclick: move |_| { manual_asks.borrow_mut().resume(); on_intent.call(ConversationIntent::LoadOlderAsks); } }
                         }
                     }
                 }

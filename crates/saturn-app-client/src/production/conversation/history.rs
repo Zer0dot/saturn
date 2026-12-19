@@ -34,6 +34,7 @@ pub(super) struct View {
     pub inbox: Vec<InboxMessage>,
     pub loading: bool,
     pub older: bool,
+    pub older_failed: bool,
     pub error: Option<String>,
     pub inbox_error: Option<String>,
     pub following: HashMap<String, bool>,
@@ -75,6 +76,16 @@ impl View {
             queue_ledgers: std::mem::take(&mut self.queue_ledgers),
             ..Self::default()
         };
+    }
+
+    fn frontier(&self) -> f64 {
+        if self.loaded && self.snapshot.all_loaded {
+            return f64::NEG_INFINITY;
+        }
+        self.snapshot
+            .entries
+            .first()
+            .map_or(f64::INFINITY, |row| row.created_at * 1000.0)
     }
 
     fn older_cursor(&self) -> Option<OlderCursor> {
@@ -271,6 +282,7 @@ impl History {
             )
         };
         let limit = self.batch.peek().params.history_batch_size.clamp(10, 50);
+        self.view.write().older_failed = false;
         self.view.write().older = true;
         spawn(async move {
             let result = self
@@ -301,10 +313,7 @@ impl History {
                         .cache
                         .admit(&id, &view.snapshot, history_now_ms());
                 }
-                Err(_) => {
-                    self.view.write().error =
-                        Some("Could not load older messages. Retry loading history.".into())
-                }
+                Err(_) => self.view.write().older_failed = true,
             }
         });
     }
@@ -800,10 +809,12 @@ pub(super) fn use_display(
     history: History,
     asks: super::asks::Asks,
     visible_stream: Signal<Option<String>>,
-) -> Memo<ConversationDisplay> {
+) -> (Memo<ConversationDisplay>, Memo<Option<OlderAsksDisplay>>) {
     let selected = history.selected;
+    let view = history.view;
+    let frontier = use_memo(move || view.read().frontier());
     let asked = use_memo(move || {
-        asks.entries(&selected())
+        asks.entries(&selected(), frontier())
             .into_iter()
             .map(|row| (row.at_ms, row.value))
             .collect::<Vec<_>>()
@@ -813,6 +824,20 @@ pub(super) fn use_display(
     let handoff = history.handoff;
     let preview = use_stream_preview(visible_stream, live, identity, handoff);
     let canonical = history.canonical;
+    let pagination = use_memo(move || {
+        let target = selected();
+        let mut page = asks.pagination(&target, view.read().older_cursor()?, frontier())?;
+        if let Some(at) = asks
+            .asked
+            .read()
+            .pages
+            .get(&target)
+            .and_then(|p| p.oldest_ms)
+        {
+            page.boundary = canonical.read().boundary(&asked.read(), at as f64);
+        }
+        Some(page)
+    });
     let transcript = use_memo(move || {
         let asks = asked()
             .into_iter()
@@ -822,7 +847,7 @@ pub(super) fn use_display(
     });
     // Only the streaming bubble subscribes to each typewriter tick. Presence
     // and replacement still invalidate the surrounding transcript.
-    use_memo(move || {
+    let display = use_memo(move || {
         let text = if preview().0 {
             visible_stream.peek().clone()
         } else {
@@ -855,7 +880,8 @@ pub(super) fn use_display(
             None
         };
         display(&history, text, transcript(), held)
-    })
+    });
+    (display, pagination)
 }
 
 fn display(
@@ -995,6 +1021,24 @@ fn echo_evidence(view: &View, echo: &Echo, revision: u64) -> Option<Evidence> {
 #[cfg(test)]
 mod view_tests {
     use super::*;
+    #[test]
+    fn exact_pages_hold_earlier_asks_until_exhaustion() {
+        let mut view = View::default();
+        assert_eq!(view.frontier(), f64::INFINITY);
+        let rows = serde_json::from_value(serde_json::json!([
+            {"seq":2,"role":"user","content":"First","created_at":7},
+            {"seq":3,"role":"user","content":"Clock adjustment","created_at":6}
+        ]))
+        .unwrap();
+        view.snapshot = HistorySnapshot::from_page(rows, 2);
+        view.loaded = true;
+        assert_eq!(view.frontier(), 7000.0);
+        view.snapshot.prepend_older(vec![], 2, 2);
+        assert_eq!(view.frontier(), f64::NEG_INFINITY);
+        view.snapshot = HistorySnapshot::from_page(vec![], 2);
+        assert_eq!(view.frontier(), f64::NEG_INFINITY);
+    }
+
     #[test]
     fn warm_switch_publishes_the_retained_page_without_reusing_old_request_state() {
         let mut view = View::default();

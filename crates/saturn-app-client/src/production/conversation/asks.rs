@@ -111,6 +111,7 @@ pub(super) struct AskState {
     pub errors: std::collections::HashMap<String, String>,
     loading: std::collections::HashMap<String, u64>,
     history_errors: std::collections::HashMap<String, String>,
+    older_errors: std::collections::HashSet<String>,
     selected: Option<String>,
     generation: u64,
     session: Option<Session>,
@@ -683,7 +684,11 @@ impl Asks {
             .get(&target)
             .cloned()
             .unwrap_or_default();
-        if page.initial_loaded && !page.has_more {
+        if self.state.write().history_errors.remove(&target).is_some() {
+            *self.asked.write().invalidations.entry(target).or_default() += 1;
+            return;
+        }
+        if !page.initial_loaded || !page.has_more {
             return;
         }
         let generation = self.state.peek().generation;
@@ -691,7 +696,7 @@ impl Asks {
             .write()
             .loading
             .insert(target.clone(), generation);
-        self.state.write().history_errors.remove(&target);
+        self.state.write().older_errors.remove(&target);
         let session = self.actions.flow.peek().session.clone();
         let epoch = self.history.peek().epoch(&target);
         spawn(async move {
@@ -720,16 +725,18 @@ impl Asks {
                     ASKED_PAGE_SIZE,
                 ),
                 Err(_) => {
-                    self.state
-                        .write()
-                        .history_errors
-                        .insert(target, "Could not load older asks.".into());
+                    self.state.write().older_errors.insert(target);
                 }
             }
         });
     }
 
-    pub fn pagination(&self, target: &str, mut cursor: OlderCursor) -> Option<OlderAsksDisplay> {
+    pub fn pagination(
+        &self,
+        target: &str,
+        mut cursor: OlderCursor,
+        frontier: f64,
+    ) -> Option<OlderAsksDisplay> {
         let page = self
             .asked
             .read()
@@ -738,16 +745,23 @@ impl Asks {
             .cloned()
             .unwrap_or_default();
         let state = self.state.read();
-        let error = state.history_errors.get(target).cloned();
+        let error = state.history_errors.get(target).cloned().or_else(|| {
+            state
+                .older_errors
+                .contains(target)
+                .then(|| "Could not load older asks.".into())
+        });
         let loading = state.loading.contains_key(target);
-        if !page.has_more && error.is_none() && !loading {
+        let covered = page.oldest_ms.is_some_and(|at| (at as f64) < frontier);
+        if (!page.has_more || covered) && error.is_none() && !loading {
             return None;
         }
         cursor.before_seq = None;
         cursor.offset = page.next_offset.min(u32::MAX as usize) as u32;
         Some(OlderAsksDisplay {
             cursor,
-            has_older: !page.initial_loaded || page.has_more,
+            boundary: None,
+            has_older: page.has_more && !covered,
             loading,
             error,
         })
@@ -819,7 +833,7 @@ impl Asks {
         }
     }
 
-    pub fn entries(&self, target: &str) -> Vec<Timed<TranscriptEntry>> {
+    pub fn entries(&self, target: &str, frontier: f64) -> Vec<Timed<TranscriptEntry>> {
         let mut rows = self
             .asked
             .read()
@@ -838,7 +852,9 @@ impl Asks {
             // Skill callbacks are activities regardless of who invoked them;
             // never group them into human Ask cards or local continuations.
             if let Some(skill) = question.invoked_skill() {
-                entries.extend(project_skill(&question, skill));
+                if question.asked_at >= frontier {
+                    entries.extend(project_skill(&question, skill));
+                }
                 continue;
             }
             let id = question
@@ -852,15 +868,31 @@ impl Asks {
             }
         }
         for (id, rows) in groups {
-            let question = &rows[0];
             let state = self.state.read();
             let exchange = state.exchanges.get(&id);
             let inline = state.inline_exchange(target, &id, &rows);
             let verified = state.verified(&id);
+            // A page can contain only a follow-up. Never place it as a new root.
+            let root = rows.iter().find(|q| q.callback_id == id);
+            if root.is_none()
+                && exchange.is_none()
+                && !self
+                    .asked
+                    .read()
+                    .pages
+                    .get(target)
+                    .is_some_and(|page| page.initial_loaded && !page.has_more)
+            {
+                continue;
+            }
+            let question = root.unwrap_or(&rows[0]);
             let asked_at = exchange
                 .and_then(|exchange| exchange.turns.first())
                 .map(|turn| turn.created_at as f64 * 1000.0)
                 .unwrap_or(question.asked_at);
+            if asked_at < frontier {
+                continue;
+            }
             drop(state);
             if inline {
                 entries.push(Timed::millis(
@@ -1625,12 +1657,75 @@ mod ask_view_tests {
     }
 
     #[test]
+    fn gated_pending_and_late_answers_reappear_together_at_the_root() {
+        let done = std::rc::Rc::new(std::cell::Cell::new(false));
+        VirtualDom::new_with_props(
+            |done: std::rc::Rc<std::cell::Cell<bool>>| {
+                let mut asks = use_fixture();
+                let mut root: AskedQuestion =
+                    super::exchange_tests::exchange().turns.remove(0).into();
+                root.asker = Asker::User("u".into());
+                root.status = AskedQuestionStatus::Pending;
+                let mut next = root.clone();
+                next.callback_id = "next".into();
+                next.exchange_id = Some("root".into());
+                next.asked_at = 3000.0;
+                asks.asked.write().hydrate_page("a".into(), vec![next], 1);
+                assert!(asks.entries("a", 2000.0).is_empty());
+                asks.state
+                    .write()
+                    .exchange_errors
+                    .insert("root".into(), "Unavailable".into());
+                assert!(asks.entries("a", 2000.0).is_empty());
+                asks.asked.write().hydrate_page("a".into(), vec![root], 1);
+                assert!(asks.entries("a", 2000.0).is_empty());
+                asks.asked.write().update_status(
+                    "root",
+                    AskedQuestionStatus::Resolved {
+                        response: "Late".into(),
+                        options: vec![],
+                        at: 4000.0,
+                    },
+                );
+                assert!(asks.entries("a", 2000.0).is_empty());
+                let cursor = OlderCursor {
+                    session: 1,
+                    revision: 1,
+                    generation: 1,
+                    before_seq: Some(10),
+                    offset: 10,
+                };
+                assert!(asks.pagination("a", cursor.clone(), 2000.0).is_none());
+                assert_eq!(
+                    asks.pagination("a", cursor, 1000.0).unwrap().cursor.offset,
+                    2
+                );
+                let entries = asks.entries("a", 1000.0);
+                assert_eq!(entries.len(), 1);
+                assert_eq!(entries[0].at_ms, 1000.0);
+                let TranscriptEntry::Ask(card) = &entries[0].value else {
+                    panic!("inline Ask")
+                };
+                assert_eq!(card.turns.len(), 2);
+                assert_eq!(card.turns[0].answer.as_deref(), Some("Late"));
+                assert!(asks.entries("target", 1500.0).is_empty());
+                assert_eq!(asks.entries("target", 1000.0).len(), 3);
+                done.set(true);
+                rsx! {}
+            },
+            done.clone(),
+        )
+        .rebuild_in_place();
+        assert!(done.get());
+    }
+
+    #[test]
     fn unverified_legacy_answers_offer_view_without_continuation() {
         let mut dom = VirtualDom::new(|| {
             let mut asks = use_fixture();
             let legacy: AskedQuestion = super::exchange_tests::exchange().turns.remove(0).into();
             asks.asked.write().push("legacy-target".into(), legacy);
-            let entries = asks.entries("legacy-target");
+            let entries = asks.entries("legacy-target", f64::NEG_INFINITY);
             let TranscriptEntry::Activity(block) = &entries[1].value else {
                 panic!("answer")
             };
@@ -1687,7 +1782,7 @@ mod ask_view_tests {
 
     fn root() -> Element {
         let asks = use_fixture();
-        let entries = asks.entries("target");
+        let entries = asks.entries("target", f64::NEG_INFINITY);
         assert_eq!(entries.len(), 3);
         assert_eq!(
             entries

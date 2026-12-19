@@ -1331,6 +1331,7 @@ fn attachment_substitution_preserves_markdown_structure_and_literal_contexts() {
 fn older_asks_auto_admission_and_retry_stay_inside_message_history() {
     fn page(error: Option<String>) -> OlderAsksDisplay {
         OlderAsksDisplay {
+            boundary: None,
             cursor: OlderCursor {
                 session: 1,
                 revision: 2,

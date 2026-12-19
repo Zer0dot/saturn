@@ -495,7 +495,8 @@ pub(super) fn use_conversation(
         priority: draft.is_priority,
         readonly,
     };
-    let conversation_display = history::use_display(history.clone(), asks, visible_stream);
+    let (conversation_display, older_asks) =
+        history::use_display(history.clone(), asks, visible_stream);
     let integration_targets = use_memo(move || {
         let display = conversation_display.read();
         if !display
@@ -557,10 +558,8 @@ pub(super) fn use_conversation(
     let error = flow.read().errors.get(&key).cloned();
     let inbox_error = history.view.read().inbox_error.clone();
     let removing = !history.view.read().removing.is_empty();
-    let older_asks = selected
-        .as_ref()
-        .zip(conversation.older_cursor.clone())
-        .and_then(|(id, cursor)| asks.pagination(id, cursor));
+    let older_asks = older_asks();
+    let older_failed = history.view.read().older_failed;
     let preview_display = preview.read().clone();
     let copy_feedback = clipboard.read().feedback.clone();
     let on_copy = use_callback(move |request| clipboard::copy(clipboard, request));
@@ -605,7 +604,7 @@ pub(super) fn use_conversation(
         model_picker_ready,
         create: create_controls,
         files: files.content,
-        history: rsx! { Conversation { display: conversation, question_navigation: Some(navigation), visible_stream: Some(visible_stream), older_asks, fill_parent: true, can_fork: !readonly, can_clear_queue: !readonly, on_intent: on_conversation, copy_feedback, on_copy, integration_embeds: Some(integration_embeds) } },
+        history: rsx! { Conversation { display: conversation, question_navigation: Some(navigation), visible_stream: Some(visible_stream), older_asks, older_failed, fill_parent: true, can_fork: !readonly, can_clear_queue: !readonly, on_intent: on_conversation, copy_feedback, on_copy, integration_embeds: Some(integration_embeds) } },
         composer: rsx! {
             if let Some(error) = error { p { class: "cv-muted", role: "alert", "{error}" } }
             if removing { p { role: "status", "Removing queued message…" } }

@@ -80,6 +80,7 @@ pub struct OlderCursor {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OlderAsksDisplay {
     pub cursor: OlderCursor,
+    pub boundary: Option<String>,
     pub has_older: bool,
     pub loading: bool,
     pub error: Option<String>,

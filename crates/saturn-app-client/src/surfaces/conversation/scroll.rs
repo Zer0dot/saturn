@@ -29,6 +29,8 @@ struct Anchor {
 #[cfg(any(target_arch = "wasm32", test))]
 #[derive(Default)]
 struct ScrollMemory {
+    #[cfg(target_arch = "wasm32")]
+    upward: u64,
     current: Option<String>,
     positions: std::collections::BTreeMap<String, Position>,
 }
@@ -175,6 +177,9 @@ fn capture_movement(
 ) -> Option<bool> {
     let top = element.scroll_top();
     let following = memory.movement(id, top, max, element.client_height())?;
+    if top < memory.positions.get(id)?.top {
+        memory.upward = memory.upward.wrapping_add(1);
+    }
     if following && top < max {
         element.set_scroll_top(max);
     }
@@ -542,11 +547,17 @@ mod tests {
 
 #[derive(Default)]
 pub(super) struct OlderLoader {
-    attempts: std::collections::HashMap<String, super::OlderCursor>,
+    last: Option<(String, super::OlderCursor)>,
+    fills: u8,
+    upward: u64,
 }
 
 impl OlderLoader {
-    pub fn admit(
+    pub fn resume(&mut self) {
+        self.fills = 0;
+    }
+
+    fn admit(
         &mut self,
         id: &str,
         cursor: Option<&super::OlderCursor>,
@@ -556,23 +567,65 @@ impl OlderLoader {
         let Some(cursor) = cursor else {
             return false;
         };
-        if !ready || !near || self.attempts.get(id).is_some_and(|old| old == cursor) {
+        if let Some((agent, old)) = &self.last {
+            if agent != id
+                || (old.session, old.revision, old.generation)
+                    != (cursor.session, cursor.revision, cursor.generation)
+            {
+                self.resume();
+            } else if old == cursor {
+                return false;
+            }
+        }
+        if !ready || !near || self.paused() {
             return false;
         }
-        self.attempts.insert(id.to_owned(), cursor.clone());
+        self.last = Some((id.to_owned(), cursor.clone()));
+        self.fills += 1;
         true
+    }
+
+    // Coalesced tool rows may not extend the scroll range at all.
+    pub fn paused(&self) -> bool {
+        self.fills >= 4
     }
 }
 
+#[cfg(any(target_arch = "wasm32", test))]
+fn within_runway(distance: f64, height: i32) -> bool {
+    height > 0 && distance <= (height * 3).clamp(1200, 3200) as f64
+}
+
 impl ScrollController {
-    pub fn near_start(&self, id: &str) -> bool {
+    pub fn preload(
+        &self,
+        loader: &mut OlderLoader,
+        id: &str,
+        cursor: Option<&super::OlderCursor>,
+        ready: bool,
+        boundary: Option<&str>,
+    ) -> bool {
         #[cfg(target_arch = "wasm32")]
-        return element(id).is_some_and(|element| element.scroll_top() <= 160);
+        let (upward, near) = {
+            let near = ready
+                && element(id).is_some_and(|element| {
+                    let distance = boundary
+                        .and_then(|entry| entry_offset(&element, entry))
+                        .map_or(element.scroll_top() as f64, |top| -top);
+                    within_runway(distance, element.client_height())
+                });
+            (self.memory.borrow().upward, near)
+        };
         #[cfg(not(target_arch = "wasm32"))]
-        {
-            let _ = id;
-            false
+        let (upward, near) = {
+            let _ = boundary;
+            (0, false)
+        };
+        if loader.upward != upward {
+            loader.upward = upward;
+            loader.resume();
         }
+        loader.admit(id, cursor, ready, near)
     }
 }
 
@@ -589,6 +642,25 @@ mod pagination_tests {
             offset,
         }
     }
+    #[test]
+    fn runway_scales_with_the_viewport_and_caps_stationary_fills() {
+        assert!(super::within_runway(2100.0, 700));
+        assert!(!super::within_runway(2101.0, 700));
+        assert!(super::within_runway(1200.0, 300));
+        assert!(!super::within_runway(3201.0, 2000));
+        assert!(!super::within_runway(0.0, 0));
+        let mut loader = OlderLoader::default();
+        for n in 1..=4 {
+            assert!(loader.admit("a", Some(&cursor(None, n, 1)), true, true));
+        }
+        let next = cursor(None, 5, 1);
+        assert!(!loader.admit("a", Some(&next), true, true));
+        loader.resume();
+        assert!(loader.admit("a", Some(&next), true, true));
+        loader.resume();
+        assert!(!loader.admit("a", Some(&next), true, true));
+    }
+
     #[test]
     fn canonical_cursor_progresses_independently_of_an_unchanged_first_rendered_ask() {
         let mut loader = OlderLoader::default();
