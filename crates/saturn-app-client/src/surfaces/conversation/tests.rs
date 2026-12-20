@@ -319,6 +319,44 @@ fn claimed_queue_and_other_sender_have_no_queue_actions() {
 }
 
 #[test]
+fn outstanding_receipts_are_read_only_and_only_unknown_offers_dismissal() {
+    let html = render(|| {
+        let mut display = conversation();
+        for (index, state) in [
+            QueueState::Pending,
+            QueueState::Checking,
+            QueueState::Unconfirmed,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            display.queue.push(QueuedMessage {
+                can_delete: false,
+                message: HumanMessage {
+                    id: index.to_string(),
+                    ..message("viewer")
+                },
+                state,
+                can_send_now: false,
+            });
+        }
+        rsx! { Conversation { display, can_clear_queue: true, on_intent: |_| {} } }
+    });
+    for label in ["Pending", "Checking history", "Delivery not confirmed"] {
+        assert!(html.contains(label));
+    }
+    assert_eq!(html.matches(">Dismiss<").count(), 1);
+    for action in [
+        "aria-label=\"Edit\"",
+        ">Remove<",
+        ">Send now<",
+        ">Clear all<",
+    ] {
+        assert!(!html.contains(action), "{action}");
+    }
+}
+
+#[test]
 fn queue_is_above_shared_composer_and_explicit_send_now_is_separate() {
     let html = render(|| {
         let mut display = conversation();

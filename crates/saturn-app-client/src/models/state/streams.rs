@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 
 use super::history_snapshot::drain_candidates;
-use crate::models::{history_now_ms, HistoryCache, HistoryEntry, HistoryEpoch, InboxMessage};
+use crate::models::{
+    history_now_ms, HistoryCache, HistoryEntry, HistoryEpoch, HistorySnapshot, InboxMessage,
+};
 
 /// Per-agent history buffer high watermark: drain when exceeded.
 pub const HISTORY_BUFFER_HIGH: usize = 200;
@@ -21,11 +23,13 @@ const LOST_FRESH_CAP: usize = 100;
 pub struct HistoryStreamState {
     pub cache: HistoryCache,
     pub session_epoch: u64,
+    pub decode_revision: u64,
     pub connected: bool,
     /// High-water assistant sequence learned only from fresh SSE appends.
     /// REST initial loads/refetches/older pages cannot advance a live-turn fence.
     pub assistant_sequence: HashMap<String, i64>,
     user_id: Option<String>,
+    arrivals: HashMap<String, u64>,
     pub buffers: HashMap<String, Vec<HistoryEntry>>,
     pub invalidations: HashMap<String, u64>,
     #[cfg(feature = "ui-production")]
@@ -76,7 +80,10 @@ impl HistoryStreamState {
                 *sequence = (*sequence).max(seq);
             }
         }
-        self.cache.append(&agent_id, &entry, history_now_ms());
+        let serial = self.arrivals.entry(agent_id.clone()).or_default();
+        *serial += 1;
+        self.cache
+            .append(&agent_id, &entry, *serial, history_now_ms());
         let bucket = self.buffers.entry(agent_id.clone()).or_default();
         bucket.push(entry);
         if bucket.len() > HISTORY_BUFFER_HIGH {
@@ -118,6 +125,29 @@ impl HistoryStreamState {
             .get_mut(agent_id)
             .map(std::mem::take)
             .unwrap_or_default()
+    }
+
+    pub fn arrival_mark(&self, agent_id: &str) -> u64 {
+        self.arrivals.get(agent_id).copied().unwrap_or_default()
+    }
+
+    pub fn drain_live(
+        &mut self,
+        agent_id: &str,
+        snapshot: &mut HistorySnapshot,
+    ) -> Vec<HistoryEntry> {
+        let pending = self.take(agent_id);
+        // Buffers only lose prefixes, so their serials form a contiguous suffix.
+        let base = self.arrival_mark(agent_id) - pending.len() as u64;
+        pending
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, row)| {
+                snapshot
+                    .provisional(&row, base + i as u64 + 1)
+                    .then_some(row)
+            })
+            .collect()
     }
 
     pub fn take_candidates(
@@ -307,7 +337,6 @@ mod lost_fresh_tests {
 #[cfg(test)]
 mod history_cache_stream_tests {
     use super::*;
-    use crate::models::HistorySnapshot;
 
     fn row(seq: i64) -> HistoryEntry {
         HistoryEntry {
@@ -333,6 +362,7 @@ mod history_cache_stream_tests {
                 entries: vec![row(1)],
                 all_loaded: true,
                 offset: 1,
+                ..Default::default()
             },
             history_now_ms(),
         );
@@ -417,13 +447,13 @@ mod history_cache_stream_tests {
 #[cfg(test)]
 mod page_admission_race_tests {
     use super::*;
-    use crate::models::HistorySnapshot;
 
     fn snapshot(first: i64, last: i64) -> HistorySnapshot {
         HistorySnapshot {
             entries: (first..=last).map(row).collect(),
             all_loaded: false,
             offset: (last - first + 1) as u32,
+            ..Default::default()
         }
     }
 

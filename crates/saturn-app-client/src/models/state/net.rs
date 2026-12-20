@@ -1,5 +1,7 @@
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ConnectionState {
+    pub source: Option<web_sys::EventSource>,
+    pub generation: u64,
     pub sse_connected: bool,
     pub last_event_at: Option<f64>,
     pub reconnect_attempts: u32,

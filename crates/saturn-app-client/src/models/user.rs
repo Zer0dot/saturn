@@ -18,11 +18,32 @@ pub struct User {
 #[derive(Default, Clone)]
 pub struct CurrentUserState {
     pub user: Option<User>,
+    pub history_sync_viewer: Option<String>,
+    pub history_denied_at: Option<u64>,
     pub loading: bool,
     pub error: Option<String>,
     /// True after the initial `/me` probe resolves (success or error); until
     /// then both LoginScreen and app shell stay hidden (no sign-in flash).
     pub bootstrap_complete: bool,
+}
+
+impl CurrentUserState {
+    pub fn apply_rename(&mut self, user: User) {
+        if self
+            .user
+            .as_ref()
+            .is_some_and(|current| current.id == user.id)
+        {
+            self.user = Some(user);
+        }
+    }
+
+    pub fn sign_in(&mut self, user: User, history_sync: bool) {
+        self.history_sync_viewer = history_sync.then(|| user.id.clone());
+        self.history_denied_at = None;
+        self.user = Some(user);
+        self.error = None;
+    }
 }
 
 /// Registry of users keyed by id; empty single-user, lazily filled via `GET /users`.

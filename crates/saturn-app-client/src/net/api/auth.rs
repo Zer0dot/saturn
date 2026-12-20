@@ -41,7 +41,7 @@ pub async fn login(
     display_name: &str,
     timezone: Option<&str>,
     existing: bool,
-) -> Result<User, AuthError> {
+) -> Result<(User, bool), AuthError> {
     let body = login_body(display_name, timezone, existing);
     let resp = post(&format!("{BASE_URL}/login"))
         .json(&body)
@@ -229,8 +229,16 @@ fn authority_required(body: &ApiErrorBody) -> bool {
     body.code == "human_authority_required"
 }
 
+fn history_capability(header: Option<&str>) -> Result<bool, AuthError> {
+    match header {
+        Some("1") => Ok(true),
+        None => Ok(false),
+        Some(_) => Err(AuthError::Network("Unsupported history protocol".into())),
+    }
+}
+
 /// `GET /me` — current user, or `Unauthorized`; used for the bootstrap probe.
-pub async fn fetch_me() -> Result<User, AuthError> {
+pub async fn fetch_me() -> Result<(User, bool), AuthError> {
     let mut allow_handoff = true;
     loop {
         let resp = get(&format!("{BASE_URL}/me"))
@@ -239,10 +247,13 @@ pub async fn fetch_me() -> Result<User, AuthError> {
             .map_err(|e| AuthError::Network(format!("fetch_me request failed: {e}")))?;
         match resp.status() {
             200 => {
-                return resp
+                let history_sync =
+                    history_capability(resp.headers().get("Saturn-History-Sync").as_deref())?;
+                let user = resp
                     .json::<User>()
                     .await
-                    .map_err(|e| AuthError::Network(format!("fetch_me parse failed: {e}")))
+                    .map_err(|e| AuthError::Network(format!("fetch_me parse failed: {e}")))?;
+                return Ok((user, history_sync));
             }
             401 => return Err(AuthError::Unauthorized),
             403 => {
@@ -275,7 +286,7 @@ pub async fn fetch_me() -> Result<User, AuthError> {
 
 /// `fetch_me` for the bootstrap probe: retries gateway statuses (502/503/504)
 /// with backoff — the reverse proxy can be up before the runtime listens.
-pub async fn fetch_me_bootstrap() -> Result<User, AuthError> {
+pub async fn fetch_me_bootstrap() -> Result<(User, bool), AuthError> {
     for delay_ms in [500u32, 1000, 2000, 4000] {
         match fetch_me().await {
             Err(AuthError::Network(msg)) if is_transient_gateway(&msg) => {
@@ -318,6 +329,13 @@ pub async fn fetch_users() -> Result<Vec<User>, AuthError> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_missing_capability_selects_legacy_history() {
+        assert!(super::history_capability(Some("1")).unwrap());
+        assert!(!super::history_capability(None).unwrap());
+        assert!(super::history_capability(Some("1, 0")).is_err());
+    }
+
     use super::FETCH_ME_STATUS_PREFIX;
     use super::{
         classify_login_rejection, is_transient_gateway, login_body, ApiErrorBody, AuthError,

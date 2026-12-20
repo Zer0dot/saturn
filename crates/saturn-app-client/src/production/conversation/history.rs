@@ -11,10 +11,12 @@ use super::flow::{ReadIdentity, Session};
 use super::queue::QueueLedger;
 use super::timeline::Timed;
 use crate::helpers::files::parse_file_refs;
+use crate::helpers::history_repair::{use_history_repair, Repair, Update};
 use crate::models::{
     history_now_ms, FilesState, HistoryEpoch, HistorySnapshot, HistoryStreamState, InboxMessage,
     InboxStreamState, SimState, StreamingState,
 };
+use crate::models::{HistoryMode, HistorySyncError};
 use crate::net::api;
 
 mod inbox;
@@ -35,6 +37,7 @@ pub(super) struct View {
     pub loading: bool,
     pub older: bool,
     pub older_failed: bool,
+    pub repair_failed: bool,
     pub error: Option<String>,
     pub inbox_error: Option<String>,
     pub following: HashMap<String, bool>,
@@ -53,6 +56,30 @@ impl View {
         self.unseen = 0;
     }
 
+    fn reconnecting(&self, id: &str, session: &Session, epoch: HistoryEpoch) -> bool {
+        self.id == id
+            && self.session.as_ref() == Some(session)
+            && self
+                .epoch
+                .is_some_and(|old| old.session != epoch.session && old.revision == epoch.revision)
+    }
+
+    fn on_reconnect(
+        &mut self,
+        id: &str,
+        session: &Session,
+        epoch: HistoryEpoch,
+    ) -> Option<HistorySnapshot> {
+        if !self.reconnecting(id, session, epoch) || !self.loaded || self.snapshot.sync.is_none() {
+            return None;
+        }
+        let mut window = std::mem::take(&mut self.snapshot);
+        let before = window.entries.len();
+        window.retire();
+        self.unseen = self.unseen.saturating_sub(before - window.entries.len());
+        Some(window)
+    }
+
     fn open(
         &mut self,
         id: String,
@@ -64,7 +91,12 @@ impl View {
             self.queue_ledgers.clear();
             self.following.clear();
         }
+        let reconnect = self.reconnecting(&id, &session, epoch)
+            && cached
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.sync.is_some());
         *self = Self {
+            unseen: if reconnect { self.unseen } else { 0 },
             generation: self.generation.wrapping_add(1),
             loading: !id.is_empty() && cached.is_none(),
             loaded: cached.is_some(),
@@ -76,6 +108,38 @@ impl View {
             queue_ledgers: std::mem::take(&mut self.queue_ledgers),
             ..Self::default()
         };
+    }
+
+    fn install(&mut self, next: HistorySnapshot, mode: Option<HistoryMode>) {
+        if self.loaded
+            && !self.following.get(&self.id).copied().unwrap_or(true)
+            && mode != Some(HistoryMode::Older)
+        {
+            let previous = &self.snapshot.entries;
+            let head = self.snapshot.checkpoint().map_or(0, |c| c.seq);
+            self.unseen += next
+                .entries
+                .iter()
+                .filter_map(|row| row.seq)
+                .filter(|seq| {
+                    *seq > head
+                        && previous
+                            .binary_search_by_key(&Some(*seq), |row| row.seq)
+                            .is_err()
+                })
+                .count();
+        }
+        if mode.is_some() && mode != Some(HistoryMode::Older) {
+            self.repair_failed = false;
+        }
+        self.snapshot = next;
+        self.loaded = true;
+        self.loading = false;
+        self.error = None;
+        if matches!(mode, Some(HistoryMode::Older | HistoryMode::Replace)) {
+            self.older = false;
+            self.older_failed = false;
+        }
     }
 
     fn frontier(&self) -> f64 {
@@ -102,6 +166,7 @@ impl View {
 #[derive(Clone)]
 pub(super) struct History {
     pub view: Signal<View>,
+    pub sync: Repair,
     pub handoff: Signal<super::handoff::Handoff>,
     batch: Signal<SimState>,
     pub stream: Signal<HistoryStreamState>,
@@ -265,6 +330,43 @@ impl History {
         )
     }
 
+    fn publish(&mut self, update: Update) {
+        let (mode, next) = match update {
+            Update::Failed(error) => {
+                let mut view = self.view.write();
+                if view.older {
+                    view.older_failed = true;
+                    view.older = false;
+                } else if view.loaded {
+                    view.repair_failed = true;
+                }
+                if error == HistorySyncError::Denied {
+                    *view = View::default();
+                } else if !view.loaded {
+                    view.loading = false;
+                    view.error = Some("Could not load conversation history.".into());
+                }
+                return;
+            }
+            Update::Live(_, next) => (None, next),
+            Update::Synced(mode, next, _) => (Some(mode), next),
+        };
+        {
+            let view = self.view.peek();
+            if next == view.snapshot
+                && view.loaded
+                && !view.older
+                && !view.older_failed
+                && !view.repair_failed
+                && view.error.is_none()
+            {
+                return;
+            }
+        }
+        let mut view = self.view.write();
+        view.install(next, mode);
+    }
+
     pub fn older(mut self) {
         let (id, epoch, generation, before_seq, offset) = {
             let view = self.view.peek();
@@ -284,8 +386,15 @@ impl History {
         };
         let limit = self.batch.peek().params.history_batch_size.clamp(10, 50);
         crate::render_health::desktop::page();
+        if self.view.peek().older_failed && self.sync.enabled() {
+            self.sync.retry();
+        }
         self.view.write().older_failed = false;
         self.view.write().older = true;
+        if self.sync.enabled() {
+            self.sync.older();
+            return;
+        }
         spawn(async move {
             let result = self
                 .requests
@@ -411,6 +520,7 @@ impl History {
 
 pub(super) fn use_history(actions: Actions) -> History {
     let mut view = use_signal(View::default);
+    let sync = use_history_repair();
     let mut handoff = use_signal(super::handoff::Handoff::default);
     let streaming = use_context::<Signal<StreamingState>>();
     let mut stream = use_context::<Signal<HistoryStreamState>>();
@@ -427,7 +537,7 @@ pub(super) fn use_history(actions: Actions) -> History {
             stream.epoch(&id),
             stream.connected,
             id,
-            *retry.read(),
+            (*retry.read(), sync.enabled()),
             actions.flow.read().session.clone(),
         )
     });
@@ -435,20 +545,31 @@ pub(super) fn use_history(actions: Actions) -> History {
     let mut active = use_signal(|| None);
     if active.peek().as_ref() != Some(&key) {
         active.set(Some(key.clone()));
-        let (epoch, online, id, _, session) = key;
+        let (epoch, online, id, (_, enabled), session) = key;
         // A hit includes SSE appends and indexed files. Publish it before
         // projecting the selected conversation, not after a loading render.
-        let cached = if online
+        let cached = if (online || enabled)
             && !id.is_empty()
             && !id.starts_with("local-")
             && actions.session_current(&session)
         {
             let mut stream = stream.write();
             stream.sync_user(session.user.as_deref());
-            stream.cache.get(&id, history_now_ms()).inspect(|_| {
-                stream.take(&id);
-                stream.take_lost_fresh(&id);
-            })
+            stream
+                .cache
+                .get(&id, history_now_ms())
+                .filter(|window| window.sync.is_some() == enabled)
+                .inspect(|_| {
+                    stream.take(&id);
+                    stream.take_lost_fresh(&id);
+                })
+                .or_else(|| {
+                    if enabled {
+                        view.write().on_reconnect(&id, &session, epoch)
+                    } else {
+                        None
+                    }
+                })
         } else {
             None
         };
@@ -478,6 +599,7 @@ pub(super) fn use_history(actions: Actions) -> History {
     let agent_text = use_memo(move || streaming.read().streams.get(&identity.read().0).cloned());
     let mut history = History {
         view,
+        sync,
         handoff,
         batch,
         stream,
@@ -491,9 +613,32 @@ pub(super) fn use_history(actions: Actions) -> History {
         canonical,
         live,
     };
+    let mut target = history.clone();
+    let ids = history.clone();
+    let receipts = history.clone();
+    sync.bind(
+        move || {
+            let view = view.read();
+            let session = actions.flow.read();
+            let id = selected();
+            if view.id == id
+                && view.epoch == Some(stream.read().epoch(&id))
+                && view.session.as_ref() == Some(&session.session)
+                && actions.session_current(&session.session)
+            {
+                (id, view.generation)
+            } else {
+                (String::new(), 0)
+            }
+        },
+        view.map(|view| &view.snapshot),
+        move |update| target.publish(update),
+        move |now| ids.receipt_ids(now),
+        move |statuses, now| receipts.apply_receipts(statuses, now),
+    );
     let initial = history.clone();
     use_resource(move || {
-        let (epoch, online, id, _, session) = active().unwrap();
+        let (epoch, online, id, (_, enabled), session) = active().unwrap();
         let generation = view.peek().generation;
         let mut initial = initial.clone();
         async move {
@@ -504,7 +649,7 @@ pub(super) fn use_history(actions: Actions) -> History {
             {
                 return;
             }
-            if !initial.view.peek().loaded {
+            if !enabled && !initial.view.peek().loaded {
                 let limit = batch.peek().params.history_batch_size.clamp(10, 50);
                 let result = initial
                     .requests
@@ -597,10 +742,10 @@ pub(super) fn use_history(actions: Actions) -> History {
                     .get(&id)
                     .is_some_and(|rows| !rows.is_empty())
         };
-        if !loaded || view_epoch != Some(epoch) {
+        if (!loaded && !sync.enabled()) || view_epoch != Some(epoch) {
             return;
         }
-        if pending {
+        if pending && !sync.enabled() {
             let buffered = history
                 .stream
                 .write()
@@ -635,18 +780,24 @@ pub(super) fn use_history(actions: Actions) -> History {
         }
     });
     let receipt_view = history.view;
+    receipts::use_receipts(history.clone());
     let mut accepted = actions.accepted;
     use_effect(move || {
         let view = receipt_view.read();
         let revision = stream.read().rewind_revision(&view.id);
         let ledger = view.queue_ledgers.get(&view.id);
+        let user = view
+            .session
+            .as_ref()
+            .and_then(|session| session.user.as_deref())
+            .unwrap_or_default();
         let retired = |message: &InboxMessage| {
-            ledger.is_some_and(|ledger| !ledger.accepts(&message.id))
+            ledger.is_some_and(|ledger| ledger.hidden(&message.id))
                 || view
                     .snapshot
                     .entries
                     .iter()
-                    .any(|row| row.message_id.as_deref() == Some(&message.id))
+                    .any(|row| receipts::canonical(row, message, user))
         };
         if accepted.read().needs_retire(&view.id, revision, retired) {
             accepted.write().retire(&view.id, revision, retired);
@@ -746,13 +897,16 @@ pub(super) fn use_history(actions: Actions) -> History {
         if let Some(serial) = expire {
             spawn(async move {
                 gloo_timers::future::TimeoutFuture::new(3000).await;
-                handoff.write().expire(serial);
+                if handoff.write().expire(serial) {
+                    sync.trigger();
+                }
             });
         }
     });
     // Keep the owner returned below; the effect owns only a clone.
     History {
         view,
+        sync,
         handoff,
         batch,
         stream,
@@ -768,17 +922,38 @@ pub(super) fn use_history(actions: Actions) -> History {
     }
 }
 
+mod receipts;
+
 fn fold_inbox(
     view: &mut View,
     id: &str,
     mut stream: Signal<InboxStreamState>,
-    _actions: Actions,
+    actions: Actions,
     mut incoming: Vec<InboxMessage>,
 ) {
-    incoming.extend(stream.write().take_new(id));
+    let user = view
+        .session
+        .as_ref()
+        .and_then(|session| session.user.as_deref())
+        .unwrap_or_default();
+    let ledger = view.queue_ledgers.entry(id.to_owned()).or_default();
+    let live = stream.write().take_new(id);
+    if api::history_sync_enabled(&actions.user.peek()) {
+        let accepted = actions.accepted.peek();
+        let accepted = accepted.rows(id, actions.rewind_revision(id));
+        let echoes = actions.echoes.peek();
+        for row in incoming.iter().chain(&live) {
+            if receipts::managed(row, user)
+                && (!row.processed || ledger.receipt(&row.id).is_some())
+                && receipts::matches_delivery(row, accepted, &echoes, id)
+            {
+                ledger.delivered(&row.id);
+            }
+        }
+    }
+    incoming.extend(live);
     let processed = stream.write().take_processed(id);
     let removed = stream.write().take_removed(id);
-    let ledger = view.queue_ledgers.entry(id.to_owned()).or_default();
     for message in processed {
         ledger.process(message);
     }
@@ -790,6 +965,9 @@ fn fold_inbox(
     for mut message in incoming {
         if let Some(held) = view.inbox.iter_mut().find(|held| held.id == message.id) {
             message.processed |= held.processed;
+            if message.callback_id.is_none() {
+                message.callback_id.clone_from(&held.callback_id);
+            }
             if message.sender.is_none() {
                 message.sender = held.sender.clone();
             }
@@ -926,7 +1104,8 @@ fn display(
         .session
         .as_ref()
         .is_some_and(|session| history.actions.session_current(session));
-    let queue = project_inbox(&view, me, queue_session_current, &mut entries, |id| {
+    let sync = api::history_sync_enabled(&history.actions.user.read());
+    let mut queue = project_inbox(&view, me, queue_session_current, sync, &mut entries, |id| {
         history
             .actions
             .graph
@@ -937,25 +1116,29 @@ fn display(
     });
     if queue_session_current {
         let revision = history.stream.read().rewind_revision(&view.id);
-        project_accepted(
-            &view,
-            me,
-            history.actions.accepted.read().rows(&view.id, revision),
-            &mut entries,
-        );
-        if let Some(session) = &view.session {
-            for (_, echo) in history.actions.echoes.read().for_agent(&view.id) {
-                if &echo.session != session
-                    || echo.rewind != revision
-                    || echo
-                        .reserved()
-                        .is_some_and(|id| entries.iter().any(|entry| entry.id() == id))
-                {
-                    continue;
-                }
-                let evidence = echo_evidence(&view, echo, revision);
-                if let Some(entry) = echo.entry(evidence.as_ref()) {
-                    entries.push(entry);
+        if sync {
+            receipts::project(history, &view, me, revision, &mut queue);
+        } else {
+            project_accepted(
+                &view,
+                me,
+                history.actions.accepted.read().rows(&view.id, revision),
+                &mut entries,
+            );
+            if let Some(session) = &view.session {
+                for (_, echo) in history.actions.echoes.read().for_agent(&view.id) {
+                    if &echo.session != session
+                        || echo.rewind != revision
+                        || echo
+                            .reserved()
+                            .is_some_and(|id| entries.iter().any(|entry| entry.id() == id))
+                    {
+                        continue;
+                    }
+                    let evidence = echo_evidence(&view, echo, revision);
+                    if let Some(entry) = echo.entry(evidence.as_ref()) {
+                        entries.push(entry);
+                    }
                 }
             }
         }
@@ -976,7 +1159,8 @@ fn display(
             HistoryState::Loading
         } else {
             HistoryState::Ready {
-                has_older: !view.snapshot.all_loaded,
+                has_older: !view.snapshot.all_loaded
+                    && (!history.sync.enabled() || view.snapshot.older_cursor().is_some()),
                 loading_older: view.older,
             }
         },
@@ -1013,16 +1197,95 @@ fn echo_evidence(view: &View, echo: &Echo, revision: u64) -> Option<Evidence> {
     {
         return Some(Evidence::History);
     }
+    if view
+        .inbox
+        .iter()
+        .any(|row| row.id == id && !echo.inbox_matches(row))
+        || view
+            .snapshot
+            .entries
+            .iter()
+            .any(|row| row.message_id.as_deref() == Some(id))
+    {
+        return None;
+    }
+    let receipt = view
+        .queue_ledgers
+        .get(&view.id)
+        .and_then(|ledger| ledger.receipt(id));
+    use super::queue::Receipt;
+    match receipt {
+        Some(Receipt::Recorded) => return Some(Evidence::History),
+        Some(Receipt::Dismissed) => return Some(Evidence::Removed),
+        Some(Receipt::ProcessedOnly) => return Some(Evidence::ProcessedOnly),
+        _ => {}
+    }
     view.inbox
         .iter()
         .find(|row| echo.inbox_matches(row))
         .cloned()
         .map(Evidence::Inbox)
+        .or_else(|| {
+            matches!(receipt, Some(Receipt::Checking(_) | Receipt::Pending))
+                .then_some(Evidence::Delivered)
+        })
 }
 
 #[cfg(test)]
 mod view_tests {
     use super::*;
+    #[test]
+    fn repair_counts_a_missing_append_but_not_a_confirmation_or_older_page() {
+        let mut view = View::default();
+        view.following.insert(String::new(), false);
+        let page = |seqs: &[i64]| {
+            HistorySnapshot::from_page(
+                seqs.iter()
+                    .map(|seq| {
+                        serde_json::from_value(serde_json::json!({
+                            "seq":seq,"role":"assistant","content":"same","created_at":7
+                        }))
+                        .unwrap()
+                    })
+                    .collect(),
+                50,
+            )
+        };
+        view.install(page(&[2]), Some(HistoryMode::Replace));
+        view.install(page(&[2, 4]), None);
+        assert_eq!(view.unseen, 1);
+        view.install(page(&[2, 3, 4]), Some(HistoryMode::Append));
+        assert_eq!(view.unseen, 2);
+        view.install(page(&[1, 2, 3, 4]), Some(HistoryMode::Older));
+        assert_eq!(view.unseen, 2);
+    }
+
+    #[test]
+    fn reconnect_keeps_unseen_verified_rows_without_leaking_across_views() {
+        let mut stream = HistoryStreamState::default();
+        let mut view = View::default();
+        let session = Session {
+            user: Some("u".into()),
+            revision: 1,
+        };
+        let mut snapshot = HistorySnapshot::default();
+        snapshot.sync.get_or_insert_default();
+        view.open(
+            "a".into(),
+            stream.epoch("a"),
+            session.clone(),
+            Some(snapshot),
+        );
+        view.unseen = 2;
+        stream.set_connected(true);
+        let epoch = stream.epoch("a");
+        let cached = view.on_reconnect("a", &session, epoch);
+        view.open("a".into(), epoch, session.clone(), cached);
+        assert_eq!(view.unseen, 2);
+        view.open("b".into(), stream.epoch("b"), session, None);
+        assert_eq!(view.unseen, 0);
+    }
+
     #[test]
     fn exact_pages_hold_earlier_asks_until_exhaustion() {
         let mut view = View::default();

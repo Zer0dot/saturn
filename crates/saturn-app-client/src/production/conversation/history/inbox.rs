@@ -32,6 +32,7 @@ pub(super) fn project_inbox(
     view: &View,
     me: &str,
     queue_session_current: bool,
+    sync: bool,
     entries: &mut Vec<TranscriptEntry>,
     mut sender_name: impl FnMut(&str) -> Option<String>,
 ) -> Vec<QueuedMessage> {
@@ -43,6 +44,9 @@ pub(super) fn project_inbox(
         .collect();
     let mut queue = Vec::new();
     for message in &view.inbox {
+        if sync && super::receipts::managed(message, me) {
+            continue;
+        }
         use reconciliation::{placement, Placement};
         let legacy =
             reconciliation::legacy_inbox_sender(&view.snapshot.entries, message.sender.as_ref());
@@ -150,7 +154,7 @@ mod inbox_projection_tests {
             ("", true, vec![]),
         ] {
             let mut entries = Vec::new();
-            let queue = project_inbox(&view, viewer, current, &mut entries, |_| {
+            let queue = project_inbox(&view, viewer, current, false, &mut entries, |_| {
                 panic!("normal messages must not read agent names")
             });
             assert!(entries.is_empty());
@@ -196,7 +200,7 @@ mod inbox_projection_tests {
             ..Default::default()
         };
         let mut entries = vec![];
-        let queue = project_inbox(&view, "u", true, &mut entries, |_| None);
+        let queue = project_inbox(&view, "u", true, false, &mut entries, |_| None);
         assert_eq!(
             queue
                 .iter()
@@ -208,7 +212,7 @@ mod inbox_projection_tests {
             entries.is_empty(),
             "an uncorrelated callback never echoes its body"
         );
-        assert!(project_inbox(&view, "other", true, &mut entries, |_| None).is_empty());
+        assert!(project_inbox(&view, "other", true, false, &mut entries, |_| None).is_empty());
         assert!(entries.is_empty());
 
         view.inbox[0].processed = true;
@@ -247,7 +251,7 @@ mod inbox_projection_tests {
             ..Default::default()
         };
         let mut entries = Vec::new();
-        let queue = project_inbox(&view, "u", false, &mut entries, |_| {
+        let queue = project_inbox(&view, "u", false, false, &mut entries, |_| {
             panic!("human and untyped messages must not read agent names")
         });
         assert!(queue.is_empty());
@@ -310,7 +314,7 @@ mod inbox_projection_tests {
             ..Default::default()
         };
         let mut entries = Vec::new();
-        let queue = project_inbox(&view, "u", true, &mut entries, |_| {
+        let queue = project_inbox(&view, "u", true, false, &mut entries, |_| {
             panic!("hidden message lookup")
         });
         assert!(entries.is_empty() && queue.is_empty());
@@ -321,7 +325,7 @@ mod inbox_projection_tests {
             }))
             .unwrap(),
         );
-        let queue = project_inbox(&view, "u", true, &mut entries, |_| {
+        let queue = project_inbox(&view, "u", true, false, &mut entries, |_| {
             panic!("human message lookup")
         });
         assert_eq!(queue.len(), 1);
@@ -360,7 +364,7 @@ mod inbox_projection_tests {
         };
         let mut looked_up = Vec::new();
         let mut entries = Vec::new();
-        let queue = project_inbox(&view, "u", true, &mut entries, |id| {
+        let queue = project_inbox(&view, "u", true, false, &mut entries, |id| {
             looked_up.push(id.to_owned());
             match id {
                 "peer" => Some("Peer".into()),
@@ -428,7 +432,9 @@ mod pending_system_handoff_tests {
             inbox: inbox.to_vec(),
             ..Default::default()
         };
-        project_inbox(&view, "u", true, &mut output, |_| Some("Peer".into()));
+        project_inbox(&view, "u", true, false, &mut output, |_| {
+            Some("Peer".into())
+        });
         output
     }
 

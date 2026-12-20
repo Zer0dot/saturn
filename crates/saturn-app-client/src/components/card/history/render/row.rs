@@ -34,6 +34,7 @@ pub(in crate::components::card::history) fn HistoryItemRow(
     rsx! {
         div {
             id: entry_dom_id,
+            "data-history-anchor": item.anchor_ids(&item_key),
             class: if matches!(item, DisplayItem::Scene { .. }) { Some("chat-scene-entry") } else { is_embed.then_some("chat-integration-entry") },
             match &item {
                 DisplayItem::UserMsg { entry, sender_name, sender_color, is_me } => rsx! {

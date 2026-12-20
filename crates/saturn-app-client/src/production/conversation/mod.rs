@@ -222,7 +222,11 @@ pub(super) fn use_conversation(
                 }
             }
             ConversationIntent::RetryHistory => {
-                conv_history.retry += 1;
+                if conv_history.sync.enabled() {
+                    conv_history.sync.retry();
+                } else {
+                    conv_history.retry += 1;
+                }
             }
             ConversationIntent::JumpLatest => {
                 conv_history.view.write().follow_latest();
@@ -245,7 +249,7 @@ pub(super) fn use_conversation(
             | ConversationIntent::RemoveQueued(_)) => on_controls.call(intent),
             ConversationIntent::DismissFailedSend(id) => {
                 if let Some(agent) = ui.peek().selected_node.as_deref() {
-                    echoes.write().dismiss(agent, &id);
+                    conv_history.dismiss_receipt(agent, &id);
                 }
             }
             ConversationIntent::AnswerDraft {
@@ -560,6 +564,8 @@ pub(super) fn use_conversation(
     let removing = !history.view.read().removing.is_empty();
     let older_asks = older_asks();
     let older_failed = history.view.read().older_failed;
+    let repair_failed = history.view.read().repair_failed;
+    let repair = history.sync;
     let preview_display = preview.read().clone();
     let copy_feedback = clipboard.read().feedback.clone();
     let on_copy = use_callback(move |request| clipboard::copy(clipboard, request));
@@ -608,6 +614,9 @@ pub(super) fn use_conversation(
         composer: rsx! {
             if let Some(error) = error { p { class: "cv-muted", role: "alert", "{error}" } }
             if removing { p { role: "status", "Removing queued message…" } }
+            if repair_failed {
+                ActionButton { label: "Retry history refresh", onclick: move |_| repair.retry() }
+            }
             if let Some(error) = inbox_error {
                 p { role: "alert", "{error}" }
                 ActionButton { label: "Refresh queue", onclick: move |_| { retry_history.retry += 1; } }

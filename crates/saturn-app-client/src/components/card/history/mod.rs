@@ -6,17 +6,21 @@ use self::pending::{partition_pending, split_reconcile_texts, user_row_texts, Pe
 use self::render::{expanded_children, HistoryItemRow, StreamingPreview};
 use crate::helpers::color::user_color;
 use crate::helpers::files::parse_file_refs;
+use crate::helpers::history_repair::{use_history_repair, Update};
 use crate::helpers::hooks::use_tick;
 use crate::helpers::typewriter::{start_typewriter, TypewriterSignals};
 use crate::models::{
     history_now_ms, CurrentUserState, FilesState, GraphState, HistoryEntry, HistoryEpoch,
-    HistoryScrollPosition, HistoryScrollState, HistorySnapshot, HistoryStreamState,
-    PendingSendsState, SimState, StreamingState, ToastState, UiState, HISTORY_PAGE_SIZE,
+    HistoryMode, HistoryScrollPosition, HistoryScrollState, HistorySnapshot, HistoryStreamState,
+    HistorySyncError, PendingSendsState, SimState, StreamingState, ToastState, UiState,
+    HISTORY_PAGE_SIZE,
 };
 use crate::net::api;
 
+mod anchor;
 mod items;
 mod pending;
+mod preview;
 mod render;
 
 fn history_request_current(
@@ -114,6 +118,22 @@ fn use_history_inputs(
     })
 }
 
+fn reconnect(previous: HistoryEpoch, next: HistoryEpoch, history: &HistorySnapshot) -> bool {
+    previous.session != next.session && previous.revision == next.revision && history.sync.is_some()
+}
+
+fn use_display_items(
+    inputs: Memo<HistoryInputs>,
+    navigation: Signal<u64>,
+) -> Memo<Vec<(String, items::DisplayItem)>> {
+    use_memo(move || {
+        // A cache hit can set loaded in the same render as navigation. Read
+        // the new inputs now rather than waiting for chained memo updates.
+        let _ = navigation();
+        inputs.read().project()
+    })
+}
+
 #[component]
 pub fn HistoryView(agent_id: String) -> Element {
     let sim = use_context::<Signal<SimState>>();
@@ -181,42 +201,211 @@ pub fn HistoryView(agent_id: String) -> Element {
     let mut stream_visible_len = use_signal(|| 0usize);
     let mut stream_target_chars = use_signal(|| 0usize);
     let mut typewriter_anim_id = use_signal(|| Option::<u64>::None);
+    let mut preview = use_signal(preview::Preview::default);
+    let mut clear_preview = move || {
+        stream_target.set(None);
+        stream_target_chars.set(0);
+        stream_visible_len.set(0);
+        typewriter_anim_id.set(None);
+    };
     let mut last_pending_count = use_signal(|| 0usize);
     // Expanded entries (tool calls/responses, agent messages).
     let mut expanded_set = use_signal(std::collections::HashSet::<String>::new);
 
+    let repair = use_history_repair();
+    let mut repair_error = use_signal(|| None::<HistorySyncError>);
+    let mut invalidated_anchor = use_signal(|| None::<anchor::Anchor>);
+    let mut restore_anchor = use_signal(|| None::<anchor::Anchor>);
     let tick = use_tick(10_000);
 
     let mut reset_view_state = move || {
         history.set(HistorySnapshot::default());
+        repair_error.set(None);
+        invalidated_anchor.set(None);
+        restore_anchor.set(None);
         loading.set(false);
         initial_loaded.set(false);
         needs_scroll_bottom.set(false);
         needs_scroll_restore.set(None);
         is_at_bottom.set(true);
         last_pending_count.set(0);
-        stream_target.set(None);
-        stream_target_chars.set(0);
-        stream_visible_len.set(0);
-        typewriter_anim_id.set(None);
+        preview.set(preview::Preview::default());
+        clear_preview();
         expanded_set.set(std::collections::HashSet::new());
     };
 
     // Reset state when agent changes (component is reused, not remounted)
-    if *current_agent.read() != agent_id {
+    let viewer = current_user.read().user.as_ref().map(|u| u.id.clone());
+    let mut active_viewer = use_signal(|| None);
+    let identity = (viewer, repair.enabled());
+    let changed =
+        *current_agent.read() != agent_id || active_viewer.peek().as_ref() != Some(&identity);
+    if changed {
+        history_stream.write().sync_user(identity.0.as_deref());
+        active_viewer.set(Some(identity));
         current_agent.set(agent_id.clone());
-        reset_view_state();
+    }
+    let epoch = use_memo(move || history_stream.read().epoch(&current_agent()));
+    let previous = *view_epoch.peek();
+    let opening = changed || epoch() != previous;
+    if opening {
+        let next = epoch();
+        view_epoch.set(next);
         navigation += 1;
-        view_epoch.set(history_stream.peek().epoch(&agent_id));
+        if !changed
+            && repair.enabled()
+            && *initial_loaded.peek()
+            && reconnect(previous, next, &history.peek())
+        {
+            // Same viewer and conversation. Keep the verified rows during a
+            // disconnect but stop trusting the former connection's overlay.
+            history.write().retire();
+            preview.set(preview::Preview::default());
+            clear_preview();
+        } else {
+            let anchor = if !changed && repair.enabled() {
+                invalidated_anchor.peek().clone().or_else(|| {
+                    if *is_at_bottom.peek() {
+                        None
+                    } else {
+                        anchor::Anchor::capture(&scroll_id)
+                    }
+                })
+            } else {
+                None
+            };
+            reset_view_state();
+            invalidated_anchor.set(anchor);
+        }
     }
 
-    use_effect(move || {
-        let epoch = history_stream.read().epoch(&current_agent());
-        if epoch != view_epoch() {
-            view_epoch.set(epoch);
-            navigation += 1;
-            reset_view_state();
+    let saved = history_scroll.clone();
+    let mut publish = move |update| {
+        let id = current_agent.peek().clone();
+        let (snapshot, live, older) = match update {
+            Update::Failed(error) => {
+                if error == HistorySyncError::Denied {
+                    reset_view_state();
+                }
+                repair_error.set(Some(error));
+                return;
+            }
+            Update::Live(fresh, snapshot) => (snapshot, fresh, false),
+            Update::Synced(mode, snapshot, live) => {
+                if repair_error.peek().is_some() {
+                    repair_error.set(None);
+                }
+                (snapshot, live, mode == HistoryMode::Older)
+            }
+        };
+        let first = !*initial_loaded.peek();
+        let own = current_user
+            .peek()
+            .user
+            .as_ref()
+            .map(|user| user.id.clone());
+        if first {
+            let lost = history_stream.write().take_lost_fresh(&id);
+            let (fresh, stale) =
+                split_reconcile_texts(&snapshot.entries, lost.iter().chain(&live), own.as_deref());
+            if !fresh.is_empty() || !stale.is_empty() {
+                pending_sends.write().reconcile_initial(&id, &fresh, &stale);
+            }
+        } else if !live.is_empty() {
+            let fresh = user_row_texts(&live, own.as_deref());
+            if !fresh.is_empty() {
+                pending_sends.write().reconcile_fresh(&id, &fresh);
+            }
         }
+        if !first && *history.peek() == snapshot {
+            return;
+        }
+        // Capture before replacing the rendered rows, not when the request
+        // starts. A long read can span both scrolling and live appends.
+        if first {
+            initial_loaded.set(true);
+            if let Some(anchor) = invalidated_anchor.write().take() {
+                is_at_bottom.set(false);
+                restore_anchor.set(Some(anchor));
+            } else if let Some(position) = saved.get(&id) {
+                is_at_bottom.set(position.at_bottom);
+                needs_scroll_restore.set(Some(position));
+            } else {
+                needs_scroll_bottom.set(true);
+            }
+        } else if *is_at_bottom.peek() && !older {
+            needs_scroll_bottom.set(true);
+        } else if let Some(anchor) = anchor::Anchor::capture(&format!("history-scroll-{id}")) {
+            restore_anchor.set(Some(anchor));
+        }
+        history.set(snapshot);
+    };
+    let selected = move || {
+        let id = current_agent();
+        if view_epoch() != history_stream.read().epoch(&id) {
+            return (String::new(), 0);
+        }
+        (id, navigation())
+    };
+    // Paint the warm snapshot before the repair lane drains any new events.
+    // The cache already includes buffered SSE rows: retain their freshness
+    // for legacy optimistic bubbles, but let the lane deduplicate by seq.
+    if opening
+        && repair.enabled()
+        && !*initial_loaded.peek()
+        && !agent_id.is_empty()
+        && !agent_id.starts_with("local-")
+    {
+        let cached = history_stream
+            .write()
+            .cache
+            .get(&agent_id, history_now_ms());
+        if let Some(snapshot) = cached.filter(|s| s.sync.is_some()) {
+            let pending = history_stream
+                .peek()
+                .buffers
+                .get(&agent_id)
+                .cloned()
+                .unwrap_or_default();
+            publish(Update::Live(pending, snapshot));
+        }
+    }
+    repair.bind(selected, history, publish, |_| vec![], |_, _| None);
+
+    use_effect(move || {
+        let Some(anchor) = restore_anchor() else {
+            return;
+        };
+        restore_anchor.set(None);
+        let id = current_agent.peek().clone();
+        let generation = *navigation.peek();
+        let epoch = *view_epoch.peek();
+        crate::helpers::dom::next_frame(move || {
+            if !history_request_current(
+                &id,
+                generation,
+                epoch,
+                current_agent,
+                navigation,
+                history_stream,
+            ) {
+                return;
+            }
+            let Some(el) = web_sys::window()
+                .and_then(|w| w.document())
+                .and_then(|d| d.get_element_by_id(&format!("history-scroll-{id}")))
+            else {
+                return;
+            };
+            if !anchor.restore(&el) {
+                el.set_scroll_top(el.scroll_height());
+                is_at_bottom.set(true);
+                toasts.write().push(
+                    crate::models::ToastKind::Info,
+                    "History changed. Showing latest.",
+                );
+            }
+        });
     });
 
     // Initial fetch (re-runs when current_agent changes)
@@ -227,10 +416,12 @@ pub fn HistoryView(agent_id: String) -> Element {
         let epoch = view_epoch();
         let generation = navigation();
         let online = connected();
+        let sync = repair.enabled();
         let requests = history_requests.clone();
         async move {
             // Local drafts have no server-side history yet; skip the fetch.
-            if id.is_empty()
+            if sync
+                || id.is_empty()
                 || id.starts_with("local-")
                 || *initial_loaded.peek()
                 || !online
@@ -247,6 +438,7 @@ pub fn HistoryView(agent_id: String) -> Element {
             }
             loading.set(true);
             let cached = history_stream.write().cache.get(&id, history_now_ms());
+            let cached = cached.filter(|snapshot| snapshot.sync.is_none());
             let cache_hit = cached.is_some();
             let result = if let Some(snapshot) = cached {
                 Ok(snapshot)
@@ -269,13 +461,19 @@ pub fn HistoryView(agent_id: String) -> Element {
                 current_agent,
                 navigation,
                 history_stream,
-            ) {
+            ) || repair.enabled()
+            {
                 return;
             }
             match result {
                 Ok(mut snapshot) => {
                     if !cache_hit {
-                        if let Some(retained) = history_stream.peek().cache.peek(&id) {
+                        if let Some(retained) = history_stream
+                            .peek()
+                            .cache
+                            .peek(&id)
+                            .filter(|s| s.sync.is_none())
+                        {
                             let mut retained = retained.clone();
                             retained.merge_live(snapshot.entries);
                             snapshot = retained;
@@ -400,7 +598,7 @@ pub fn HistoryView(agent_id: String) -> Element {
         // Drain branch: SSE buffer → entries. The seq-aware merge dedups on
         // per-row identity (not struct equality), so two identical messages
         // landing in the same epoch second both survive.
-        if initial_loaded() && history_stream.read().has_pending(&aid_effect) {
+        if !repair.enabled() && initial_loaded() && history_stream.read().has_pending(&aid_effect) {
             let pending = history_stream
                 .write()
                 .take_candidates(&aid_effect, &history.peek().entries);
@@ -421,10 +619,7 @@ pub fn HistoryView(agent_id: String) -> Element {
 
                     // Atomic swap: finalized entry replaces the streaming
                     // bubble; clearing `typewriter_anim_id` cancels the rAF loop.
-                    stream_target.set(None);
-                    stream_target_chars.set(0);
-                    stream_visible_len.set(0);
-                    typewriter_anim_id.set(None);
+                    clear_preview();
                     if is_at_bottom() {
                         needs_scroll_bottom.set(true);
                     }
@@ -432,11 +627,57 @@ pub fn HistoryView(agent_id: String) -> Element {
             }
         }
 
+        let live = agent_stream();
+        if repair.enabled() {
+            let fence = history_stream
+                .read()
+                .assistant_sequence
+                .get(&aid_effect)
+                .copied()
+                .unwrap_or_default();
+            let present = history.read().entries.iter().any(|entry| {
+                entry.seq == Some(fence) && entry.role.eq_ignore_ascii_case("assistant")
+            });
+            let action =
+                preview
+                    .write()
+                    .observe(live.as_ref().is_some_and(|(_, n)| *n > 0), fence, present);
+            match action {
+                preview::Transition::Hold => {}
+                preview::Transition::Retire => clear_preview(),
+                preview::Transition::Schedule(serial) => {
+                    let id = aid_effect.clone();
+                    let generation = *navigation.peek();
+                    let epoch = *view_epoch.peek();
+                    spawn(async move {
+                        gloo_timers::future::TimeoutFuture::new(3000).await;
+                        if history_request_current(
+                            &id,
+                            generation,
+                            epoch,
+                            current_agent,
+                            navigation,
+                            history_stream,
+                        ) && streaming
+                            .peek()
+                            .streams
+                            .get(&id)
+                            .is_none_or(String::is_empty)
+                            && preview.write().expire(serial)
+                        {
+                            clear_preview();
+                            repair.trigger();
+                        }
+                    });
+                }
+            }
+        }
+
         // Stream-shadow: global streaming text → local target; typewriter rAF
         // loop paces `stream_visible_len` toward it (snap mode jumps straight).
-        if let Some((t, new_total_chars)) = agent_stream() {
+        if let Some((t, new_total_chars)) = live {
             let prev_total_chars = *stream_target_chars.peek();
-            if new_total_chars != prev_total_chars {
+            if new_total_chars != prev_total_chars || stream_target.peek().as_ref() != Some(&t) {
                 stream_target.set(Some(t));
                 stream_target_chars.set(new_total_chars);
                 let enabled = ui.read().typewriter_enabled;
@@ -503,10 +744,17 @@ pub fn HistoryView(agent_id: String) -> Element {
             if scroll_top < 40
                 && initial_loaded()
                 && connected()
-                && !history.peek().all_loaded
                 && !loading()
                 && !aid2.starts_with("local-")
             {
+                let sync = repair.enabled();
+                if !can_page(sync, &history.peek()) {
+                    return;
+                }
+                if sync {
+                    repair.older();
+                    return;
+                }
                 let id = aid2.clone();
                 let sid = scroll_id_scroll.clone();
                 let requests = history_requests_page.clone();
@@ -543,7 +791,8 @@ pub fn HistoryView(agent_id: String) -> Element {
                         current_agent,
                         navigation,
                         history_stream,
-                    ) {
+                    ) || repair.enabled()
+                    {
                         return;
                     }
                     match result {
@@ -602,7 +851,7 @@ pub fn HistoryView(agent_id: String) -> Element {
     };
 
     let history_inputs = use_history_inputs(history, graph, current_user);
-    let display_items = use_memo(move || history_inputs.read().project());
+    let display_items = use_display_items(history_inputs, navigation);
     let integration_targets = use_memo(move || {
         if history
             .read()
@@ -654,8 +903,6 @@ pub fn HistoryView(agent_id: String) -> Element {
 
     // Merges consecutive ToolCall + ToolResponse pairs into display items.
     let display_items = display_items.read();
-    // Navigation resets initial_loaded synchronously, before the projection
-    // memo refreshes. Never mount the last agent's rows under the new id.
     let display_items = if initial_loaded() {
         display_items.as_slice()
     } else {
@@ -667,7 +914,11 @@ pub fn HistoryView(agent_id: String) -> Element {
 
     // Always-render + display:none toggle: conditional insert/remove during
     // the data-arrival cascade triggers HierarchyRequestError crashes.
-    let initial_loading_display = if loading() && !initial_loaded() {
+    let sync = repair.enabled();
+    let error = repair_error();
+    let waiting = sync && !initial_loaded() && error.is_none() && !agent_id.starts_with("local-");
+    let show_older = sync && initial_loaded() && can_page(sync, &history.read());
+    let initial_loading_display = if waiting || (loading() && !initial_loaded()) {
         ""
     } else {
         "display: none;"
@@ -677,7 +928,12 @@ pub fn HistoryView(agent_id: String) -> Element {
     } else {
         "display: none;"
     };
-    let empty_display = if history.read().entries.is_empty() && !loading() {
+    let empty_display = if history.read().entries.is_empty()
+        && !loading()
+        && !waiting
+        && error.is_none()
+        && !show_older
+    {
         ""
     } else {
         "display: none;"
@@ -696,6 +952,9 @@ pub fn HistoryView(agent_id: String) -> Element {
         }
     };
 
+    if error == Some(HistorySyncError::Denied) {
+        return rsx! { button { class: "text-xs text-amber py-1", onclick: move |_| repair.retry(), "History unavailable · Retry" } };
+    }
     rsx! {
         div {
             class: "relative h-full",
@@ -708,6 +967,10 @@ pub fn HistoryView(agent_id: String) -> Element {
             p { class: "text-xs text-gray-500 text-center py-4", style: "{initial_loading_display}", "Loading history..." }
             p { class: "text-xs text-gray-500 text-center py-1", style: "{more_loading_display}", "Loading older messages..." }
             p { class: "text-xs text-gray-500 text-center py-4", style: "{empty_display}", "No history" }
+
+            if show_older {
+                button { class: "text-xs text-gray-400 py-1", onclick: move |_| repair.older(), "Load older messages" }
+            }
 
             for (item_key, item) in display_items.iter() {
                 HistoryItemRow {
@@ -786,6 +1049,10 @@ pub fn HistoryView(agent_id: String) -> Element {
             }
         }
 
+        if error.is_some() {
+            button { class: "absolute top-2 left-1/2 -translate-x-1/2 text-xs text-amber bg-gray-800 rounded-full px-3 py-1 z-10", onclick: move |_| repair.retry(), "History unavailable · Retry" }
+        }
+
         // Visible only when the user has scrolled up past the at-bottom threshold.
         if show_jump {
             button {
@@ -831,13 +1098,47 @@ fn current_scroll_position(id: &str) -> Option<HistoryScrollPosition> {
     })
 }
 
+// A projected page may contain no visible rows. Only the raw cursor
+// authorizes paging in sync mode, including during an unverified cold open.
+fn can_page(sync: bool, snapshot: &HistorySnapshot) -> bool {
+    if sync {
+        snapshot.older_cursor().is_some()
+    } else {
+        !snapshot.all_loaded
+    }
+}
+
 fn is_near_bottom(scroll_top: i32, client_height: i32, scroll_height: i32) -> bool {
     scroll_top + client_height >= scroll_height - 30
 }
 
 #[cfg(test)]
 mod scroll_tests {
-    use super::is_near_bottom;
+    use super::{can_page, is_near_bottom};
+
+    #[test]
+    fn raw_cursor_allows_paging_through_empty_projections_but_not_an_unverified_tail() {
+        use crate::models::{HistoryCheckpoint, HistoryMode, HistorySnapshot, HistorySyncResponse};
+        let mut snapshot = HistorySnapshot::default();
+        assert!(!can_page(true, &snapshot));
+        let mut page = HistorySyncResponse {
+            mode: HistoryMode::Replace,
+            checkpoint: HistoryCheckpoint {
+                boot: "boot".into(),
+                seq: 495,
+            },
+            rows: vec![],
+            older_cursor: Some(412),
+            receipts: Default::default(),
+        };
+        snapshot.commit(&page, 0);
+        assert!(can_page(true, &snapshot));
+        page.mode = HistoryMode::Older;
+        page.older_cursor = None;
+        snapshot.commit(&page, 0);
+        assert!(!can_page(true, &snapshot));
+        assert!(!can_page(false, &HistorySnapshot::from_page(vec![], 50)));
+    }
 
     #[test]
     fn bottom_follow_threshold_distinguishes_history_from_latest() {
@@ -850,6 +1151,22 @@ mod scroll_tests {
 #[cfg(test)]
 mod request_freshness_tests {
     use super::*;
+
+    #[test]
+    fn reconnect_keeps_only_synced_history_without_a_rewrite() {
+        let previous = HistoryEpoch {
+            session: 3,
+            revision: 1,
+        };
+        let mut next = previous;
+        next.session += 1;
+        let mut snapshot = HistorySnapshot::default();
+        assert!(!reconnect(previous, next, &snapshot));
+        snapshot.sync = Some(Default::default());
+        assert!(reconnect(previous, next, &snapshot));
+        next.revision += 1;
+        assert!(!reconnect(previous, next, &snapshot));
+    }
 
     #[test]
     fn replies_cannot_cross_navigation_rewrite_session_or_dropped_view() {
@@ -945,6 +1262,33 @@ mod projection_tests {
         let _ = items();
         let _ = visible();
         rsx! {}
+    }
+
+    #[test]
+    fn warm_selection_projects_new_rows_in_the_navigation_render() {
+        fn selection() -> Element {
+            let mut history = use_signal(HistorySnapshot::default);
+            let mut generation = use_signal(|| 0);
+            let graph = use_signal(GraphState::default);
+            let user = use_signal(CurrentUserState::default);
+            let inputs = use_history_inputs(history, graph, user);
+            let rows = use_display_items(inputs, generation);
+            for seq in [1, 2, 1] {
+                history.set(HistorySnapshot::from_page(
+                    vec![serde_json::from_value(serde_json::json!({
+                        "seq":seq,"role":"Assistant","created_at":1.0,"content":"same"
+                    }))
+                    .unwrap()],
+                    50,
+                ));
+                generation += 1;
+                assert!(
+                    matches!(&rows.read()[..], [(_, items::DisplayItem::AssistantMsg(row))] if row.seq == Some(seq))
+                );
+            }
+            rsx! {}
+        }
+        VirtualDom::new(selection).rebuild_in_place();
     }
 
     #[test]

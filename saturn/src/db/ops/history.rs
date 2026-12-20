@@ -630,73 +630,101 @@ pub async fn get_history_entries_before(
     order: HistoryOrder,
     before_seq: Option<i64>,
 ) -> Result<Vec<serde_json::Value>, sqlx::Error> {
+    let rows = raw_page(
+        &mut *pool.acquire().await?,
+        agent_id,
+        limit,
+        offset,
+        order,
+        before_seq.map(Bound::Before),
+    )
+    .await?;
+    Ok(rows.into_iter().filter_map(RawRow::project).collect())
+}
+
+mod sync;
+pub(crate) use sync::*;
+
+#[derive(sqlx::FromRow)]
+struct RawRow {
+    message_json: String,
+    created_at: i64,
+    from_label: Option<String>,
+    seq: i64,
+    message_id: Option<String>,
+    msg_type: Option<String>,
+    origin: Option<String>,
+}
+
+enum Bound {
+    Before(i64),
+    After(i64),
+}
+
+async fn raw_page(
+    conn: &mut SqliteConnection,
+    agent_id: &str,
+    limit: i64,
+    offset: i64,
+    order: HistoryOrder,
+    bound: Option<Bound>,
+) -> Result<Vec<RawRow>, sqlx::Error> {
     let direction = match order {
         HistoryOrder::Asc => "ASC",
         HistoryOrder::Desc => "DESC",
     };
-    let bound = if before_seq.is_some() {
-        " AND h.seq < ?"
-    } else {
-        ""
+    let (predicate, cursor) = match bound {
+        Some(Bound::Before(seq)) => (" AND h.seq < ?", Some(seq)),
+        Some(Bound::After(seq)) => (" AND h.seq > ?", Some(seq)),
+        None => ("", None),
     };
     let query = format!(
         "SELECT h.message_json, h.created_at, h.from_label, h.seq, h.message_id, m.msg_type, h.origin
          FROM agent_history h LEFT JOIN messages m ON m.id = h.message_id
-         WHERE h.agent_id = ?{bound} ORDER BY h.seq {direction} LIMIT ? OFFSET ?"
+         WHERE h.agent_id = ?{predicate} ORDER BY h.seq {direction} LIMIT ? OFFSET ?"
     );
-    let mut query = sqlx::query_as::<
-        _,
-        (
-            String,
-            i64,
-            Option<String>,
-            i64,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-        ),
-    >(&query)
-    .bind(agent_id);
-    if let Some(seq) = before_seq {
+    let mut query = sqlx::query_as(&query).bind(agent_id);
+    if let Some(seq) = cursor {
         query = query.bind(seq);
     }
-    let rows = query.bind(limit).bind(offset).fetch_all(pool).await?;
+    query.bind(limit).bind(offset).fetch_all(conn).await
+}
 
-    Ok(rows
-        .into_iter()
-        .filter_map(
-            |(json, created_at, from_label, rowid, message_id, msg_type, origin)| {
-                let mut val: serde_json::Value = serde_json::from_str(&json)
-                .map_err(|e| {
-                    warn!(agent_id = %agent_id, error = %e, "Corrupted history entry, skipping");
-                    e
-                })
-                .ok()?;
-                let row = AppendedHistoryRow {
-                    seq: rowid,
-                    created_at,
-                    origin: HistoryOrigin::persisted(
-                        origin.as_deref(),
-                        from_label.as_deref(),
-                        message_id.as_deref(),
-                        &val,
-                    ),
-                    integration_ids: if from_label.as_deref() == Some("self")
-                        && message_id.is_none()
-                    {
-                        crate::history_projection::integration_ids(&val)
-                    } else {
-                        Vec::new()
-                    },
-                    message_id,
-                    msg_type,
-                    task_labels: crate::tools::task_metadata::preserved_labels(&val),
-                };
-                crate::history_projection::stamp(&mut val, from_label.as_deref(), &row);
-                Some(val)
+impl RawRow {
+    fn project(self) -> Option<serde_json::Value> {
+        let Self {
+            message_json,
+            created_at,
+            from_label,
+            seq,
+            message_id,
+            msg_type,
+            origin,
+        } = self;
+        let mut val: serde_json::Value = serde_json::from_str(&message_json)
+            .map_err(|_| warn!("Corrupted history entry, skipping"))
+            .ok()?;
+        let row = AppendedHistoryRow {
+            seq,
+            created_at,
+            origin: HistoryOrigin::persisted(
+                origin.as_deref(),
+                from_label.as_deref(),
+                message_id.as_deref(),
+                &val,
+            ),
+            integration_ids: if from_label.as_deref() == Some("self") && message_id.is_none() {
+                crate::history_projection::integration_ids(&val)
+            } else {
+                Vec::new()
             },
-        )
-        .collect())
+            message_id,
+            msg_type,
+            task_labels: crate::tools::task_metadata::preserved_labels(&val),
+        };
+        crate::history_projection::stamp(&mut val, from_label.as_deref(), &row);
+        Some(val)
+    }
 }
 
 /// Retarget live fork snapshots after their parent's history rows moved.

@@ -73,7 +73,9 @@ only through login. A normalized name collision with a user or active agent inst
 
 ### GET /me
 
-Returns the currently authenticated user.
+Returns the currently authenticated user. `Saturn-History-Sync: 1` advertises
+history sync for this canvas/session. Fall back to GET history only when a
+successful `/me` lacks the capability, never on authorization failure.
 
 **Response:** `User` (200) — includes the `timezone` field (null if unset).
 
@@ -1507,6 +1509,45 @@ Open agent→agent callbacks across the canvas for the Work Map. Callbacks are a
 ---
 
 ## History
+
+### POST /agents/{id}/history/sync
+
+Read one consistent history window and selected send receipts. Send the `/me`
+user ID in `Saturn-History-Viewer` to reject a changed viewer (403); this
+optional check does not replace authentication or same-origin checks.
+
+```json
+{"checkpoint":null,"limit":50,"receipt_ids":["message-id"],"before_seq":null}
+```
+
+All fields optional. `limit` is 10–50 (default 50); up to 32 distinct receipt
+IDs of 1–128 bytes. Cursors and checkpoint sequences are nonnegative decimal
+i64 strings. Scope checkpoints to the canvas, session and agent.
+
+**Response:** 200, `Cache-Control: no-store`
+
+```json
+{"mode":"same","checkpoint":{"boot":"runtime-nonce","seq":"123"},"rows":[],"older_cursor":null,"receipts":{"message-id":"pending"}}
+```
+
+- `replace`: latest page on first read, runtime change, lost nonzero anchor or
+  tail gap exceeding `limit`. Replace even if empty. `0` denotes an empty history.
+- `same` / `append`: no changes / all new rows. Keep the prior older cursor.
+- `older`: supply a positive exclusive `before_seq` ≤ checkpoint seq. Read the
+  preceding page and retain the submitted checkpoint even if the tail grew.
+  An invalidated checkpoint still gives `replace`.
+- Except for `older`, checkpoint is the current raw head. Rows use GET format
+  (numeric i64 `seq`, oldest first). Invalid stored rows count toward the page
+  but are skipped. On `replace`/`older`, use `older_cursor` for the next page,
+  even when no rows decoded; null means no more.
+- Receipts cover only the viewer’s sends to this agent. Linked history anywhere
+  gives `recorded`; otherwise `processed` or `pending` per inbox. Missing,
+  pruned and foreign IDs all return `unknown`.
+
+**Errors:** 400 invalid request, 401/403 access denied, 404 unknown agent,
+500 database or projection error. Never advance on failure.
+
+---
 
 ### GET /agents/{id}/history
 

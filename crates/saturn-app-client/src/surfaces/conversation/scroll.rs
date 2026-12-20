@@ -155,6 +155,23 @@ impl ScrollController {
         }
     }
 
+    pub fn lost_anchor(&self, id: &str, entries: &[super::TranscriptEntry]) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.memory
+                .borrow()
+                .positions
+                .get(id)
+                .and_then(|p| p.anchor.as_ref())
+                .is_some_and(|anchor| !entries.iter().any(|row| row.id() == anchor.entry_id))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = (id, entries);
+            false
+        }
+    }
+
     pub fn jump(&self, id: &str) {
         #[cfg(target_arch = "wasm32")]
         if let Some(element) = element(id) {

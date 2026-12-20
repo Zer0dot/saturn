@@ -73,11 +73,13 @@ impl Handoff {
         }
         None
     }
-    pub fn expire(&mut self, serial: u64) {
+    pub fn expire(&mut self, serial: u64) -> bool {
         if self.serial == serial && self.ended {
             self.text.clear();
             self.reasoning = None;
+            return true;
         }
+        false
     }
 }
 #[cfg(test)]

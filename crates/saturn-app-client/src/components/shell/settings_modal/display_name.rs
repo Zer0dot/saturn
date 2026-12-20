@@ -69,7 +69,7 @@ pub fn DisplayNameSection() -> Element {
                         us.users.insert(user_id, user.clone());
                     }
                     if let Ok(mut cu) = current_user.try_write() {
-                        cu.user = Some(user);
+                        cu.apply_rename(user);
                     }
                     toasts
                         .write()

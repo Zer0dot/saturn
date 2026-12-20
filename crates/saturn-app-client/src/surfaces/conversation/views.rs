@@ -73,6 +73,10 @@ pub fn Conversation(
     let effect_asks = ask_loader.clone();
     let effect_older = older.clone();
     let effect_scroll = scroll.clone();
+    let mut changed = use_signal(|| None::<(String, u64)>);
+    let lost_anchor = matches!(display.history, HistoryState::Ready { .. })
+        && matches!(display.scroll, ScrollState::Reading { .. })
+        && scroll.lost_anchor(&display.id, &display.entries);
     use_effect(use_reactive(
         (
             &display.id,
@@ -81,14 +85,33 @@ pub fn Conversation(
             &matches!(display.scroll, ScrollState::Following),
             &older_asks,
             &older_failed,
+            &lost_anchor,
         ),
-        move |(id, history, older_cursor, following, older_asks, older_failed)| {
+        move |(id, history, older_cursor, following, older_asks, older_failed, lost_anchor)| {
             if !matches!(history, HistoryState::Ready { .. }) {
                 effect_scroll.suspend();
                 return;
             }
             effect_scroll.observe(&id, on_intent);
-            if let Some(following) = effect_scroll.apply(&id, following) {
+            if lost_anchor {
+                effect_scroll.jump(&id);
+                on_intent.call(ConversationIntent::ReadingPositionChanged {
+                    conversation_id: id.clone(),
+                    following: true,
+                });
+                let generation = changed.peek().as_ref().map_or(1, |(_, serial)| serial + 1);
+                changed.set(Some((id.clone(), generation)));
+                spawn(async move {
+                    gloo_timers::future::TimeoutFuture::new(3000).await;
+                    if changed
+                        .peek()
+                        .as_ref()
+                        .is_some_and(|(_, serial)| *serial == generation)
+                    {
+                        changed.set(None);
+                    }
+                });
+            } else if let Some(following) = effect_scroll.apply(&id, following) {
                 on_intent.call(ConversationIntent::ReadingPositionChanged {
                     conversation_id: id.clone(),
                     following,
@@ -170,6 +193,9 @@ pub fn Conversation(
     rsx! {
         Styles {}
         section { class: if fill_parent { "ui-conversation cv-fill-parent" } else { "ui-conversation" }, "data-conversation-id": display.id.clone(), "data-conversation-focus-scope": focus_scope_key, aria_label: format!("Conversation with {}", display.agent_name),
+            if changed.read().as_ref().is_some_and(|(id,_)| *id == display.id) {
+                div { class: "cv-connection", role: "status", "History changed. Showing latest messages." }
+            }
             if display.reconnecting {
                 div { class: "cv-connection", role: "status", "Reconnecting…" }
             }
@@ -280,10 +306,16 @@ pub fn Conversation(
                         div { class: "cv-queue-item", key: "{queued.message.id}", id: format!("{queue_id}-{}", queued.message.id),
                             "data-queue-id": queued.message.id.clone(), tabindex: "-1", role: "group",
                             aria_label: format!("Queued message from {}", queued.message.sender_name),
-                            if queued.state == QueueState::Claimed {
-                                p { class: "cv-muted", role: "status", "Processing" }
+                            if let Some(status) = queued.state.status() {
+                                p { class: "cv-muted", role: "status", "{status}" }
                                 HumanMessageView { message: HumanMessage { can_edit: false, edit: None, ..queued.message.clone() },
                                     viewer_id: display.viewer_id.clone(), mode: EditMode::Queued, on_intent }
+                                if queued.state == QueueState::Unconfirmed {
+                                    ActionButton { label: "Dismiss", onclick: {
+                                        let id = queued.message.id.clone();
+                                        move |_| on_intent.call(ConversationIntent::DismissFailedSend(id.clone()))
+                                    } }
+                                }
                             } else {
                                 HumanMessageView { message: queued.message.clone(), viewer_id: display.viewer_id.clone(), mode: EditMode::Queued, on_intent }
                                 if (queued.message.sender_id == display.viewer_id || queued.can_delete) && queued.message.edit.is_none() {
@@ -303,7 +335,7 @@ pub fn Conversation(
                             }
                         }
                     }
-                    if can_clear_queue && display.queue.len() > 1 {
+                    if can_clear_queue && display.queue.iter().filter(|row| row.state == QueueState::Queued).count() > 1 {
                         div { class: "cv-actions",
                             ActionButton { label: "Clear all", onclick: move |_| on_intent.call(ConversationIntent::ClearQueue) }
                         }

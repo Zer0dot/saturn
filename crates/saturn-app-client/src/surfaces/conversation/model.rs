@@ -201,6 +201,23 @@ pub struct QueuedMessage {
 pub enum QueueState {
     Queued,
     Claimed,
+    Pending,
+    Checking,
+    Unconfirmed,
+}
+
+impl QueueState {
+    pub fn status(self) -> Option<&'static str> {
+        match self {
+            Self::Queued => None,
+            Self::Claimed => Some("Processing"),
+            Self::Pending => Some("Pending"),
+            Self::Checking => Some("Checking history…"),
+            Self::Unconfirmed => {
+                Some("Delivery not confirmed. Check the conversation before retrying.")
+            }
+        }
+    }
 }
 
 #[derive(Clone, PartialEq)]

@@ -25,7 +25,7 @@ impl Accepted {
     ) {
         let message = receipt.message;
         if receipt.to_agent != agent
-            || message.id.is_empty()
+            || !valid_id(&message.id)
             || !owned(&message, user)
             || message.callback_id.as_deref() != callback
             || !match callback {
@@ -76,6 +76,10 @@ impl Accepted {
     }
 }
 
+pub(super) fn valid_id(id: &str) -> bool {
+    (1..=128).contains(&id.len())
+}
+
 pub(super) fn owned(message: &InboxMessage, viewer: &str) -> bool {
     !viewer.is_empty()
         && message
@@ -85,7 +89,11 @@ pub(super) fn owned(message: &InboxMessage, viewer: &str) -> bool {
 }
 
 pub(super) fn own_message(message: &InboxMessage, viewer: &str) -> TranscriptEntry {
-    TranscriptEntry::Human(HumanMessage {
+    TranscriptEntry::Human(human(message, viewer))
+}
+
+pub(super) fn human(message: &InboxMessage, viewer: &str) -> HumanMessage {
+    HumanMessage {
         id: message.id.clone(),
         sender_id: viewer.to_owned(),
         sender_name: "You".into(),
@@ -97,7 +105,7 @@ pub(super) fn own_message(message: &InboxMessage, viewer: &str) -> TranscriptEnt
             .collect(),
         edit: None,
         can_edit: false,
-    })
+    }
 }
 
 #[cfg(test)]

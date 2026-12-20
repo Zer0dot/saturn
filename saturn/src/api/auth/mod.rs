@@ -214,8 +214,8 @@ async fn set_my_timezone(
     }
 }
 
-async fn me(CurrentUser(user): CurrentUser) -> Json<User> {
-    Json(user)
+async fn me(CurrentUser(user): CurrentUser) -> impl IntoResponse {
+    ([("saturn-history-sync", "1")], Json(user))
 }
 
 async fn list_users_handler(State(state): State<AppState>) -> Response {

@@ -97,6 +97,7 @@ async fn fetch_history(request: HistoryRequest) -> HistoryResponse {
         before_seq,
         ..
     } = request;
+    let agent_id = saturn_app_client::canvas::encode_path_segment(&agent_id);
     let page = before_seq.map_or_else(
         || format!("offset={offset}"),
         |seq| format!("before_seq={seq}"),

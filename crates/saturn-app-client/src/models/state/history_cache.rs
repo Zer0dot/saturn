@@ -73,7 +73,10 @@ impl HistoryCache {
             return;
         }
         let mut snapshot = snapshot.clone();
-        if let Some(retained) = self.peek(agent_id) {
+        if let Some(retained) = self
+            .peek(agent_id)
+            .filter(|held| held.sync.is_none() && snapshot.sync.is_none())
+        {
             let missing = drain_candidates(Vec::new(), &retained.entries, &snapshot.entries);
             let fresh = merge_history_entries(&mut snapshot.entries, missing);
             snapshot.offset = snapshot
@@ -108,7 +111,7 @@ impl HistoryCache {
         self.retained.push(slot);
     }
 
-    pub fn append(&mut self, agent_id: &str, entry: &HistoryEntry, now: u64) {
+    pub fn append(&mut self, agent_id: &str, entry: &HistoryEntry, serial: u64, now: u64) {
         self.expire(now);
         let Some(index) = self
             .retained
@@ -123,6 +126,17 @@ impl HistoryCache {
         };
         let slot = &mut self.retained[index];
         let snapshot = &mut slot.snapshot;
+        if snapshot.sync.is_some() {
+            snapshot.provisional(entry, serial);
+            slot.weight = snapshot_weight(slot);
+            if slot.snapshot.entries.len() > MAX_ROWS || slot.weight > MAX_WEIGHT {
+                self.retained.remove(index);
+            }
+            while self.weight() > MAX_WEIGHT && !self.retained.is_empty() {
+                self.retained.remove(0);
+            }
+            return;
+        }
         let entries = &mut snapshot.entries;
         let Err(pos) = entries.binary_search_by_key(&Some(seq), |row| row.seq) else {
             return;
@@ -170,12 +184,14 @@ fn snapshot_weight(slot: &RetainedHistory) -> usize {
 
 fn retained_weight(agent_capacity: usize, snapshot: &HistorySnapshot) -> usize {
     snapshot.entries.iter().fold(
-        agent_capacity.saturating_add(
-            snapshot
-                .entries
-                .capacity()
-                .saturating_mul(size_of::<HistoryEntry>()),
-        ),
+        agent_capacity
+            .saturating_add(snapshot.sync_weight())
+            .saturating_add(
+                snapshot
+                    .entries
+                    .capacity()
+                    .saturating_mul(size_of::<HistoryEntry>()),
+            ),
         |total, entry| total.saturating_add(entry_weight(entry)),
     )
 }
@@ -255,6 +271,7 @@ mod tests {
             entries: vec![row(10), row(20)],
             all_loaded: false,
             offset: 2,
+            ..Default::default()
         }
     }
 
@@ -262,9 +279,9 @@ mod tests {
     fn revisit_keeps_range_cursor_and_live_rows_without_duplicates() {
         let mut cache = HistoryCache::default();
         cache.admit("a", &snapshot(), 0);
-        cache.append("a", &row(30), 1);
-        cache.append("a", &row(30), 2);
-        cache.append("a", &row(5), 3);
+        cache.append("a", &row(30), 1, 1);
+        cache.append("a", &row(30), 1, 2);
+        cache.append("a", &row(5), 1, 3);
         let hit = cache.get("a", 4).unwrap();
         assert_eq!(
             hit.entries
@@ -286,11 +303,11 @@ mod tests {
             cache.admit(&i.to_string(), &snapshot(), 0);
         }
         cache.get("0", 1).unwrap();
-        cache.append("1", &row(30), 2);
+        cache.append("1", &row(30), 1, 2);
         cache.admit("new", &snapshot(), 3);
         assert!(cache.peek("1").is_none());
         assert!(cache.peek("0").is_some());
-        cache.append("0", &row(40), IDLE_MS);
+        cache.append("0", &row(40), 1, IDLE_MS);
         assert!(cache.get("0", IDLE_MS + 1).is_none());
     }
 
@@ -319,7 +336,7 @@ mod tests {
         assert!(cache.peek("a").is_none());
         cache.admit("a", &snapshot(), 1);
         oversized.entries[0].seq = Some(30);
-        cache.append("a", &oversized.entries[0], 2);
+        cache.append("a", &oversized.entries[0], 1, 2);
         assert!(cache.peek("a").is_none());
     }
 
@@ -337,7 +354,7 @@ mod tests {
                 entry.content = Value::Array(vec![Value::String(format!("tool result {seq}"))]);
                 entry.integration_ids = vec!["integration".into()];
                 entry.message_id = Some(seq.to_string());
-                cache.append("a", &entry, 1);
+                cache.append("a", &entry, 1, 1);
                 view.merge_live(vec![entry]);
                 let held = cache.peek("a").unwrap();
                 assert_eq!(held, &view);
@@ -356,7 +373,7 @@ mod tests {
         cache.admit("a", &view, 0);
         for seq in 21..=1_100 {
             let entry = row(seq);
-            cache.append("a", &entry, 1);
+            cache.append("a", &entry, 1, 1);
             view.merge_live(vec![entry]);
         }
         assert!(cache.peek("a").is_none());
@@ -406,6 +423,7 @@ mod origin_retention_tests {
             entries: vec![row.clone()],
             all_loaded: true,
             offset: 1,
+            ..Default::default()
         };
         assert!(snapshot.merge_live(vec![row.clone()]).is_empty());
         let mut cache = HistoryCache::default();

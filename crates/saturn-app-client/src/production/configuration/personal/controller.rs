@@ -234,7 +234,7 @@ impl Controller {
                         .write()
                         .users
                         .insert(user.id.clone(), user.clone());
-                    self.user.write().user = Some(user);
+                    self.user.write().apply_rename(user);
                     self.finish(NAME, Ok(()));
                 }
                 Err(error) => self.finish(NAME, Err(rename_error(error))),

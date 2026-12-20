@@ -1298,3 +1298,66 @@ async fn integration_embed_refs_are_canonical_and_survive_history_reload() {
     assert_eq!(current.as_array().unwrap().len(), 1);
     assert_eq!(current[0]["id"], extra.id);
 }
+
+#[tokio::test]
+async fn history_sync_distinguishes_interrupted_consumption_from_delivery() {
+    use crate::common::*;
+    let (app, state) = test_app_with_config_and_state(test_config()).await;
+    let cookie = make_test_cookie(&app, "sender").await.unwrap();
+    let agent = create_test_agent(&state.pool, "recipient", None).await;
+    let uri = format!("/api/v1/agents/{}", agent.id);
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ToolScript {
+            rounds: 0,
+            parallel: 0,
+            requests: Default::default(),
+            labels: false,
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+    let ctx = executor(&state, format!("{}/", server.uri()));
+    sqlx::raw_sql("CREATE TABLE at_processing (message TEXT, linked INTEGER);
+      CREATE TRIGGER observe_processing AFTER UPDATE OF processed ON messages WHEN NEW.processed = 1
+      BEGIN INSERT INTO at_processing VALUES (NEW.id, EXISTS(SELECT 1 FROM agent_history WHERE agent_id = NEW.to_agent AND message_id = NEW.id)); END;").execute(&state.pool).await.unwrap();
+    for interrupted in [true, false] {
+        let res = app
+            .clone()
+            .oneshot(json_req(
+                Method::POST,
+                &format!("{uri}/inbox"),
+                &cookie,
+                &json!({"payload":"identical"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED);
+        let message = body_json(res).await["id"].as_str().unwrap().to_owned();
+        let (_tx, rx) = tokio::sync::watch::channel(
+            interrupted.then_some(saturn::interrupt::InterruptCause::OperatorStop),
+        );
+        ctx.execute(agent.clone(), rx).await.unwrap();
+        let linked: bool = sqlx::query_scalar("SELECT linked FROM at_processing WHERE message=?")
+            .bind(&message)
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        assert_eq!(linked, !interrupted);
+        let res = app
+            .clone()
+            .oneshot(json_req(
+                Method::POST,
+                &format!("{uri}/history/sync"),
+                &cookie,
+                &json!({"receipt_ids":[message]}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            body_json(res).await["receipts"][&message],
+            if interrupted { "processed" } else { "recorded" }
+        );
+    }
+}

@@ -12,6 +12,8 @@ pub(super) struct Echoes(BTreeMap<u64, Echo>);
 pub(super) enum Evidence {
     Inbox(InboxMessage),
     History,
+    Delivered,
+    ProcessedOnly,
     Removed,
 }
 
@@ -74,7 +76,7 @@ impl Echoes {
 
     pub fn bind(&mut self, serial: u64, reserved: String) -> bool {
         self.0.get_mut(&serial).is_some_and(|echo| {
-            if echo.reserved.is_some() || echo.finished {
+            if echo.reserved.is_some() || echo.finished || !super::accepted::valid_id(&reserved) {
                 return false;
             }
             echo.reserved = Some(reserved);
@@ -146,12 +148,23 @@ impl Echoes {
     }
 
     pub fn dismiss(&mut self, agent: &str, id: &str) {
-        self.0
-            .retain(|_, echo| !(echo.agent == agent && echo.unconfirmed && echo.message.id == id));
+        self.0.retain(|_, echo| {
+            !(echo.agent == agent
+                && echo.unconfirmed
+                && (echo.message.id == id || echo.reserved() == Some(id)))
+        });
     }
 }
 
 impl Echo {
+    pub fn finished(&self) -> bool {
+        self.finished
+    }
+
+    pub fn message(&self) -> &HumanMessage {
+        &self.message
+    }
+
     pub fn confirmed(&self) -> bool {
         self.confirmed
     }
@@ -161,13 +174,19 @@ impl Echo {
     }
 
     fn is_terminal(&self) -> bool {
-        matches!(self.evidence, Some(Evidence::Removed | Evidence::History))
+        matches!(
+            self.evidence,
+            Some(Evidence::Removed | Evidence::History | Evidence::ProcessedOnly)
+        )
     }
 
     pub fn needs_observation(&self, evidence: &Evidence) -> bool {
         match self.evidence.as_ref() {
             Some(Evidence::Removed) => false,
-            Some(Evidence::History) => matches!(evidence, Evidence::Removed),
+            Some(Evidence::History | Evidence::ProcessedOnly) => {
+                matches!(evidence, Evidence::Removed)
+            }
+            Some(Evidence::Inbox(_)) if *evidence == Evidence::Delivered => false,
             current => current != Some(evidence),
         }
     }
@@ -185,27 +204,16 @@ impl Echo {
                 row.msg_type == MessageType::CallbackResponse
                     && row.callback_id.as_ref().is_none_or(|id| id == callback)
             } else {
-                row.msg_type == MessageType::Standard && row.urgency.is_priority()
+                row.msg_type == MessageType::Standard
+                    && row.callback_id.is_none()
+                    && row.urgency.is_priority()
             }
     }
 
     pub fn history_matches(&self, row: &HistoryEntry) -> bool {
-        row.message_id.as_deref() == self.reserved()
-            && self.reserved.is_some()
-            && row.origin == Some(HistoryOrigin::User)
-            && row.role.eq_ignore_ascii_case("user")
-            && row.msg_type
-                == Some(if self.callback.is_some() {
-                    HistorySourceType::CallbackResponse
-                } else {
-                    HistorySourceType::Standard
-                })
-            && row
-                .from
-                .as_deref()
-                .and_then(|from| from.strip_prefix("user:"))
-                .and_then(|identity| identity.split(':').next())
-                == Some(&self.message.sender_id)
+        self.reserved().is_some_and(|id| {
+            history_matches(row, id, &self.message.sender_id, self.callback.is_some())
+        })
     }
 
     pub fn entry(&self, evidence: Option<&Evidence>) -> Option<TranscriptEntry> {
@@ -213,16 +221,30 @@ impl Echo {
             .filter(|next| self.needs_observation(next))
             .or(self.evidence.as_ref())
         {
-            Some(Evidence::History | Evidence::Removed) => None,
+            Some(Evidence::History | Evidence::ProcessedOnly | Evidence::Removed) => None,
             Some(Evidence::Inbox(row)) => {
                 Some(super::accepted::own_message(row, &self.message.sender_id))
             }
-            None => Some(TranscriptEntry::LocalHuman {
+            None | Some(Evidence::Delivered) => Some(TranscriptEntry::LocalHuman {
                 message: self.message.clone(),
                 unconfirmed: self.unconfirmed,
             }),
         }
     }
+}
+
+pub(super) fn history_matches(row: &HistoryEntry, id: &str, user: &str, callback: bool) -> bool {
+    row.message_id.as_deref() == Some(id)
+        && row.origin == Some(HistoryOrigin::User)
+        && row.role.eq_ignore_ascii_case("user")
+        && row.msg_type
+            == Some(if callback {
+                HistorySourceType::CallbackResponse
+            } else {
+                HistorySourceType::Standard
+            })
+        && row.from.as_deref() != Some("user")
+        && super::projection::own_sender(row.from.as_deref(), Some(user))
 }
 
 #[cfg(test)]

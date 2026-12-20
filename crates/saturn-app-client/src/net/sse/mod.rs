@@ -215,8 +215,36 @@ const EVENT_NAMES: &[&str] = &[
     "skill.detached",
 ];
 
+fn disconnect(mut ctx: SseSignals) {
+    ctx.conn.write().sse_connected = false;
+    ctx.history_stream.write().set_connected(false);
+    ctx.streaming.set(StreamingState::default());
+}
+
+pub fn change_viewer(mut ctx: SseSignals, viewer: Option<&str>) {
+    {
+        let mut conn = ctx.conn.write();
+        if let Some(source) = conn.source.take() {
+            source.set_onerror(None);
+            source.set_onopen(None);
+            source.close();
+        }
+        *conn = ConnectionState {
+            generation: conn.generation + 1,
+            ..Default::default()
+        };
+    }
+    disconnect(ctx);
+    ctx.history_stream.write().sync_user(viewer);
+    ctx.inbox_stream.set(InboxStreamState::default());
+    ctx.files.set(FilesState::default());
+    if viewer.is_some() {
+        connect_sse(ctx);
+    }
+}
+
 /// Connect to the SSE event stream and dispatch events to state signals.
-pub fn connect_sse(ctx: SseSignals) {
+fn connect_sse(ctx: SseSignals) {
     let mut history_stream = ctx.history_stream;
     let mut conn = ctx.conn;
     let url = format!("{BASE_URL}/events");
@@ -225,13 +253,14 @@ pub fn connect_sse(ctx: SseSignals) {
     let es = match web_sys::EventSource::new_with_event_source_init_dict(&url, &init) {
         Ok(es) => es,
         Err(_) => {
-            conn.write().sse_connected = false;
-            history_stream.write().set_connected(false);
+            disconnect(ctx);
             schedule_reconnect(ctx);
             return;
         }
     };
 
+    let generation = conn.peek().generation;
+    conn.write().source = Some(es.clone());
     let es_rc = Rc::new(es);
 
     let mut dispatcher_bootstrap = ctx.dispatcher;
@@ -246,6 +275,9 @@ pub fn connect_sse(ctx: SseSignals) {
     let mut work_reconnect = ctx.work;
     let mut recent_reconnect = ctx.recent_sends;
     let on_open = Closure::<dyn FnMut()>::new(move || {
+        if conn.peek().generation != generation {
+            return;
+        }
         history_stream.write().set_connected(true);
         let mut c = conn.write();
         c.sse_connected = true;
@@ -301,20 +333,22 @@ pub fn connect_sse(ctx: SseSignals) {
         }
     });
     es_rc.set_onopen(Some(on_open.as_ref().unchecked_ref()));
-    on_open.forget();
+    let _ = on_open.into_js_value();
 
     let es_for_error = es_rc.clone();
     let on_error = Closure::<dyn FnMut()>::new(move || {
+        if conn.peek().generation != generation {
+            return;
+        }
         let ready_state = es_for_error.ready_state();
-        conn.write().sse_connected = false;
-        history_stream.write().set_connected(false);
+        disconnect(ctx);
         if ready_state == 2 {
             es_for_error.close();
             schedule_reconnect(ctx);
         }
     });
     es_rc.set_onerror(Some(on_error.as_ref().unchecked_ref()));
-    on_error.forget();
+    let _ = on_error.into_js_value();
 
     // One listener per event; parses once, forwards to central dispatch.
     for name in EVENT_NAMES {
@@ -323,41 +357,44 @@ pub fn connect_sse(ctx: SseSignals) {
 }
 
 fn register_event(es: &web_sys::EventSource, event_name: &str, ctx: SseSignals) {
+    let generation = ctx.conn.peek().generation;
     let name_owned = event_name.to_string();
     let closure =
         Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |evt: web_sys::MessageEvent| {
+            if ctx.conn.peek().generation != generation {
+                return;
+            }
             crate::render_health::desktop::event();
             if let Some(data) = evt.data().as_string() {
-                match serde_json::from_str::<SseEvent>(&data) {
-                    Ok(parsed) => {
-                        if matches!(
-                            parsed,
-                            SseEvent::AgentStatusChanged { .. }
-                                | SseEvent::AgentTerminated { .. }
-                                | SseEvent::AgentErrored { .. }
-                                | SseEvent::AgentStopped { .. }
-                                | SseEvent::AgentInterrupted { .. }
-                        ) {
-                            crate::trace!("[SSE rx] {} {}", name_owned, data);
-                        }
-                        dispatch(parsed, ctx);
-                    }
-                    Err(e) => {
-                        crate::trace_warn!(
-                            "[SSE parse error] event={} err={} data={}",
-                            name_owned,
-                            e,
-                            data
-                        );
-                    }
-                }
+                dispatch_data(&name_owned, &data, ctx);
                 let mut conn = ctx.conn;
                 update_timestamp(&mut conn);
             }
         });
     es.add_event_listener_with_callback(event_name, closure.as_ref().unchecked_ref())
         .unwrap();
-    closure.forget();
+    let _ = closure.into_js_value();
+}
+
+fn dispatch_data(name: &str, data: &str, mut ctx: SseSignals) {
+    // Parse from the original UTF-8, never through a JS Number.
+    match serde_json::from_str::<SseEvent>(data) {
+        Ok(event) => dispatch(event, ctx),
+        Err(_) => {
+            if matches!(
+                name,
+                "agent.history_updated"
+                    | "agent.history_reverted"
+                    | "agent.compaction_completed"
+                    | "message.sent"
+                    | "message.processed"
+                    | "message.deleted"
+            ) {
+                ctx.history_stream.write().decode_revision += 1;
+            }
+            crate::trace_warn!("[SSE parse error] event={}", name);
+        }
+    }
 }
 
 fn dispatch(event: SseEvent, ctx: SseSignals) {
@@ -733,6 +770,7 @@ fn work_drop_agent(ctx: SseSignals, id: &str) {
 }
 
 fn schedule_reconnect(ctx: SseSignals) {
+    let generation = ctx.conn.peek().generation;
     let mut conn = ctx.conn;
     {
         let mut c = conn.write();
@@ -743,6 +781,9 @@ fn schedule_reconnect(ctx: SseSignals) {
     }
 
     wasm_bindgen_futures::spawn_local(async move {
+        if conn.peek().generation != generation {
+            return;
+        }
         let attempts = {
             let mut c = conn.write();
             c.reconnect_attempts += 1;
@@ -757,6 +798,9 @@ fn schedule_reconnect(ctx: SseSignals) {
 
         gloo_timers::future::TimeoutFuture::new(delay).await;
 
+        if conn.peek().generation != generation {
+            return;
+        }
         if conn.read().sse_connected {
             conn.write().reconnecting = false;
             return;
@@ -855,6 +899,69 @@ mod tests {
         use_context_provider(|| Signal::new(WorkState::default()));
         use_context_provider(|| Signal::new(RecentSendsState::default()));
         SseSignals::from_context()
+    }
+
+    #[test]
+    fn lost_stream_end_does_not_join_two_turns_across_reconnect() {
+        fn root() -> Element {
+            let mut ctx = use_test_signals();
+            ctx.history_stream.write().set_connected(true);
+            handle_stream_chunk(ctx, "a".into(), "partial".into());
+            handle_reasoning_chunk(ctx, "a".into(), "thinking".into());
+            disconnect(ctx);
+            assert!(ctx.streaming.peek().reasoning.is_empty());
+            ctx.history_stream.write().set_connected(true);
+            handle_stream_chunk(ctx, "a".into(), "fresh".into());
+            assert_eq!(ctx.streaming.peek().streams["a"], "fresh");
+            rsx! {}
+        }
+        VirtualDom::new(root).rebuild_in_place();
+    }
+
+    #[test]
+    fn signing_out_retires_old_transport_and_discards_scoped_history() {
+        fn root() -> Element {
+            let mut ctx = use_test_signals();
+            ctx.history_stream.write().sync_user(Some("alice"));
+            ctx.history_stream.write().set_connected(true);
+            ctx.streaming
+                .write()
+                .streams
+                .insert("a".into(), "old".into());
+            ctx.inbox_stream
+                .write()
+                .push_removed("a".into(), "message".into());
+            let prior = ctx.conn.peek().generation;
+            let epoch = ctx.history_stream.peek().epoch("a");
+            change_viewer(ctx, None);
+            assert_ne!(ctx.conn.peek().generation, prior);
+            assert_ne!(ctx.history_stream.peek().epoch("a"), epoch);
+            assert!(!ctx.history_stream.peek().connected);
+            assert!(ctx.streaming.peek().streams.is_empty());
+            assert!(ctx.inbox_stream.peek().removed_ids.is_empty());
+            rsx! {}
+        }
+        VirtualDom::new(root).rebuild_in_place();
+    }
+
+    #[test]
+    fn history_decode_preserves_order_and_repairs_bad_frames() {
+        fn root() -> Element {
+            let ctx = use_test_signals();
+            let stream = ctx.history_stream;
+            let frame = r#"{"type":"agent_history_updated","agent_id":"a","entry":{"role":"Assistant","created_at":1.0,"content":"ok","seq":9223372036854775807}}"#;
+            dispatch_data("agent.history_updated", frame, ctx);
+            assert_eq!(stream.peek().assistant_sequence["a"], i64::MAX);
+            let bad = frame.replace("9223372036854775807", "9223372036854775808");
+            dispatch_data("agent.history_updated", &bad, ctx);
+            dispatch_data("agent.history_reverted", "{", ctx);
+            dispatch_data("agent.compaction_completed", "{", ctx);
+            dispatch_data("workstream.dissolved", "{", ctx);
+            assert_eq!(stream.peek().decode_revision, 3);
+            assert_eq!(stream.peek().buffers["a"].len(), 1);
+            rsx! {}
+        }
+        VirtualDom::new(root).rebuild_in_place();
     }
 
     #[test]

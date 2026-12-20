@@ -3,12 +3,14 @@ use crate::db::{self, HistoryOrder};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::Json;
 use base64::Engine as _;
 use genai::chat::{Binary, BinarySource};
 use serde_json::{json, Value};
 use std::path::Path as FsPath;
+
+mod sync;
 
 #[derive(serde::Deserialize)]
 pub struct HistoryQuery {
@@ -27,7 +29,9 @@ fn default_limit() -> i64 {
 }
 
 pub fn routes() -> axum::Router<AppState> {
-    axum::Router::new().route("/agents/{id}/history", get(get_history))
+    axum::Router::new()
+        .route("/agents/{id}/history", get(get_history))
+        .route("/agents/{id}/history/sync", post(sync::sync))
 }
 
 async fn get_history(
@@ -72,35 +76,40 @@ async fn get_history(
         Ok(entries) => entries,
         Err(e) => return db_error(e),
     };
+    match prepare_entries(&state, entries, false).await {
+        Ok(entries) => Json(entries).into_response(),
+        Err(response) => response,
+    }
+}
+
+async fn prepare_entries(
+    state: &AppState,
+    entries: Vec<Value>,
+    strict: bool,
+) -> Result<Vec<Value>, Response> {
     if !entries.iter().any(history_entry_has_binary) {
-        return Json(entries).into_response();
+        return Ok(entries);
     }
     let uploads_dir = state.config.uploads.dir.clone();
     let max_bytes = state.config.uploads.max_file_size_bytes;
     match tokio::task::spawn_blocking(move || {
         crate::tools::agent_fs::with_agent_fs_blocking(None, || {
-            project_history_attachments(entries, &uploads_dir, max_bytes)
+            project_history_attachments(entries, &uploads_dir, max_bytes, strict)
         })
     })
     .await
     {
-        Ok(Ok(entries)) => Json(entries).into_response(),
-        Ok(Err(error)) => {
-            tracing::error!(%error, "history attachment worker scope failed");
-            error_response(
-                StatusCode::FORBIDDEN,
-                "access_denied",
-                "Cannot prepare chat history attachments",
-            )
-        }
-        Err(error) => {
-            tracing::error!(%error, "history attachment projection task failed");
-            error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "history_projection_failed",
-                "Failed to prepare chat history",
-            )
-        }
+        Ok(Ok(Ok(entries))) => Ok(entries),
+        Ok(Err(_)) if !strict => Err(error_response(
+            StatusCode::FORBIDDEN,
+            "access_denied",
+            "Cannot prepare chat history attachments",
+        )),
+        _ => Err(error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "history_projection_failed",
+            "Failed to prepare chat history",
+        )),
     }
 }
 
@@ -120,32 +129,32 @@ fn project_history_attachments(
     mut entries: Vec<Value>,
     uploads_dir: &str,
     max_bytes: usize,
-) -> Vec<Value> {
+    strict: bool,
+) -> std::io::Result<Vec<Value>> {
     for entry in &mut entries {
-        let delivered = entry
-            .get_mut("content")
-            .is_some_and(|content| project_content(content, uploads_dir, max_bytes));
+        let Some(content) = entry.get_mut("content") else {
+            continue;
+        };
+        let parts = match content {
+            Value::Array(parts) => parts.as_mut_slice(),
+            part => std::slice::from_mut(part),
+        };
+        let mut delivered = false;
+        for part in parts {
+            match project_part(part, uploads_dir, max_bytes) {
+                Ok(projected) => delivered |= projected,
+                Err(error) if strict => return Err(error),
+                Err(_) => (),
+            }
+        }
         if delivered && entry.get("from").and_then(Value::as_str) == Some("self") {
             entry["from"] = Value::String("self:delivered".to_string());
         }
     }
-    entries
+    Ok(entries)
 }
 
-fn project_content(content: &mut Value, uploads_dir: &str, max_bytes: usize) -> bool {
-    match content {
-        Value::Array(parts) => {
-            let mut delivered = false;
-            for part in parts {
-                delivered |= project_part(part, uploads_dir, max_bytes);
-            }
-            delivered
-        }
-        part => project_part(part, uploads_dir, max_bytes),
-    }
-}
-
-fn project_part(part: &mut Value, uploads_dir: &str, max_bytes: usize) -> bool {
+fn project_part(part: &mut Value, uploads_dir: &str, max_bytes: usize) -> std::io::Result<bool> {
     let binary = part.as_object().and_then(|object| {
         object
             .get("Binary")
@@ -153,28 +162,28 @@ fn project_part(part: &mut Value, uploads_dir: &str, max_bytes: usize) -> bool {
             .and_then(|raw| serde_json::from_value::<Binary>(raw.clone()).ok())
     });
     let Some(binary) = binary else {
-        return false;
+        return Ok(false);
     };
-    let Some((filename, mime)) = materialize_binary(&binary, uploads_dir, max_bytes) else {
-        return false;
+    let Some((filename, mime)) = materialize_binary(&binary, uploads_dir, max_bytes)? else {
+        return Ok(false);
     };
     *part = json!({"Text": format!("[File: {filename} ({mime})]")});
-    true
+    Ok(true)
 }
 
 fn materialize_binary(
     binary: &Binary,
     uploads_dir: &str,
     max_bytes: usize,
-) -> Option<(String, String)> {
+) -> std::io::Result<Option<(String, String)>> {
     let BinarySource::Base64(encoded) = &binary.source else {
-        return None;
+        return Ok(None);
     };
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(encoded.as_bytes())
-        .ok()?;
+    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(encoded.as_bytes()) else {
+        return Ok(None);
+    };
     if bytes.len() > max_bytes {
-        return None;
+        return Ok(None);
     }
 
     let is_pdf = is_pdf_bytes(&bytes);
@@ -188,9 +197,8 @@ fn materialize_binary(
     };
     // The caller entered the worker view before any filesystem operation.
     // Storage uses pinned regular inodes, not check-then-reopen paths.
-    let filename =
-        super::uploads::store_upload(FsPath::new(uploads_dir), &bytes, extension).ok()?;
-    Some((filename, mime.to_string()))
+    let filename = super::uploads::store_upload(FsPath::new(uploads_dir), &bytes, extension)?;
+    Ok(Some((filename, mime.to_string())))
 }
 
 fn is_pdf_bytes(bytes: &[u8]) -> bool {
@@ -230,7 +238,9 @@ mod tests {
             vec![entry],
             temp.path().to_str().unwrap(),
             bytes.len() + 1,
-        );
+            true,
+        )
+        .unwrap();
         let text = projected[0]["content"][0]["Text"].as_str().unwrap();
         assert_eq!(projected[0]["from"], "self:delivered");
         assert!(text.ends_with(".pdf (application/pdf)]"), "{text}");
@@ -241,6 +251,19 @@ mod tests {
             .unwrap()
             .0;
         assert_eq!(std::fs::read(temp.path().join(filename)).unwrap(), bytes);
+    }
+
+    #[test]
+    fn sync_rejects_storage_failure_while_get_keeps_the_original() {
+        let blocked = tempfile::NamedTempFile::new().unwrap();
+        let dir = blocked.path().to_str().unwrap();
+        let binary = Binary::from_base64("text/plain", "YQ==", None);
+        let entry = json!({"content":[{"Binary":binary}]});
+        assert!(project_history_attachments(vec![entry.clone()], dir, 1024, true).is_err());
+        assert_eq!(
+            project_history_attachments(vec![entry.clone()], dir, 1024, false).unwrap(),
+            vec![entry]
+        );
     }
 
     #[test]
@@ -257,8 +280,16 @@ mod tests {
             "https://example.invalid/private.pdf",
             Some("private.pdf".to_string()),
         );
-        assert!(materialize_binary(&base64_binary, temp.path().to_str().unwrap(), 1).is_none());
-        assert!(materialize_binary(&url_binary, temp.path().to_str().unwrap(), 1024).is_none());
+        assert!(
+            materialize_binary(&base64_binary, temp.path().to_str().unwrap(), 1)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            materialize_binary(&url_binary, temp.path().to_str().unwrap(), 1024)
+                .unwrap()
+                .is_none()
+        );
         assert!(temp.path().read_dir().unwrap().next().is_none());
     }
 
@@ -277,8 +308,13 @@ mod tests {
             "from": "self"
         });
         assert!(!history_entry_has_binary(&entry));
-        let projected =
-            project_history_attachments(vec![entry.clone()], temp.path().to_str().unwrap(), 1024);
+        let projected = project_history_attachments(
+            vec![entry.clone()],
+            temp.path().to_str().unwrap(),
+            1024,
+            true,
+        )
+        .unwrap();
         assert_eq!(projected, vec![entry]);
         assert!(temp.path().read_dir().unwrap().next().is_none());
     }
@@ -296,8 +332,9 @@ mod tests {
                 base64::engine::general_purpose::STANDARD.encode(b"not verified media"),
                 Some(name.to_string()),
             );
-            let (filename, mime) =
-                materialize_binary(&binary, temp.path().to_str().unwrap(), 1024).unwrap();
+            let (filename, mime) = materialize_binary(&binary, temp.path().to_str().unwrap(), 1024)
+                .unwrap()
+                .unwrap();
             assert!(filename.ends_with(".bin"), "{filename}");
             assert_eq!(mime, "application/octet-stream");
         }

@@ -18,6 +18,7 @@ mod github_pat;
 mod github_reconcile;
 mod github_repo_pool;
 mod history;
+mod history_sync;
 mod inbox_clear;
 mod list_pending_callbacks;
 mod models_discovery;

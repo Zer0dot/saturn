@@ -8,6 +8,7 @@ pub mod errors;
 pub mod files;
 pub mod format;
 pub mod geometry;
+pub mod history_repair;
 pub mod hooks;
 pub mod log;
 pub mod markdown;

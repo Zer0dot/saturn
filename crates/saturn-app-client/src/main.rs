@@ -118,14 +118,14 @@ fn App() -> Element {
         })
     });
     let _history_scroll = use_context_provider(HistoryScrollState::default);
-    let mut history_stream = use_context_provider(|| Signal::new(HistoryStreamState::default()));
+    use_context_provider(|| Signal::new(HistoryStreamState::default()));
     let _history_requests = use_context_provider(net::api::HistoryRequests::default);
     use_context_provider(|| Signal::new(InboxStreamState::default()));
     use_context_provider(|| Signal::new(StreamingState::default()));
     let mut ask_user = use_context_provider(|| Signal::new(AskUserState::default()));
     use_context_provider(|| Signal::new(AskedEdgesState::default()));
     use_context_provider(|| Signal::new(AskedQuestionsState::default()));
-    let _pending_sends = use_context_provider(|| Signal::new(PendingSendsState::default()));
+    let mut pending_sends = use_context_provider(|| Signal::new(PendingSendsState::default()));
     use_context_provider(|| Signal::new(FilesState::default()));
     let mut current_user = use_context_provider(|| Signal::new(CurrentUserState::default()));
     let mut users = use_context_provider(|| Signal::new(UsersState::default()));
@@ -134,7 +134,7 @@ fn App() -> Element {
     let github_can_grant = use_context_provider(|| GithubGrantStatus::new(current_user));
     let mut toasts = use_context_provider(|| Signal::new(ToastState::default()));
     use_dialog_notification_host();
-    let lightbox = use_context_provider(|| Signal::new(LightboxState::default()));
+    let mut lightbox = use_context_provider(|| Signal::new(LightboxState::default()));
     let _avatar_modal = use_context_provider(|| Signal::new(AvatarModalState::default()));
     use_context_provider(|| Signal::new(IntegrationsState::default()));
     let provider_keys = use_context_provider(|| Signal::new(ProviderKeysState::default()));
@@ -150,7 +150,7 @@ fn App() -> Element {
     use_context_provider(|| Signal::new(WebSearchState::default()));
     let presence = use_context_provider(|| Signal::new(PresenceState::default()));
     // Seeded from localStorage: draft text survives reloads (files/priority don't).
-    let drafts = use_context_provider(|| {
+    let mut drafts = use_context_provider(|| {
         let stored = helpers::storage::get_json::<DraftSettings>(&settings::drafts_key())
             .unwrap_or_default();
         Signal::new(DraftsState::from_texts(stored.chat, stored.ask))
@@ -515,7 +515,7 @@ fn App() -> Element {
                 None => {}
             }
             match net::api::fetch_me_bootstrap().await {
-                Ok(user) => {
+                Ok((user, history_sync)) => {
                     // Sync stored timezone to browser's; failures are silent.
                     if let Some(browser_tz) = helpers::timezone::browser_timezone() {
                         if user.timezone.as_deref() != Some(browser_tz.as_str()) {
@@ -529,8 +529,7 @@ fn App() -> Element {
                         }
                     }
                     let mut cu = current_user.write();
-                    cu.user = Some(user);
-                    cu.error = None;
+                    cu.sign_in(user, history_sync);
                 }
                 Err(AuthError::Unauthorized) => {} // expected on first visit
                 Err(e) => current_user.write().error = Some(format!("{e}")),
@@ -540,6 +539,30 @@ fn App() -> Element {
             cu.bootstrap_complete = true;
         });
     });
+
+    let mut owner = use_signal(|| None::<String>);
+    let mut signed_in = use_signal(|| None::<String>);
+    let viewer = current_user
+        .read()
+        .user
+        .as_ref()
+        .map(|user| user.id.clone());
+    if *signed_in.peek() != viewer {
+        if viewer.is_some() {
+            if owner.peek().is_some() && *owner.peek() != viewer {
+                for draft in drafts.peek().chat.values() {
+                    helpers::dom::revoke_object_urls(&draft.files);
+                }
+                drafts.set(DraftsState::default());
+                ui.write().selected_node = None;
+            }
+            owner.set(viewer.clone());
+        }
+        pending_sends.set(PendingSendsState::default());
+        lightbox.set(LightboxState::default());
+        net::sse::change_viewer(sse_signals, viewer.as_deref());
+        signed_in.set(viewer);
+    }
 
     // User-facing asks must never survive an authenticated identity change.
     use_effect(move || {
@@ -556,7 +579,6 @@ fn App() -> Element {
                 }
             });
         }
-        history_stream.write().sync_user(user_id.as_deref());
         if ask_user.write().sync_user(user_id.as_deref()) && user_id.is_some() {
             wasm_bindgen_futures::spawn_local(async move {
                 let _ = net::sse::refresh_pending_questions(
@@ -576,9 +598,6 @@ fn App() -> Element {
             return;
         }
         bootstrapped.set(true);
-
-        // Subscribes to SSE at once; missing-node handlers no-op, spawn inserts idempotent.
-        net::sse::connect_sse(sse_signals);
 
         // Sibling task to the graph fetch (not nested in its Ok arm), so it still
         // runs on fetch failure; `loaded=true` on every outcome closes the spawn
