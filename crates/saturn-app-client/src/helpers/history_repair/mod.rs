@@ -257,3 +257,13 @@ impl Repair {
         });
     }
 }
+
+#[cfg(all(test, feature = "ui-production"))]
+impl Repair {
+    pub(crate) fn fixture(user: Signal<CurrentUserState>) -> Self {
+        Self {
+            user,
+            schedule: use_signal(Schedule::default),
+        }
+    }
+}

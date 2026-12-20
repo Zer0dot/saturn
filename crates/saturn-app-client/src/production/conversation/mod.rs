@@ -502,12 +502,12 @@ pub(super) fn use_conversation(
     let (conversation_display, older_asks) =
         history::use_display(history.clone(), asks, visible_stream);
     let integration_targets = use_memo(move || {
-        let display = conversation_display.read();
-        if !display
+        let has_embeds = conversation_display
+            .read()
             .entries
             .iter()
-            .any(|entry| matches!(entry, TranscriptEntry::IntegrationEmbeds { .. }))
-        {
+            .any(|entry| matches!(entry, TranscriptEntry::IntegrationEmbeds { .. }));
+        if !has_embeds {
             return None;
         }
         ui.read().selected_node.clone()

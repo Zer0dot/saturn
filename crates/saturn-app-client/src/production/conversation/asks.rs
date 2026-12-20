@@ -1612,10 +1612,10 @@ mod exchange_tests {
 }
 
 #[cfg(test)]
-mod ask_view_tests {
+pub(super) mod ask_view_tests {
     use super::*;
 
-    fn use_fixture() -> Asks {
+    pub(in super::super) fn use_fixture() -> Asks {
         let actions = Actions {
             flow: use_signal(Default::default),
             accepted: use_signal(Default::default),

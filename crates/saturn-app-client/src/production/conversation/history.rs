@@ -177,6 +177,7 @@ pub(super) struct History {
     pub actions: Actions,
     identity: Memo<(String, String, String)>,
     selected: Memo<String>,
+    canonical_inputs: Memo<CanonicalInputs>,
     canonical: Memo<Canonical>,
     live: Memo<SelectedStream>,
 }
@@ -223,8 +224,8 @@ fn use_selected_stream(
     stream: Signal<HistoryStreamState>,
 ) -> Memo<SelectedStream> {
     use_memo(move || {
-        let identity = identity.read();
-        let id = &identity.0;
+        let agent = identity.read().0.clone();
+        let id = &agent;
         let streams = streaming.read();
         let history = stream.read();
         SelectedStream {
@@ -248,9 +249,9 @@ fn use_stream_preview(
             .as_ref()
             .is_some_and(|text| !text.is_empty());
         let replacement = if present {
-            live.read()
-                .sequence
-                .and_then(|sequence| handoff.read().replacement_for(&identity.read().0, sequence))
+            let agent = identity.read().0.clone();
+            let sequence = live.read().sequence;
+            sequence.and_then(|sequence| handoff.read().replacement_for(&agent, sequence))
         } else {
             None
         };
@@ -518,6 +519,17 @@ impl History {
     }
 }
 
+// Resolve upstream memos without subscribing the caller to their changes.
+fn use_refresh_context() -> dioxus::dioxus_core::ReactiveContext {
+    use_hook(|| {
+        dioxus::dioxus_core::ReactiveContext::new_with_callback(
+            || {},
+            dioxus::dioxus_core::current_scope_id(),
+            std::panic::Location::caller(),
+        )
+    })
+}
+
 pub(super) fn use_history(actions: Actions) -> History {
     let mut view = use_signal(View::default);
     let sync = use_history_repair();
@@ -610,6 +622,7 @@ pub(super) fn use_history(actions: Actions) -> History {
         actions,
         identity,
         selected,
+        canonical_inputs,
         canonical,
         live,
     };
@@ -839,12 +852,14 @@ pub(super) fn use_history(actions: Actions) -> History {
         }
     });
     let handoff_history = history.clone();
+    let refresh = use_refresh_context();
     use_effect(move || {
         let view = handoff_history.view.read();
-        let agent_text = agent_text.read();
+        refresh.run_in(|| drop(handoff_history.identity.read()));
+        let has_text = agent_text.read().is_some();
         let epoch = handoff_history.stream.read().epoch(&view.id);
         let selected = handoff_history.actions.ui.read().selected_node.clone();
-        let identity = (agent_text.is_some() || view.loaded).then(|| ReadIdentity {
+        let identity = (has_text || view.loaded).then(|| ReadIdentity {
             agent: view.id.clone(),
             session: epoch.session,
             revision: epoch.revision,
@@ -882,13 +897,16 @@ pub(super) fn use_history(actions: Actions) -> History {
             .iter()
             .any(|row| row.seq == Some(sequence) && row.role.eq_ignore_ascii_case("assistant"));
         let mut next = handoff.peek().clone();
+        let agent_text = agent_text.read();
         let expire = next.observe(
             if valid { identity } else { None },
             agent_text.as_deref(),
             sequence,
             canonical_present,
         );
-        if agent_text.as_ref().is_some_and(|text| !text.is_empty()) {
+        let live_text = agent_text.as_ref().is_some_and(|text| !text.is_empty());
+        drop(agent_text);
+        if live_text {
             next.hold_reasoning(handoff_history.live.read().reasoning.as_deref());
         }
         if *handoff.peek() != next {
@@ -917,6 +935,7 @@ pub(super) fn use_history(actions: Actions) -> History {
         actions,
         identity,
         selected,
+        canonical_inputs,
         canonical,
         live,
     }
@@ -1004,7 +1023,22 @@ pub(super) fn use_display(
     let handoff = history.handoff;
     let preview = use_stream_preview(visible_stream, live, identity, handoff);
     let canonical = history.canonical;
+    // Dioxus refreshes a dirty memo on read, but clean descendants can still
+    // contain the previous selection until their parents have been read.
+    // Resolve parents first and release each guard before the next lazy read.
+    // Refresh without widening subscriptions (e.g. live reasoning must not
+    // rebuild the transcript). Memo::peek would skip recomputation entirely.
+    let refresh = use_refresh_context();
+    let prime_rows = move || {
+        drop(selected.read());
+        drop(identity.read());
+        drop(history.canonical_inputs.read());
+        drop(canonical.read());
+        drop(frontier.read());
+        drop(asked.read());
+    };
     let pagination = use_memo(move || {
+        refresh.run_in(prime_rows);
         let target = selected();
         let mut page = asks.pagination(&target, view.read().older_cursor()?, frontier())?;
         if let Some(at) = asks
@@ -1014,35 +1048,55 @@ pub(super) fn use_display(
             .get(&target)
             .and_then(|p| p.oldest_ms)
         {
-            page.boundary = canonical.read().boundary(&asked.read(), at as f64);
+            let ask = transcript::boundary(
+                asked.read().iter().map(|(time, row)| (*time, row)),
+                at as f64,
+            );
+            page.boundary = canonical.read().boundary(ask, at as f64);
         }
         Some(page)
     });
+    let prime_transcript = move || {
+        prime_rows();
+        drop(live.read());
+        drop(preview.read());
+    };
     let transcript = use_memo(move || {
+        #[cfg(test)]
+        selection_tests::TRANSCRIPTS.with(|count| count.set(count.get() + 1));
+        refresh.run_in(prime_transcript);
+        let preview = preview();
         let asks = asked()
             .into_iter()
             .map(|(at_ms, value)| Timed::millis(at_ms, value))
             .collect();
-        entries_from_canonical(&canonical.read(), asks, preview())
+        entries_from_canonical(&canonical.read(), asks, preview)
+    });
+    let prime_display = move || {
+        prime_transcript();
+        drop(transcript.read());
+    };
+    // Run after typing resets on selection, even if display is still clean.
+    refresh.run_in(|| {
+        prime_display();
+        drop(pagination.read());
     });
     // Only the streaming bubble subscribes to each typewriter tick. Presence
     // and replacement still invalidate the surrounding transcript.
     let display = use_memo(move || {
-        let text = if preview().0 {
+        // This memo can also run independently of the render above.
+        refresh.run_in(prime_display);
+        let (present, replacement) = preview();
+        let text = if present {
             visible_stream.peek().clone()
         } else {
             None
         };
         // Only bridge the gap between stream_end and canonical insertion.
         // A new live reasoning attempt belongs *after* the previous held answer.
-        let snapshot = live.read();
-        let held = if text.is_some()
-            && snapshot.connected
-            && !snapshot.live
-            && snapshot.reasoning.is_none()
-        {
+        let between_attempts = live.with(|s| s.connected && !s.live && s.reasoning.is_none());
+        let held = if text.is_some() && between_attempts {
             let view = history.view.read();
-            let replacement = preview().1;
             let inserted = replacement
                 .is_some_and(|seq| view.snapshot.entries.iter().any(|row| row.seq == Some(seq)));
             view.epoch.filter(|_| !inserted).and_then(|epoch| {
@@ -1071,8 +1125,8 @@ fn display(
     held: Option<String>,
 ) -> ConversationDisplay {
     let view = history.view.read();
-    let identity = history.identity.read();
-    let me = identity.2.as_str();
+    let (_, name, viewer) = (history.identity)();
+    let me = viewer.as_str();
     let selected = (history.selected)();
     if view.id != selected {
         return ConversationDisplay {
@@ -1081,7 +1135,7 @@ fn display(
             compacting: None,
             id: format!("production-history-{selected}"),
             agent_name: String::new(),
-            viewer_id: me.to_owned(),
+            viewer_id: viewer,
             entries: vec![],
             recorded_dates: Default::default(),
             queue: vec![],
@@ -1090,7 +1144,6 @@ fn display(
             scroll: ScrollState::Following,
         };
     }
-    let name = identity.1.clone();
     let stream_snapshot = history.live.read();
     append_live_entries(
         &mut entries,
@@ -1143,15 +1196,16 @@ fn display(
             }
         }
     }
+    let recorded_dates = history.canonical.read().dates.clone();
     ConversationDisplay {
         older_cursor: view.older_cursor(),
         working: false,
         compacting: None,
         id: format!("production-history-{}", view.id),
         agent_name: name,
-        viewer_id: me.to_owned(),
+        viewer_id: viewer,
         entries,
-        recorded_dates: history.canonical.read().dates.clone(),
+        recorded_dates,
         queue,
         history: if let Some(error) = &view.error {
             HistoryState::Failed(error.clone())
@@ -1482,7 +1536,8 @@ mod projection_tests {
                 let (a, b, c) = count.get();
                 count.set((a, b + 1, c));
             });
-            entries_from_canonical(&canonical.read(), vec![], preview())
+            let preview = preview();
+            entries_from_canonical(&canonical.read(), vec![], preview)
         });
         OUTPUT.with(|output| *output.borrow_mut() = (transcript(), Some(selected())));
         let _ = visible();
@@ -1598,3 +1653,6 @@ mod follow_latest_tests {
         assert_eq!(view.unseen, 0);
     }
 }
+
+#[cfg(test)]
+mod selection_tests;

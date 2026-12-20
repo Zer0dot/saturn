@@ -11,16 +11,28 @@ pub(super) struct Canonical {
     pub(super) dates: HashMap<String, RecordedMessageDate>,
 }
 
+pub(super) fn boundary<'a>(
+    rows: impl Iterator<Item = (f64, &'a TranscriptEntry)>,
+    at: f64,
+) -> Option<(f64, String)> {
+    rows.filter(|(time, entry)| *time >= at && !matches!(entry, TranscriptEntry::Activity(_)))
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(time, entry)| (time, entry.id().to_owned()))
+}
+
 impl Canonical {
     // Dense callbacks can run out mid-transcript, well above the list start.
-    pub(super) fn boundary(&self, asks: &[(f64, TranscriptEntry)], at: f64) -> Option<String> {
-        self.rows
-            .iter()
-            .map(|(time, _, entry)| (time * 1000.0, entry))
-            .chain(asks.iter().map(|(time, entry)| (*time, entry)))
-            .filter(|(time, entry)| *time >= at && !matches!(entry, TranscriptEntry::Activity(_)))
+    pub(super) fn boundary(&self, ask: Option<(f64, String)>, at: f64) -> Option<String> {
+        let row = boundary(
+            self.rows
+                .iter()
+                .map(|(time, _, entry)| (time * 1000.0, entry)),
+            at,
+        );
+        row.into_iter()
+            .chain(ask)
             .min_by(|a, b| a.0.total_cmp(&b.0))
-            .map(|(_, entry)| entry.id().to_owned())
+            .map(|(_, id)| id)
     }
 }
 
