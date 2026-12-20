@@ -3,6 +3,7 @@ pub mod http_form;
 pub mod mcp_form;
 pub mod row_menu;
 pub mod schedule_form;
+pub mod slack;
 pub mod watcher_form;
 
 use dioxus::prelude::*;
@@ -149,4 +150,17 @@ pub fn DetailField(label: String, children: Element) -> Element {
             {children}
         }
     }
+}
+
+async fn copy(text: &str) -> bool {
+    let Some(window) = web_sys::window() else {
+        return false;
+    };
+    let navigator = window.navigator();
+    if !js_sys::Reflect::has(navigator.as_ref(), &"clipboard".into()).unwrap_or(false) {
+        return false;
+    }
+    wasm_bindgen_futures::JsFuture::from(navigator.clipboard().write_text(text))
+        .await
+        .is_ok()
 }

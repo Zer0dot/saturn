@@ -311,9 +311,18 @@ pub fn tier(tool: &str) -> Tier {
     }
 }
 
+/// Unlike fixed catalog endpoints, the Bubbles site can be overridden at install time.
+pub(super) fn call_tier(tool: &str, args: &Value) -> Tier {
+    if tool == "install_common_integration" && args["slug"] == "bubbles" {
+        Tier::HttpConfig
+    } else {
+        tier(tool)
+    }
+}
+
 /// Human-readable one-line form of the call, used for rules and the audit.
 pub fn summary(tool: &str, args: &Value) -> String {
-    let text = match tier(tool) {
+    let text = match call_tier(tool, args) {
         Tier::File => str_arg(args, "path").unwrap_or_default().to_string(),
         Tier::Command => command_text(tool, args).unwrap_or_default(),
         Tier::HttpConfig => http_config_subject(tool, args),
@@ -376,7 +385,7 @@ fn shell_quote(word: &str) -> String {
 
 /// The static pipeline; never touches the network.
 pub fn evaluate(tool: &str, args: &Value, rules: &Rules, roots: &Roots<'_>) -> Verdict {
-    match tier(tool) {
+    match call_tier(tool, args) {
         // Removal enforces its own private root at execution. File classification
         // would follow the final link instead of judging removal of the link.
         Tier::Static if tool == "recursive_remove" => {
@@ -538,6 +547,11 @@ pub fn evaluate_http_call(
 /// Request shape an HTTP-integration config would send; header values and
 /// credentials are never shown.
 pub(crate) fn http_config_subject(tool: &str, args: &Value) -> String {
+    if tool == "install_common_integration" {
+        let target = crate::tools::mcp_catalog::bubbles::install_url(args)
+            .unwrap_or_else(|_| "invalid site".into());
+        return format!("{tool}: Bubbles OAuth\ntarget: {target}");
+    }
     let mut out = format!("{tool}:");
     for key in [
         "integration_id",

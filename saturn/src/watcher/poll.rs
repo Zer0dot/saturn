@@ -203,9 +203,16 @@ pub(super) async fn run_watcher_poll(ctx: PollContext<'_>, watcher: Integration)
             return;
         }
     };
-    let target = agents
-        .iter()
-        .find(|a| !matches!(a.status, db::AgentStatus::Terminated));
+    // Never retarget a private chat inbox to a secondary attachment.
+    let chat_owner = matches!(
+        watcher.config["common_install"]["slug"].as_str(),
+        Some("discord" | "slack")
+    );
+    let target = agents.iter().find(|a| {
+        !matches!(a.status, db::AgentStatus::Terminated)
+            && (!chat_owner
+                || (watcher.created_by_kind == "agent" && watcher.created_by_id == a.id))
+    });
     let target = match target {
         Some(a) => a,
         None => {
@@ -253,6 +260,20 @@ pub(super) async fn run_watcher_poll(ctx: PollContext<'_>, watcher: Integration)
                 return;
             }
         };
+
+    if let Some(chat) = crate::tools::mcp_catalog::Chat::installed(&watcher.config) {
+        super::realtime::run(
+            &ctx,
+            &watcher,
+            target,
+            &cfg,
+            workspace_dir.as_deref(),
+            &resolved_credentials.plaintext,
+            chat,
+        )
+        .await;
+        return;
+    }
 
     // http_poll: request runs in-process so the secret never enters a
     // subprocess argv or /proc/<pid>/environ; branch before any shell spawns.
@@ -853,7 +874,7 @@ async fn run_http_poll(
                 now_secs,
                 elapsed.as_millis() as i64,
                 credentials,
-                delivery.as_ref(),
+                delivery.as_ref().map(super::outcome::Delivery::Reply),
             )
             .await;
             if fired && delivery.is_some() {

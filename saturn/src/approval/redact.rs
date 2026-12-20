@@ -125,7 +125,7 @@ pub fn call_args(tool: &str, args: &Value) -> String {
         },
         other => other,
     };
-    if super::rules::tier(tool) == super::rules::Tier::HttpConfig {
+    if super::rules::call_tier(tool, args) == super::rules::Tier::HttpConfig {
         return text(&super::rules::http_config_subject(tool, args));
     }
     value(args).to_string()

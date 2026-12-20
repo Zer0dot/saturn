@@ -10,6 +10,7 @@ mod credentials;
 mod diag;
 mod outcome;
 mod poll;
+mod realtime;
 mod state_write;
 
 use crate::api::integrations::{derive_status, WatcherConfig};

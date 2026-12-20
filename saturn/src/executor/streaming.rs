@@ -1308,6 +1308,8 @@ impl ExecutorContext {
                 "create_inbound_webhook",
                 "create_mcp_integration",
                 "create_remote_mcp_integration",
+                "install_common_integration",
+                "uninstall_common_integration",
                 "create_schedule",
                 "attach_integration",
                 "delete_schedule",

@@ -40,6 +40,8 @@ pub const BEARER_ENV: &str = "MCP_BEARER_TOKEN";
 pub enum RemoteAuthMode {
     /// Anonymous until the user completes an OAuth grant.
     OAuth,
+    /// Guided setup must not mistake a public tool catalog for a grant.
+    RequiredOAuth,
     Bearer(String),
 }
 
@@ -96,6 +98,8 @@ pub async fn spec_from_row(
             .remove(BEARER_ENV)
             .ok_or_else(|| McpError::Handshake("bearer token not collected yet".into()))?;
         RemoteAuthMode::Bearer(token)
+    } else if row.config["oauth_guide"].is_object() {
+        RemoteAuthMode::RequiredOAuth
     } else {
         RemoteAuthMode::OAuth
     };
@@ -676,7 +680,7 @@ impl McpSupervisor {
             net::client_with(reach, net::IDLE_STREAM_TIMEOUT).map_err(McpError::Handshake)?;
         let auth = match &spec.auth {
             RemoteAuthMode::Bearer(token) => Auth::Bearer(token.clone()),
-            RemoteAuthMode::OAuth => match oauth::Grant::load(
+            RemoteAuthMode::OAuth | RemoteAuthMode::RequiredOAuth => match oauth::Grant::load(
                 &self.inner.pool,
                 &spec.credential_key,
                 &spec.integration_id,
@@ -686,6 +690,9 @@ impl McpSupervisor {
             .map_err(McpError::Handshake)?
             {
                 Some(grant) => Auth::Grant(grant),
+                None if matches!(spec.auth, RemoteAuthMode::RequiredOAuth) => {
+                    return Err(McpError::NeedsAuthorization(String::new()));
+                }
                 None => Auth::Anonymous,
             },
         };

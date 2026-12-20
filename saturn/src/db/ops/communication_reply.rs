@@ -155,3 +155,42 @@ pub(crate) async fn enqueue_communication_reply_message(
     tx.commit().await?;
     Ok(Some(message))
 }
+
+/// Commit a socket message and its replay boundary together. Unlike Telegram
+/// this confers no automatic reply capability. Fail closed on a stale session.
+pub(crate) async fn enqueue_chat_message(
+    pool: &SqlitePool,
+    watcher: &str,
+    target: &str,
+    urgency: Urgency,
+    payload: &str,
+    previous: &str,
+    next: &str,
+) -> Result<Option<Message>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    if !advance_communication_poll_cursor(&mut *tx, watcher, previous, next).await? {
+        return Ok(None);
+    }
+    let active: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM integrations i JOIN agent_integrations ai ON ai.integration_id=i.id
+         JOIN agents a ON ai.agent_id=a.id WHERE i.id=? AND a.id=? AND a.status != 'terminated'
+         AND i.config ->> 'enabled' AND i.config ->> 'persistent')"
+    ).bind(watcher).bind(target).fetch_one(&mut *tx).await?;
+    if !active {
+        return Ok(None);
+    }
+    let message = create_message(
+        &mut *tx,
+        &MessageSender::System,
+        target,
+        MessageType::System,
+        urgency,
+        None,
+        payload,
+        None,
+        None,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Some(message))
+}

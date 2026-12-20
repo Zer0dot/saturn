@@ -3,6 +3,18 @@
 Multi-agent orchestration with concurrent LLM agents, shared files, message
 passing, and automatic context management.
 
+## Connect a service
+
+Ask a persistent agent to install a common integration. Follow the provider guide
+for permissions, verification and removal. Use Saturn's credential or authorization
+form, never chat, for tokens, client secrets or codes.
+
+- [Discord](docs/integrations/discord.md) — channel mentions or DMs, owner only by default; optional sender list or everyone
+- [Slack](docs/integrations/slack.md) — pair by private DM, then optionally add workspace members
+- [Gmail](docs/integrations/gmail.md) — search threads and read mail on demand
+- [Bubbles](docs/integrations/bubbles.md) — work on shared pages and approved comments
+- [Google Calendar](docs/integrations/google-calendar.md) — look up events on demand
+
 ## Start Saturn
 
 Run the launcher from the **repository root**, not `cargo run` from this

@@ -57,6 +57,11 @@ const ERROR_BACKOFF_CAP_SECS: u32 = 300;
 /// cap, and bounding N keeps `2^N` itself from overflowing u32.
 const BACKOFF_N_CAP: u32 = 16;
 
+pub(super) enum Delivery<'a> {
+    Reply(&'a db::CommunicationReplyDelivery),
+    Chat { previous: &'a str, next: &'a str },
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_fire(
     pool: &SqlitePool,
@@ -71,7 +76,7 @@ pub(super) async fn handle_fire(
     now_secs: i64,
     duration_ms: i64,
     credentials: &[(String, String)],
-    communication_delivery: Option<&db::CommunicationReplyDelivery>,
+    delivery: Option<Delivery<'_>>,
 ) -> bool {
     let stdout_str = String::from_utf8_lossy(&stdout).to_string();
     // Scrub applies only to the diag-only path; the agent-facing trigger
@@ -186,6 +191,9 @@ pub(super) async fn handle_fire(
             return false;
         }
     };
+    if matches!(delivery, Some(Delivery::Chat { .. })) && persistent != cfg.persistent {
+        return false; // reconnect with a consistent cursor commit policy
+    }
     // Persistent: System message into the target's inbox (permanent history).
     // Default: ephemeral fork, same spawn-callback ask shape as schedule fires.
     let mut delivered = false;
@@ -205,7 +213,7 @@ pub(super) async fn handle_fire(
                 crate::interrupt::InterruptCause::PriorityMessage,
             );
         }
-        let enqueued = if let Some(delivery) = communication_delivery {
+        let enqueued = if let Some(Delivery::Reply(delivery)) = delivery {
             db::enqueue_communication_reply_message(
                 pool,
                 &watcher.id,
@@ -213,6 +221,17 @@ pub(super) async fn handle_fire(
                 urgency,
                 &payload,
                 delivery,
+            )
+            .await
+        } else if let Some(Delivery::Chat { previous, next }) = delivery {
+            db::enqueue_chat_message(
+                pool,
+                &watcher.id,
+                &target.id,
+                urgency,
+                &payload,
+                previous,
+                next,
             )
             .await
         } else {
@@ -259,7 +278,7 @@ pub(super) async fn handle_fire(
             ),
         }
     } else {
-        if let Some(delivery) = communication_delivery {
+        if let Some(Delivery::Reply(delivery)) = delivery {
             match db::advance_communication_poll_cursor(
                 pool,
                 &watcher.id,

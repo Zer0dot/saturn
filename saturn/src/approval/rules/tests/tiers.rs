@@ -483,3 +483,18 @@ fn allow_prefix_follows_symlinked_relative_args() {
     std::fs::write(f.ws.join("notes.txt"), "x").unwrap();
     assert_eq!(bash("cat notes.txt", &f), Verdict::Allow);
 }
+
+#[test]
+fn bubbles_install_judges_the_public_host_and_withholds_private_links() {
+    let f = fixture();
+    let name = "install_common_integration";
+    assert!(
+        matches!(evaluate(name,&json!({"slug":"bubbles"}),&Rules::default(),&roots(&f)), Verdict::Judge(s) if s.contains("https://test-app.trybubbles.ai/mcp"))
+    );
+    let mut args = json!({"slug":"bubbles","bubbles_url":"https://bubbles.example.org/mcp"});
+    assert!(
+        matches!(evaluate(name,&args,&Rules::default(),&roots(&f)), Verdict::Judge(s) if s.contains("https://bubbles.example.org/mcp"))
+    );
+    args["bubbles_url"] = json!("https://bubbles.example.org/mcp/bub_sensitive");
+    assert!(!summary(name, &args).contains("bub_sensitive"));
+}

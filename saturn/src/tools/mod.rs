@@ -25,6 +25,7 @@ mod delete_schedule;
 mod delete_skill;
 mod delete_watcher;
 mod detach_skill;
+pub(crate) mod discord_approval;
 pub(crate) mod dispatch;
 pub(crate) mod edit_file;
 mod fork_skill;

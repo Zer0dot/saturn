@@ -1,5 +1,5 @@
 use super::*;
-use crate::components::integrations::mcp_form::McpAuthorize;
+use crate::components::integrations::{mcp_form::McpAuthorize, slack::SlackPairing};
 use crate::models::{AgentStatus, McpStatus};
 use dioxus::prelude::*;
 use saturn_app_client::{
@@ -29,6 +29,20 @@ pub(crate) fn InventoryActions(
     let id = target.read().clone();
     let target_valid = agents.iter().any(|a| a.0 == id);
     let create_id = id.clone();
+    let slack_watchers = context
+        .state
+        .read()
+        .integration_inventory
+        .iter()
+        .filter(|row| {
+            row.kind == "watcher"
+                && row
+                    .diagnostics
+                    .iter()
+                    .any(|(key, value)| key == "slack_pairable" && value == "true")
+        })
+        .map(|row| (row.id.clone(), row.created_by_id.clone()))
+        .collect::<Vec<_>>();
     let awaiting_grant = data
         .inventories
         .iter()
@@ -50,6 +64,9 @@ pub(crate) fn InventoryActions(
             },
             item_actions: move |id: String| rsx! {
                 communication_grant::GrantControl { context, integration_id: id.clone(), session }
+                for (_, agent) in slack_watchers.iter().filter(|(item, _)| *item == id) {
+                    SlackPairing { key: "{session}:{agent}:{id}", agent_id: agent.clone(), integration_id: id.clone() }
+                }
                 if let Some((_, name)) = awaiting_grant.iter().find(|(item, _)| *item == id) {
                     McpAuthorize { integration_id: id.clone(), name: name.clone(), status: McpStatus::NeedsAuthorization }
                 }

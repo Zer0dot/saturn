@@ -1,13 +1,30 @@
-//! Curated catalog of integration setups (watcher + HTTP tool) so agents
-//! don't guess endpoints and burn turns on failed setups. Entries ship
-//! outbound + inbound as a unit for a working send+receive loop, verified as
-//! of `verified_at`; on failure, fix the entry rather than hand-building one.
+//! Curated remote MCP servers and paired chat watchers / send tools.
+//! `verified_at` records public handshake verification, not an authenticated call.
 
 use crate::api::integrations::{HttpPollConfig, WatcherRequest};
 use serde::{Deserialize, Serialize};
+pub(crate) mod bubbles;
+mod chat;
+#[cfg(test)]
+pub(crate) use chat::tests::with_local_http;
 pub(crate) mod communication;
+pub(crate) use chat::Chat;
+pub(crate) mod discord;
+pub(crate) mod discord_destination;
+pub(crate) mod discord_policy;
+mod gmail;
+mod google_calendar;
+pub(crate) mod setup;
+pub(crate) mod slack;
+pub(crate) mod slack_status;
 
-/// A catalog entry; each half (`http_integration`/`watcher`) is optional.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoteCatalogPart {
+    pub url: String,
+    pub oauth_guide: serde_json::Value,
+}
+
+/// Remote MCP or a watcher / HTTP tool pair.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CatalogEntry {
     /// URL-safe id for `install_common_integration`; default integration name.
@@ -20,10 +37,12 @@ pub struct CatalogEntry {
     pub tags: Vec<String>,
     /// ISO date the entry was last verified to handshake-OK.
     pub verified_at: String,
+    #[serde(default)]
+    pub remote_mcp: Option<RemoteCatalogPart>,
     /// Outbound half via plain HTTP;
-    /// credentials may reuse the companion watcher's (one ask_user total).
+    /// credentials may reuse the companion watcher's (the bot token is collected only once).
     pub http_integration: Option<HttpCatalogPart>,
-    /// Inbound half: watcher that polls for events and fires the agent.
+    /// Inbound half: watcher that receives events and fires the agent.
     pub watcher: Option<WatcherCatalogPart>,
     /// Instruction appended to the install success note for a post-setup
     /// step the user must perform (e.g. Telegram's owner-claim message).
@@ -101,10 +120,16 @@ pub struct EnvCredentialSpec {
     pub where_to_get: Option<String>,
 }
 
-/// The catalog. Add entries one at a time with a verified handshake —
-/// bulk-adding unverified packages defeats the catalog's purpose.
+/// Only compiled provider adapters and fixed vendor endpoints belong here.
 pub fn catalog() -> Vec<CatalogEntry> {
-    vec![telegram_entry()]
+    vec![
+        telegram_entry(),
+        discord::entry(),
+        slack::entry(),
+        gmail::entry(),
+        google_calendar::entry(),
+        bubbles::entry(),
+    ]
 }
 
 /// Look up an entry by slug.
@@ -120,6 +145,7 @@ fn telegram_entry() -> CatalogEntry {
     // no MCP layer needed. Both halves share one TELEGRAM_BOT_TOKEN,
     // collected once via the watcher's ask_user and reused by name.
     CatalogEntry {
+        remote_mcp: None,
         slug: "telegram".into(),
         name: "Telegram".into(),
         description: "Send and receive messages via a Telegram bot. \

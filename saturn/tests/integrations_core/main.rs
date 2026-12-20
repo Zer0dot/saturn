@@ -1,7 +1,9 @@
 #[path = "../common/mod.rs"]
 mod common;
 
+mod discord_access;
 mod integrations;
+mod slack_pair;
 mod tools_catalog;
 
 mod membership;

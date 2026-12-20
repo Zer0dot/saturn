@@ -299,7 +299,18 @@ async fn legacy_pair(pool: &SqlitePool, agent: &str) -> (String, String) {
     .await
     .unwrap();
     let mut config = watcher.config.clone();
-    for key in ["priority", "catalog_origin", "credential_collection_count"] {
+    // Neither half of a pre-migration install had a catalog pairing marker.
+    let mut sender = http.config.clone();
+    sender.as_object_mut().unwrap().remove("common_install");
+    db::update_integration(pool, &http.id, None, Some(&sender.to_string()), None)
+        .await
+        .unwrap();
+    for key in [
+        "priority",
+        "catalog_origin",
+        "credential_collection_count",
+        "common_install",
+    ] {
         config.as_object_mut().unwrap().remove(key);
     }
     config["persistent"] = json!(false);

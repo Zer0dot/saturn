@@ -60,7 +60,16 @@ pub(super) async fn list_embeds(
             can_authorize: auth_supported && crate::mcp::remote::needs_authorization(&row),
             status: derive_status(&row.kind, &row.config),
             id: row.id,
-            name: row.title,
+            name: if row.config["common_install"]["slug"] == "bubbles" {
+                match crate::tools::mcp_catalog::bubbles::validated_url(
+                    row.config["server_target"].as_str().unwrap_or_default(),
+                ) {
+                    Ok(url) => format!("{} · {url}", row.title),
+                    Err(_) => row.title,
+                }
+            } else {
+                row.title
+            },
             kind: row.kind,
         })
         .collect::<Vec<_>>();
@@ -116,6 +125,16 @@ pub(super) async fn list_inventory(State(state): State<AppState>) -> Response {
 pub(super) fn diagnostics(row: &db::Integration) -> Vec<(String, String)> {
     let mut facts = Vec::new();
     let config = &row.config;
+    if row.kind == "watcher"
+        && row.created_by_kind == "agent"
+        && super::slack_pair::supports_pairing(config)
+        && config.get("slack_routes").is_none()
+        && config["credential_refs"]
+            .as_array()
+            .is_some_and(|refs| refs.len() == 2)
+    {
+        facts.push(("slack_pairable".into(), "true".into()));
+    }
     for field in ["enabled", "persistent", "priority", "ephemeral", "oneshot"] {
         if let Some(value) = config.get(field).and_then(|v| v.as_bool()) {
             facts.push((field.to_owned(), value.to_string()));

@@ -374,6 +374,13 @@ async fn apply_config_patch(
             response_mode,
             max_response_bytes,
         } => {
+            if tools::mcp_catalog::Chat::installed(existing_config).is_some() {
+                return Err(error_response(
+                    StatusCode::BAD_REQUEST,
+                    "catalog_tool",
+                    "Reinstall the chat integration to change its channel",
+                ));
+            }
             let mut cfg: HttpIntegrationConfig = serde_json::from_value(existing_config.clone())
                 .map_err(|_| {
                     error_response(
@@ -458,13 +465,18 @@ async fn apply_config_patch(
                     "Invalid HTTP response policy",
                 )
             })?;
-            serde_json::to_value(IntegrationConfig::Http(cfg)).map_err(|_| {
+            let mut patched = serde_json::to_value(IntegrationConfig::Http(cfg)).map_err(|_| {
                 error_response(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "invalid_config",
                     "Failed to re-serialize patched HTTP config",
                 )
-            })
+            })?;
+            // Server-owned pairing metadata isn't part of the public HTTP schema.
+            if let Some(install) = existing_config.get("common_install") {
+                patched["common_install"] = install.clone();
+            }
+            Ok(patched)
         }
         // Non-http kinds can't exist yet (create returns 422); unreachable until wired.
         _ => Err(error_response(

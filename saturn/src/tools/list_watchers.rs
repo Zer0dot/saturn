@@ -20,7 +20,7 @@ pub fn tool() -> Tool {
              last_poll_outcome (including skipped_no_target/skipped_no_workspace), \
              last_poll_output, last_poll_duration_ms, and last_errors. \
              Skips are readiness checks, not external polls; last_polled_at tracks actual polls. \
-             A watcher's `mode` is `shell` (runs `poll_command`) or `http_poll` (Saturn \
+             A watcher's `mode` is `realtime` (chat socket), `shell` (runs `poll_command`) or `http_poll` (Saturn \
              fetches in-process; an empty `poll_command` is then by design, not a fault). \
              Read-only.",
         )
@@ -97,6 +97,43 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
             &cfg,
             is_creator,
         );
+        if super::mcp_catalog::Chat::installed(&w.config).is_some() {
+            if is_creator && w.config["common_install"]["slug"] == "discord" {
+                if let Ok(policy) =
+                    super::mcp_catalog::discord_policy::Policy::parse(&w.config["common_install"])
+                {
+                    summary["discord"] = json!(policy);
+                }
+            }
+            if is_creator && w.config["common_install"]["slug"] == "slack" {
+                let r = &w.config["slack_routes"];
+                summary["slack"] = json!({"paired":r["owner"].is_string(),"owner":r["owner"],"team":r["team"],"allowed_user_ids":w.config["common_install"]["allowed_user_ids"]});
+            }
+            summary["mode"] = json!("realtime");
+            if db::watcher_has_unaccepted_credentials(ctx.pool, &w.id)
+                .await
+                .unwrap_or(true)
+            {
+                summary["status"] = json!("pending_credentials");
+            }
+            if is_creator
+                && matches!(
+                    w.config["common_install"]["discord_mode"].as_str(),
+                    Some("dm" | "both")
+                )
+            {
+                let owner = w.config["common_install"]["user_id"]
+                    .as_str()
+                    .unwrap_or_default();
+                summary["owner_dm"] =
+                    json!(if w.config["discord_routes"]["dm"][owner].is_string() {
+                        "paired"
+                    } else {
+                        "not paired: send one DM when connected"
+                    });
+            }
+            summary.as_object_mut().unwrap().remove("http_poll");
+        }
         summary["attached_agents"] = json!(attached_agents);
         summary["has_live_target"] = json!(has_live_target);
         out.push(summary);

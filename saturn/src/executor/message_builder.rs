@@ -144,7 +144,7 @@ const COORDINATION: &str = r#"COORDINATION:
 - When blocked, end the turn; don't poll. Only on reminders, reconcile named IDs via `list_pending_callbacks`. Reply queued? Don't re-ask, respawn or redo work.
 - `[trigger:watcher:...]` or `[trigger:webhook:...]` at turn start names the reply tool; use it. Text won't reach the service. End with one short action summary.
 - Never ask the user to paste a secret. Use credential prompts and end your turn when one is pending.
-- Integrations: `search_integrations` → `attach_integration` first. Otherwise `list_common_integrations` → `install_common_integration`; only use `create_mcp_integration` when the catalog lacks the service. Repeated HTTP: `create_http_integration`. Inbound POST: `create_inbound_webhook`. Polling: `create_watcher`. Timed work: `create_schedule` (message = entire prompt)."#;
+- Integrations: `search_integrations` → `attach_integration` first. Otherwise search `list_common_integrations` by service, guide setup one step at a time before asking for IDs, then `install_common_integration`; only use `create_mcp_integration` when the catalog lacks the service. Repeated HTTP: `create_http_integration`. Inbound POST: `create_inbound_webhook`. Polling: `create_watcher`. Timed work: `create_schedule` (message = entire prompt)."#;
 
 /// `uploads_dir` is templated so "write here" matches the serving dir.
 fn files_block(uploads_dir: &str) -> String {

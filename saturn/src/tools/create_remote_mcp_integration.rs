@@ -14,7 +14,7 @@ use super::{ToolContext, ToolResult};
 use crate::api::integrations::{CredentialStatus, McpServerKind, McpStatus};
 use crate::db;
 use crate::events::{self, IntegrationActor, SystemEvent};
-use crate::mcp::remote::{self, net, url_secret, RemoteAuthMode, RemoteSpec, BEARER_ENV};
+use crate::mcp::remote::{self, net, url_secret, BEARER_ENV};
 use crate::mcp::McpError;
 use genai::chat::Tool;
 use serde_json::{json, Value};
@@ -71,6 +71,15 @@ pub async fn exec(
     args: &Value,
     activity: Option<&mut super::ToolActivity>,
 ) -> ToolResult {
+    create(ctx, args, activity, None).await
+}
+
+pub(super) async fn create(
+    ctx: &ToolContext<'_>,
+    args: &Value,
+    activity: Option<&mut super::ToolActivity>,
+    catalog_slug: Option<&str>,
+) -> ToolResult {
     let name = match mcp_name(args) {
         Ok(n) => n,
         Err(msg) => return ToolResult::Error(msg),
@@ -93,6 +102,10 @@ pub async fn exec(
     let guide = match args.get("oauth_guide") {
         None => None,
         Some(_) if bearer => return ToolResult::Error("oauth_guide requires OAuth".into()),
+        Some(value) if catalog_slug.is_some() => match validated_guide(value) {
+            Ok(guide) => Some(guide),
+            Err(msg) => return ToolResult::Error(msg),
+        },
         Some(value) => {
             let guide = match validated_guide(value) {
                 Ok(g) => g,
@@ -137,6 +150,9 @@ pub async fn exec(
         "auth": if bearer { "bearer" } else { "oauth" },
         "env_var_names": secrets,
     });
+    if let Some(slug) = catalog_slug {
+        config["common_install"] = json!({"slug":slug,"prefix":name});
+    }
     if let Some(guide) = guide {
         config["oauth_guide"] = guide;
     }
@@ -209,12 +225,9 @@ pub async fn exec(
         }));
     }
 
-    let spec = RemoteSpec {
-        integration_id: integration.id.clone(),
-        url,
-        auth: RemoteAuthMode::OAuth,
-        credential_key: ctx.credential_key.clone(),
-        url_secrets: HashMap::new(),
+    let spec = match remote::spec_from_row(ctx.pool, ctx.credential_key, &integration).await {
+        Ok(spec) => spec,
+        Err(e) => return ToolResult::Error(format!("Failed to prepare remote server: {e}")),
     };
     let result = if activity.is_some() {
         ctx.mcp.register_remote_for_tool(spec).await

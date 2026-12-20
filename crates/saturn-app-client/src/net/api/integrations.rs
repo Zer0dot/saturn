@@ -387,3 +387,38 @@ fn authorization_failure(status: u16, submitting: bool) -> &'static str {
         _ => "Could not prepare sign-in. Check the MCP server URL and OAuth support.",
     }
 }
+
+#[derive(Deserialize)]
+pub struct SlackPairingCode {
+    pub code: String,
+    pub expires: i64,
+}
+
+pub async fn generate_slack_code(agent: &str, id: &str) -> Result<SlackPairingCode, &'static str> {
+    const FAILED: &str = "Could not generate a code. Try again.";
+    let response = post(&format!(
+        "{BASE_URL}/agents/{agent}/integrations/{id}/slack-pair"
+    ))
+    .cache(web_sys::RequestCache::NoStore)
+    .send()
+    .await
+    .map_err(|_| FAILED)?;
+    match response.status() {
+        200 => response.json().await.map_err(|_| FAILED),
+        403 => Err("Only the owner of both Slack tokens can generate a code."),
+        409 => {
+            let body = response
+                .json::<serde_json::Value>()
+                .await
+                .map_err(|_| FAILED)?;
+            Err(match body["code"].as_str() {
+                Some("slack_already_paired") => "Slack is already paired.",
+                Some("slack_not_ready") => {
+                    "Enable Slack and complete both token prompts. Reinstall legacy watchers."
+                }
+                _ => FAILED,
+            })
+        }
+        _ => Err(FAILED),
+    }
+}

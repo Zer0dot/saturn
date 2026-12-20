@@ -362,7 +362,8 @@ pub(crate) async fn update_pending_mcp_guide(
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let ids: Vec<String> = sqlx::query_scalar(
         "SELECT i.id FROM integrations i JOIN agent_integrations ai ON ai.integration_id = i.id
-         WHERE i.kind = 'mcp' AND i.title = ? AND ai.agent_id = ? LIMIT 2",
+         WHERE i.kind = 'mcp' AND i.title = ? AND ai.agent_id = ?
+           AND json_type(i.config, '$.common_install') IS NULL LIMIT 2",
     )
     .bind(name)
     .bind(agent_id)

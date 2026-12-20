@@ -2233,11 +2233,11 @@ require explicit confirmation and send `scopes: []`, `accept_default_scopes: tru
 endpoints and checks the URLs before returning the consent link. Never send credentials in chat.
 
 Agents can supply an `oauth_guide` to `create_remote_mcp_integration`, including on a repeat
-call with the same name and URL for an integration awaiting authorization. For Gmail label lookup:
+call with the same name and URL for an integration awaiting authorization. Guided servers require a grant even when tool discovery is public. For Gmail label lookup:
 
 ```json
 {
-  "name": "gmail", "url": "https://gmailmcp.googleapis.com/mcp/v1",
+  "name": "gmail", "url": "https://gmailmcp.googleapis.com/mcp/v1self",
   "oauth_guide": {
     "client_url": "https://console.cloud.google.com/auth/overview/personal?apis=ws,wsmcp,tasksmcp&clientType=web&isAgent=true",
     "steps": ["Choose Web application in personal mode.", "Register Saturn’s redirect URI.", "Check Use this client for an AI-powered agent."],

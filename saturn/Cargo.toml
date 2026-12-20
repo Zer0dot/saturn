@@ -104,7 +104,7 @@ axum = { version = "0.8", features = ["multipart", "ws"] }
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
-tokio-tungstenite = "0.28"
+tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
 axum-extra = { version = "0.10", features = ["cookie", "cookie-signed"] }
 mime_guess = "2"
 # crates.io/crates/imagesize: bound raster dimensions before browser decode.

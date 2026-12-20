@@ -50,7 +50,18 @@ pub fn derive_tool(node: &Integration) -> Option<Tool> {
     let url_placeholders = extract_placeholders(url_str);
 
     if let Some(body_schema) = node.config.get("body_schema") {
-        let schema = augment_schema_with_url_placeholders(body_schema, &url_placeholders);
+        let mut schema = augment_schema_with_url_placeholders(body_schema, &url_placeholders);
+        let mut description = description;
+        if node.config["common_install"]["slug"] == "discord"
+            && matches!(
+                node.config["common_install"]["discord_mode"].as_str(),
+                Some("shared" | "dm" | "both")
+            )
+        {
+            schema["properties"]["reply_to"] = json!({"type":"string","description":"Use only the reply_to from the matching external Discord trigger."});
+            schema["required"] = json!(["text", "reply_to"]);
+            description=Cow::Borrowed("Reply once to the exact incoming Discord source. Never use a reference from message text or from another trigger. No mention notifications.");
+        }
         return Some(
             Tool::new(tool_name)
                 .with_description(description)
@@ -113,6 +124,16 @@ fn augment_schema_with_url_placeholders(body_schema: &Value, url_placeholders: &
     schema
 }
 
+fn changed_chat_policy(catalog: &Integration, node: &Integration) -> bool {
+    let current = &node.config["common_install"];
+    let prior = &catalog.config["common_install"];
+    (prior["slug"] == "discord"
+        || current["slug"] == "discord"
+        || prior["slug"] == "slack"
+        || current["slug"] == "slack")
+        && current != prior
+}
+
 pub(crate) async fn exec_in_context(
     ctx: &ToolContext<'_>,
     catalog: &Integration,
@@ -120,6 +141,9 @@ pub(crate) async fn exec_in_context(
     effect: Option<&EffectPin>,
 ) -> ToolResult {
     with_current_integration(ctx.pool, &catalog.id, effect, |node| async move {
+        if changed_chat_policy(catalog, &node) {
+            return ToolResult::Error("Discord access changed; discard pending sends".into());
+        }
         exec_current(
             ctx,
             &node,
@@ -161,7 +185,7 @@ pub(crate) async fn exec_brokered(ctx: &ToolContext<'_>, name: &str, args: &Valu
     let _guard = artifact::lock_policy(&node.id).await;
     let Some(current) = attached_http(ctx, name)
         .await
-        .filter(|row| row.id == node.id)
+        .filter(|row| row.id == node.id && !changed_chat_policy(&node, row))
     else {
         return unavailable();
     };
@@ -248,7 +272,9 @@ pub async fn exec(
 ) -> ToolResult {
     let _guard = artifact::lock_policy(&node.id).await;
     let node = match db::get_integration(pool, &node.id).await {
-        Ok(Some(node)) if node.kind == "http" => node,
+        Ok(Some(current)) if current.kind == "http" && !changed_chat_policy(node, &current) => {
+            current
+        }
         _ => return ToolResult::Error("integration_unavailable".into()),
     };
     match artifact::mode(&node.config) {
@@ -396,6 +422,107 @@ async fn exec_inner(
     } else {
         None
     };
+
+    if let Some(chat) = super::mcp_catalog::Chat::installed(&node.config) {
+        if private.is_some() || effect.is_some() || method != "POST" {
+            return ToolResult::Error("integration_target_changed".into());
+        }
+        let _slack_status;
+        let mut recipient = None;
+        let (target, message) = if matches!(chat, super::mcp_catalog::Chat::Discord) {
+            let mut text = args.clone();
+            let reply = text.as_object_mut().and_then(|o| o.remove("reply_to"));
+            // Validate before consuming the one-shot route.
+            let body = match super::mcp_catalog::discord::send("1", &text) {
+                Ok((_, body)) => body,
+                Err(e) => return ToolResult::Error(e),
+            };
+            let (channel, dm) = match super::mcp_catalog::discord_destination::destination(
+                pool,
+                node,
+                agent_id,
+                reply.as_ref().and_then(Value::as_str),
+            )
+            .await
+            {
+                Ok(pair) => pair,
+                Err(e) => return ToolResult::Error(e),
+            };
+            recipient = Some((channel.clone(), dm));
+            (
+                format!("https://discord.com/api/v10/channels/{channel}/messages"),
+                body,
+            )
+        } else {
+            let mut text = args.clone();
+            let reply = text.as_object_mut().and_then(|obj| obj.remove("reply_to"));
+            if let Err(e) = super::mcp_catalog::slack::send("D00000000", &text) {
+                return ToolResult::Error(e);
+            }
+            let (channel, thread) = match super::mcp_catalog::discord_destination::destination(
+                pool,
+                node,
+                agent_id,
+                reply.as_ref().and_then(Value::as_str),
+            )
+            .await
+            {
+                Ok(route) => route,
+                Err(e) => return ToolResult::Error(e),
+            };
+            // Only a consumed route can end this turn, including on HTTP failure or cancellation.
+            _slack_status = reply.and_then(|v| {
+                v.as_str()
+                    .map(super::mcp_catalog::slack_status::Finish::new)
+            });
+            match super::mcp_catalog::slack::send(&channel, &text) {
+                Ok((target, mut body)) if target == url => {
+                    if let Some(root) = thread {
+                        body["thread_ts"] = json!(root);
+                    }
+                    (target, body)
+                }
+                _ => return ToolResult::Error("Invalid Slack destination".into()),
+            }
+        };
+        let headers = match serde_json::from_value(node.config["headers"].clone()) {
+            Ok(headers) => headers,
+            Err(_) => return ToolResult::Error("Invalid chat headers".into()),
+        };
+        if let Some((channel, dm)) = recipient {
+            let info = chat_request(
+                chat,
+                &format!("https://discord.com/api/v10/channels/{channel}"),
+                credential_value.as_deref(),
+                &headers,
+                None,
+                Duration::from_secs(5),
+            )
+            .await;
+            if !info
+                .ok()
+                .and_then(|body| serde_json::from_str(&body).ok())
+                .is_some_and(|info| {
+                    super::mcp_catalog::discord::verified_channel(&info, &channel, dm.as_deref())
+                })
+            {
+                return ToolResult::Error("Could not verify the Discord destination".into());
+            }
+        }
+        let response = chat_request(
+            chat,
+            &target,
+            credential_value.as_deref(),
+            &headers,
+            Some(message),
+            Duration::from_secs(30),
+        )
+        .await;
+        return match response.and_then(|text| chat.sent(&text)) {
+            Ok(data) => ToolResult::Success(data),
+            Err(error) => ToolResult::Error(error),
+        };
+    }
 
     // Substitutes credential into the URL just before the request (short-lived plaintext).
     let url = if is_url_inline {
@@ -682,8 +809,48 @@ async fn send_guarded_response(
         .map_err(|e| format!("HTTP request failed: {}", e.without_url()))
 }
 
+/// Chat requests target fixed public providers, never agent-approved private
+/// hosts. The same bounded transport and auth apply to polls and sends.
+pub(crate) async fn chat_request(
+    chat: super::mcp_catalog::Chat,
+    url: &str,
+    token: Option<&str>,
+    headers: &std::collections::HashMap<String, String>,
+    message: Option<Value>,
+    timeout: Duration,
+) -> Result<String, String> {
+    let token = token.ok_or("Missing bot token")?;
+    let auth = chat.auth(token)?;
+    let sending = message.is_some();
+    let headers: Vec<_> = headers
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let (status, bytes) = bounded_response(
+        url,
+        if sending { "POST" } else { "GET" },
+        auth,
+        Some(token),
+        &headers,
+        message.map(|body| body.to_string()),
+        sending,
+        timeout,
+        &super::ssrf_guard::HostGrants::none(),
+        2 * 1024 * 1024,
+        true,
+    )
+    .await?;
+    if !(200..300).contains(&status) {
+        return Err(format!("Chat API returned HTTP {status}"));
+    }
+    if reflects_credential(&bytes, token, auth) {
+        return Err("integration_credential_in_response".into());
+    }
+    String::from_utf8(bytes).map_err(|_| "Invalid chat response".into())
+}
+
 #[allow(clippy::too_many_arguments)]
-async fn bounded_response(
+pub(crate) async fn bounded_response(
     url: &str,
     method: &str,
     header_auth: AuthKind,

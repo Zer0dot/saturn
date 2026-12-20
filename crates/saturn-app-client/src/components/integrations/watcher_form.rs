@@ -1,11 +1,11 @@
-//! Watcher integration detail modal — read-only.
+//! Watcher integration detail modal.
 //!
 //! `update_watcher`/`delete_watcher` agent tools own the lifecycle; REST PUT
 //! only accepts `kind=http` config_patch. Removal still works via DELETE.
 
 use dioxus::prelude::*;
 
-use crate::components::integrations::{DetailField, DetailModal};
+use super::{slack::SlackPairing, DetailField, DetailModal};
 use crate::helpers::format::{relative_time, truncate_text};
 use crate::helpers::watcher::humanize_interval;
 use crate::models::{Integration, IntegrationConfig, WatcherConfig};
@@ -52,6 +52,16 @@ pub fn WatcherDetailModal(integration: Integration, on_close: EventHandler<()>) 
 
             div {
                 class: "px-4 py-3 space-y-3 text-xs text-gray-300",
+
+                if cfg.common_install.as_ref().is_some_and(|install| install.slug == "slack") {
+                    DetailField { label: "Slack pairing".to_string(),
+                        SlackPairing {
+                            key: "{integration.agent_id}:{integration.id}",
+                            agent_id: integration.agent_id.clone(),
+                            integration_id: integration.id.clone(),
+                        }
+                    }
+                }
 
                 DetailField { label: "Cadence".to_string(),
                     div { class: "text-gray-100", "{cadence_line}" }
@@ -135,5 +145,43 @@ pub fn WatcherDetailModal(integration: Integration, on_close: EventHandler<()>) 
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{IntegrationsState, ToastState};
+    use serde_json::json;
+
+    fn render(config: serde_json::Value) -> String {
+        let detail: Integration = serde_json::from_value(json!({
+            "id": "watcher", "agent_id": "agent", "kind": "watcher", "name": "slack-watcher",
+            "scope": "self_only", "created_at": 0, "config": config
+        }))
+        .unwrap();
+        let mut dom = VirtualDom::new_with_props(
+            |integration: Integration| {
+                use_context_provider(|| Signal::new(IntegrationsState::default()));
+                use_context_provider(|| Signal::new(ToastState::default()));
+                rsx! { WatcherDetailModal { integration, on_close: |_| {} } }
+            },
+            detail,
+        );
+        dom.rebuild_in_place();
+        dioxus_ssr::render(&dom)
+    }
+
+    #[test]
+    fn slack_pairing_uses_install_metadata_not_the_watcher_name() {
+        let button = "Generate pairing code";
+        assert!(
+            render(json!({"kind":"watcher", "common_install":{"slug":"slack"}})).contains(button)
+        );
+        assert!(
+            !render(json!({"kind":"watcher", "common_install":{"slug":"discord"}}))
+                .contains(button)
+        );
+        assert!(!render(json!({"kind":"watcher"})).contains(button));
     }
 }

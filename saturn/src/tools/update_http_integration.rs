@@ -201,6 +201,11 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         }
     }
 
+    if super::mcp_catalog::Chat::installed(&integration.config).is_some() {
+        return ToolResult::Error(
+            "Chat tools are bound to their channel. Uninstall and reinstall to change it.".into(),
+        );
+    }
     let mut config = integration.config.clone();
     let obj = match config.as_object_mut() {
         Some(o) => o,

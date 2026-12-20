@@ -370,10 +370,9 @@ pub(crate) async fn spawn_watcher_credential_callback(
         .map(|w| format!(" (find this at: {})", w))
         .unwrap_or_default();
     let question = format!(
-        "{} Provide the value for environment variable `{}`{}. {} \
-         \n\nThis credential will be encrypted at rest and substituted into the \
-         watcher's spawn env at poll time. The agent never sees plaintext.",
-        intro, cred_name, where_part, cred_prompt
+        "Provide the value for `{}`. {}{} {} \
+         \n\nThis credential will be encrypted at rest and used by the watcher at poll time.",
+        cred_name, intro, where_part, cred_prompt
     );
     request_integration_credential(
         ctx.pool,
@@ -508,6 +507,9 @@ pub async fn resolve_reuse_source(
     source: &db::Integration,
     from_env_var: Option<&str>,
 ) -> Result<(Option<String>, String), String> {
+    if super::mcp_catalog::Chat::installed(&source.config).is_some() {
+        return Err("Channel-bound bot tokens cannot be reused by shell watchers".into());
+    }
     match source.kind.as_str() {
         "mcp" => {
             let var = from_env_var.ok_or_else(|| {

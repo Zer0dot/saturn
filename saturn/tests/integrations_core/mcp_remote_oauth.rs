@@ -17,6 +17,7 @@ use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 use crate::common;
+mod google;
 
 #[derive(Clone, Default)]
 struct Provider {

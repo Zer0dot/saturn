@@ -5,6 +5,7 @@ use super::{
 };
 use crate::db::{self, CallbackStatus, CredentialPurpose, MessageSender, MessageType, User};
 use crate::events::{self, SystemEvent};
+use crate::tools::discord_approval;
 use crate::util::truncate;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
@@ -553,7 +554,7 @@ async fn handle_callback_response(
     } else {
         None
     };
-    let public_answer = refusal.unwrap_or(public_answer);
+    let mut public_answer = refusal.unwrap_or(public_answer);
     let _publication = crate::callback_delivery::UserAnswerGuard::new(agent_id);
     let credential_outcome =
         if let Some(purpose @ (CredentialPurpose::Mcp | CredentialPurpose::Watcher)) =
@@ -563,6 +564,18 @@ async fn handle_callback_response(
                 state, user, agent_id, &callback, purpose, payload,
             )
             .await
+        } else if matches!(
+            public_purpose,
+            Some(discord_approval::PURPOSE | discord_approval::SLACK_PURPOSE)
+        ) {
+            public_answer =
+                match discord_approval::answer(state, &callback, &user.id, payload).await {
+                    Ok(Some(answer)) => answer,
+                    Ok(None) => return callback_already_resolved(),
+                    Err(e) => return db_error(e),
+                };
+            emit_callback_fulfilled(state, &callback, public_answer);
+            Ok(())
         } else {
             // First response wins before any integration or grant side effects.
             match db::fulfill_callback(&state.pool, callback_id).await {

@@ -5,6 +5,7 @@
 //! is not exposed for edit. Auth: caller must be creator or attached target.
 
 use super::create_watcher::MAX_TIMEOUT_SECONDS;
+use super::mcp_catalog::discord_policy::{Mode, Policy};
 use super::{ToolContext, ToolResult};
 use crate::api::integrations::WatcherConfig;
 use crate::db;
@@ -16,23 +17,29 @@ use crate::tools::integration_auth::{
 use genai::chat::Tool;
 use serde_json::{json, Value};
 
+const DISCORD_FIELDS: [&str; 4] = [
+    "discord_mode",
+    "channel_id",
+    "allowed_user_ids",
+    "allow_all",
+];
+
 pub fn tool() -> Tool {
     Tool::new("update_watcher")
         .with_description(
-            "Update a watcher by `integration_id`; omit fields to preserve them. Editable: \
-             `name`, `description`, `poll_command`, `interval_seconds`, `on_fire_message`, \
-             `timeout_seconds`, `enabled`, `persistent`, `priority`. Delivery changes apply \
-             to the next fire. `priority: true` requires `persistent: true` and interrupts \
-             the recipient ahead of ordinary messages. Re-enabling reseeds `next_fire_at = now()` \
-             and resets consecutive errors. Caller must be creator OR attached."
+            "Patch a created or attached watcher. Re-enabling resets errors. For shared-agent sender edits use list_watchers first; submit separately and await token owner approval."
         )
         .with_schema(json!({
             "type": "object",
             "properties": {
                 "integration_id": {
                     "type": "string",
-                    "description": "Watcher's integration ID (from list_watchers or create_watcher)."
+                    "description": "From list_watchers."
                 },
+                "discord_mode": {"type":"string", "enum":["private","dm","shared","both"], "description":"Discord inputs. dm removes the channel."},
+                "channel_id": {"type":"string", "description":"Discord channel."},
+                "allowed_user_ids": {"type":"array", "maxItems":8, "items":{"type":"string"}, "description":"Replace extra Slack or Discord IDs. [] restores owner only."},
+                "allow_all": {"type":"boolean", "description":"Explicitly open ALL enabled Discord inputs."},
                 "name": { "type": "string" },
                 "description": { "type": "string" },
                 "poll_command": { "type": "string" },
@@ -72,7 +79,9 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         _ => return ToolResult::Error("'priority' must be a boolean".into()),
     };
 
-    if new_name.is_none()
+    let access_edit = DISCORD_FIELDS.iter().any(|key| args.get(*key).is_some());
+    if !access_edit
+        && new_name.is_none()
         && new_description.is_none()
         && new_poll_command.is_none()
         && new_interval.is_none()
@@ -123,6 +132,17 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         return ToolResult::Error(format!("Existing watcher config failed to parse: {}", e));
     }
 
+    if access_edit {
+        return request_access_change(ctx, &integration, args).await;
+    }
+
+    if new_persistent == Some(false)
+        && super::mcp_catalog::Chat::installed(&integration.config).is_some()
+    {
+        return ToolResult::Error(
+            "Discord and Slack require persistent delivery to prevent replay".into(),
+        );
+    }
     let mut patch = serde_json::Map::new();
     if let Some(priority) = new_priority {
         patch.insert("priority".into(), json!(priority));
@@ -198,6 +218,11 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
             }
             Err(e) => return ToolResult::Error(format!("Failed to update watcher: {}", e)),
         };
+    if super::mcp_catalog::Chat::installed(&integration.config).is_some()
+        && new_enabled == Some(false)
+    {
+        ctx.watcher_runtime.cancel(integration_id);
+    }
     if update.errors_reset {
         fields_changed.push("consecutive_errors".into());
     }
@@ -220,4 +245,86 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         "fields_changed": fields_changed,
         "next_fire_at_reseeded": update.reseeded_next_fire_at,
     }))
+}
+
+fn discord_policy_patch(prior: &Value, args: &Value) -> Result<Policy, String> {
+    let current = Policy::parse(prior)?;
+    let mut next = json!(current);
+    for (key, value) in args.as_object().ok_or("Expected watcher update fields")? {
+        if DISCORD_FIELDS.contains(&key.as_str()) {
+            next[key] = value.clone();
+        } else if key != "integration_id" {
+            return Err(
+                "Submit Discord access fields separately; the owner ID cannot change.".into(),
+            );
+        }
+    }
+    if args.get("allowed_user_ids").is_some() && args.get("allow_all").is_none() {
+        next["allow_all"] = json!(false);
+    }
+    if next["discord_mode"] == "dm" && args.get("channel_id").is_none() {
+        next["channel_id"] = Value::Null;
+    }
+    let next = Policy::parse(&next)?;
+    let changed_sources =
+        current.discord_mode != next.discord_mode || current.channel_id != next.channel_id;
+    if changed_sources && next.allow_all && args.get("allow_all").is_none() {
+        return Err("Set allow_all explicitly when changing sources open to everyone.".into());
+    }
+    if changed_sources && next.discord_mode == Mode::Private {
+        return Err(
+            "Cannot redirect full agent history to another private channel. Use a fresh agent."
+                .into(),
+        );
+    }
+    Ok(next)
+}
+
+async fn request_access_change(
+    ctx: &ToolContext<'_>,
+    watcher: &db::Integration,
+    args: &Value,
+) -> ToolResult {
+    let prior = &watcher.config["common_install"];
+    if watcher.created_by_kind != "agent" || watcher.created_by_id != ctx.agent_id {
+        return ToolResult::Error("Only the watcher creator can request access changes.".into());
+    }
+    let (mut proposed, summary) = match prior["slug"].as_str() {
+        Some("discord") => {
+            let policy = match discord_policy_patch(prior, args) {
+                Ok(policy) => policy,
+                Err(e) => return ToolResult::Error(e),
+            };
+            let summary = format!(
+                "Replace Discord access for agent {} (watcher {})? {} Previous routes reset; send a new message after reconnect.",
+                ctx.agent_id, watcher.id, policy.summary()
+            );
+            (json!(policy), summary)
+        }
+        Some("slack") => match super::discord_approval::slack_patch(watcher, args) {
+            Ok(change) => change,
+            Err(e) => return ToolResult::Error(e),
+        },
+        _ => {
+            return ToolResult::Error("Access settings require a Discord or Slack watcher.".into())
+        }
+    };
+    let attached = match db::get_integrations_for_agent(ctx.pool, ctx.agent_id).await {
+        Ok(rows) => rows,
+        Err(e) => return ToolResult::Error(format!("DB error: {e}")),
+    };
+    let Some(prefix) = prior["prefix"].as_str() else {
+        return ToolResult::Error("Missing chat install prefix.".into());
+    };
+    let rows = super::uninstall_common_integration::installed_rows(&attached, prefix, ctx.agent_id);
+    let Some(sender) = rows.iter().find(|row| row.kind == "http") else {
+        return ToolResult::Error("Missing chat sender.".into());
+    };
+    if rows.len() != 2 || !rows.iter().any(|row| row.id == watcher.id) {
+        return ToolResult::Error("Expected one matching chat install.".into());
+    }
+    proposed["slug"] = prior["slug"].clone();
+    proposed["prefix"] = json!(prefix);
+    proposed["revision"] = json!(uuid::Uuid::new_v4().to_string());
+    super::discord_approval::request(ctx, watcher, sender, proposed, summary).await
 }

@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 pub fn tool() -> Tool {
     Tool::new("uninstall_common_integration")
         .with_description(
-            "Remove a catalog-installed integration and all its halves (watcher + tool) at \
+            "Remove your catalog-installed integration (remote MCP or watcher + tool) at \
              once, cleaning up the shared credential. Pass the `name_prefix` it was installed \
              under (the default was the slug, e.g. `telegram`). Prefer this over deleting \
              halves one by one.",
@@ -36,27 +36,28 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         _ => return ToolResult::Error("Missing or empty 'name_prefix'".into()),
     };
 
+    let lock = super::dispatch::file_lock(&format!("common-install:{}", ctx.agent_id));
+    let _install = lock.lock().await;
     // Authz boundary: only integrations attached to the caller are visible.
     let attached = match db::get_integrations_for_agent(ctx.pool, ctx.agent_id).await {
         Ok(v) => v,
         Err(e) => return ToolResult::Error(format!("DB error: {}", e)),
     };
-    let titles = [
-        name_prefix.to_string(),
-        format!("{}-watcher", name_prefix),
-        format!("{}-tool", name_prefix),
-    ];
-    let halves: Vec<db::Integration> = attached
-        .into_iter()
-        .filter(|i| titles.contains(&i.title))
-        .collect();
-
+    let halves = installed_rows(&attached, name_prefix, ctx.agent_id);
+    if halves
+        .iter()
+        .any(|row| row.config.get("common_install").is_some())
+        && halves
+            .iter()
+            .any(|row| row.config.get("common_install").is_none())
+    {
+        return ToolResult::Error(
+            "Ambiguous catalog prefix; remove the conflicting integrations individually".into(),
+        );
+    }
     if halves.is_empty() {
         return ToolResult::Error(format!(
-            "No catalog integration named '{0}' is attached to you (looked for '{0}', \
-             '{0}-watcher', '{0}-tool'). Use list_watchers / list_http_integrations to see \
-             what you have.",
-            name_prefix
+            "No attached catalog install by you under '{name_prefix}'."
         ));
     }
 
@@ -65,6 +66,31 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         return ToolResult::Error(format!("DB error during uninstall: {}", e));
     }
 
+    // Dismiss unanswered secret prompts; a stale card must not solicit a token
+    // after the user has already uninstalled the provider.
+    for id in &ids {
+        let callbacks: Vec<String> = match sqlx::query_scalar(
+            "SELECT id FROM callbacks WHERE purpose_ref = ? AND status = 'pending' AND purpose IN ('watcher_credential','mcp_credential')"
+        ).bind(id).fetch_all(ctx.pool).await {
+            Ok(ids) => ids,
+            Err(error) => { tracing::warn!(%error,"could not find pending catalog credentials"); continue; }
+        };
+        for callback in callbacks {
+            let reason = "Integration uninstalled";
+            if matches!(
+                db::fail_callback(ctx.pool, &callback, reason).await,
+                Ok(true)
+            ) {
+                crate::events::emit(
+                    ctx.events,
+                    crate::events::SystemEvent::CallbackFailed {
+                        id: callback,
+                        reason: reason.into(),
+                    },
+                );
+            }
+        }
+    }
     // All halves are deleted first, so a credential they share is unreferenced.
     let handles = TeardownHandles::from_tool(ctx);
     for h in &halves {
@@ -87,4 +113,45 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         "name_prefix": name_prefix,
         "removed": removed,
     }))
+}
+
+// Telegram predates common_install. Match customized legacy pollers only via
+// a matching sender's credential reference, never by title alone.
+pub(super) fn installed_rows<'a>(
+    attached: &'a [db::Integration],
+    prefix: &str,
+    agent: &str,
+) -> Vec<&'a db::Integration> {
+    let watcher_title = format!("{prefix}-watcher");
+    let sender_title = format!("{prefix}-tool");
+    let ours =
+        |row: &&db::Integration| row.created_by_kind == "agent" && row.created_by_id == agent;
+    let sender_id = |row: &'a db::Integration| {
+        if row.kind != "http"
+            || row.title != sender_title
+            || row.config.get("common_install").is_some()
+            || row.config["url"] != super::mcp_catalog::communication::SEND_URL
+        {
+            return None;
+        }
+        row.config["credential_lookup_name"]
+            .as_str()?
+            .strip_prefix("watcher:")?
+            .strip_suffix(":TELEGRAM_BOT_TOKEN")
+    };
+    let legacy_ids: Vec<_> = attached.iter().filter(ours).filter_map(sender_id).collect();
+    attached
+        .iter()
+        .filter(ours)
+        .filter(|row| {
+            if let Some(install) = row.config.get("common_install") {
+                return install["prefix"] == prefix;
+            }
+            sender_id(row).is_some()
+                || (row.kind == "watcher"
+                    && row.title == watcher_title
+                    && (row.config["catalog_origin"]["slug"] == "telegram"
+                        || legacy_ids.contains(&row.id.as_str())))
+        })
+        .collect()
 }

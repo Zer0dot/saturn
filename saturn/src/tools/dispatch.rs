@@ -219,7 +219,7 @@ pub(crate) async fn execute_tool_with_activity(
         "update_watcher" => update_watcher::exec(ctx, args).await,
         "delete_watcher" => delete_watcher::exec(ctx, args).await,
         "list_common_integrations" => list_common_integrations::exec(ctx, args).await,
-        "install_common_integration" => install_common_integration::exec(ctx, args).await,
+        "install_common_integration" => install_common_integration::exec(ctx, args, activity).await,
         "uninstall_common_integration" => uninstall_common_integration::exec(ctx, args).await,
         "get_timezone" => get_timezone::exec(ctx, args).await,
         "use_skill" => use_skill::exec(ctx, args).await,

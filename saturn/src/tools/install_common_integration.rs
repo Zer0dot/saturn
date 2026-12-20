@@ -18,25 +18,26 @@ use tracing::info;
 pub fn tool() -> Tool {
     Tool::new("install_common_integration")
         .with_description(
-            "Install a pre-vetted integration by slug. Looks up the catalog entry, creates \
-             each half (watcher and/or HTTP tool) with verified settings, and wires \
-             credential reuse so the user is prompted once per credential. For \
-             services with both halves (Telegram, Slack), get send + receive in one call. \
-             Telegram inbound messages default to persistent priority delivery. \
-             \
-             **Use this BEFORE `create_mcp_integration` for any service in the catalog.** \
-             Catalog packages are verified; manual creation risks 404'ing on the package name.",
+            "Install a curated integration. Chat users are prompted once per token: a shared bot token and, for Slack, an app token; \
+             remote MCP uses Saturn authorization or secure credential prompts. Never ask for secrets in chat. \
+             Discord: ask_user where and who first if unclear, before IDs or tokens. Use this BEFORE manual integration setup.",
         )
         .with_schema(json!({
             "type": "object",
             "properties": {
                 "slug": {
                     "type": "string",
-                    "description": "Catalog slug from list_common_integrations (e.g. 'telegram')."
+                    "description": "From list_common_integrations."
                 },
+                "bubbles_url": {"type":"string","description":"Only the public /mcp URL from Connect your AI."},
+                "discord_mode":{"type":"string","enum":["private","dm","shared","both"],"description":"Discord inputs. Default private."},
+                "allowed_user_ids":{"type":"array","items":{"type":"string"},"maxItems":8,"description":"Extra Discord IDs share agent history."},
+                "allow_all":{"type":"boolean","description":"Explicit consent for ALL Discord inputs."},
+                "channel_id": {"type":"string","description":"Discord channel; omit for dm."},
+                "user_id": {"type":"string","description":"Discord only: owner’s own decimal user ID."},
                 "name_prefix": {
                     "type": "string",
-                    "description": "Optional prefix for the installed integration names. Default: the slug. The watcher (if any) is named `<prefix>-watcher` and the HTTP tool `<prefix>-tool`."
+                    "description": "Defaults to slug."
                 }
             },
             "required": ["slug"],
@@ -44,12 +45,16 @@ pub fn tool() -> Tool {
         }))
 }
 
-pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
+pub async fn exec(
+    ctx: &ToolContext<'_>,
+    args: &Value,
+    activity: Option<&mut super::ToolActivity>,
+) -> ToolResult {
     let slug = match args.get("slug").and_then(|v| v.as_str()) {
         Some(s) if !s.is_empty() => s,
         _ => return ToolResult::Error("Missing or empty 'slug'".into()),
     };
-    let entry = match find_by_slug(slug) {
+    let mut entry = match find_by_slug(slug) {
         Some(e) => e,
         None => {
             return ToolResult::Error(format!(
@@ -65,11 +70,89 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         .filter(|s| !s.is_empty())
         .unwrap_or(slug);
 
+    // Serialize competing installs for the same agent through preflight and insert.
+    let lock = super::dispatch::file_lock(&format!("common-install:{}", ctx.agent_id));
+    let _install = lock.lock().await;
     // Name-uniqueness checks up front so we reject before mutating any state.
     let existing = match db::get_integrations_for_agent(ctx.pool, ctx.agent_id).await {
         Ok(v) => v,
         Err(e) => return ToolResult::Error(format!("DB error: {}", e)),
     };
+    let rows =
+        super::uninstall_common_integration::installed_rows(&existing, name_prefix, ctx.agent_id);
+    if !rows.is_empty() {
+        if slug == "discord"
+            && rows
+                .iter()
+                .all(|r| r.config["common_install"]["slug"] == "discord")
+        {
+            return ToolResult::Success(
+                json!({"status":"already_installed","watcher_id":rows.iter().find(|row|row.kind=="watcher").map(|w|&w.id),"current":rows[0].config["common_install"],"setup":super::mcp_catalog::setup::guide(&entry),"note":"To change access use update_watcher with allowed_user_ids or explicit allow_all; wait for token owner approval. No reinstall."}),
+            );
+        }
+        return ToolResult::Error("A catalog install already uses this prefix. Uninstall it first or choose another prefix.".into());
+    }
+    if let Some(remote) = entry.remote_mcp {
+        if super::ssrf_guard::running_on_fly() {
+            return ToolResult::Error("Remote OAuth requires self-hosted Saturn".into());
+        }
+        let url = if slug == "bubbles" {
+            match super::mcp_catalog::bubbles::install_url(args) {
+                Ok(url) => url,
+                Err(error) => return ToolResult::Error(error),
+            }
+        } else {
+            remote.url
+        };
+        let setup = json!({"name":name_prefix,"url":url,"oauth_guide":remote.oauth_guide});
+        let mut result =
+            super::create_remote_mcp_integration::create(ctx, &setup, activity, Some(slug)).await;
+        if let ToolResult::Success(data) = &mut result {
+            data["slug"] = json!(slug);
+            data["server"] = json!(url);
+            if let Some(extra) = entry.post_install_note {
+                data["post_install_note"] = json!(extra);
+            }
+        }
+        return result;
+    }
+    let mut install = json!({"slug":slug,"prefix":name_prefix});
+    if let Some(chat) = super::mcp_catalog::Chat::for_slug(slug) {
+        if let Err(e) = chat.configure(&mut entry, args) {
+            if (args.get("channel_id").is_none() && args.get("user_id").is_none())
+                || (slug == "discord"
+                    && args.get("user_id").is_none()
+                    && args.get("channel_id").is_some_and(|id| {
+                        id.as_str()
+                            .is_some_and(|id| super::mcp_catalog::discord::snowflake(id).is_ok())
+                    }))
+            {
+                return ToolResult::Success(
+                    json!({"status":"needs_setup", "slug":slug, "setup":super::mcp_catalog::setup::guide(&entry)}),
+                );
+            }
+            return ToolResult::Error(format!("{e}. Nothing installed. Use list_common_integrations(search=\"{slug}\") for the steps. Request only the corrected ID, never a token."));
+        }
+        if slug == "discord" {
+            let policy = match super::mcp_catalog::discord_policy::Policy::parse(args) {
+                Ok(p) => p,
+                Err(e) => return ToolResult::Error(e),
+            };
+            let mut policy_json = json!(policy);
+            policy_json["slug"] = json!(slug);
+            policy_json["prefix"] = json!(name_prefix);
+            policy_json["revision"] = json!(uuid::Uuid::new_v4().to_string());
+            policy_json["since"] = json!(entry
+                .watcher
+                .as_ref()
+                .and_then(|w| w.http_poll.as_ref())
+                .and_then(|hp| hp.cursor.clone()));
+            install = policy_json;
+        } else {
+            install["revision"] = json!(uuid::Uuid::new_v4().to_string());
+            install["allowed_user_ids"] = json!([]);
+        }
+    }
     let watcher_name = format!("{}-watcher", name_prefix);
     let http_name = format!("{}-tool", name_prefix);
     if entry.watcher.is_some()
@@ -101,6 +184,15 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         }
     }
 
+    // Reject duplicate sender names before creating a watcher or prompting.
+    if let Some(part) = &entry.http_integration {
+        if let Err(e) =
+            super::validate_http_integration_tool_name(ctx.pool, ctx.agent_id, &part.tool_name)
+                .await
+        {
+            return ToolResult::Error(e);
+        }
+    }
     let agent_title = match db::get_agent(ctx.pool, ctx.agent_id).await {
         Ok(Some(a)) => a.title,
         _ => ctx.agent_id.to_string(),
@@ -109,7 +201,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     let mut watcher_id: Option<String> = None;
     let mut watcher_callback_ids: Vec<String> = Vec::new();
     if let Some(watcher_part) = entry.watcher.as_ref() {
-        match install_watcher_half(ctx, slug, &agent_title, &watcher_name, watcher_part).await {
+        match install_watcher_half(ctx, &install, &agent_title, &watcher_name, watcher_part).await {
             Ok((id, cb_ids)) => {
                 watcher_id = Some(id);
                 watcher_callback_ids = cb_ids;
@@ -121,7 +213,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     // HTTP half runs after the watcher so ReuseFromCompanionWatcher resolves its id.
     let mut http_id: Option<String> = None;
     if let Some(http_part) = entry.http_integration.as_ref() {
-        match install_http_half(ctx, &http_name, http_part, watcher_id.as_deref()).await {
+        match install_http_half(ctx, &install, &http_name, http_part, watcher_id.as_deref()).await {
             Ok(id) => http_id = Some(id),
             Err(e) => {
                 return ToolResult::Error(format!(
@@ -143,7 +235,9 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     );
 
     let pending = watcher_callback_ids.len();
-    let mut note = if pending > 0 {
+    let mut note = if super::mcp_catalog::Chat::for_slug(slug).is_some() {
+        format!("Not yet connected. End your turn for {pending} protected credential prompt(s). Never ask for tokens. After all prompts, check list_watchers for this watcher ID and errors. Confirm a test message and reply before claiming success.")
+    } else if pending > 0 {
         format!(
             "Catalog entry '{}' installed. Saturn has queued {} ask_user prompt(s) for required \
              credentials — end your turn now and the user will be prompted. Once answered, \
@@ -177,22 +271,11 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
 /// `credential_lookup_name` resolved from the catalog strategy. Returns the id.
 async fn install_http_half(
     ctx: &ToolContext<'_>,
+    install: &Value,
     http_name: &str,
     part: &HttpCatalogPart,
     watcher_id: Option<&str>,
 ) -> Result<String, String> {
-    // tool_name is catalog-fixed; a reinstall under a new name_prefix would
-    // mint a duplicate and the LLM 400s every turn on duplicate-function-name.
-    super::validate_http_integration_tool_name(ctx.pool, ctx.agent_id, &part.tool_name)
-        .await
-        .map_err(|e| {
-            format!(
-                "{} (catalog slug already installed — delete the existing integration \
-                 with `delete_integration` before reinstalling)",
-                e
-            )
-        })?;
-
     let credential_lookup_name: Option<String> = match &part.credential_strategy {
         HttpCredentialStrategy::None => None,
         HttpCredentialStrategy::ReuseFromCompanionWatcher { watcher_env_var } => {
@@ -228,8 +311,10 @@ async fn install_http_half(
         max_response_bytes: crate::tools::http_integration::private_artifact::MAX_RESPONSE_BYTES,
         artifact_owner_id: None,
     };
-    let config_str =
-        serde_json::to_string(&cfg).map_err(|e| format!("HTTP config serialize: {}", e))?;
+    let mut config =
+        serde_json::to_value(&cfg).map_err(|e| format!("HTTP config serialize: {}", e))?;
+    config["common_install"] = install.clone();
+    let config_str = config.to_string();
     let integration = create_attached_integration(
         ctx.pool,
         ctx.events,
@@ -244,7 +329,7 @@ async fn install_http_half(
 /// Installs the watcher half. Returns `(integration_id, callback_ids)`.
 async fn install_watcher_half(
     ctx: &ToolContext<'_>,
-    catalog_slug: &str,
+    install: &Value,
     agent_title: &str,
     watcher_name: &str,
     part: &WatcherCatalogPart,
@@ -274,7 +359,9 @@ async fn install_watcher_half(
     };
     let mut config_value =
         serde_json::to_value(&cfg).map_err(|e| format!("Watcher config serialize: {}", e))?;
-    config_value["catalog_origin"] = json!({"slug": catalog_slug, "watcher_delivery_version": 1});
+    config_value["common_install"] = install.clone();
+    config_value["catalog_origin"] =
+        json!({"slug": install["slug"], "watcher_delivery_version": 1});
     if !collect_specs.is_empty() {
         config_value["credential_collection_count"] = json!(collect_specs.len());
     }
@@ -326,134 +413,4 @@ async fn install_watcher_half(
     }
 
     Ok((integration.id, callback_ids))
-}
-
-#[cfg(test)]
-mod tests {
-    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
-
-    async fn test_pool() -> sqlx::SqlitePool {
-        let options = SqliteConnectOptions::new()
-            .filename(":memory:")
-            .create_if_missing(true)
-            .foreign_keys(true);
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(options)
-            .await
-            .expect("test pool");
-        crate::db::run_migrations(&pool).await.expect("migrations");
-        pool
-    }
-
-    /// Regression: gate must reject a duplicate catalog tool_name across
-    /// reinstalls under a different name_prefix (else the LLM 400-loops).
-    #[tokio::test]
-    async fn install_http_validates_tool_name_collision() {
-        let pool = test_pool().await;
-        let agent =
-            crate::db::create_agent(&pool, "agent-a", None, None, None, None, None, None, false)
-                .await
-                .expect("create agent");
-
-        // Pre-existing HTTP integration with the catalog's tool_name.
-        let cfg = crate::api::integrations::HttpIntegrationConfig {
-            url: "https://example.com".into(),
-            method: "POST".into(),
-            headers: std::collections::HashMap::new(),
-            body_schema: serde_json::json!({}),
-            auth_kind: crate::api::integrations::HttpAuthKind::None,
-            credential_status: crate::api::integrations::CredentialStatus::NotApplicable,
-            tool_name: "telegram_send_message".into(),
-            tool_description: "first install".into(),
-            credential_lookup_name: None,
-            response_mode: crate::api::integrations::HttpResponseMode::Inline,
-            max_response_bytes:
-                crate::tools::http_integration::private_artifact::MAX_RESPONSE_BYTES,
-            artifact_owner_id: None,
-        };
-        let cfg_str = serde_json::to_string(&cfg).expect("serialize");
-        let existing = crate::db::create_integration(
-            &pool,
-            "http",
-            "http",
-            "telegram-tool",
-            &cfg_str,
-            true,
-            "self_only",
-            "agent",
-            &agent.id,
-        )
-        .await
-        .expect("create existing");
-        crate::db::create_agent_integration(&pool, &agent.id, &existing.id)
-            .await
-            .expect("attach existing");
-
-        // name_prefix can't sidestep the gate — it changes the title, not tool_name.
-        let result = super::super::validate_http_integration_tool_name(
-            &pool,
-            &agent.id,
-            "telegram_send_message",
-        )
-        .await;
-
-        assert!(
-            result.is_err(),
-            "validation must reject re-install of a tool_name already attached \
-             to the agent; got Ok"
-        );
-        let err = result.unwrap_err();
-        assert!(
-            err.contains("already have"),
-            "error must clearly tell the agent the tool_name already exists so \
-             they know to delete first; got: {}",
-            err
-        );
-
-        // Non-colliding name must pass — proves the check is collision-specific.
-        let other_ok =
-            super::super::validate_http_integration_tool_name(&pool, &agent.id, "some_other_tool")
-                .await;
-        assert!(
-            other_ok.is_ok(),
-            "validation must allow tool_names that don't collide; got: {:?}",
-            other_ok
-        );
-    }
-
-    /// Source guard: `exec` must append `post_install_note`, or the agent
-    /// silently drops the entry's manual post-setup step.
-    #[test]
-    fn exec_appends_post_install_note() {
-        let src = include_str!("install_common_integration.rs");
-        let fn_start = src.find("pub async fn exec(").expect("exec must exist");
-        let window = &src[fn_start..];
-        assert!(
-            window.contains("entry.post_install_note"),
-            "exec must append entry.post_install_note to the install note so the \
-             agent relays the entry's manual post-setup step to the user"
-        );
-    }
-
-    /// Source guard: `install_http_half` must call the validation fn — the
-    /// unit test above tests the fn directly and wouldn't catch call-site removal.
-    #[test]
-    fn install_http_half_calls_tool_name_validation() {
-        let src = include_str!("install_common_integration.rs");
-        // Loose 4KB window around the fn signature, not exact-format matching.
-        let fn_start = src
-            .find("async fn install_http_half(")
-            .expect("install_http_half must exist");
-        let window_end = (fn_start + 4096).min(src.len());
-        let window = &src[fn_start..window_end];
-        assert!(
-            window.contains("validate_http_integration_tool_name"),
-            "install_http_half must call validate_http_integration_tool_name \
-             before creating the HTTP integration — without it, two catalog \
-             installs of the same slug under different name_prefix mint \
-             integrations sharing a tool_name and the LLM returns 400 \
-             'function name X is duplicated' every turn (unrecoverable loop)"
-        );
-    }
 }

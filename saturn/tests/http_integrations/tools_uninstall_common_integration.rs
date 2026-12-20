@@ -195,7 +195,7 @@ async fn uninstall_purges_pending_trigger_messages() {
         &agent.id,
         "watcher",
         "tg-watcher",
-        json!({"credential_refs": []}),
+        json!({"credential_refs": [], "catalog_origin":{"slug":"telegram"}}),
     )
     .await;
     let queued = crate::common::create_test_message(
@@ -244,4 +244,44 @@ async fn uninstall_purges_pending_trigger_messages() {
 
     assert!(matches!(result, ToolResult::Success(_)));
     assert!(db::get_message(&pool, &queued.id).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn legacy_telegram_reserves_its_prefix_and_keeps_custom_poller_paired() {
+    use crate::common::exec_tool;
+    use saturn::tools::ToolResult;
+    let pool = test_pool().await;
+    let agent = create_test_agent(&pool, "legacy", None).await;
+    let watcher = seed_integration(
+        &pool,
+        &agent.id,
+        "watcher",
+        "tg-watcher",
+        json!({"poll_command":"custom"}),
+    )
+    .await;
+    let sender=seed_integration(&pool,&agent.id,"http","tg-tool",json!({"url":"https://api.telegram.org/bot{{$credential}}/sendMessage","credential_lookup_name":format!("watcher:{watcher}:TELEGRAM_BOT_TOKEN")})).await;
+    assert!(matches!(
+        exec_tool(
+            &pool,
+            &agent.id,
+            "install_common_integration",
+            json!({"slug":"gmail","name_prefix":"tg"})
+        )
+        .await,
+        ToolResult::Error(_)
+    ));
+    assert!(matches!(
+        exec_tool(
+            &pool,
+            &agent.id,
+            "uninstall_common_integration",
+            json!({"name_prefix":"tg"})
+        )
+        .await,
+        ToolResult::Success(_)
+    ));
+    for id in [sender, watcher] {
+        assert!(db::get_integration(&pool, &id).await.unwrap().is_none());
+    }
 }

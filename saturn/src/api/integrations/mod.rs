@@ -2,8 +2,7 @@
 //!
 //! HTTP integrations are fully wired; MCP/Schedule/Webhook payload shapes are
 //! defined for the visualizer but POST returns `422 kind_not_yet_implemented`.
-//! Access policy: session-gated only — any logged-in user can CRUD any
-//! agent's integrations (no per-agent ownership yet).
+//! Slack pairing also requires ownership of both credentials.
 
 pub use crate::tools::http_integration::private_artifact::HttpResponseMode;
 
@@ -16,6 +15,7 @@ mod helpers;
 mod inventory;
 mod membership;
 mod read;
+mod slack_pair;
 mod test_runner;
 
 use super::AppState;
@@ -103,7 +103,20 @@ pub enum IntegrationConfig {
     Mcp(McpIntegrationConfig),
     Schedule(ScheduleConfig),
     Webhook(WebhookConfig),
-    Watcher(WatcherConfig),
+    Watcher(WatcherDetail),
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct WatcherDetail {
+    #[serde(flatten)]
+    config: WatcherConfig,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    common_install: Option<InstallSummary>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct InstallSummary {
+    slug: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -372,7 +385,7 @@ impl std::fmt::Debug for PlaintextSecret {
 // MCP/Schedule/Webhook variant fields aren't read yet (handlers return 422).
 #[allow(dead_code)]
 #[derive(Debug, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CreateIntegrationRequest {
     Http {
         name: String,
@@ -517,6 +530,10 @@ pub fn routes() -> axum::Router<AppState> {
                 .delete(delete_integration),
         )
         .route(
+            "/agents/{id}/integrations/{int_id}/slack-pair",
+            post(slack_pair::issue),
+        )
+        .route(
             "/agents/{id}/integrations/{int_id}/test",
             post(test_integration),
         )
@@ -600,7 +617,12 @@ fn parse_config(id: &str, kind: &str, value: &serde_json::Value) -> IntegrationC
             if config.last_errors_version == 0 {
                 config.last_errors.clear();
             }
-            IntegrationConfig::Watcher(config)
+            IntegrationConfig::Watcher(WatcherDetail {
+                config,
+                common_install: value["common_install"]["slug"]
+                    .as_str()
+                    .map(|slug| InstallSummary { slug: slug.into() }),
+            })
         }),
         _ => Err(serde::de::Error::custom("unknown kind")),
     };

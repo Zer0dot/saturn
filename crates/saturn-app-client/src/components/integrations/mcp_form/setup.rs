@@ -82,7 +82,7 @@ pub(super) fn SetupForm(setup: Box<McpSetup>, on_prepare: EventHandler<Option<Va
                 onclick: move |_| {
                     let redirect = redirect.clone();
                     async move {
-                        let copied = copy(&redirect).await;
+                        let copied = crate::components::integrations::copy(&redirect).await;
                         feedback.set(if copied { "Copied" } else { "Copy failed — select URI above" });
                     }
                 }, "{feedback}"
@@ -138,19 +138,6 @@ pub(super) fn SetupForm(setup: Box<McpSetup>, on_prepare: EventHandler<Option<Va
             }
         }
     }
-}
-
-async fn copy(text: &str) -> bool {
-    let Some(window) = web_sys::window() else {
-        return false;
-    };
-    let navigator = window.navigator();
-    if !js_sys::Reflect::has(navigator.as_ref(), &"clipboard".into()).unwrap_or(false) {
-        return false;
-    }
-    wasm_bindgen_futures::JsFuture::from(navigator.clipboard().write_text(text))
-        .await
-        .is_ok()
 }
 
 #[cfg(test)]

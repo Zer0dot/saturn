@@ -135,11 +135,18 @@ pub struct WebhookConfig {
     pub last_received_at: Option<i64>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CommonInstall {
+    pub slug: String,
+}
+
 /// Saturn runs `poll_command` in the sandbox on a cadence; exit 0 +
 /// non-empty stdout fires a system message (empty stdout = no fire, no LLM
 /// cost). Read-only here — `update_watcher`/`delete_watcher` own the lifecycle.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WatcherConfig {
+    #[serde(default)]
+    pub common_install: Option<CommonInstall>,
     #[serde(default)]
     pub poll_command: String,
     #[serde(default)]
