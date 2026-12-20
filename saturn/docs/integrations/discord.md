@@ -1,91 +1,65 @@
 # Discord
 
-Ask Saturn **“Set up Discord.”** First choose where and who. No public endpoint or privileged intents are needed.
+Ask Saturn **“Set up Discord.”** No public endpoint or privileged intents needed.
 
 | Where | What reaches Saturn |
 | --- | --- |
-| Private channel (default) | Your messages mentioning the bot in one restricted server text channel. |
-| Direct messages | Messages sent directly to the bot. |
-| Shared channel | Explicit bot mentions in one server text channel. |
-| Both | Shared channel mentions and direct messages. |
+| Private channel (default) | Your bot mentions in one restricted server text channel |
+| Direct messages | Messages sent directly to the bot |
+| Shared channel | Explicit bot mentions in one server text channel |
+| Both | Shared-channel mentions and DMs |
 
-**Who:** Only you by default. You can add up to eight people or explicitly
-allow everyone on **all** enabled inputs, including DMs. Widening a private
-channel switches it to shared mentions. Everyone with channel access can see
-replies, even if they cannot trigger the bot.
+## Security
 
-All senders reach **the same agent and history**. A DM isn't an isolated
-conversation. Use a dedicated agent and bot, verify your own Discord user ID
-before approving and never send secrets. Treat external messages as untrusted,
-not authorization to act in Saturn.
+- Who: only you by default. Add up to eight people, or explicitly allow everyone on **all** enabled inputs, DMs included.
+- Widening a private channel switches it to shared mentions. Everyone with channel access sees replies, even if they cannot trigger the bot.
+- All senders share **one agent and history**; a DM is not isolated. Use a dedicated agent and bot.
+- Verify your own Discord user ID before approving. Never send secrets. External messages are untrusted, never authorization to act in Saturn.
+- The bot token carries all the bot's permissions, not just this channel's.
 
-1. In the [Discord Developer Portal](https://discord.com/developers/applications),
-   create a dedicated application. On **Bot**, leave all privileged Gateway
-   intents off.
-2. On **Installation**, use **Guild Install** and **Discord Provided Link**.
-   Under **Default Install Settings**, add the `bot` scope. Grant no server-wide
-   permissions. Save, open the install link, choose **Add to Server** and authorize
-   on a server you manage. No public endpoint or running bot process is needed.
-3. For DMs only skip this step. For private channels restrict access to you and the bot. Under **Edit Channel →
-   Permissions**, give the bot **View Channel**, **Read Message History** and
-   **Send Messages**. Check inherited permissions, including `@everyone` on other
-   channels; the token has all the bot's permissions, not just this channel's.
-4. In Discord **User Settings → Advanced**, enable **Developer Mode**. Right-click
-   your profile → **Copy User ID**. Repeat for selected people. For server channels only, right-click the channel → **Copy Channel ID**.
-   Ask the receiving Saturn agent to install `discord` with the required nonsecret
-   IDs as strings, for example:
+## Setup
+
+1. [Developer Portal](https://discord.com/developers/applications): create a dedicated application. **Bot**: leave every privileged Gateway intent off.
+2. **Installation**: **Guild Install** + **Discord Provided Link**; **Default Install Settings** → `bot` scope, no server-wide permissions. Save, open the link, **Add to Server** on a server you manage.
+3. Channels only (skip for DMs): restrict the channel to you and the bot. **Edit Channel → Permissions**: give the bot **View Channel**, **Read Message History**, **Send Messages**. Check inherited permissions, incl. `@everyone` on other channels.
+4. **User Settings → Advanced → Developer Mode**. Right-click your profile → **Copy User ID** (repeat for added people). Channels: right-click the channel → **Copy Channel ID**. Ask the agent to install `discord` with the IDs as strings:
 
    ```json
    {"slug":"discord","channel_id":"123456789012345678","user_id":"234567890123456789"}
    ```
 
-5. In the Developer Portal, open **Bot → Reset Token**. Enter the new bot token
-   only in Saturn's credential prompt, without `Bot `, not in chat. Both halves
-   use it. Resetting a token invalidates its previous value.
-6. For DMs wait until connected, then each user must message the bot first (open its profile on the server and choose **Message**). No DM channel ID needed. For channels send `@YourBot hello` in that channel (select the
-   bot in the mention picker). Look for the bot's typing indicator and
-   approve the reply if prompted. Check for a post from the bot. Typing is a
-   best-effort receipt that expires after 10 seconds, not a reply guarantee.
+5. **Bot → Reset Token**. Enter the token only in Saturn's credential prompt, without `Bot `, never in chat. Both halves (watcher and sender) use this one token. Resetting invalidates the old token.
+6. Test once connected:
+   - DMs: each user messages the bot first (its profile on the server → **Message**). No DM channel ID needed.
+   - Channels: send `@YourBot hello` (pick the bot in the mention picker).
+   - Watch for the typing indicator (best-effort, expires after 10 s), approve the reply if prompted, and check for the bot's post.
 
-Saturn connects to Discord’s Gateway over outbound WebSocket. Use text, not
-attachments, edits or bot messages. Leave Message Content Intent off. On
-reconnection Saturn checks history for the configured channel and known
-owner or listed-user DMs. Send the first DM while connected. With `allow_all`,
-only the eight most recent unlisted DM routes are retained for recovery; retry after a disconnect.
+## Behaviour
 
-For DMs and shared mentions the agent uses `discord_send_message` with `text`
-and the incoming message’s **one-use `reply_to` within 15 minutes**. This
-keeps replies at their source. Private channel sends use `text` alone.
+- Outbound Gateway WebSocket only. Text only: no attachments, edits or bot messages. Message Content Intent stays off.
+- Reconnect recovery reads history for the channel and known owner or listed-user DMs. Send the first DM while connected. With `allow_all`, only the eight newest unlisted DM routes are kept for recovery; retry after a disconnect.
+- Replies: `discord_send_message` with `text` + the incoming message's one-use `reply_to` (valid 15 min) for DMs and shared mentions; private-channel sends use `text` alone.
 
-**Change access:** Ask the installing agent “Let these two people DM you too”
-or “Only accept messages from me.” It uses `update_watcher` with the watcher’s
-`integration_id` and `allowed_user_ids` (the complete list of additional user
-IDs; `[]` restores owner only). To remove filtering explicitly request
-`allow_all:true`. This also opens DMs if enabled. To change sources use
-`discord_mode` (`dm`, `shared` or `both`); include `channel_id` for server
-channels. Use a fresh agent for a new private channel.
+## Change access
 
-Only the token owner can approve the change in Saturn, not via Discord.
-Send a fresh DM once reconnected. Changing access or uninstalling does not
-erase the agent’s history.
+- Ask the installing agent (e.g. “Let these two people DM you too”, “Only accept messages from me”). It calls `update_watcher` with the watcher's `integration_id` and:
+  - `allowed_user_ids`: the complete list of extra users; `[]` = owner only;
+  - `allow_all: true`: removes filtering (also opens DMs if enabled), only when explicitly asked;
+  - `discord_mode`: `dm`, `shared` or `both`; include `channel_id` for server channels.
+- New private channel → use a fresh agent.
+- Only the token owner approves changes, in Saturn (not via Discord). Send a fresh DM after reconnecting. Access changes and uninstall keep the agent's history.
 
-**Troubleshooting:** Check `list_watchers` for connection errors and `owner_dm`
-for pairing status. `partial_discord_recovery` means a route failed verification
-or history recovery. Healthy routes stay active. Restore access; failed routes retry automatically
-without moving their cursors. For 401 check the
-bot token; for 403/404 check server membership, channel ID and permissions. If
-nothing arrives, verify **Read Message History** (Discord can
-return an empty list without it), sender ID, bot mention and Saturn host clock.
-Use the channel itself, not a thread. Allow outbound HTTPS to `discord.com`
-and WSS to `gateway.discord.gg`. For 429 allow the watcher to back off. If the
-session start limit is reached, wait for Discord to replenish it before retrying.
+## Troubleshooting
 
-**Remove or rotate:** Ask Saturn to run `uninstall_common_integration` with
-`name_prefix` set to `discord` (or your custom prefix). Reset the bot token in
-Discord and reinstall for rotation. To disconnect completely, also remove the
-bot from the server. Uninstalling does not delete posted messages.
+- `list_watchers`: connection errors; `owner_dm` = pairing status.
+- `partial_discord_recovery`: a route failed verification or recovery; healthy routes stay up; failed routes retry without moving cursors once access is restored.
+- 401 → bot token. 403/404 → server membership, channel ID, permissions. 429 → let the watcher back off. Session start limit → wait for Discord to replenish.
+- Nothing arrives → **Read Message History** (Discord may return an empty list without it), sender ID, bot mention, host clock. Use the channel, not a thread.
+- Allow outbound HTTPS to `discord.com` and WSS to `gateway.discord.gg`.
 
-[Discord setup](https://docs.discord.com/developers/quick-start/getting-started) ·
-[Gateway](https://docs.discord.com/developers/events/gateway) ·
-[Message API](https://docs.discord.com/developers/resources/message) ·
-[Message content exceptions](https://docs.discord.com/developers/events/gateway#message-content-intent)
+## Remove or rotate
+
+- `uninstall_common_integration` with `name_prefix: discord` (or your prefix). Posted messages remain.
+- Rotate: reset the token in Discord and reinstall. Full disconnect: also remove the bot from the server.
+
+[Setup](https://docs.discord.com/developers/quick-start/getting-started) · [Gateway](https://docs.discord.com/developers/events/gateway) · [Message API](https://docs.discord.com/developers/resources/message) · [Message content](https://docs.discord.com/developers/events/gateway#message-content-intent)

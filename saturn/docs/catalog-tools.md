@@ -1,8 +1,11 @@
 # Catalog packages
 
-`save_tool(directory, forked_from?)` snapshots a self-contained directory from the caller's managed workspace. Try it first; saving never executes it. Only include files intended to be shared across the Saturn instance. A published name identifies one revision; publish improvements under a new name and set `forked_from`.
+## Publish
 
-The directory must contain `tool.json` and the named executable:
+- `save_tool(directory, forked_from?)` snapshots a self-contained directory from the caller's workspace. Saving never executes it; test first.
+- Include only files meant for every agent on the instance; ship code and assets inside the package.
+- A name is one revision: publish changes under a new name with `forked_from`.
+- The directory holds `tool.json` and the named executable:
 
 ```json
 {
@@ -16,10 +19,25 @@ The directory must contain `tool.json` and the named executable:
 }
 ```
 
-Version 1 accepts local schemas with `type`, `enum`, `properties`, `required`, `additionalProperties` (boolean), `items`, `title`, and `description`, plus boolean schemas. It does not fetch references or install dependencies. Platform can be `linux` or `linux-<architecture>`; dependencies are command names on the managed job's baseline PATH. Ship supporting code and assets in the package rather than referring to the publisher's workspace.
+- Schemas: local only; `type`, `enum`, `properties`, `required`, `additionalProperties` (boolean), `items`, `title`, `description`, boolean schemas. References are not fetched.
+- `platform`: `linux` or `linux-<arch>`. `dependencies`: command names on the managed job's baseline `PATH`; nothing is installed.
 
-`browse_tools(query)` returns a few package summaries and input schemas. `use_tool(name, arguments)` runs the executable from the caller's working directory. Read one JSON value from stdin; write one JSON value to stdout and diagnostics to stderr. The snapshot is read-only. Put large results in the caller's workspace and return a path as data. In an output schema, mark an actual file result with `type: "string", format: "workspace-file"`; Saturn checks it is a regular file in the caller’s private workspace. A path is not an artifact grant. `attach_tool`, `detach_tool`, and `swap_tool` change the caller's pins without executing packages. Only pinned summaries enter the prompt, after compaction. Tool Scout suggestions do not pin packages.
+## Run
 
-An optional call-scoped Unix stream at `SATURN_ACTION_FD` accepts newline-separated JSON requests. The initial adapter is `{"operation":"http_integration","integration":"attached_tool_name","arguments":{}}`; a successful reply is `{"result":...}`. The runtime checks the current caller's attachment and target grants. A denied or pending action ends the invocation; the runtime does not request new approval, promote an ephemeral caller to its parent, or retry a write. An interrupted call might already have produced an external effect. Credentials are neither passed to the process nor returned by the broker; use trusted integration targets, just as for ordinary HTTP integrations.
+- `browse_tools(query)`: a few summaries with input schemas.
+- `use_tool(name, arguments)`: runs from the caller's working directory; one JSON value on stdin, one on stdout, diagnostics on stderr; the snapshot is read-only.
+- Large results go to the caller's workspace as a returned path. `format: "workspace-file"` on a string output → Saturn checks it is a regular file in the caller's private workspace. A path is not an artifact grant.
+- `attach_tool`, `detach_tool`, `swap_tool` change the caller's pins without executing. Only pinned summaries enter the prompt (after compaction). Tool Scout suggestions do not pin.
 
-A pinned tool is retained. An unpinned tool expires after 14 days from publication, its last successful call, or its final detach, whichever is latest. Failed invocations, discovery, and suggestions do not renew it. Expired names cannot be reassigned.
+## Action broker
+
+- Optional call-scoped Unix stream at `SATURN_ACTION_FD`; newline-separated JSON requests.
+- Request `{"operation":"http_integration","integration":"<attached tool_name>","arguments":{}}` → `{"result":…}`.
+- The runtime checks the caller's attachment and target grants. A denied or pending action ends the call: no new approval, no promotion of a fork to its parent, no write retry.
+- Credentials never reach the process or the reply. An interrupted call may already have had an external effect.
+
+## Retention
+
+- Pinned tools are kept.
+- Unpinned tools expire 14 days after the latest of: publication, last successful call, final detach. Failures, discovery and suggestions do not renew.
+- Expired names are never reassigned.

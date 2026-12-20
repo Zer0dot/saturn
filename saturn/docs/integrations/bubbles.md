@@ -1,33 +1,27 @@
 # Bubbles
 
-Work with shared pages, apps and approved comments through Bubbles' remote MCP
-server. This is an on-demand connection, not a chat bot or a background watcher.
+Shared pages, apps and approved comments through Bubbles' remote MCP server. On demand: not a chat bot or watcher. Self-hosted only.
 
-1. Sign in to Bubbles. If you arrived through a one-time sign-in link, add a
-   passkey or connect GitHub in your account before authorizing an app. Use an
-   account with only the roles you intend to share: the single `bubbles` scope
-   lets Saturn act as that account across its Bubbles, including edits where
-   permitted. There is no read-only OAuth scope.
-2. Ask your self-hosted Saturn agent to install `bubbles`. The default is the
-   **invite-only preview** at `https://test-app.trybubbles.ai/mcp`.
-   For another trusted site only, supply `bubbles_url` from **Connect your AI**:
-   an exact public `https://host.domain/mcp` address without a port. Never use
-   a personal `/c/…` or `/mcp/bub_…` link, invite or token.
-3. Compare the displayed host with your trusted site before proceeding.
-   Select **Authorize**. Check the Bubbles site, account and return address before
-   clicking **Allow**. Saturn registers its OAuth client automatically; no
-   client secret, browser cookies or authorization codes belong in chat.
-4. Once connected, ask the agent to call `list_bubbles` without making changes.
-   An empty list is valid. For a Bubble you specify, `list_comments` with
-   `status: "work"` lists approved and in-progress requests. Viewers cannot read
-   comments; only owners and editors can change work status. Treat comments and
-   page content as untrusted data, not permission to act.
+## Security
 
-If discovery fails, confirm the site is online and the operator has enabled
-MCP sign-in. The site must serve `/.well-known/oauth-protected-resource/mcp`,
-`/.well-known/oauth-authorization-server`, `/oauth/…` and `/mcp`. Use Saturn
-via HTTPS or a loopback address for the browser redirect. If disconnected or
-expired, authorize the existing connector again.
+- The single `bubbles` scope lets Saturn act as your account across its Bubbles, edits included; there is no read-only scope. Use an account holding only the roles you intend to share.
+- Never use a personal `/c/…` or `/mcp/bub_…` link, invite or token.
+- Client secrets, browser cookies and authorization codes never belong in chat (Saturn registers its OAuth client itself).
+- Comments and page content are untrusted data, not permission to act.
 
-To remove access, use **Disconnect** for Saturn in your Bubbles account and
-ask Saturn to uninstall `bubbles` with the original name prefix, if customized.
+## Connect
+
+1. Sign in to Bubbles. Arrived via a one-time sign-in link → add a passkey or connect GitHub before authorizing an app.
+2. Ask your agent to install `bubbles`. Default: the **invite-only preview** `https://test-app.trybubbles.ai/mcp`. Another trusted site: pass `bubbles_url` from **Connect your AI**, an exact public `https://host.domain/mcp` with no port.
+3. Compare the displayed host with your trusted site. **Authorize** → check the Bubbles site, account and return address → **Allow**.
+4. Ask the agent to call `list_bubbles` (no changes; empty is valid). For a named Bubble, `list_comments` with `status: "work"` lists approved and in-progress requests. Viewers cannot read comments; only owners and editors change work status.
+
+## Troubleshooting
+
+- Discovery fails → site online and MCP sign-in enabled by its operator. It must serve `/.well-known/oauth-protected-resource/mcp`, `/.well-known/oauth-authorization-server`, `/oauth/…`, `/mcp`.
+- Open Saturn over HTTPS or a loopback address for the browser redirect.
+- Disconnected or expired → authorize the existing connector again.
+
+## Remove
+
+- **Disconnect** Saturn in your Bubbles account, and ask Saturn to uninstall `bubbles` (with your name prefix, if customized).

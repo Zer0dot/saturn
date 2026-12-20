@@ -1,48 +1,36 @@
 # Google Calendar
 
-Connect one Google account to self-hosted Saturn for on-demand event lookup.
-Use a trusted canvas: agents attached to this integration use the same Google
-account. Hosted Fly does not support remote MCP OAuth.
-The catalog verification covers the public MCP handshake and tool discovery,
-not a signed-in Calendar request.
+One Google account for on-demand event lookup. Self-hosted only (hosted Fly has no remote MCP OAuth).
 
-1. Ask a persistent agent to install `google-calendar`
-   (`install_common_integration` with `{"slug":"google-calendar"}`).
-   As the Saturn operator, click **Authorize** and **Copy redirect URI**.
-2. Open [Google personal mode](https://console.cloud.google.com/auth/overview/personal?apis=ws,wsmcp,tasksmcp&clientType=web&isAgent=true)
-   with the account you'll use for Calendar. Select or create a dedicated
-   project, name the **Web application**, keep **Use this client for an AI-powered
-   agent** checked, and add the exact copied URI under **Authorized redirect
-   URIs**. Review Google's terms and continue. This shortcut enables Workspace
-   services; it doesn't grant data access.
-3. In Saturn, check the server is `https://calendarmcp.googleapis.com/mcp/v1self`,
-   sign-in is at `accounts.google.com`, and the token endpoint is at
-   `oauth2.googleapis.com`. Enter the client ID and secret **only in Saturn’s
-   setup form**, never in chat. Select only
-   `https://www.googleapis.com/auth/calendar.events.readonly`. This grants
-   event reads across your accessible calendars, not just your primary calendar.
-4. Choose **Save client and prepare sign-in**, follow the sign-in link in the
-   same browser, and approve the requested access. Wait for Saturn to connect.
-5. Use a disposable account with an empty primary calendar for testing. Ask
-   the agent to call `list_events` with `{"pageSize":1}`. An empty result is
-   valid. Even with a status-only reply, the model and conversation history
-   can receive event details. Tool names alone don't verify access: Google publishes the
-   tool list without sign-in, including tools your grant cannot run.
+## Security
 
-Saturn uses Google's [limited endpoint](https://developers.google.com/workspace/guides/mcp-elicitation)
-for clients without interactive Google approval forms. The suggested scope
-permits [event listing](https://developers.google.com/workspace/calendar/api/v3/reference/mcp/tools_list/list_events),
-not edits or listing calendars. Some requests may still require Google approval;
-use Calendar directly for those actions.
+- Every agent attached to the integration uses the same Google account: use a trusted canvas.
+- The suggested scope reads events across all your accessible calendars, not only the primary one.
+- Client ID and secret go only in Saturn's setup form, never in chat.
+- Catalog verification covers the public MCP handshake and tool discovery, not a signed-in Calendar request.
 
-For `redirect_uri_mismatch`, compare the URI including scheme, port and path.
-For blocked access, check Workspace admin policy. If personal mode isn't
-available, follow [Google's manual setup](https://developers.google.com/workspace/calendar/api/guides/configure-mcp-server):
-enable `calendar-json.googleapis.com` and `calendarmcp.googleapis.com`, configure
-consent and test users as applicable, and register the same AI-enabled web client
-and read-only scope. Then resume at step 3.
+## Connect
 
-To disconnect, ask the installing agent to run `uninstall_common_integration`
-with `{"name_prefix":"google-calendar"}` (substitute your custom prefix if used).
-Also revoke the app in [Google Account connections](https://myaccount.google.com/connections).
-Revoking a shared Google project can disconnect its other integrations too.
+1. Ask a persistent agent to install `google-calendar` (`install_common_integration` with `{"slug":"google-calendar"}`). As operator, click **Authorize** → **Copy redirect URI**.
+2. Open [Google personal mode](https://console.cloud.google.com/auth/overview/personal?apis=ws,wsmcp,tasksmcp&clientType=web&isAgent=true) as the Calendar account. Select or create a dedicated project, name the **Web application**, keep **Use this client for an AI-powered agent** checked, add the exact URI under **Authorized redirect URIs**, accept Google's terms. (Enables Workspace services; grants no data access.)
+3. In Saturn check: server `https://calendarmcp.googleapis.com/mcp/v1self`, sign-in at `accounts.google.com`, token endpoint at `oauth2.googleapis.com`. Enter client ID and secret. Select only `https://www.googleapis.com/auth/calendar.events.readonly`.
+4. **Save client and prepare sign-in**, follow the link in the same browser, approve. Wait for Saturn to connect.
+5. Test on a disposable account with an empty primary calendar: ask the agent to call `list_events` with `{"pageSize":1}`. Empty is valid.
+   - Even a status-only reply can put event details into the model and history.
+   - Tool names prove nothing: Google lists tools without sign-in, including ones your grant cannot run.
+
+## Limits
+
+- Saturn uses Google's [limited endpoint](https://developers.google.com/workspace/guides/mcp-elicitation) (no interactive approval forms).
+- The scope permits [listing events](https://developers.google.com/workspace/calendar/api/v3/reference/mcp/tools_list/list_events), not edits or listing calendars. Requests needing Google approval: use Calendar directly.
+
+## Troubleshooting
+
+- `redirect_uri_mismatch`: compare scheme, port and path.
+- Blocked access: check Workspace admin policy.
+- No personal mode: follow [Google's manual setup](https://developers.google.com/workspace/calendar/api/guides/configure-mcp-server): enable `calendar-json.googleapis.com` and `calendarmcp.googleapis.com`, configure consent and test users as needed, register the same AI-enabled web client and read-only scope, then resume at step 3.
+
+## Remove
+
+- Ask the installing agent to run `uninstall_common_integration` with `{"name_prefix":"google-calendar"}` (or your prefix).
+- Revoke the app in [Google Account connections](https://myaccount.google.com/connections). Revoking a shared Google project can disconnect its other integrations.

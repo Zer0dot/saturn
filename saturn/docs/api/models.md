@@ -1,605 +1,299 @@
-# Saturn Data Models & Conventions
+# Saturn Data Models
+
+Routes: [http.md](http.md). Events: [sse.md](sse.md).
 
 ## Conventions
 
-- **Base URL**: `/api/v1`
-- **Body size limit**: 1MB (1,048,576 bytes)
-- **Content-Type**: `application/json` for all request/response bodies
-- **Timestamps**: Unix epoch seconds (`i64`)
-- **Optional fields**: `null` in JSON when absent
-- **Enums**: serialized as snake_case strings
-- **CORS**: `http://localhost` and `http://127.0.0.1` (any port), with credentials. Browsers must
-  enable them on `fetch` and `EventSource` as shown below.
-
-## Authentication
-
-Saturn has two build modes. Within `/api/v1`, `POST /login`, `GET /auth/github/callback`, and
-`GET /auth/github/app/callback` are public; every other endpoint requires an identity cookie and
-otherwise returns `401 Unauthorized` with `code: "unauthorized"`. The GitHub callbacks resolve the
-session themselves and redirect rather than returning ordinary authenticated API responses.
-
-- **Hosted** (default features): HTTP-only `__Host-saturn_session`, HMAC-SHA256-signed with a key
-  derived from `SATURN_SESSION__SECRET`. Its `<identity>:<nonce>` value keys a server-side session;
-  logout revokes it everywhere, with 7-day idle and 30-day absolute expiry. The `__Host-` cookie
-  needs localhost or HTTPS.
-- **Open** (`--no-default-features`; selfhost image): plain, unsigned `saturn_user=<user uuid>` with
-  `HttpOnly; SameSite=Lax; Path=/; Max-Age=34560000` (400 days), but no `Secure`, `__Host-`, session
-  rows, or revocation. User IDs are already exposed by `GET /users`, so this cookie is a name tag,
-  not a credential; the network is the trust boundary, and plain-HTTP VPN/LAN origins work.
-
-The browser handles the cookie after `POST /login`; clients neither construct nor read it. Every
-`fetch` needs `credentials: 'include'`, and every `EventSource` needs `withCredentials: true`.
-Without a same-origin Caddy proxy, only `http://localhost` and `http://127.0.0.1` origins (any port)
-are CORS-allowed in either mode.
-
-**TypeScript:**
-```ts
-// login
-await fetch('/api/v1/login', {
-  method: 'POST',
-  headers: { 'Content-Type': 'application/json' },
-  credentials: 'include',
-  body: JSON.stringify({ display_name: 'alice' }),
-});
-
-// any subsequent request
-await fetch('/api/v1/agents', { credentials: 'include' });
-
-// SSE
-const events = new EventSource('/api/v1/events', { withCredentials: true });
-```
-
-## Error Response
-
-All HTTP errors use `{"error":"Human-readable message","code":"error_code"}`.
-
-| Code | Meaning |
-|------|---------|
-| `unauthorized` | Missing or invalid session cookie (401) |
-| `invalid_display_name` | Login `display_name` is empty after trim or > 64 chars (400) |
-| `db_error` | Internal database error (500) |
-| `not_found` | Resource does not exist (404) |
-| `invalid_status` | Invalid query parameter value (400) |
-| `agent_terminated` | Cannot operate on terminated agent (409) |
-| `already_terminated` | Agent already terminated (409) |
-| `forbidden` | Operation not permitted (403) |
-| `wrong_agent` | Resource belongs to a different agent (403) |
-| `already_processed` | Message already processed, cannot modify (409) |
-| `invalid_attachment` | Attachment path invalid or outside uploads directory (400) |
-| `invalid_query_param` | Query parameter failed validation (e.g. negative `offset`, zero/oversized `limit`) (400) |
-| `callback_not_found` | Callback ID does not exist (404) |
-| `invalid_callback` | Callback is not user-facing (400) |
-| `callback_already_resolved` | Callback already fulfilled or failed (409) |
-| `wrong_user` | Callback is targeted to a different user (403) |
-| `tool_name_collision` | HTTP integration tool name collides with a built-in tool or an existing integration on the agent (400) |
-| `missing_tool_name` | HTTP integration config missing required `tool_name` field (400) |
-| `invalid_tool_name` | `tool_name` contains invalid characters — must be alphanumeric, underscores, hyphens only, max 64 chars (400) |
-| `github_not_configured` | Server has no GitHub App credentials (missing `app_id`/`app_slug`/`private_key`/`callback_url`/`post_auth_redirect`) (503) |
-
-**GitHub App callback failures** (`invalid_state`, `missing_installation`, `bad_installation`, `missing_state`, `install_denied`, `session_mismatch`, `session_lost`, `installation_fetch_failed`, `db_error`) are **not** returned as HTTP error responses. They arrive as `?github_auth=error&code=<code>` query parameters on the redirect back to `post_auth_redirect`. See [http.md → GET /auth/github/callback](http.md#get-authgithubcallback) for the full code list.
-
-## User
-
-```json
-{
-  "id": "string (UUID)",
-  "display_name": "string",
-  "timezone": "string | null",
-  "created_at": "i64"
-}
-```
-
-A persistent, agent-visible human identity on the canvas.
-
-- `display_name`: instance-unique, ≤64 characters.
-- `timezone`: IANA name (for example, `"America/New_York"`) or `null`; set via `POST /login` or `PUT
-  /me/timezone`. `get_timezone` uses it to convert local times to UTC cron expressions. With `null`,
-  the tool returns null time/offset fields and agents should ask the user.
-- There is no color field; the visualizer hashes `id` (or `display_name`) to assign one.
-
-## Agent
-
-```json
-{
-  "id": "string (UUID)",
-  "title": "string",
-  "role": "string | null",
-  "workstream": "string | null",
-  "status": "AgentStatus",
-  "last_activity": "i64",
-  "parent_id": "string | null",
-  "idle_timeout_secs": "i64 | null",
-  "system_prompt": "string | null",
-  "model": "string | null",
-  "reasoning_effort": "string | null",
-  "created_at": "i64",
-  "auto_terminate_after_callback": "bool",
-  "spawn_callback_id": "string | null",
-  "ephemeral_parent_id": "string | null",
-  "ephemeral_history_snapshot_rowid": "i64 | null",
-  "error_message": "string | null",
-  "is_skill_scout": "bool",
-  "skill_scout_model": "string | null",
-  "skill_scout_reasoning_effort": "string | null",
-  "tool_scout_model": "string | null",
-  "tool_scout_reasoning_effort": "string | null",
-  "approval_scout_model": "string | null",
-  "approval_scout_reasoning_effort": "string | null",
-  "avatar_path": "string | null",
-  "avatar_source_path": "string | null",
-  "avatar_transform": "AvatarTransform | null"
-}
-```
-
-- `role`: optional tag for discovery via `search_agents` (e.g. `"researcher"`)
-- `model`: per-agent model string. `null` = uses the default tier model from config
-- `reasoning_effort`: per-agent effort override (`"off"`/`"low"`/`"medium"`/`"high"`/`"xhigh"`/`"max"`). `null` = inherit (no model → default tier's effort; a tier's model → that tier's effort; any other model → its middle level)
-- `workstream`: if set, agent only processes messages tagged with this workstream
-- `parent_id`: UUID of the agent that spawned this one; `null` for the root agent or API-created agents
-- `idle_timeout_secs`: per-agent auto-termination timeout. `null` = use global default, `0` = immortal (never auto-terminate)
-- `system_prompt`: per-agent system prompt addendum appended after the global addendum. `null` = none
-- `auto_terminate_after_callback`: when `true`, the agent terminates as soon as its `spawn_callback_id` resolves (fulfilled OR failed). Always `true` for ephemeral forks.
-- `spawn_callback_id`: the callback whose resolution auto-terminates this agent. `null` for persistent agents.
-- `ephemeral_parent_id`: set on ephemeral forks — points at the persistent target agent whose history this fork inherited. `null` for persistent agents. Forks are answer-only: cannot be revived, are excluded from `search_agents` and `get_agent_by_title`, and reject inbound `ask_agent` requests.
-- `ephemeral_history_snapshot_rowid`: optional inherited-row bound used by trigger/skill and legacy forks. Side Asks instead copy a frozen public context into owned history and leave this null, so receiver compaction or later output cannot change an existing exchange.
-- `error_message`: populated when `status == "errored"`. Holds the `Display` rendering of the halt cause (LLM error, missing provider key, safety refusal, or an unrecoverable history-compaction failure). Cleared atomically with the status transition on `POST /agents/{id}/retry`.
-- `is_skill_scout`: `true` only on skill-scout ephemeral forks (grants their curation-tool carve-out).
-- Skill, Tool and Approval scouts have independent overrides. Each `*_scout_model` accepts a
-  model value, `cheap`/`normal`/`powerful`, or `@chat` to follow the chat's model at dispatch
-  even when the canvas pins a model. `null` inherits that scout's canvas setting (`GET /settings/scouts`).
-  Each `*_scout_reasoning_effort` accepts the `reasoning_effort` enum; `null` uses the chat’s explicit effort, otherwise the selected model or tier’s default.
-  Approval Scout overrides do not change the tool approval judge.
-- `avatar_path`: cropped profile picture — a `POST /files` upload path; serve via `GET /files/{filename}` (basename). `null` = no picture.
-- `avatar_source_path`: the original upload the crop was cut from; lets clients re-open the crop editor on the full image.
-- `avatar_transform`: crop state over the original (see `AvatarTransform`). All three avatar fields are set/cleared together by clients; the runtime treats them as opaque.
-
-### AvatarTransform
-
-```json
-{
-  "x": "f64",
-  "y": "f64",
-  "zoom": "f64"
-}
-```
-
-`x`/`y` are the crop square's top-left source-image pixels. `zoom` is ≥1 over minimum "cover" zoom;
-the square side is `min(width, height) / zoom`. The runtime persists and echoes this opaque
-visualizer state.
-
-## MessageSender
-
-```json
-{"kind": "agent", "id": "uuid"}
-{"kind": "user", "id": "uuid"}
-{"kind": "system"}
-```
-
-Tagged sender identity for `Message` and `message.sent` SSE events. `agent` and `user` carry their
-UUID; `system` omits `id` (for example, a dispatcher callback ping).
-
-## Message
-
-```json
-{
-  "id": "string (UUID)",
-  "sender": "MessageSender",
-  "to_agent": "string",
-  "msg_type": "MessageType",
-  "urgency": "normal | priority",
-  "workstream": "string | null",
-  "payload": "string",
-  "callback_id": "string | null",
-  "processed": "bool",
-  "created_at": "i64",
-  "attachments": "string[] | null"
-}
-```
-
-- `sender`: typed sender identity — see `MessageSender` above
-- `urgency`: delivery class — see `Urgency` below; orthogonal to `msg_type`
-- `workstream`: tag for workstream filtering; messages without matching workstream are invisible to agents in a workstream (urgent messages bypass the filter)
-- `callback_id`: links callback_response/callback_failed messages back to the original callback_request
-- `processed`: `true` once the executor has finished processing this message
-- `attachments`: optional array of file paths (from uploads). The executor resolves these to binary/text content at processing time. Use `[attachment:N]` markers in `payload` to control interleaving (1-indexed); if absent, all attachments are appended after text
-
-## Callback
-
-```json
-{
-  "id": "string (UUID)",
-  "asker": { "kind": "agent | user | system", "id": "string (omitted when kind=system)" },
-  "to_agent": "string | null",
-  "status": "CallbackStatus",
-  "created_at": "i64",
-  "expected_wait_secs": "i64",
-  "last_pinged_at": "i64 | null",
-  "target_user_id": "string | null",
-  "question": "string | null",
-  "options": "string[] | null",
-  "purpose": "string | null",
-  "purpose_ref": "string | null",
-  "response_payload": "string | null",
-  "resolved_at": "i64 | null",
-  "fail_reason": "string | null",
-  "target_id": "string | null",
-  "kind": "CallbackKind (ask | spawn | credential | signal)"
-}
-```
-
-`asker` is a typed `MessageSender`; a DB CHECK requires `sender_id` for `agent`/`user` and forbids
-it for `system`:
-
-- `agent`: `ask_user`, `ask_agent`, and `spawn_agent` with `request_callback=true`.
-- `user`: `POST /agents/{id}/ask`; because users lack inboxes, the fork answer emits
-  `user.callback_fulfilled` and persists in `response_payload`.
-- `system`: ephemeral-schedule fork callbacks; turn output resolves the callback, emits
-  `CallbackFulfilled`, triggers auto-termination, and has no inbox delivery.
-
-`to_agent` identifies the responder; it is `null` for `ask_user`. Then `target_user_id` restricts
-fulfillment to one user, or `null` allows any user.
-
-**Fields:**
-
-- `expected_wait_secs`: expected response timeout in seconds; used by the dispatcher to delay the first callback ping
-- `last_pinged_at`: timestamp of the last dispatcher callback ping; `null` if never pinged
-- `question`: question text from `ask_user` / `ask_agent` / `POST /agents/{id}/ask`; `null` for plain agent-to-agent callbacks (spawn callback without a question) and for **batched** `ask_user` callbacks (use `sub_questions`)
-- `options`: array of choices; `null` for free-form questions, batched callbacks, or callbacks without options
-- `sub_questions`: a **batched** `ask_user` (2+ questions in one call) carries the full set here as an array of `{"question", "options"}` objects, in order; `null` for single-question and agent-to-agent callbacks. When set, `question`/`options` are `null`. The user answers the whole batch at once (one combined `callback_response` pairing each question to its answer); the answer payload is a JSON `[{"question", "answer"}, …]` array. Each entry's `options` is empty for a free-form sub-question.
-- `purpose`: server-side intent that drives special handling on fulfillment. Today's values: `"integration_credential"` (HTTP integration credential collection), `"mcp_credential"` (one per env var the MCP server needs), `"watcher_credential"` (watcher poll-command env credential). `null` for plain `ask_user`. Visualizers should render non-null `_credential` values with masked input + a lock affordance; encryption-at-rest is server-side regardless.
-- `purpose_ref`: referenced entity id when `purpose` is set (integration_id for credential callbacks)
-- `response_payload`: the fork's answer when the asker is a user. `null` until fulfilled. Populated by `callback_answer` — from a fork's turn output, or from the `send_message` tool when a persistent agent answers.
-- `resolved_at`: unix secs when `status` left `pending` (fulfilled or failed); `null` while pending.
-- `fail_reason`: wire reason string when `status == "failed"` (e.g. `message_deleted`, `responder_terminated`, `responder_stopped`, `asker_terminated`); `null` otherwise.
-- `target_id`: the **persistent** target agent the callback was asked of — the responder fork's `ephemeral_parent_id` (or `to_agent` itself for a non-fork responder; `null` for user-facing callbacks). Lets clients filter "asks of agent X" without joining through forks. Populated on `GET /callbacks/{id}`, `GET /callbacks`, and `GET /agents/{id}/asked-questions`; `null` on the legacy `/callbacks/asked` + `/callbacks/pending` aliases.
-- `kind`: derived discriminant, evaluated in **precedence order** — `"credential"` (a `purpose` is set) → `"signal"` (system asker) → `"ask"` (carries a question) → `"spawn"` (bare request-callback). Lets clients classify a callback without reconstructing it from `asker` × `purpose` × `to_agent`.
-
-**Lifecycle:** agents with pending obligations (`to_agent`) or outbound asks (matching agent
-`asker`) cannot auto-terminate. Termination fails outgoing asks with `asker_terminated`;
-`auto_terminate_after_callback` cascades through chained ephemeral responder forks.
-
-## Integration
-
-Stored in the `integrations` table; surfaced via `/agents/{id}/integrations`. Five kinds, discriminated by the `kind` field on the envelope and on the nested `config`.
-
-```json
-{
-  "id": "string (UUID)",
-  "agent_id": "string",
-  "kind": "http",
-  "name": "string",
-  "scope": "self_only",
-  "created_by": { "id": "user-id", "display_name": "Alice" },
-  "created_by_agent": null,
-  "created_at": 1714000000,
-  "config": { "kind": "http", "url": "...", "method": "POST", "...": "..." }
-}
-```
-
-- `kind`: `"http" | "mcp" | "schedule" | "webhook" | "watcher"`. **Creatable via REST `POST /agents/{id}/integrations`:** `http` only. **Creatable via agent tools:** `http` (via `create_http_integration`), `schedule` (via `create_schedule` — recurring or one-shot), `webhook` (via `create_inbound_webhook`), `mcp` (via `create_mcp_integration`), and `watcher` (via `create_watcher` and the catalog one-shot `install_common_integration`). REST POST for `schedule` / `webhook` / `mcp` / `watcher` returns `422 use_agent_tool`. Shapes for all five are defined here so the visualizer's types lock in.
-- `scope`: `"self_only" | "shared" | "pending_review"`. Default on create is `self_only`. Promotion to `shared` is gated on the reviewer flow (not yet shipped).
-- `created_by` and `created_by_agent` are mutually exclusive — exactly one populated. User-created → `created_by`; agent-created via tool → `created_by_agent`.
-
-### `HttpIntegrationConfig`
-
-```json
-{
-  "kind": "http",
-  "url": "string (templated, may contain {{placeholders}} and optionally {{$credential}})",
-  "method": "GET | POST | PUT | PATCH | DELETE",
-  "headers": { "key": "value" },
-  "body_schema": "JSON schema describing the request body",
-  "auth_kind": "none | bearer | bot | api_key | basic | url_inline",
-  "credential_status": "set | missing | n_a",
-  "tool_name": "string (agent-callable tool name)",
-  "tool_description": "string",
-  "credential_lookup_name": "string | null"
-}
-```
-
-**`auth_kind`:** `none` is unauthenticated; `bearer`, `bot`, and `api_key` set `Authorization` to
-respectively `Bearer <decrypted>`, `Bot <decrypted>` (for Discord-style APIs), or raw `<decrypted>`;
-`basic` derives `Basic <base64(user:pass)>` from a `user:password` credential. `url_inline` instead
-substitutes into a required `{{$credential}}` URL placeholder (for example, Telegram's
-`https://api.telegram.org/bot{{$credential}}/sendMessage`); a missing placeholder is rejected at
-request time.
-
-**`credential_lookup_name`** (catalog β): when set, `http_integration` resolves the credential by name lookup against the `credentials` table instead of via the FK column on the `integrations` row. Used when an HTTP integration shares a credential collected by a sibling integration — e.g., the catalog β Telegram entry's `telegram_send_message` HTTP integration reuses the watcher's `TELEGRAM_BOT_TOKEN` collection at `watcher:<watcher_id>:TELEGRAM_BOT_TOKEN`. **Mutually exclusive with the `credential_id` FK semantically — if both are set, lookup-by-name wins** so catalog-installed integrations can't fall back to a stale FK row.
-
-Note: no `credential_handling` field — HTTP integrations are always Saturn-substituted (the secret never enters the agent's bash). The plaintext lives only on the request-handler stack frame; never logged, returned, or surfaced to the agent.
-
-### `McpIntegrationConfig`
-
-```json
-{
-  "kind": "mcp",
-  "server_target": "npx",
-  "server_kind": "stdio",
-  "available_tools": ["send_message", "list_chats"],
-  "status": "pending_credentials | needs_authorization | connecting | connected | disconnected | error",
-  "credential_status": "missing | n_a",
-  "command": "npx",
-  "args": ["-y", "@modelcontextprotocol/server-telegram"],
-  "env_var_names": ["TELEGRAM_BOT_TOKEN"],
-  "last_error": "string | null"
-}
-```
-
-**Status:** `pending_credentials` means one `ask_user` per requested env var is awaiting answers;
-`connecting` is the transient child-spawn handshake; `connected` populates `available_tools`,
-exposed next turn as `mcp_<integration_name>_<tool>`; `error` records a failed handshake or crash in
-`last_error` and permits recreation with corrected inputs; `disconnected` is set by
-`supervisor.deregister` (currently only on deletion).
-
-`create_mcp_integration` stores the PATH-resolved spawn `command` (usually `npx`) and `args`.
-`env_var_names` contains names only; values live encrypted under `mcp:{integration_id}:{env_var}`
-and are decrypted into the child environment. `available_tools` is a handshake snapshot:
-`tools/list_changed` is unsupported, so later additions require recreation.
-
-**Remote servers** (`create_remote_mcp_integration`) use `server_kind: "http"` (Streamable HTTP),
-`server_target` = the server URL (`{credential:NAME}` placeholders kept as written; never the
-secret value), and `auth: "oauth" | "bearer"`. `needs_authorization` means the
-server answered 401 and only a user OAuth grant can fix it — see `POST
-/integrations/{id}/mcp/authorize`. Bearer servers collect one `MCP_BEARER_TOKEN` credential like a
-stdio env var. OAuth metadata, client registration and tokens live in one encrypted record per
-integration, never in `config`, never shown to agents or the approval judge, and are revoked
-(RFC 7009, best effort) when the integration is deleted.
-
-### `ScheduleConfig`
-
-Exactly one timing form appears per row.
-
-**Recurring:**
-
-```json
-{
-  "kind": "schedule",
-  "oneshot": false,
-  "cron": "0 0 8 * * *",
-  "message": "prompt",
-  "enabled": true,
-  "ephemeral": true
-}
-```
-
-**One-shot:**
-
-```json
-{
-  "kind": "schedule",
-  "oneshot": true,
-  "fire_at": 1714000000,
-  "message": "prompt",
-  "ephemeral": true
-}
-```
-
-Recurring `cron` is the UTC, six-field `cron`-crate format (`sec min hour day-of-month month
-day-of-week`), **not** five-field POSIX. One-shot `fire_at` is a UTC epoch second; after firing, the
-integration and its `agent_integrations` rows are deleted. One-shots have no `enabled`; cancel with
-`delete_schedule`.
-
-**`ephemeral`** (default `true`): each fire spawns an ephemeral fork of the target agent that processes the trigger in one turn and then terminates. The target's permanent `agent_history` is untouched. Set `ephemeral: false` only when the fire's output should land in the target's ongoing record (weekly planning, review compilations). Persistent fires create an urgent `system` message (`urgency: "priority"`) in the target's inbox and signal its interrupt channel; ephemeral fires create a fork with a system-asker spawn callback and do not signal the target. Absent from older config rows defaults to `true`.
-
-**Both flavors** also expose `next_fire_at` and `last_fire_at` columns in the `Integration` envelope's surrounding fields (not in `config`). For one-shots, `next_fire_at == fire_at` until the row is deleted.
-
-### `WebhookConfig`
-
-```json
-{
-  "kind": "webhook",
-  "context_prefix": "User said:",
-  "url": "/webhooks/abc123def456…",
-  "last_received_at": 1714000000
-}
-```
-
-`url` is a path; the visualizer prefixes `window.location.origin`, while `create_inbound_webhook`
-returns the absolute URL once. Its token is the secret: anyone holding it can fire the webhook, so
-rotate a leak by deleting and recreating. Optional `context_prefix` precedes inbound headers/body;
-`last_received_at` is the latest POST epoch second or `null`. There is no `shared_secret_set`: the
-URL token supplies routing and authentication, and clients should drop the obsolete field.
-
-### `WatcherConfig`
-
-Agent-defined polling primitive. Saturn runs `poll_command` in the agent's sandbox on a cadence; exit 0 + non-empty stdout = fire, empty stdout = no fire = no LLM cost. By default a fire spawns an ephemeral fork of the target (spawn-callback ask, `watcher.fire_forked` SSE) — the target's permanent history is untouched; `persistent: true` opts into queueing a system message in the target's inbox instead. Fills the gap between `schedule` (every fire = full LLM dispatch — wrong for chat) and `webhook` (the service pushes to your URL — needs a public URL).
-
-```json
-{
-  "kind": "watcher",
-  "poll_command": "curl -sS -m 30 \"https://api.telegram.org/bot$TG_TOKEN/getUpdates?timeout=25&offset=$(cat .offset)\" | jq -c ...",
-  "interval_seconds": 0,
-  "on_fire_message": "Telegram message at {timestamp}: {stdout}",
-  "timeout_seconds": 35,
-  "description": "Telegram bot inbox poller",
-  "persistent": false,
-  "enabled": true,
-  "last_polled_at": 1714000005,
-  "consecutive_errors": 0,
-  "last_errors": ["exit 1: Connection refused", "..."],
-  "credential_refs": [
-    { "name": "TG_TOKEN", "source_credential_name": "watcher:abc-123:TELEGRAM_BOT_TOKEN" }
-  ]
-}
-```
-
-**Timing**:
-
-- `interval_seconds = 0` is the headline mode: re-issue the poll command immediately after exit. Combined with a long-poll API (Telegram's `getUpdates?timeout=25`), this lands chat alerts at sub-3-second latency.
-- `interval_seconds > 0` waits that many wall-clock seconds between exits and the next start (suitable for RSS / GitHub PR list polling).
-- `timeout_seconds` is the per-poll hard cap (default 60, max 600). Long-poll watchers typically set 30+ to cover the API's poll window.
-- `last_polled_at` is the epoch second of the most recent poll completion (whether it fired or not). Distinct from `last_fire_at` (top-level integration-row column, only updates on actual fire).
-
-**Status flow** (surfaced via the integration summary's `status` field; derived on read, not stored):
-
-- `idle` — enabled but never polled (newly created, before first dispatcher tick).
-- `enabled` — enabled and successfully polling (`consecutive_errors == 0`).
-- `errors` — enabled but `consecutive_errors > 0`. Backoff is `max(interval_seconds, 1) * 2^N` capped at 300s.
-- `disabled` — `enabled = false`. Either the agent paused it via `update_watcher`, or auto-disabled after 20 consecutive errors. Auto-disable posts a `[watcher-auto-disabled:<id>]` system message to the owning agent's inbox naming the watcher and last error; agent re-enables via `update_watcher(enabled=true)` (resets `consecutive_errors=0` but preserves `last_errors` as audit trail).
-
-**`credential_refs`** is a list of `CredentialRef` objects (see below) that map env var names to credentials in the `credentials` table. At poll time, Saturn decrypts each and injects via the spawn env. Plaintext lives only on the spawned task's stack — agent never sees it; SATURN_* env vars stay scrubbed; safe-env whitelist still applies.
-
-**`on_fire_message`** is the entire prompt body the recipient sees on each fire (mirrors `create_schedule`'s `message`). Saturn auto-prepends `[trigger:watcher:<integration_id>]\n` and substitutes five placeholders before delivery: `{stdout}` (4KB-inline-truncated), `{timestamp}` (ISO 8601 UTC), `{watcher_name}`, `{watcher_id}`, `{overflow_path}` (absolute path to the full-payload file).
-
-**`persistent`** (default `false`, omitted on pre-existing configs = `false`): delivery mode for fires. `false` — each fire spawns an ephemeral fork of the target (same spawn-callback shape as ephemeral schedules; `watcher.fire_forked` + `trigger.fired`-naming-the-fork SSE); the target's history and inbox are untouched. `true` — the fire lands as a system message in the target's inbox (permanent history).
-
-**Overflow file**: the full uncapped stdout is written per-fire to `<workspace>/.watcher/<integration_id>.last_output`. The agent reads it via `read_file` if the inline 4KB head isn't enough (Telegram batch with 30 messages, GitHub PR list with 50 results, etc.). `delete_watcher` removes the file as part of cleanup.
-
-**`last_errors`** is a 5-entry FIFO ring buffer of stderr-truncated entries (4KB cap each). New errors push to the back; the oldest gets dropped at length 5. **Not** reset on success — it's a sliding window for diagnostic continuity even after `consecutive_errors` resets.
-
-#### `CredentialRef`
-
-One `poll_command` env var sourced by credential-table name:
-
-```json
-{
-  "name": "TG_TOKEN",
-  "source_credential_name": "watcher:<integration_id>:<env_var>"
-}
-```
-
-- **`name`** — env var name the spawned `poll_command` sees (e.g., `TG_TOKEN`).
-- **`source_credential_name`** — lookup key in the `credentials` table. Two shapes:
-  - `mcp:<integration_id>:<env_var>` — reused from an MCP integration the agent already collected credentials for (`env_credentials_to_reuse` on `create_watcher`).
-  - `watcher:<integration_id>:<env_var>` — collected by this watcher's own `create_watcher` flow via a `watcher_credential` callback (`env_credentials_to_collect`).
-
-**Reference, not snapshot**: rotation in the source MCP propagates; deletion of the source MCP causes the next poll to error cleanly with the named env var so the agent can fix the reference.
-
-## ModelEntry
-
-One element of the `models` array returned by `GET /models` (full endpoint semantics in [http.md](http.md#model-discovery)).
-
-```json
-{
-  "id": "string",
-  "genai_name": "string",
-  "provider": "string",
-  "label": "string",
-  "group": "string",
-  "source": "builtin | discovered | custom",
-  "tier_hint": "string | null",
-  "recommended": "bool",
-  "dispatchable": "bool",
-  "supports_images": "bool",
-  "max_input_tokens": "u64 | absent",
-  "max_output_tokens": "u64 | absent",
-  "reasoning_efforts": "string[]",
-  "input_modalities": {
-    "image": { "enabled": "bool", "source": "override | discovered | builtin | unsupported" },
-    "pdf": "same shape",
-    "audio": "same shape"
-  }
-}
-```
-
-- `id`: what agent/tier/context-override endpoints accept as a model value.
-- `genai_name`: fully resolved adapter name. `openai_resp::` uses the relative `responses` endpoint; `openai::` uses `chat/completions`. The visualizer shows this alongside OpenAI model choices.
-- `source`: `builtin` (compile-time registry), `discovered` (provider model discovery — Anthropic/Gemini/OpenAI), or `custom` (DB-registered custom-provider model).
-- `supports_images`: whether Saturn routes supported images natively for this resolved model family and declared adapter, after reported modalities and user overrides (`input_modalities.image.enabled`). Recognized families include future versions subject to explicit exceptions; `false` also includes unknown/unverified combinations, not just models lacking vision; files remain accepted and are referenced by their original artifact when native routing is unverified. This PNG-derived hint does not guarantee native delivery for animated PNG or other image variants, nor promise GIF, PDF or audio support. Older Saturn omits it — serde-default to `true`.
-- `max_input_tokens` / `max_output_tokens`: context metadata from provider discovery (OpenAI discovery returns none); **absent** (not `null`) when unknown. Older Saturn versions omit these fields entirely — clients must serde-default them.
-- `reasoning_efforts`: effort levels the model accepts, an ordered subset of `["off","low","medium","high","xhigh","max"]`; `[]` = not adjustable. Derived from discovery metadata where present, else a per-provider/per-model table that mirrors what dispatch sends. The same list validates `POST /settings/tier-models` efforts. Older Saturn omits it — serde-default to `[]`.
-- `input_modalities`: per modality, whether Saturn sends it natively and why. Precedence: `override` (the user's per-model choice, `PUT /models/input-modalities`) > `discovered` (the provider's model listing reported it: custom OpenAI-protocol providers, Anthropic `capabilities`, DeepSeek `input_modalities`) > `builtin` (Saturn's family table; `false` for unknown models). `unsupported` = the model's wire cannot carry it, always disabled. Older Saturn omits it.
-
-## GithubConnectionStatus
-
-The response shape of `GET /auth/github/status`.
-
-```json
-{
-  "connected": "bool",
-  "account_login": "string | absent",
-  "bot_login": "string | absent",
-  "repository_selection": "string | absent",
-  "connected_by": {
-    "id": "string (UUID)",
-    "display_name": "string"
-  },
-  "auth_mode": "\"app\" | \"pat\"",
-  "pat_configured": "bool",
-  "pat_login": "string | absent",
-  "pat_invalid": "bool",
-  "pat_key_error": "bool",
-  "pat_stale": "bool"
-}
-```
-
-- `connected`: `true` when an App installation is currently linked.
-- `account_login`: the org/user account the App is installed on (e.g. `"acme-org"`). Never prefixed with `@`. Present iff `connected: true`.
-- `bot_login`: the `{slug}[bot]` identity agents act as (e.g. `"saturn-app[bot]"`). Present iff `connected: true`.
-- `repository_selection`: `"all"` or `"selected"` — how the user scoped the App at install time. **Omitted** if GitHub didn't report it.
-- `connected_by`: the Saturn user who completed the install. **Omitted** if that user no longer exists (was deleted) — this can happen on long-lived canvases.
-- `auth_mode`: which credential agents use — `"pat"` when a stored PAT is active, else `"app"`. The full field list is documented under [http.md → GET /auth/github/status](http.md#get-authgithubstatus).
-- `pat_configured` / `pat_login` / `pat_invalid` / `pat_key_error` / `pat_stale`: the PAT half of the panel — stored?, token owner, definitive-401 probe result, undecryptable at rest, probe unreachable.
-- **Never contains** an access token or any credential material. Tokens are minted on demand, scoped to the installed repos, and exposed to agents only via the bash tool's environment (`GH_TOKEN`). Under PAT auth the stored token itself is `GH_TOKEN` — still never returned by any endpoint.
-
-Agents receive live GitHub identity via their system prompt — the visualizer does not need to forward status to the Saturn runtime. For real-time UI updates, subscribe to `github.connected` / `github.disconnected` / `github.pat_updated` / `github.pat_cleared` / `github.auth_mode_changed` SSE events (see [sse.md](sse.md)).
+- JSON field names and enum values are snake_case.
+- IDs are UUID strings; show `title` / `display_name`, not ids.
+- Timestamps are Unix epoch seconds (`i64`), except RFC 3339 strings in `GET /work`, `GET /me/recent` and schedule `next_run_at`.
+- Optional fields are `null`; "absent" means the key is omitted.
 
 ## Enums
 
 ### AgentStatus
 
 | Value | Meaning |
-|-------|---------|
-| `idle` | Ready for next message |
-| `executing` | Currently processing a message (LLM call or tool execution) |
-| `reconnecting` | Mid-turn: LLM unreachable (network loss, stream cut, provider 5xx); executor is retrying with jittered backoff — unbounded for connect-phase failures (nothing billed), bounded for failures that may have billed the request (post-connect transport, provider-side). Still occupies a dispatch-concurrency slot; interrupts still land. |
-| `errored` | LLM call failed and the agent is halted. `error_message` column is populated. Excluded from dispatch until `POST /agents/{id}/retry` clears the state. Transient for ephemeral forks — they are immediately terminated (`ephemeral_llm_error`) and cannot be retried. |
-| `terminated` | Permanently stopped; cannot receive messages |
+|---|---|
+| `idle` | Ready |
+| `executing` | Running a turn (LLM call or tool) |
+| `reconnecting` | Mid-turn LLM retry with jittered backoff (network loss, stream cut, 5xx/429/529). Unbounded for connect failures, bounded once a request may have billed. Holds a dispatch slot; stop, terminate and priority still interrupt (priority waits out compaction). Leaves via `executing`, `idle`, `errored` or `terminated` |
+| `errored` | Halted; `error_message` set; not dispatched until `POST /agents/{id}/retry`. Forks never stay here: they terminate (`ephemeral_llm_error`) |
+| `terminated` | Permanent; receives nothing. Always emitted before `agent.terminated` |
 
-### MessageType
+`errored` causes: LLM error (rate limit, 5xx, auth, bad stream, schema), missing provider key, safety refusal (`LLM error: model '<id>' declined the request (safety refusal)`), unrecoverable compaction (`LLM error: history compaction failed and cannot self-recover: <reason>`).
 
-Conversation role, orthogonal to `urgency`. Migration 018 retired `priority`, folding legacy rows
-into `standard` plus `urgency: "priority"`.
+### MessageSender
+
+| Shape | Use |
+|---|---|
+| `{"kind":"user","id":"<user uuid>"}` | REST sends, answers |
+| `{"kind":"agent","id":"<agent uuid>"}` | Agent sends |
+| `{"kind":"system"}` | Pings, schedule, webhook and watcher fires, runtime notices |
+
+### MessageType (`msg_type`)
 
 | Value | Meaning |
-|-------|---------|
-| `standard` | Normal agent-to-agent or user-to-agent message |
-| `callback_request` | Sender expects a response; creates a callback obligation |
-| `callback_response` | Response fulfilling a callback obligation. Answer deliveries (user `ask_user` answers and agent `send_message` answers alike) also signal the asker's interrupt channel. |
-| `callback_failed` | System notification: responder terminated without responding. Delivery to an agent asker also signals its interrupt channel. |
-| `workstream_invite` | Invitation to join a workstream |
-| `system` | System-generated message (e.g., dispatcher callback ping, schedule fire) |
+|---|---|
+| `standard` | Ordinary message |
+| `callback_request` | Sender expects an answer; creates a callback |
+| `callback_response` | Answers a callback; interrupts the asker |
+| `callback_failed` | Responder failed to answer; interrupts an agent asker |
+| `workstream_invite` | Invitation to a workstream |
+| `system` | Runtime-generated (pings, trigger fires, notices) |
 
 ### Urgency
 
-Delivery class, orthogonal to `msg_type`; emitted by `POST /agents/{id}/priority`, agent
-`send_message` with `priority: true`, and persistent schedule fires. `MessageSender` identifies the
-origin.
-
 | Value | Meaning |
-|-------|---------|
-| `normal` | Default delivery |
-| `priority` | Sorts ahead of everything in the recipient's queue, bypasses workstream filtering, and signals the recipient's interrupt channel at send. Combined with `callback_request` it forms an urgent ask. |
+|---|---|
+| `normal` | Default |
+| `priority` | Dequeues first, bypasses the workstream filter, interrupts the recipient's turn |
 
-A *user-sent* priority message also bypasses the dispatcher concurrency cap, dispatching an idle
-recipient even when `max_concurrent` is saturated. Agent- and schedule-originated priority respects
-the cap to prevent machine-generated overload, but takes the next free slot ahead of normal traffic.
+- Sources of `priority`: `POST /agents/{id}/priority`, agent `send_message(priority: true)`, persistent schedule fires, opted-in watchers.
+- A user's priority message (not a callback answer) also dispatches past `max_concurrent`; machine priority waits for the next slot.
+- Dequeue order: urgency, then class (`callback_response`, `callback_failed`, `callback_request`, `system`, then other types in the agent's workstream), then `created_at`. The first four classes bypass the workstream filter.
 
-### CallbackStatus
+### Callback enums
 
-| Value | Meaning |
-|-------|---------|
-| `pending` | Awaiting response |
-| `fulfilled` | Response received |
-| `failed` | Responder terminated without responding |
+| Enum | Values |
+|---|---|
+| `CallbackStatus` | `pending`, `fulfilled`, `failed` |
+| `CallbackKind` (first match) | `credential` (`purpose` set), `signal` (system asker), `ask` (has a question), `spawn` |
+| `purpose` | `null`, `integration_credential`, `mcp_credential`, `watcher_credential`, `github_repo_grant`, `mcp_command_approval`, `tool_approval`; values ending `_credential` need masked input |
+| `fail_reason` | `responder_terminated`, `responder_stopped`, `asker_terminated`, `message_deleted`, `Integration uninstalled`; open set |
 
-## Message Ordering
+## User
 
-Messages dequeue by urgency (`priority` first), then class rank, then `created_at` FIFO. Class rank
-(highest first):
+| Field | Type | Notes |
+|---|---|---|
+| `id` | string | |
+| `display_name` | string | Unique, ≤64 chars |
+| `timezone` | string or null | IANA; read by the `get_timezone` tool |
+| `created_at` | i64 | |
 
-1. `callback_response` (bypasses workstream filter)
-2. `callback_failed` (bypasses workstream filter)
-3. `callback_request` (bypasses workstream filter)
-4. `system` (bypasses workstream filter)
-5. All other types matching the agent's current workstream
+## Agent
 
-Urgency always bypasses workstream filtering: an urgent ask precedes an urgent standard message,
-then all normal-urgency messages.
+| Field | Type | Notes |
+|---|---|---|
+| `id`, `title` | string | |
+| `role` | string or null | Discovery tag for `search_agents` |
+| `workstream` | string or null | Set → only matching messages are processed |
+| `status` | AgentStatus | |
+| `last_activity`, `created_at` | i64 | |
+| `parent_id` | string or null | Spawner; null for REST-created agents |
+| `idle_timeout_secs` | i64 or null | null = global default, `0` = never auto-terminate |
+| `system_prompt` | string or null | Appended after the global addendum |
+| `model` | string or null | Direct pin; null = tier |
+| `model_tier` | string or null | `cheap`, `normal`, `powerful` |
+| `reasoning_effort` | string or null | `off`…`max`; null inherits |
+| `auto_terminate_after_callback` | bool | True on forks |
+| `spawn_callback_id` | string or null | Its resolution terminates the agent |
+| `ephemeral_parent_id` | string or null | Set on forks: the persistent target. Forks cannot be restored or asked, and are hidden from search |
+| `ephemeral_history_snapshot_rowid` | i64 or null | Inherited-history bound for trigger and skill forks |
+| `error_message` | string or null | Set while `errored` |
+| `is_skill_scout` | bool | |
+| `skill_scout_model`, `tool_scout_model`, `approval_scout_model` | string or null | Model, tier, `@chat`, or null (canvas setting) |
+| `skill_scout_reasoning_effort`, `tool_scout_reasoning_effort`, `approval_scout_reasoning_effort` | string or null | |
+| `avatar_path` | string or null | Cropped upload; serve by basename via `GET /files/{name}` |
+| `avatar_source_path` | string or null | Original upload |
+| `avatar_transform` | `{x, y, zoom}` or null | Opaque crop state: top-left source pixels; `zoom ≥ 1`, side = `min(w, h) / zoom` |
 
-## Conversation activity
+- Agents with pending obligations or outbound asks never auto-terminate.
 
-- History `origin`: `user`, `agent`, `runtime`, `schedule`, `watcher`, `webhook`, `compaction`, `tool_round_limit`, or `unknown`; independent of provider role. REST and SSE agree.
-- Compaction summaries remain model context, not visible conversation prose. Legacy origins use trusted labels; only unlinked system rows with canonical summary markers classify as compaction.
-- Tool schemas may accept optional `_task_description`; history adds normalized, 64-grapheme `ToolCall.task_description`. Apply existing sensitive-content display protections.
-- Native arguments stay unchanged; dispatch strips only Saturn-injected metadata. Existing same-name schema properties remain native, without a Saturn label.
+## Message
+
+| Field | Type | Notes |
+|---|---|---|
+| `id` | string | |
+| `sender` | MessageSender | |
+| `to_agent` | string | |
+| `msg_type` | MessageType | |
+| `urgency` | Urgency | |
+| `workstream` | string or null | |
+| `payload` | string | |
+| `callback_id` | string or null | Links requests, responses and failures |
+| `processed` | bool | |
+| `created_at` | i64 | |
+| `attachments` | string[] or null | Upload paths; `[attachment:N]` markers place them |
+
+- Trigger payload prefixes (`system` messages): `[trigger:schedule:<id>]`, `[trigger:webhook:<id>]`, `[trigger:watcher:<id>]`. `[watcher-auto-disabled:<id>]` is a notice, not a trigger.
+
+## HistoryEntry
+
+`GET /agents/{id}/history` rows and `agent.history_updated.entry`.
+
+| Field | Type | Notes |
+|---|---|---|
+| `role` | string | `System`, `User`, `Assistant`, `Tool` (genai `ChatRole`, PascalCase) |
+| `content` | string or part[] | Parts are single-key objects: `Text`, `ToolCall`, `ToolResponse`, `ReasoningContent`, `ThoughtSignature`, `Custom` |
+| `seq` | i64 | Per-agent order and dedup key; sparse, never reused, survives backup |
+| `created_at` | i64 | Can tie |
+| `origin` | string | `user`, `agent`, `runtime`, `schedule`, `watcher`, `webhook`, `compaction`, `tool_round_limit`, `unknown` |
+| `from` | string (absent when unknown) | `user:<id>:<name>`, `<agent_id>:<title>`, `system`, `self`, `self:delivered` |
+| `message_id`, `msg_type` | string (absent when unknown) | Linked delivery |
+| `integration_ids` | string[] | Optional; resolve via `GET /agents/{id}/integration-embeds` |
+
+- Binary content is never inlined: `[File: name (mime)]` placeholders.
+- Tool calls may carry `task_description` (normalized, ≤64 graphemes) from the optional `_task_description` argument.
+- Provider failures add a `system` notice saying whether Saturn retries; discard partial previews of a retried call.
+- Output-limit cutoff: the fragment is kept, a `system` notice (user role) is added, and the turn continues once; incomplete tool calls get `{}` arguments and an error asking for a smaller resend. A fork's answer still truncated ends with `[Reply cut off at the output limit.]`.
+- Compaction summaries are model context with `origin: "compaction"`, not conversation prose.
+
+## Callback
+
+| Field | Type | Notes |
+|---|---|---|
+| `id` | string | |
+| `asker` | MessageSender | agent: `ask_user`, `ask_agent`, `spawn_agent(request_callback)`; user: `POST …/ask`; system: trigger forks |
+| `to_agent` | string or null | Responder; null for `ask_user` |
+| `status` | CallbackStatus | |
+| `kind` | CallbackKind | |
+| `created_at` | i64 | |
+| `expected_wait_secs` | i64 | Delays the first ping |
+| `last_pinged_at` | i64 or null | |
+| `target_user_id` | string or null | Only this user may answer; null = anyone |
+| `skill_name` | string | Absent unless a skill fork |
+| `question` | string or null | null for spawn and batched asks |
+| `options` | string[] or null | null = free-form |
+| `sub_questions` | `[{question, options}]` or null | Batched `ask_user`; answer format in [http.md](http.md#messages) |
+| `purpose`, `purpose_ref` | string or null | `purpose_ref`: integration id or canonical command path |
+| `response_payload` | string or null | Answer text |
+| `resolved_at` | i64 or null | |
+| `fail_reason` | string or null | |
+| `target_id` | string or null | Persistent target (`to_agent` or its fork parent); null on `/callbacks/pending`, `/callbacks/asked` |
+| `exchange_id` | string | Only on side-Ask rows of `GET /agents/{id}/asked-questions` |
+
+## Integration
+
+| Field | Type | Notes |
+|---|---|---|
+| `id`, `agent_id`, `name` | string | |
+| `kind` | string | `http`, `mcp`, `schedule`, `webhook`, `watcher` |
+| `scope` | string | `self_only` (default), `shared`, `pending_review` |
+| `created_by` | `{id, display_name}` or null | User creator; exactly one of these two is set |
+| `created_by_agent` | string or null | Agent creator |
+| `created_at` | i64 | |
+| `config` | kind config (below), tagged with `kind` | Envelope only |
+| `status` | string | Summary only: HTTP `set`/`missing`/`n_a`; MCP status; schedule `enabled`/`disabled`; webhook `active`/`awaiting_first`; watcher `disabled`/`errors`/`idle`/`enabled`; `unknown` when the config does not parse |
+| `enabled`, `next_run_at` | bool, RFC 3339 or null | Summary of schedules only |
+
+- An unparseable stored config renders as an `http` config with `tool_description: "(corrupt config for kind=<kind>)"`. One-shot schedules have no `cron` and render this way.
+
+### HttpIntegrationConfig
+
+| Field | Type | Notes |
+|---|---|---|
+| `url` | string | May hold `{{placeholders}}` and `{{$credential}}` |
+| `method` | string | `GET`, `POST`, `PUT`, `PATCH`, `DELETE` |
+| `headers` | map | No `Authorization`, `Cookie`, `Host`, `Proxy-*` |
+| `body_schema` | JSON Schema | |
+| `auth_kind` | string | `none`; `bearer` → `Bearer <c>`; `bot` → `Bot <c>`; `api_key` → raw `<c>`; `basic` → `Basic base64(user:pass)`; `url_inline` → replaces a required `{{$credential}}` in the URL |
+| `credential_status` | string | `set`, `missing`, `n_a` |
+| `tool_name`, `tool_description` | string | |
+| `response_mode` | string | `inline` (default, 10 KiB preview) or `private_artifact` |
+| `max_response_bytes` | u64 | 1–2,097,152 (default 2 MiB) |
+| `artifact_owner_id` | string or null | Owner of a private-artifact integration |
+| `credential_lookup_name` | string | Absent unless the credential is shared by name; wins over the stored credential id |
+
+- Credentials are substituted by Saturn at request time; agents and responses never see them.
+- `private_artifact`: only the owning persistent agent may run or update it (forks, other agents and `/test` are refused).
+  - ≤2 MiB and 30 s; oversize, incomplete, encoded or timed-out responses publish nothing.
+  - Bytes land atomically in `.http-private-artifacts/` of the owner's workspace (dir `0700`, files `0600`).
+  - The tool result holds only a handle, owner and integration ids, HTTP status, byte count, SHA-256, capture time and `transport_complete` (response finished, any status).
+  - `transport_complete` does not validate the data: check status and contents. Credential, outbound-guard, redirect and header rules still apply; artifacts follow workspace isolation and termination cleanup.
+
+### McpIntegrationConfig
+
+| Field | Type | Notes |
+|---|---|---|
+| `server_target` | string | stdio command, or server URL with `{credential:NAME}` placeholders kept |
+| `server_kind` | string | `stdio`, `http` (Streamable HTTP), `sse` |
+| `available_tools` | string[] | Snapshot from the handshake; exposed as `mcp_<name>_<tool>` |
+| `status` | string | `pending_credentials`, `needs_authorization`, `connecting`, `connected`, `disconnected`, `error` |
+| `credential_status` | string | `missing`, `n_a` |
+| `last_error` | string or null | |
+
+- `pending_credentials`: one `mcp_credential` ask per env var (stored as `mcp:{id}:{VAR}`); the last answer spawns the server.
+- `needs_authorization`: the remote server answered 401; only a user OAuth grant fixes it.
+- `error`: failed handshake or crash; re-create with fixed inputs. `tools/list_changed` is not supported.
+- Stored config (shown by `GET /integrations/{id}`) also holds `command`, `args`, `env_var_names`, `auth` (`oauth`/`bearer`). Bearer servers collect one `MCP_BEARER_TOKEN`.
+
+### ScheduleConfig
+
+| Field | Type | Notes |
+|---|---|---|
+| `cron` | string | UTC, six fields `sec min hour dom month dow` (not POSIX five) |
+| `message` | string | Whole prompt per fire |
+| `next_fire_at`, `last_fire_at` | i64 or null | |
+| `enabled` | bool | Default true |
+
+- Stored config also holds `oneshot`, `fire_at` (UTC epoch; the row is deleted after firing; cancel with `delete_schedule`) and `ephemeral`.
+- `ephemeral` (default true): each fire runs a one-turn fork with a system-asker callback; the target's history is untouched. `false`: a `priority` `system` message to the target.
+
+### WebhookConfig
+
+| Field | Type | Notes |
+|---|---|---|
+| `url` | string | `{path_prefix}/webhooks/<token>`; the token is the secret; rotate by delete + recreate |
+| `context_prefix` | string or null | Precedes headers and body |
+| `last_received_at` | i64 or null | |
+
+### WatcherConfig
+
+| Field | Type | Notes |
+|---|---|---|
+| `poll_command` | string | Runs in the agent sandbox; exit 0 + non-empty stdout fires, empty stdout costs nothing |
+| `interval_seconds` | u32 | `0` = rerun immediately (long-poll); else seconds between exit and next start |
+| `on_fire_message` | string | Prompt template |
+| `timeout_seconds` | u32 | Per poll, default 60, max 600 |
+| `description` | string or null | |
+| `persistent` | bool | Default false: each fire forks the target (`watcher.fire_forked`). True: `system` message to the target's inbox |
+| `priority` | bool | Default false; requires `persistent`; delivers with `urgency: "priority"` |
+| `enabled` | bool | |
+| `last_polled_at` | i64 or null | Any completed poll |
+| `consecutive_errors` | u32 | |
+| `last_errors` | string[] | Last 5 stderr excerpts (4 KB each); kept after recovery |
+| `last_errors_version` | u8 | |
+| `credential_refs` | `[{name, source_credential_id, source_credential_name}]` | Env var → credential (`watcher:<id>:<VAR>` or `mcp:<id>:<VAR>`) |
+| `last_poll_outcome` | string or null | `fired`, `no_fire`, `error`, `timeout`, `credential_error`, `skipped_no_target`, `skipped_no_workspace` |
+| `last_poll_output`, `last_poll_duration_ms` | string, i64 or null | |
+| `http_poll` | object or null | In-process credentialed request piped to a non-credentialed `post_process` shell |
+| `common_install` | `{slug}` | Absent unless catalog-installed |
+
+- Fire payload: `[trigger:watcher:<id>]\n<on_fire_message>` (the prefix is added by Saturn).
+
+| Placeholder | Value |
+|---|---|
+| `{stdout}` | Stdout, inline-capped at 4 KB with an overflow hint |
+| `{timestamp}` | Fire time, ISO 8601 UTC |
+| `{watcher_name}`, `{watcher_id}` | |
+| `{overflow_path}` | `<workspace>/.watcher/<id>.last_output` (full stdout, rewritten per fire, removed on delete) |
+
+- Unknown placeholders pass through.
+- Errors back off `min(max(interval_seconds, 1) × 2^N, 300)` s; any successful poll resets. With `interval_seconds = 0`, a poll that took <100 ms waits 100 ms.
+- 20 consecutive errors → `enabled = false` and a `system` message: `[watcher-auto-disabled:<id>] Watcher '<name>' was auto-disabled after 20 consecutive failures. Last error: <stderr>. Re-enable with update_watcher(integration_id="<id>", enabled=true) once you've fixed the upstream issue.`
+- Re-enabling resets `consecutive_errors` and reseeds the next poll.
+- Credentials: `env_credentials_to_collect` → one `watcher_credential` ask each; `env_credentials_to_reuse` → references to an attached MCP integration's credentials (rotation propagates). Polls wait until every credential resolves; values reach only the spawn env (`SATURN_*` scrubbed).
+- `skipped_no_target` (no live attachment) and `skipped_no_workspace` retry after ≥30 s and never disable a watcher.
+- Agent tools: `create_watcher`, `list_watchers`, `update_watcher`, `delete_watcher` (purges queued `[trigger:watcher:<id>]` messages and the overflow file).
+
+## ModelEntry
+
+| Field | Type | Notes |
+|---|---|---|
+| `id` | string | Value accepted as `model` everywhere |
+| `genai_name` | string | Resolved name; `openai_resp::` calls `responses`, `openai::` calls `chat/completions` (relative to the base URL) |
+| `provider` | string | BYOK slot, or `custom` |
+| `label`, `group` | string | Display name and picker group |
+| `provider_id` | string | Only for `source: "custom"`; group custom rows by it |
+| `source` | string | `builtin`, `discovered`, `custom` |
+| `tier_hint` | string or null | Display only |
+| `recommended`, `dispatchable` | bool | `dispatchable`: the backing key is set |
+| `supports_images` | bool | Equals `input_modalities.image.enabled` |
+| `max_input_tokens`, `max_output_tokens` | u64 | Absent when unknown |
+| `reasoning_efforts` | string[] | Ordered subset of `off`…`max`; `[]` = not adjustable; validates tier efforts |
+| `input_modalities` | `{image, pdf, audio}` of `{enabled, source}` | `source`: `override` > `discovered` > `builtin`; `unsupported` = the wire cannot carry it |
+
+- Native routing per wire: OpenAI chat and DeepSeek carry image, PDF, audio; Responses and Anthropic carry image, PDF; Gemini carries image (not GIF), PDF, audio.
+- `image` = PNG, JPEG, WebP, static GIF; `pdf` = PDF; `audio` = MP3, WAV. A file not sent natively is referenced by its original artifact.
+- `supports_images: false` can mean unverified, not incapable.
