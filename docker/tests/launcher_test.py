@@ -13,7 +13,6 @@ import http.server
 import io
 from http.cookies import SimpleCookie
 import threading
-import hashlib
 import json
 import stat
 from types import SimpleNamespace
@@ -27,9 +26,6 @@ ROOT = Path(__file__).resolve().parents[2]
 spec = importlib.util.spec_from_file_location('packaging_smoke', ROOT / 'docker/tests/packaging-smoke.py')
 smoke = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(smoke)
-spec = importlib.util.spec_from_file_location('candidate_metadata', ROOT / 'selfhost/package/candidate-metadata.py')
-candidate = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(candidate)
 probe_spec = importlib.util.spec_from_file_location('isolation_probe', ROOT / 'docker/tests/isolation_probe.py')
 probe = importlib.util.module_from_spec(probe_spec)
 probe_spec.loader.exec_module(probe)
@@ -416,68 +412,6 @@ class DataVolumeFixture(unittest.TestCase):
         self.assertEqual(run.call_args_list[1], mock.call('cp', '/candidate/saturn', 'pair:/usr/local/bin/saturn'))
         self.assertEqual(run.call_args_list[-1],
                          mock.call('exec', 'pair', '/usr/bin/python3', '/usr/local/bin/two-runtime-probe.py'))
-
-
-class CandidateMetadata(unittest.TestCase):
-    SHA = 'a' * 40
-
-    def launcher(self, directory, platform, attempt=1):
-        expected = {}
-        for name in candidate.FILES[platform]:
-            (directory / name).write_bytes(name.encode())
-            expected[name] = hashlib.sha256(name.encode()).hexdigest()
-        (directory / 'SHA256SUMS').write_text(''.join(f'{digest}  {name}\n' for name, digest in expected.items()))
-        return candidate.launcher_record(self.SHA, platform, directory, 123,
-                                         'https://github.com/Zer0dot/saturn/actions/runs/456/artifacts/123', attempt)
-
-    def test_only_full_sha_unique_candidate_image_references(self):
-        record = candidate.image_record(self.SHA, 'amd64', 'sha256:' + 'b' * 64)
-        self.assertEqual(record['tag'], f'ghcr.io/zer0dot/saturn-tenant:pr329-{self.SHA}-amd64')
-        self.assertEqual(record['revision'], self.SHA)
-        for sha, arch, digest in ((self.SHA[:7], 'amd64', 'sha256:' + 'b' * 64),
-                                  (self.SHA, 'latest', 'sha256:' + 'b' * 64),
-                                  (self.SHA, 'arm64', 'latest')):
-            with self.assertRaises(ValueError):
-                candidate.image_record(sha, arch, digest)
-
-    def test_launcher_checks_actual_artifact_bytes(self):
-        with tempfile.TemporaryDirectory() as temp:
-            directory = Path(temp)
-            record = self.launcher(directory, 'macos-arm64')
-            self.assertEqual(record['launcher_version'], f'pr329-{self.SHA}')
-            (directory / candidate.FILES['macos-arm64'][0]).write_bytes(b'tampered')
-            with self.assertRaisesRegex(ValueError, 'checksum manifest'):
-                candidate.launcher_record(self.SHA, 'macos-arm64', directory, 123,
-                                          'https://github.com/Zer0dot/saturn/actions/runs/456/artifacts/123')
-
-    def test_mapping_keeps_linux_failure_and_mac_pending_and_rejects_mixed_head(self):
-        with tempfile.TemporaryDirectory() as temp:
-            directory = Path(temp)
-            for platform, arch in candidate.PLATFORMS.items():
-                (directory / f'image-{arch}.json').write_text(json.dumps(candidate.image_record(self.SHA, arch, 'sha256:' + 'b' * 64)))
-                (directory / f'launcher-{platform}.json').write_text(json.dumps(self.launcher(directory, platform, 2)))
-            record = candidate.candidate_record(self.SHA, directory, 'failure', 456, 2)
-            platforms = record['candidates'][self.SHA]['platforms']
-            self.assertEqual(platforms['linux-x86_64']['behavioral_gate']['result'], 'failure')
-            self.assertEqual(platforms['macos-arm64']['behavioral_gate']['result'], 'pending-human-HVF')
-            (directory / 'image-arm64.json').write_text(json.dumps(candidate.image_record('c' * 40, 'arm64', 'sha256:' + 'b' * 64)))
-            with self.assertRaisesRegex(ValueError, 'exact-head'):
-                candidate.candidate_record(self.SHA, directory, 'success', 456, 2)
-
-    def test_partial_retry_uses_producer_attempt_and_rejects_future_or_wrong_run(self):
-        with tempfile.TemporaryDirectory() as temp:
-            directory = Path(temp)
-            for platform, arch in candidate.PLATFORMS.items():
-                (directory / f'image-{arch}.json').write_text(json.dumps(candidate.image_record(self.SHA, arch, 'sha256:' + 'b' * 64)))
-                (directory / f'launcher-{platform}.json').write_text(json.dumps(self.launcher(directory, platform, 1)))
-            record = candidate.candidate_record(self.SHA, directory, 'success', 456, 2)
-            self.assertEqual(record['candidates'][self.SHA]['platforms']['macos-arm64']['launcher']['run_attempt'], 1)
-            (directory / 'launcher-macos-arm64.json').write_text(json.dumps(self.launcher(directory, 'macos-arm64', 3)))
-            with self.assertRaisesRegex(ValueError, 'exact-head'):
-                candidate.candidate_record(self.SHA, directory, 'success', 456, 2)
-            (directory / 'launcher-macos-arm64.json').write_text(json.dumps(self.launcher(directory, 'macos-arm64', 1)))
-            with self.assertRaisesRegex(ValueError, 'exact-head'):
-                candidate.candidate_record(self.SHA, directory, 'success', 999, 2)
 
 
 class StackSmoke(unittest.TestCase):

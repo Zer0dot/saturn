@@ -43,7 +43,6 @@ def hard_stop(run_dir):
 
 def vm_check(root, state, args):
     base = launcher_env(root, state)
-    base.pop("DISPLAY")
     base["SATURN_NO_OPEN"] = "1"
     old = dict(base, SATURN_IMAGE=LEGACY, XDG_CACHE_HOME=str(root / "legacy-cache"))
     old.pop("SSL_CERT_FILE")

@@ -24,7 +24,7 @@ def require(value, stage):
         raise SmokeFailure(stage)
 
 
-def operator_token(root, *, optional=False):
+def operator_token(root):
     root = Path(root).resolve(strict=True)
     if sys.platform == 'darwin':
         directory = root / 'home/Library/Application Support/saturn-selfhost'
@@ -45,8 +45,6 @@ def operator_token(root, *, optional=False):
             fd = None
             values = [line.strip().split('=', 1)[1] for line in file
                       if line.startswith('SATURN_SELFHOST__OPERATOR_TOKEN=')]
-        if optional and not values:
-            return None
         require(len(values) == 1 and re.fullmatch(r'[0-9a-fA-F]{32,}', values[0]), 'secret-format')
         return values[0]
     finally:
@@ -55,16 +53,14 @@ def operator_token(root, *, optional=False):
 
 
 class LoopbackConnection(http.client.HTTPConnection):
-    def __init__(self, port, timeout, stopped):
+    def __init__(self, port, timeout):
         super().__init__('127.0.0.1', port, timeout=timeout)
-        self.stopped, self.owned_socket = stopped, None
+        self.owned_socket = None
 
     def connect(self):
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.owned_socket = self.sock
         self.sock.settimeout(self.timeout)
-        if self.stopped():
-            raise InterruptedError('operator-stop')
         self.sock.connect(('127.0.0.1', self.port))
         try:
             self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -74,7 +70,7 @@ class LoopbackConnection(http.client.HTTPConnection):
 
 
 class Client:
-    def __init__(self, origin, *, connect_port=None, deadline=None, stopped=lambda: False, canvas=False):
+    def __init__(self, origin, *, connect_port=None, deadline=None, canvas=False):
         url = urlsplit(origin)
         require(url.scheme == 'http' and url.hostname == '127.0.0.1' and url.port and
                 url.path == '' and not url.query and not url.fragment and
@@ -88,7 +84,7 @@ class Client:
         self.cookie_names = ('saturn_user', 'saturn_operator')
         if canvas:
             self.cookie_names += ('saturn_canvas_operator',)
-        self.stopped, self._active = stopped, None
+        self._active = None
 
     def interrupt(self):
         connection = self._active
@@ -106,8 +102,6 @@ class Client:
         return self.request_bytes(method, path, payload, origin_header=origin_header, extra_headers=headers)
 
     def request_bytes(self, method, path, payload=None, *, origin_header=True, extra_headers=None):
-        if self.stopped():
-            raise InterruptedError('operator-stop')
         headers = {'Host': self.host, 'Sec-Fetch-Site': 'same-origin'}
         if origin_header is not None:
             headers['Origin'] = self.origin if origin_header is True else origin_header
@@ -119,12 +113,12 @@ class Client:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError('request-deadline')
-        connection = LoopbackConnection(self.connect_port, remaining, self.stopped)
+        connection = LoopbackConnection(self.connect_port, remaining)
         self._active = connection
         done = threading.Event()
         def watch():
             while not done.wait(.02):
-                if self.stopped() or time.monotonic() >= deadline:
+                if time.monotonic() >= deadline:
                     self.interrupt()
         watcher = threading.Thread(target=watch, name='sqlite-http-deadline')
         started = False
@@ -132,14 +126,10 @@ class Client:
         try:
             watcher.start()
             started = True
-            if self.stopped():
-                raise InterruptedError('operator-stop')
             connection.request(method, path, payload, headers)
             response = connection.getresponse()
             data = response.read(32 * 1024 * 1024 + 1)
             require(len(data) <= 32 * 1024 * 1024, 'response-too-large')
-            if self.stopped():
-                raise InterruptedError('operator-stop')
             if time.monotonic() >= deadline:
                 raise TimeoutError('request-deadline')
             for key, value in response.getheaders():
@@ -153,8 +143,6 @@ class Client:
                             }
             return response.status, response.getheader('Content-Type', ''), data
         except (OSError, http.client.HTTPException):
-            if self.stopped():
-                raise InterruptedError('operator-stop') from None
             if time.monotonic() >= deadline:
                 raise TimeoutError('request-deadline') from None
             raise

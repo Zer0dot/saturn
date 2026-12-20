@@ -1,5 +1,4 @@
 import copy
-import hashlib
 import json
 import subprocess
 import os
@@ -10,17 +9,12 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from protocol import atomic_json
-from run import (CAPACITY_FLOOR, UNUSED_SDKS, Failed, build_image, capacity_output,
-                 capacity_snapshot, capacity_step, check_capacity_snapshots, cleanup,
-                 hosted_capacity_host, prepare_skopeo_certs, remove_owned_docker,
-                 require_capacity, require_unmounted_sdks)
+from run import (CAPACITY_FLOOR, UNUSED_SDKS, Failed, capacity_output, capacity_snapshot,
+                 capacity_step, check_capacity_snapshots, hosted_capacity_host,
+                 prepare_skopeo_certs, require_unmounted_sdks)
 
 
 class RunnerContractTests(unittest.TestCase):
-    def state(self, root):
-        return {'uid': os.getuid(), 'root_name': root.name, 'sha': 'a' * 40,
-                'builder': 'owned-builder', 'container': 'owned-container', 'registry_port': 1234}
-
     def test_skopeo_trust_directory_excludes_registry_private_keys(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -35,68 +29,6 @@ class RunnerContractTests(unittest.TestCase):
             self.assertEqual((certs / 'ca.crt').read_bytes(), (tls / 'ca.crt').read_bytes())
             self.assertEqual((tls / 'server.key').read_bytes(), b'private server')
             self.assertEqual(certs.stat().st_mode & 0o777, 0o700)
-
-    def test_skopeo_config_is_exact_raw_blob_not_reformatted(self):
-        # Significant whitespace makes reserialization break the digest contract.
-        config = (b'{ "os":"linux", "architecture":"amd64", "config":{"Labels":'
-                  b'{"org.opencontainers.image.revision":"' + b'a' * 40 + b'"}} }\n')
-        manifest = json.dumps({'mediaType': 'application/vnd.oci.image.manifest.v1+json',
-                               'config': {'digest': 'sha256:' + hashlib.sha256(config).hexdigest()},
-                               'layers': [{'digest': 'sha256:' + 'b' * 64,
-                                           'mediaType': 'application/vnd.oci.image.layer.v1.tar+gzip'}]}).encode()
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            with patch('run.command') as command, patch('run.fingerprint', return_value={'sha256': 'c' * 64, 'bytes': 1}), \
-                    patch('run.output', side_effect=[manifest, config]) as output:
-                result = build_image(root, self.state(root))
-            config_command = output.call_args_list[1].args[0]
-            copy_command = command.call_args_list[2].args[0]
-            self.assertEqual(copy_command[copy_command.index('--dest-cert-dir') + 1], str(root / 'skopeo-certs'))
-            for call in output.call_args_list:
-                inspect = call.args[0]
-                self.assertEqual(inspect[inspect.index('--cert-dir') + 1], str(root / 'skopeo-certs'))
-            self.assertIn('--config', config_command)
-            self.assertIn('--raw', config_command)
-            self.assertEqual(result['image']['config_digest'], 'sha256:' + hashlib.sha256(config).hexdigest())
-            state = json.loads((root / 'state.json').read_text())
-            self.assertTrue(state['image'].endswith(result['image']['manifest_digest']))
-
-    def test_cleanup_confirms_absence_without_removal(self):
-        with patch('run.command') as command, patch('run.output', side_effect=[b'unrelated\n', b'default\n']):
-            remove_owned_docker(Path('/owned'), self.state(Path('/owned')))
-        self.assertEqual(command.call_args_list[0].args[0], ['docker', 'info'])
-        self.assertEqual(command.call_count, 1)
-
-    def test_cleanup_removes_only_owned_names_and_confirms(self):
-        with patch('run.command') as command, patch('run.output', side_effect=[
-                b'unrelated\nowned-container\n', b'unrelated\n', b'owned-builder\n', b'default\n']):
-            remove_owned_docker(Path('/owned'), self.state(Path('/owned')))
-        self.assertEqual([call.args[0] for call in command.call_args_list], [
-            ['docker', 'info'], ['docker', 'rm', '-f', 'owned-container'],
-            ['docker', 'buildx', 'rm', '-f', 'owned-builder']])
-
-    def test_cleanup_errors_and_incomplete_removal_are_not_absence(self):
-        with patch('run.command', side_effect=Failed('daemon_failed')):
-            with self.assertRaises(Failed):
-                remove_owned_docker(Path('/owned'), self.state(Path('/owned')))
-        with patch('run.command'), patch('run.output', side_effect=Failed('list_failed')):
-            with self.assertRaises(Failed):
-                remove_owned_docker(Path('/owned'), self.state(Path('/owned')))
-        with patch('run.command', side_effect=[None, Failed('remove_failed')]), \
-                patch('run.output', return_value=b'owned-container\n'):
-            with self.assertRaises(Failed):
-                remove_owned_docker(Path('/owned'), self.state(Path('/owned')))
-        with patch('run.command'), patch('run.output', side_effect=[b'owned-container\n', b'owned-container\n']):
-            with self.assertRaises(Failed):
-                remove_owned_docker(Path('/owned'), self.state(Path('/owned')))
-
-    def test_cleanup_failure_retains_retry_state(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            atomic_json(root / 'state.json', self.state(root))
-            with patch('run.remove_owned_docker', side_effect=Failed('remove_failed')):
-                self.assertFalse(cleanup(root))
-            self.assertTrue((root / 'state.json').is_file())
 
 
 class CapacityAdmissionTests(unittest.TestCase):
@@ -147,6 +79,7 @@ class CapacityAdmissionTests(unittest.TestCase):
         with patch('run.hosted_capacity_host'), \
                 patch('run.Path.read_text', return_value='1 0 8:1 / / rw - ext4 /dev/root rw\n'), patch('run.capacity_output', side_effect=output), \
                 patch('run.Path.stat', return_value=SimpleNamespace(st_dev=7)), \
+                patch('run.Path.exists', return_value=True), \
                 patch('run.Path.resolve', autospec=True, side_effect=lambda path: path), \
                 patch('run.os.statvfs', return_value=SimpleNamespace(f_bavail=100, f_frsize=4096)):
             snapshot = capacity_snapshot(Path('/tmp/job'))
@@ -208,8 +141,9 @@ class CapacityAdmissionTests(unittest.TestCase):
             self.assertEqual(command[command.index('--') + 1:], list(map(str, UNUSED_SDKS)))
             self.assertIn('--one-file-system', command)
             self.assertEqual(removal.call_args.kwargs['timeout'], 480)
-            with self.assertRaisesRegex(Failed, 'not_admitted'):
-                require_capacity(parent, self.identity)
+            receipt = json.loads((parent / 'canvas-authority-capacity.json').read_text())
+            self.assertEqual(receipt['status'], 'prepared')
+            self.assertNotIn('after_tools', receipt['snapshots'])
 
     def prepare(self, parent):
         with patch('run.capacity_snapshot', side_effect=[self.snapshot(parent=parent), self.snapshot(parent=parent)]), \
@@ -226,14 +160,18 @@ class CapacityAdmissionTests(unittest.TestCase):
                 receipt = json.loads((parent / 'canvas-authority-capacity.json').read_text())
                 self.assertEqual(receipt['phase'], 'after_tools')
                 self.assertEqual(receipt['status'], 'admitted' if admitted else 'failed')
-                if admitted:
-                    require_capacity(parent, self.identity)
-                    for key in self.identity:
-                        with self.subTest(key=key), self.assertRaises(Failed):
-                            require_capacity(parent, {**self.identity, key: 'different'})
-                else:
-                    with self.assertRaises(Failed):
-                        require_capacity(parent, self.identity)
+                self.assertEqual({key: receipt[key] for key in self.identity}, self.identity)
+                self.assertEqual(receipt['floor_bytes'], CAPACITY_FLOOR)
+                self.assertEqual(receipt.get('failure'), None if admitted else 'capacity_below_floor')
+                with patch('builtins.print'):
+                    self.assertEqual(capacity_step(parent, 'admit', self.identity), 1)
+        for key in self.identity:
+            with self.subTest(key=key), tempfile.TemporaryDirectory() as directory:
+                parent = Path(directory)
+                self.prepare(parent)
+                with patch('run.capacity_snapshot') as measurement, patch('builtins.print'):
+                    self.assertEqual(capacity_step(parent, 'admit', {**self.identity, key: 'different'}), 1)
+                measurement.assert_not_called()
 
     def test_admission_rejects_missing_or_changed_build_backings(self):
         base = self.snapshot()

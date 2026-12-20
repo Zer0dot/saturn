@@ -5,9 +5,7 @@ import re
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-BROWSER_WORKFLOWS = (
-    'ui-runtime-browser.yml', 'demo-browser.yml', 'selfhost-canvas-authority-vm.yml',
-)
+BROWSER_WORKFLOWS = ('ui-runtime-browser.yml', 'demo-browser.yml')
 # Advisory nightly: scheduled + manual, never on PR/push.
 SCHEDULED_BROWSER_WORKFLOWS = {'nightly.yml': {'schedule', 'workflow_dispatch'}}
 

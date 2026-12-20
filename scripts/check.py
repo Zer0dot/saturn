@@ -100,7 +100,6 @@ CONSUMERS = (
     ('fly.edge.toml', PLAN_ONLY),
     ('fly.tenant.toml', PLAN_ONLY),
     ('.github/workflows/*', PLAN_ONLY),
-    ('.github/scripts/candidate-source-gate.py', PLAN_ONLY),
     ('.github/scripts/ci-image-contract.py', PLAN_ONLY),
     ('.github/scripts/ci-image-contract-test.py', PLAN_ONLY),
     ('.github/scripts/ci-workflow-concurrency-test.py', PLAN_ONLY),

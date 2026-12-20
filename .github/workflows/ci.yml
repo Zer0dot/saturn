@@ -52,11 +52,15 @@ jobs:
           python3 .github/scripts/test-ci-plan.py
           python3 .github/scripts/ci-image-contract-test.py
           python3 .github/scripts/ci-workflow-concurrency-test.py
-          python3 .github/scripts/candidate-source-gate.py --self-test
           python3 .github/scripts/test-tenant-ui-features.py
           python3 .github/scripts/test-selfhost-promote.py
           python3 scripts/test-ui-runtime-paths.py
           python3 scripts/test_ui_production_server.py
+      - name: Test packaging helpers
+        run: |
+          python3 docker/tests/test_sqlite_temp.py
+          python3 selfhost/package/sqlite_temp/test_stack_client.py
+          python3 -m unittest discover -s selfhost/package/canvas_authority_vm -p 'test_*.py'
 
   workspace:
     name: workspace (${{ matrix.config }})
