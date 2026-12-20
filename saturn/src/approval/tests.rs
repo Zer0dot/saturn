@@ -157,7 +157,7 @@ async fn store_layer(env: &Env, enabled: bool, model: SecondLayerModel) {
 const JUDGED: &str = "python3 x.py";
 
 async fn agent(pool: &SqlitePool, title: &str) -> String {
-    crate::db::create_agent(pool, title, None, None, None, None, None, None, false)
+    crate::db::create_agent(pool, crate::db::NewAgent::new(title))
         .await
         .unwrap()
         .id
@@ -173,14 +173,11 @@ async fn message(
 ) {
     crate::db::create_message(
         pool,
-        &sender,
-        to,
-        msg_type,
-        crate::db::Urgency::Normal,
-        None,
-        payload,
-        callback_id,
-        None,
+        crate::db::NewMessage {
+            msg_type,
+            callback_id,
+            ..crate::db::NewMessage::new(&sender, to, payload)
+        },
     )
     .await
     .unwrap();

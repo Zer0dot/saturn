@@ -12,9 +12,15 @@ use crate::common::{create_test_agent, create_test_callback, test_pool};
 #[tokio::test]
 async fn create_agent_stores_auto_terminate_flag() {
     let pool = test_pool().await;
-    let a = db::create_agent(&pool, "ephemeral", None, None, None, None, None, None, true)
-        .await
-        .unwrap();
+    let a = db::create_agent(
+        &pool,
+        db::NewAgent {
+            auto_terminate_after_callback: true,
+            ..db::NewAgent::new("ephemeral")
+        },
+    )
+    .await
+    .unwrap();
     assert!(a.auto_terminate_after_callback);
     assert!(a.spawn_callback_id.is_none());
 
@@ -25,12 +31,18 @@ async fn create_agent_stores_auto_terminate_flag() {
 #[tokio::test]
 async fn set_spawn_callback_id_round_trips() {
     let pool = test_pool().await;
-    let parent = db::create_agent(&pool, "parent", None, None, None, None, None, None, false)
+    let parent = db::create_agent(&pool, db::NewAgent::new("parent"))
         .await
         .unwrap();
-    let child = db::create_agent(&pool, "child", None, None, None, None, None, None, true)
-        .await
-        .unwrap();
+    let child = db::create_agent(
+        &pool,
+        db::NewAgent {
+            auto_terminate_after_callback: true,
+            ..db::NewAgent::new("child")
+        },
+    )
+    .await
+    .unwrap();
     let cb = create_test_callback(&pool, &parent.id, Some(&child.id), 60).await;
     db::set_agent_spawn_callback_id(&pool, &child.id, &cb.id)
         .await
@@ -43,7 +55,7 @@ async fn set_spawn_callback_id_round_trips() {
 #[tokio::test]
 async fn lifecycle_terminate_emits_agent_terminated_with_reason() {
     let pool = test_pool().await;
-    let agent = db::create_agent(&pool, "doomed", None, None, None, None, None, None, false)
+    let agent = db::create_agent(&pool, db::NewAgent::new("doomed"))
         .await
         .unwrap();
     let (tx, mut rx) = broadcast::channel::<SystemEvent>(32);
@@ -79,7 +91,7 @@ async fn lifecycle_terminate_emits_agent_terminated_with_reason() {
 #[tokio::test]
 async fn lifecycle_terminate_is_idempotent() {
     let pool = test_pool().await;
-    let agent = db::create_agent(&pool, "once", None, None, None, None, None, None, false)
+    let agent = db::create_agent(&pool, db::NewAgent::new("once"))
         .await
         .unwrap();
     let (tx, _rx) = broadcast::channel::<SystemEvent>(8);
@@ -113,12 +125,18 @@ async fn lifecycle_terminate_is_idempotent() {
 #[tokio::test]
 async fn maybe_auto_terminate_fires_on_matching_spawn_callback() {
     let pool = test_pool().await;
-    let parent = db::create_agent(&pool, "parent", None, None, None, None, None, None, false)
+    let parent = db::create_agent(&pool, db::NewAgent::new("parent"))
         .await
         .unwrap();
-    let child = db::create_agent(&pool, "child", None, None, None, None, None, None, true)
-        .await
-        .unwrap();
+    let child = db::create_agent(
+        &pool,
+        db::NewAgent {
+            auto_terminate_after_callback: true,
+            ..db::NewAgent::new("child")
+        },
+    )
+    .await
+    .unwrap();
     let cb = create_test_callback(&pool, &parent.id, Some(&child.id), 60).await;
     db::set_agent_spawn_callback_id(&pool, &child.id, &cb.id)
         .await
@@ -148,12 +166,18 @@ async fn maybe_auto_terminate_is_a_clean_cut() {
     // Regression: spawn-callback fulfill exits cleanly (not via interrupt) —
     // terminate signal, no tombstone framing, status_changed before AgentTerminated.
     let pool = test_pool().await;
-    let parent = db::create_agent(&pool, "parent", None, None, None, None, None, None, false)
+    let parent = db::create_agent(&pool, db::NewAgent::new("parent"))
         .await
         .unwrap();
-    let child = db::create_agent(&pool, "child", None, None, None, None, None, None, true)
-        .await
-        .unwrap();
+    let child = db::create_agent(
+        &pool,
+        db::NewAgent {
+            auto_terminate_after_callback: true,
+            ..db::NewAgent::new("child")
+        },
+    )
+    .await
+    .unwrap();
     let cb = create_test_callback(&pool, &parent.id, Some(&child.id), 60).await;
     db::set_agent_spawn_callback_id(&pool, &child.id, &cb.id)
         .await
@@ -225,13 +249,19 @@ async fn maybe_auto_terminate_is_a_clean_cut() {
 #[tokio::test]
 async fn maybe_auto_terminate_noop_on_unrelated_callback() {
     let pool = test_pool().await;
-    let parent = db::create_agent(&pool, "parent", None, None, None, None, None, None, false)
+    let parent = db::create_agent(&pool, db::NewAgent::new("parent"))
         .await
         .unwrap();
-    let child = db::create_agent(&pool, "child", None, None, None, None, None, None, true)
-        .await
-        .unwrap();
-    let stranger = db::create_agent(&pool, "stranger", None, None, None, None, None, None, false)
+    let child = db::create_agent(
+        &pool,
+        db::NewAgent {
+            auto_terminate_after_callback: true,
+            ..db::NewAgent::new("child")
+        },
+    )
+    .await
+    .unwrap();
+    let stranger = db::create_agent(&pool, db::NewAgent::new("stranger"))
         .await
         .unwrap();
 
@@ -264,22 +294,12 @@ async fn maybe_auto_terminate_noop_on_unrelated_callback() {
 #[tokio::test]
 async fn maybe_auto_terminate_noop_when_flag_unset() {
     let pool = test_pool().await;
-    let parent = db::create_agent(&pool, "parent", None, None, None, None, None, None, false)
+    let parent = db::create_agent(&pool, db::NewAgent::new("parent"))
         .await
         .unwrap();
-    let child = db::create_agent(
-        &pool,
-        "persistent",
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        false,
-    )
-    .await
-    .unwrap();
+    let child = db::create_agent(&pool, db::NewAgent::new("persistent"))
+        .await
+        .unwrap();
     let cb = create_test_callback(&pool, &parent.id, Some(&child.id), 60).await;
     // spawn_callback_id pinned but flag=false — must not terminate.
     db::set_agent_spawn_callback_id(&pool, &child.id, &cb.id)
@@ -317,27 +337,27 @@ async fn get_next_message_prefers_callback_request_over_system_reminder() {
 
     db::create_message(
         &pool,
-        &db::MessageSender::System,
-        &child.id,
-        db::MessageType::System,
-        saturn::db::Urgency::Normal,
-        None,
-        "SYSTEM REMINDER: unfulfilled callbacks",
-        None,
-        None,
+        db::NewMessage {
+            msg_type: db::MessageType::System,
+            ..db::NewMessage::new(
+                &db::MessageSender::System,
+                &child.id,
+                "SYSTEM REMINDER: unfulfilled callbacks",
+            )
+        },
     )
     .await
     .unwrap();
     db::create_message(
         &pool,
-        &db::MessageSender::Agent(parent.id.clone()),
-        &child.id,
-        db::MessageType::CallbackRequest,
-        saturn::db::Urgency::Normal,
-        None,
-        "review this PR",
-        None,
-        None,
+        db::NewMessage {
+            msg_type: db::MessageType::CallbackRequest,
+            ..db::NewMessage::new(
+                &db::MessageSender::Agent(parent.id.clone()),
+                &child.id,
+                "review this PR",
+            )
+        },
     )
     .await
     .unwrap();
@@ -359,28 +379,25 @@ async fn callback_request_outranks_system_even_across_workstreams() {
 
     db::create_message(
         &pool,
-        &db::MessageSender::System,
-        &child.id,
-        db::MessageType::System,
-        saturn::db::Urgency::Normal,
-        None,
-        "reminder",
-        None,
-        None,
+        db::NewMessage {
+            msg_type: db::MessageType::System,
+            ..db::NewMessage::new(&db::MessageSender::System, &child.id, "reminder")
+        },
     )
     .await
     .unwrap();
     // Task tagged parent's workstream; queried under a different one.
     db::create_message(
         &pool,
-        &db::MessageSender::Agent(parent.id.clone()),
-        &child.id,
-        db::MessageType::CallbackRequest,
-        saturn::db::Urgency::Normal,
-        Some("ws-parent"),
-        "task",
-        None,
-        None,
+        db::NewMessage {
+            msg_type: db::MessageType::CallbackRequest,
+            workstream: Some("ws-parent"),
+            ..db::NewMessage::new(
+                &db::MessageSender::Agent(parent.id.clone()),
+                &child.id,
+                "task",
+            )
+        },
     )
     .await
     .unwrap();
@@ -399,14 +416,11 @@ async fn obligation_without_task_message_is_the_ping_window() {
     let parent = create_test_agent(&pool, "parent", None).await;
     let child = db::create_agent(
         &pool,
-        "child",
-        None,
-        Some(&parent.id),
-        None,
-        None,
-        None,
-        None,
-        true,
+        db::NewAgent {
+            parent_id: Some(&parent.id),
+            auto_terminate_after_callback: true,
+            ..db::NewAgent::new("child")
+        },
     )
     .await
     .unwrap();
@@ -428,14 +442,15 @@ async fn obligation_without_task_message_is_the_ping_window() {
     // Writing the task message closes the window.
     db::create_message(
         &pool,
-        &db::MessageSender::Agent(parent.id.clone()),
-        &child.id,
-        db::MessageType::CallbackRequest,
-        saturn::db::Urgency::Normal,
-        None,
-        "task",
-        Some(&cb.id),
-        None,
+        db::NewMessage {
+            msg_type: db::MessageType::CallbackRequest,
+            callback_id: Some(&cb.id),
+            ..db::NewMessage::new(
+                &db::MessageSender::Agent(parent.id.clone()),
+                &child.id,
+                "task",
+            )
+        },
     )
     .await
     .unwrap();
@@ -458,14 +473,11 @@ async fn premature_ping_kill_chain_is_closed_by_atomic_spawn_write() {
     // (1) Broken state: obligation pinned, no task message — the race window.
     let windowed = db::create_agent(
         &pool,
-        "windowed",
-        None,
-        Some(&parent.id),
-        None,
-        None,
-        None,
-        None,
-        true,
+        db::NewAgent {
+            parent_id: Some(&parent.id),
+            auto_terminate_after_callback: true,
+            ..db::NewAgent::new("windowed")
+        },
     )
     .await
     .unwrap();
@@ -503,14 +515,11 @@ async fn premature_ping_kill_chain_is_closed_by_atomic_spawn_write() {
     // (2) Fixed: atomic write ships task with obligation — never ping-eligible.
     let safe = db::create_agent(
         &pool,
-        "safe",
-        None,
-        Some(&parent.id),
-        None,
-        None,
-        None,
-        None,
-        true,
+        db::NewAgent {
+            parent_id: Some(&parent.id),
+            auto_terminate_after_callback: true,
+            ..db::NewAgent::new("safe")
+        },
     )
     .await
     .unwrap();
@@ -520,14 +529,15 @@ async fn premature_ping_kill_chain_is_closed_by_atomic_spawn_write() {
         .unwrap();
     db::create_message(
         &pool,
-        &db::MessageSender::Agent(parent.id.clone()),
-        &safe.id,
-        db::MessageType::CallbackRequest,
-        saturn::db::Urgency::Normal,
-        None,
-        "review this PR",
-        Some(&cb_s.id),
-        None,
+        db::NewMessage {
+            msg_type: db::MessageType::CallbackRequest,
+            callback_id: Some(&cb_s.id),
+            ..db::NewMessage::new(
+                &db::MessageSender::Agent(parent.id.clone()),
+                &safe.id,
+                "review this PR",
+            )
+        },
     )
     .await
     .unwrap();

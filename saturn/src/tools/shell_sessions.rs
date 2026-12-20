@@ -174,14 +174,10 @@ impl Session {
         let payload = format!("Shell completion: {}\n{}\nUse shell_read only if more output is needed; do not poll running handles.", self.id, snapshot);
         match db::create_message(
             &self.pool,
-            &db::MessageSender::System,
-            &self.owner,
-            db::MessageType::System,
-            db::Urgency::Normal,
-            None,
-            &payload,
-            None,
-            None,
+            db::NewMessage {
+                msg_type: db::MessageType::System,
+                ..db::NewMessage::new(&db::MessageSender::System, &self.owner, &payload)
+            },
         )
         .await
         {
@@ -464,19 +460,9 @@ mod tests {
             .unwrap();
         db::run_migrations(&pool).await.unwrap();
         db::ensure_system_user(&pool).await.unwrap();
-        let agent = db::create_agent(
-            &pool,
-            "completed-shell",
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            false,
-        )
-        .await
-        .unwrap();
+        let agent = db::create_agent(&pool, db::NewAgent::new("completed-shell"))
+            .await
+            .unwrap();
         let (events, mut public) = tokio::sync::broadcast::channel(8);
         let session = Arc::new(Session {
             id: uuid::Uuid::new_v4().to_string(),

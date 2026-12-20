@@ -7,15 +7,7 @@ async fn reminder_fixture() -> (db::SqlitePool, db::Agent, String, db::Message) 
     let recipient = crate::common::create_test_agent(&pool, "recipient", None).await;
     let callback = db::create_callback(
         &pool,
-        &MessageSender::Agent(parent.id),
-        Some(&recipient.id),
-        60,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
+        db::NewCallback::new(&MessageSender::Agent(parent.id), Some(&recipient.id), 60),
     )
     .await
     .unwrap();
@@ -142,27 +134,24 @@ async fn ordinary_system_notice_and_untrusted_reminder_text_are_not_retracted() 
     let (pool, agent, _, reminder) = reminder_fixture().await;
     let notice = db::create_message(
         &pool,
-        &MessageSender::System,
-        &agent.id,
-        MessageType::System,
-        Urgency::Normal,
-        None,
-        "SYSTEM REMINDER: unrelated notice",
-        None,
-        None,
+        db::NewMessage {
+            msg_type: MessageType::System,
+            ..db::NewMessage::new(
+                &MessageSender::System,
+                &agent.id,
+                "SYSTEM REMINDER: unrelated notice",
+            )
+        },
     )
     .await
     .unwrap();
     let user = db::create_message(
         &pool,
-        &MessageSender::User("synthetic".into()),
-        &agent.id,
-        MessageType::Standard,
-        Urgency::Normal,
-        None,
-        "SYSTEM REMINDER: user text",
-        None,
-        None,
+        db::NewMessage::new(
+            &MessageSender::User("synthetic".into()),
+            &agent.id,
+            "SYSTEM REMINDER: user text",
+        ),
     )
     .await
     .unwrap();
@@ -195,15 +184,7 @@ async fn production_dispatch_claim_preserves_priority_and_stop_before_executor_s
         let agent = crate::common::create_test_agent(&state.pool, "recipient", None).await;
         let callback = db::create_callback(
             &state.pool,
-            &MessageSender::Agent(parent.id),
-            Some(&agent.id),
-            1,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
+            db::NewCallback::new(&MessageSender::Agent(parent.id), Some(&agent.id), 1),
         )
         .await
         .unwrap();
@@ -286,14 +267,11 @@ async fn queued_terminal_consumption_emits_each_exact_id_and_priority_emits_none
             ids.push(
                 db::create_message(
                     &pool,
-                    &MessageSender::User("synthetic".into()),
-                    &agent.id,
-                    MessageType::Standard,
-                    Urgency::Normal,
-                    None,
-                    payload,
-                    None,
-                    None,
+                    db::NewMessage::new(
+                        &MessageSender::User("synthetic".into()),
+                        &agent.id,
+                        payload,
+                    ),
                 )
                 .await
                 .unwrap()

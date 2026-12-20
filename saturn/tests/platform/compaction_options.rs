@@ -52,7 +52,7 @@ fn compaction_options() -> genai::chat::ChatOptions {
 
 /// History with an older prefix beyond the 30k tail budget.
 async fn agent_with_history(pool: &sqlx::SqlitePool) -> String {
-    let agent = db::create_agent(pool, "compactee", None, None, None, None, None, None, false)
+    let agent = db::create_agent(pool, db::NewAgent::new("compactee"))
         .await
         .unwrap();
     let filler = "lorem ipsum dolor sit amet ".repeat(1_200);
@@ -172,19 +172,9 @@ async fn a_fork_past_its_snapshot_bound_keeps_a_verbatim_tail() {
     // cleared owns every row, so degrading it to whole-replace would burn its
     // recent context on every later compaction.
     let pool = test_pool().await;
-    let parent = db::create_agent(
-        &pool,
-        "bound-parent",
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        false,
-    )
-    .await
-    .unwrap();
+    let parent = db::create_agent(&pool, db::NewAgent::new("bound-parent"))
+        .await
+        .unwrap();
     let fork = db::create_ephemeral_agent(
         &pool,
         "bound-fork",
@@ -315,7 +305,7 @@ async fn every_attempt_emits_exactly_one_terminal_event() {
 
     // An agent with no history is a no-op, not a failure — but it must still
     // close out the attempt or the visualizer's ring never clears.
-    let empty = db::create_agent(&pool, "empty", None, None, None, None, None, None, false)
+    let empty = db::create_agent(&pool, db::NewAgent::new("empty"))
         .await
         .unwrap();
     let noop_server = anthropic_mock(summary_body()).await;
@@ -1140,19 +1130,9 @@ async fn provider_projection_row_count_is_not_treated_as_a_history_race() {
     use genai::chat::{ChatMessage, MessageContent, ToolCall};
 
     let pool = test_pool().await;
-    let agent = db::create_agent(
-        &pool,
-        "projection-count",
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        false,
-    )
-    .await
-    .unwrap();
+    let agent = db::create_agent(&pool, db::NewAgent::new("projection-count"))
+        .await
+        .unwrap();
     db::append_history_message(
         &pool,
         &agent.id,
@@ -1187,19 +1167,9 @@ async fn provider_projection_row_count_is_not_treated_as_a_history_race() {
 #[tokio::test]
 async fn executor_retries_incompatible_edit_before_its_normal_provider_request() {
     let pool = test_pool().await;
-    let agent = db::create_agent(
-        &pool,
-        "same-turn-retry",
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        false,
-    )
-    .await
-    .unwrap();
+    let agent = db::create_agent(&pool, db::NewAgent::new("same-turn-retry"))
+        .await
+        .unwrap();
     for turn in 0..36 {
         db::append_history_message(
             &pool,
@@ -1931,15 +1901,7 @@ async fn summarized_anchor_is_rejected_before_stop_or_inbox_side_effects() {
     let asker = crate::common::create_test_agent(&state.pool, "anchor-asker", None).await;
     let callback = db::create_callback(
         &state.pool,
-        &db::MessageSender::Agent(asker.id),
-        Some(&agent_id),
-        30,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
+        db::NewCallback::new(&db::MessageSender::Agent(asker.id), Some(&agent_id), 30),
     )
     .await
     .unwrap();
@@ -2048,19 +2010,9 @@ async fn rename_notice_during_summary_is_preserved_without_resummarizing() {
     let cookie = crate::common::make_test_cookie(&app, "rename-operator")
         .await
         .unwrap();
-    let agent = db::create_agent(
-        &state.pool,
-        "BeforeRename",
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        false,
-    )
-    .await
-    .unwrap();
+    let agent = db::create_agent(&state.pool, db::NewAgent::new("BeforeRename"))
+        .await
+        .unwrap();
     for turn in 0..36 {
         db::append_history_message(
             &state.pool,
@@ -2205,19 +2157,9 @@ async fn rename_notice_at_commit_boundary_preserves_identity_order_and_fork_boun
     let cookie = crate::common::make_test_cookie(&app, "boundary-renamer")
         .await
         .unwrap();
-    let parent = db::create_agent(
-        &state.pool,
-        "BoundaryBefore",
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        false,
-    )
-    .await
-    .unwrap();
+    let parent = db::create_agent(&state.pool, db::NewAgent::new("BoundaryBefore"))
+        .await
+        .unwrap();
     for turn in 0..4 {
         db::append_history_message(
             &state.pool,
@@ -2314,19 +2256,9 @@ async fn rename_notice_at_commit_boundary_preserves_identity_order_and_fork_boun
 async fn post_commit_oversized_append_reenters_guard_before_bounded_normal_request() {
     let (server, mut started, attempts) = racing_server().await;
     let pool = test_pool().await;
-    let agent = db::create_agent(
-        &pool,
-        "oversized-late-suffix",
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        false,
-    )
-    .await
-    .unwrap();
+    let agent = db::create_agent(&pool, db::NewAgent::new("oversized-late-suffix"))
+        .await
+        .unwrap();
     db::append_history_message(
         &pool,
         &agent.id,
@@ -2441,15 +2373,11 @@ async fn compacted_unanswered_tool_history_redispatches_and_fork_answers_only_mo
             .unwrap();
             let callback = db::create_callback(
                 &pool,
-                &db::MessageSender::Agent(source.id.clone()),
-                Some(&fork.id),
-                60,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
+                db::NewCallback::new(
+                    &db::MessageSender::Agent(source.id.clone()),
+                    Some(&fork.id),
+                    60,
+                ),
             )
             .await
             .unwrap();

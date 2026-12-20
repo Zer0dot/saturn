@@ -3,7 +3,7 @@
 
 use crate::common::{body_json, create_test_agent, create_test_callback, get_req, json_req};
 use axum::http::{Method, StatusCode};
-use saturn::db::{self, MessageSender, MessageType, Urgency};
+use saturn::db::{self, MessageSender};
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
 use tower::ServiceExt;
@@ -72,19 +72,9 @@ async fn recent_lists_user_sends_newest_first_and_ignores_background_traffic() {
     user_send(&app, &bob, &c.id).await;
     // Background traffic that must never surface or reorder: agent, system.
     for sender in [MessageSender::Agent(b.id.clone()), MessageSender::System] {
-        db::create_message(
-            &pool,
-            &sender,
-            &quiet.id,
-            MessageType::Standard,
-            Urgency::Normal,
-            None,
-            "bg",
-            None,
-            None,
-        )
-        .await
-        .unwrap();
+        db::create_message(&pool, db::NewMessage::new(&sender, &quiet.id, "bg"))
+            .await
+            .unwrap();
     }
     sqlx::query("UPDATE agents SET status = 'terminated' WHERE id = ?")
         .bind(&gone.id)
@@ -156,15 +146,7 @@ async fn work_returns_open_agent_waits_with_forks_attributed_to_parents() {
     create_test_callback(&pool, &atlas.id, Some(&atlas_fork.id), 30).await;
     db::create_callback(
         &pool,
-        &MessageSender::User("u".into()),
-        Some(&ui.id),
-        30,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
+        db::NewCallback::new(&MessageSender::User("u".into()), Some(&ui.id), 30),
     )
     .await
     .unwrap();

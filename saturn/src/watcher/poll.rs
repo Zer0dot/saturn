@@ -938,7 +938,7 @@ mod tests {
     }
 
     async fn test_agent(pool: &SqlitePool, title: &str) -> db::Agent {
-        db::create_agent(pool, title, None, None, None, None, None, None, false)
+        db::create_agent(pool, db::NewAgent::new(title))
             .await
             .unwrap()
     }

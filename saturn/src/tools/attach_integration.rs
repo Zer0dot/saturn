@@ -246,7 +246,7 @@ mod tests {
             .await
             .unwrap();
         db::run_migrations(&pool).await.unwrap();
-        let agent = db::create_agent(&pool, "Target", None, None, None, None, None, None, false)
+        let agent = db::create_agent(&pool, db::NewAgent::new("Target"))
             .await
             .unwrap();
         let integration = db::create_integration(

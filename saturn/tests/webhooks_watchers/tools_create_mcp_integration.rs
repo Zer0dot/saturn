@@ -185,44 +185,35 @@ async fn count_pending_mcp_credential_callbacks_decrements_on_fulfill() {
 
     let cb1 = db::create_callback(
         &pool,
-        &db::MessageSender::Agent(agent.id.clone()),
-        None,
-        3600,
-        None,
-        Some("Provide the value for environment variable `TOK_A`: stuff"),
-        None,
-        None,
-        Some("mcp_credential"),
-        Some(int_id),
+        db::NewCallback {
+            question: Some("Provide the value for environment variable `TOK_A`: stuff"),
+            purpose: Some("mcp_credential"),
+            purpose_ref: Some(int_id),
+            ..db::NewCallback::new(&db::MessageSender::Agent(agent.id.clone()), None, 3600)
+        },
     )
     .await
     .unwrap();
     let _cb2 = db::create_callback(
         &pool,
-        &db::MessageSender::Agent(agent.id.clone()),
-        None,
-        3600,
-        None,
-        Some("Provide the value for environment variable `TOK_B`: stuff"),
-        None,
-        None,
-        Some("mcp_credential"),
-        Some(int_id),
+        db::NewCallback {
+            question: Some("Provide the value for environment variable `TOK_B`: stuff"),
+            purpose: Some("mcp_credential"),
+            purpose_ref: Some(int_id),
+            ..db::NewCallback::new(&db::MessageSender::Agent(agent.id.clone()), None, 3600)
+        },
     )
     .await
     .unwrap();
     // A non-mcp_credential callback for the same integration must not count.
     let _cb3 = db::create_callback(
         &pool,
-        &db::MessageSender::Agent(agent.id.clone()),
-        None,
-        3600,
-        None,
-        Some("regular"),
-        None,
-        None,
-        Some("integration_credential"),
-        Some(int_id),
+        db::NewCallback {
+            question: Some("regular"),
+            purpose: Some("integration_credential"),
+            purpose_ref: Some(int_id),
+            ..db::NewCallback::new(&db::MessageSender::Agent(agent.id.clone()), None, 3600)
+        },
     )
     .await
     .unwrap();
@@ -284,35 +275,29 @@ async fn first_credential_answer_stores_and_emits_but_does_not_register() {
 
     let cb_a = db::create_callback(
         &pool,
-        &db::MessageSender::Agent(agent.id.clone()),
-        None,
-        3600,
-        None,
-        Some(
-            "Agent 'owner' wants to register MCP integration 'slacky'. Provide the value \
+        db::NewCallback {
+            question: Some(
+                "Agent 'owner' wants to register MCP integration 'slacky'. Provide the value \
              for environment variable `TOK_A`: from secret manager",
-        ),
-        None,
-        None,
-        Some("mcp_credential"),
-        Some(&int.id),
+            ),
+            purpose: Some("mcp_credential"),
+            purpose_ref: Some(&int.id),
+            ..db::NewCallback::new(&db::MessageSender::Agent(agent.id.clone()), None, 3600)
+        },
     )
     .await
     .unwrap();
     let _cb_b = db::create_callback(
         &pool,
-        &db::MessageSender::Agent(agent.id.clone()),
-        None,
-        3600,
-        None,
-        Some(
-            "Agent 'owner' wants to register MCP integration 'slacky'. Provide the value \
+        db::NewCallback {
+            question: Some(
+                "Agent 'owner' wants to register MCP integration 'slacky'. Provide the value \
              for environment variable `TOK_B`: also from secret manager",
-        ),
-        None,
-        None,
-        Some("mcp_credential"),
-        Some(&int.id),
+            ),
+            purpose: Some("mcp_credential"),
+            purpose_ref: Some(&int.id),
+            ..db::NewCallback::new(&db::MessageSender::Agent(agent.id.clone()), None, 3600)
+        },
     )
     .await
     .unwrap();
@@ -417,18 +402,15 @@ async fn last_credential_answer_triggers_register_and_status_flips() {
 
     let cb = db::create_callback(
         &pool,
-        &db::MessageSender::Agent(agent.id.clone()),
-        None,
-        3600,
-        None,
-        Some(
-            "Agent 'owner' wants to register MCP integration 'doomed'. Provide the value \
+        db::NewCallback {
+            question: Some(
+                "Agent 'owner' wants to register MCP integration 'doomed'. Provide the value \
              for environment variable `TOK_A`: get it",
-        ),
-        None,
-        None,
-        Some("mcp_credential"),
-        Some(&int.id),
+            ),
+            purpose: Some("mcp_credential"),
+            purpose_ref: Some(&int.id),
+            ..db::NewCallback::new(&db::MessageSender::Agent(agent.id.clone()), None, 3600)
+        },
     )
     .await
     .unwrap();
@@ -507,16 +489,13 @@ async fn malformed_mcp_credential_question_returns_500() {
     .unwrap();
     let cb = db::create_callback(
         &pool,
-        &db::MessageSender::Agent(agent.id.clone()),
-        None,
-        3600,
-        None,
-        // No backticks → extract_mcp_env_var_name returns None.
-        Some("Please provide the credential, no markers in this question."),
-        None,
-        None,
-        Some("mcp_credential"),
-        Some(&int.id),
+        db::NewCallback {
+            // No backticks → extract_mcp_env_var_name returns None.
+            question: Some("Please provide the credential, no markers in this question."),
+            purpose: Some("mcp_credential"),
+            purpose_ref: Some(&int.id),
+            ..db::NewCallback::new(&db::MessageSender::Agent(agent.id.clone()), None, 3600)
+        },
     )
     .await
     .unwrap();

@@ -108,15 +108,13 @@ async fn callback_response_log_redacts_integration_credential_plaintext() {
 
     let cb = db::create_callback(
         &pool,
-        &db::MessageSender::Agent(agent.id.clone()),
-        None,
-        300,
-        Some(&user_id),
-        Some("Please provide the credential value"),
-        None,
-        None,
-        Some("integration_credential"),
-        Some(&integration_id),
+        db::NewCallback {
+            target_user: Some(&user_id),
+            question: Some("Please provide the credential value"),
+            purpose: Some("integration_credential"),
+            purpose_ref: Some(&integration_id),
+            ..db::NewCallback::new(&db::MessageSender::Agent(agent.id.clone()), None, 300)
+        },
     )
     .await
     .expect("create callback");
@@ -177,15 +175,11 @@ async fn callback_response_log_preserves_non_credential_preview() {
     // No purpose → credential branches skip; log emits the truncated preview.
     let cb = db::create_callback(
         &pool,
-        &db::MessageSender::Agent(agent.id.clone()),
-        None,
-        300,
-        Some(&user_id),
-        Some("Do you want to proceed?"),
-        None,
-        None,
-        None,
-        None,
+        db::NewCallback {
+            target_user: Some(&user_id),
+            question: Some("Do you want to proceed?"),
+            ..db::NewCallback::new(&db::MessageSender::Agent(agent.id.clone()), None, 300)
+        },
     )
     .await
     .expect("create callback");

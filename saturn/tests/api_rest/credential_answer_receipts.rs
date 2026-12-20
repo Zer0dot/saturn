@@ -46,30 +46,24 @@ async fn credential_answers_publish_only_receipts_but_encrypt_the_original() {
         if purpose == db::CredentialPurpose::Mcp {
             db::create_callback(
                 &state.pool,
-                &db::MessageSender::Agent(agent.id.clone()),
-                None,
-                300,
-                None,
-                Some("Provide `OTHER`"),
-                None,
-                None,
-                Some(purpose.as_str()),
-                Some(&integration.id),
+                db::NewCallback {
+                    question: Some("Provide `OTHER`"),
+                    purpose: Some(purpose.as_str()),
+                    purpose_ref: Some(&integration.id),
+                    ..db::NewCallback::new(&db::MessageSender::Agent(agent.id.clone()), None, 300)
+                },
             )
             .await
             .unwrap();
         }
         let callback = db::create_callback(
             &state.pool,
-            &db::MessageSender::Agent(agent.id.clone()),
-            None,
-            300,
-            None,
-            Some("Provide `TOKEN`"),
-            None,
-            None,
-            Some(purpose.as_str()),
-            Some(&integration.id),
+            db::NewCallback {
+                question: Some("Provide `TOKEN`"),
+                purpose: Some(purpose.as_str()),
+                purpose_ref: Some(&integration.id),
+                ..db::NewCallback::new(&db::MessageSender::Agent(agent.id.clone()), None, 300)
+            },
         )
         .await
         .unwrap();
@@ -174,15 +168,11 @@ async fn credential_receipts_cover_missing_question_and_batched_framing() {
         }];
         let callback = db::create_callback(
             &pool,
-            &db::MessageSender::Agent(agent.id.clone()),
-            None,
-            300,
-            None,
-            None,
-            None,
-            batched.then_some(subs.as_slice()),
-            Some("integration_credential"),
-            None,
+            db::NewCallback {
+                sub_questions: batched.then_some(subs.as_slice()),
+                purpose: Some("integration_credential"),
+                ..db::NewCallback::new(&db::MessageSender::Agent(agent.id.clone()), None, 300)
+            },
         )
         .await
         .unwrap();

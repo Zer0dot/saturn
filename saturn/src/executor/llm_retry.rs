@@ -489,7 +489,7 @@ mod tests {
     async fn notice_lands_as_a_system_row_the_fork_cannot_answer_with() {
         let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
         db::run_migrations(&pool).await.unwrap();
-        let agent = db::create_agent(&pool, "Scribe", None, None, None, None, None, None, false)
+        let agent = db::create_agent(&pool, db::NewAgent::new("Scribe"))
             .await
             .unwrap();
         let (tx, _rx) = broadcast::channel::<SystemEvent>(8);
@@ -512,7 +512,7 @@ mod tests {
 
         let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
         db::run_migrations(&pool).await.unwrap();
-        let agent = db::create_agent(&pool, "Scribe", None, None, None, None, None, None, false)
+        let agent = db::create_agent(&pool, db::NewAgent::new("Scribe"))
             .await
             .unwrap();
         // Executing agent so the enter/exit CAS transitions are real.
@@ -594,7 +594,7 @@ mod tests {
     async fn give_up_notice_posts_even_after_a_collapsed_episode() {
         let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
         db::run_migrations(&pool).await.unwrap();
-        let agent = db::create_agent(&pool, "Scribe", None, None, None, None, None, None, false)
+        let agent = db::create_agent(&pool, db::NewAgent::new("Scribe"))
             .await
             .unwrap();
         db::transition_agent_status(
@@ -670,7 +670,7 @@ mod tests {
     async fn mixed_errors_share_exactly_three_retries() {
         let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
         db::run_migrations(&pool).await.unwrap();
-        let agent = db::create_agent(&pool, "Scribe", None, None, None, None, None, None, false)
+        let agent = db::create_agent(&pool, db::NewAgent::new("Scribe"))
             .await
             .unwrap();
         let (tx, _rx) = broadcast::channel(64);
@@ -703,7 +703,7 @@ mod tests {
     async fn safe_reads_and_provider_failures_share_one_budget() {
         let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
         db::run_migrations(&pool).await.unwrap();
-        let agent = db::create_agent(&pool, "Scribe", None, None, None, None, None, None, false)
+        let agent = db::create_agent(&pool, db::NewAgent::new("Scribe"))
             .await
             .unwrap();
         let (tx, _rx) = broadcast::channel(64);
@@ -981,7 +981,7 @@ mod tests {
     async fn non_retryable_failure_gives_up_without_entering_reconnecting() {
         let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
         db::run_migrations(&pool).await.unwrap();
-        let agent = db::create_agent(&pool, "Scribe", None, None, None, None, None, None, false)
+        let agent = db::create_agent(&pool, db::NewAgent::new("Scribe"))
             .await
             .unwrap();
         let (tx, _rx) = broadcast::channel(64);

@@ -284,15 +284,14 @@ async fn create(
     }
     db::create_callback(
         &mut *conn,
-        &MessageSender::Agent(agent.to_owned()),
-        None,
-        3600,
-        Some(&owner),
-        Some(&question),
-        Some(&["Approve".into(), "Deny".into()]),
-        None,
-        Some(change.purpose()),
-        Some(&reference.to_string()),
+        db::NewCallback {
+            target_user: Some(&owner),
+            question: Some(&question),
+            options: Some(&["Approve".into(), "Deny".into()]),
+            purpose: Some(change.purpose()),
+            purpose_ref: Some(&reference.to_string()),
+            ..db::NewCallback::new(&MessageSender::Agent(agent.to_owned()), None, 3600)
+        },
     )
     .await
     .map(Some)

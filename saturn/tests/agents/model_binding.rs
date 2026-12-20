@@ -189,17 +189,12 @@ async fn explicit_tier_survives_duplicate_ask_skill_and_continuation() {
     use saturn::db::{self, MessageSender};
     let (_, state) = test_app_with_config_and_state(test_config()).await;
     let pool = &state.pool;
-    let target = db::create_agent_with_model_tier(
+    let target = db::create_agent(
         pool,
-        "Tier host",
-        None,
-        None,
-        None,
-        None,
-        None,
-        Some("powerful"),
-        None,
-        false,
+        db::NewAgent {
+            model_tier: Some("powerful"),
+            ..db::NewAgent::new("Tier host")
+        },
     )
     .await
     .unwrap();
@@ -283,17 +278,12 @@ async fn tier_changes_clear_stale_errors_and_reject_old_terminal_outcomes() {
     use saturn::db;
     let (app, state) = test_app_with_config_and_state(test_config()).await;
     let cookie = make_test_cookie(&app, "tier_stale").await.unwrap();
-    let agent = db::create_agent_with_model_tier(
+    let agent = db::create_agent(
         &state.pool,
-        "Tier reconnect",
-        None,
-        None,
-        None,
-        None,
-        None,
-        Some("cheap"),
-        None,
-        false,
+        db::NewAgent {
+            model_tier: Some("cheap"),
+            ..db::NewAgent::new("Tier reconnect")
+        },
     )
     .await
     .unwrap();

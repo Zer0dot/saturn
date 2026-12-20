@@ -354,7 +354,7 @@ pub async fn render(case: &Case) -> Result<Prompt, String> {
         .await
         .map_err(|e| e.to_string())?;
     saturn::approval::save_settings(&pool, Mode::Auto, &Rules::default(), None).await?;
-    let agent = saturn::db::create_agent(&pool, "eval", None, None, None, None, None, None, false)
+    let agent = saturn::db::create_agent(&pool, saturn::db::NewAgent::new("eval"))
         .await
         .map_err(|e| e.to_string())?
         .id;

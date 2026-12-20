@@ -198,44 +198,46 @@ fn name_collision() -> sqlx::Error {
     super::users::name_collision("agents.title")
 }
 
-pub async fn create_agent(
-    pool: &SqlitePool,
-    title: &str,
-    role: Option<&str>,
-    parent_id: Option<&str>,
-    idle_timeout_secs: Option<i64>,
-    system_prompt: Option<&str>,
-    model: Option<&str>,
-    reasoning_effort: Option<&str>,
-    auto_terminate_after_callback: bool,
-) -> Result<Agent, sqlx::Error> {
-    create_agent_with_model_tier(
-        pool,
+pub struct NewAgent<'a> {
+    pub title: &'a str,
+    pub role: Option<&'a str>,
+    pub parent_id: Option<&'a str>,
+    pub idle_timeout_secs: Option<i64>,
+    pub system_prompt: Option<&'a str>,
+    pub model: Option<&'a str>,
+    pub model_tier: Option<&'a str>,
+    pub reasoning_effort: Option<&'a str>,
+    pub auto_terminate_after_callback: bool,
+}
+
+impl<'a> NewAgent<'a> {
+    pub fn new(title: &'a str) -> Self {
+        Self {
+            title,
+            role: None,
+            parent_id: None,
+            idle_timeout_secs: None,
+            system_prompt: None,
+            model: None,
+            model_tier: None,
+            reasoning_effort: None,
+            auto_terminate_after_callback: false,
+        }
+    }
+}
+
+pub async fn create_agent(pool: &SqlitePool, agent: NewAgent<'_>) -> Result<Agent, sqlx::Error> {
+    let NewAgent {
         title,
         role,
         parent_id,
         idle_timeout_secs,
         system_prompt,
         model,
-        None,
+        model_tier,
         reasoning_effort,
         auto_terminate_after_callback,
-    )
-    .await
-}
-
-pub async fn create_agent_with_model_tier(
-    pool: &SqlitePool,
-    title: &str,
-    role: Option<&str>,
-    parent_id: Option<&str>,
-    idle_timeout_secs: Option<i64>,
-    system_prompt: Option<&str>,
-    model: Option<&str>,
-    model_tier: Option<&str>,
-    reasoning_effort: Option<&str>,
-    auto_terminate_after_callback: bool,
-) -> Result<Agent, sqlx::Error> {
+    } = agent;
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     if !agent_name_available_on(&mut tx, title, None).await? {
         return Err(name_collision());

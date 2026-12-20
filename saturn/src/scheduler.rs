@@ -271,14 +271,12 @@ async fn fire_as_urgent_system(
         payload.push_str(message_payload);
         match db::create_message(
             pool,
-            &sender,
-            &target.id,
-            MessageType::System,
-            db::Urgency::Priority,
-            None, // no workstream — triggers cross workstreams
-            &payload,
-            None,
-            None,
+            db::NewMessage {
+                msg_type: MessageType::System,
+                urgency: db::Urgency::Priority,
+                workstream: None, // triggers cross workstreams
+                ..db::NewMessage::new(&sender, &target.id, &payload)
+            },
         )
         .await
         {

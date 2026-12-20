@@ -105,15 +105,11 @@ async fn terminate_fails_outgoing_asks_and_notifies_persistent_responder() {
     let responder = crate::common::create_test_agent(&pool, "responder", None).await;
     let cb = db::create_callback(
         &pool,
-        &db::MessageSender::Agent(asker.id.clone()),
-        Some(&responder.id),
-        60,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
+        db::NewCallback::new(
+            &db::MessageSender::Agent(asker.id.clone()),
+            Some(&responder.id),
+            60,
+        ),
     )
     .await
     .unwrap();
@@ -881,15 +877,11 @@ async fn termination_status_waits_for_restore_workspace_gate() {
     let responder = crate::common::create_test_agent(&pool, "gate-responder", None).await;
     let callback = db::create_callback(
         &pool,
-        &db::MessageSender::Agent(agent.id.clone()),
-        Some(&responder.id),
-        60,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
+        db::NewCallback::new(
+            &db::MessageSender::Agent(agent.id.clone()),
+            Some(&responder.id),
+            60,
+        ),
     )
     .await
     .unwrap();

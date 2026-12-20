@@ -41,15 +41,11 @@ async fn build_pinned_fork(
     .unwrap();
     let cb = db::create_callback(
         pool,
-        &db::MessageSender::Agent(asker_id.to_string()),
-        Some(&fork.id),
-        30,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
+        db::NewCallback::new(
+            &db::MessageSender::Agent(asker_id.to_string()),
+            Some(&fork.id),
+            30,
+        ),
     )
     .await
     .unwrap();
@@ -63,7 +59,7 @@ async fn build_pinned_fork(
 async fn create_ephemeral_agent_round_trips_fields() {
     let pool = test_pool().await;
 
-    let parent = db::create_agent(&pool, "target", None, None, None, None, None, None, false)
+    let parent = db::create_agent(&pool, db::NewAgent::new("target"))
         .await
         .unwrap();
 
@@ -104,19 +100,9 @@ async fn create_ephemeral_agent_round_trips_fields() {
 async fn create_ephemeral_agent_allows_null_snapshot() {
     // Fork of a target with no history yet — snapshot id is None.
     let pool = test_pool().await;
-    let parent = db::create_agent(
-        &pool,
-        "fresh-target",
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        false,
-    )
-    .await
-    .unwrap();
+    let parent = db::create_agent(&pool, db::NewAgent::new("fresh-target"))
+        .await
+        .unwrap();
 
     let fork = db::create_ephemeral_agent(
         &pool,
@@ -142,19 +128,9 @@ async fn create_ephemeral_agent_allows_null_snapshot() {
 async fn create_agent_leaves_ephemeral_fields_null() {
     // Normal agent creation must not accidentally set the ephemeral fields.
     let pool = test_pool().await;
-    let a = db::create_agent(
-        &pool,
-        "persistent",
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        false,
-    )
-    .await
-    .unwrap();
+    let a = db::create_agent(&pool, db::NewAgent::new("persistent"))
+        .await
+        .unwrap();
     assert!(a.ephemeral_parent_id.is_none());
     assert!(a.ephemeral_history_snapshot_rowid.is_none());
 
@@ -166,7 +142,7 @@ async fn create_agent_leaves_ephemeral_fields_null() {
 #[tokio::test]
 async fn is_revivable_rejects_ephemeral_forks() {
     let pool = test_pool().await;
-    let parent = db::create_agent(&pool, "parent", None, None, None, None, None, None, false)
+    let parent = db::create_agent(&pool, db::NewAgent::new("parent"))
         .await
         .unwrap();
     let fork = db::create_ephemeral_agent(
@@ -210,7 +186,7 @@ async fn maybe_auto_terminate_fires_on_failed_callback() {
     let (tx, _rx) = broadcast::channel(16);
     let ws = workspace_disabled();
 
-    let asker = db::create_agent(&pool, "asker", None, None, None, None, None, None, false)
+    let asker = db::create_agent(&pool, db::NewAgent::new("asker"))
         .await
         .unwrap();
     let (fork, cb) = build_pinned_fork(&pool, "fork", &asker.id, &asker.id).await;
@@ -246,7 +222,7 @@ async fn cascade_unwinds_under_ephemeral_terminate() {
     let ws = workspace_disabled();
 
     // ephemeral_parent_id only needs to point at *some* agent for the gate.
-    let stub_target = db::create_agent(&pool, "stub", None, None, None, None, None, None, false)
+    let stub_target = db::create_agent(&pool, db::NewAgent::new("stub"))
         .await
         .unwrap();
     let a = db::create_ephemeral_agent(
@@ -298,10 +274,10 @@ async fn cascade_unwinds_under_persistent_terminate() {
     let (tx, _rx) = broadcast::channel(16);
     let ws = workspace_disabled();
 
-    let stub_target = db::create_agent(&pool, "stub", None, None, None, None, None, None, false)
+    let stub_target = db::create_agent(&pool, db::NewAgent::new("stub"))
         .await
         .unwrap();
-    let a = db::create_agent(&pool, "A", None, None, None, None, None, None, false)
+    let a = db::create_agent(&pool, db::NewAgent::new("A"))
         .await
         .unwrap();
 
@@ -341,7 +317,7 @@ async fn fail_outgoing_asks_emits_callback_failed_events() {
     let (tx, mut rx) = broadcast::channel(64);
     let ws = workspace_disabled();
 
-    let stub_target = db::create_agent(&pool, "stub", None, None, None, None, None, None, false)
+    let stub_target = db::create_agent(&pool, db::NewAgent::new("stub"))
         .await
         .unwrap();
     let a = db::create_ephemeral_agent(
@@ -393,19 +369,9 @@ async fn fail_outgoing_asks_writes_callback_failed_message_to_responder_inbox() 
     let (tx, _rx) = broadcast::channel(64);
     let ws = workspace_disabled();
 
-    let responder = db::create_agent(
-        &pool,
-        "responder",
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        false,
-    )
-    .await
-    .unwrap();
+    let responder = db::create_agent(&pool, db::NewAgent::new("responder"))
+        .await
+        .unwrap();
     let asker = db::create_ephemeral_agent(
         &pool,
         "asker",
@@ -422,15 +388,14 @@ async fn fail_outgoing_asks_writes_callback_failed_message_to_responder_inbox() 
     .unwrap();
     let cb = db::create_callback(
         &pool,
-        &db::MessageSender::Agent(asker.id.clone()),
-        Some(&responder.id),
-        30,
-        None,
-        Some("Q?"),
-        None,
-        None,
-        None,
-        None,
+        db::NewCallback {
+            question: Some("Q?"),
+            ..db::NewCallback::new(
+                &db::MessageSender::Agent(asker.id.clone()),
+                Some(&responder.id),
+                30,
+            )
+        },
     )
     .await
     .unwrap();
@@ -475,36 +440,22 @@ async fn list_agents_for_termination_excludes_agent_with_pending_outbound_ask() 
     // Locks the `sender_kind = 'agent' AND sender_id = a.id` NOT EXISTS guard —
     // a typo would auto-terminate agents with pending outbound asks.
     let pool = test_pool().await;
-    let bare = db::create_agent(&pool, "bare", None, None, None, None, None, None, false)
+    let bare = db::create_agent(&pool, db::NewAgent::new("bare"))
         .await
         .unwrap();
-    let responder = db::create_agent(
-        &pool,
-        "responder",
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        false,
-    )
-    .await
-    .unwrap();
-    let asker = db::create_agent(&pool, "asker", None, None, None, None, None, None, false)
+    let responder = db::create_agent(&pool, db::NewAgent::new("responder"))
+        .await
+        .unwrap();
+    let asker = db::create_agent(&pool, db::NewAgent::new("asker"))
         .await
         .unwrap();
     db::create_callback(
         &pool,
-        &db::MessageSender::Agent(asker.id.clone()),
-        Some(&responder.id),
-        30,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
+        db::NewCallback::new(
+            &db::MessageSender::Agent(asker.id.clone()),
+            Some(&responder.id),
+            30,
+        ),
     )
     .await
     .unwrap();
@@ -539,7 +490,7 @@ async fn cascade_three_deep_unwinds() {
     let (tx, _rx) = broadcast::channel(64);
     let ws = workspace_disabled();
 
-    let stub_target = db::create_agent(&pool, "stub", None, None, None, None, None, None, false)
+    let stub_target = db::create_agent(&pool, db::NewAgent::new("stub"))
         .await
         .unwrap();
     let a = db::create_ephemeral_agent(
@@ -597,7 +548,7 @@ fn msg(role: ChatRole, text: &str) -> ChatMessage {
 #[tokio::test]
 async fn get_latest_history_rowid_returns_none_for_empty() {
     let pool = test_pool().await;
-    let a = db::create_agent(&pool, "empty", None, None, None, None, None, None, false)
+    let a = db::create_agent(&pool, db::NewAgent::new("empty"))
         .await
         .unwrap();
     assert!(db::get_latest_history_rowid(&pool, &a.id)
@@ -609,7 +560,7 @@ async fn get_latest_history_rowid_returns_none_for_empty() {
 #[tokio::test]
 async fn get_latest_history_rowid_returns_max_after_appends() {
     let pool = test_pool().await;
-    let a = db::create_agent(&pool, "writer", None, None, None, None, None, None, false)
+    let a = db::create_agent(&pool, db::NewAgent::new("writer"))
         .await
         .unwrap();
     db::append_history_message(&pool, &a.id, &msg(ChatRole::User, "1"), None, Some("user"))
@@ -638,7 +589,7 @@ async fn get_latest_history_rowid_returns_max_after_appends() {
 async fn fork_inherits_parent_history_clean_tail() {
     // Parent ends in 'self' (clean tail) — fork sees all parent rows.
     let pool = test_pool().await;
-    let parent = db::create_agent(&pool, "P", None, None, None, None, None, None, false)
+    let parent = db::create_agent(&pool, db::NewAgent::new("P"))
         .await
         .unwrap();
     db::append_history_message(
@@ -684,7 +635,7 @@ async fn fork_history_bounded_by_snapshot() {
     // Parent rows inserted after fork creation are invisible — the snapshot
     // is creation-time max rowid.
     let pool = test_pool().await;
-    let parent = db::create_agent(&pool, "P", None, None, None, None, None, None, false)
+    let parent = db::create_agent(&pool, db::NewAgent::new("P"))
         .await
         .unwrap();
     db::append_history_message(
@@ -729,7 +680,7 @@ async fn fork_history_trims_single_trailing_user() {
     // Trailing unanswered 'user' row is stripped — otherwise the LLM sees two
     // consecutive user-role messages (dangling prompt + fork's question).
     let pool = test_pool().await;
-    let parent = db::create_agent(&pool, "P", None, None, None, None, None, None, false)
+    let parent = db::create_agent(&pool, db::NewAgent::new("P"))
         .await
         .unwrap();
     db::append_history_message(
@@ -782,7 +733,7 @@ async fn fork_history_trims_single_trailing_user() {
 async fn fork_history_trims_consecutive_trailing_non_self() {
     // Multiple trailing dangling prompts all strip back to the last 'self' row.
     let pool = test_pool().await;
-    let parent = db::create_agent(&pool, "P", None, None, None, None, None, None, false)
+    let parent = db::create_agent(&pool, db::NewAgent::new("P"))
         .await
         .unwrap();
     db::append_history_message(
@@ -828,7 +779,7 @@ async fn fork_history_keeps_trailing_system() {
     // System-labeled rows are preserved at the tail (load-bearing for credential
     // redaction markers, etc.). Trim only drops non-self non-system.
     let pool = test_pool().await;
-    let parent = db::create_agent(&pool, "P", None, None, None, None, None, None, false)
+    let parent = db::create_agent(&pool, db::NewAgent::new("P"))
         .await
         .unwrap();
     db::append_history_message(
@@ -866,7 +817,7 @@ async fn fork_history_keeps_trailing_system() {
 async fn fork_with_no_parent_history_seeds_empty() {
     // Target with zero history → fork's seeded history is empty.
     let pool = test_pool().await;
-    let parent = db::create_agent(&pool, "P", None, None, None, None, None, None, false)
+    let parent = db::create_agent(&pool, db::NewAgent::new("P"))
         .await
         .unwrap();
     let snap = db::get_latest_history_rowid(&pool, &parent.id)
@@ -891,7 +842,7 @@ async fn fork_own_rows_appear_after_inherited() {
     // Fork accumulates its own rows during its (one) turn. Those appear AFTER
     // the inherited (trimmed) parent rows in the LLM's view.
     let pool = test_pool().await;
-    let parent = db::create_agent(&pool, "P", None, None, None, None, None, None, false)
+    let parent = db::create_agent(&pool, db::NewAgent::new("P"))
         .await
         .unwrap();
     db::append_history_message(
@@ -942,7 +893,7 @@ async fn compaction_on_fork_does_not_touch_parent_history() {
     // Compaction must leave parent rows untouched for a fork — inherited view
     // is read-only, which is what makes virtual seeding cheap and safe.
     let pool = test_pool().await;
-    let parent = db::create_agent(&pool, "P", None, None, None, None, None, None, false)
+    let parent = db::create_agent(&pool, db::NewAgent::new("P"))
         .await
         .unwrap();
     db::append_history_message(
@@ -1016,19 +967,9 @@ async fn persistent_agent_history_load_is_unchanged() {
     // Regression: persistent agents skip the ephemeral branch in the same
     // code path; own-rows-only behavior must be preserved.
     let pool = test_pool().await;
-    let a = db::create_agent(
-        &pool,
-        "persistent",
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        false,
-    )
-    .await
-    .unwrap();
+    let a = db::create_agent(&pool, db::NewAgent::new("persistent"))
+        .await
+        .unwrap();
     db::append_history_message(&pool, &a.id, &msg(ChatRole::User, "q"), None, Some("user"))
         .await
         .unwrap();
@@ -1115,14 +1056,13 @@ async fn fork_inherits_target_identity_for_prompt_cache_stability() {
     let pool = test_pool().await;
     let target = db::create_agent(
         &pool,
-        "specialist",
-        Some("researcher"),
-        None,
-        Some(0),
-        Some("system addendum text"),
-        Some("powerful"),
-        None,
-        false,
+        db::NewAgent {
+            role: Some("researcher"),
+            idle_timeout_secs: Some(0),
+            system_prompt: Some("system addendum text"),
+            model: Some("powerful"),
+            ..db::NewAgent::new("specialist")
+        },
     )
     .await
     .unwrap();
@@ -1167,7 +1107,7 @@ async fn target_history_unchanged_after_fork_creation_flow() {
     // queued message) must never write to target's agent_history — any future
     // write there is a bug, even if "useful" (use fork's history instead).
     let pool = test_pool().await;
-    let target = db::create_agent(&pool, "target", None, None, None, None, None, None, false)
+    let target = db::create_agent(&pool, db::NewAgent::new("target"))
         .await
         .unwrap();
     db::append_history_message(
@@ -1186,7 +1126,7 @@ async fn target_history_unchanged_after_fork_creation_flow() {
         .unwrap();
 
     // Simulates the tool's effect path (skips ToolContext arg parsing/events).
-    let asker = db::create_agent(&pool, "asker", None, None, None, None, None, None, false)
+    let asker = db::create_agent(&pool, db::NewAgent::new("asker"))
         .await
         .unwrap();
     let snap = db::get_latest_history_rowid(&pool, &target.id)
@@ -1212,15 +1152,14 @@ async fn target_history_unchanged_after_fork_creation_flow() {
         .unwrap();
     let cb = db::create_callback(
         &pool,
-        &db::MessageSender::Agent(asker.id.clone()),
-        Some(&fork.id),
-        30,
-        None,
-        Some("Q"),
-        None,
-        None,
-        None,
-        None,
+        db::NewCallback {
+            question: Some("Q"),
+            ..db::NewCallback::new(
+                &db::MessageSender::Agent(asker.id.clone()),
+                Some(&fork.id),
+                30,
+            )
+        },
     )
     .await
     .unwrap();
@@ -1229,14 +1168,12 @@ async fn target_history_unchanged_after_fork_creation_flow() {
         .unwrap();
     db::create_message(
         &pool,
-        &db::MessageSender::Agent(asker.id.clone()),
-        &fork.id,
-        db::MessageType::CallbackRequest,
-        saturn::db::Urgency::Normal,
-        target.workstream.as_deref(),
-        "Q",
-        Some(&cb.id),
-        None,
+        db::NewMessage {
+            msg_type: db::MessageType::CallbackRequest,
+            workstream: target.workstream.as_deref(),
+            callback_id: Some(&cb.id),
+            ..db::NewMessage::new(&db::MessageSender::Agent(asker.id.clone()), &fork.id, "Q")
+        },
     )
     .await
     .unwrap();
@@ -1274,7 +1211,7 @@ async fn fork_sees_inherited_history_plus_marker_via_get_history() {
     // Fork's get_history_messages returns inherited (trimmed) parent rows
     // first, then the fork's own rows (system marker, then executor writes).
     let pool = test_pool().await;
-    let target = db::create_agent(&pool, "T", None, None, None, None, None, None, false)
+    let target = db::create_agent(&pool, db::NewAgent::new("T"))
         .await
         .unwrap();
     db::append_history_message(
@@ -1324,19 +1261,9 @@ async fn get_agent_by_title_excludes_ephemeral_forks() {
     // get_agent_by_title would return both, and send_message's title-fallback
     // would intermittently error "Multiple agents named X".
     let pool = test_pool().await;
-    let target = db::create_agent(
-        &pool,
-        "Researcher",
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        false,
-    )
-    .await
-    .unwrap();
+    let target = db::create_agent(&pool, db::NewAgent::new("Researcher"))
+        .await
+        .unwrap();
     let _fork = db::create_ephemeral_agent(
         &pool,
         "Researcher", // SAME title as target
@@ -1367,14 +1294,10 @@ async fn search_agents_excludes_ephemeral_forks() {
     let pool = test_pool().await;
     let target = db::create_agent(
         &pool,
-        "specialist",
-        Some("researcher"),
-        None,
-        None,
-        None,
-        None,
-        None,
-        false,
+        db::NewAgent {
+            role: Some("researcher"),
+            ..db::NewAgent::new("specialist")
+        },
     )
     .await
     .unwrap();
@@ -1420,7 +1343,7 @@ async fn fork_can_be_cleanly_terminated_with_no_callback_yet() {
     let (tx, _rx) = broadcast::channel(16);
     let ws = workspace_disabled();
 
-    let target = db::create_agent(&pool, "T", None, None, None, None, None, None, false)
+    let target = db::create_agent(&pool, db::NewAgent::new("T"))
         .await
         .unwrap();
     let fork = db::create_ephemeral_agent(
@@ -1456,10 +1379,10 @@ async fn fork_with_partial_setup_terminates_and_fails_callback() {
     let (tx, _rx) = broadcast::channel(16);
     let ws = workspace_disabled();
 
-    let asker = db::create_agent(&pool, "asker", None, None, None, None, None, None, false)
+    let asker = db::create_agent(&pool, db::NewAgent::new("asker"))
         .await
         .unwrap();
-    let target = db::create_agent(&pool, "T", None, None, None, None, None, None, false)
+    let target = db::create_agent(&pool, db::NewAgent::new("T"))
         .await
         .unwrap();
     let fork = db::create_ephemeral_agent(
@@ -1469,15 +1392,14 @@ async fn fork_with_partial_setup_terminates_and_fails_callback() {
     .unwrap();
     let cb = db::create_callback(
         &pool,
-        &db::MessageSender::Agent(asker.id.clone()),
-        Some(&fork.id),
-        30,
-        None,
-        Some("Q"),
-        None,
-        None,
-        None,
-        None,
+        db::NewCallback {
+            question: Some("Q"),
+            ..db::NewCallback::new(
+                &db::MessageSender::Agent(asker.id.clone()),
+                Some(&fork.id),
+                30,
+            )
+        },
     )
     .await
     .unwrap();
@@ -1512,7 +1434,7 @@ async fn fork_with_partial_setup_terminates_and_fails_callback() {
 #[tokio::test]
 async fn graph_nodes_include_ephemeral_parent_id() {
     let pool = test_pool().await;
-    let target = db::create_agent(&pool, "target", None, None, None, None, None, None, false)
+    let target = db::create_agent(&pool, db::NewAgent::new("target"))
         .await
         .unwrap();
     let fork = db::create_ephemeral_agent(
@@ -1544,10 +1466,10 @@ async fn graph_emits_asked_edge_from_asker_to_target_not_fork() {
     // "asked" edge points asker→target (persistent agent), never asker→fork —
     // fork is an orbital satellite, not an edge terminus.
     let pool = test_pool().await;
-    let asker = db::create_agent(&pool, "asker", None, None, None, None, None, None, false)
+    let asker = db::create_agent(&pool, db::NewAgent::new("asker"))
         .await
         .unwrap();
-    let target = db::create_agent(&pool, "target", None, None, None, None, None, None, false)
+    let target = db::create_agent(&pool, db::NewAgent::new("target"))
         .await
         .unwrap();
     let (fork, _cb) = build_pinned_fork(&pool, "target", &asker.id, &target.id).await;
@@ -1574,10 +1496,10 @@ async fn graph_aggregates_parallel_asks_to_same_target() {
     // N parallel asks to one target aggregate into ONE edge with
     // pending_callback_count=N (else visualizer must dedup client-side).
     let pool = test_pool().await;
-    let asker = db::create_agent(&pool, "asker", None, None, None, None, None, None, false)
+    let asker = db::create_agent(&pool, db::NewAgent::new("asker"))
         .await
         .unwrap();
-    let target = db::create_agent(&pool, "target", None, None, None, None, None, None, false)
+    let target = db::create_agent(&pool, db::NewAgent::new("target"))
         .await
         .unwrap();
     let _ = build_pinned_fork(&pool, "target", &asker.id, &target.id).await;
@@ -1593,10 +1515,10 @@ async fn graph_aggregates_parallel_asks_to_same_target() {
 #[tokio::test]
 async fn graph_drops_asked_edge_after_callback_fulfilled() {
     let pool = test_pool().await;
-    let asker = db::create_agent(&pool, "asker", None, None, None, None, None, None, false)
+    let asker = db::create_agent(&pool, db::NewAgent::new("asker"))
         .await
         .unwrap();
-    let target = db::create_agent(&pool, "target", None, None, None, None, None, None, false)
+    let target = db::create_agent(&pool, db::NewAgent::new("target"))
         .await
         .unwrap();
     let (_fork, cb) = build_pinned_fork(&pool, "target", &asker.id, &target.id).await;
@@ -1655,22 +1577,15 @@ async fn graph_message_edges_have_kind_message() {
     // Message-flow edges default to kind="message" — else visualizer can't
     // distinguish them from "asked" edges and renders the wrong line style.
     let pool = test_pool().await;
-    let a = db::create_agent(&pool, "a", None, None, None, None, None, None, false)
+    let a = db::create_agent(&pool, db::NewAgent::new("a"))
         .await
         .unwrap();
-    let b = db::create_agent(&pool, "b", None, None, None, None, None, None, false)
+    let b = db::create_agent(&pool, db::NewAgent::new("b"))
         .await
         .unwrap();
     db::create_message(
         &pool,
-        &db::MessageSender::Agent(a.id.clone()),
-        &b.id,
-        db::MessageType::Standard,
-        saturn::db::Urgency::Normal,
-        None,
-        "hi",
-        None,
-        None,
+        db::NewMessage::new(&db::MessageSender::Agent(a.id.clone()), &b.id, "hi"),
     )
     .await
     .unwrap();
@@ -1695,21 +1610,16 @@ async fn user_asker_callback_round_trips_shape() {
         .execute(&pool)
         .await
         .unwrap();
-    let target = db::create_agent(&pool, "T", None, None, None, None, None, None, false)
+    let target = db::create_agent(&pool, db::NewAgent::new("T"))
         .await
         .unwrap();
 
     let cb = db::create_callback(
         &pool,
-        &db::MessageSender::User("u1".into()),
-        Some(&target.id),
-        30,
-        None,
-        Some("what is X?"),
-        None,
-        None,
-        None,
-        None,
+        db::NewCallback {
+            question: Some("what is X?"),
+            ..db::NewCallback::new(&db::MessageSender::User("u1".into()), Some(&target.id), 30)
+        },
     )
     .await
     .unwrap();
@@ -1728,7 +1638,7 @@ async fn user_asker_callback_round_trips_shape() {
 async fn callbacks_check_constraint_rejects_agent_kind_without_sender_id() {
     // CHECK: (system, sender_id NULL) XOR (agent|user, sender_id NOT NULL).
     let pool = test_pool().await;
-    let a = db::create_agent(&pool, "A", None, None, None, None, None, None, false)
+    let a = db::create_agent(&pool, db::NewAgent::new("A"))
         .await
         .unwrap();
     let result = sqlx::query(
@@ -1747,7 +1657,7 @@ async fn callbacks_check_constraint_rejects_agent_kind_without_sender_id() {
 #[tokio::test]
 async fn callbacks_check_constraint_rejects_system_kind_with_sender_id() {
     let pool = test_pool().await;
-    let a = db::create_agent(&pool, "A", None, None, None, None, None, None, false)
+    let a = db::create_agent(&pool, db::NewAgent::new("A"))
         .await
         .unwrap();
     let result = sqlx::query(
@@ -1768,20 +1678,15 @@ async fn callbacks_accept_system_asker_round_trip() {
     // System-asker callback (sender_kind='system', sender_id=NULL) round-trips
     // through Callback.asker; used by ephemeral-schedule fork spawn callbacks.
     let pool = test_pool().await;
-    let a = db::create_agent(&pool, "A", None, None, None, None, None, None, false)
+    let a = db::create_agent(&pool, db::NewAgent::new("A"))
         .await
         .unwrap();
     let cb = db::create_callback(
         &pool,
-        &db::MessageSender::System,
-        Some(&a.id),
-        30,
-        None,
-        Some("trigger payload"),
-        None,
-        None,
-        None,
-        None,
+        db::NewCallback {
+            question: Some("trigger payload"),
+            ..db::NewCallback::new(&db::MessageSender::System, Some(&a.id), 30)
+        },
     )
     .await
     .unwrap();
@@ -1799,20 +1704,15 @@ async fn store_user_callback_response_persists_payload() {
         .execute(&pool)
         .await
         .unwrap();
-    let target = db::create_agent(&pool, "T", None, None, None, None, None, None, false)
+    let target = db::create_agent(&pool, db::NewAgent::new("T"))
         .await
         .unwrap();
     let cb = db::create_callback(
         &pool,
-        &db::MessageSender::User("u1".into()),
-        Some(&target.id),
-        30,
-        None,
-        Some("q"),
-        None,
-        None,
-        None,
-        None,
+        db::NewCallback {
+            question: Some("q"),
+            ..db::NewCallback::new(&db::MessageSender::User("u1".into()), Some(&target.id), 30)
+        },
     )
     .await
     .unwrap();
@@ -1837,35 +1737,29 @@ async fn get_user_asked_callbacks_isolates_users() {
         .execute(&pool)
         .await
         .unwrap();
-    let target = db::create_agent(&pool, "T", None, None, None, None, None, None, false)
+    let target = db::create_agent(&pool, db::NewAgent::new("T"))
         .await
         .unwrap();
 
     let alice_cb = db::create_callback(
         &pool,
-        &db::MessageSender::User("alice".into()),
-        Some(&target.id),
-        30,
-        None,
-        Some("alice's question"),
-        None,
-        None,
-        None,
-        None,
+        db::NewCallback {
+            question: Some("alice's question"),
+            ..db::NewCallback::new(
+                &db::MessageSender::User("alice".into()),
+                Some(&target.id),
+                30,
+            )
+        },
     )
     .await
     .unwrap();
     let _bob_cb = db::create_callback(
         &pool,
-        &db::MessageSender::User("bob".into()),
-        Some(&target.id),
-        30,
-        None,
-        Some("bob's question"),
-        None,
-        None,
-        None,
-        None,
+        db::NewCallback {
+            question: Some("bob's question"),
+            ..db::NewCallback::new(&db::MessageSender::User("bob".into()), Some(&target.id), 30)
+        },
     )
     .await
     .unwrap();
@@ -1888,33 +1782,22 @@ async fn fail_pending_obligations_writes_callback_failed_message_with_typed_send
     // callback_failed row into asker's inbox with sender_kind='agent',
     // sender_id=<responder> — unbound defaults to 'user'+NULL and misrenders.
     let pool = test_pool().await;
-    let asker = db::create_agent(&pool, "asker", None, None, None, None, None, None, false)
+    let asker = db::create_agent(&pool, db::NewAgent::new("asker"))
         .await
         .unwrap();
-    let responder = db::create_agent(
-        &pool,
-        "responder",
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        false,
-    )
-    .await
-    .unwrap();
+    let responder = db::create_agent(&pool, db::NewAgent::new("responder"))
+        .await
+        .unwrap();
     let cb = db::create_callback(
         &pool,
-        &db::MessageSender::Agent(asker.id.clone()),
-        Some(&responder.id),
-        30,
-        None,
-        Some("Q?"),
-        None,
-        None,
-        None,
-        None,
+        db::NewCallback {
+            question: Some("Q?"),
+            ..db::NewCallback::new(
+                &db::MessageSender::Agent(asker.id.clone()),
+                Some(&responder.id),
+                30,
+            )
+        },
     )
     .await
     .unwrap();
@@ -1964,7 +1847,7 @@ async fn fail_pending_obligations_skips_message_insert_for_user_asker() {
         .execute(&pool)
         .await
         .unwrap();
-    let target = db::create_agent(&pool, "T", None, None, None, None, None, None, false)
+    let target = db::create_agent(&pool, db::NewAgent::new("T"))
         .await
         .unwrap();
     let fork = db::create_ephemeral_agent(
@@ -1974,15 +1857,10 @@ async fn fail_pending_obligations_skips_message_insert_for_user_asker() {
     .unwrap();
     let cb = db::create_callback(
         &pool,
-        &db::MessageSender::User("alice".into()),
-        Some(&fork.id),
-        30,
-        None,
-        Some("q"),
-        None,
-        None,
-        None,
-        None,
+        db::NewCallback {
+            question: Some("q"),
+            ..db::NewCallback::new(&db::MessageSender::User("alice".into()), Some(&fork.id), 30)
+        },
     )
     .await
     .unwrap();
@@ -2021,7 +1899,7 @@ async fn lifecycle_terminate_emits_user_callback_failed_for_user_asker() {
         .execute(&pool)
         .await
         .unwrap();
-    let target = db::create_agent(&pool, "T", None, None, None, None, None, None, false)
+    let target = db::create_agent(&pool, db::NewAgent::new("T"))
         .await
         .unwrap();
     let fork = db::create_ephemeral_agent(
@@ -2031,15 +1909,10 @@ async fn lifecycle_terminate_emits_user_callback_failed_for_user_asker() {
     .unwrap();
     let cb = db::create_callback(
         &pool,
-        &db::MessageSender::User("alice".into()),
-        Some(&fork.id),
-        30,
-        None,
-        Some("q"),
-        None,
-        None,
-        None,
-        None,
+        db::NewCallback {
+            question: Some("q"),
+            ..db::NewCallback::new(&db::MessageSender::User("alice".into()), Some(&fork.id), 30)
+        },
     )
     .await
     .unwrap();
@@ -2086,7 +1959,7 @@ async fn graph_asked_edge_for_user_asker_uses_user_prefix() {
         .execute(&pool)
         .await
         .unwrap();
-    let target = db::create_agent(&pool, "T", None, None, None, None, None, None, false)
+    let target = db::create_agent(&pool, db::NewAgent::new("T"))
         .await
         .unwrap();
     let fork = db::create_ephemeral_agent(
@@ -2096,15 +1969,10 @@ async fn graph_asked_edge_for_user_asker_uses_user_prefix() {
     .unwrap();
     let _cb = db::create_callback(
         &pool,
-        &db::MessageSender::User("alice".into()),
-        Some(&fork.id),
-        30,
-        None,
-        Some("q"),
-        None,
-        None,
-        None,
-        None,
+        db::NewCallback {
+            question: Some("q"),
+            ..db::NewCallback::new(&db::MessageSender::User("alice".into()), Some(&fork.id), 30)
+        },
     )
     .await
     .unwrap();
@@ -2126,7 +1994,7 @@ async fn get_graph_data_survives_pending_user_callback_with_agent_message_edges(
         .execute(&pool)
         .await
         .unwrap();
-    let target = db::create_agent(&pool, "T", None, None, None, None, None, None, false)
+    let target = db::create_agent(&pool, db::NewAgent::new("T"))
         .await
         .unwrap();
     let fork = db::create_ephemeral_agent(
@@ -2137,61 +2005,31 @@ async fn get_graph_data_survives_pending_user_callback_with_agent_message_edges(
     // User-asker callback: the from_agent NULL row the filter guards against.
     let _user_cb = db::create_callback(
         &pool,
-        &db::MessageSender::User("alice".into()),
-        Some(&fork.id),
-        30,
-        None,
-        Some("q"),
-        None,
-        None,
-        None,
-        None,
+        db::NewCallback {
+            question: Some("q"),
+            ..db::NewCallback::new(&db::MessageSender::User("alice".into()), Some(&fork.id), 30)
+        },
     )
     .await
     .unwrap();
 
     // Agent-to-agent edge + pending callback: edge-builder's
     // pending_map[(a.id,b.id)] lookup must still work after the user-from filter.
-    let a = db::create_agent(&pool, "asker", None, None, None, None, None, None, false)
+    let a = db::create_agent(&pool, db::NewAgent::new("asker"))
         .await
         .unwrap();
-    let b = db::create_agent(
-        &pool,
-        "responder",
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        false,
-    )
-    .await
-    .unwrap();
+    let b = db::create_agent(&pool, db::NewAgent::new("responder"))
+        .await
+        .unwrap();
     db::create_message(
         &pool,
-        &db::MessageSender::Agent(a.id.clone()),
-        &b.id,
-        db::MessageType::Standard,
-        saturn::db::Urgency::Normal,
-        None,
-        "hi",
-        None,
-        None,
+        db::NewMessage::new(&db::MessageSender::Agent(a.id.clone()), &b.id, "hi"),
     )
     .await
     .unwrap();
     let _agent_cb = db::create_callback(
         &pool,
-        &db::MessageSender::Agent(a.id.clone()),
-        Some(&b.id),
-        30,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
+        db::NewCallback::new(&db::MessageSender::Agent(a.id.clone()), Some(&b.id), 30),
     )
     .await
     .unwrap();
@@ -2221,7 +2059,7 @@ async fn body_to_json(body: Body) -> serde_json::Value {
 #[tokio::test]
 async fn post_agents_id_ask_unauthenticated_returns_401() {
     let (app, pool) = crate::common::test_app().await;
-    let target = db::create_agent(&pool, "T", None, None, None, None, None, None, false)
+    let target = db::create_agent(&pool, db::NewAgent::new("T"))
         .await
         .unwrap();
 
@@ -2245,14 +2083,10 @@ async fn post_agents_id_ask_creates_user_callback_and_fork() {
     let (app, pool, cookie) = crate::common::test_app_authed().await;
     let target = db::create_agent(
         &pool,
-        "specialist",
-        Some("researcher"),
-        None,
-        None,
-        None,
-        None,
-        None,
-        false,
+        db::NewAgent {
+            role: Some("researcher"),
+            ..db::NewAgent::new("specialist")
+        },
     )
     .await
     .unwrap();
@@ -2313,7 +2147,7 @@ async fn post_agents_id_ask_creates_user_callback_and_fork() {
 #[tokio::test]
 async fn post_agents_id_ask_rejects_ephemeral_target() {
     let (app, pool, cookie) = crate::common::test_app_authed().await;
-    let target = db::create_agent(&pool, "T", None, None, None, None, None, None, false)
+    let target = db::create_agent(&pool, db::NewAgent::new("T"))
         .await
         .unwrap();
     let fork = db::create_ephemeral_agent(
@@ -2341,7 +2175,7 @@ async fn post_agents_id_ask_rejects_ephemeral_target() {
 #[tokio::test]
 async fn post_agents_id_ask_leaves_target_history_unchanged() {
     let (app, pool, cookie) = crate::common::test_app_authed().await;
-    let target = db::create_agent(&pool, "T", None, None, None, None, None, None, false)
+    let target = db::create_agent(&pool, db::NewAgent::new("T"))
         .await
         .unwrap();
     db::append_history_message(
@@ -2392,7 +2226,7 @@ async fn get_callbacks_asked_returns_only_current_users_callbacks() {
         .unwrap();
     let bob_cookie = crate::common::make_test_cookie(&app, "bob").await.unwrap();
 
-    let target = db::create_agent(&pool, "T", None, None, None, None, None, None, false)
+    let target = db::create_agent(&pool, db::NewAgent::new("T"))
         .await
         .unwrap();
 
@@ -2470,7 +2304,7 @@ async fn get_callbacks_asked_returns_only_current_users_callbacks() {
 #[tokio::test]
 async fn pre_inflight_snapshot_excludes_in_flight_turn() {
     let pool = test_pool().await;
-    let parent = db::create_agent(&pool, "P", None, None, None, None, None, None, false)
+    let parent = db::create_agent(&pool, db::NewAgent::new("P"))
         .await
         .unwrap();
 
@@ -2494,14 +2328,11 @@ async fn pre_inflight_snapshot_excludes_in_flight_turn() {
     // appended, and the target has already streamed a partial assistant row.
     let inflight_msg = db::create_message(
         &pool,
-        &db::MessageSender::System,
-        &parent.id,
-        db::MessageType::Standard,
-        saturn::db::Urgency::Normal,
-        None,
-        "what is the status?",
-        None,
-        None,
+        db::NewMessage::new(
+            &db::MessageSender::System,
+            &parent.id,
+            "what is the status?",
+        ),
     )
     .await
     .unwrap();
@@ -2554,7 +2385,7 @@ async fn pre_inflight_snapshot_excludes_in_flight_turn() {
 #[tokio::test]
 async fn pre_inflight_snapshot_falls_back_when_idle() {
     let pool = test_pool().await;
-    let parent = db::create_agent(&pool, "P", None, None, None, None, None, None, false)
+    let parent = db::create_agent(&pool, db::NewAgent::new("P"))
         .await
         .unwrap();
 
@@ -2562,14 +2393,7 @@ async fn pre_inflight_snapshot_falls_back_when_idle() {
     // user-row no longer anchors an in-flight turn.
     let done_msg = db::create_message(
         &pool,
-        &db::MessageSender::System,
-        &parent.id,
-        db::MessageType::Standard,
-        saturn::db::Urgency::Normal,
-        None,
-        "done question",
-        None,
-        None,
+        db::NewMessage::new(&db::MessageSender::System, &parent.id, "done question"),
     )
     .await
     .unwrap();
@@ -2612,19 +2436,12 @@ async fn pre_inflight_snapshot_first_turn_in_flight() {
     // Target's very first turn is in flight (no prior settled history). The fork
     // inherits nothing.
     let pool = test_pool().await;
-    let parent = db::create_agent(&pool, "P", None, None, None, None, None, None, false)
+    let parent = db::create_agent(&pool, db::NewAgent::new("P"))
         .await
         .unwrap();
     let inflight_msg = db::create_message(
         &pool,
-        &db::MessageSender::System,
-        &parent.id,
-        db::MessageType::Standard,
-        saturn::db::Urgency::Normal,
-        None,
-        "first question",
-        None,
-        None,
+        db::NewMessage::new(&db::MessageSender::System, &parent.id, "first question"),
     )
     .await
     .unwrap();

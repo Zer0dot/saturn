@@ -237,14 +237,11 @@ pub(super) async fn handle_fire(
         } else {
             db::create_message(
                 pool,
-                &sender,
-                &target.id,
-                MessageType::System,
-                urgency,
-                None,
-                &payload,
-                None,
-                None,
+                db::NewMessage {
+                    msg_type: MessageType::System,
+                    urgency,
+                    ..db::NewMessage::new(&sender, &target.id, &payload)
+                },
             )
             .await
             .map(Some)
@@ -641,14 +638,10 @@ async fn notify_owner(
 
     db::create_message(
         pool,
-        &MessageSender::System,
-        &target_id,
-        MessageType::System,
-        db::Urgency::Normal,
-        None,
-        &payload,
-        None,
-        None,
+        db::NewMessage {
+            msg_type: MessageType::System,
+            ..db::NewMessage::new(&MessageSender::System, &target_id, &payload)
+        },
     )
     .await?;
     Ok(())

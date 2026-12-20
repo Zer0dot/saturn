@@ -2,7 +2,7 @@
 
 use sqlx::{Executor, Sqlite, SqliteConnection, SqlitePool};
 
-use crate::db::{self, Message, MessageSender, MessageType, Urgency};
+use crate::db::{self, Message, MessageSender, MessageType};
 
 use super::status;
 
@@ -112,14 +112,11 @@ pub(super) async fn drain(
         messages.push(
             db::create_message(
                 &mut *tx,
-                &MessageSender::System,
-                &agent_id,
-                MessageType::System,
-                Urgency::Normal,
-                workstream.as_deref(),
-                &payload,
-                None,
-                None,
+                db::NewMessage {
+                    msg_type: MessageType::System,
+                    workstream: workstream.as_deref(),
+                    ..db::NewMessage::new(&MessageSender::System, &agent_id, &payload)
+                },
             )
             .await?,
         );

@@ -615,14 +615,10 @@ async fn reconnect_model_change_retries_same_batch_only_on_new_model() {
         .unwrap();
     let agent = db::create_agent(
         &state.pool,
-        "switcher",
-        None,
-        None,
-        None,
-        None,
-        Some("old"),
-        None,
-        false,
+        db::NewAgent {
+            model: Some("old"),
+            ..db::NewAgent::new("switcher")
+        },
     )
     .await
     .unwrap();
@@ -754,14 +750,10 @@ async fn errored_agent_model_change_resumes_without_manual_retry() {
         .unwrap();
     let agent = db::create_agent(
         &state.pool,
-        "errored-switcher",
-        None,
-        None,
-        None,
-        None,
-        Some("old"),
-        None,
-        false,
+        db::NewAgent {
+            model: Some("old"),
+            ..db::NewAgent::new("errored-switcher")
+        },
     )
     .await
     .unwrap();
@@ -911,14 +903,10 @@ async fn model_put_linearizes_before_recovered_old_attempt_finalization() {
         .unwrap();
     let agent = db::create_agent(
         &state.pool,
-        "finalization-racer",
-        None,
-        None,
-        None,
-        None,
-        Some("old"),
-        None,
-        false,
+        db::NewAgent {
+            model: Some("old"),
+            ..db::NewAgent::new("finalization-racer")
+        },
     )
     .await
     .unwrap();
@@ -1132,14 +1120,10 @@ async fn accepted_model_put_supersedes_recovered_old_fatal_response() {
         .unwrap();
     let agent = db::create_agent(
         &state.pool,
-        "fatal-racer",
-        None,
-        None,
-        None,
-        None,
-        Some("old"),
-        None,
-        false,
+        db::NewAgent {
+            model: Some("old"),
+            ..db::NewAgent::new("fatal-racer")
+        },
     )
     .await
     .unwrap();
@@ -1288,14 +1272,10 @@ async fn terminal_stop_beats_model_put_and_old_fatal_boundary() {
         .unwrap();
     let agent = db::create_agent(
         &state.pool,
-        "terminal-racer",
-        None,
-        None,
-        None,
-        None,
-        Some("old"),
-        None,
-        false,
+        db::NewAgent {
+            model: Some("old"),
+            ..db::NewAgent::new("terminal-racer")
+        },
     )
     .await
     .unwrap();

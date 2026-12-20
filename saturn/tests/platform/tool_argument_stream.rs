@@ -274,19 +274,9 @@ async fn final_arguments_reach_dispatch_history_events_and_provider_replay_once(
         .await;
     let (_, state) =
         crate::common::test_app_with_config_and_state(crate::common::test_config()).await;
-    let agent = db::create_agent(
-        &state.pool,
-        "recorder",
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        false,
-    )
-    .await
-    .unwrap();
+    let agent = db::create_agent(&state.pool, db::NewAgent::new("recorder"))
+        .await
+        .unwrap();
     crate::common::create_test_message(&state.pool, &agent.id, "record twice").await;
     // Pin official-origin cache serialization to loopback.
     let http = reqwest013::Client::builder()

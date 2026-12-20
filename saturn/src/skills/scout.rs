@@ -331,15 +331,15 @@ async fn setup_scout_fork(
     // auto-terminate.
     let callback = db::create_callback(
         pool,
-        &MessageSender::System,
-        Some(&fork.id),
-        callback_ping_interval,
-        None, // target_user
-        None, // question
-        None, // options
-        None,
-        Some(kind.purpose()), // purpose — surfaces in list_pending_callbacks
-        None,                 // purpose_ref
+        db::NewCallback {
+            // Surfaces in list_pending_callbacks.
+            purpose: Some(kind.purpose()),
+            ..db::NewCallback::new(
+                &MessageSender::System,
+                Some(&fork.id),
+                callback_ping_interval,
+            )
+        },
     )
     .await
     .map_err(|e| format!("create_callback failed: {}", e))?;
@@ -355,14 +355,11 @@ async fn setup_scout_fork(
     let sender = MessageSender::System;
     let msg = db::create_message(
         pool,
-        &sender,
-        &fork.id,
-        MessageType::CallbackRequest,
-        db::Urgency::Normal,
-        None,
-        &trigger,
-        Some(&callback.id),
-        None,
+        db::NewMessage {
+            msg_type: MessageType::CallbackRequest,
+            callback_id: Some(&callback.id),
+            ..db::NewMessage::new(&sender, &fork.id, &trigger)
+        },
     )
     .await
     .map_err(|e| format!("create_message failed: {}", e))?;

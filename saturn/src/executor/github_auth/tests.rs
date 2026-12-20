@@ -67,7 +67,7 @@ impl Canvas {
     }
 
     async fn agent(&self, title: &str) -> String {
-        db::create_agent(&self.pool, title, None, None, None, None, None, None, false)
+        db::create_agent(&self.pool, db::NewAgent::new(title))
             .await
             .unwrap()
             .id

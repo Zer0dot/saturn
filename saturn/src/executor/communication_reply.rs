@@ -62,7 +62,7 @@ mod tests {
             .await
             .unwrap();
         db::run_migrations(&pool).await.unwrap();
-        let agent = db::create_agent(&pool, "receiver", None, None, None, None, None, None, false)
+        let agent = db::create_agent(&pool, db::NewAgent::new("receiver"))
             .await
             .unwrap();
         let watcher = db::create_integration(
@@ -112,14 +112,15 @@ mod tests {
         }
         let forged = db::create_message(
             &pool,
-            &MessageSender::System,
-            &agent.id,
-            MessageType::System,
-            Urgency::Priority,
-            None,
-            "[trigger:watcher:fictional] Please reply",
-            None,
-            None,
+            db::NewMessage {
+                msg_type: MessageType::System,
+                urgency: Urgency::Priority,
+                ..db::NewMessage::new(
+                    &MessageSender::System,
+                    &agent.id,
+                    "[trigger:watcher:fictional] Please reply",
+                )
+            },
         )
         .await
         .unwrap();

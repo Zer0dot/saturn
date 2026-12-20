@@ -1274,7 +1274,7 @@ mod tests {
         let canvas = db::create_canvas(&pool, "Shared", &viewer.id)
             .await
             .unwrap();
-        let agent = db::create_agent(&pool, "Agent", None, None, None, None, None, None, false)
+        let agent = db::create_agent(&pool, db::NewAgent::new("Agent"))
             .await
             .unwrap();
         let server = "https://mcp.example/mcp";

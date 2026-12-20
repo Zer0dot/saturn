@@ -255,14 +255,11 @@ where
     let sender = MessageSender::System;
     let message = super::messages::create_message(
         &mut *tx,
-        &sender,
-        agent_id,
-        MessageType::System,
-        Urgency::Normal,
-        None,
-        &payload,
-        Some(callback_id),
-        None,
+        messages::NewMessage {
+            msg_type: MessageType::System,
+            callback_id: Some(callback_id),
+            ..messages::NewMessage::new(&sender, agent_id, &payload)
+        },
     )
     .await?;
 
@@ -429,25 +426,60 @@ where
     }))
 }
 
-/// Create a callback obligation. `to_agent: None` = user-facing (ask_user),
+/// Callback obligation fields. `to_agent: None` = user-facing (ask_user),
 /// `Some(id)` = agent-to-agent. `target_user` restricts who may fulfill
 /// (only meaningful when `to_agent` is None); blocks holder termination.
-#[allow(clippy::too_many_arguments)]
+pub struct NewCallback<'a> {
+    pub asker: &'a MessageSender,
+    pub to_agent: Option<&'a str>,
+    pub expected_wait_secs: u64,
+    pub target_user: Option<&'a str>,
+    pub question: Option<&'a str>,
+    pub options: Option<&'a [String]>,
+    pub sub_questions: Option<&'a [SubQuestion]>,
+    pub purpose: Option<&'a str>,
+    pub purpose_ref: Option<&'a str>,
+}
+
+impl<'a> NewCallback<'a> {
+    pub fn new(
+        asker: &'a MessageSender,
+        to_agent: Option<&'a str>,
+        expected_wait_secs: u64,
+    ) -> Self {
+        Self {
+            asker,
+            to_agent,
+            expected_wait_secs,
+            target_user: None,
+            question: None,
+            options: None,
+            sub_questions: None,
+            purpose: None,
+            purpose_ref: None,
+        }
+    }
+}
+
+/// Create a callback obligation.
 pub async fn create_callback<'e, E>(
     executor: E,
-    asker: &MessageSender,
-    to_agent: Option<&str>,
-    expected_wait_secs: u64,
-    target_user: Option<&str>,
-    question: Option<&str>,
-    options: Option<&[String]>,
-    sub_questions: Option<&[SubQuestion]>,
-    purpose: Option<&str>,
-    purpose_ref: Option<&str>,
+    callback: NewCallback<'_>,
 ) -> Result<Callback, sqlx::Error>
 where
     E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
 {
+    let NewCallback {
+        asker,
+        to_agent,
+        expected_wait_secs,
+        target_user,
+        question,
+        options,
+        sub_questions,
+        purpose,
+        purpose_ref,
+    } = callback;
     let id = new_id();
     let ts = now();
     let options_json = options.map(|o| serde_json::to_string(o).unwrap());
@@ -508,15 +540,10 @@ pub async fn create_skill_callback(
     let mut tx = pool.begin().await?;
     let mut callback = create_callback(
         &mut *tx,
-        asker,
-        Some(fork_id),
-        ping_interval,
-        None,
-        Some(&format!("skill:{skill_name}")),
-        None,
-        None,
-        None,
-        None,
+        NewCallback {
+            question: Some(&format!("skill:{skill_name}")),
+            ..NewCallback::new(asker, Some(fork_id), ping_interval)
+        },
     )
     .await?;
     sqlx::query("UPDATE callbacks SET skill_name = ? WHERE id = ?")
@@ -568,27 +595,19 @@ pub async fn create_callback_request_message(
     }
     let callback = create_callback(
         &mut *tx,
-        asker,
-        Some(to_agent),
-        expected_wait_secs,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
+        NewCallback::new(asker, Some(to_agent), expected_wait_secs),
     )
     .await?;
     let message = super::messages::create_message(
         &mut *tx,
-        asker,
-        to_agent,
-        MessageType::CallbackRequest,
-        urgency,
-        workstream,
-        payload,
-        Some(&callback.id),
-        attachments,
+        messages::NewMessage {
+            msg_type: MessageType::CallbackRequest,
+            urgency,
+            workstream,
+            callback_id: Some(&callback.id),
+            attachments,
+            ..messages::NewMessage::new(asker, to_agent, payload)
+        },
     )
     .await?;
     tx.commit().await?;
@@ -759,14 +778,17 @@ async fn publish_callback_answer_in_transaction(
             let message = messages::insert_message(
                 &mut *conn,
                 reserved_id.unwrap_or_else(new_id),
-                delivery.sender,
-                delivery.recipient,
-                MessageType::CallbackResponse,
-                Urgency::Normal,
-                delivery.workstream,
-                delivery.payload,
-                Some(callback_id),
-                delivery.attachments,
+                messages::NewMessage {
+                    msg_type: MessageType::CallbackResponse,
+                    workstream: delivery.workstream,
+                    callback_id: Some(callback_id),
+                    attachments: delivery.attachments,
+                    ..messages::NewMessage::new(
+                        delivery.sender,
+                        delivery.recipient,
+                        delivery.payload,
+                    )
+                },
             )
             .await?;
             let stopped = if matches!(delivery.sender, MessageSender::User(_)) {
@@ -1485,30 +1507,12 @@ mod tests {
         let path = dir.path().join("ping.db");
         let pool = wal_pool(&path, std::time::Duration::ZERO).await;
         crate::db::run_migrations(&pool).await.unwrap();
-        let agent = crate::db::create_agent(
-            &pool,
-            "responder",
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            false,
-        )
-        .await
-        .unwrap();
+        let agent = crate::db::create_agent(&pool, crate::db::NewAgent::new("responder"))
+            .await
+            .unwrap();
         let callback = create_callback(
             &pool,
-            &MessageSender::System,
-            Some(&agent.id),
-            0,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
+            NewCallback::new(&MessageSender::System, Some(&agent.id), 0),
         )
         .await
         .unwrap();
@@ -1573,48 +1577,28 @@ mod tests {
             .unwrap();
         crate::db::run_migrations(&writer).await.unwrap();
         let observer = wal_pool(&path, std::time::Duration::ZERO).await;
-        let asker =
-            crate::db::create_agent(&writer, "asker", None, None, None, None, None, None, false)
-                .await
-                .unwrap();
-        let responder = crate::db::create_agent(
+        let asker = crate::db::create_agent(&writer, crate::db::NewAgent::new("asker"))
+            .await
+            .unwrap();
+        let responder = crate::db::create_agent(&writer, crate::db::NewAgent::new("responder"))
+            .await
+            .unwrap();
+        create_callback(
             &writer,
-            "responder",
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            false,
+            NewCallback::new(
+                &MessageSender::Agent(asker.id.clone()),
+                Some(&responder.id),
+                0,
+            ),
         )
         .await
         .unwrap();
         create_callback(
             &writer,
-            &MessageSender::Agent(asker.id.clone()),
-            Some(&responder.id),
-            0,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-        )
-        .await
-        .unwrap();
-        create_callback(
-            &writer,
-            &MessageSender::Agent(responder.id.clone()),
-            None,
-            0,
-            None,
-            Some("question"),
-            None,
-            None,
-            None,
-            None,
+            NewCallback {
+                question: Some("question"),
+                ..NewCallback::new(&MessageSender::Agent(responder.id.clone()), None, 0)
+            },
         )
         .await
         .unwrap();
@@ -1684,54 +1668,28 @@ mod tests {
                 .unwrap();
             crate::db::run_migrations(&writer).await.unwrap();
             let observer = wal_pool(&path, std::time::Duration::ZERO).await;
-            let parent = crate::db::create_agent(
-                &writer, "parent", None, None, None, None, None, None, false,
-            )
-            .await
-            .unwrap();
-            let recipient = crate::db::create_agent(
-                &writer,
-                "recipient",
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                false,
-            )
-            .await
-            .unwrap();
-            let helper = crate::db::create_agent(
-                &writer, "helper", None, None, None, None, None, None, false,
-            )
-            .await
-            .unwrap();
+            let parent = crate::db::create_agent(&writer, crate::db::NewAgent::new("parent"))
+                .await
+                .unwrap();
+            let recipient = crate::db::create_agent(&writer, crate::db::NewAgent::new("recipient"))
+                .await
+                .unwrap();
+            let helper = crate::db::create_agent(&writer, crate::db::NewAgent::new("helper"))
+                .await
+                .unwrap();
             create_callback(
                 &writer,
-                &MessageSender::Agent(parent.id),
-                Some(&recipient.id),
-                0,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
+                NewCallback::new(&MessageSender::Agent(parent.id), Some(&recipient.id), 0),
             )
             .await
             .unwrap();
             let callback = create_callback(
                 &writer,
-                &MessageSender::Agent(recipient.id.clone()),
-                (!human).then_some(helper.id.as_str()),
-                0,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
+                NewCallback::new(
+                    &MessageSender::Agent(recipient.id.clone()),
+                    (!human).then_some(helper.id.as_str()),
+                    0,
+                ),
             )
             .await
             .unwrap();
@@ -1825,15 +1783,7 @@ mod tests {
 
             let another = create_callback(
                 &writer,
-                &MessageSender::Agent(recipient.id.clone()),
-                None,
-                0,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
+                NewCallback::new(&MessageSender::Agent(recipient.id.clone()), None, 0),
             )
             .await
             .unwrap();
@@ -1901,52 +1851,28 @@ mod tests {
             )
             .await;
             crate::db::run_migrations(&pool).await.unwrap();
-            let parent =
-                crate::db::create_agent(&pool, "parent", None, None, None, None, None, None, false)
-                    .await
-                    .unwrap();
-            let asker =
-                crate::db::create_agent(&pool, "asker", None, None, None, None, None, None, false)
-                    .await
-                    .unwrap();
-            let responder = crate::db::create_agent(
-                &pool,
-                "responder",
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                false,
-            )
-            .await
-            .unwrap();
+            let parent = crate::db::create_agent(&pool, crate::db::NewAgent::new("parent"))
+                .await
+                .unwrap();
+            let asker = crate::db::create_agent(&pool, crate::db::NewAgent::new("asker"))
+                .await
+                .unwrap();
+            let responder = crate::db::create_agent(&pool, crate::db::NewAgent::new("responder"))
+                .await
+                .unwrap();
             create_callback(
                 &pool,
-                &MessageSender::Agent(parent.id),
-                Some(&asker.id),
-                0,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
+                NewCallback::new(&MessageSender::Agent(parent.id), Some(&asker.id), 0),
             )
             .await
             .unwrap();
             let callback = create_callback(
                 &pool,
-                &MessageSender::Agent(asker.id.clone()),
-                Some(&responder.id),
-                0,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
+                NewCallback::new(
+                    &MessageSender::Agent(asker.id.clone()),
+                    Some(&responder.id),
+                    0,
+                ),
             )
             .await
             .unwrap();

@@ -185,7 +185,7 @@ mod tests {
     }
 
     async fn insert_agent(pool: &SqlitePool, id: &str, title: &str) {
-        let a = db::create_agent(pool, title, None, None, None, None, None, None, false)
+        let a = db::create_agent(pool, db::NewAgent::new(title))
             .await
             .expect("agent");
         sqlx::query("UPDATE agents SET id = ? WHERE id = ?")

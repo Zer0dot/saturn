@@ -248,15 +248,11 @@ async fn setup_fork(
     // Spawn callback asker→fork; resolving it (either way) auto-terminates the fork.
     let callback = db::create_callback(
         pool,
-        &p.asker,
-        Some(&fork.id),
-        p.expected_wait_secs,
-        None,
-        p.question,
-        p.options,
-        None,
-        None,
-        None,
+        db::NewCallback {
+            question: p.question,
+            options: p.options,
+            ..db::NewCallback::new(&p.asker, Some(&fork.id), p.expected_wait_secs)
+        },
     )
     .await
     .map_err(|e| ForkSetupError {
@@ -274,14 +270,12 @@ async fn setup_fork(
     // Queue as CallbackRequest; dispatcher picks it up next tick (no interrupt).
     let msg = db::create_message(
         pool,
-        &p.asker,
-        &fork.id,
-        MessageType::CallbackRequest,
-        db::Urgency::Normal,
-        p.workstream,
-        p.payload,
-        Some(&callback.id),
-        None,
+        db::NewMessage {
+            msg_type: MessageType::CallbackRequest,
+            workstream: p.workstream,
+            callback_id: Some(&callback.id),
+            ..db::NewMessage::new(&p.asker, &fork.id, p.payload)
+        },
     )
     .await
     .map_err(|e| ForkSetupError {

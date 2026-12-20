@@ -35,15 +35,7 @@ for line in sys.stdin:
     let recipient = crate::common::create_test_agent(&state.pool, "recipient", None).await;
     let inbound = db::create_callback(
         &state.pool,
-        &db::MessageSender::Agent(parent.id),
-        Some(&recipient.id),
-        1,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
+        db::NewCallback::new(&db::MessageSender::Agent(parent.id), Some(&recipient.id), 1),
     )
     .await
     .unwrap();
@@ -62,15 +54,12 @@ for line in sys.stdin:
     .unwrap();
     let question = db::create_callback(
         &state.pool,
-        &db::MessageSender::Agent(recipient.id.clone()),
-        None,
-        1,
-        None,
-        Some("Provide `SYNTHETIC_KEY`"),
-        None,
-        None,
-        Some("mcp_credential"),
-        Some(&integration.id),
+        db::NewCallback {
+            question: Some("Provide `SYNTHETIC_KEY`"),
+            purpose: Some("mcp_credential"),
+            purpose_ref: Some(&integration.id),
+            ..db::NewCallback::new(&db::MessageSender::Agent(recipient.id.clone()), None, 1)
+        },
     )
     .await
     .unwrap();
@@ -155,29 +144,18 @@ async fn credential_hook_error_releases_admission_guard_without_retrying() {
     let recipient = crate::common::create_test_agent(&pool, "recipient", None).await;
     db::create_callback(
         &pool,
-        &db::MessageSender::Agent(parent.id),
-        Some(&recipient.id),
-        1,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
+        db::NewCallback::new(&db::MessageSender::Agent(parent.id), Some(&recipient.id), 1),
     )
     .await
     .unwrap();
     let question = db::create_callback(
         &pool,
-        &db::MessageSender::Agent(recipient.id.clone()),
-        None,
-        1,
-        None,
-        Some("Provide credential"),
-        None,
-        None,
-        Some("integration_credential"),
-        Some("missing-integration"),
+        db::NewCallback {
+            question: Some("Provide credential"),
+            purpose: Some("integration_credential"),
+            purpose_ref: Some("missing-integration"),
+            ..db::NewCallback::new(&db::MessageSender::Agent(recipient.id.clone()), None, 1)
+        },
     )
     .await
     .unwrap();

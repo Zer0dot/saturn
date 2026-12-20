@@ -143,14 +143,12 @@ pub async fn spawn_skill_fork(
         );
         let msg = db::create_message(
             pool,
-            &p.asker,
-            &fork.id,
-            MessageType::CallbackRequest,
-            db::Urgency::Normal,
-            p.workstream,
-            &trigger,
-            Some(&callback.id),
-            None,
+            db::NewMessage {
+                msg_type: MessageType::CallbackRequest,
+                workstream: p.workstream,
+                callback_id: Some(&callback.id),
+                ..db::NewMessage::new(&p.asker, &fork.id, &trigger)
+            },
         )
         .await
         .map_err(|e| format!("Failed to enqueue skill trigger: {}", e))?;

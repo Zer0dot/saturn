@@ -646,14 +646,12 @@ async fn handle_callback_response(
     );
     match db::create_message(
         &state.pool,
-        &sender,
-        agent_id,
-        MessageType::CallbackResponse,
-        db::Urgency::Normal,
-        None,
-        &framed_payload,
-        Some(callback_id),
-        atts,
+        db::NewMessage {
+            msg_type: MessageType::CallbackResponse,
+            callback_id: Some(callback_id),
+            attachments: atts,
+            ..db::NewMessage::new(&sender, agent_id, &framed_payload)
+        },
     )
     .await
     {
@@ -768,14 +766,15 @@ async fn apply_inbox_message_cascade(state: &AppState, msg: &db::Message) -> Inb
             );
             let _ = db::create_message(
                 &state.pool,
-                &MessageSender::Agent(msg.to_agent.clone()),
-                asker_agent,
-                MessageType::CallbackFailed,
-                db::Urgency::Normal,
-                None,
-                "Callback request message was deleted before processing",
-                Some(callback_id),
-                None,
+                db::NewMessage {
+                    msg_type: MessageType::CallbackFailed,
+                    callback_id: Some(callback_id),
+                    ..db::NewMessage::new(
+                        &MessageSender::Agent(msg.to_agent.clone()),
+                        asker_agent,
+                        "Callback request message was deleted before processing",
+                    )
+                },
             )
             .await;
         }

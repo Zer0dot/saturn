@@ -81,15 +81,13 @@ async fn credential_refusal_resolves_without_storing_or_activating() {
         let ask = db::MessageSender::Agent(agent.id.clone());
         let callback = db::create_callback(
             &pool,
-            &ask,
-            None,
-            300,
-            Some(&user.id),
-            Some("Provide `REFUSED_FIXTURE`"),
-            None,
-            None,
-            Some(purpose.as_str()),
-            Some(&integration.id),
+            db::NewCallback {
+                target_user: Some(&user.id),
+                question: Some("Provide `REFUSED_FIXTURE`"),
+                purpose: Some(purpose.as_str()),
+                purpose_ref: Some(&integration.id),
+                ..db::NewCallback::new(&ask, None, 300)
+            },
         )
         .await
         .unwrap();
@@ -146,15 +144,13 @@ async fn credential_refusal_resolves_without_storing_or_activating() {
         // Accepting another prompt for the same integration must not override refusal.
         let sibling = db::create_callback(
             &pool,
-            &ask,
-            None,
-            300,
-            Some(&user.id),
-            Some("Provide `SYNTHETIC_FIXTURE`"),
-            None,
-            None,
-            Some(purpose.as_str()),
-            Some(&integration.id),
+            db::NewCallback {
+                target_user: Some(&user.id),
+                question: Some("Provide `SYNTHETIC_FIXTURE`"),
+                purpose: Some(purpose.as_str()),
+                purpose_ref: Some(&integration.id),
+                ..db::NewCallback::new(&ask, None, 300)
+            },
         )
         .await
         .unwrap();
@@ -207,15 +203,12 @@ async fn credential_refusal_requires_the_asking_agent_target_user_and_credential
     ] {
         let callback = db::create_callback(
             &pool,
-            &ask,
-            None,
-            300,
-            Some(&user.id),
-            Some("Fixture prompt"),
-            None,
-            None,
-            purpose,
-            None,
+            db::NewCallback {
+                target_user: Some(&user.id),
+                question: Some("Fixture prompt"),
+                purpose,
+                ..db::NewCallback::new(&ask, None, 300)
+            },
         )
         .await
         .unwrap();
@@ -269,15 +262,12 @@ async fn credential_refusal_blocks_reenabled_watcher_even_with_a_legacy_cursor()
     .unwrap();
     let cb = db::create_callback(
         &pool,
-        &db::MessageSender::Agent(agent.id.clone()),
-        None,
-        300,
-        None,
-        Some("Provide `FIXTURE`"),
-        None,
-        None,
-        Some("watcher_credential"),
-        Some(&watcher.id),
+        db::NewCallback {
+            question: Some("Provide `FIXTURE`"),
+            purpose: Some("watcher_credential"),
+            purpose_ref: Some(&watcher.id),
+            ..db::NewCallback::new(&db::MessageSender::Agent(agent.id.clone()), None, 300)
+        },
     )
     .await
     .unwrap();
@@ -355,15 +345,12 @@ async fn credential_refusal_and_acceptance_obey_first_resolution_wins() {
         .unwrap();
         let cb = db::create_callback(
             &pool,
-            &asker,
-            None,
-            300,
-            None,
-            Some("Synthetic value"),
-            None,
-            None,
-            Some("integration_credential"),
-            Some(&integration.id),
+            db::NewCallback {
+                question: Some("Synthetic value"),
+                purpose: Some("integration_credential"),
+                purpose_ref: Some(&integration.id),
+                ..db::NewCallback::new(&asker, None, 300)
+            },
         )
         .await
         .unwrap();
@@ -476,15 +463,12 @@ async fn credential_refusal_never_activates_with_unpublished_or_failed_siblings(
         let add = |question| {
             db::create_callback(
                 pool,
-                &asker,
-                None,
-                300,
-                None,
-                Some(question),
-                None,
-                None,
-                Some(purpose.as_str()),
-                Some(&integration.id),
+                db::NewCallback {
+                    question: Some(question),
+                    purpose: Some(purpose.as_str()),
+                    purpose_ref: Some(&integration.id),
+                    ..db::NewCallback::new(&asker, None, 300)
+                },
             )
         };
         let first = add("Provide `SYNTHETIC`").await.unwrap();
@@ -565,15 +549,12 @@ async fn legacy_watcher_with_durable_credential_ref_remains_schedulable() {
         true, "self_only", "agent", &agent.id).await.unwrap();
     let callback = db::create_callback(
         &pool,
-        &db::MessageSender::Agent(agent.id.clone()),
-        None,
-        300,
-        None,
-        Some("Provide `FIXTURE`"),
-        None,
-        None,
-        Some("watcher_credential"),
-        Some(&watcher.id),
+        db::NewCallback {
+            question: Some("Provide `FIXTURE`"),
+            purpose: Some("watcher_credential"),
+            purpose_ref: Some(&watcher.id),
+            ..db::NewCallback::new(&db::MessageSender::Agent(agent.id.clone()), None, 300)
+        },
     )
     .await
     .unwrap();

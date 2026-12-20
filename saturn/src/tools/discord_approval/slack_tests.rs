@@ -16,7 +16,7 @@ impl Slack {
             .await
             .unwrap();
         db::run_migrations(&pool).await.unwrap();
-        let agent = db::create_agent(&pool, "test", None, None, None, None, None, None, false)
+        let agent = db::create_agent(&pool, db::NewAgent::new("test"))
             .await
             .unwrap()
             .id;

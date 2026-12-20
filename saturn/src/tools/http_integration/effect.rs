@@ -203,19 +203,9 @@ pub(super) mod tests {
             .await
             .unwrap();
         crate::db::run_migrations(&pool).await.unwrap();
-        let agent = crate::db::create_agent(
-            &pool,
-            "room sender",
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            false,
-        )
-        .await
-        .unwrap();
+        let agent = crate::db::create_agent(&pool, crate::db::NewAgent::new("room sender"))
+            .await
+            .unwrap();
         let (node, _) = communication_grants::fixture_for(&pool, &agent.id, "send", true).await;
         communication_grants::put(&pool, &node.id).await.unwrap();
         let args = json!({"room":"ops","message":"Received."});
@@ -372,19 +362,9 @@ pub(super) mod tests {
             .await
             .unwrap();
         db::run_migrations(&pool).await.unwrap();
-        let agent = db::create_agent(
-            &pool,
-            "recipient",
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            false,
-        )
-        .await
-        .unwrap();
+        let agent = db::create_agent(&pool, db::NewAgent::new("recipient"))
+            .await
+            .unwrap();
         let watcher = db::create_integration(
             &pool,
             "watcher",
@@ -468,7 +448,7 @@ pub(super) mod tests {
             .await
             .unwrap();
         db::run_migrations(&pool).await.unwrap();
-        let agent = db::create_agent(&pool, "attached", None, None, None, None, None, None, false)
+        let agent = db::create_agent(&pool, db::NewAgent::new("attached"))
             .await
             .unwrap();
         let (node, credential) = communication_grants::fixture(&pool, &agent.id, "the_send").await;

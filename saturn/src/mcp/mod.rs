@@ -674,7 +674,7 @@ mod tests {
             .await
             .unwrap();
         crate::db::run_migrations(&pool).await.unwrap();
-        let agent = crate::db::create_agent(&pool, "a", None, None, None, None, None, None, false)
+        let agent = crate::db::create_agent(&pool, crate::db::NewAgent::new("a"))
             .await
             .unwrap();
         let dir = tempfile::tempdir().unwrap();
@@ -770,7 +770,7 @@ mod tests {
             .await
             .unwrap();
         crate::db::run_migrations(&pool).await.unwrap();
-        let agent = crate::db::create_agent(&pool, "a", None, None, None, None, None, None, false)
+        let agent = crate::db::create_agent(&pool, crate::db::NewAgent::new("a"))
             .await
             .unwrap();
         let dir = tempfile::tempdir().unwrap();
@@ -848,7 +848,7 @@ mod tests {
             .await
             .unwrap();
         crate::db::run_migrations(&pool).await.unwrap();
-        let agent = crate::db::create_agent(&pool, "a", None, None, None, None, None, None, false)
+        let agent = crate::db::create_agent(&pool, crate::db::NewAgent::new("a"))
             .await
             .unwrap();
         let dir = tempfile::tempdir().unwrap();

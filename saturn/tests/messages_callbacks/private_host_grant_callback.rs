@@ -19,15 +19,14 @@ async fn pending_grant_callback(
     let purpose_ref = serde_json::json!({ "host": host, "ips": ips }).to_string();
     db::create_callback(
         pool,
-        &db::MessageSender::Agent(agent_id.to_string()),
-        None,
-        300,
-        Some(user_id),
-        Some(&format!("Allow this agent to send requests to {host}?")),
-        Some(&["Approve".to_string(), "Deny".to_string()]),
-        None,
-        Some("private_host_grant"),
-        Some(&purpose_ref),
+        db::NewCallback {
+            target_user: Some(user_id),
+            question: Some(&format!("Allow this agent to send requests to {host}?")),
+            options: Some(&["Approve".to_string(), "Deny".to_string()]),
+            purpose: Some("private_host_grant"),
+            purpose_ref: Some(&purpose_ref),
+            ..db::NewCallback::new(&db::MessageSender::Agent(agent_id.to_string()), None, 300)
+        },
     )
     .await
     .unwrap()

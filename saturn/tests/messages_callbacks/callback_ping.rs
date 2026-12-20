@@ -21,15 +21,14 @@ async fn insert_pending_callback(
 ) -> String {
     let cb = db::create_callback(
         pool,
-        &db::MessageSender::Agent(requester.to_string()),
-        Some(responder),
-        expected_wait_secs,
-        None,
-        Some("hey"),
-        None,
-        None,
-        None,
-        None,
+        db::NewCallback {
+            question: Some("hey"),
+            ..db::NewCallback::new(
+                &db::MessageSender::Agent(requester.to_string()),
+                Some(responder),
+                expected_wait_secs,
+            )
+        },
     )
     .await
     .unwrap();
@@ -505,14 +504,14 @@ async fn fail_outgoing_asks_retracts_responder_reminder_before_failure_turn() {
         .expect("responder reminder");
     let ordinary = db::create_message(
         &pool,
-        &db::MessageSender::System,
-        &responder.id,
-        db::MessageType::System,
-        db::Urgency::Normal,
-        None,
-        "ordinary system notice",
-        None,
-        None,
+        db::NewMessage {
+            msg_type: db::MessageType::System,
+            ..db::NewMessage::new(
+                &db::MessageSender::System,
+                &responder.id,
+                "ordinary system notice",
+            )
+        },
     )
     .await
     .unwrap();
@@ -554,14 +553,14 @@ async fn direct_callback_failure_retracts_only_its_linked_reminder() {
         .expect("responder reminder");
     let ordinary = db::create_message(
         &pool,
-        &db::MessageSender::System,
-        &responder.id,
-        db::MessageType::System,
-        db::Urgency::Normal,
-        None,
-        "ordinary system notice",
-        None,
-        None,
+        db::NewMessage {
+            msg_type: db::MessageType::System,
+            ..db::NewMessage::new(
+                &db::MessageSender::System,
+                &responder.id,
+                "ordinary system notice",
+            )
+        },
     )
     .await
     .unwrap();
@@ -591,14 +590,14 @@ async fn failing_responder_obligations_retracts_only_linked_reminders() {
         .expect("responder reminder");
     let ordinary = db::create_message(
         &pool,
-        &db::MessageSender::System,
-        &responder.id,
-        db::MessageType::System,
-        db::Urgency::Normal,
-        None,
-        "ordinary system notice",
-        None,
-        None,
+        db::NewMessage {
+            msg_type: db::MessageType::System,
+            ..db::NewMessage::new(
+                &db::MessageSender::System,
+                &responder.id,
+                "ordinary system notice",
+            )
+        },
     )
     .await
     .unwrap();
@@ -631,15 +630,10 @@ async fn human_wait_never_enqueues_or_advances_a_reminder_timestamp() {
     let inbound = insert_pending_callback(&pool, &parent.id, &recipient.id, 1).await;
     db::create_callback(
         &pool,
-        &db::MessageSender::Agent(recipient.id.clone()),
-        None,
-        1,
-        None,
-        Some("choose"),
-        None,
-        None,
-        None,
-        None,
+        db::NewCallback {
+            question: Some("choose"),
+            ..db::NewCallback::new(&db::MessageSender::Agent(recipient.id.clone()), None, 1)
+        },
     )
     .await
     .unwrap();
@@ -800,15 +794,10 @@ async fn idle_claim_refreshes_exact_owned_reminder_and_excludes_new_waits() {
         .unwrap();
     db::create_callback(
         &pool,
-        &db::MessageSender::Agent(recipient.id.clone()),
-        None,
-        1,
-        None,
-        Some("choose"),
-        None,
-        None,
-        None,
-        None,
+        db::NewCallback {
+            question: Some("choose"),
+            ..db::NewCallback::new(&db::MessageSender::Agent(recipient.id.clone()), None, 1)
+        },
     )
     .await
     .unwrap();

@@ -807,19 +807,9 @@ mod tests {
             .unwrap();
         let (events, _) = broadcast::channel(64);
         let archive = tempfile::tempdir().unwrap();
-        let agent = db::create_agent(
-            &pool,
-            "BYOK summary",
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            false,
-        )
-        .await
-        .unwrap();
+        let agent = db::create_agent(&pool, db::NewAgent::new("BYOK summary"))
+            .await
+            .unwrap();
         for _ in 0..8 {
             db::append_history_message(
                 &pool,

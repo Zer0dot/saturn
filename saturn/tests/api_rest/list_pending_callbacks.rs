@@ -9,19 +9,15 @@ use crate::common::{create_test_callback, test_pool};
 #[tokio::test]
 async fn list_outbound_returns_entry_with_target_status() {
     let pool = test_pool().await;
-    let a = db::create_agent(&pool, "asker", None, None, None, None, None, None, false)
+    let a = db::create_agent(&pool, db::NewAgent::new("asker"))
         .await
         .unwrap();
     let b = db::create_agent(
         &pool,
-        "answerer",
-        Some("worker"),
-        None,
-        None,
-        None,
-        None,
-        None,
-        false,
+        db::NewAgent {
+            role: Some("worker"),
+            ..db::NewAgent::new("answerer")
+        },
     )
     .await
     .unwrap();
@@ -44,7 +40,7 @@ async fn list_outbound_returns_entry_with_target_status() {
 #[tokio::test]
 async fn list_outbound_empty_when_no_pending() {
     let pool = test_pool().await;
-    let a = db::create_agent(&pool, "alone", None, None, None, None, None, None, false)
+    let a = db::create_agent(&pool, db::NewAgent::new("alone"))
         .await
         .unwrap();
     let rows = db::list_outbound_pending_callbacks(&pool, &a.id)
@@ -56,20 +52,20 @@ async fn list_outbound_empty_when_no_pending() {
 #[tokio::test]
 async fn list_outbound_handles_user_facing_callback() {
     let pool = test_pool().await;
-    let a = db::create_agent(&pool, "asker", None, None, None, None, None, None, false)
+    let a = db::create_agent(&pool, db::NewAgent::new("asker"))
         .await
         .unwrap();
     db::create_callback(
         &pool,
-        &saturn::db::MessageSender::Agent(a.id.clone()),
-        None, // user-facing (ask_user)
-        120,
-        None,
-        Some("What color?"),
-        Some(&["red".to_string(), "blue".to_string()]),
-        None,
-        None,
-        None,
+        db::NewCallback {
+            question: Some("What color?"),
+            options: Some(&["red".to_string(), "blue".to_string()]),
+            ..db::NewCallback::new(
+                &saturn::db::MessageSender::Agent(a.id.clone()),
+                None, // user-facing (ask_user)
+                120,
+            )
+        },
     )
     .await
     .unwrap();
@@ -90,7 +86,7 @@ async fn list_outbound_surfaces_batched_sub_questions() {
     // Batched ask_user: scalar `question` is NULL, questions live in
     // `sub_questions`; outbound view must surface that, not `question: null`.
     let pool = test_pool().await;
-    let a = db::create_agent(&pool, "asker", None, None, None, None, None, None, false)
+    let a = db::create_agent(&pool, db::NewAgent::new("asker"))
         .await
         .unwrap();
     let subs = vec![
@@ -105,15 +101,15 @@ async fn list_outbound_surfaces_batched_sub_questions() {
     ];
     db::create_callback(
         &pool,
-        &saturn::db::MessageSender::Agent(a.id.clone()),
-        None, // user-facing (ask_user)
-        120,
-        None,
-        None, // batch leaves scalar question NULL
-        None,
-        Some(&subs),
-        None,
-        None,
+        db::NewCallback {
+            question: None, // batch leaves scalar question NULL
+            sub_questions: Some(&subs),
+            ..db::NewCallback::new(
+                &saturn::db::MessageSender::Agent(a.id.clone()),
+                None, // user-facing (ask_user)
+                120,
+            )
+        },
     )
     .await
     .unwrap();
@@ -134,10 +130,10 @@ async fn list_outbound_surfaces_batched_sub_questions() {
 #[tokio::test]
 async fn list_outbound_excludes_fulfilled() {
     let pool = test_pool().await;
-    let a = db::create_agent(&pool, "asker", None, None, None, None, None, None, false)
+    let a = db::create_agent(&pool, db::NewAgent::new("asker"))
         .await
         .unwrap();
-    let b = db::create_agent(&pool, "answerer", None, None, None, None, None, None, false)
+    let b = db::create_agent(&pool, db::NewAgent::new("answerer"))
         .await
         .unwrap();
     let cb = create_test_callback(&pool, &a.id, Some(&b.id), 60).await;
@@ -155,10 +151,10 @@ async fn list_outbound_includes_fulfilled_with_unprocessed_response() {
     // Regression: near-simultaneous replies fulfill callbacks before the asker's
     // inbox catches up; must still surface (response_queued) so callers don't respawn.
     let pool = test_pool().await;
-    let asker = db::create_agent(&pool, "asker", None, None, None, None, None, None, false)
+    let asker = db::create_agent(&pool, db::NewAgent::new("asker"))
         .await
         .unwrap();
-    let answerer = db::create_agent(&pool, "answerer", None, None, None, None, None, None, false)
+    let answerer = db::create_agent(&pool, db::NewAgent::new("answerer"))
         .await
         .unwrap();
 
@@ -167,14 +163,15 @@ async fn list_outbound_includes_fulfilled_with_unprocessed_response() {
     db::fulfill_callback(&pool, &cb.id).await.unwrap();
     db::create_message(
         &pool,
-        &MessageSender::Agent(answerer.id.clone()),
-        &asker.id,
-        MessageType::CallbackResponse,
-        saturn::db::Urgency::Normal,
-        None,
-        "answer payload",
-        Some(&cb.id),
-        None,
+        db::NewMessage {
+            msg_type: MessageType::CallbackResponse,
+            callback_id: Some(&cb.id),
+            ..db::NewMessage::new(
+                &MessageSender::Agent(answerer.id.clone()),
+                &asker.id,
+                "answer payload",
+            )
+        },
     )
     .await
     .unwrap();
@@ -193,10 +190,10 @@ async fn list_outbound_includes_fulfilled_with_unprocessed_response() {
 #[tokio::test]
 async fn list_outbound_drops_fulfilled_after_response_processed() {
     let pool = test_pool().await;
-    let asker = db::create_agent(&pool, "asker", None, None, None, None, None, None, false)
+    let asker = db::create_agent(&pool, db::NewAgent::new("asker"))
         .await
         .unwrap();
-    let answerer = db::create_agent(&pool, "answerer", None, None, None, None, None, None, false)
+    let answerer = db::create_agent(&pool, db::NewAgent::new("answerer"))
         .await
         .unwrap();
 
@@ -205,14 +202,15 @@ async fn list_outbound_drops_fulfilled_after_response_processed() {
     db::fulfill_callback(&pool, &cb.id).await.unwrap();
     let msg = db::create_message(
         &pool,
-        &MessageSender::Agent(answerer.id.clone()),
-        &asker.id,
-        MessageType::CallbackResponse,
-        saturn::db::Urgency::Normal,
-        None,
-        "answer payload",
-        Some(&cb.id),
-        None,
+        db::NewMessage {
+            msg_type: MessageType::CallbackResponse,
+            callback_id: Some(&cb.id),
+            ..db::NewMessage::new(
+                &MessageSender::Agent(answerer.id.clone()),
+                &asker.id,
+                "answer payload",
+            )
+        },
     )
     .await
     .unwrap();
@@ -230,10 +228,10 @@ async fn list_outbound_drops_fulfilled_after_response_processed() {
 #[tokio::test]
 async fn list_outbound_marks_pending_as_waiting() {
     let pool = test_pool().await;
-    let asker = db::create_agent(&pool, "asker", None, None, None, None, None, None, false)
+    let asker = db::create_agent(&pool, db::NewAgent::new("asker"))
         .await
         .unwrap();
-    let answerer = db::create_agent(&pool, "answerer", None, None, None, None, None, None, false)
+    let answerer = db::create_agent(&pool, db::NewAgent::new("answerer"))
         .await
         .unwrap();
 
@@ -249,10 +247,10 @@ async fn list_outbound_marks_pending_as_waiting() {
 #[tokio::test]
 async fn list_inbound_returns_obligations_with_requester_title() {
     let pool = test_pool().await;
-    let asker = db::create_agent(&pool, "asker", None, None, None, None, None, None, false)
+    let asker = db::create_agent(&pool, db::NewAgent::new("asker"))
         .await
         .unwrap();
-    let answerer = db::create_agent(&pool, "answerer", None, None, None, None, None, None, false)
+    let answerer = db::create_agent(&pool, db::NewAgent::new("answerer"))
         .await
         .unwrap();
 
@@ -273,10 +271,10 @@ async fn list_inbound_returns_obligations_with_requester_title() {
 #[tokio::test]
 async fn list_inbound_excludes_fulfilled() {
     let pool = test_pool().await;
-    let asker = db::create_agent(&pool, "asker", None, None, None, None, None, None, false)
+    let asker = db::create_agent(&pool, db::NewAgent::new("asker"))
         .await
         .unwrap();
-    let answerer = db::create_agent(&pool, "answerer", None, None, None, None, None, None, false)
+    let answerer = db::create_agent(&pool, db::NewAgent::new("answerer"))
         .await
         .unwrap();
     let cb = create_test_callback(&pool, &asker.id, Some(&answerer.id), 60).await;
@@ -291,7 +289,7 @@ async fn list_inbound_excludes_fulfilled() {
 #[tokio::test]
 async fn list_inbound_empty_when_no_obligations() {
     let pool = test_pool().await;
-    let a = db::create_agent(&pool, "alone", None, None, None, None, None, None, false)
+    let a = db::create_agent(&pool, db::NewAgent::new("alone"))
         .await
         .unwrap();
     let rows = db::list_inbound_pending_obligations(&pool, &a.id)
@@ -303,10 +301,10 @@ async fn list_inbound_empty_when_no_obligations() {
 #[tokio::test]
 async fn list_outbound_reflects_terminated_target() {
     let pool = test_pool().await;
-    let a = db::create_agent(&pool, "asker", None, None, None, None, None, None, false)
+    let a = db::create_agent(&pool, db::NewAgent::new("asker"))
         .await
         .unwrap();
-    let b = db::create_agent(&pool, "doomed", None, None, None, None, None, None, false)
+    let b = db::create_agent(&pool, db::NewAgent::new("doomed"))
         .await
         .unwrap();
 

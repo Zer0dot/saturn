@@ -545,19 +545,9 @@ mod tests {
             .await
             .expect("seed system user");
 
-        let agent = db::create_agent(
-            &pool,
-            "tick-delete-target",
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            false,
-        )
-        .await
-        .expect("create target agent");
+        let agent = db::create_agent(&pool, db::NewAgent::new("tick-delete-target"))
+            .await
+            .expect("create target agent");
         let user = db::create_user(&pool, "tick-delete-user")
             .await
             .expect("create REST user");

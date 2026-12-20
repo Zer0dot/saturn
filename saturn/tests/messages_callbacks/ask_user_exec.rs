@@ -86,7 +86,7 @@ fn ask_user_event(events: &[SystemEvent]) -> &SystemEvent {
 #[tokio::test]
 async fn exec_single_question_writes_scalar_callback_and_event() {
     let pool = test_pool().await;
-    let agent = db::create_agent(&pool, "asker", None, None, None, None, None, None, false)
+    let agent = db::create_agent(&pool, db::NewAgent::new("asker"))
         .await
         .unwrap();
 
@@ -139,7 +139,7 @@ async fn exec_single_question_writes_scalar_callback_and_event() {
 #[tokio::test]
 async fn exec_multi_question_writes_batch_callback_and_event() {
     let pool = test_pool().await;
-    let agent = db::create_agent(&pool, "asker", None, None, None, None, None, None, false)
+    let agent = db::create_agent(&pool, db::NewAgent::new("asker"))
         .await
         .unwrap();
 
@@ -201,7 +201,7 @@ async fn exec_multi_question_writes_batch_callback_and_event() {
 #[tokio::test]
 async fn exec_rejects_empty_questions() {
     let pool = test_pool().await;
-    let agent = db::create_agent(&pool, "asker", None, None, None, None, None, None, false)
+    let agent = db::create_agent(&pool, db::NewAgent::new("asker"))
         .await
         .unwrap();
 
@@ -232,7 +232,7 @@ async fn exec_tolerates_json_encoded_questions_string() {
     // Incident regression: the model double-encoded the array; the call must
     // succeed instead of looping on "Missing 'questions' array".
     let pool = test_pool().await;
-    let agent = db::create_agent(&pool, "asker", None, None, None, None, None, None, false)
+    let agent = db::create_agent(&pool, db::NewAgent::new("asker"))
         .await
         .unwrap();
 
@@ -258,7 +258,7 @@ async fn exec_tolerates_whole_args_as_json_string() {
     // genai's OpenAI-compat fallback can leave the ENTIRE args as one string;
     // the dispatch-level repair must recover it before routing.
     let pool = test_pool().await;
-    let agent = db::create_agent(&pool, "asker", None, None, None, None, None, None, false)
+    let agent = db::create_agent(&pool, db::NewAgent::new("asker"))
         .await
         .unwrap();
 
@@ -273,7 +273,7 @@ async fn exec_tolerates_whole_args_as_json_string() {
 #[tokio::test]
 async fn exec_unparseable_questions_string_gets_corrective_error() {
     let pool = test_pool().await;
-    let agent = db::create_agent(&pool, "asker", None, None, None, None, None, None, false)
+    let agent = db::create_agent(&pool, db::NewAgent::new("asker"))
         .await
         .unwrap();
 

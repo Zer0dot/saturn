@@ -100,10 +100,9 @@ async fn seed_runtime_db(path: &str) -> SqlitePool {
     )
     .await
     .unwrap();
-    let worker =
-        crate::db::create_agent(&pool, "Worker", None, None, None, None, None, None, false)
-            .await
-            .unwrap();
+    let worker = crate::db::create_agent(&pool, crate::db::NewAgent::new("Worker"))
+        .await
+        .unwrap();
     let initial = crate::authorization::store::view(&pool, "u1", Some(&worker.id))
         .await
         .unwrap();

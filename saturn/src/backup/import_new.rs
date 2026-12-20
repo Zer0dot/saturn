@@ -347,19 +347,9 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let base = temp.path().join("canvases");
         let (source, source_cfg) = attached(temp.path(), "source").await;
-        let agent = db::create_agent(
-            &source,
-            "Archived agent",
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            false,
-        )
-        .await
-        .unwrap();
+        let agent = db::create_agent(&source, db::NewAgent::new("Archived agent"))
+            .await
+            .unwrap();
         db::create_user(&source, "Archive-only person")
             .await
             .unwrap();

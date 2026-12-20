@@ -15,7 +15,7 @@ impl Install {
             .await
             .unwrap();
         db::run_migrations(&pool).await.unwrap();
-        let agent = db::create_agent(&pool, "chat", None, None, None, None, None, None, false)
+        let agent = db::create_agent(&pool, db::NewAgent::new("chat"))
             .await
             .unwrap()
             .id;

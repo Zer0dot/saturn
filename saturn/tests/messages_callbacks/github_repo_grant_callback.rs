@@ -24,17 +24,16 @@ async fn pending_grant_callback(
     .to_string();
     db::create_callback(
         pool,
-        &db::MessageSender::Agent(agent_id.to_string()),
-        None,
-        300,
-        Some(user_id),
-        Some(&format!(
-            "Grant write access to {full_name} for this agent?"
-        )),
-        Some(&["Approve".to_string(), "Deny".to_string()]),
-        None,
-        Some("github_repo_grant"),
-        Some(&purpose_ref),
+        db::NewCallback {
+            target_user: Some(user_id),
+            question: Some(&format!(
+                "Grant write access to {full_name} for this agent?"
+            )),
+            options: Some(&["Approve".to_string(), "Deny".to_string()]),
+            purpose: Some("github_repo_grant"),
+            purpose_ref: Some(&purpose_ref),
+            ..db::NewCallback::new(&db::MessageSender::Agent(agent_id.to_string()), None, 300)
+        },
     )
     .await
     .unwrap()

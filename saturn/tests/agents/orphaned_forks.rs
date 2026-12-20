@@ -19,15 +19,14 @@ async fn make_fork(pool: &sqlx::SqlitePool, asker_id: &str, title: &str) -> (Str
     .unwrap();
     let cb = db::create_callback(
         pool,
-        &MessageSender::Agent(asker_id.to_string()),
-        Some(&fork.id),
-        60,
-        None,
-        Some("q"),
-        None,
-        None,
-        None,
-        None,
+        db::NewCallback {
+            question: Some("q"),
+            ..db::NewCallback::new(
+                &MessageSender::Agent(asker_id.to_string()),
+                Some(&fork.id),
+                60,
+            )
+        },
     )
     .await
     .unwrap();
@@ -117,14 +116,11 @@ async fn reap_skips_idle_fork_with_its_question_still_queued() {
     let (fork_id, cb_id) = make_fork(&pool, &asker.id, "alive").await;
     db::create_message(
         &pool,
-        &MessageSender::Agent(asker.id.clone()),
-        &fork_id,
-        db::MessageType::CallbackRequest,
-        db::Urgency::Normal,
-        None,
-        "q",
-        Some(&cb_id),
-        None,
+        db::NewMessage {
+            msg_type: db::MessageType::CallbackRequest,
+            callback_id: Some(&cb_id),
+            ..db::NewMessage::new(&MessageSender::Agent(asker.id.clone()), &fork_id, "q")
+        },
     )
     .await
     .unwrap();
@@ -163,15 +159,10 @@ async fn reap_skips_idle_fork_awaiting_its_own_delegated_ask() {
     let (fork_id, _) = make_fork(&pool, &asker.id, "delegating").await;
     db::create_callback(
         &pool,
-        &MessageSender::Agent(fork_id.clone()),
-        Some(&helper.id),
-        60,
-        None,
-        Some("help me"),
-        None,
-        None,
-        None,
-        None,
+        db::NewCallback {
+            question: Some("help me"),
+            ..db::NewCallback::new(&MessageSender::Agent(fork_id.clone()), Some(&helper.id), 60)
+        },
     )
     .await
     .unwrap();

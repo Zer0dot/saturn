@@ -667,32 +667,12 @@ mod tests {
     #[tokio::test]
     async fn batched_lookup_matches_per_integration_lookup() {
         let pool = test_pool().await;
-        let a1 = crate::db::create_agent(
-            &pool,
-            "agent-one",
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            false,
-        )
-        .await
-        .expect("agent one");
-        let a2 = crate::db::create_agent(
-            &pool,
-            "agent-two",
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            false,
-        )
-        .await
-        .expect("agent two");
+        let a1 = crate::db::create_agent(&pool, crate::db::NewAgent::new("agent-one"))
+            .await
+            .expect("agent one");
+        let a2 = crate::db::create_agent(&pool, crate::db::NewAgent::new("agent-two"))
+            .await
+            .expect("agent two");
 
         let int_a = create_integration(
             &pool, "http", "http", "int-a", "{}", true, "shared", "agent", &a1.id,

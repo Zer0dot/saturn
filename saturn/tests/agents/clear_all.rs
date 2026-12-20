@@ -121,15 +121,10 @@ async fn clear_all_fails_awaiting_user_callbacks() {
     // ask_user callback shape: agent asker, user responder (to_agent = None).
     let cb = db::create_callback(
         &pool,
-        &MessageSender::Agent(asker.id.clone()),
-        None,
-        30,
-        None,
-        Some("what's your name?"),
-        None,
-        None,
-        None,
-        None,
+        db::NewCallback {
+            question: Some("what's your name?"),
+            ..db::NewCallback::new(&MessageSender::Agent(asker.id.clone()), None, 30)
+        },
     )
     .await
     .unwrap();
@@ -156,15 +151,14 @@ async fn clear_all_dedup_guard_prevents_double_cascade() {
 
     let cb = db::create_callback(
         &pool,
-        &MessageSender::Agent(asker.id.clone()),
-        Some(&responder.id),
-        30,
-        None,
-        Some("status?"),
-        None,
-        None,
-        None,
-        None,
+        db::NewCallback {
+            question: Some("status?"),
+            ..db::NewCallback::new(
+                &MessageSender::Agent(asker.id.clone()),
+                Some(&responder.id),
+                30,
+            )
+        },
     )
     .await
     .unwrap();
@@ -177,14 +171,15 @@ async fn clear_all_dedup_guard_prevents_double_cascade() {
     // Seed a callback_request in the responder's inbox pointing at it.
     db::create_message(
         &pool,
-        &MessageSender::Agent(asker.id.clone()),
-        &responder.id,
-        MessageType::CallbackRequest,
-        saturn::db::Urgency::Normal,
-        None,
-        "status?",
-        Some(&cb.id),
-        None,
+        db::NewMessage {
+            msg_type: MessageType::CallbackRequest,
+            callback_id: Some(&cb.id),
+            ..db::NewMessage::new(
+                &MessageSender::Agent(asker.id.clone()),
+                &responder.id,
+                "status?",
+            )
+        },
     )
     .await
     .unwrap();

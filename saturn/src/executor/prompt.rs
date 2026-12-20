@@ -355,7 +355,7 @@ async fn select_batch_items_to_append(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::{self, MessageSender, MessageType};
+    use crate::db::{self, MessageSender};
 
     async fn mem_pool() -> sqlx::SqlitePool {
         let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
@@ -364,7 +364,7 @@ mod tests {
     }
 
     async fn make_agent(pool: &sqlx::SqlitePool) -> String {
-        db::create_agent(pool, "alpha", None, None, None, None, None, None, false)
+        db::create_agent(pool, db::NewAgent::new("alpha"))
             .await
             .unwrap()
             .id
@@ -381,14 +381,7 @@ mod tests {
     async fn user_msg(pool: &sqlx::SqlitePool, to: &str, payload: &str) -> db::Message {
         db::create_message(
             pool,
-            &MessageSender::User("u1".into()),
-            to,
-            MessageType::Standard,
-            db::Urgency::Normal,
-            None,
-            payload,
-            None,
-            None,
+            db::NewMessage::new(&MessageSender::User("u1".into()), to, payload),
         )
         .await
         .unwrap()

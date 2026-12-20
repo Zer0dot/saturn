@@ -211,7 +211,7 @@ async fn skill_fork_with_null_snapshot_has_no_inherited_history() {
     // snapshot=None invariant: fork of a caller with history must see ONLY
     // its seeded row — contextual mode only passes None when caller has none.
     let pool = test_pool().await;
-    let caller = db::create_agent(&pool, "caller", None, None, None, None, None, None, false)
+    let caller = db::create_agent(&pool, db::NewAgent::new("caller"))
         .await
         .unwrap();
     for t in ["turn-1", "turn-2", "turn-3"] {
@@ -257,7 +257,7 @@ async fn contextual_skill_fork_inherits_caller_history_plus_seed() {
     // mode="contextual": snapshot=caller's latest rowid, so the fork inherits
     // caller history AND the seed — mirrors use_skill's contextual branch.
     let pool = test_pool().await;
-    let caller = db::create_agent(&pool, "caller", None, None, None, None, None, None, false)
+    let caller = db::create_agent(&pool, db::NewAgent::new("caller"))
         .await
         .unwrap();
     for t in ["turn-1", "turn-2", "turn-3"] {

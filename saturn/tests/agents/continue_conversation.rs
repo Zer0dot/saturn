@@ -544,14 +544,10 @@ async fn continue_after_real_ask_keeps_the_addendum() {
     let (app, pool, cookie) = crate::common::test_app_authed().await;
     let source = db::create_agent(
         &pool,
-        "Bard",
-        None,
-        None,
-        None,
-        Some("Always answer in haiku."),
-        None,
-        None,
-        false,
+        db::NewAgent {
+            system_prompt: Some("Always answer in haiku."),
+            ..db::NewAgent::new("Bard")
+        },
     )
     .await
     .unwrap();
@@ -606,14 +602,10 @@ async fn continue_preserves_the_per_agent_system_prompt() {
     let (app, pool, cookie) = crate::common::test_app_authed().await;
     let source = db::create_agent(
         &pool,
-        "Persona",
-        None,
-        None,
-        None,
-        Some("Always answer in haiku."),
-        None,
-        None,
-        false,
+        db::NewAgent {
+            system_prompt: Some("Always answer in haiku."),
+            ..db::NewAgent::new("Persona")
+        },
     )
     .await
     .unwrap();

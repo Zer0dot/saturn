@@ -30,7 +30,7 @@ fn skill(name: &str, desc: &str) -> db::Skill {
 }
 
 async fn seed_agent(pool: &db::SqlitePool, title: &str) -> db::Agent {
-    db::create_agent(pool, title, None, None, None, None, None, None, false)
+    db::create_agent(pool, db::NewAgent::new(title))
         .await
         .unwrap()
 }

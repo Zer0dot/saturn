@@ -351,11 +351,10 @@ mod tests {
             .await
             .unwrap();
         crate::db::run_migrations(&pool).await.unwrap();
-        let alice =
-            crate::db::create_agent(&pool, "alice", None, None, None, None, None, None, false)
-                .await
-                .unwrap();
-        let bob = crate::db::create_agent(&pool, "bob", None, None, None, None, None, None, false)
+        let alice = crate::db::create_agent(&pool, crate::db::NewAgent::new("alice"))
+            .await
+            .unwrap();
+        let bob = crate::db::create_agent(&pool, crate::db::NewAgent::new("bob"))
             .await
             .unwrap();
         let stale = json!({"response_mode":"inline"});

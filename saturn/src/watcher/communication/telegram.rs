@@ -454,19 +454,9 @@ mod tests {
         .await
         .unwrap();
         db::run_migrations(&pool).await.unwrap();
-        let agent = db::create_agent(
-            &pool,
-            "recipient",
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            false,
-        )
-        .await
-        .unwrap();
+        let agent = db::create_agent(&pool, db::NewAgent::new("recipient"))
+            .await
+            .unwrap();
         let watcher = db::create_integration(
             &pool,
             "watcher",
@@ -539,14 +529,11 @@ mod tests {
         let msg = enqueue().await.unwrap().unwrap();
         let generic = db::create_message(
             &pool,
-            &db::MessageSender::System,
-            &agent.id,
-            db::MessageType::System,
-            db::Urgency::Priority,
-            None,
-            &payload,
-            None,
-            None,
+            db::NewMessage {
+                msg_type: db::MessageType::System,
+                urgency: db::Urgency::Priority,
+                ..db::NewMessage::new(&db::MessageSender::System, &agent.id, &payload)
+            },
         )
         .await
         .unwrap();

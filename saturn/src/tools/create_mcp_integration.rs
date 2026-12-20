@@ -184,15 +184,17 @@ async fn request_command_approval(
     let options = vec!["Approve".to_string(), "Deny".to_string()];
     let callback = match db::create_callback(
         ctx.pool,
-        &db::MessageSender::Agent(ctx.agent_id.to_string()),
-        None,
-        3600,
-        None,
-        Some(&question),
-        Some(&options),
-        None,
-        Some(allowlist::PURPOSE),
-        Some(&path),
+        db::NewCallback {
+            question: Some(&question),
+            options: Some(&options),
+            purpose: Some(allowlist::PURPOSE),
+            purpose_ref: Some(&path),
+            ..db::NewCallback::new(
+                &db::MessageSender::Agent(ctx.agent_id.to_string()),
+                None,
+                3600,
+            )
+        },
     )
     .await
     {

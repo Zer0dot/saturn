@@ -1,7 +1,7 @@
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use genai::chat::{ChatMessage, ChatRole};
-use saturn::db::{self, AgentStatus, HistoryOrder, MessageSender, MessageType, Urgency};
+use saturn::db::{self, AgentStatus, HistoryOrder, MessageSender, MessageType};
 use saturn::events::SystemEvent;
 use tower::ServiceExt;
 
@@ -23,14 +23,10 @@ async fn seed(
 ) -> db::Message {
     let message = db::create_message(
         pool,
-        &MessageSender::User(sender.into()),
-        agent,
-        kind,
-        Urgency::Normal,
-        None,
-        "editable text",
-        None,
-        None,
+        db::NewMessage {
+            msg_type: kind,
+            ..db::NewMessage::new(&MessageSender::User(sender.into()), agent, "editable text")
+        },
     )
     .await
     .unwrap();

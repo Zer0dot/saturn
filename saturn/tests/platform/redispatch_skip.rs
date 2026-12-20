@@ -257,15 +257,14 @@ async fn redispatch_of_an_answered_fork_still_delivers_its_answer() {
     .unwrap();
     let callback = db::create_callback(
         &pool,
-        &db::MessageSender::Agent(asker.id.clone()),
-        Some(&fork.id),
-        60,
-        None,
-        Some("where are the tapes?"),
-        None,
-        None,
-        None,
-        None,
+        db::NewCallback {
+            question: Some("where are the tapes?"),
+            ..db::NewCallback::new(
+                &db::MessageSender::Agent(asker.id.clone()),
+                Some(&fork.id),
+                60,
+            )
+        },
     )
     .await
     .unwrap();

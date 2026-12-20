@@ -1080,7 +1080,7 @@ mod effect_custody_tests {
             .await
             .unwrap();
         db::run_migrations(&pool).await.unwrap();
-        let agent = db::create_agent(&pool, "sender", None, None, None, None, None, None, false)
+        let agent = db::create_agent(&pool, db::NewAgent::new("sender"))
             .await
             .unwrap();
         let config = effect::tests::config();

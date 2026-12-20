@@ -124,32 +124,12 @@ pub(crate) async fn run(bash: crate::config::BashConfig) {
         selfhost_native: false,
         config: Arc::new(config.clone()),
     };
-    let sender = db::create_agent(
-        &pool,
-        "queued-probe-sender",
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        false,
-    )
-    .await
-    .unwrap();
-    let recipient = db::create_agent(
-        &pool,
-        "queued-probe-recipient",
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        false,
-    )
-    .await
-    .unwrap();
+    let sender = db::create_agent(&pool, db::NewAgent::new("queued-probe-sender"))
+        .await
+        .unwrap();
+    let recipient = db::create_agent(&pool, db::NewAgent::new("queued-probe-recipient"))
+        .await
+        .unwrap();
     // Exercises the dispatched binary read_file, not a helper length check;
     // the oversized fixture is a 1 MiB sparse inode.
     let bounded = format!("/data/workspace/read-limit-{}.png", uuid::Uuid::new_v4());

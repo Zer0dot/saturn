@@ -348,28 +348,20 @@ async fn agents_waiting_on_an_ask_or_inbox_are_not_idle() {
     let queued = started.add(sleeper(&pool, &c, &busy).await);
     saturn::db::create_callback(
         &pool,
-        &saturn::db::MessageSender::Agent(asker.clone()),
-        None,
-        60,
-        None,
-        Some("still there?"),
-        None,
-        None,
-        None,
-        None,
+        saturn::db::NewCallback {
+            question: Some("still there?"),
+            ..saturn::db::NewCallback::new(
+                &saturn::db::MessageSender::Agent(asker.clone()),
+                None,
+                60,
+            )
+        },
     )
     .await
     .unwrap();
     saturn::db::create_message(
         &pool,
-        &saturn::db::MessageSender::System,
-        &busy,
-        saturn::db::MessageType::Standard,
-        saturn::db::Urgency::Normal,
-        None,
-        "queued work",
-        None,
-        None,
+        saturn::db::NewMessage::new(&saturn::db::MessageSender::System, &busy, "queued work"),
     )
     .await
     .unwrap();

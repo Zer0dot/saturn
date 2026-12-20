@@ -1,5 +1,5 @@
-use super::{create_message, new_id};
-use crate::db::{Message, MessageSender, MessageType, Urgency};
+use super::{create_message, new_id, NewMessage};
+use crate::db::{Message, MessageSender};
 use serde::Serialize;
 use sqlx::{types::Json, SqlitePool};
 
@@ -177,14 +177,7 @@ pub(crate) async fn send_scene_result(
     }
     let msg = create_message(
         &mut *tx,
-        &MessageSender::User(user.to_owned()),
-        agent,
-        MessageType::Standard,
-        Urgency::Normal,
-        None,
-        payload,
-        None,
-        None,
+        NewMessage::new(&MessageSender::User(user.to_owned()), agent, payload),
     )
     .await?;
     sqlx::query(

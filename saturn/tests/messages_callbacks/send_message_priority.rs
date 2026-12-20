@@ -160,19 +160,9 @@ async fn send_resolves_exact_titles_and_ids_deterministically() {
     let sender = create_test_agent(&pool, "sender", None).await;
     let receiver = create_test_agent(&pool, "recipient", None).await;
 
-    let duplicate = db::create_agent(
-        &pool,
-        "recipient",
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        false,
-    )
-    .await
-    .expect_err("active persistent titles must remain unique");
+    let duplicate = db::create_agent(&pool, db::NewAgent::new("recipient"))
+        .await
+        .expect_err("active persistent titles must remain unique");
     assert!(
         format!("{duplicate}").to_lowercase().contains("unique")
             || format!("{duplicate}").to_lowercase().contains("constraint"),
@@ -390,14 +380,14 @@ async fn fulfilled_callback_removes_its_queued_reminder_before_next_turn() {
 
     let ordinary = db::create_message(
         &pool,
-        &MessageSender::System,
-        &responder.id,
-        MessageType::System,
-        Urgency::Normal,
-        None,
-        "ordinary system notice",
-        None,
-        None,
+        db::NewMessage {
+            msg_type: MessageType::System,
+            ..db::NewMessage::new(
+                &MessageSender::System,
+                &responder.id,
+                "ordinary system notice",
+            )
+        },
     )
     .await
     .unwrap();

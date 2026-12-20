@@ -901,14 +901,11 @@ mod tests {
         sqlx::query("INSERT INTO agents(id,title,status,last_activity,created_at) VALUES('agent','Scheduler','idle',1,1)").execute(&pool).await.unwrap();
         let msg = crate::db::create_message(
             &pool,
-            &crate::db::MessageSender::User("user".into()),
-            "agent",
-            crate::db::MessageType::Standard,
-            crate::db::Urgency::Normal,
-            None,
-            "stop",
-            None,
-            None,
+            crate::db::NewMessage::new(
+                &crate::db::MessageSender::User("user".into()),
+                "agent",
+                "stop",
+            ),
         )
         .await
         .unwrap();

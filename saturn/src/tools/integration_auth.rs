@@ -19,15 +19,12 @@ pub(super) async fn request_integration_credential(
     let purpose = purpose.as_str();
     let callback = db::create_callback(
         pool,
-        &db::MessageSender::Agent(agent_id.to_string()),
-        None,
-        3600,
-        None,
-        Some(&question),
-        None,
-        None,
-        Some(purpose),
-        Some(integration_id),
+        db::NewCallback {
+            question: Some(&question),
+            purpose: Some(purpose),
+            purpose_ref: Some(integration_id),
+            ..db::NewCallback::new(&db::MessageSender::Agent(agent_id.to_string()), None, 3600)
+        },
     )
     .await?;
     let callback_id = callback.id;

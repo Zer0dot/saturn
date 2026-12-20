@@ -35,19 +35,9 @@ async fn prefix_compaction_remaps_live_fork_snapshots() {
     // view. The remap must keep the fork's logical view: summary + tail
     // rows that were within its old bound.
     let pool = test_pool().await;
-    let parent = db::create_agent(
-        &pool,
-        "remap-parent",
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        false,
-    )
-    .await
-    .unwrap();
+    let parent = db::create_agent(&pool, db::NewAgent::new("remap-parent"))
+        .await
+        .unwrap();
     for (label, m) in [
         ("user", user_msg("u1")),
         ("self", assistant_text("a1")),
@@ -107,19 +97,9 @@ async fn prefix_compaction_maps_pre_tail_snapshot_to_summary() {
     // Fork bound entirely inside the summarized prefix → its view becomes
     // just the summary, never an empty inherited slice.
     let pool = test_pool().await;
-    let parent = db::create_agent(
-        &pool,
-        "pretail-parent",
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        false,
-    )
-    .await
-    .unwrap();
+    let parent = db::create_agent(&pool, db::NewAgent::new("pretail-parent"))
+        .await
+        .unwrap();
     for m in [
         user_msg("u1"),
         assistant_text("a1"),
@@ -163,7 +143,7 @@ async fn force_truncate_drops_oldest_rows_until_the_history_fits() {
     // The escape hatch behind /retry: summarization already failed, so the
     // only way back is to drop history — visibly, and never all of it.
     let pool = test_pool().await;
-    let agent = db::create_agent(&pool, "trunc", None, None, None, None, None, None, false)
+    let agent = db::create_agent(&pool, db::NewAgent::new("trunc"))
         .await
         .unwrap();
     for i in 0..6 {
@@ -209,7 +189,7 @@ async fn force_truncate_pays_for_the_marker_row_it_adds() {
     // land the history back over budget — the retried turn compacts again and
     // re-halts, so the operator's escape hatch does nothing.
     let pool = test_pool().await;
-    let agent = db::create_agent(&pool, "marker", None, None, None, None, None, None, false)
+    let agent = db::create_agent(&pool, db::NewAgent::new("marker"))
         .await
         .unwrap();
     let row = padding(1_000);
@@ -241,7 +221,7 @@ async fn force_truncate_announces_the_history_it_invalidated() {
     // Truncation reissues every rowid and seq below the marker; a client that
     // hears nothing keeps rendering rows the DB no longer has.
     let pool = test_pool().await;
-    let agent = db::create_agent(&pool, "announce", None, None, None, None, None, None, false)
+    let agent = db::create_agent(&pool, db::NewAgent::new("announce"))
         .await
         .unwrap();
     for _ in 0..4 {
@@ -272,7 +252,7 @@ async fn force_truncate_drops_the_minimum_and_keeps_newer_rows_verbatim() {
     // Dropping more than needed throws away recoverable context; this is the
     // lossiest path in the system and must take the smallest bite that works.
     let pool = test_pool().await;
-    let agent = db::create_agent(&pool, "minimal", None, None, None, None, None, None, false)
+    let agent = db::create_agent(&pool, db::NewAgent::new("minimal"))
         .await
         .unwrap();
     for i in 0..6 {
@@ -309,7 +289,7 @@ async fn force_truncate_refuses_a_fork_with_a_live_inherited_bound() {
     // Inherited rows aren't this agent's to delete; without the guard the
     // rowid index runs past the end and panics inside the retry handler.
     let pool = test_pool().await;
-    let parent = db::create_agent(&pool, "tp", None, None, None, None, None, None, false)
+    let parent = db::create_agent(&pool, db::NewAgent::new("tp"))
         .await
         .unwrap();
     for i in 0..3 {
@@ -368,7 +348,7 @@ async fn force_truncate_converges_on_a_single_oversized_row() {
     // Keeping it would leave the prompt unservable and bounce the operator
     // between halt and retry forever, so it goes too.
     let pool = test_pool().await;
-    let agent = db::create_agent(&pool, "one-row", None, None, None, None, None, None, false)
+    let agent = db::create_agent(&pool, db::NewAgent::new("one-row"))
         .await
         .unwrap();
     db::append_history_message(
@@ -404,7 +384,7 @@ async fn force_truncate_writes_nothing_when_already_under_threshold() {
     // Reporting 0 must mean nothing was written — a "0 dropped" marker would
     // GROW the history and churn every rowid, the opposite of the job.
     let pool = test_pool().await;
-    let agent = db::create_agent(&pool, "small", None, None, None, None, None, None, false)
+    let agent = db::create_agent(&pool, db::NewAgent::new("small"))
         .await
         .unwrap();
     db::append_history_message(&pool, &agent.id, &user_msg("tiny"), None, Some("self"))
@@ -435,19 +415,9 @@ async fn whole_replace_drops_the_forks_own_inherited_bound() {
     // re-prepends the parent prefix on every load, and a fork whose inherited
     // history alone clears the threshold re-summarizes it every turn forever.
     let pool = test_pool().await;
-    let parent = db::create_agent(
-        &pool,
-        "conv-parent",
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        false,
-    )
-    .await
-    .unwrap();
+    let parent = db::create_agent(&pool, db::NewAgent::new("conv-parent"))
+        .await
+        .unwrap();
     for m in [user_msg("p1"), assistant_text("p2"), user_msg("p3")] {
         db::append_history_message(&pool, &parent.id, &m, None, Some("self"))
             .await
@@ -501,19 +471,9 @@ async fn whole_replace_drops_the_forks_own_inherited_bound() {
 #[tokio::test]
 async fn whole_replace_remaps_fork_snapshots_to_summary() {
     let pool = test_pool().await;
-    let parent = db::create_agent(
-        &pool,
-        "whole-parent",
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        false,
-    )
-    .await
-    .unwrap();
+    let parent = db::create_agent(&pool, db::NewAgent::new("whole-parent"))
+        .await
+        .unwrap();
     for m in [user_msg("u1"), assistant_text("a1")] {
         db::append_history_message(&pool, &parent.id, &m, None, Some("self"))
             .await
@@ -551,19 +511,9 @@ async fn whole_replace_remaps_fork_snapshots_to_summary() {
 async fn replace_history_prefix_with_summary_keeps_tail_verbatim() {
     // View becomes [summary, ...tail]; tail rows keep from_label/created_at verbatim.
     let pool = test_pool().await;
-    let agent = db::create_agent(
-        &pool,
-        "compact-tail",
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        false,
-    )
-    .await
-    .unwrap();
+    let agent = db::create_agent(&pool, db::NewAgent::new("compact-tail"))
+        .await
+        .unwrap();
 
     // Seed 5 rows; we'll keep the last 2 as the tail.
     let msgs = [
@@ -633,7 +583,7 @@ fn summary_banner_carries_pretail_token_count() {
 async fn summary_created_at_sorts_before_tail_timestamps() {
     // Tail rows keep their original timestamps and clients display them; a `now()` summary would render as newer than the tail below it. Invariant: summary's created_at is min(tail.created_at) - 1.
     let pool = test_pool().await;
-    let agent = db::create_agent(&pool, "ts-order", None, None, None, None, None, None, false)
+    let agent = db::create_agent(&pool, db::NewAgent::new("ts-order"))
         .await
         .unwrap();
     for m in &[
@@ -695,19 +645,9 @@ async fn summary_created_at_sorts_before_tail_timestamps() {
 async fn replace_history_prefix_rejects_non_positive_rowid() {
     // Bad rowids must error, not silently degrade to whole-replace/no-op.
     let pool = test_pool().await;
-    let agent = db::create_agent(
-        &pool,
-        "rowid-guard",
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        false,
-    )
-    .await
-    .unwrap();
+    let agent = db::create_agent(&pool, db::NewAgent::new("rowid-guard"))
+        .await
+        .unwrap();
     db::append_history_message(&pool, &agent.id, &user_msg("x"), None, Some("user"))
         .await
         .unwrap();
@@ -726,19 +666,9 @@ async fn replace_history_prefix_rejects_non_positive_rowid() {
 async fn compaction_reissues_seqs_above_the_precompaction_max() {
     // `seq` is never reused, so rows written after/by a compaction carry seqs strictly greater than any already served. Without AUTOINCREMENT, the delete-then-reinsert in both replace paths would reuse freed table-max rowids, colliding with seqs clients dedup on.
     let pool = test_pool().await;
-    let agent = db::create_agent(
-        &pool,
-        "seq-agent",
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        false,
-    )
-    .await
-    .unwrap();
+    let agent = db::create_agent(&pool, db::NewAgent::new("seq-agent"))
+        .await
+        .unwrap();
     for m in &[
         user_msg("u1"),
         assistant_text("a1"),
@@ -796,19 +726,9 @@ async fn compaction_commit_rechecks_revision_after_waiting_for_the_writer_lock()
     .await
     .unwrap();
     db::run_migrations(&pool).await.unwrap();
-    let agent = db::create_agent(
-        &pool,
-        "commit-window",
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        false,
-    )
-    .await
-    .unwrap();
+    let agent = db::create_agent(&pool, db::NewAgent::new("commit-window"))
+        .await
+        .unwrap();
     for text in ["oldest", "middle", "newest"] {
         db::append_history_message(&pool, &agent.id, &user_msg(text), None, Some("user"))
             .await

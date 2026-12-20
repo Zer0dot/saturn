@@ -45,15 +45,12 @@ impl Fixture {
     async fn ask(&self, target_user: Option<&str>, purpose: Option<&str>) -> Callback {
         db::create_callback(
             &self.state.pool,
-            &MessageSender::Agent(self.agent.clone()),
-            None,
-            300,
-            target_user,
-            Some("Which color?"),
-            None,
-            None,
-            purpose,
-            None,
+            db::NewCallback {
+                target_user,
+                question: Some("Which color?"),
+                purpose,
+                ..db::NewCallback::new(&MessageSender::Agent(self.agent.clone()), None, 300)
+            },
         )
         .await
         .unwrap()
@@ -391,14 +388,12 @@ async fn priority_reservation_rejects_echo_shaped_collision_without_signal_or_ca
         };
         let existing = db::create_message(
             &f.state.pool,
-            &sender,
-            &f.agent,
-            msg_type.clone(),
-            urgency,
-            None,
-            payload,
-            callback_id,
-            None,
+            db::NewMessage {
+                msg_type: msg_type.clone(),
+                urgency,
+                callback_id,
+                ..db::NewMessage::new(&sender, &f.agent, payload)
+            },
         )
         .await
         .unwrap();
@@ -412,14 +407,11 @@ async fn priority_reservation_rejects_echo_shaped_collision_without_signal_or_ca
             Some(
                 db::create_message(
                     &f.state.pool,
-                    &MessageSender::System,
-                    &f.agent,
-                    MessageType::System,
-                    Urgency::Normal,
-                    None,
-                    "reminder",
-                    Some(id),
-                    None,
+                    db::NewMessage {
+                        msg_type: MessageType::System,
+                        callback_id: Some(id),
+                        ..db::NewMessage::new(&MessageSender::System, &f.agent, "reminder")
+                    },
                 )
                 .await
                 .unwrap(),

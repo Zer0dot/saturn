@@ -185,7 +185,7 @@ mod live {
     }
 
     async fn agent(pool: &SqlitePool) -> String {
-        db::create_agent(pool, "bg", None, None, None, None, None, None, false)
+        db::create_agent(pool, db::NewAgent::new("bg"))
             .await
             .unwrap()
             .id

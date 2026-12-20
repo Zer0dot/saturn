@@ -36,15 +36,15 @@ async fn agent_fulfill_reopens_callback_when_payload_write_faults() {
 
     let cb = db::create_callback(
         &pool,
-        &MessageSender::Agent(asker.id.clone()),
-        Some(&responder.id),
-        60,
-        None,
-        Some("pick one"),
-        Some(&["a".to_string(), "b".to_string()]),
-        None,
-        None,
-        None,
+        db::NewCallback {
+            question: Some("pick one"),
+            options: Some(&["a".to_string(), "b".to_string()]),
+            ..db::NewCallback::new(
+                &MessageSender::Agent(asker.id.clone()),
+                Some(&responder.id),
+                60,
+            )
+        },
     )
     .await
     .unwrap();

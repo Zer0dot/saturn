@@ -523,26 +523,16 @@ mod tests {
             .await
             .unwrap();
         db::run_migrations(&pool).await.unwrap();
-        let agent = |name| db::create_agent(&pool, name, None, None, None, None, None, None, false);
+        let agent = |name| db::create_agent(&pool, db::NewAgent::new(name));
         let root = agent("root").await.unwrap().id;
         let child = agent("helper").await.unwrap().id;
         (pool, root, child)
     }
     async fn send(pool: &SqlitePool, from: MessageSender, to: &str) -> String {
-        db::create_message(
-            pool,
-            &from,
-            to,
-            MessageType::Standard,
-            Urgency::Normal,
-            None,
-            "request",
-            None,
-            None,
-        )
-        .await
-        .unwrap()
-        .id
+        db::create_message(pool, db::NewMessage::new(&from, to, "request"))
+            .await
+            .unwrap()
+            .id
     }
     async fn accept(pool: &SqlitePool, agent: &str, rotate: bool) -> Scope {
         let mut tx = pool.begin().await.unwrap();
@@ -681,15 +671,12 @@ mod tests {
         for purpose in [Some("credential"), None] {
             let cb = db::create_callback(
                 &pool,
-                &MessageSender::Agent(root.clone()),
-                None,
-                60,
-                None,
-                Some("question"),
-                Some(&["Allow".into()]),
-                None,
-                purpose,
-                None,
+                db::NewCallback {
+                    question: Some("question"),
+                    options: Some(&["Allow".into()]),
+                    purpose,
+                    ..db::NewCallback::new(&MessageSender::Agent(root.clone()), None, 60)
+                },
             )
             .await
             .unwrap();
@@ -752,15 +739,10 @@ mod tests {
         let previous = accept(&pool, &root, false).await;
         let cb = db::create_callback(
             &pool,
-            &MessageSender::Agent(root.clone()),
-            None,
-            60,
-            None,
-            Some("Publish report?"),
-            None,
-            None,
-            None,
-            None,
+            db::NewCallback {
+                question: Some("Publish report?"),
+                ..db::NewCallback::new(&MessageSender::Agent(root.clone()), None, 60)
+            },
         )
         .await
         .unwrap();
@@ -831,15 +813,10 @@ mod tests {
         });
         let mut cb = db::create_callback(
             &pool,
-            &MessageSender::Agent(root),
-            None,
-            60,
-            None,
-            None,
-            None,
-            Some(&questions),
-            None,
-            None,
+            db::NewCallback {
+                sub_questions: Some(&questions),
+                ..db::NewCallback::new(&MessageSender::Agent(root), None, 60)
+            },
         )
         .await
         .unwrap();
@@ -864,15 +841,10 @@ mod tests {
         accept(&pool, &root, false).await;
         let cb = db::create_callback(
             &pool,
-            &MessageSender::Agent(root.clone()),
-            None,
-            60,
-            None,
-            Some("Publish?"),
-            None,
-            None,
-            None,
-            None,
+            db::NewCallback {
+                question: Some("Publish?"),
+                ..db::NewCallback::new(&MessageSender::Agent(root.clone()), None, 60)
+            },
         )
         .await
         .unwrap();
@@ -995,14 +967,11 @@ mod tests {
         for id in [&pending, &unrelated] {
             db::create_message(
                 &pool,
-                &MessageSender::System,
-                &helper,
-                MessageType::System,
-                Urgency::Normal,
-                None,
-                "reminder",
-                Some(id),
-                None,
+                db::NewMessage {
+                    msg_type: MessageType::System,
+                    callback_id: Some(id),
+                    ..db::NewMessage::new(&MessageSender::System, &helper, "reminder")
+                },
             )
             .await
             .unwrap();

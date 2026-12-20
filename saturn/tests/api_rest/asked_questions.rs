@@ -28,15 +28,10 @@ async fn resolution_metadata_populated() {
         async move {
             db::create_callback(
                 &pool,
-                &MessageSender::Agent(asker),
-                Some(&responder),
-                60,
-                None,
-                q,
-                None,
-                None,
-                None,
-                None,
+                db::NewCallback {
+                    question: q,
+                    ..db::NewCallback::new(&MessageSender::Agent(asker), Some(&responder), 60)
+                },
             )
             .await
             .unwrap()
@@ -99,43 +94,25 @@ async fn asked_questions_query_covers_asker_kinds_and_excludes_other_agents() {
 
     db::create_callback(
         &pool,
-        &MessageSender::Agent(asker.id.clone()),
-        Some(&fa.id),
-        60,
-        None,
-        Some("qa"),
-        None,
-        None,
-        None,
-        None,
+        db::NewCallback {
+            question: Some("qa"),
+            ..db::NewCallback::new(&MessageSender::Agent(asker.id.clone()), Some(&fa.id), 60)
+        },
     )
     .await
     .unwrap();
     db::create_callback(
         &pool,
-        &MessageSender::User(user.id.clone()),
-        Some(&fu.id),
-        60,
-        None,
-        Some("qu"),
-        None,
-        None,
-        None,
-        None,
+        db::NewCallback {
+            question: Some("qu"),
+            ..db::NewCallback::new(&MessageSender::User(user.id.clone()), Some(&fu.id), 60)
+        },
     )
     .await
     .unwrap();
     db::create_callback(
         &pool,
-        &MessageSender::System,
-        Some(&fs.id),
-        60,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
+        db::NewCallback::new(&MessageSender::System, Some(&fs.id), 60),
     )
     .await
     .unwrap();
@@ -143,15 +120,10 @@ async fn asked_questions_query_covers_asker_kinds_and_excludes_other_agents() {
     let review = fork_of(&pool, &agent_x.id, "tool-scout").await;
     let cb = db::create_callback(
         &pool,
-        &MessageSender::System,
-        Some(&review.id),
-        60,
-        None,
-        None,
-        None,
-        None,
-        Some("tool_scout"),
-        None,
+        db::NewCallback {
+            purpose: Some("tool_scout"),
+            ..db::NewCallback::new(&MessageSender::System, Some(&review.id), 60)
+        },
     )
     .await
     .unwrap();
@@ -159,15 +131,10 @@ async fn asked_questions_query_covers_asker_kinds_and_excludes_other_agents() {
     // Fork of a different agent — must be excluded.
     db::create_callback(
         &pool,
-        &MessageSender::Agent(asker.id.clone()),
-        Some(&fo.id),
-        60,
-        None,
-        Some("qo"),
-        None,
-        None,
-        None,
-        None,
+        db::NewCallback {
+            question: Some("qo"),
+            ..db::NewCallback::new(&MessageSender::Agent(asker.id.clone()), Some(&fo.id), 60)
+        },
     )
     .await
     .unwrap();
@@ -204,15 +171,7 @@ async fn asked_questions_endpoint() {
     let fork = fork_of(&pool, &agent_x.id, "fork").await;
     db::create_callback(
         &pool,
-        &MessageSender::System,
-        Some(&fork.id),
-        60,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
+        db::NewCallback::new(&MessageSender::System, Some(&fork.id), 60),
     )
     .await
     .unwrap();
@@ -302,15 +261,7 @@ async fn asked_questions_surfaces_resolution_fields() {
     let fork = fork_of(&pool, &agent_x.id, "fork").await;
     let cb = db::create_callback(
         &pool,
-        &MessageSender::System,
-        Some(&fork.id),
-        60,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
+        db::NewCallback::new(&MessageSender::System, Some(&fork.id), 60),
     )
     .await
     .unwrap();

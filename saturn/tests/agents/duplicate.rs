@@ -483,15 +483,10 @@ async fn duplicate_does_not_copy_inbox_or_callbacks() {
     crate::common::create_test_message(&pool, &source.id, "pending delivery").await;
     db::create_callback(
         &pool,
-        &db::MessageSender::System,
-        Some(&source.id),
-        60,
-        None,
-        Some("still open?"),
-        None,
-        None,
-        None,
-        None,
+        db::NewCallback {
+            question: Some("still open?"),
+            ..db::NewCallback::new(&db::MessageSender::System, Some(&source.id), 60)
+        },
     )
     .await
     .unwrap();

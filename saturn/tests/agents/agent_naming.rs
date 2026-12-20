@@ -63,7 +63,7 @@ async fn duplicate_active_agent_title_rejected_at_db_layer() {
     let pool = crate::common::test_pool().await;
     crate::common::create_test_agent(&pool, "Helper", None).await;
     // Second create with same active title hits the partial unique index.
-    let err = db::create_agent(&pool, "Helper", None, None, None, None, None, None, false)
+    let err = db::create_agent(&pool, db::NewAgent::new("Helper"))
         .await
         .expect_err("second create with same title must fail");
     let msg = format!("{}", err);
@@ -81,7 +81,7 @@ async fn terminated_agent_frees_up_its_name() {
     db::transition_agent_status(&pool, &first.id, AgentStatus::Idle, AgentStatus::Terminated)
         .await
         .unwrap();
-    let second = db::create_agent(&pool, "Helper", None, None, None, None, None, None, false)
+    let second = db::create_agent(&pool, db::NewAgent::new("Helper"))
         .await
         .expect("name should be reusable after terminate");
     assert_ne!(first.id, second.id);
@@ -329,8 +329,8 @@ async fn case_distinct_existing_agent_ids_are_not_merged() {
 async fn concurrent_case_variant_creations_admit_only_one_new_identity() {
     let pool = crate::common::test_pool().await;
     let (first, second) = tokio::join!(
-        db::create_agent(&pool, "Alice", None, None, None, None, None, None, false),
-        db::create_agent(&pool, "alice", None, None, None, None, None, None, false),
+        db::create_agent(&pool, db::NewAgent::new("Alice")),
+        db::create_agent(&pool, db::NewAgent::new("alice")),
     );
     assert_ne!(first.is_ok(), second.is_ok());
     assert_eq!(db::list_agents(&pool, None, false).await.unwrap().len(), 1);

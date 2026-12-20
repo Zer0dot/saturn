@@ -1,7 +1,7 @@
 use saturn::api::{self, AppState};
 use saturn::config::build_client;
 use saturn::credentials::CredentialKey;
-use saturn::db::{self, MessageType};
+use saturn::db;
 use saturn::dispatcher::run_dispatcher;
 use saturn::events::{self, SystemEvent};
 use saturn::tools::protected::ProtectedPaths;
@@ -354,14 +354,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         let agent = db::create_agent(
             &pool,
-            "CLI Task",
-            None,
-            None,
-            None,
-            None,
-            Some(&default_model_for_cli),
-            None,
-            false,
+            db::NewAgent {
+                model: Some(&default_model_for_cli),
+                ..db::NewAgent::new("CLI Task")
+            },
         )
         .await?;
         events::emit(
@@ -377,18 +373,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         tracing::info!("Created agent: {}", agent.id);
 
-        let msg = db::create_message(
-            &pool,
-            &sender,
-            &agent.id,
-            MessageType::Standard,
-            db::Urgency::Normal,
-            None,
-            message,
-            None,
-            None,
-        )
-        .await?;
+        let msg =
+            db::create_message(&pool, db::NewMessage::new(&sender, &agent.id, message)).await?;
         events::emit_message_sent(&events_tx, &msg);
         tracing::info!("Task: {}", message);
     } else {

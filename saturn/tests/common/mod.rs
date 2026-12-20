@@ -9,7 +9,7 @@ use http_body_util::BodyExt;
 use saturn::api::{router, AppState};
 use saturn::config::Config;
 use saturn::credentials::CredentialKey;
-use saturn::db::{self, Callback, MessageType};
+use saturn::db::{self, Callback};
 use saturn::events::SystemEvent;
 use saturn::mcp::McpSupervisor;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
@@ -334,23 +334,22 @@ pub fn json_req(
 
 /// Insert an agent directly via the DB layer.
 pub async fn create_test_agent(pool: &SqlitePool, title: &str, role: Option<&str>) -> db::Agent {
-    db::create_agent(pool, title, role, None, None, None, None, None, false)
-        .await
-        .expect("failed to create test agent")
+    db::create_agent(
+        pool,
+        db::NewAgent {
+            role,
+            ..db::NewAgent::new(title)
+        },
+    )
+    .await
+    .expect("failed to create test agent")
 }
 
 /// Insert a message directly via the DB layer.
 pub async fn create_test_message(pool: &SqlitePool, to: &str, payload: &str) -> db::Message {
     db::create_message(
         pool,
-        &db::MessageSender::System,
-        to,
-        MessageType::Standard,
-        saturn::db::Urgency::Normal,
-        None,
-        payload,
-        None,
-        None,
+        db::NewMessage::new(&db::MessageSender::System, to, payload),
     )
     .await
     .expect("failed to create test message")
@@ -366,15 +365,11 @@ pub async fn create_test_callback(
 ) -> Callback {
     db::create_callback(
         pool,
-        &saturn::db::MessageSender::Agent(from_agent.to_string()),
-        to_agent,
-        expected_wait_secs,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
+        db::NewCallback::new(
+            &saturn::db::MessageSender::Agent(from_agent.to_string()),
+            to_agent,
+            expected_wait_secs,
+        ),
     )
     .await
     .expect("failed to create test callback")

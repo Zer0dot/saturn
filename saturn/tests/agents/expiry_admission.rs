@@ -1,6 +1,6 @@
 use crate::common;
 
-use saturn::db::{self, AgentStatus, CallbackStatus, MessageSender, MessageType, Urgency};
+use saturn::db::{self, AgentStatus, CallbackStatus, MessageSender, Urgency};
 
 async fn expire(pool: &db::SqlitePool, agent: &db::Agent) {
     sqlx::query("UPDATE agents SET last_activity = 0, idle_timeout_secs = 1 WHERE id = ?")
@@ -55,14 +55,7 @@ async fn stale_expiry_scan_rechecks_every_eligibility_condition() {
             "inbox" => {
                 db::create_message(
                     &pool,
-                    &MessageSender::System,
-                    &agent.id,
-                    MessageType::Standard,
-                    Urgency::Normal,
-                    None,
-                    "new work",
-                    None,
-                    None,
+                    db::NewMessage::new(&MessageSender::System, &agent.id, "new work"),
                 )
                 .await
                 .unwrap();
@@ -256,14 +249,11 @@ async fn thin_readiness_preserves_full_query_order_flags_and_workstream_filter()
             .unwrap();
         db::create_message(
             &pool,
-            &sender,
-            &agent.id,
-            MessageType::Standard,
-            urgency,
-            stream.or(Some("selected")),
-            "work",
-            None,
-            None,
+            db::NewMessage {
+                urgency,
+                workstream: stream.or(Some("selected")),
+                ..db::NewMessage::new(&sender, &agent.id, "work")
+            },
         )
         .await
         .unwrap();

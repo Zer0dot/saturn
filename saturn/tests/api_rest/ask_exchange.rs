@@ -122,14 +122,7 @@ async fn initial_ask_freezes_inflight_context_without_touching_receiver() {
     .unwrap();
     let current = db::create_message(
         &state.pool,
-        &MessageSender::System,
-        &target.id,
-        db::MessageType::Standard,
-        db::Urgency::Normal,
-        None,
-        "ACTIVE input",
-        None,
-        None,
+        db::NewMessage::new(&MessageSender::System, &target.id, "ACTIVE input"),
     )
     .await
     .unwrap();
@@ -401,14 +394,10 @@ async fn promotion_is_once_same_level_and_contains_the_whole_side_exchange() {
     let parent = create_test_agent(&state.pool, "Same-level parent", None).await;
     let target = db::create_agent(
         &state.pool,
-        "Promoted receiver",
-        None,
-        Some(&parent.id),
-        None,
-        None,
-        None,
-        None,
-        false,
+        db::NewAgent {
+            parent_id: Some(&parent.id),
+            ..db::NewAgent::new("Promoted receiver")
+        },
     )
     .await
     .unwrap();

@@ -215,57 +215,29 @@ async fn kind_discriminant_classifies_callbacks() {
 
     let ask = db::create_callback(
         &pool,
-        &a,
-        Some(&responder.id),
-        60,
-        None,
-        Some("q"),
-        None,
-        None,
-        None,
-        None,
+        db::NewCallback {
+            question: Some("q"),
+            ..db::NewCallback::new(&a, Some(&responder.id), 60)
+        },
     )
     .await
     .unwrap();
-    let spawn = db::create_callback(
-        &pool,
-        &a,
-        Some(&responder.id),
-        60,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-    )
-    .await
-    .unwrap();
+    let spawn = db::create_callback(&pool, db::NewCallback::new(&a, Some(&responder.id), 60))
+        .await
+        .unwrap();
     let cred = db::create_callback(
         &pool,
-        &a,
-        None,
-        60,
-        None,
-        None,
-        None,
-        None,
-        Some("integration_credential"),
-        Some("int-1"),
+        db::NewCallback {
+            purpose: Some("integration_credential"),
+            purpose_ref: Some("int-1"),
+            ..db::NewCallback::new(&a, None, 60)
+        },
     )
     .await
     .unwrap();
     let signal = db::create_callback(
         &pool,
-        &MessageSender::System,
-        Some(&responder.id),
-        60,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
+        db::NewCallback::new(&MessageSender::System, Some(&responder.id), 60),
     )
     .await
     .unwrap();
@@ -307,15 +279,10 @@ async fn batched_callback_sub_questions_round_trip_and_classifies_as_ask() {
     ];
     let cb = db::create_callback(
         &pool,
-        &MessageSender::Agent(asker.id.clone()),
-        None,
-        60,
-        None,
-        None,
-        None,
-        Some(&subs),
-        None,
-        None,
+        db::NewCallback {
+            sub_questions: Some(&subs),
+            ..db::NewCallback::new(&MessageSender::Agent(asker.id.clone()), None, 60)
+        },
     )
     .await
     .unwrap();
@@ -452,15 +419,14 @@ async fn get_callback_by_id_agent_asker_is_canvas_shared() {
     let responder = crate::common::create_test_agent(&pool, "responder", None).await;
     let cb = db::create_callback(
         &pool,
-        &MessageSender::Agent(asker.id.clone()),
-        Some(&responder.id),
-        60,
-        None,
-        Some("q"),
-        None,
-        None,
-        None,
-        None,
+        db::NewCallback {
+            question: Some("q"),
+            ..db::NewCallback::new(
+                &MessageSender::Agent(asker.id.clone()),
+                Some(&responder.id),
+                60,
+            )
+        },
     )
     .await
     .unwrap();
@@ -518,15 +484,11 @@ async fn fulfill_callback_compare_and_swap_blocks_duplicate_response() {
     // user-facing ask_user callback (to_agent = None).
     let cb = db::create_callback(
         &pool,
-        &MessageSender::Agent(asker.id.clone()),
-        None,
-        60,
-        None,
-        Some("pick one"),
-        Some(&["a".to_string(), "b".to_string()]),
-        None,
-        None,
-        None,
+        db::NewCallback {
+            question: Some("pick one"),
+            options: Some(&["a".to_string(), "b".to_string()]),
+            ..db::NewCallback::new(&MessageSender::Agent(asker.id.clone()), None, 60)
+        },
     )
     .await
     .unwrap();
@@ -540,14 +502,11 @@ async fn fulfill_callback_compare_and_swap_blocks_duplicate_response() {
                 .unwrap();
             db::create_message(
                 &pool,
-                &MessageSender::User("user-a".into()),
-                &asker.id,
-                db::MessageType::CallbackResponse,
-                saturn::db::Urgency::Normal,
-                None,
-                answer,
-                Some(&cb.id),
-                None,
+                db::NewMessage {
+                    msg_type: db::MessageType::CallbackResponse,
+                    callback_id: Some(&cb.id),
+                    ..db::NewMessage::new(&MessageSender::User("user-a".into()), &asker.id, answer)
+                },
             )
             .await
             .unwrap();
@@ -580,15 +539,11 @@ async fn reopen_callback_makes_a_failed_post_claim_write_retryable() {
     let asker = crate::common::create_test_agent(&pool, "asker", None).await;
     let cb = db::create_callback(
         &pool,
-        &MessageSender::Agent(asker.id.clone()),
-        None,
-        60,
-        None,
-        Some("pick one"),
-        Some(&["a".to_string(), "b".to_string()]),
-        None,
-        None,
-        None,
+        db::NewCallback {
+            question: Some("pick one"),
+            options: Some(&["a".to_string(), "b".to_string()]),
+            ..db::NewCallback::new(&MessageSender::Agent(asker.id.clone()), None, 60)
+        },
     )
     .await
     .unwrap();
@@ -627,15 +582,10 @@ async fn reopen_callback_makes_a_failed_post_claim_write_retryable() {
 
     let pending = db::create_callback(
         &pool,
-        &MessageSender::Agent(asker.id.clone()),
-        None,
-        60,
-        None,
-        Some("another question"),
-        None,
-        None,
-        None,
-        None,
+        db::NewCallback {
+            question: Some("another question"),
+            ..db::NewCallback::new(&MessageSender::Agent(asker.id.clone()), None, 60)
+        },
     )
     .await
     .unwrap();

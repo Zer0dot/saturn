@@ -118,15 +118,14 @@ async fn make_skill_fork(
     .unwrap();
     let cb = db::create_callback(
         pool,
-        &MessageSender::Agent(asker_id.to_string()),
-        Some(&fork.id),
-        60,
-        None,
-        Some(&format!("skill:{}", name)),
-        None,
-        None,
-        None,
-        None,
+        db::NewCallback {
+            question: Some(&format!("skill:{}", name)),
+            ..db::NewCallback::new(
+                &MessageSender::Agent(asker_id.to_string()),
+                Some(&fork.id),
+                60,
+            )
+        },
     )
     .await
     .unwrap();
@@ -153,15 +152,10 @@ async fn pending_skill_fork_ids_returns_only_pending_skill_forks() {
     let plain = create_test_agent(&pool, "plain-target", None).await;
     db::create_callback(
         &pool,
-        &MessageSender::Agent(asker.id.clone()),
-        Some(&plain.id),
-        60,
-        None,
-        Some("skill: which one should I learn next?"),
-        None,
-        None,
-        None,
-        None,
+        db::NewCallback {
+            question: Some("skill: which one should I learn next?"),
+            ..db::NewCallback::new(&MessageSender::Agent(asker.id.clone()), Some(&plain.id), 60)
+        },
     )
     .await
     .unwrap();

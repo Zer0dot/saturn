@@ -283,15 +283,17 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
 
     let agent = match db::create_agent(
         ctx.pool,
-        title,
-        role,
-        Some(ctx.agent_id),
-        idle_timeout_secs,
-        system_prompt,
-        Some(&model),
-        // Global default reasoning effort; overridable later via config UI.
-        None,
-        auto_terminate_after_callback,
+        db::NewAgent {
+            role,
+            parent_id: Some(ctx.agent_id),
+            idle_timeout_secs,
+            system_prompt,
+            model: Some(&model),
+            // Global default reasoning effort; overridable later via config UI.
+            reasoning_effort: None,
+            auto_terminate_after_callback,
+            ..db::NewAgent::new(title)
+        },
     )
     .await
     {
@@ -403,15 +405,7 @@ async fn write_spawn_task(
     let callback = if request_callback {
         let cb = db::create_callback(
             &mut *tx,
-            &sender,
-            Some(child_id),
-            expected_wait,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
+            db::NewCallback::new(&sender, Some(child_id), expected_wait),
         )
         .await?;
         if auto_terminate_after_callback {
@@ -429,14 +423,12 @@ async fn write_spawn_task(
     };
     let msg = db::create_message(
         &mut *tx,
-        &sender,
-        child_id,
-        msg_type,
-        db::Urgency::Normal,
-        workstream,
-        message,
-        callback.as_ref().map(|c| c.id.as_str()),
-        None,
+        db::NewMessage {
+            msg_type,
+            workstream,
+            callback_id: callback.as_ref().map(|c| c.id.as_str()),
+            ..db::NewMessage::new(&sender, child_id, message)
+        },
     )
     .await?;
 
@@ -475,19 +467,16 @@ mod tests {
     #[tokio::test]
     async fn write_spawn_task_atomic_obligation_is_not_pingable() {
         let pool = mem_pool().await;
-        let parent = db::create_agent(&pool, "parent", None, None, None, None, None, None, false)
+        let parent = db::create_agent(&pool, db::NewAgent::new("parent"))
             .await
             .unwrap();
         let child = db::create_agent(
             &pool,
-            "child",
-            None,
-            Some(&parent.id),
-            None,
-            None,
-            None,
-            None,
-            true,
+            db::NewAgent {
+                parent_id: Some(&parent.id),
+                auto_terminate_after_callback: true,
+                ..db::NewAgent::new("child")
+            },
         )
         .await
         .unwrap();
@@ -520,14 +509,14 @@ mod tests {
         // A queued system ping must not preempt the pending task message.
         db::create_message(
             &pool,
-            &MessageSender::System,
-            &child.id,
-            MessageType::System,
-            db::Urgency::Normal,
-            None,
-            "SYSTEM REMINDER: unfulfilled callbacks",
-            None,
-            None,
+            db::NewMessage {
+                msg_type: MessageType::System,
+                ..db::NewMessage::new(
+                    &MessageSender::System,
+                    &child.id,
+                    "SYSTEM REMINDER: unfulfilled callbacks",
+                )
+            },
         )
         .await
         .unwrap();
@@ -544,19 +533,15 @@ mod tests {
     #[tokio::test]
     async fn write_spawn_task_without_callback_writes_standard() {
         let pool = mem_pool().await;
-        let parent = db::create_agent(&pool, "parent", None, None, None, None, None, None, false)
+        let parent = db::create_agent(&pool, db::NewAgent::new("parent"))
             .await
             .unwrap();
         let child = db::create_agent(
             &pool,
-            "child",
-            None,
-            Some(&parent.id),
-            None,
-            None,
-            None,
-            None,
-            false,
+            db::NewAgent {
+                parent_id: Some(&parent.id),
+                ..db::NewAgent::new("child")
+            },
         )
         .await
         .unwrap();

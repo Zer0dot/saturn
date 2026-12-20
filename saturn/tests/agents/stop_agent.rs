@@ -193,15 +193,11 @@ async fn stop_cascade_auto_terminates_ephemeral_fork_asker() {
 
     let cb = db::create_callback(
         &pool,
-        &MessageSender::Agent(fork.id.clone()),
-        Some(&responder.id),
-        30,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
+        db::NewCallback::new(
+            &MessageSender::Agent(fork.id.clone()),
+            Some(&responder.id),
+            30,
+        ),
     )
     .await
     .unwrap();
@@ -284,15 +280,11 @@ async fn stop_does_not_cascade_terminate_fork_on_pending_callback() {
     .unwrap();
     let cb = db::create_callback(
         &pool,
-        &MessageSender::Agent(fork.id.clone()),
-        Some(&responder.id),
-        30,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
+        db::NewCallback::new(
+            &MessageSender::Agent(fork.id.clone()),
+            Some(&responder.id),
+            30,
+        ),
     )
     .await
     .unwrap();
@@ -362,15 +354,11 @@ async fn terminate_cascade_auto_terminates_ephemeral_fork_asker() {
 
     let cb = db::create_callback(
         &pool,
-        &MessageSender::Agent(fork.id.clone()),
-        Some(&responder.id),
-        30,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
+        db::NewCallback::new(
+            &MessageSender::Agent(fork.id.clone()),
+            Some(&responder.id),
+            30,
+        ),
     )
     .await
     .unwrap();
@@ -426,15 +414,11 @@ async fn terminate_cascade_isolates_cause_per_agent() {
     .unwrap();
     let cb = db::create_callback(
         &pool,
-        &MessageSender::Agent(fork.id.clone()),
-        Some(&responder.id),
-        30,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
+        db::NewCallback::new(
+            &MessageSender::Agent(fork.id.clone()),
+            Some(&responder.id),
+            30,
+        ),
     )
     .await
     .unwrap();
@@ -497,15 +481,14 @@ async fn stop_user_asker_emits_user_callback_failed_sse() {
 
     let cb = db::create_callback(
         &pool,
-        &MessageSender::User(user_id.to_string()),
-        Some(&responder.id),
-        30,
-        None,
-        Some("status?"),
-        None,
-        None,
-        None,
-        None,
+        db::NewCallback {
+            question: Some("status?"),
+            ..db::NewCallback::new(
+                &MessageSender::User(user_id.to_string()),
+                Some(&responder.id),
+                30,
+            )
+        },
     )
     .await
     .unwrap();

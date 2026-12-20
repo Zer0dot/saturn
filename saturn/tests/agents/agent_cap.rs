@@ -27,7 +27,7 @@ fn config_with_cap(max: usize, enabled: bool) -> Config {
 #[tokio::test]
 async fn count_persistent_agents_excludes_ephemeral_forks() {
     let pool = test_pool().await;
-    let parent = db::create_agent(&pool, "P", None, None, None, None, None, None, false)
+    let parent = db::create_agent(&pool, db::NewAgent::new("P"))
         .await
         .unwrap();
     db::create_ephemeral_agent(
@@ -46,10 +46,10 @@ async fn count_persistent_agents_excludes_ephemeral_forks() {
 #[tokio::test]
 async fn count_persistent_agents_excludes_terminated() {
     let pool = test_pool().await;
-    let a = db::create_agent(&pool, "alive", None, None, None, None, None, None, false)
+    let a = db::create_agent(&pool, db::NewAgent::new("alive"))
         .await
         .unwrap();
-    let b = db::create_agent(&pool, "dead", None, None, None, None, None, None, false)
+    let b = db::create_agent(&pool, db::NewAgent::new("dead"))
         .await
         .unwrap();
     let transitioned =
@@ -66,10 +66,10 @@ async fn count_persistent_agents_excludes_terminated() {
 #[tokio::test]
 async fn check_cap_returns_reached_at_boundary() {
     let pool = test_pool().await;
-    db::create_agent(&pool, "a", None, None, None, None, None, None, false)
+    db::create_agent(&pool, db::NewAgent::new("a"))
         .await
         .unwrap();
-    db::create_agent(&pool, "b", None, None, None, None, None, None, false)
+    db::create_agent(&pool, db::NewAgent::new("b"))
         .await
         .unwrap();
 
@@ -92,10 +92,10 @@ async fn post_agents_returns_429_when_cap_reached() {
     let (app, pool) = test_app_with_config(config_with_cap(2, true)).await;
     let cookie = make_test_cookie(&app, "test_user").await.unwrap();
 
-    db::create_agent(&pool, "first", None, None, None, None, None, None, false)
+    db::create_agent(&pool, db::NewAgent::new("first"))
         .await
         .unwrap();
-    db::create_agent(&pool, "second", None, None, None, None, None, None, false)
+    db::create_agent(&pool, db::NewAgent::new("second"))
         .await
         .unwrap();
 
@@ -143,7 +143,7 @@ async fn post_agents_bypasses_cap_when_limits_disabled() {
     let (app, pool) = test_app_with_config(config_with_cap(1, false)).await;
     let cookie = make_test_cookie(&app, "test_user").await.unwrap();
 
-    db::create_agent(&pool, "first", None, None, None, None, None, None, false)
+    db::create_agent(&pool, db::NewAgent::new("first"))
         .await
         .unwrap();
 

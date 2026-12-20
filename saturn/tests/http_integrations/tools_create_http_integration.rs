@@ -74,15 +74,16 @@ async fn callback_response_persists_credential_and_links_integration() {
 
     let cb = saturn::db::create_callback(
         &pool,
-        &saturn::db::MessageSender::Agent(agent.id.clone()),
-        None,
-        3600,
-        None,
-        Some("Provide the Slack token"),
-        None,
-        None,
-        Some("integration_credential"),
-        Some(&int.id),
+        saturn::db::NewCallback {
+            question: Some("Provide the Slack token"),
+            purpose: Some("integration_credential"),
+            purpose_ref: Some(&int.id),
+            ..saturn::db::NewCallback::new(
+                &saturn::db::MessageSender::Agent(agent.id.clone()),
+                None,
+                3600,
+            )
+        },
     )
     .await
     .unwrap();
@@ -192,15 +193,15 @@ async fn callback_response_passes_through_when_purpose_unset() {
 
     let cb = saturn::db::create_callback(
         &pool,
-        &saturn::db::MessageSender::Agent(agent.id.clone()),
-        None,
-        3600,
-        None,
-        Some("What's your favorite color?"),
-        None,
-        None,
-        None, // no purpose
-        None,
+        saturn::db::NewCallback {
+            question: Some("What's your favorite color?"),
+            purpose: None,
+            ..saturn::db::NewCallback::new(
+                &saturn::db::MessageSender::Agent(agent.id.clone()),
+                None,
+                3600,
+            )
+        },
     )
     .await
     .unwrap();

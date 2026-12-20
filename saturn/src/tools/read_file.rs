@@ -518,19 +518,9 @@ mod tests {
             .await
             .unwrap();
         db::run_migrations(&pool).await.unwrap();
-        let agent = db::create_agent(
-            &pool,
-            "file-writer",
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            false,
-        )
-        .await
-        .unwrap();
+        let agent = db::create_agent(&pool, db::NewAgent::new("file-writer"))
+            .await
+            .unwrap();
         (db_dir, pool, agent)
     }
 

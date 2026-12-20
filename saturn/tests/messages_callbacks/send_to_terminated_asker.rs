@@ -19,15 +19,11 @@ use crate::common::{create_test_agent, test_pool};
 async fn pending_ask(pool: &sqlx::SqlitePool, asker_id: &str, responder_id: &str) -> db::Callback {
     db::create_callback(
         pool,
-        &MessageSender::Agent(asker_id.to_string()),
-        Some(responder_id),
-        60,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
+        db::NewCallback::new(
+            &MessageSender::Agent(asker_id.to_string()),
+            Some(responder_id),
+            60,
+        ),
     )
     .await
     .unwrap()

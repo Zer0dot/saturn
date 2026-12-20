@@ -220,22 +220,22 @@ async fn callback_fulfilled_carries_response_and_options() {
     // This callback comes from a trusted human browser, not name-login alone.
     let cookie = format!("{cookie}; {}", mint_operator_cookie());
 
-    let agent = saturn::db::create_agent(&pool, "Asker", None, None, None, None, None, None, false)
+    let agent = saturn::db::create_agent(&pool, saturn::db::NewAgent::new("Asker"))
         .await
         .unwrap();
 
     // to_agent=None + options: ask_user-shaped callback for the round-trip check.
     let cb = saturn::db::create_callback(
         &pool,
-        &saturn::db::MessageSender::Agent(agent.id.clone()),
-        None,
-        3600,
-        None,
-        Some("pick one"),
-        Some(&["alpha".to_string(), "bravo".to_string()]),
-        None,
-        None,
-        None,
+        saturn::db::NewCallback {
+            question: Some("pick one"),
+            options: Some(&["alpha".to_string(), "bravo".to_string()]),
+            ..saturn::db::NewCallback::new(
+                &saturn::db::MessageSender::Agent(agent.id.clone()),
+                None,
+                3600,
+            )
+        },
     )
     .await
     .unwrap();
@@ -460,15 +460,14 @@ async fn terminate_emits_callback_failed_sse_for_user_callbacks() {
     let asker = create_test_agent(&pool, "Asker", None).await;
     let cb = saturn::db::create_callback(
         &pool,
-        &saturn::db::MessageSender::Agent(asker.id.clone()),
-        None,
-        60,
-        None,
-        Some("?"),
-        None,
-        None,
-        None,
-        None,
+        saturn::db::NewCallback {
+            question: Some("?"),
+            ..saturn::db::NewCallback::new(
+                &saturn::db::MessageSender::Agent(asker.id.clone()),
+                None,
+                60,
+            )
+        },
     )
     .await
     .unwrap();

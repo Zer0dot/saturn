@@ -145,15 +145,13 @@ async fn approval_callback(pool: &sqlx::SqlitePool, agent_id: &str, path: &str) 
     let options = ["Approve".to_string(), "Deny".to_string()];
     db::create_callback(
         pool,
-        &db::MessageSender::Agent(agent_id.to_string()),
-        None,
-        300,
-        None,
-        Some("Allow?"),
-        Some(&options),
-        None,
-        Some(command_allowlist::PURPOSE),
-        Some(path),
+        db::NewCallback {
+            question: Some("Allow?"),
+            options: Some(&options),
+            purpose: Some(command_allowlist::PURPOSE),
+            purpose_ref: Some(path),
+            ..db::NewCallback::new(&db::MessageSender::Agent(agent_id.to_string()), None, 300)
+        },
     )
     .await
     .unwrap()

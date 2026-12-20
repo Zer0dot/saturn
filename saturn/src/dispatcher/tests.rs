@@ -124,14 +124,10 @@ async fn held_expiry_cleanup_does_not_block_unrelated_ready_admission() {
     crate::db::ensure_system_user(&pool).await.unwrap();
     let victim = db::create_agent(
         &pool,
-        "expired",
-        None,
-        None,
-        Some(1),
-        None,
-        None,
-        None,
-        false,
+        db::NewAgent {
+            idle_timeout_secs: Some(1),
+            ..db::NewAgent::new("expired")
+        },
     )
     .await
     .unwrap();
@@ -163,19 +159,18 @@ async fn held_expiry_cleanup_does_not_block_unrelated_ready_admission() {
         !worker.is_finished(),
         "the workspace gate must still hold cleanup"
     );
-    let live = db::create_agent(&pool, "ready", None, None, Some(0), None, None, None, false)
-        .await
-        .unwrap();
+    let live = db::create_agent(
+        &pool,
+        db::NewAgent {
+            idle_timeout_secs: Some(0),
+            ..db::NewAgent::new("ready")
+        },
+    )
+    .await
+    .unwrap();
     db::create_message(
         &pool,
-        &db::MessageSender::System,
-        &live.id,
-        db::MessageType::Standard,
-        db::Urgency::Normal,
-        None,
-        "work",
-        None,
-        None,
+        db::NewMessage::new(&db::MessageSender::System, &live.id, "work"),
     )
     .await
     .unwrap();
@@ -268,14 +263,10 @@ async fn model_context_write_reaches_next_turn_executor_context() {
     let pool = memory_pool().await;
     let agent = crate::db::create_agent(
         &pool,
-        "Turn",
-        None,
-        None,
-        None,
-        None,
-        Some("kimi-k2.6"),
-        None,
-        false,
+        crate::db::NewAgent {
+            model: Some("kimi-k2.6"),
+            ..crate::db::NewAgent::new("Turn")
+        },
     )
     .await
     .expect("create agent");
@@ -324,14 +315,10 @@ async fn turn_context_carries_the_discovered_output_cap() {
     let pool = memory_pool().await;
     let agent = crate::db::create_agent(
         &pool,
-        "capped",
-        None,
-        None,
-        None,
-        None,
-        Some("claude-opus-4-8"),
-        None,
-        false,
+        crate::db::NewAgent {
+            model: Some("claude-opus-4-8"),
+            ..crate::db::NewAgent::new("capped")
+        },
     )
     .await
     .expect("create agent");
@@ -375,14 +362,10 @@ async fn turn_context_picks_up_new_discovery_limits_and_thinking_together() {
     let pool = memory_pool().await;
     let agent = crate::db::create_agent(
         &pool,
-        "uncapped",
-        None,
-        None,
-        None,
-        None,
-        Some("anthropic::claude-test"),
-        None,
-        false,
+        crate::db::NewAgent {
+            model: Some("anthropic::claude-test"),
+            ..crate::db::NewAgent::new("uncapped")
+        },
     )
     .await
     .expect("create agent");
@@ -586,14 +569,10 @@ async fn turn_context_matches_the_bare_discovery_for_namespaced_opus() {
     let model = "anthropic::claude-opus-5-5";
     let agent = crate::db::create_agent(
         &pool,
-        "discovery capped",
-        None,
-        None,
-        None,
-        None,
-        Some(model),
-        None,
-        false,
+        crate::db::NewAgent {
+            model: Some(model),
+            ..crate::db::NewAgent::new("discovery capped")
+        },
     )
     .await
     .expect("create agent");
@@ -904,10 +883,9 @@ async fn turn_tool_names(pool: SqlitePool, agent: &Agent) -> Vec<String> {
 #[tokio::test]
 async fn ephemeral_fork_turn_offers_parent_integration_tools() {
     let pool = memory_pool().await;
-    let parent =
-        crate::db::create_agent(&pool, "parent", None, None, None, None, None, None, false)
-            .await
-            .unwrap();
+    let parent = crate::db::create_agent(&pool, crate::db::NewAgent::new("parent"))
+        .await
+        .unwrap();
     attach_http_tool(&pool, &parent.id, "telegram", "telegram_send_message").await;
     let fork = crate::db::create_ephemeral_agent(
         &pool,
@@ -935,7 +913,7 @@ async fn ephemeral_fork_turn_offers_parent_integration_tools() {
 #[tokio::test]
 async fn turn_tool_catalog_drops_duplicate_integration_tool_names() {
     let pool = memory_pool().await;
-    let agent = crate::db::create_agent(&pool, "dup", None, None, None, None, None, None, false)
+    let agent = crate::db::create_agent(&pool, crate::db::NewAgent::new("dup"))
         .await
         .unwrap();
     attach_http_tool(&pool, &agent.id, "first", "post_thing").await;

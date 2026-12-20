@@ -171,14 +171,11 @@ pub async fn exec_invite(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     let sender = db::MessageSender::Agent(ctx.agent_id.to_string());
     match db::create_message(
         ctx.pool,
-        &sender,
-        to_agent,
-        MessageType::WorkstreamInvite,
-        db::Urgency::Normal,
-        workstream.as_deref(),
-        &payload.to_string(),
-        None,
-        None,
+        db::NewMessage {
+            msg_type: MessageType::WorkstreamInvite,
+            workstream: workstream.as_deref(),
+            ..db::NewMessage::new(&sender, to_agent, &payload.to_string())
+        },
     )
     .await
     {

@@ -333,14 +333,14 @@ async fn priority_message_bypasses_workstream_filter_in_list_ready_agents() {
 
     saturn::db::create_message(
         &pool,
-        &saturn::db::MessageSender::System,
-        &agent.id,
-        saturn::db::MessageType::Standard,
-        saturn::db::Urgency::Normal,
-        None, // no workstream tag → does not match 'alpha'
-        "standard out-of-stream",
-        None,
-        None,
+        saturn::db::NewMessage {
+            workstream: None, // no workstream tag → does not match 'alpha'
+            ..saturn::db::NewMessage::new(
+                &saturn::db::MessageSender::System,
+                &agent.id,
+                "standard out-of-stream",
+            )
+        },
     )
     .await
     .unwrap();
@@ -352,14 +352,14 @@ async fn priority_message_bypasses_workstream_filter_in_list_ready_agents() {
 
     saturn::db::create_message(
         &pool,
-        &saturn::db::MessageSender::System,
-        &agent.id,
-        saturn::db::MessageType::Standard,
-        saturn::db::Urgency::Priority,
-        None,
-        "priority out-of-stream",
-        None,
-        None,
+        saturn::db::NewMessage {
+            urgency: saturn::db::Urgency::Priority,
+            ..saturn::db::NewMessage::new(
+                &saturn::db::MessageSender::System,
+                &agent.id,
+                "priority out-of-stream",
+            )
+        },
     )
     .await
     .unwrap();
@@ -383,14 +383,15 @@ async fn out_of_stream_callback_request_makes_workstreamed_agent_ready() {
 
     saturn::db::create_message(
         &pool,
-        &saturn::db::MessageSender::System,
-        &agent.id,
-        saturn::db::MessageType::CallbackRequest,
-        saturn::db::Urgency::Normal,
-        Some("beta"), // sender's workstream ≠ recipient's
-        "please answer",
-        None,
-        None,
+        saturn::db::NewMessage {
+            msg_type: saturn::db::MessageType::CallbackRequest,
+            workstream: Some("beta"), // sender's workstream ≠ recipient's
+            ..saturn::db::NewMessage::new(
+                &saturn::db::MessageSender::System,
+                &agent.id,
+                "please answer",
+            )
+        },
     )
     .await
     .unwrap();
@@ -417,54 +418,44 @@ async fn list_ready_agents_flags_user_priority_and_orders_it_first() {
 
     saturn::db::create_message(
         &pool,
-        &saturn::db::MessageSender::System,
-        &normal.id,
-        saturn::db::MessageType::Standard,
-        saturn::db::Urgency::Normal,
-        None,
-        "plain work",
-        None,
-        None,
+        saturn::db::NewMessage::new(&saturn::db::MessageSender::System, &normal.id, "plain work"),
     )
     .await
     .unwrap();
     saturn::db::create_message(
         &pool,
-        &saturn::db::MessageSender::Agent(normal.id.clone()),
-        &agent_urgent.id,
-        saturn::db::MessageType::Standard,
-        saturn::db::Urgency::Priority,
-        None,
-        "agent urgent",
-        None,
-        None,
+        saturn::db::NewMessage {
+            urgency: saturn::db::Urgency::Priority,
+            ..saturn::db::NewMessage::new(
+                &saturn::db::MessageSender::Agent(normal.id.clone()),
+                &agent_urgent.id,
+                "agent urgent",
+            )
+        },
     )
     .await
     .unwrap();
     saturn::db::create_message(
         &pool,
-        &saturn::db::MessageSender::User(user.id.clone()),
-        &user_urgent.id,
-        saturn::db::MessageType::Standard,
-        saturn::db::Urgency::Priority,
-        None,
-        "user urgent",
-        None,
-        None,
+        saturn::db::NewMessage {
+            urgency: saturn::db::Urgency::Priority,
+            ..saturn::db::NewMessage::new(
+                &saturn::db::MessageSender::User(user.id.clone()),
+                &user_urgent.id,
+                "user urgent",
+            )
+        },
     )
     .await
     .unwrap();
 
     saturn::db::create_message(
         &pool,
-        &saturn::db::MessageSender::User(user.id.clone()),
-        &user_normal.id,
-        saturn::db::MessageType::Standard,
-        saturn::db::Urgency::Normal,
-        None,
-        "user normal",
-        None,
-        None,
+        saturn::db::NewMessage::new(
+            &saturn::db::MessageSender::User(user.id.clone()),
+            &user_normal.id,
+            "user normal",
+        ),
     )
     .await
     .unwrap();
@@ -499,27 +490,21 @@ async fn get_outbox() {
 
     saturn::db::create_message(
         &pool,
-        &saturn::db::MessageSender::Agent(sender.id.clone()),
-        &receiver.id,
-        saturn::db::MessageType::Standard,
-        saturn::db::Urgency::Normal,
-        None,
-        "outbox msg 1",
-        None,
-        None,
+        saturn::db::NewMessage::new(
+            &saturn::db::MessageSender::Agent(sender.id.clone()),
+            &receiver.id,
+            "outbox msg 1",
+        ),
     )
     .await
     .unwrap();
     saturn::db::create_message(
         &pool,
-        &saturn::db::MessageSender::Agent(sender.id.clone()),
-        &receiver.id,
-        saturn::db::MessageType::Standard,
-        saturn::db::Urgency::Normal,
-        None,
-        "outbox msg 2",
-        None,
-        None,
+        saturn::db::NewMessage::new(
+            &saturn::db::MessageSender::Agent(sender.id.clone()),
+            &receiver.id,
+            "outbox msg 2",
+        ),
     )
     .await
     .unwrap();
@@ -652,15 +637,16 @@ async fn get_callbacks_endpoint_carries_purpose_for_credential_callbacks() {
     // User-facing credential callback (to_agent=None, purpose set) → awaiting.
     saturn::db::create_callback(
         &pool,
-        &saturn::db::MessageSender::Agent(requester.id.clone()),
-        None,
-        3600,
-        None,
-        Some("Paste the credential"),
-        None,
-        None,
-        Some(saturn::db::CredentialPurpose::Integration.as_str()),
-        Some("int-id-here"),
+        saturn::db::NewCallback {
+            question: Some("Paste the credential"),
+            purpose: Some(saturn::db::CredentialPurpose::Integration.as_str()),
+            purpose_ref: Some("int-id-here"),
+            ..saturn::db::NewCallback::new(
+                &saturn::db::MessageSender::Agent(requester.id.clone()),
+                None,
+                3600,
+            )
+        },
     )
     .await
     .unwrap();
@@ -790,14 +776,10 @@ async fn graph_carries_the_per_agent_model_override() {
     let (app, pool, cookie) = test_app_authed().await;
     saturn::db::create_agent(
         &pool,
-        "Pinned",
-        None,
-        None,
-        None,
-        None,
-        Some("deepseek::deepseek-v4-flash"),
-        None,
-        false,
+        saturn::db::NewAgent {
+            model: Some("deepseek::deepseek-v4-flash"),
+            ..saturn::db::NewAgent::new("Pinned")
+        },
     )
     .await
     .unwrap();
@@ -828,27 +810,21 @@ async fn graph_with_agents() {
 
     saturn::db::create_message(
         &pool,
-        &saturn::db::MessageSender::Agent(a1.id.clone()),
-        &a2.id,
-        saturn::db::MessageType::Standard,
-        saturn::db::Urgency::Normal,
-        None,
-        "hello from A",
-        None,
-        None,
+        saturn::db::NewMessage::new(
+            &saturn::db::MessageSender::Agent(a1.id.clone()),
+            &a2.id,
+            "hello from A",
+        ),
     )
     .await
     .unwrap();
     saturn::db::create_message(
         &pool,
-        &saturn::db::MessageSender::Agent(a2.id.clone()),
-        &a1.id,
-        saturn::db::MessageType::Standard,
-        saturn::db::Urgency::Normal,
-        None,
-        "hello from B",
-        None,
-        None,
+        saturn::db::NewMessage::new(
+            &saturn::db::MessageSender::Agent(a2.id.clone()),
+            &a1.id,
+            "hello from B",
+        ),
     )
     .await
     .unwrap();
@@ -892,14 +868,11 @@ async fn graph_reports_unprocessed_count() {
     for _ in 0..3 {
         saturn::db::create_message(
             &pool,
-            &saturn::db::MessageSender::Agent(a1.id.clone()),
-            &a2.id,
-            saturn::db::MessageType::Standard,
-            saturn::db::Urgency::Normal,
-            None,
-            "work to do",
-            None,
-            None,
+            saturn::db::NewMessage::new(
+                &saturn::db::MessageSender::Agent(a1.id.clone()),
+                &a2.id,
+                "work to do",
+            ),
         )
         .await
         .unwrap();
@@ -932,14 +905,14 @@ async fn graph_reports_pending_callback_count() {
     // The graph's edges are keyed off messages, so send one to seed the edge.
     saturn::db::create_message(
         &pool,
-        &saturn::db::MessageSender::Agent(asker.id.clone()),
-        &responder.id,
-        saturn::db::MessageType::CallbackRequest,
-        saturn::db::Urgency::Normal,
-        None,
-        "please do the thing",
-        None,
-        None,
+        saturn::db::NewMessage {
+            msg_type: saturn::db::MessageType::CallbackRequest,
+            ..saturn::db::NewMessage::new(
+                &saturn::db::MessageSender::Agent(asker.id.clone()),
+                &responder.id,
+                "please do the thing",
+            )
+        },
     )
     .await
     .unwrap();
@@ -969,28 +942,24 @@ async fn graph_ignores_user_facing_callbacks() {
     let other = create_test_agent(&pool, "Other", None).await;
     saturn::db::create_message(
         &pool,
-        &saturn::db::MessageSender::Agent(asker.id.clone()),
-        &other.id,
-        saturn::db::MessageType::Standard,
-        saturn::db::Urgency::Normal,
-        None,
-        "hi",
-        None,
-        None,
+        saturn::db::NewMessage::new(
+            &saturn::db::MessageSender::Agent(asker.id.clone()),
+            &other.id,
+            "hi",
+        ),
     )
     .await
     .unwrap();
     saturn::db::create_callback(
         &pool,
-        &saturn::db::MessageSender::Agent(asker.id.clone()),
-        None,
-        60,
-        None,
-        Some("?"),
-        None,
-        None,
-        None,
-        None,
+        saturn::db::NewCallback {
+            question: Some("?"),
+            ..saturn::db::NewCallback::new(
+                &saturn::db::MessageSender::Agent(asker.id.clone()),
+                None,
+                60,
+            )
+        },
     )
     .await
     .unwrap();
@@ -1211,15 +1180,15 @@ async fn ask_user_response_is_framed_with_question_and_options() {
 
     let callback = saturn::db::create_callback(
         &pool,
-        &saturn::db::MessageSender::Agent(agent.id.clone()),
-        None,
-        3600,
-        None,
-        Some("Which database?"),
-        Some(&["postgres".to_string(), "sqlite".to_string()]),
-        None,
-        None,
-        None,
+        saturn::db::NewCallback {
+            question: Some("Which database?"),
+            options: Some(&["postgres".to_string(), "sqlite".to_string()]),
+            ..saturn::db::NewCallback::new(
+                &saturn::db::MessageSender::Agent(agent.id.clone()),
+                None,
+                3600,
+            )
+        },
     )
     .await
     .unwrap();
@@ -1271,16 +1240,15 @@ async fn batched_ask_user_response_pairs_each_question_to_its_answer() {
     ];
     let callback = saturn::db::create_callback(
         &pool,
-        &saturn::db::MessageSender::Agent(agent.id.clone()),
-        None,
-        3600,
-        None,
-        // Batched: scalar question/options are NULL; sub_questions carries the set.
-        None,
-        None,
-        Some(&subs),
-        None,
-        None,
+        saturn::db::NewCallback {
+            // Batched: scalar question/options are NULL; sub_questions carries the set.
+            sub_questions: Some(&subs),
+            ..saturn::db::NewCallback::new(
+                &saturn::db::MessageSender::Agent(agent.id.clone()),
+                None,
+                3600,
+            )
+        },
     )
     .await
     .unwrap();
@@ -2072,15 +2040,14 @@ async fn ask_user_callback_targeted_user_can_answer() {
 
     let callback = saturn::db::create_callback(
         &pool,
-        &saturn::db::MessageSender::Agent(agent.id.clone()),
-        None,
-        3600,
-        Some(&alice_id),
-        None,
-        None,
-        None,
-        None,
-        None,
+        saturn::db::NewCallback {
+            target_user: Some(&alice_id),
+            ..saturn::db::NewCallback::new(
+                &saturn::db::MessageSender::Agent(agent.id.clone()),
+                None,
+                3600,
+            )
+        },
     )
     .await
     .unwrap();
@@ -2116,15 +2083,14 @@ async fn ask_user_callback_wrong_user_rejected() {
 
     let callback = saturn::db::create_callback(
         &pool,
-        &saturn::db::MessageSender::Agent(agent.id.clone()),
-        None,
-        3600,
-        Some(&alice_id),
-        None,
-        None,
-        None,
-        None,
-        None,
+        saturn::db::NewCallback {
+            target_user: Some(&alice_id),
+            ..saturn::db::NewCallback::new(
+                &saturn::db::MessageSender::Agent(agent.id.clone()),
+                None,
+                3600,
+            )
+        },
     )
     .await
     .unwrap();
@@ -2184,15 +2150,14 @@ async fn terminate_agent_fails_targeted_user_callbacks() {
 
     let callback = saturn::db::create_callback(
         &pool,
-        &saturn::db::MessageSender::Agent(agent.id.clone()),
-        None,
-        3600,
-        Some(&alice_id),
-        None,
-        None,
-        None,
-        None,
-        None,
+        saturn::db::NewCallback {
+            target_user: Some(&alice_id),
+            ..saturn::db::NewCallback::new(
+                &saturn::db::MessageSender::Agent(agent.id.clone()),
+                None,
+                3600,
+            )
+        },
     )
     .await
     .unwrap();
@@ -2223,15 +2188,14 @@ async fn get_pending_callbacks_returns_untargeted() {
 
     saturn::db::create_callback(
         &pool,
-        &saturn::db::MessageSender::Agent(agent.id.clone()),
-        None,
-        3600,
-        None,
-        Some("What color?"),
-        None,
-        None,
-        None,
-        None,
+        saturn::db::NewCallback {
+            question: Some("What color?"),
+            ..saturn::db::NewCallback::new(
+                &saturn::db::MessageSender::Agent(agent.id.clone()),
+                None,
+                3600,
+            )
+        },
     )
     .await
     .unwrap();
@@ -2264,15 +2228,16 @@ async fn get_pending_callbacks_targeted_for_current_user() {
 
     saturn::db::create_callback(
         &pool,
-        &saturn::db::MessageSender::Agent(agent.id.clone()),
-        None,
-        3600,
-        Some(&alice_id),
-        Some("Alice only?"),
-        Some(&["yes".into(), "no".into()]),
-        None,
-        None,
-        None,
+        saturn::db::NewCallback {
+            target_user: Some(&alice_id),
+            question: Some("Alice only?"),
+            options: Some(&["yes".into(), "no".into()]),
+            ..saturn::db::NewCallback::new(
+                &saturn::db::MessageSender::Agent(agent.id.clone()),
+                None,
+                3600,
+            )
+        },
     )
     .await
     .unwrap();
@@ -2307,15 +2272,15 @@ async fn get_pending_callbacks_includes_question_and_options() {
     let opts: Vec<String> = vec!["PostgreSQL".into(), "SQLite".into(), "MongoDB".into()];
     saturn::db::create_callback(
         &pool,
-        &saturn::db::MessageSender::Agent(agent.id.clone()),
-        None,
-        3600,
-        None,
-        Some("Which database?"),
-        Some(&opts),
-        None,
-        None,
-        None,
+        saturn::db::NewCallback {
+            question: Some("Which database?"),
+            options: Some(&opts),
+            ..saturn::db::NewCallback::new(
+                &saturn::db::MessageSender::Agent(agent.id.clone()),
+                None,
+                3600,
+            )
+        },
     )
     .await
     .unwrap();
@@ -2355,15 +2320,14 @@ async fn get_pending_callbacks_includes_sub_questions() {
     ];
     saturn::db::create_callback(
         &pool,
-        &saturn::db::MessageSender::Agent(agent.id.clone()),
-        None,
-        3600,
-        None,
-        None,
-        None,
-        Some(&subs),
-        None,
-        None,
+        saturn::db::NewCallback {
+            sub_questions: Some(&subs),
+            ..saturn::db::NewCallback::new(
+                &saturn::db::MessageSender::Agent(agent.id.clone()),
+                None,
+                3600,
+            )
+        },
     )
     .await
     .unwrap();
@@ -2398,15 +2362,16 @@ async fn get_pending_callbacks_includes_purpose_for_credential_callbacks() {
 
     saturn::db::create_callback(
         &pool,
-        &saturn::db::MessageSender::Agent(agent.id.clone()),
-        None,
-        3600,
-        None,
-        Some("Paste the Slack bot token"),
-        None,
-        None,
-        Some(saturn::db::CredentialPurpose::Integration.as_str()),
-        Some("dummy-integration-id"),
+        saturn::db::NewCallback {
+            question: Some("Paste the Slack bot token"),
+            purpose: Some(saturn::db::CredentialPurpose::Integration.as_str()),
+            purpose_ref: Some("dummy-integration-id"),
+            ..saturn::db::NewCallback::new(
+                &saturn::db::MessageSender::Agent(agent.id.clone()),
+                None,
+                3600,
+            )
+        },
     )
     .await
     .unwrap();
@@ -2414,15 +2379,14 @@ async fn get_pending_callbacks_includes_purpose_for_credential_callbacks() {
     // visualizer's "ends-with _credential" branch falls through to plain text.
     saturn::db::create_callback(
         &pool,
-        &saturn::db::MessageSender::Agent(agent.id.clone()),
-        None,
-        3600,
-        None,
-        Some("What color?"),
-        None,
-        None,
-        None,
-        None,
+        saturn::db::NewCallback {
+            question: Some("What color?"),
+            ..saturn::db::NewCallback::new(
+                &saturn::db::MessageSender::Agent(agent.id.clone()),
+                None,
+                3600,
+            )
+        },
     )
     .await
     .unwrap();

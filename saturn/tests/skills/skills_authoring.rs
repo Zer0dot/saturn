@@ -1276,7 +1276,7 @@ async fn fork_skill_gives_the_caller_an_attached_copy_it_can_edit() {
 #[tokio::test]
 async fn skill_fork_callback_retains_provenance_without_reclassifying_literal_questions() {
     let pool = test_pool().await;
-    let host = db::create_agent(&pool, "Atlas", None, None, None, None, None, None, false)
+    let host = db::create_agent(&pool, db::NewAgent::new("Atlas"))
         .await
         .unwrap();
     let root = TempDir::new().unwrap();
@@ -1320,15 +1320,10 @@ async fn skill_fork_callback_retains_provenance_without_reclassifying_literal_qu
     }
     let ordinary = db::create_callback(
         &pool,
-        &MessageSender::Agent(host.id.clone()),
-        Some(&host.id),
-        60,
-        None,
-        Some("skill:review-build"),
-        None,
-        None,
-        None,
-        None,
+        db::NewCallback {
+            question: Some("skill:review-build"),
+            ..db::NewCallback::new(&MessageSender::Agent(host.id.clone()), Some(&host.id), 60)
+        },
     )
     .await
     .unwrap();

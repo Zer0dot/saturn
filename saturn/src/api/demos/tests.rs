@@ -629,7 +629,7 @@ async fn every_demo_route_requires_human_authority_and_trusted_origin() {
 }
 
 async fn fixture_agent(pool: &sqlx::SqlitePool, title: &str) -> String {
-    crate::db::create_agent(pool, title, None, None, None, None, None, None, false)
+    crate::db::create_agent(pool, crate::db::NewAgent::new(title))
         .await
         .unwrap()
         .id

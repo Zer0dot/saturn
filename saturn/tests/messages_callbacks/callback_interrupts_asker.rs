@@ -75,15 +75,11 @@ async fn priority_posts_and_callback_answers_interrupt_before_insertion() {
     // Purpose-specific answers use a different publication path from plain asks.
     let grant = db::create_callback(
         &state.pool,
-        &MessageSender::Agent(agent.id.clone()),
-        None,
-        3600,
-        None,
-        Some("Allow?"),
-        None,
-        None,
-        Some("private_host_grant"),
-        None,
+        db::NewCallback {
+            question: Some("Allow?"),
+            purpose: Some("private_host_grant"),
+            ..db::NewCallback::new(&MessageSender::Agent(agent.id.clone()), None, 3600)
+        },
     )
     .await
     .unwrap();
@@ -205,14 +201,15 @@ async fn deleting_queued_callback_request_signals_asker_interrupt() {
         crate::common::create_test_callback(&state.pool, &asker.id, Some(&responder.id), 30).await;
     let msg = db::create_message(
         &state.pool,
-        &MessageSender::Agent(asker.id.clone()),
-        &responder.id,
-        MessageType::CallbackRequest,
-        saturn::db::Urgency::Normal,
-        None,
-        "please answer",
-        Some(&cb.id),
-        None,
+        db::NewMessage {
+            msg_type: MessageType::CallbackRequest,
+            callback_id: Some(&cb.id),
+            ..db::NewMessage::new(
+                &MessageSender::Agent(asker.id.clone()),
+                &responder.id,
+                "please answer",
+            )
+        },
     )
     .await
     .unwrap();

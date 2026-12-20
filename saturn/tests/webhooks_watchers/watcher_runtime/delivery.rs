@@ -420,27 +420,27 @@ async fn delete_pending_trigger_messages_purges_only_matching_unprocessed() {
     let other_id = "other-watcher-id";
     let doomed_unprocessed = db::create_message(
         &pool,
-        &db::MessageSender::System,
-        &agent.id,
-        db::MessageType::System,
-        saturn::db::Urgency::Normal,
-        None,
-        &format!("[trigger:watcher:{}]\nfire-1", doomed_id),
-        None,
-        None,
+        db::NewMessage {
+            msg_type: db::MessageType::System,
+            ..db::NewMessage::new(
+                &db::MessageSender::System,
+                &agent.id,
+                &format!("[trigger:watcher:{}]\nfire-1", doomed_id),
+            )
+        },
     )
     .await
     .unwrap();
     let doomed_processed = db::create_message(
         &pool,
-        &db::MessageSender::System,
-        &agent.id,
-        db::MessageType::System,
-        saturn::db::Urgency::Normal,
-        None,
-        &format!("[trigger:watcher:{}]\nfire-0-already-seen", doomed_id),
-        None,
-        None,
+        db::NewMessage {
+            msg_type: db::MessageType::System,
+            ..db::NewMessage::new(
+                &db::MessageSender::System,
+                &agent.id,
+                &format!("[trigger:watcher:{}]\nfire-0-already-seen", doomed_id),
+            )
+        },
     )
     .await
     .unwrap();
@@ -449,14 +449,14 @@ async fn delete_pending_trigger_messages_purges_only_matching_unprocessed() {
         .unwrap();
     let other_msg = db::create_message(
         &pool,
-        &db::MessageSender::System,
-        &agent.id,
-        db::MessageType::System,
-        saturn::db::Urgency::Normal,
-        None,
-        &format!("[trigger:watcher:{}]\nunrelated", other_id),
-        None,
-        None,
+        db::NewMessage {
+            msg_type: db::MessageType::System,
+            ..db::NewMessage::new(
+                &db::MessageSender::System,
+                &agent.id,
+                &format!("[trigger:watcher:{}]\nunrelated", other_id),
+            )
+        },
     )
     .await
     .unwrap();

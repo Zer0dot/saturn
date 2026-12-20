@@ -55,25 +55,54 @@ fn row_to_message(r: MessageRow) -> Message {
 
 const MESSAGE_COLUMNS: &str = "id, sender_kind, sender_id, to_agent, msg_type, urgency, workstream, payload, callback_id, processed, created_at, attachments";
 
-/// Create a message from any sender to an agent. Attachments are stored as a
+/// Message fields from any sender to an agent. Attachments are stored as a
 /// JSON path array; the executor resolves them at processing time.
+pub struct NewMessage<'a> {
+    pub sender: &'a MessageSender,
+    pub to_agent: &'a str,
+    pub msg_type: MessageType,
+    pub urgency: Urgency,
+    pub workstream: Option<&'a str>,
+    pub payload: &'a str,
+    pub callback_id: Option<&'a str>,
+    pub attachments: Option<&'a [String]>,
+}
+
+impl<'a> NewMessage<'a> {
+    pub fn new(sender: &'a MessageSender, to_agent: &'a str, payload: &'a str) -> Self {
+        Self {
+            sender,
+            to_agent,
+            msg_type: MessageType::Standard,
+            urgency: Urgency::Normal,
+            workstream: None,
+            payload,
+            callback_id: None,
+            attachments: None,
+        }
+    }
+}
+
+/// Create a message from any sender to an agent.
 pub async fn create_message<'e, E>(
     executor: E,
-    sender: &MessageSender,
-    to_agent: &str,
-    msg_type: MessageType,
-    urgency: Urgency,
-    workstream: Option<&str>,
-    payload: &str,
-    callback_id: Option<&str>,
-    attachments: Option<&[String]>,
+    message: NewMessage<'_>,
 ) -> Result<Message, sqlx::Error>
 where
     E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
 {
-    insert_message(
-        executor,
-        new_id(),
+    insert_message(executor, new_id(), message).await
+}
+
+pub(super) async fn insert_message<'e, E>(
+    executor: E,
+    id: String,
+    message: NewMessage<'_>,
+) -> Result<Message, sqlx::Error>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
+    let NewMessage {
         sender,
         to_agent,
         msg_type,
@@ -82,25 +111,7 @@ where
         payload,
         callback_id,
         attachments,
-    )
-    .await
-}
-
-pub(super) async fn insert_message<'e, E>(
-    executor: E,
-    id: String,
-    sender: &MessageSender,
-    to_agent: &str,
-    msg_type: MessageType,
-    urgency: Urgency,
-    workstream: Option<&str>,
-    payload: &str,
-    callback_id: Option<&str>,
-    attachments: Option<&[String]>,
-) -> Result<Message, sqlx::Error>
-where
-    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
-{
+    } = message;
     let ts = now();
     let attachments_json = attachments.map(|a| serde_json::to_string(a).unwrap());
 
@@ -205,14 +216,11 @@ pub(crate) async fn publish_user_message(
     let message = insert_message(
         &mut *tx,
         reserved_id.unwrap_or_else(new_id),
-        sender,
-        recipient,
-        MessageType::Standard,
-        urgency,
-        None,
-        payload,
-        None,
-        attachments,
+        NewMessage {
+            urgency,
+            attachments,
+            ..NewMessage::new(sender, recipient, payload)
+        },
     )
     .await?;
     let stopped =

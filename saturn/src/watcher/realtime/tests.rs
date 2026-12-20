@@ -25,7 +25,7 @@ async fn exercise(slug: &str) {
         .await
         .unwrap();
     crate::run_migrations(&pool).await.unwrap();
-    let target = db::create_agent(&pool, slug, None, None, None, None, None, None, false)
+    let target = db::create_agent(&pool, db::NewAgent::new(slug))
         .await
         .unwrap();
     let user = db::create_user(&pool, "owner").await.unwrap();
@@ -369,7 +369,7 @@ fn discord_dm_and_channel_routes_do_not_mix_on_reconnect() {
             .await
             .unwrap();
         crate::run_migrations(&pool).await.unwrap();
-        let target = db::create_agent(&pool, slug, None, None, None, None, None, None, false)
+        let target = db::create_agent(&pool, db::NewAgent::new(slug))
             .await
             .unwrap();
         let user = db::create_user(&pool, "owner").await.unwrap();
@@ -523,7 +523,7 @@ fn only_paired_owner_route_retries_failed_recovery() {
             .await
             .unwrap();
         crate::run_migrations(&pool).await.unwrap();
-        let target = db::create_agent(&pool, slug, None, None, None, None, None, None, false)
+        let target = db::create_agent(&pool, db::NewAgent::new(slug))
             .await
             .unwrap();
         let user = db::create_user(&pool, "owner").await.unwrap();

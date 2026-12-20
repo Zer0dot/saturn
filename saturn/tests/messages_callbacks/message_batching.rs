@@ -66,7 +66,13 @@ async fn insert_msg_from(
     created_at: i64,
 ) -> String {
     let m = db::create_message(
-        pool, sender, to, msg_type, urgency, workstream, payload, None, None,
+        pool,
+        db::NewMessage {
+            msg_type,
+            urgency,
+            workstream,
+            ..db::NewMessage::new(sender, to, payload)
+        },
     )
     .await
     .unwrap();

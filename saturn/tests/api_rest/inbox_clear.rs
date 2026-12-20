@@ -81,28 +81,24 @@ async fn clear_cascades_callback_failed_for_callback_requests() {
 
     let cb = db::create_callback(
         &pool,
-        &MessageSender::Agent(asker.id.clone()),
-        Some(&responder.id),
-        60,
-        None,
-        Some("hi"),
-        None,
-        None,
-        None,
-        None,
+        db::NewCallback {
+            question: Some("hi"),
+            ..db::NewCallback::new(
+                &MessageSender::Agent(asker.id.clone()),
+                Some(&responder.id),
+                60,
+            )
+        },
     )
     .await
     .unwrap();
     db::create_message(
         &pool,
-        &MessageSender::Agent(asker.id.clone()),
-        &responder.id,
-        MessageType::CallbackRequest,
-        saturn::db::Urgency::Normal,
-        None,
-        "hi",
-        Some(&cb.id),
-        None,
+        db::NewMessage {
+            msg_type: MessageType::CallbackRequest,
+            callback_id: Some(&cb.id),
+            ..db::NewMessage::new(&MessageSender::Agent(asker.id.clone()), &responder.id, "hi")
+        },
     )
     .await
     .unwrap();
@@ -166,28 +162,20 @@ async fn clear_cascades_user_callback_failed_sse_for_user_asker() {
     let responder = crate::common::create_test_agent(&pool, "responder", None).await;
     let cb = db::create_callback(
         &pool,
-        &MessageSender::User(user.clone()),
-        Some(&responder.id),
-        60,
-        None,
-        Some("hi"),
-        None,
-        None,
-        None,
-        None,
+        db::NewCallback {
+            question: Some("hi"),
+            ..db::NewCallback::new(&MessageSender::User(user.clone()), Some(&responder.id), 60)
+        },
     )
     .await
     .unwrap();
     db::create_message(
         &pool,
-        &MessageSender::User(user.clone()),
-        &responder.id,
-        MessageType::CallbackRequest,
-        saturn::db::Urgency::Normal,
-        None,
-        "hi",
-        Some(&cb.id),
-        None,
+        db::NewMessage {
+            msg_type: MessageType::CallbackRequest,
+            callback_id: Some(&cb.id),
+            ..db::NewMessage::new(&MessageSender::User(user.clone()), &responder.id, "hi")
+        },
     )
     .await
     .unwrap();
@@ -250,15 +238,10 @@ async fn clear_cascades_auto_terminate_for_ephemeral_fork() {
 
     let cb = db::create_callback(
         &pool,
-        &MessageSender::Agent(asker.id.clone()),
-        Some(&fork.id),
-        60,
-        None,
-        Some("answer"),
-        None,
-        None,
-        None,
-        None,
+        db::NewCallback {
+            question: Some("answer"),
+            ..db::NewCallback::new(&MessageSender::Agent(asker.id.clone()), Some(&fork.id), 60)
+        },
     )
     .await
     .unwrap();
@@ -267,14 +250,11 @@ async fn clear_cascades_auto_terminate_for_ephemeral_fork() {
         .unwrap();
     db::create_message(
         &pool,
-        &MessageSender::Agent(asker.id.clone()),
-        &fork.id,
-        MessageType::CallbackRequest,
-        saturn::db::Urgency::Normal,
-        None,
-        "answer",
-        Some(&cb.id),
-        None,
+        db::NewMessage {
+            msg_type: MessageType::CallbackRequest,
+            callback_id: Some(&cb.id),
+            ..db::NewMessage::new(&MessageSender::Agent(asker.id.clone()), &fork.id, "answer")
+        },
     )
     .await
     .unwrap();

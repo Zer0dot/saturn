@@ -459,14 +459,10 @@ async fn persistent_priority_fire_interrupts_and_overtakes_normal_but_normal_doe
         let watcher_id = seed_due_watcher(&pool, &target.id, &cfg).await;
         let ordinary = db::create_message(
             &pool,
-            &MessageSender::System,
-            &target.id,
-            MessageType::System,
-            db::Urgency::Normal,
-            None,
-            "older ordinary message",
-            None,
-            None,
+            db::NewMessage {
+                msg_type: MessageType::System,
+                ..db::NewMessage::new(&MessageSender::System, &target.id, "older ordinary message")
+            },
         )
         .await
         .unwrap();

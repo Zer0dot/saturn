@@ -167,14 +167,7 @@ async fn run_turn(ctx: &saturn::executor::ExecutorContext, agent: &db::Agent) {
 async fn user_message(pool: &sqlx::SqlitePool, to: &str, text: &str) {
     db::create_message(
         pool,
-        &db::MessageSender::User("user-1".into()),
-        to,
-        db::MessageType::Standard,
-        db::Urgency::Normal,
-        None,
-        text,
-        None,
-        None,
+        db::NewMessage::new(&db::MessageSender::User("user-1".into()), to, text),
     )
     .await
     .unwrap();
@@ -1346,14 +1339,11 @@ async fn typed_approval_is_quiet_until_requested_and_only_retries_once() {
         .unwrap());
         db::create_message(
             &state.pool,
-            &db::MessageSender::User(viewer.id.clone()),
-            &agent.id,
-            db::MessageType::Standard,
-            db::Urgency::Normal,
-            None,
-            "Create a fictional fixture",
-            None,
-            None,
+            db::NewMessage::new(
+                &db::MessageSender::User(viewer.id.clone()),
+                &agent.id,
+                "Create a fictional fixture",
+            ),
         )
         .await
         .unwrap();

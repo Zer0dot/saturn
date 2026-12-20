@@ -54,14 +54,11 @@ pub(super) async fn enqueue(
     };
     let message = db::create_message(
         &mut *conn,
-        &db::MessageSender::System,
-        target,
-        db::MessageType::System,
-        priority,
-        None,
-        &payload,
-        None,
-        None,
+        db::NewMessage {
+            msg_type: db::MessageType::System,
+            urgency: priority,
+            ..db::NewMessage::new(&db::MessageSender::System, target, &payload)
+        },
     )
     .await
     .map_err(|_| UNAVAILABLE)?;

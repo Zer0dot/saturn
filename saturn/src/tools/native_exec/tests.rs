@@ -52,7 +52,7 @@ impl Native {
             .await
             .unwrap();
         db::run_migrations(&pool).await.unwrap();
-        let agent = db::create_agent(&pool, "native", None, None, None, None, None, None, false)
+        let agent = db::create_agent(&pool, db::NewAgent::new("native"))
             .await
             .unwrap();
         let root = tempfile::tempdir().unwrap();

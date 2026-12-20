@@ -1,6 +1,6 @@
 use crate::common::{create_test_agent, create_test_message, test_pool};
 use genai::chat::ChatMessage;
-use saturn::db::{self, MessageSender, MessageType, Urgency};
+use saturn::db::{self, MessageSender};
 use saturn::executor::ExecutorContext;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -137,14 +137,10 @@ async fn attach(
 ) {
     db::create_message(
         &context.pool,
-        &sender,
-        &agent.id,
-        MessageType::Standard,
-        Urgency::Normal,
-        None,
-        payload,
-        None,
-        Some(&[path.to_str().unwrap().into()]),
+        db::NewMessage {
+            attachments: Some(&[path.to_str().unwrap().into()]),
+            ..db::NewMessage::new(&sender, &agent.id, payload)
+        },
     )
     .await
     .unwrap();
@@ -463,17 +459,17 @@ async fn legacy_text_replay_and_compaction_requests_remain_bounded() {
     std::fs::write(&old_html, "<html>PRIVATE_LEGACY_HTML_BODY</html>").unwrap();
     let queued = db::create_message(
         &context.pool,
-        &MessageSender::User("user1".into()),
-        &agent.id,
-        MessageType::Standard,
-        Urgency::Normal,
-        None,
-        "legacy attachment",
-        None,
-        Some(&[
-            file.to_str().unwrap().into(),
-            old_html.to_str().unwrap().into(),
-        ]),
+        db::NewMessage {
+            attachments: Some(&[
+                file.to_str().unwrap().into(),
+                old_html.to_str().unwrap().into(),
+            ]),
+            ..db::NewMessage::new(
+                &MessageSender::User("user1".into()),
+                &agent.id,
+                "legacy attachment",
+            )
+        },
     )
     .await
     .unwrap();
@@ -632,14 +628,11 @@ async fn aggregate_text_bound_preserves_originals_before_provider_serialization(
     for _ in 0..30 {
         db::create_message(
             &context.pool,
-            &MessageSender::User("user1".into()),
-            &agent.id,
-            MessageType::Standard,
-            Urgency::Normal,
-            None,
-            &"A".repeat(40_000),
-            None,
-            None,
+            db::NewMessage::new(
+                &MessageSender::User("user1".into()),
+                &agent.id,
+                &"A".repeat(40_000),
+            ),
         )
         .await
         .unwrap();
@@ -715,14 +708,10 @@ async fn copied_and_promoted_legacy_attachments_keep_provenance_after_source_com
     std::fs::write(&file, original).unwrap();
     let queued = db::create_message(
         &context.pool,
-        &MessageSender::User("u".into()),
-        &source.id,
-        MessageType::Standard,
-        Urgency::Normal,
-        None,
-        "legacy",
-        None,
-        Some(&[file.to_str().unwrap().into()]),
+        db::NewMessage {
+            attachments: Some(&[file.to_str().unwrap().into()]),
+            ..db::NewMessage::new(&MessageSender::User("u".into()), &source.id, "legacy")
+        },
     )
     .await
     .unwrap();

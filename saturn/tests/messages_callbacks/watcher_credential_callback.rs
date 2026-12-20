@@ -48,15 +48,13 @@ async fn watcher_credential_callback_persists_source_credential_id() {
     // first backtick pair (what `extract_mcp_env_var_name` parses).
     let cb = db::create_callback(
         &pool,
-        &db::MessageSender::Agent(agent.id.clone()),
-        None,
-        300,
-        Some(&user_id),
-        Some("Provide the value for `TELEGRAM_BOT_TOKEN`"),
-        None,
-        None,
-        Some("watcher_credential"),
-        Some(&watcher.id),
+        db::NewCallback {
+            target_user: Some(&user_id),
+            question: Some("Provide the value for `TELEGRAM_BOT_TOKEN`"),
+            purpose: Some("watcher_credential"),
+            purpose_ref: Some(&watcher.id),
+            ..db::NewCallback::new(&db::MessageSender::Agent(agent.id.clone()), None, 300)
+        },
     )
     .await
     .unwrap();

@@ -424,33 +424,13 @@ mod tests {
             .await
             .expect("in-memory database");
         db::run_migrations(&pool).await.expect("migrations");
-        let recipient = db::create_agent(
-            &pool,
-            "recipient",
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            false,
-        )
-        .await
-        .expect("recipient");
+        let recipient = db::create_agent(&pool, db::NewAgent::new("recipient"))
+            .await
+            .expect("recipient");
 
-        let duplicate = db::create_agent(
-            &pool,
-            "recipient",
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            false,
-        )
-        .await
-        .expect_err("active persistent titles must remain unique");
+        let duplicate = db::create_agent(&pool, db::NewAgent::new("recipient"))
+            .await
+            .expect_err("active persistent titles must remain unique");
         assert!(
             format!("{duplicate}").to_lowercase().contains("unique")
                 || format!("{duplicate}").to_lowercase().contains("constraint"),

@@ -328,7 +328,7 @@ mod tests {
     }
 
     async fn agent(pool: &sqlx::SqlitePool) -> String {
-        db::create_agent(pool, "Scribe", None, None, None, None, None, None, false)
+        db::create_agent(pool, db::NewAgent::new("Scribe"))
             .await
             .unwrap()
             .id

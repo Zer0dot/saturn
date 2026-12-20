@@ -403,14 +403,10 @@ async fn unchanged_per_agent_prompt_notifies_nobody() {
     let (app, pool, cookie) = crate::common::test_app_authed().await;
     let target = db::create_agent(
         &pool,
-        "target",
-        None,
-        None,
-        None,
-        Some("Speak in haiku."),
-        None,
-        None,
-        false,
+        db::NewAgent {
+            system_prompt: Some("Speak in haiku."),
+            ..db::NewAgent::new("target")
+        },
     )
     .await
     .unwrap();

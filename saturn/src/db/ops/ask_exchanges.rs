@@ -2,7 +2,7 @@
 //! callback, inbox message and deduplication key become visible in one commit.
 use super::{agents, callbacks, history, messages, new_id, now};
 use crate::db::{
-    Agent, Callback, CallbackRow, CallbackStatus, Message, MessageSender, MessageType, Urgency,
+    Agent, Callback, CallbackRow, CallbackStatus, Message, MessageSender, MessageType,
 };
 use genai::chat::{ChatMessage, ChatRole};
 use sqlx::{SqliteConnection, SqlitePool};
@@ -358,15 +358,11 @@ async fn insert_round_on(
     }
     let callback = callbacks::create_callback(
         &mut *conn,
-        asker,
-        Some(&fork.id),
-        expected_wait,
-        None,
-        Some(question),
-        (!options.is_empty()).then_some(options),
-        None,
-        None,
-        None,
+        callbacks::NewCallback {
+            question: Some(question),
+            options: (!options.is_empty()).then_some(options),
+            ..callbacks::NewCallback::new(asker, Some(&fork.id), expected_wait)
+        },
     )
     .await?;
     sqlx::query("UPDATE agents SET spawn_callback_id = ? WHERE id = ?")
@@ -407,14 +403,12 @@ async fn insert_round_on(
         .await?;
     let message = messages::create_message(
         &mut *conn,
-        asker,
-        &fork.id,
-        MessageType::CallbackRequest,
-        Urgency::Normal,
-        config.workstream.as_deref(),
-        question,
-        Some(&callback.id),
-        None,
+        messages::NewMessage {
+            msg_type: MessageType::CallbackRequest,
+            workstream: config.workstream.as_deref(),
+            callback_id: Some(&callback.id),
+            ..messages::NewMessage::new(asker, &fork.id, question)
+        },
     )
     .await?;
     Ok(CreatedAskRound {

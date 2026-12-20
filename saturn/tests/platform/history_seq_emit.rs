@@ -76,14 +76,14 @@ async fn source_message_type_matches_rest_and_sse_for_standard_and_callback_rows
     for kind in [db::MessageType::Standard, db::MessageType::CallbackResponse] {
         let message = db::create_message(
             &pool,
-            &db::MessageSender::User("u".into()),
-            &agent.id,
-            kind.clone(),
-            db::Urgency::Normal,
-            None,
-            "same human text",
-            None,
-            None,
+            db::NewMessage {
+                msg_type: kind.clone(),
+                ..db::NewMessage::new(
+                    &db::MessageSender::User("u".into()),
+                    &agent.id,
+                    "same human text",
+                )
+            },
         )
         .await
         .unwrap();

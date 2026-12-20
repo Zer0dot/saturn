@@ -134,17 +134,17 @@ pub(super) async fn create_agent_handler(
         }
     }
 
-    let agent = match db::create_agent_with_model_tier(
+    let agent = match db::create_agent(
         &state.pool,
-        &body.title,
-        body.role.as_deref(),
-        None,
-        idle_timeout_secs,
-        body.system_prompt.as_deref(),
-        body.model.as_deref(),
-        body.model_tier.as_deref(),
-        body.reasoning_effort.as_deref(),
-        false,
+        db::NewAgent {
+            role: body.role.as_deref(),
+            idle_timeout_secs,
+            system_prompt: body.system_prompt.as_deref(),
+            model: body.model.as_deref(),
+            model_tier: body.model_tier.as_deref(),
+            reasoning_effort: body.reasoning_effort.as_deref(),
+            ..db::NewAgent::new(&body.title)
+        },
     )
     .await
     {

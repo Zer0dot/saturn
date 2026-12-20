@@ -31,15 +31,10 @@ async fn seed_fork(
     .unwrap();
     let callback = db::create_callback(
         pool,
-        asker,
-        Some(&fork.id),
-        60,
-        None,
-        Some("where are the tapes?"),
-        None,
-        None,
-        None,
-        None,
+        db::NewCallback {
+            question: Some("where are the tapes?"),
+            ..db::NewCallback::new(asker, Some(&fork.id), 60)
+        },
     )
     .await
     .unwrap();
@@ -244,15 +239,10 @@ mod settle {
         let (_s, fork, cb) = seed_fork(&pool, &MessageSender::System).await;
         db::create_callback(
             &pool,
-            &MessageSender::Agent(fork.id.clone()),
-            Some(&helper.id),
-            60,
-            None,
-            Some("help me"),
-            None,
-            None,
-            None,
-            None,
+            db::NewCallback {
+                question: Some("help me"),
+                ..db::NewCallback::new(&MessageSender::Agent(fork.id.clone()), Some(&helper.id), 60)
+            },
         )
         .await
         .unwrap();
@@ -280,15 +270,10 @@ mod settle {
         let (_s, fork, cb) = seed_fork(&pool, &MessageSender::System).await;
         let delegated = db::create_callback(
             &pool,
-            &MessageSender::Agent(fork.id.clone()),
-            Some(&helper.id),
-            60,
-            None,
-            Some("help me"),
-            None,
-            None,
-            None,
-            None,
+            db::NewCallback {
+                question: Some("help me"),
+                ..db::NewCallback::new(&MessageSender::Agent(fork.id.clone()), Some(&helper.id), 60)
+            },
         )
         .await
         .unwrap();
@@ -296,14 +281,15 @@ mod settle {
         db::fulfill_callback(&pool, &delegated.id).await.unwrap();
         db::create_message(
             &pool,
-            &MessageSender::Agent(helper.id.clone()),
-            &fork.id,
-            MessageType::CallbackResponse,
-            db::Urgency::Normal,
-            None,
-            "the tapes are in the basement",
-            Some(&delegated.id),
-            None,
+            db::NewMessage {
+                msg_type: MessageType::CallbackResponse,
+                callback_id: Some(&delegated.id),
+                ..db::NewMessage::new(
+                    &MessageSender::Agent(helper.id.clone()),
+                    &fork.id,
+                    "the tapes are in the basement",
+                )
+            },
         )
         .await
         .unwrap();
@@ -329,15 +315,14 @@ mod settle {
         let responder = crate::common::create_test_agent(&pool, "Responder", None).await;
         let cb = db::create_callback(
             &pool,
-            &MessageSender::Agent(asker.id.clone()),
-            Some(&responder.id),
-            60,
-            None,
-            Some("q"),
-            None,
-            None,
-            None,
-            None,
+            db::NewCallback {
+                question: Some("q"),
+                ..db::NewCallback::new(
+                    &MessageSender::Agent(asker.id.clone()),
+                    Some(&responder.id),
+                    60,
+                )
+            },
         )
         .await
         .unwrap();

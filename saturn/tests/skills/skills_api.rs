@@ -730,7 +730,7 @@ async fn user_can_invoke_disable_model_invocation_skill() {
     )
     .await;
 
-    let host = db::create_agent(&pool, "host", None, None, None, None, None, None, false)
+    let host = db::create_agent(&pool, db::NewAgent::new("host"))
         .await
         .unwrap();
 
@@ -779,7 +779,7 @@ async fn user_invocation_defaults_to_contextual_isolated_still_selectable() {
     )
     .await;
 
-    let host = db::create_agent(&pool, "host", None, None, None, None, None, None, false)
+    let host = db::create_agent(&pool, db::NewAgent::new("host"))
         .await
         .unwrap();
     // Give the host two settled turns of history.
@@ -863,7 +863,7 @@ async fn user_invocation_rejects_user_invocable_false() {
     )
     .await;
 
-    let host = db::create_agent(&pool, "host", None, None, None, None, None, None, false)
+    let host = db::create_agent(&pool, db::NewAgent::new("host"))
         .await
         .unwrap();
 
@@ -894,7 +894,7 @@ async fn user_invocation_rejects_inline_mode() {
         }),
     )
     .await;
-    let host = db::create_agent(&pool, "host", None, None, None, None, None, None, false)
+    let host = db::create_agent(&pool, db::NewAgent::new("host"))
         .await
         .unwrap();
 
@@ -935,7 +935,7 @@ async fn user_invocation_rejects_zero_match_inputs() {
         }),
     )
     .await;
-    let host = db::create_agent(&pool, "host", None, None, None, None, None, None, false)
+    let host = db::create_agent(&pool, db::NewAgent::new("host"))
         .await
         .unwrap();
 
@@ -1070,7 +1070,7 @@ async fn user_invocation_input_gate_follows_disk_not_db_row() {
     );
     db::upsert_skill(&pool, &row).await.unwrap();
 
-    let host = db::create_agent(&pool, "host", None, None, None, None, None, None, false)
+    let host = db::create_agent(&pool, db::NewAgent::new("host"))
         .await
         .unwrap();
     let resp = app
@@ -1102,7 +1102,7 @@ async fn user_invocation_argless_skill_ignores_inputs() {
         serde_json::json!({"name":"tidy","description":"d","body":"Just tidy up."}),
     )
     .await;
-    let host = db::create_agent(&pool, "host", None, None, None, None, None, None, false)
+    let host = db::create_agent(&pool, db::NewAgent::new("host"))
         .await
         .unwrap();
 
@@ -1123,7 +1123,7 @@ async fn user_invocation_unknown_skill_404() {
     let tmp = TempDir::new().unwrap();
     let (app, pool) = test_app_with_config(config_with_skills_dir(tmp.path())).await;
     let cookie = make_test_cookie(&app, "u").await.unwrap();
-    let host = db::create_agent(&pool, "host", None, None, None, None, None, None, false)
+    let host = db::create_agent(&pool, db::NewAgent::new("host"))
         .await
         .unwrap();
 

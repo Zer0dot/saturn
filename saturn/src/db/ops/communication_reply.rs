@@ -1,4 +1,4 @@
-use super::{create_message, now};
+use super::{create_message, now, NewMessage};
 use crate::db::{Message, MessageSender, MessageType, SqlitePool, Urgency};
 use sqlx::Sqlite;
 
@@ -127,14 +127,11 @@ pub(crate) async fn enqueue_communication_reply_message(
     }
     let message = create_message(
         &mut *tx,
-        &MessageSender::System,
-        to_agent,
-        MessageType::System,
-        urgency,
-        None,
-        payload,
-        None,
-        None,
+        NewMessage {
+            msg_type: MessageType::System,
+            urgency,
+            ..NewMessage::new(&MessageSender::System, to_agent, payload)
+        },
     )
     .await?;
     sqlx::query(
@@ -181,14 +178,11 @@ pub(crate) async fn enqueue_chat_message(
     }
     let message = create_message(
         &mut *tx,
-        &MessageSender::System,
-        target,
-        MessageType::System,
-        urgency,
-        None,
-        payload,
-        None,
-        None,
+        NewMessage {
+            msg_type: MessageType::System,
+            urgency,
+            ..NewMessage::new(&MessageSender::System, target, payload)
+        },
     )
     .await?;
     tx.commit().await?;

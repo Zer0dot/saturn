@@ -129,21 +129,18 @@ async fn stopping_a_conversation_retires_its_grants_without_widening_permission(
 
 #[tokio::test]
 async fn stop_reaps_idle_delegated_fork_without_waking_its_asker() {
-    use saturn::db::{self, AgentStatus, MessageSender, MessageType, Urgency};
+    use saturn::db::{self, AgentStatus, MessageSender};
     let (app, pool) = test_app().await;
     let cookie = make_test_cookie(&app, "operator").await.unwrap();
     let root = create_test_agent(&pool, "root", None).await.id;
     let target = create_test_agent(&pool, "target", None).await;
     let input = db::create_message(
         &pool,
-        &MessageSender::User("operator".into()),
-        &root,
-        MessageType::Standard,
-        Urgency::Normal,
-        None,
-        "investigate",
-        None,
-        None,
+        db::NewMessage::new(
+            &MessageSender::User("operator".into()),
+            &root,
+            "investigate",
+        ),
     )
     .await
     .unwrap();

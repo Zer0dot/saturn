@@ -164,15 +164,17 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
 
     let callback = match db::create_callback(
         ctx.pool,
-        &crate::db::MessageSender::Agent(ctx.agent_id.to_string()),
-        None,
-        3600,
-        None,
-        Some(&question),
-        Some(&options),
-        None,
-        Some(PURPOSE),
-        Some(&purpose_ref),
+        db::NewCallback {
+            question: Some(&question),
+            options: Some(&options),
+            purpose: Some(PURPOSE),
+            purpose_ref: Some(&purpose_ref),
+            ..db::NewCallback::new(
+                &crate::db::MessageSender::Agent(ctx.agent_id.to_string()),
+                None,
+                3600,
+            )
+        },
     )
     .await
     {

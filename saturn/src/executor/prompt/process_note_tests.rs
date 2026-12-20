@@ -72,14 +72,7 @@ async fn turn(
 ) -> (Vec<ChatMessage>, String) {
     let message = db::create_message(
         &executor.pool,
-        &MessageSender::User("u1".into()),
-        &agent.id,
-        db::MessageType::Standard,
-        db::Urgency::Normal,
-        None,
-        payload,
-        None,
-        None,
+        db::NewMessage::new(&MessageSender::User("u1".into()), &agent.id, payload),
     )
     .await
     .unwrap();
@@ -126,7 +119,7 @@ async fn note_is_a_runtime_row_written_on_change_and_keeps_the_prefix_stable() {
         .await
         .unwrap();
     db::run_migrations(&pool).await.unwrap();
-    let agent = db::create_agent(&pool, "Bg", None, None, None, None, None, None, false)
+    let agent = db::create_agent(&pool, db::NewAgent::new("Bg"))
         .await
         .unwrap();
     let executor = executor(pool.clone());
@@ -204,7 +197,7 @@ async fn a_fork_neither_inherits_the_parents_note_nor_notes_an_exit() {
         .await
         .unwrap();
     db::run_migrations(&pool).await.unwrap();
-    let parent = db::create_agent(&pool, "Parent", None, None, None, None, None, None, false)
+    let parent = db::create_agent(&pool, db::NewAgent::new("Parent"))
         .await
         .unwrap();
     db::append_history_message(&pool, &parent.id, &ChatMessage::user("hi"), None, None)

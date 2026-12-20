@@ -130,19 +130,9 @@ async fn vacuum_snapshot_preserves_history_seqs() {
     let db = tmp.path().join("saturn.db");
     let pool = seed_runtime_db(db.to_str().unwrap()).await;
 
-    let agent = crate::db::create_agent(
-        &pool,
-        "SeqHolder",
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        false,
-    )
-    .await
-    .unwrap();
+    let agent = crate::db::create_agent(&pool, crate::db::NewAgent::new("SeqHolder"))
+        .await
+        .unwrap();
     let msg = genai::chat::ChatMessage::user("m");
     let mut seqs = Vec::new();
     for _ in 0..3 {
