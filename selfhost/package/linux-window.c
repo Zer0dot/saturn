@@ -1,3 +1,5 @@
+#include "health.h"
+#include <time.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -5,6 +7,7 @@
 #include <webkit2/webkit2.h>
 
 static GtkApplication *app;
+static char *profile;
 static char bootstrap[1100];
 static char root[32];
 static gboolean ready;
@@ -224,6 +227,192 @@ static gboolean canvas_page(const char *uri) {
     return n >= 1 && n <= 64 && (!*suffix || *suffix == '?' || *suffix == '#');
 }
 
+// The WebView can be unresponsive. Keep recovery controls and the watchdog
+// on GTK's main loop, and never synchronously consult the page to copy.
+typedef struct {
+    WebKitWebView *view;
+    GtkWindow *window;
+    GtkWidget *banner;
+    GtkButton *copy;
+    Health *health;
+    guint timer;
+    uint64_t epoch;
+    gboolean navigating;
+    gboolean dead;
+} Monitor;
+
+static double seconds(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_BOOTTIME, &now); // Include suspend so we can discard gaps.
+    return now.tv_sec + now.tv_nsec * 1e-9;
+}
+
+static Monitor *monitor_for(gpointer view) {
+    return g_object_get_data(G_OBJECT(view), "monitor");
+}
+
+static gboolean current(Monitor *m) {
+    return m && m->epoch && !m->navigating && canvas_page(webkit_web_view_get_uri(m->view));
+}
+
+// WebKit can blank the active URI just after web-process-terminated.
+static gboolean recovery_available(Monitor *m) {
+    return m && !m->navigating && (m->dead || current(m)) && health_warning(m->health);
+}
+
+static void refresh_banner(Monitor *m) {
+    gboolean show = recovery_available(m);
+    if (show != gtk_widget_get_visible(m->banner)) {
+        gtk_button_set_label(m->copy, "Copy diagnostics");
+        gtk_widget_set_visible(m->banner, show);
+        if (!show)
+            gtk_widget_grab_focus(GTK_WIDGET(m->view));
+        gtk_window_set_title(m->window, show ? "Saturn – Recovery" : "Saturn");
+    }
+}
+
+static void copy_diagnostics(Monitor *m) {
+    g_autofree char *text = health_copy(m->health);
+    if (text)
+        gtk_clipboard_set_text(gtk_clipboard_get(GDK_SELECTION_CLIPBOARD), text, -1);
+    gtk_button_set_label(m->copy, text ? "Copied" : "Unavailable");
+}
+
+static const char *health_string(JSCValue *value, char text[257]) {
+    if (!value || !jsc_value_is_string(value))
+        return NULL;
+    // Only the isolated script can post. Check again, including embedded NULs.
+    g_autoptr(GBytes) bytes = jsc_value_to_string_as_bytes(value);
+    gsize n;
+    const char *data = g_bytes_get_data(bytes, &n);
+    if (!n || n > 256 || memchr(data, 0, n))
+        return NULL;
+    memcpy(text, data, n);
+    text[n] = 0;
+    return g_str_is_ascii(text) ? text : NULL;
+}
+
+static void receive_health(WebKitUserContentManager *manager, WebKitJavascriptResult *result,
+                           WebKitWebView *view) {
+    (void)manager;
+    Monitor *m = monitor_for(view);
+    if (!current(m))
+        return;
+    char text[257];
+    if (health_string(webkit_javascript_result_get_js_value(result), text) &&
+        health_message(m->health, seconds(), text))
+        copy_diagnostics(m);
+    refresh_banner(m);
+}
+
+static void ping_done(GObject *view, GAsyncResult *result, gpointer data) {
+    g_autofree uint64_t *epoch = data;
+    g_autoptr(JSCValue) value = webkit_web_view_evaluate_javascript_finish(WEBKIT_WEB_VIEW(view), result, NULL);
+    Monitor *m = monitor_for(view);
+    if (!m || m->epoch != *epoch)
+        return;
+    char text[257];
+    health_reply(m->health, *epoch, seconds(), current(m) ? health_string(value, text) : NULL);
+    refresh_banner(m);
+}
+
+static gboolean tick(gpointer data) {
+    Monitor *m = data;
+    GdkWindow *window = gtk_widget_get_window(GTK_WIDGET(m->window));
+    gboolean active = current(m) && window && gtk_widget_get_mapped(GTK_WIDGET(m->view)) &&
+        gtk_window_has_toplevel_focus(m->window) && !gtk_grab_get_current() &&
+        !(gdk_window_get_state(window) & (GDK_WINDOW_STATE_ICONIFIED | GDK_WINDOW_STATE_WITHDRAWN));
+    const char *script = health_tick(m->health, seconds(), active);
+    if (script) {
+        uint64_t *epoch = g_new(uint64_t, 1);
+        *epoch = m->epoch;
+        webkit_web_view_evaluate_javascript(m->view, script, -1, "SaturnHealth", NULL, NULL, ping_done, epoch);
+    }
+    refresh_banner(m);
+    return G_SOURCE_CONTINUE;
+}
+
+static void terminated(WebKitWebView *view, WebKitWebProcessTerminationReason reason, gpointer data) {
+    (void)reason;
+    (void)data;
+    Monitor *m = monitor_for(view);
+    if (m && m->epoch && !m->navigating) {
+        m->dead = TRUE;
+        health_terminated(m->health, seconds());
+        refresh_banner(m);
+    }
+}
+
+static void confirm_reload(Monitor *m) {
+    GtkWidget *dialog = gtk_message_dialog_new(m->window, GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT,
+        GTK_MESSAGE_WARNING, GTK_BUTTONS_NONE, "Reload Saturn? Unsaved drafts may be lost.");
+    gtk_window_set_title(GTK_WINDOW(dialog), "Reload Saturn?");
+    gtk_dialog_add_buttons(GTK_DIALOG(dialog), "Cancel", GTK_RESPONSE_CANCEL, "Reload", GTK_RESPONSE_ACCEPT, NULL);
+    gtk_dialog_set_default_response(GTK_DIALOG(dialog), GTK_RESPONSE_CANCEL);
+    g_autoptr(WebKitWebView) view = g_object_ref(m->view);
+    uint64_t epoch = m->epoch;
+    int response = gtk_dialog_run(GTK_DIALOG(dialog));
+    gtk_widget_destroy(dialog);
+    m = monitor_for(view);
+    if (response == GTK_RESPONSE_ACCEPT && m && m->epoch == epoch)
+        webkit_web_view_reload(view);
+}
+
+static void stop_monitor(GtkWidget *view, gpointer data) {
+    Monitor *m = data;
+    g_source_remove(m->timer);
+    g_signal_handlers_disconnect_by_data(m->window, m);
+    g_object_set_data(G_OBJECT(m->window), "view", NULL);
+    g_object_set_data(G_OBJECT(view), "monitor", NULL);
+    health_free(m->health);
+    g_free(m);
+}
+
+static void monitor_view(GtkWidget *view, GtkWidget *window) {
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_container_add(GTK_CONTAINER(window), box);
+    g_object_set_data(G_OBJECT(window), "view", view);
+    Monitor *m = g_new0(Monitor, 1);
+    m->health = health_new(profile);
+    m->window = GTK_WINDOW(window);
+    m->view = WEBKIT_WEB_VIEW(view);
+    m->banner = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    GtkWidget *copy = gtk_button_new_with_label("Copy diagnostics");
+    m->copy = GTK_BUTTON(copy);
+    gtk_widget_set_size_request(copy, 160, -1);
+    gtk_widget_set_focus_on_click(copy, FALSE);
+    GtkWidget *reload = gtk_button_new_with_label("Reload…");
+    gtk_container_add(GTK_CONTAINER(m->banner), copy);
+    gtk_container_add(GTK_CONTAINER(m->banner), reload);
+    gtk_container_add(GTK_CONTAINER(m->banner), gtk_label_new("Saturn may have stopped responding."));
+    gtk_widget_show_all(m->banner);
+    gtk_widget_hide(m->banner);
+    gtk_widget_set_no_show_all(m->banner, TRUE);
+    gtk_box_pack_start(GTK_BOX(box), m->banner, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(box), view, TRUE, TRUE, 0);
+    g_object_set_data(G_OBJECT(view), "monitor", m);
+    g_signal_connect_swapped(copy, "clicked", G_CALLBACK(copy_diagnostics), m);
+    g_signal_connect_swapped(reload, "clicked", G_CALLBACK(confirm_reload), m);
+    g_signal_connect_swapped(window, "notify::has-toplevel-focus", G_CALLBACK(tick), m);
+    g_signal_connect_swapped(window, "grab-notify", G_CALLBACK(tick), m);
+    g_signal_connect_swapped(window, "map", G_CALLBACK(tick), m);
+    g_signal_connect_swapped(window, "unmap", G_CALLBACK(tick), m);
+    g_signal_connect(view, "web-process-terminated", G_CALLBACK(terminated), NULL);
+    g_signal_connect(view, "destroy", G_CALLBACK(stop_monitor), m);
+    m->timer = g_timeout_add_seconds(1, tick, m);
+    WebKitUserContentManager *manager = webkit_web_view_get_user_content_manager(m->view);
+    g_autofree char *origin = g_strndup(root, strlen(root) - 1);
+    g_autofree char *source = health_script(origin);
+    if (!source || !m->health)
+        return;
+    g_signal_connect_object(manager, "script-message-received::saturnHealth", G_CALLBACK(receive_health), view, 0);
+    webkit_user_content_manager_register_script_message_handler_in_world(manager, "saturnHealth", "SaturnHealth");
+    WebKitUserScript *script = webkit_user_script_new_for_world(source, WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
+        WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, "SaturnHealth", NULL, NULL);
+    webkit_user_content_manager_add_script(manager, script);
+    webkit_user_script_unref(script);
+}
+
 static void keymap_changed(WebKitUserContentManager *manager, WebKitJavascriptResult *result,
                            WebKitWebView *view) {
     (void)manager;
@@ -418,7 +607,7 @@ static void adjust_zoom(int direction) {
         return;
     zoom = next;
     for (GList *w = gtk_application_get_windows(app); w; w = w->next) {
-        GtkWidget *child = gtk_bin_get_child(GTK_BIN(w->data));
+        GtkWidget *child = g_object_get_data(G_OBJECT(w->data), "view");
         if (WEBKIT_IS_WEB_VIEW(child) && canvas_page(webkit_web_view_get_uri(WEBKIT_WEB_VIEW(child))))
             webkit_web_view_set_zoom_level(WEBKIT_WEB_VIEW(child), zoom / 100.0);
     }
@@ -505,6 +694,18 @@ static gboolean key_press(GtkWindow *window, GdkEventKey *key, WebKitWebView *vi
 }
 
 static void loaded(WebKitWebView *view, WebKitLoadEvent event, GtkWidget *window) {
+    Monitor *m = monitor_for(view);
+    if (!m)
+        return;
+    if (event == WEBKIT_LOAD_STARTED)
+        m->navigating = TRUE;
+    if (event == WEBKIT_LOAD_COMMITTED || event == WEBKIT_LOAD_FINISHED)
+        m->navigating = FALSE;
+    if (event == WEBKIT_LOAD_COMMITTED) {
+        m->dead = FALSE;
+        m->epoch = health_commit(m->health, canvas_page(webkit_web_view_get_uri(view)));
+    }
+    tick(m);
     // Popups that redirect to a browser or download never need a window.
     if (event == WEBKIT_LOAD_COMMITTED) {
         g_object_set_data(G_OBJECT(view), "paste-key", NULL);
@@ -545,7 +746,7 @@ static GtkWidget *create_view(WebKitWebView *parent, WebKitNavigationAction *act
             webkit_web_view_get_settings(WEBKIT_WEB_VIEW(view)), "SaturnDesktop", "1");
     gtk_window_set_title(GTK_WINDOW(window), "Saturn");
     gtk_window_set_default_size(GTK_WINDOW(window), 1280, 820);
-    gtk_container_add(GTK_CONTAINER(window), view);
+    monitor_view(view, window);
     watch_canvas(WEBKIT_WEB_VIEW(view));
     g_signal_connect(window, "key-press-event", G_CALLBACK(key_press), view);
     g_signal_connect(view, "decide-policy", G_CALLBACK(decide), NULL);
@@ -574,7 +775,7 @@ static void activate(GtkApplication *application, gpointer data) {
         return;
     }
     // HTTP cookies are not port-scoped; give each Saturn instance its own jar.
-    g_autofree char *profile = g_build_filename(g_get_user_data_dir(), "saturn", port, NULL);
+    profile = g_build_filename(g_get_user_data_dir(), "saturn", port, NULL);
     if (g_mkdir_with_parents(profile, 0700) != 0 || chmod(profile, 0700) != 0)
         return;
     zoom_path = g_build_filename(profile, "zoom", NULL);
@@ -617,6 +818,7 @@ int main(int argc, char **argv) {
     // A remote GApplication forwards activation without invoking activate here.
     if (!status && !primary)
         acknowledge();
+    g_free(profile);
     g_free(zoom_path);
     g_object_unref(app);
     return ready ? status : 1;

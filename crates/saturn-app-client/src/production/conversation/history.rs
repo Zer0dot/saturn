@@ -132,6 +132,7 @@ struct CanonicalInputs {
 
 impl CanonicalInputs {
     fn project(&self) -> Canonical {
+        crate::render_health::desktop::history(self.rows.len());
         project_history(
             &self.rows,
             &self.identity.0,
@@ -282,6 +283,7 @@ impl History {
             )
         };
         let limit = self.batch.peek().params.history_batch_size.clamp(10, 50);
+        crate::render_health::desktop::page();
         self.view.write().older_failed = false;
         self.view.write().older = true;
         spawn(async move {

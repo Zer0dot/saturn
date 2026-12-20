@@ -563,6 +563,9 @@ fn personal_controls() -> Vec<saturn_app_client::surfaces::settings::ControlDest
         })
         .collect();
     for control in &mut controls {
+        if control.id == "diagnostics" && crate::render_health::desktop::active() {
+            control.keywords = "browser connection rtk estimate copy diagnostics";
+        }
         if control.id == "context" {
             control.keywords = "tokens compaction limits";
         }

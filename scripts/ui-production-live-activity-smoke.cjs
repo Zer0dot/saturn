@@ -10,6 +10,54 @@ const row = (seq, role, content) => ({ seq, role, content, created_at: seq,
 const call = n => ({ ToolCall: { call_id: `call-${n}`, fn_name: 'read_file',
   fn_arguments: { path: 'synthetic.txt' }, task_description: `Inspect synthetic fixture ${n}` } });
 
+// --desktop-health uses serve-ui-production-test.py and substitutes only the native marker.
+async function desktopHealth(page, control) {
+  await page.addInitScript(() => {
+    const observer = new MutationObserver(() => {
+      if (!document.documentElement) return;
+      document.documentElement.setAttribute('data-saturn-desktop', '');
+      observer.disconnect();
+    });
+    observer.observe(document, { childList: true });
+    window.signals = [];
+    document.addEventListener('saturn-health', () => {
+      const { saturnSignal, saturnHealth } = document.documentElement.dataset;
+      window.signals.push([saturnSignal, saturnHealth]);
+    });
+  });
+  const message = seq => row(seq, seq % 2 ? 'assistant' : 'user',
+    `Private fixture ${seq}\n\n${'Paragraph. '.repeat(20)}`);
+  const atlas = Array.from({ length: 400 }, (_, i) => message(i + 1));
+  await control({ reset: true, history: { atlas, juniper: [] } });
+  await page.goto(new URL('?ui-production=1', base).href);
+  await page.locator('.ui-shell-agent-row').filter({ hasText: 'Atlas' }).first().click();
+  await page.locator('[data-entry-id="history-400"]').waitFor({ state: 'attached' });
+  await page.waitForFunction(() => {
+    const host = document.querySelector('.cv-transcript');
+    if (host.querySelector('[data-entry-id="history-1"]')) return true;
+    host.scrollTop = 0;
+    host.querySelector('.cv-history-start button:not(:disabled)')?.click();
+    return false;
+  });
+  const updates = (agent_id, start, length) => Array.from({ length }, (_, i) =>
+    event('history_updated', { agent_id, entry: message(start + i) }));
+  await control({ events: [...updates('juniper', 1, 160), ...updates('atlas', 401, 10)] });
+  await page.locator('[data-entry-id="history-410"]').waitFor({ state: 'attached' });
+  await page.waitForFunction(() => document.documentElement.dataset.saturnHealth?.split(',')[3] === '410');
+  const { signals, sample } = await page.evaluate(() => ({
+    signals: window.signals, sample: document.documentElement.dataset.saturnHealth,
+  }));
+  const format = /^(?:[0-9a-f]{12}|unknown)(?:,[0-9]+){6}$/;
+  assert.match(sample, format);
+  const [, events, projections, , pages, memory] = sample.split(',').map(Number);
+  assert.equal(events, 170);
+  assert.ok(pages >= 7 && projections > 0 && memory > 0);
+  for (const [, snapshot] of signals) assert.match(snapshot, format);
+  assert.deepEqual(new Set(signals.map(([kind]) => kind)), new Set(['page', 'burst']));
+  const unique = new Set(signals.map(([kind, snapshot]) => `${kind}:${snapshot}`));
+  assert.equal(unique.size, signals.length, 'one breadcrumb per kind per sample');
+}
+
 async function scenario(browser, options) {
   const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
   try {
@@ -23,6 +71,12 @@ async function scenario(browser, options) {
       const response = await context.request.post(new URL('/__test/control', base).href, { data: body });
       assert.equal(response.status(), 200);
     };
+    if (options.desktopHealth) {
+      await desktopHealth(page, control);
+      assert.deepEqual(errors, []);
+      console.log('Desktop health: PASS');
+      return;
+    }
     const emit = events => control({ events });
     const rows = Array.from({ length: 36 }, (_, i) => row(i + 1, i % 2 ? 'assistant' : 'user',
       `Reading landmark ${i + 1}\n\n${'A stable paragraph of conversation content. '.repeat(8)}`));
@@ -358,6 +412,10 @@ async function scenario(browser, options) {
 (async () => {
   const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROMIUM_PATH });
   try {
+    if (process.argv.includes('--desktop-health')) {
+      await scenario(browser, { desktopHealth: true });
+      return;
+    }
     for (const options of [
       { name: 'draft-backspace', draft: true },
       { name: 'priority-handoff', separate: true, priorityHandoff: true },

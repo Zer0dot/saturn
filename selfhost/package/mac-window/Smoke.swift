@@ -181,8 +181,60 @@ func exerciseWindows(_ app: Saturn) {
         precondition(output.fileHandleForReading.readDataToEndOfFile() == Data("READY\n".utf8))
         let reactivated = await ready(1, "Redocked")
         precondition(reactivated === first && first.isVisible)
+        await exerciseRecovery(first, view)
+        _ = await ready(1, "Shared")
+        app.webViewWebContentProcessDidTerminate(view)
+        copyDiagnostics(first, expecting: ["web_content_terminated"])
+        WindowHealth.pasteboard.releaseGlobally()
         key("w", .command, in: reactivated)
         precondition(app.windows.isEmpty)
         _ = app.applicationShouldHandleReopen(NSApp, hasVisibleWindows: false)
     }
+}
+
+@MainActor
+private func recoveryButton(_ window: NSWindow, _ title: String) -> NSButton? {
+    let stack = window.titlebarAccessoryViewControllers.last?.view as? NSStackView
+    return stack?.views.compactMap { $0 as? NSButton }.first { $0.title == title }
+}
+
+@MainActor
+private func copyDiagnostics(_ window: NSWindow, expecting markers: [String]) {
+    recoveryButton(window, "Copy diagnostics")!.performClick(nil)
+    let text = WindowHealth.pasteboard.string(forType: .string)!
+    for marker in markers { precondition(text.contains(marker)) }
+    for secret in ["operator", String(repeating: "a", count: 64), "secret-draft", "fixture=local"] {
+        precondition(!text.contains(secret))
+    }
+}
+
+@MainActor
+private func exerciseRecovery(_ window: NSWindow, _ view: WKWebView) async {
+    let isolated = try! await view.evaluateJavaScript("""
+        !window.webkit?.messageHandlers?.saturnHealth && document.documentElement.hasAttribute('data-saturn-desktop')
+        """)
+    precondition(isolated as? Bool == true)
+    var finished = false
+    view.evaluateJavaScript("""
+        (() => {
+            const root = document.documentElement;
+            const button = document.body.appendChild(document.createElement('button'));
+            button.id = 'saturn-copy-live';
+            button.click();
+            root.setAttribute('data-saturn-health', 'abcdef123456,5,7,50,1,128,20');
+            for (const signal of ['panic,secret-draft', 'page', 'panic,42,11,9']) {
+                root.setAttribute('data-saturn-signal', signal);
+                document.dispatchEvent(new Event('saturn-health'));
+            }
+            const deadline = performance.now() + 6000;
+            while (performance.now() < deadline) {}
+        })()
+        """) { _, _ in finished = true }
+    let deadline = Date().addingTimeInterval(10)
+    while recoveryButton(window, "Copy diagnostics") == nil && Date() < deadline { await Task.yield() }
+    precondition(WindowHealth.pasteboard.string(forType: .string) == nil)
+    copyDiagnostics(window, expecting: ["wasm_panic", "source=42:11:9", "last_begin=pagination", "abcdef123456"])
+    precondition(!finished)
+    recoveryButton(window, "Reload…")!.performClick(nil)
+    window.endSheet(window.attachedSheet!, returnCode: .alertSecondButtonReturn)
 }

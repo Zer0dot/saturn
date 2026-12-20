@@ -19,6 +19,8 @@
             background: #0a0d12;
         }
 
+        html:not([data-saturn-desktop]) #saturn-copy-incident { display: none; }
+
         #main {
             display: none;
             visibility: hidden;
@@ -30,10 +32,34 @@
     <div id="main"></div>
     <aside id="saturn-recovery" role="alert" hidden style="position:fixed;z-index:2147483647;top:12px;left:50%;transform:translateX(-50%);padding:12px 16px;border:1px solid #b89d65;border-radius:10px;background:#171a20;color:#fff2dc;font:14px system-ui">
         Saturn stopped responding. Copy unsaved drafts before reloading.
+        <button id="saturn-copy-incident" style="color:#ffda92;text-decoration:underline;cursor:pointer">Copy diagnostics</button>
         <details><summary style="color:#ffda92;cursor:pointer">Reload…</summary>
             <button id="saturn-reload" style="color:#ffda92;text-decoration:underline;cursor:pointer">Discard unsaved changes and reload</button>
         </details>
     </aside>
+    <script>
+        // A trapped WASM instance may no longer be able to run even a reload listener.
+        document.getElementById('saturn-reload').addEventListener('click', event => {
+            if (event.isTrusted) location.reload();
+        });
+        (() => {
+            const root = document.documentElement;
+            let reported = false;
+            function trap(reason) {
+                if (reported || !root.hasAttribute('data-saturn-desktop') ||
+                    !(reason instanceof WebAssembly.RuntimeError)) return;
+                reported = true;
+                const banner = document.getElementById('saturn-recovery');
+                if (banner.hasAttribute('data-fatal')) return;
+                banner.setAttribute('data-fatal', '');
+                banner.hidden = false;
+                root.setAttribute('data-saturn-signal', 'trap');
+                document.dispatchEvent(new Event('saturn-health'));
+            }
+            addEventListener('error', event => trap(event.error));
+            addEventListener('unhandledrejection', event => trap(event.reason));
+        })();
+    </script>
 </body>
 
 </html>

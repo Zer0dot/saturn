@@ -64,6 +64,8 @@ if [[ -z "$BUNDLE" ]]; then
       export CARGO_PROFILE_WASM_DEV_OPT_LEVEL="${CARGO_PROFILE_WASM_DEV_OPT_LEVEL:-1}"
       PROFILE_FLAG=(--debug-symbols false --keep-names)
     fi
+    revision="$(git rev-parse HEAD 2>/dev/null || echo unknown)"
+    export SATURN_WASM_REVISION="${revision:0:12}"
     dx build "${PROFILE_FLAG[@]}" --platform web --no-default-features --features web,ui-production)
   BUNDLE="$TARGET/native-bundle"
   rm -rf "$BUNDLE"
@@ -98,7 +100,8 @@ build_window() {
           --out-link "$DIST/webkit" || return 1
         ln -sf ../webkit/bin/saturn-window "$helper"
       else
-        cc -O2 -Wall selfhost/package/linux-window.c $(pkg-config --cflags --libs webkit2gtk-4.1) \
+        cc -std=gnu11 -pthread -O2 -Wall selfhost/package/linux-window.c selfhost/package/health.c selfhost/package/health_store.c \
+          $(pkg-config --cflags --libs webkit2gtk-4.1) \
           -o "$helper.new" && mv -f "$helper.new" "$helper"
       fi ;;
     *) return 1 ;;

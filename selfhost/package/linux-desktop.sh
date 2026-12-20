@@ -9,7 +9,8 @@ lib=/usr/lib/x86_64-linux-gnu
 mkdir -p "$root/usr/bin" "$root$lib" "$licenses"
 install -m755 "$here/linux-desktop-run" "$appdir/usr/libexec/saturn-window"
 # shellcheck disable=SC2046
-cc -O2 -Wall "$here/linux-window.c" $(pkg-config --cflags --libs webkit2gtk-4.1) \
+cc -std=gnu11 -pthread -O2 -Wall "$here/linux-window.c" "$here/health.c" "$here/health_store.c" \
+    $(pkg-config --cflags --libs webkit2gtk-4.1) \
     -o "$root/usr/bin/saturn-window"
 
 programs=(/usr/bin/{bwrap,xdg-dbus-proxy} "$lib"/webkit2gtk-4.1/WebKit*Process

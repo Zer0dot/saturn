@@ -15,8 +15,13 @@
       packages = forAllSystems desktop (pkgs: {
         saturn-window = pkgs.stdenv.mkDerivation {
           name = "saturn-window";
-          src = ./package/linux-window.c;
-          dontUnpack = true;
+          src = pkgs.lib.fileset.toSource {
+            root = ./package;
+            fileset = pkgs.lib.fileset.unions [
+              ./package/linux-window.c ./package/health.h ./package/health.c
+              ./package/health_store.h ./package/health_store.c
+            ];
+          };
           nativeBuildInputs = [
             pkgs.pkg-config
             (pkgs.wrapGAppsHook3.override { makeWrapper = pkgs.makeWrapper; })
@@ -38,7 +43,8 @@
           '';
           buildInputs = [ pkgs.webkitgtk_4_1 ];
           buildPhase = ''
-            $CC -O2 -Wall -x c "$src" -o saturn-window $(pkg-config --cflags --libs webkit2gtk-4.1)
+            $CC -std=gnu11 -pthread -O2 -Wall linux-window.c health.c health_store.c \
+              -o saturn-window $(pkg-config --cflags --libs webkit2gtk-4.1)
           '';
           installPhase = ''
             install -Dm755 saturn-window "$out/bin/saturn-window"

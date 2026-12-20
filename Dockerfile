@@ -82,11 +82,13 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry \
 # assets across builds; wipe it before building so the image ships exactly one
 # consistent set. The compiled wasm in target/wasm32-* is cached, so the
 # rebundle stays cheap.
+ARG SATURN_WASM_REVISION=unknown
 RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry \
     --mount=type=cache,target=/usr/local/cargo/git,id=cargo-git \
     --mount=type=cache,target=/build/visualizer/target,id=viz-target \
     cd crates/saturn-app-client \
     && rm -rf /build/visualizer/target/dx/saturn-app-client/release/web/public \
+    && export SATURN_WASM_REVISION="$(printf %.12s "$SATURN_WASM_REVISION")" \
     && dx build --release --platform web ${DX_FLAGS} \
     && mkdir -p /app/static/web \
     && cp -R /build/visualizer/target/dx/saturn-app-client/release/web/public /app/static/web/

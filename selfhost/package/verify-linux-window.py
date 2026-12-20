@@ -6,6 +6,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from queue import Queue
 from selectors import DefaultSelector, EVENT_READ
+import signal
 import struct
 import subprocess
 import sys
@@ -36,6 +37,45 @@ class Canvas(BaseHTTPRequestHandler):
         self.send_header('Content-Type', 'text/html')
         self.send_header('Cache-Control', 'no-store')
         self.end_headers()
+        if self.server.diagnostics:
+            self.wfile.write(b'''<!doctype html><style>button {width:200px;height:60px}</style>
+            <button id="saturn-copy-live">Copy</button><script>
+            const html = document.documentElement;
+            const copy = document.querySelector('button');
+            const secret = 'bad-input-canary';
+            function signal(kind) {
+                html.dataset.saturnSignal = kind;
+                document.dispatchEvent(new Event('saturn-health'));
+            }
+            const bootstrap = location.hash === '#operator=' + 'a_1-'.repeat(8);
+            if (bootstrap) {
+                document.cookie = 'fixture=authorized; SameSite=Strict; Path=/';
+                history.replaceState(null, '', '/c/team_1-');
+            }
+            html.dataset.saturnHealth = 'abcdef987654,151,121,501,3,1234,8';
+            addEventListener('load', () => {
+                if (location.hash || !document.cookie.includes('fixture=authorized') ||
+                    window.webkit?.messageHandlers?.saturnHealth || !html.dataset.saturnDesktop)
+                    return fetch('/paint/failed');
+                fetch(bootstrap ? '/paint/ready' : '/paint/reloaded');
+            });
+            addEventListener('keydown', e => {
+                if (e.key === '5') {
+                    copy.click();
+                    signal('panic,1,2,3,' + secret);
+                    signal('panic,' + secret.repeat(50000));
+                    fetch('/paint/synthetic');
+                }
+                if (e.key === '6') {
+                    signal('page');
+                    const until = performance.now() + 60000;
+                    while (performance.now() < until) {}
+                }
+                if (e.key === '7') { fetch('/paint/trap'); signal('trap'); }
+                if (e.key === '8') signal('panic,314159,24,6');
+            });
+            </script>''')
+            return
         self.wfile.write(b'''<style>
             * { margin:0; } a { display:block; width:200px; height:80px; }
             </style>
@@ -169,7 +209,7 @@ def launched(command, url, expected):
                 assert selector.select(20) and ui.stdout.readline() == b'READY\n'
             assert painted.get(timeout=15) == expected
             first, = windows()
-            yield first
+            yield first, ui
             xdo('windowfocus', first, 'key', 'ctrl+w')
             assert ui.wait(timeout=10) == 0
         finally:
@@ -216,7 +256,81 @@ def check_paste(window):
         assert actual == expected, actual
 
 
-def exercise(binary, port):
+def terminate_renderer(pid):
+    # Only the disposable fixture's own WebContent child, even under bwrap.
+    children = Path(f'/proc/{pid}/task').glob('*/children')
+    for child in {int(c) for f in children for c in f.read_text().split()}:
+        try:
+            fd = os.pidfd_open(child)
+            try:
+                proc = Path(f'/proc/{child}')
+                if int((proc / 'stat').read_text().rsplit(')', 1)[1].split()[1]) != pid:
+                    continue
+                if (proc / 'cmdline').read_bytes().split(b'\0')[0].endswith(b'/WebKitWebProcess'):
+                    signal.pidfd_send_signal(fd, signal.SIGKILL)
+                    return True
+                if terminate_renderer(child):
+                    return True
+            finally:
+                os.close(fd)
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+    return False
+
+
+def check_diagnostics(command, url, port):
+    journal = Path(os.environ['XDG_DATA_HOME']) / 'saturn' / str(port) / 'health.bin'
+
+    def clipboard():
+        return subprocess.check_output(['xclip', '-selection', 'clipboard', '-o'], timeout=5)
+
+    def copied(kind, native=False):
+        deadline = monotonic() + 10
+        while kind not in (text := clipboard()):
+            if native:
+                click(50, 15)
+            if monotonic() >= deadline:
+                raise AssertionError(f'Expected {kind}, got {text}')
+        assert b'bad-input-canary' not in text and b'a_1-' not in text
+        assert b'Current window' in text and b'abcdef987654' in text
+        return text
+
+    with launched(command, url, '/paint/ready') as (window, ui):
+        def click(x, y):
+            xdo('windowfocus', window, 'mousemove', '--window', window, str(x), str(y), 'click', '1')
+
+        def recover(kind):
+            assert subprocess.check_output(['xdotool', 'search', '--sync', '--onlyvisible', '--name', 'Recovery'],
+                                           text=True, timeout=40).strip() == window
+            return copied(kind, native=True)
+
+        xdo('windowfocus', window, 'key', '5')
+        assert painted.get(timeout=10) == '/paint/synthetic'
+        assert clipboard() == b'synthetic' and not journal.exists()
+        click(70, 30)
+        copied(b'none available')
+        xdo('key', '6')
+        assert b'last_begin=pagination' in recover(b'heartbeat_missing')
+        assert terminate_renderer(ui.pid)
+        recover(b'web_content_terminated')
+        for key in ('Escape', 'Tab Return'):
+            click(185, 15)
+            dialog = xdo('search', '--sync', '--onlyvisible', '--name', '^Reload Saturn')
+            xdo('windowfocus', dialog, 'key', *key.split())
+            wait_closed(dialog)
+        assert painted.get(timeout=15) == '/paint/reloaded'
+        xdo('windowfocus', window, 'key', '7')
+        assert painted.get(timeout=5) == '/paint/trap'
+        recover(b'wasm_trap')
+        xdo('key', '8')
+        assert b'source=314159:24:6' in recover(b'wasm_panic')
+    raw = journal.read_bytes()
+    assert b'bad-input-canary' not in raw and b'a_1-' not in raw
+
+
+def exercise(binary, server):
+    server.diagnostics = False
+    port = server.server_port
     command = [binary, '--window']
     root = f'http://localhost:{port}#operator='
     url = (root + 'a_1-' * 8 + '\n').encode()
@@ -224,7 +338,7 @@ def exercise(binary, port):
                 'http://localhost:80@invalid.example#operator=' + 'a' * 64]:
         result = subprocess.run(command, input=(bad + '\n').encode(), capture_output=True, timeout=5)
         assert result.returncode != 0 and not result.stdout
-    with launched(command, url, '/paint/authorized') as first:
+    with launched(command, url, '/paint/authorized') as (first, _):
         assert subprocess.check_output(command, input=url, timeout=10) == b'READY\n'
         assert windows() == {first}
         original = width(first)
@@ -298,8 +412,10 @@ def exercise(binary, port):
         check_zoom(first, original, 110)
         check_paste(first)
     os.environ['LIBGL_ALWAYS_SOFTWARE'] = '1'
-    with launched(command, url, '/paint/restored') as restored:
+    with launched(command, url, '/paint/restored') as (restored, _):
         check_zoom(restored, original, 110)
+    server.diagnostics = True
+    check_diagnostics(command, url, port)
 
 
 if __name__ == '__main__':
@@ -307,6 +423,14 @@ if __name__ == '__main__':
         os.environ.update(HOME=home, XDG_CONFIG_HOME=home, XDG_DATA_HOME=home,
                           XDG_CACHE_HOME=home, XDG_RUNTIME_DIR=home, GDK_BACKEND='x11',
                           GSETTINGS_BACKEND='memory', NO_AT_BRIDGE='1')
+        # If the private bus has no working OpenURI portal, GTK may otherwise
+        # start the host browser during the handoff check.
+        apps = Path(home) / 'applications'
+        apps.mkdir()
+        (apps / 'ignore.desktop').write_text(
+            '[Desktop Entry]\nType=Application\nName=Ignore\nExec=true %u\nMimeType=x-scheme-handler/http;\n')
+        (Path(home) / 'mimeapps.list').write_text(
+            '[Default Applications]\nx-scheme-handler/http=ignore.desktop;\n')
         Thread(target=server.serve_forever, daemon=True).start()
-        exercise(Path(sys.argv[1]).resolve(), server.server_port)
+        exercise(Path(sys.argv[1]).resolve(), server)
         server.shutdown()

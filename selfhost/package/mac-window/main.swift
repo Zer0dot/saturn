@@ -5,6 +5,7 @@ import WebKit
 final class Saturn: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
     let session: Session
     private lazy var shortcuts = WindowShortcuts(origin: session.origin)
+    var monitors: [WKWebView: WindowHealth] = [:]
     private let focusPort: CFMessagePort
     private(set) var windows: [NSWindow] = []
     private var nextPoint = NSPoint.zero
@@ -46,6 +47,7 @@ final class Saturn: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigat
                   self.shortcuts.handle(event, in: window, app: self) else { return event }
             return nil
         }
+        startHealthChecks()
         show(makeView()).load(URLRequest(url: session.bootstrap!))
         session.bootstrap = nil
         DistributedNotificationCenter.default().postNotificationName(
@@ -62,6 +64,7 @@ final class Saturn: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigat
 
     func windowWillClose(_ notification: Notification) {
         guard let window = notification.object as? NSWindow else { return }
+        if let view = window.contentView as? WKWebView { monitors.removeValue(forKey: view) }
         windows.removeAll { $0 === window }
         guard windows.isEmpty else { return }
         shortcuts.refresh(nil)
@@ -113,6 +116,7 @@ final class Saturn: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigat
         if config == nil {
             configuration.applicationNameForUserAgent = "SaturnDesktop/1"
             shortcuts.install(in: configuration.userContentController)
+            installHealth(in: configuration.userContentController)
         }
         let view = WKWebView(frame: .zero, configuration: configuration)
         view.navigationDelegate = self
@@ -130,6 +134,7 @@ final class Saturn: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigat
         window.isReleasedWhenClosed = false
         window.isRestorable = false
         window.contentView = view
+        monitors[view] = WindowHealth(view, session: session)
         window.center()
         nextPoint = window.cascadeTopLeft(from: nextPoint)
         focus(window)
@@ -234,16 +239,26 @@ final class Saturn: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigat
         decisionHandler(response.canShowMIMEType ? .allow : .download)
     }
 
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        monitors[webView]?.navigating(navigation)
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        monitors[webView]?.terminated()
+    }
+
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         if github.contains(webView), let url = webView.url, session.local(url), url.path == "/" {
             github.remove(webView)
             webView.window?.title = "Saturn"
         }
         if popups.remove(webView) != nil { show(webView) }
+        monitors[webView]?.commit()
         if let window = webView.window { shortcuts.didCommit(in: window) }
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        monitors[webView]?.failed(navigation)
         popups.remove(webView)
     }
 
@@ -266,7 +281,11 @@ final class Saturn: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigat
                   suggestedFilename: String, completionHandler: @escaping (URL?) -> Void) {
         let panel = NSSavePanel()
         panel.nameFieldStringValue = suggestedFilename
-        panel.begin { result in completionHandler(result == .OK ? panel.url : nil) }
+        saving(true)
+        panel.begin { result in
+            self.saving(false)
+            completionHandler(result == .OK ? panel.url : nil)
+        }
     }
 }
 

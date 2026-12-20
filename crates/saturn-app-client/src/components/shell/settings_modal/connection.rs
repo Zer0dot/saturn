@@ -31,6 +31,9 @@ pub fn ConnectionSection() -> Element {
     rsx! {
         SettingsSection {
             title: "Connection",
+            if crate::render_health::desktop::active() {
+                button { id: "saturn-copy-live", class: "text-gold cursor-pointer", r#type: "button", "Copy diagnostics" }
+            }
             button {
                 class: "flex items-center justify-between text-xs font-mono w-full hover:opacity-80 transition-opacity",
                 title: "Toggle nodes panel ({nodes_hint})",

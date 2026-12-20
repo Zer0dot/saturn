@@ -8,6 +8,7 @@ on:
       - selfhost/flake.nix
       - 'selfhost/package/mac-window/**'
       - 'selfhost/package/linux-*'
+      - 'selfhost/package/health*'
       - 'selfhost/package/verify-linux-window.py'
       - 'selfhost/package/build-*dir.sh'
       - 'selfhost/package/saturn.desktop'
@@ -51,6 +52,13 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 2
           persist-credentials: false
+      - name: Exercise foreground monitoring and private retention
+        working-directory: selfhost/package
+        run: |
+          cc -std=gnu11 -O2 -Wall -Wextra -Werror health.c health_test.c -o "$RUNNER_TEMP/health"
+          "$RUNNER_TEMP/health"
+          cc -std=gnu11 -O2 -Wall -Wextra -Werror -pthread health_store_test.c -o "$RUNNER_TEMP/store"
+          "$RUNNER_TEMP/store"
       - name: Build the release desktop filesystem on Jammy
         run: |
           mkdir -p "$RUNNER_TEMP/app"

@@ -63,6 +63,7 @@ impl HistoryInputs {
     }
 
     fn project(&self) -> Vec<(String, items::DisplayItem)> {
+        crate::render_health::desktop::history(self.entries.len());
         let graph = GraphState {
             nodes: self
                 .names
@@ -512,6 +513,7 @@ pub fn HistoryView(agent_id: String) -> Element {
                 let epoch = view_epoch();
                 let generation = navigation();
                 let before_seq = history.peek().before_seq();
+                crate::render_health::desktop::page();
                 let current_offset = history.peek().offset;
                 loading.set(true);
                 wasm_bindgen_futures::spawn_local(async move {

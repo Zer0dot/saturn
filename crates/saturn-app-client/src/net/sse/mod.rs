@@ -326,6 +326,7 @@ fn register_event(es: &web_sys::EventSource, event_name: &str, ctx: SseSignals) 
     let name_owned = event_name.to_string();
     let closure =
         Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |evt: web_sys::MessageEvent| {
+            crate::render_health::desktop::event();
             if let Some(data) = evt.data().as_string() {
                 match serde_json::from_str::<SseEvent>(&data) {
                     Ok(parsed) => {

@@ -4,19 +4,44 @@ use dioxus::prelude::*;
 use gloo_timers::callback::Interval;
 use std::{cell::Cell, rc::Rc};
 
+pub mod desktop;
+#[cfg(any(target_arch = "wasm32", test))]
+mod file_key;
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn source_key(file: &str) -> u32 {
+    const KEYS: &[u32] = include!(concat!(env!("OUT_DIR"), "/file_keys.rs"));
+    let normalized = file.replace('\\', "/");
+    let Some((prefix, relative)) = normalized.rsplit_once("crates/saturn-app-client/src/") else {
+        return 0;
+    };
+    if !prefix.is_empty() && !prefix.ends_with('/') {
+        return 0;
+    }
+    let key = file_key::key(relative);
+    if KEYS.binary_search(&key).is_ok() {
+        key
+    } else {
+        0
+    }
+}
+
 #[cfg(target_arch = "wasm32")]
 pub fn install_panic_hook() {
+    desktop::start();
     std::panic::set_hook(Box::new(|info| {
-        // No panic payloads, absolute build paths or application state.
-        let location = info.location().map_or_else(String::new, |location| {
-            let file = location
-                .file()
-                .rsplit(['/', '\\'])
-                .next()
-                .unwrap_or_default();
-            format!(" at {file}:{}:{}", location.line(), location.column())
+        let (key, line, col) = info.location().map_or((0, 0, 0), |loc| {
+            (source_key(loc.file()), loc.line(), loc.column())
         });
-        web_sys::console::error_1(&format!("Saturn UI panic{location}").into());
+        desktop::signal(&format!("panic,{key},{line},{col}"));
+        if let Some(banner) = web_sys::window()
+            .and_then(|w| w.document())
+            .and_then(|d| d.get_element_by_id("saturn-recovery"))
+        {
+            let _ = banner.set_attribute("data-fatal", "");
+            let _ = banner.remove_attribute("hidden");
+        }
+        web_sys::console::error_1(&format!("Saturn UI panic at {key}:{line}:{col}").into());
     }));
 }
 
@@ -24,6 +49,7 @@ pub fn install_panic_hook() {
 struct Probe {
     pending: Option<usize>,
     missed: u8,
+    started: Option<f64>,
 }
 
 impl Probe {
@@ -40,6 +66,7 @@ impl Probe {
 
     fn resumed(mut self) -> Self {
         self.missed = 0;
+        self.started = None;
         self
     }
 
@@ -51,15 +78,12 @@ impl Probe {
 #[component]
 pub fn RenderProbe() -> Element {
     // Timer and recovery control must not depend on the VDOM task polling.
-    use_hook(|| {
+    let handle = use_hook(|| {
         let window = web_sys::window()?;
         let document = window.document()?;
         let banner = document.get_element_by_id("saturn-recovery")?;
-        let button = document.get_element_by_id("saturn-reload")?;
-        let reload = add_listener(&button, "click", move |_| {
-            let _ = window.location().reload();
-        });
         let state = Rc::new(Cell::new(Probe::default()));
+        let render = state.clone();
         let reset = state.clone();
         let visibility = add_listener(&document, "visibilitychange", move |_| {
             reset.set(reset.get().resumed())
@@ -67,6 +91,10 @@ pub fn RenderProbe() -> Element {
         let update = schedule_update();
         let timer = Interval::new(5_000, move || {
             if document.hidden() {
+                return;
+            }
+            desktop::flush();
+            if banner.has_attribute("data-fatal") {
                 return;
             }
             let Some(rendered) = document
@@ -78,21 +106,37 @@ pub fn RenderProbe() -> Element {
             };
             let mut probe = state.get();
             let request = probe.sample(rendered);
+            if request && desktop::active() {
+                probe.started = web_sys::window()
+                    .and_then(|w| w.performance())
+                    .map(|p| p.now());
+            }
             state.set(probe);
             if probe.stalled() && banner.has_attribute("hidden") {
+                desktop::signal("stall");
                 web_sys::console::error_1(
                     &"Saturn UI: no render after three foreground checks".into(),
                 );
                 let _ = banner.remove_attribute("hidden");
             } else if request {
                 if !banner.has_attribute("hidden") {
+                    desktop::signal("recovered");
                     let _ = banner.set_attribute("hidden", "");
                 }
                 update();
             }
         });
-        Some(Rc::new((timer, visibility, reload)))
+        Some((render, Rc::new((timer, visibility))))
     });
+    if let Some((state, _)) = handle {
+        let mut probe = state.get();
+        if let Some(start) = probe.started.take() {
+            state.set(probe);
+            if let Some(clock) = web_sys::window().and_then(|w| w.performance()) {
+                desktop::latency(clock.now() - start);
+            }
+        }
+    }
     let rendered = generation();
     rsx! { span { id: "saturn-render", hidden: true, "{rendered}" } }
 }
@@ -100,6 +144,17 @@ pub fn RenderProbe() -> Element {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn panic_sites_only_identify_known_client_sources() {
+        assert_eq!(source_key(file!()), file_key::key("render_health.rs"));
+        assert_eq!(
+            source_key(r"C:\private\crates\saturn-app-client\src\main.rs"),
+            2939842921
+        );
+        assert_eq!(source_key("/private/dependency/src/main.rs"), 0);
+        assert_eq!(source_key("crates/saturn-app-client/src/canary.rs"), 0);
+    }
 
     #[test]
     fn backgrounding_resets_the_deadline_without_queuing_another_render() {

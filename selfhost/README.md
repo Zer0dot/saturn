@@ -31,6 +31,32 @@ apply to all open Saturn windows immediately, not your browser.
   `--no-open` or `SATURN_NO_OPEN=1` suppresses both. Linux without a display
   stays headless except on WSL.
 
+### If the canvas freezes
+
+Choose **Copy diagnostics** in the recovery prompt or Settings (Live updates;
+Connection in the legacy UI). The native window can still offer Copy and
+Reload when WebKit stops responding. Reload is manual, can lose unsaved
+edits and may not take effect until WebKit responds. No report is uploaded.
+
+The clipboard includes the latest incident across this port's windows, then
+the current window's live sample history. Only incidents go to disk: up to
+five in `health.bin` under `$XDG_DATA_HOME/saturn/<port>` (default
+`~/.local/share/saturn/<port>`) or `~/Library/Application Support/com.zer0dot.saturn/<port>`.
+If storage fails, the latest incident may only survive until exit.
+
+- Samples cover roughly one foreground minute at five-second intervals.
+  Differences in event, history update and pagination totals give rates;
+  rows reflect the last history projection. WASM memory is in 64 KiB pages,
+  not process RSS. Ping measures WebKit response, probe measures UI scheduling.
+- A missing heartbeat and a missed render are different observations, not
+  root causes. A recovered delay includes its duration. A recent pagination
+  or burst marker indicates activity started, not that it caused the stall.
+  Abrupt hangs can lose the last sample; not every trap reaches the error hook.
+- `source` is a numeric file key, line and column. In the matching `web`
+  revision run `python3 selfhost/package/resolve-ui-panic.py KEY` to locate
+  the client source. Key 0 means unknown or external. A source checkout can
+  include local edits; the desktop helper revision may be unknown.
+
 ## Native mode (default)
 
 Native agents run as your UID with no VM boundary; see `ISOLATION.md`. Use

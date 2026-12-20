@@ -191,6 +191,9 @@ fn Diagnostics(stats: Option<crate::net::api::CanvasRtkSavings>) -> Element {
             p { "{status} · last event {last}" }
             if state.reconnecting { p { "Reconnect attempt: {state.reconnect_attempts}" } }
             p { "Agents: {graph.read().agent_count()}" }
+            if crate::render_health::desktop::active() {
+                button { id: "saturn-copy-live", class: "ui-button", r#type: "button", "Copy diagnostics" }
+            }
             if let Some(stats) = stats {
                 p { "Estimated RTK savings: {stats.estimated_saved_tokens} tokens · {stats.observations} observations" }
                 p { class: "ui-secondary", "Input {stats.input_bytes} bytes · output {stats.output_bytes} bytes. Estimate, not billed usage." }
