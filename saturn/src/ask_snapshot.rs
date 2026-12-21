@@ -3,10 +3,14 @@
 //! results, not invented successful effects or replayed tool invocations.
 
 use genai::chat::{ChatMessage, ChatRole, ContentPart, MessageContent, ToolCall, ToolResponse};
+use std::sync::Arc;
 
+/// The running turn's transcript, shared with the executor and projected only
+/// on capture, then the tool round in flight.
 #[derive(Default)]
 pub(crate) struct ActiveAskContext {
-    history: Vec<ChatMessage>,
+    history: Arc<Vec<ChatMessage>>,
+    round: Vec<ChatMessage>,
     partial_text: String,
 }
 
@@ -93,11 +97,18 @@ fn context(map: &crate::InterruptMap, agent_id: &str) -> Option<SharedContext> {
 /// Capture without signaling the receiver or acquiring its finalization lock.
 pub(crate) fn capture(map: &crate::InterruptMap, agent_id: &str) -> Option<Vec<ChatMessage>> {
     let context = context(map, agent_id)?;
-    let guard = context.lock().unwrap();
-    let context = guard.as_ref()?;
-    let mut messages = context.history.clone();
-    if !context.partial_text.is_empty() {
-        messages.push(ChatMessage::assistant(context.partial_text.clone()));
+    let (history, round, partial_text) = {
+        let guard = context.lock().unwrap();
+        let active = guard.as_ref()?;
+        (
+            active.history.clone(),
+            active.round.clone(),
+            active.partial_text.clone(),
+        )
+    };
+    let mut messages = project(history.iter().skip(1).cloned().chain(round));
+    if !partial_text.is_empty() {
+        messages.push(ChatMessage::assistant(partial_text));
     }
     Some(messages)
 }
@@ -118,15 +129,10 @@ impl Publisher {
     }
 
     /// The fork builds its own standing prompt; retain other system history rows.
-    pub(crate) fn publish(&self, messages: &[ChatMessage]) {
-        self.replace(messages.iter().skip(1).cloned());
-    }
-
-    fn replace(&self, messages: impl Iterator<Item = ChatMessage>) {
-        let history = project(messages);
+    pub(crate) fn publish(&self, history: Arc<Vec<ChatMessage>>) {
         *self.0.lock().unwrap() = Some(ActiveAskContext {
             history,
-            partial_text: String::new(),
+            ..Default::default()
         });
     }
 
@@ -139,7 +145,6 @@ impl Publisher {
     /// Unknown tool effects remain explicit, balanced history, not executable work.
     pub(crate) fn tools(
         &self,
-        messages: &[ChatMessage],
         assistant: &ChatMessage,
         calls: &[ToolCall],
         responses: &[ToolResponse],
@@ -158,15 +163,14 @@ impl Publisher {
                 });
             ChatMessage::from(response)
         });
-        self.replace(
-            messages
-                .iter()
-                .chain([assistant])
-                .skip(1)
-                .cloned()
-                .chain(results)
-                .chain(binary),
-        );
+        let round = std::iter::once(assistant.clone())
+            .chain(results)
+            .chain(binary)
+            .collect();
+        if let Some(context) = self.0.lock().unwrap().as_mut() {
+            context.round = round;
+            context.partial_text.clear();
+        }
     }
 }
 
@@ -192,7 +196,10 @@ mod tests {
         let previous = Publisher::for_turn(&map, "receiver", None).unwrap();
         let (sender, _receiver) = tokio::sync::watch::channel(None);
         map.lock().unwrap().insert("receiver".into(), sender.into());
-        previous.publish(&[ChatMessage::system("first"), ChatMessage::user("old")]);
+        previous.publish(Arc::new(vec![
+            ChatMessage::system("first"),
+            ChatMessage::user("old"),
+        ]));
         assert!(capture(&map, "receiver").is_none());
     }
 
@@ -213,7 +220,7 @@ mod tests {
             ])),
         ];
         let publisher = Publisher::for_turn(&map, "receiver", None).unwrap();
-        publisher.publish(&messages);
+        publisher.publish(Arc::new(messages));
         publisher.text("partial public text");
         let frozen = capture(&map, "receiver").unwrap();
         publisher.text(" later output");
@@ -253,8 +260,12 @@ mod tests {
                 .map(ContentPart::ToolCall)
                 .collect::<Vec<_>>(),
         ));
-        Publisher::for_turn(&map, "receiver", None).unwrap().tools(
-            &[ChatMessage::system("identity"), ChatMessage::user("input")],
+        let publisher = Publisher::for_turn(&map, "receiver", None).unwrap();
+        publisher.publish(Arc::new(vec![
+            ChatMessage::system("identity"),
+            ChatMessage::user("input"),
+        ]));
+        publisher.tools(
             &assistant,
             &calls,
             &[ToolResponse::new("known", "actual result")],
@@ -273,6 +284,35 @@ mod tests {
             .all(|p| !matches!(p, ContentPart::ToolResponse(_)))));
         assert_eq!(view[2].role, ChatRole::User);
         assert_eq!(view[3].role, ChatRole::User);
+    }
+
+    #[test]
+    fn a_republished_transcript_replaces_the_round_it_now_holds() {
+        let (map, _) = turn();
+        let call = |id: &str| -> ToolCall {
+            serde_json::from_value(serde_json::json!({
+                "call_id": id, "fn_name": "read_file", "fn_arguments": {}
+            }))
+            .unwrap()
+        };
+        let (first, second) = (ChatMessage::from(vec![call("one")]), call("two"));
+        let result = ToolResponse::new("one", "first result");
+        let publisher = Publisher::for_turn(&map, "receiver", None).unwrap();
+        let mut transcript = vec![ChatMessage::system("identity"), ChatMessage::user("input")];
+        publisher.publish(Arc::new(transcript.clone()));
+        publisher.tools(&first, &[call("one")], std::slice::from_ref(&result), None);
+        transcript.extend([first, result.into()]);
+        publisher.publish(Arc::new(transcript));
+        publisher.text("streamed before the call");
+        let assistant = ChatMessage::from(vec![second.clone()]);
+        publisher.tools(&assistant, &[second], &[], None);
+        let view = capture(&map, "receiver").unwrap();
+        let json = serde_json::to_string(&view).unwrap();
+        assert_eq!(view.len(), 5);
+        assert_eq!(view[1].content.tool_calls().len(), 1);
+        assert_eq!(json.matches("first result").count(), 1);
+        assert!(json.contains("Snapshot tool call two") && json.contains("effects are unknown"));
+        assert!(!json.contains("streamed before the call"));
     }
 
     #[test]

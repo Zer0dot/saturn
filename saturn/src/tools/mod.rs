@@ -1,9 +1,10 @@
 //! Tools available to agents, one module per tool. Shared machinery:
-//! `registry` (LLM-visible surface + ephemeral gating) and `dispatch`
-//! (`execute_tool` router, name validation, per-path file locks).
+//! `registry` (the builtin tool table), `dispatch` (`execute_tool` router,
+//! name validation, per-path file locks) and `args` (argument accessors).
 
 pub(crate) mod agent_fs;
 pub mod agent_ns;
+mod args;
 mod ask_agent;
 mod ask_user;
 pub(crate) mod attach_integration;
@@ -97,11 +98,13 @@ pub(crate) fn recursive_remove_available() -> bool {
     }
 }
 
+pub use args::Args;
 pub use dispatch::{execute_tool, validate_http_integration_tool_name};
 pub(crate) use dispatch::{execute_tool_with_activity, DispatchState, Receipt, ToolActivity};
 pub(crate) use dispatch::{file_lock, validate_tool_name};
 pub use registry::{
-    builtin_tool_names, ephemeral_tool_denied, get_tool_definitions, is_ephemeral_disabled,
+    builtin_definitions, builtin_tool_names, get_tool_definitions, is_ephemeral_disabled, spec,
+    Fork, Spec,
 };
 
 use crate::config::{ResolvedTiers, ToolsConfig};
@@ -167,7 +170,7 @@ pub struct ToolContext<'a> {
     /// `spawn_agent`'s forced cascade flags.
     pub ephemeral_parent_id: Option<&'a str>,
     /// True iff a skill-scout fork; exempts its curation tools from the
-    /// ephemeral deny-list (see `registry::ephemeral_tool_denied`).
+    /// ephemeral deny-list (see `registry::Fork::Scout`).
     pub is_skill_scout: bool,
     /// Interrupt-signaling map: terminate-driving tools (auto-term, ephemeral
     /// cascade) signal here so the executor breaks at the next round boundary.
@@ -185,4 +188,38 @@ pub enum ToolResult {
     /// Tool succeeded with JSON metadata plus binary content parts (e.g. images).
     SuccessWithBinary(Value, Vec<ContentPart>),
     Error(String),
+}
+
+/// A failed tool call; the text is exactly what the model sees.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ToolError(pub String);
+
+/// A JSON-only tool outcome; dispatch converts it into a `ToolResult`.
+pub type ToolOut = Result<Value, ToolError>;
+
+impl From<String> for ToolError {
+    fn from(message: String) -> Self {
+        Self(message)
+    }
+}
+
+impl From<&str> for ToolError {
+    fn from(message: &str) -> Self {
+        Self(message.to_string())
+    }
+}
+
+impl From<sqlx::Error> for ToolError {
+    fn from(error: sqlx::Error) -> Self {
+        Self(format!("DB error: {error}"))
+    }
+}
+
+impl From<ToolOut> for ToolResult {
+    fn from(out: ToolOut) -> Self {
+        match out {
+            Ok(value) => Self::Success(value),
+            Err(ToolError(message)) => Self::Error(message),
+        }
+    }
 }

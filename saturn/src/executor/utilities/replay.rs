@@ -63,56 +63,51 @@ pub(super) fn normalize_replayed_reasoning(
     provider: Option<crate::provider_keys::ProviderName>,
     model: &str,
 ) -> Vec<ChatMessage> {
-    use crate::provider_keys::ProviderName;
-    let messages: Vec<_> = messages
+    messages
         .into_iter()
-        .map(|message| crate::reasoning::prepare_replay(message, provider, model))
-        .filter(|message| !message.content.parts().is_empty())
-        .collect();
-    if provider == Some(ProviderName::Anthropic) || provider == Some(ProviderName::Moonshot) {
-        return messages;
+        .filter_map(|message| replay_message(message, provider, model))
+        .collect()
+}
+
+/// One message as `normalize_replayed_reasoning` replays it; `None` = dropped.
+pub(in crate::executor) fn replay_message(
+    message: ChatMessage,
+    provider: Option<crate::provider_keys::ProviderName>,
+    model: &str,
+) -> Option<ChatMessage> {
+    use crate::provider_keys::ProviderName;
+    let mut message = crate::reasoning::prepare_replay(message, provider, model);
+    if message.content.parts().is_empty() {
+        return None;
+    }
+    if matches!(
+        provider,
+        Some(ProviderName::Anthropic | ProviderName::Moonshot)
+    ) {
+        return Some(message);
     }
     if provider == Some(ProviderName::DeepSeek)
         || crate::config::model_wants_deepseek_reasoning_echo(model)
     {
-        return messages
-            .into_iter()
-            .map(|msg| {
-                if msg.role != ChatRole::Assistant || msg.content.contains_reasoning_content() {
-                    return msg;
-                }
-                let mut parts = msg.content.into_parts();
-                parts.push(ContentPart::ReasoningContent(String::new()));
-                ChatMessage {
-                    role: msg.role,
-                    content: MessageContent::from_parts(parts),
-                    options: msg.options,
-                }
-            })
-            .collect();
-    }
-    messages
-        .into_iter()
-        .filter_map(|msg| {
-            if !msg.content.contains_reasoning_content() {
-                return Some(msg);
-            }
-            let parts: Vec<ContentPart> = msg
+        if message.role == ChatRole::Assistant && !message.content.contains_reasoning_content() {
+            message
                 .content
-                .into_parts()
-                .into_iter()
-                .filter(|p| !p.is_reasoning_content())
-                .collect();
-            if parts.is_empty() {
-                return None;
-            }
-            Some(ChatMessage {
-                role: msg.role,
-                content: MessageContent::from_parts(parts),
-                options: msg.options,
-            })
-        })
-        .collect()
+                .push(ContentPart::ReasoningContent(String::new()));
+        }
+        return Some(message);
+    }
+    if message.content.contains_reasoning_content() {
+        let parts: Vec<ContentPart> = std::mem::take(&mut message.content)
+            .into_parts()
+            .into_iter()
+            .filter(|part| !part.is_reasoning_content())
+            .collect();
+        if parts.is_empty() {
+            return None;
+        }
+        message.content = MessageContent::from_parts(parts);
+    }
+    Some(message)
 }
 
 /// Outcome counts of a `normalize_tool_rounds` pass, for logging.

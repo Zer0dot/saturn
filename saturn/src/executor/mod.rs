@@ -174,6 +174,56 @@ pub struct ExecutorContext {
     pub selfhost_native: bool,
 }
 
+#[cfg(test)]
+impl ExecutorContext {
+    /// Every handle at its default, built from `config`.
+    pub(crate) fn for_tests(pool: SqlitePool, config: crate::Config) -> Self {
+        Self {
+            pool: pool.clone(),
+            model: Arc::new("test".into()),
+            reasoning_effort: Arc::new("off".into()),
+            tools_config: config.tools.clone(),
+            workspace_config: Default::default(),
+            mcp_config: config.mcp.clone(),
+            limits_config: config.limits.clone(),
+            skills_config: config.skills.clone(),
+            api_config: config.api.clone(),
+            context_config: config.context.clone(),
+            max_output_tokens: None,
+            max_output_override: None,
+            uploads_dir: config.uploads.dir.clone(),
+            events: broadcast::channel(64).0,
+            sandbox: Default::default(),
+            protected_paths: Default::default(),
+            client: Client::new().expect("genai client builds"),
+            resolved_tiers: Arc::new(config.resolve_tiers().unwrap()),
+            workspace_dir: None,
+            shared_dir: None,
+            credential_key: Arc::new(crate::credentials::CredentialKey::from_secret(
+                "disposable-test-key-00000000000000000000000",
+            )),
+            mcp: crate::mcp::McpSupervisor::new(pool, Default::default()),
+            demos: Default::default(),
+            interrupt_map: Default::default(),
+            provider_keys: Arc::new(std::sync::RwLock::new(
+                crate::provider_keys::ProviderKeys::empty(),
+            )),
+            models_overrides: Default::default(),
+            model_context: Default::default(),
+            discovered_models: Default::default(),
+            scout_tracker: crate::skills::scout::new_tracker(),
+            skills_prompt_cache: crate::skills::prompt_cache::new_cache(),
+            sync_parked: crate::skills::sync_wait::new_parked(),
+            watcher_runtime: crate::watcher::WatcherRuntime::new(),
+            github_config: config.github.clone(),
+            github_token_cache: crate::github_app::GithubTokenCache::new(),
+            token_ratio: Default::default(),
+            selfhost_native: false,
+            config: Arc::new(config),
+        }
+    }
+}
+
 impl ExecutorContext {
     /// This turn's model with its provider's reports and the user's override.
     async fn media_target(&self) -> crate::media_capabilities::MediaTarget<'_> {
@@ -428,13 +478,13 @@ impl ExecutorContext {
         let (history, aggregate_projected) = self
             .load_provider_history(&agent.id, false, retry, interrupt_rx)
             .await?;
-        let token_count = context::count_history_tokens(&history).max(if aggregate_projected {
-            self.compaction_trigger(self.input_budget())
-        } else {
-            0
-        });
+        let trigger = self.compaction_trigger(self.input_budget());
+        let (history, tokens) = context::count_history_tokens_reaching(history, trigger).await;
+        let tokens = tokens
+            .unwrap_or(0)
+            .max(if aggregate_projected { trigger } else { 0 });
         let history = match self
-            .pre_turn_compaction_with_retry(&agent.id, token_count, Some(interrupt_rx), retry)
+            .pre_turn_compaction_with_retry(&agent.id, tokens, Some(interrupt_rx), retry)
             .await
         {
             Ok(None) => history,
@@ -481,7 +531,7 @@ impl ExecutorContext {
         // Re-resolved every turn so connect/disconnect takes effect immediately.
         let github = self.resolve_github_access(&agent.id).await;
 
-        let (mut messages, appended, standing) = self
+        let (messages, appended, standing) = self
             .build_message_history(agent, &batch, history, &github, retry, interrupt_rx)
             .await?;
 
@@ -511,13 +561,14 @@ impl ExecutorContext {
             }
         }
 
+        let mut messages = context::Transcript::new(messages).await;
         let publisher = crate::ask_snapshot::Publisher::for_turn(
             &self.interrupt_map,
             &agent.id,
             agent.ephemeral_parent_id.as_deref(),
         );
         if let Some(view) = &publisher {
-            view.publish(&messages);
+            view.publish(messages.shared());
         }
 
         let communication_reply = communication_reply::for_batch(&self.pool, agent, &batch).await;

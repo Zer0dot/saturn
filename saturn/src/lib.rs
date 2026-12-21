@@ -32,6 +32,8 @@ pub mod provider_keys;
 pub(crate) mod reasoning;
 pub mod scheduler;
 pub mod skills;
+#[cfg(test)]
+mod test_support;
 pub mod tool_catalog;
 pub mod tools;
 pub mod trigger_fork;

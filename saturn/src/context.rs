@@ -2,7 +2,10 @@
 
 pub mod calibration;
 pub(crate) mod ingress;
+mod transcript;
 mod working_history;
+
+pub(crate) use transcript::{Cost, Transcript};
 
 use crate::db;
 use crate::events::{self, SystemEvent};
@@ -96,15 +99,15 @@ fn message_to_text(msg: &ChatMessage) -> String {
 }
 
 /// Opaque protocol state counts toward context but never enters summary text.
-fn opaque_tokens(msg: &ChatMessage) -> usize {
+fn opaque_tokens(msg: &ChatMessage, measure: fn(&str) -> usize) -> usize {
     use genai::chat::ContentPart;
 
     msg.content
         .parts()
         .iter()
         .filter_map(|part| match part {
-            ContentPart::ThoughtSignature(sig) => Some(count_tokens(sig)),
-            ContentPart::Custom(custom) => Some(count_tokens(&custom.data.to_string())),
+            ContentPart::ThoughtSignature(sig) => Some(measure(sig)),
+            ContentPart::Custom(custom) => Some(measure(&custom.data.to_string())),
             _ => None,
         })
         .sum()
@@ -114,8 +117,26 @@ pub fn count_history_tokens(messages: &[ChatMessage]) -> usize {
     messages.iter().map(message_tokens).sum()
 }
 
+/// [`count_history_tokens`] off the async workers, or `None` when it cannot
+/// reach `floor`: no token encodes less than one byte.
+pub(crate) async fn count_history_tokens_reaching(
+    messages: Vec<ChatMessage>,
+    floor: usize,
+) -> (Vec<ChatMessage>, Option<usize>) {
+    tokio::task::spawn_blocking(move || {
+        let bytes: usize = messages
+            .iter()
+            .map(|message| message_to_text(message).len() + opaque_tokens(message, str::len))
+            .sum();
+        let tokens = (bytes >= floor).then(|| count_history_tokens(&messages));
+        (messages, tokens.filter(|tokens| *tokens >= floor))
+    })
+    .await
+    .expect("token count panicked")
+}
+
 fn message_tokens(message: &ChatMessage) -> usize {
-    count_tokens(&message_to_text(message)) + opaque_tokens(message)
+    count_tokens(&message_to_text(message)) + opaque_tokens(message, count_tokens)
 }
 
 /// One pass over the immutable final provider request. Native tool messages
@@ -125,6 +146,8 @@ pub(crate) struct RequestAccounting {
     pub history_tokens: usize,
     pub tool_schema_tokens: usize,
     pub native_tool_tokens: usize,
+    /// Serialized request size, tool schemas included.
+    pub bytes: usize,
 }
 
 impl RequestAccounting {
@@ -133,38 +156,24 @@ impl RequestAccounting {
     }
 }
 
-pub(crate) fn request_accounting(
-    messages: &[ChatMessage],
-    tool_schema_tokens: usize,
-) -> RequestAccounting {
-    let mut accounting = RequestAccounting {
-        history_tokens: 0,
-        tool_schema_tokens,
-        native_tool_tokens: 0,
-    };
-    for message in messages {
-        let tokens = message_tokens(message);
-        accounting.history_tokens += tokens;
-        if message.content.parts().iter().any(|part| {
-            matches!(
-                part,
-                genai::chat::ContentPart::ToolCall(_) | genai::chat::ContentPart::ToolResponse(_)
-            )
-        }) {
-            accounting.native_tool_tokens += tokens;
-        }
-    }
-    accounting
-}
-
 /// Tokens contributed by tool definitions (name+description+JSON schema).
 /// Used by the mid-turn compaction guard — ~25 tools can add 5-15K tokens.
 pub fn count_tools_def_tokens(tools: &[genai::chat::Tool]) -> usize {
+    // Definitions repeat across turns and agents: count each distinct one once.
+    static COUNTED: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashMap<String, usize>>,
+    > = std::sync::LazyLock::new(Default::default);
+    let mut counted = COUNTED.lock().unwrap_or_else(|error| error.into_inner());
     tools
         .iter()
         .map(|t| {
             let json_str = serde_json::to_string(t).unwrap_or_default();
-            count_tokens(&json_str)
+            if counted.len() >= 1024 && !counted.contains_key(&json_str) {
+                counted.clear();
+            }
+            *counted
+                .entry(json_str)
+                .or_insert_with_key(|json_str| count_tokens(json_str))
         })
         .sum()
 }
@@ -884,7 +893,10 @@ mod tests {
         let tools = vec![genai::chat::Tool::new("lookup")
             .with_description("a schema")
             .with_schema(serde_json::json!({"type":"object"}))];
-        let accounting = request_accounting(&messages, count_tools_def_tokens(&tools));
+        let accounting = ingress::tally(
+            messages.iter().map(Cost::of),
+            &ingress::RequestTools::new(tools.clone()).unwrap(),
+        );
         assert_eq!(accounting.history_tokens, count_history_tokens(&messages));
         assert_eq!(
             accounting.tool_schema_tokens,

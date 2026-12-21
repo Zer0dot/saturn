@@ -1,6 +1,7 @@
-use crate::context::ingress::RequestTools;
+use crate::context::ingress::{self, RequestTools};
+use crate::context::{Cost, Transcript};
 use crate::db::{self, Agent};
-use genai::chat::ChatMessage;
+use genai::chat::{ChatMessage, ChatRole, ContentPart};
 use sha2::Digest;
 use tracing::warn;
 
@@ -63,6 +64,7 @@ impl ExecutorContext {
             mounts: self.workspace_config.mounts_note.clone(),
             agent: agent.system_prompt.clone(),
             skills: None,
+            measured: Default::default(),
         };
         use crate::skills::prompt_cache;
         // Loadouts share the same compaction boundary; forks see their parent's pins.
@@ -170,6 +172,8 @@ pub(super) struct StandingInstructions {
     mounts: Option<String>,
     agent: Option<String>,
     skills: Option<String>,
+    /// Cost of each prompt text rendered this turn; repeats are not re-measured.
+    measured: std::sync::Mutex<std::collections::HashMap<String, Cost>>,
 }
 
 impl StandingInstructions {
@@ -203,7 +207,7 @@ impl StandingInstructions {
     /// an error; outside `recover`, a full prompt that overflows is `Ok(false)`.
     pub(super) fn install(
         &self,
-        messages: &mut [ChatMessage],
+        transcript: &mut Transcript,
         tools: &RequestTools,
         budget: usize,
         executor: &ExecutorContext,
@@ -212,9 +216,8 @@ impl StandingInstructions {
         // Leave space for a bounded history receipt only in the last-resort
         // projection. Full instructions are always tried unchanged first.
         let mandatory = self.render(Some(("", "")));
-        let check = |text: &str, limit| {
-            crate::context::ingress::check_request(&[ChatMessage::system(text)], tools, limit)
-        };
+        let check =
+            |text: &str, limit| ingress::check_costs([self.cost(text)], tools, limit).map(|_| ());
         check(&mandatory, budget).map_err(|error| std::io::Error::other(format!("mandatory standing instructions/tool schemas cannot fit: {error}; select a larger context or reduce tools, then retry")))?;
         let reserved = budget.saturating_sub((budget / 4).min(8192));
         let limit = if recover && check(&mandatory, reserved).is_ok() {
@@ -224,7 +227,7 @@ impl StandingInstructions {
         };
         let full = self.render(None);
         if check(&full, limit).is_ok() {
-            messages[0] = ChatMessage::system(full);
+            self.place(transcript, full);
             return Ok(true);
         }
         if !recover {
@@ -247,12 +250,37 @@ impl StandingInstructions {
             let candidate = self.render(Some((&settings, &agent)));
             match check(&candidate, limit) {
                 Ok(()) => {
-                    messages[0] = ChatMessage::system(candidate);
+                    self.place(transcript, candidate);
                     return Ok(true);
                 }
                 Err(error) if excerpt_budget <= 256 => return Err(error),
                 Err(_) => excerpt_budget /= 2,
             }
+        }
+    }
+
+    fn cost(&self, text: &str) -> Cost {
+        let mut measured = self.measured.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cost) = measured.get(text) {
+            return *cost;
+        }
+        // Live shell handles change the text; keep only recent renders.
+        if measured.len() >= 8 {
+            measured.clear();
+        }
+        let cost = Cost::of(&ChatMessage::system(text));
+        measured.insert(text.to_owned(), cost);
+        cost
+    }
+
+    fn place(&self, transcript: &mut Transcript, text: String) {
+        let current = &transcript[0];
+        let placed = current.role == ChatRole::System
+            && current.options.is_none()
+            && matches!(current.content.parts().as_slice(), [ContentPart::Text(current)] if *current == text);
+        if !placed {
+            let cost = self.cost(&text);
+            transcript.set(0, ChatMessage::system(text), cost);
         }
     }
 

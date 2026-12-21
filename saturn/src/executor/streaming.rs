@@ -1,5 +1,5 @@
 use crate::ask_snapshot::Publisher;
-use crate::context;
+use crate::context::{self, Transcript};
 use crate::db::{self, Agent, Integration};
 use crate::events::{self, SystemEvent};
 use crate::github_app::GithubAuth;
@@ -22,7 +22,8 @@ use super::utilities::{
     args_fingerprint, cap_tool_response, check_failed_call_cap, check_send_message_dup_cap,
     emit_history_entry, interrupted_tool_result_payload, is_refusal_stop, is_truncated_stop,
     partial_turn_to_save, prepare_request_messages, record_tool_outcome, redact_tool_args,
-    stub_cut_off_tool_calls, truncation_notice, CUT_OFF_TOOL_ERROR, TURN_MAX_OUTPUT_TOKENS,
+    replay_message, stub_cut_off_tool_calls, truncation_notice, CUT_OFF_TOOL_ERROR,
+    TURN_MAX_OUTPUT_TOKENS,
 };
 use super::{ExecutorContext, ExecutorError};
 
@@ -272,7 +273,7 @@ impl ExecutorContext {
     async fn stream_provider_round(
         &self,
         request: &ProviderRequest<'_>,
-        messages: &[ChatMessage],
+        transcript: &Transcript,
         retry: &mut super::llm_retry::RetryState,
         interrupt_rx: &mut watch::Receiver<Option<InterruptCause>>,
     ) -> Result<ControlFlow<InterruptCause, (StreamEnd, AdapterKind)>, ExecutorError> {
@@ -284,7 +285,7 @@ impl ExecutorContext {
                 return Ok(ControlFlow::Break(cause));
             }
             if let Some(view) = request.publisher {
-                view.publish(messages);
+                view.publish(transcript.shared());
             }
             let failure = match self
                 .stream_provider_attempt(request, retry, interrupt_rx)
@@ -558,7 +559,7 @@ impl ExecutorContext {
             Option<&crate::db::CommunicationReplyEvent>,
             Option<&Publisher>,
         ),
-        messages: &mut Vec<ChatMessage>,
+        messages: &mut Transcript,
         interrupt_rx: &mut watch::Receiver<Option<crate::interrupt::InterruptCause>>,
         github: Option<&GithubAuth>,
         standing: &super::prompt::StandingInstructions,
@@ -572,7 +573,6 @@ impl ExecutorContext {
         // Tool-def cost is measured once per definition set, not per round.
         let mut request_tools = context::ingress::RequestTools::new(tools_def)?;
         context::ingress::check_request_bytes(&[], &request_tools, self.input_budget())?;
-        let mut final_text = String::new();
         // Fail closed: only the branch that persists the model's own final
         // turn flips this to `Answered`, so any exit path added later can't
         // silently hand executor prose (or nothing) to a fork's asker.
@@ -631,13 +631,11 @@ impl ExecutorContext {
             // Tool defs count toward the trigger; post-turn compaction never sees them.
             let standing_overflow =
                 !standing.install(messages, &request_tools, budget, self, false)?;
-            let mut history = messages.split_off(1);
-            let aggregate_projected = self.bound_context(&mut history, budget)?;
-            messages.extend(history);
-            let bytes_fit =
-                context::ingress::check_request_bytes(messages, &request_tools, budget).is_ok();
+            let aggregate_projected = messages.bound_history(budget, self.archive()).await?;
+            let totals = messages.tally(&request_tools);
+            let bytes_fit = context::ingress::check_bytes(totals.bytes, budget).is_ok();
             let prompt_tokens = if bytes_fit {
-                context::count_history_tokens(messages) + request_tools.tokens()
+                totals.total_tokens()
             } else {
                 budget.saturating_add(1)
             };
@@ -646,19 +644,9 @@ impl ExecutorContext {
                 || aggregate_projected
                 || !bytes_fit
                 || prompt_tokens >= compaction_trigger;
-            match compactions.step(over_budget) {
-                HistoryStep::Ready => {}
-                HistoryStep::Project => {
-                    if context::ingress::check_request(messages, &request_tools, budget).is_err() {
-                        standing.install(messages, &request_tools, budget, self, true)?;
-                        context::ingress::recover_request(
-                            messages,
-                            &request_tools,
-                            budget,
-                            self.archive(),
-                        )?;
-                    }
-                }
+            let project = match compactions.step(over_budget) {
+                HistoryStep::Ready => false,
+                HistoryStep::Project => prompt_tokens > budget,
                 HistoryStep::Compact => {
                     info!(
                         agent_id = %agent.id,
@@ -672,13 +660,18 @@ impl ExecutorContext {
                         .await
                     {
                         Ok((compacted, preserved_appends)) => {
-                            rebuild_history(
-                                &agent.id,
-                                messages,
-                                compacted,
-                                self.media_target().await,
-                                &self.uploads_dir,
-                            );
+                            let target = self.media_target().await;
+                            messages
+                                .edit(|messages| {
+                                    rebuild_history(
+                                        &agent.id,
+                                        messages,
+                                        compacted,
+                                        target,
+                                        &self.uploads_dir,
+                                    )
+                                })
+                                .await;
                             // History prefix changed — invalidate cached SKILLS section.
                             crate::skills::prompt_cache::invalidate(
                                 &self.skills_prompt_cache,
@@ -704,16 +697,14 @@ impl ExecutorContext {
                             let (fresh, _) = self
                                 .load_provider_history(&agent.id, true, retry, interrupt_rx)
                                 .await?;
-                            messages.truncate(1);
-                            messages.extend(fresh);
-                            standing.install(messages, &request_tools, budget, self, true)?;
-                            context::ingress::recover_request(
-                                messages,
-                                &request_tools,
-                                budget,
-                                self.archive(),
-                            )?;
+                            messages
+                                .edit(|messages| {
+                                    messages.truncate(1);
+                                    messages.extend(fresh);
+                                })
+                                .await;
                             compactions.exhaust();
+                            true
                         }
                         Err(error @ context::CompactionError::Ingress(_)) => {
                             return Err(error.into())
@@ -729,13 +720,23 @@ impl ExecutorContext {
                         Err(error) => return Err(error.into()),
                     }
                 }
+            };
+            if project {
+                standing.install(messages, &request_tools, budget, self, true)?;
+                messages
+                    .edit(|messages| {
+                        context::ingress::recover_request(
+                            messages,
+                            &request_tools,
+                            budget,
+                            self.archive(),
+                        )
+                    })
+                    .await?;
             }
-            context::ingress::bound_request(
-                messages,
-                &request_tools,
-                budget,
-                Some(self.archive()),
-            )?;
+            messages
+                .bound(&request_tools, budget, self.archive())
+                .await?;
 
             // Priority can arrive while compaction is in flight. It does not
             // cancel the summary, but it must prevent the old turn's request.
@@ -755,7 +756,7 @@ impl ExecutorContext {
                 crate::config::resolve_dispatch_provider(&overrides, self.model.as_str())
             };
             let chat_req = ChatRequest::new(prepare_request_messages(
-                messages.clone(),
+                messages.to_vec(),
                 dispatch_provider,
                 self.model.as_str(),
             ))
@@ -768,8 +769,10 @@ impl ExecutorContext {
             if context::calibration::calibrates_from_usage(self.model.as_str()) {
                 options = options.with_capture_usage(true);
             }
-            let accounting = context::ingress::check_request_accounting(
+            let accounting = messages.check_request(
                 &chat_req.messages,
+                dispatch_provider,
+                |message| replay_message(message, dispatch_provider, &self.model),
                 &request_tools,
                 provider_budget,
             )?;
@@ -805,7 +808,6 @@ impl ExecutorContext {
                 ControlFlow::Break(cause) => return Ok(TurnEnd::Interrupted(cause)),
             };
 
-            final_text.clear();
             let outcome_guard =
                 crate::interrupt::lock_finalization(&self.interrupt_map, &agent.id).await;
             if let Some(cause) = super::llm_retry::latched_interrupt(interrupt_rx) {
@@ -814,9 +816,9 @@ impl ExecutorContext {
 
             let stop_reason = stream_end.captured_stop_reason.clone();
 
-            final_text = stream_end.captured_texts().unwrap_or_default().concat();
-            if !final_text.is_empty() {
-                info!("[{}] {}", agent.title, final_text);
+            let text = stream_end.captured_texts().unwrap_or_default().concat();
+            if !text.is_empty() {
+                debug!(agent_id = %agent.id, len = text.len(), "{text}");
             }
 
             let mut tool_calls = stream_end
@@ -835,7 +837,7 @@ impl ExecutorContext {
             };
 
             if let Some(view) = publisher {
-                view.tools(messages, &assistant_msg, &tool_calls, &[], None);
+                view.tools(&assistant_msg, &tool_calls, &[], None);
             }
 
             if tool_calls.is_empty() {
@@ -1199,13 +1201,7 @@ impl ExecutorContext {
                             &pending_binary_src_paths,
                         )
                     });
-                    view.tools(
-                        messages,
-                        &assistant_msg,
-                        &tool_calls,
-                        &tool_responses,
-                        binary,
-                    );
+                    view.tools(&assistant_msg, &tool_calls, &tool_responses, binary);
                 }
             }
 
@@ -1345,6 +1341,9 @@ impl ExecutorContext {
         Ok(end)
     }
 }
+
+#[cfg(test)]
+mod round_requests;
 
 #[cfg(test)]
 mod tests {

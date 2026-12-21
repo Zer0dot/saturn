@@ -2,56 +2,8 @@ use super::super::setup::BatchItem;
 use super::super::ExecutorContext;
 use crate::db::{self, MessageSender};
 use genai::chat::{ChatMessage, ContentPart};
-use std::sync::Arc;
 
 const NOTE: &str = "Your background processes still running";
-
-fn executor(pool: sqlx::SqlitePool) -> ExecutorContext {
-    let config = crate::Config::default();
-    ExecutorContext {
-        pool: pool.clone(),
-        model: Arc::new("test".into()),
-        reasoning_effort: Arc::new("off".into()),
-        tools_config: config.tools.clone(),
-        workspace_config: Default::default(),
-        mcp_config: config.mcp.clone(),
-        limits_config: config.limits.clone(),
-        skills_config: config.skills.clone(),
-        api_config: config.api.clone(),
-        context_config: config.context.clone(),
-        max_output_tokens: None,
-        max_output_override: None,
-        uploads_dir: config.uploads.dir.clone(),
-        events: tokio::sync::broadcast::channel(64).0,
-        sandbox: Default::default(),
-        protected_paths: Default::default(),
-        client: genai::Client::new().expect("genai client builds"),
-        resolved_tiers: Arc::new(config.resolve_tiers().unwrap()),
-        workspace_dir: None,
-        shared_dir: None,
-        credential_key: Arc::new(crate::credentials::CredentialKey::from_secret(
-            "disposable-test-key-00000000000000000000000",
-        )),
-        mcp: crate::mcp::McpSupervisor::new(pool, Default::default()),
-        demos: Default::default(),
-        interrupt_map: Default::default(),
-        provider_keys: Arc::new(std::sync::RwLock::new(
-            crate::provider_keys::ProviderKeys::empty(),
-        )),
-        models_overrides: Default::default(),
-        model_context: Default::default(),
-        discovered_models: Default::default(),
-        scout_tracker: crate::skills::scout::new_tracker(),
-        skills_prompt_cache: crate::skills::prompt_cache::new_cache(),
-        sync_parked: crate::skills::sync_wait::new_parked(),
-        watcher_runtime: crate::watcher::WatcherRuntime::new(),
-        github_config: config.github.clone(),
-        github_token_cache: crate::github_app::GithubTokenCache::new(),
-        token_ratio: Default::default(),
-        selfhost_native: false,
-        config: Arc::new(config),
-    }
-}
 
 struct Sleeper(std::process::Child);
 impl Drop for Sleeper {
@@ -122,7 +74,7 @@ async fn note_is_a_runtime_row_written_on_change_and_keeps_the_prefix_stable() {
     let agent = db::create_agent(&pool, db::NewAgent::new("Bg"))
         .await
         .unwrap();
-    let executor = executor(pool.clone());
+    let executor = ExecutorContext::for_tests(pool.clone(), Default::default());
 
     let (quiet, _) = turn(&executor, &agent, "first").await;
     assert!(!texts(&quiet).contains(NOTE));
@@ -224,7 +176,7 @@ async fn a_fork_neither_inherits_the_parents_note_nor_notes_an_exit() {
     let inherited = db::get_history_messages(&pool, &fork.id).await.unwrap();
     assert!(texts(&inherited).contains("hi"), "{inherited:?}");
     assert!(!texts(&inherited).contains(NOTE), "{inherited:?}");
-    let executor = executor(pool.clone());
+    let executor = ExecutorContext::for_tests(pool.clone(), Default::default());
     let (first, _) = turn(&executor, &fork, "go").await;
     assert!(!texts(&first).contains("[runtime]"), "{first:?}");
 }

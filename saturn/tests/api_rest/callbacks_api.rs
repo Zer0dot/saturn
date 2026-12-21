@@ -1,272 +1,174 @@
 //! Callbacks/asks API: by-id reads, unified `GET /callbacks` (role/agent/
 //! status filters + pagination), the `kind` discriminant, `POST /ask` → 202.
 
-use crate::common::get_req;
-use axum::body::Body;
-use axum::http::{Request, StatusCode};
+use crate::common::{
+    ask_callback, callback_row, create_test_agent, test_app, test_pool, Api, Reply,
+};
+use axum::http::StatusCode;
 use saturn::db::{self, CallbackKind, MessageSender};
-use tower::ServiceExt;
+use serde_json::json;
 
-fn post_ask(agent_id: &str, cookie: &str, question: &str) -> Request<Body> {
-    Request::builder()
-        .method("POST")
-        .uri(format!("/api/v1/agents/{}/ask", agent_id))
-        .header("Cookie", cookie)
-        .header("content-type", "application/json")
-        .body(Body::from(
-            serde_json::json!({ "question": question }).to_string(),
-        ))
-        .unwrap()
+async fn ask(user: &Api, agent_id: &str, question: &str) -> Reply {
+    let uri = format!("/api/v1/agents/{agent_id}/ask");
+    user.post(&uri, json!({ "question": question })).await
 }
 
 /// User asks agent X then lists asks; locks 202+Location, target_id
 /// fork→parent derivation, and the `role=asked&agent=` filter.
 #[tokio::test]
 async fn ask_then_list_returns_user_asks_to_agent_with_target_id() {
-    let (app, pool) = crate::common::test_app().await;
-    let cookie = crate::common::make_test_cookie(&app, "user-a")
-        .await
-        .unwrap();
-    let agent_x = crate::common::create_test_agent(&pool, "agent-x", None).await;
+    let (app, pool) = test_app().await;
+    let user = Api::login(&app, "user-a").await;
+    let agent_x = create_test_agent(&pool, "agent-x", None).await;
 
-    let resp = app
-        .clone()
-        .oneshot(post_ask(&agent_x.id, &cookie, "what time is it?"))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::ACCEPTED);
-    let loc = resp
-        .headers()
-        .get("location")
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .to_string();
+    let reply = ask(&user, &agent_x.id, "what time is it?").await;
+    let loc = reply.header("location").to_string();
+    reply.is(StatusCode::ACCEPTED);
     assert!(
         loc.starts_with("/api/v1/callbacks/"),
         "Location points at the callback: {loc}"
     );
 
-    let resp = app
-        .clone()
-        .oneshot(get_req(
-            &format!("/api/v1/callbacks?role=asked&agent={}", agent_x.id),
-            &cookie,
-        ))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let arr = crate::common::body_json(resp).await;
-    let arr = arr.as_array().unwrap();
-    assert_eq!(arr.len(), 1, "user-a's one ask to agent-x");
-    assert_eq!(arr[0]["target_id"], serde_json::json!(agent_x.id));
-    assert_eq!(arr[0]["kind"], "ask");
-
-    // The Location dereferences to the same callback.
+    let uri = format!("/api/v1/callbacks?role=asked&agent={}", agent_x.id);
+    let asks = user.get(&uri).await.ok();
     assert_eq!(
-        app.clone()
-            .oneshot(get_req(&loc, &cookie))
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::OK
+        asks.as_array().unwrap().len(),
+        1,
+        "user-a's one ask to agent-x"
     );
+    assert_eq!(asks[0]["target_id"], json!(agent_x.id));
+    assert_eq!(asks[0]["kind"], "ask");
 
-    // A filter for a different agent returns nothing.
-    let resp = app
-        .clone()
-        .oneshot(get_req(
-            "/api/v1/callbacks?role=asked&agent=someone-else",
-            &cookie,
-        ))
-        .await
-        .unwrap();
-    assert_eq!(
-        crate::common::body_json(resp)
-            .await
-            .as_array()
-            .unwrap()
-            .len(),
-        0
-    );
+    user.get(&loc).await.ok();
+    let uri = "/api/v1/callbacks?role=asked&agent=someone-else";
+    assert_eq!(user.get(uri).await.ok(), json!([]));
 }
 
-/// `GET /callbacks/{id}` is scoped to asker/answerer; other users get 404
-/// (existence not leaked), and a missing id is 404.
+/// `GET /callbacks/{id}`: a user asker's callback is visible only to that
+/// user (404, not 403, so existence is not leaked); an agent asker's is
+/// canvas-shared.
 #[tokio::test]
-async fn get_callback_by_id_is_scoped_to_asker() {
-    let (app, pool) = crate::common::test_app().await;
-    let cookie_a = crate::common::make_test_cookie(&app, "user-a")
-        .await
-        .unwrap();
-    let cookie_b = crate::common::make_test_cookie(&app, "user-b")
-        .await
-        .unwrap();
-    let agent_x = crate::common::create_test_agent(&pool, "agent-x", None).await;
+async fn get_callback_by_id_scopes_user_askers_and_shares_agent_askers() {
+    let (app, pool) = test_app().await;
+    let user_a = Api::login(&app, "user-a").await;
+    let user_b = Api::login(&app, "user-b").await;
+    let agent_x = create_test_agent(&pool, "agent-x", None).await;
+    let asker = create_test_agent(&pool, "asker", None).await;
 
-    let resp = app
-        .clone()
-        .oneshot(post_ask(&agent_x.id, &cookie_a, "q"))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::ACCEPTED);
-    let loc = resp
-        .headers()
-        .get("location")
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .to_string();
+    let reply = ask(&user_a, &agent_x.id, "q").await;
+    let user_ask = reply.header("location").to_string();
+    reply.is(StatusCode::ACCEPTED);
+    let agent_asker = MessageSender::Agent(asker.id.clone());
+    let cb = ask_callback(&pool, &agent_asker, Some(&agent_x.id), 60, "q").await;
+    let agent_ask = format!("/api/v1/callbacks/{}", cb.id);
 
-    assert_eq!(
-        app.clone()
-            .oneshot(get_req(&loc, &cookie_a))
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::OK,
-        "asker sees their own callback"
-    );
-    assert_eq!(
-        app.clone()
-            .oneshot(get_req(&loc, &cookie_b))
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::NOT_FOUND,
-        "a different user cannot read it (404, not 403)"
-    );
-    assert_eq!(
-        app.clone()
-            .oneshot(get_req("/api/v1/callbacks/does-not-exist", &cookie_a))
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::NOT_FOUND
-    );
+    for (viewer, uri, status, why) in [
+        (
+            &user_a,
+            user_ask.as_str(),
+            StatusCode::OK,
+            "the asker reads it",
+        ),
+        (
+            &user_b,
+            user_ask.as_str(),
+            StatusCode::NOT_FOUND,
+            "another user cannot",
+        ),
+        (
+            &user_a,
+            "/api/v1/callbacks/does-not-exist",
+            StatusCode::NOT_FOUND,
+            "missing id",
+        ),
+        (
+            &user_b,
+            agent_ask.as_str(),
+            StatusCode::OK,
+            "agent askers are canvas-shared",
+        ),
+    ] {
+        assert_eq!(viewer.get(uri).await.status, status, "{why}");
+    }
 }
 
+/// Unified `GET /callbacks`: role is required and validated, an unknown
+/// status is 400 (not a silent empty list), `?status=` filters by lifecycle
+/// state and `limit`/`offset` page (locks the `LIMIT ? OFFSET ?` bind order).
 #[tokio::test]
-async fn list_callbacks_validates_role_status_and_pagination() {
-    let (app, _pool) = crate::common::test_app().await;
-    let cookie = crate::common::make_test_cookie(&app, "user-a")
-        .await
-        .unwrap();
+async fn list_callbacks_validates_filters_and_paginates() {
+    let (app, pool) = test_app().await;
+    let user = Api::login(&app, "user-a").await;
+    let agent_x = create_test_agent(&pool, "agent-x", None).await;
+    let mut asked = Vec::new();
+    for question in ["q0", "q1", "q2"] {
+        let body = ask(&user, &agent_x.id, question)
+            .await
+            .is(StatusCode::ACCEPTED);
+        asked.push(body["callback_id"].as_str().unwrap().to_string());
+    }
+    db::fulfill_callback(&pool, &asked[0]).await.unwrap();
 
-    assert_eq!(
-        app.clone()
-            .oneshot(get_req("/api/v1/callbacks", &cookie))
+    for (query, status, len) in [
+        ("", StatusCode::BAD_REQUEST, None),
+        ("?role=bogus", StatusCode::BAD_REQUEST, None),
+        ("?role=asked&limit=0", StatusCode::BAD_REQUEST, None),
+        ("?role=asked&status=bogus", StatusCode::BAD_REQUEST, None),
+        ("?role=pending", StatusCode::OK, Some(0)),
+        ("?role=asked", StatusCode::OK, Some(3)),
+        ("?role=asked&status=fulfilled", StatusCode::OK, Some(1)),
+        ("?role=asked&status=pending", StatusCode::OK, Some(2)),
+        ("?role=asked&limit=2", StatusCode::OK, Some(2)),
+        ("?role=asked&limit=2&offset=2", StatusCode::OK, Some(1)),
+        ("?role=asked&limit=1&offset=2", StatusCode::OK, Some(1)),
+    ] {
+        let body = user
+            .get(&format!("/api/v1/callbacks{query}"))
             .await
-            .unwrap()
-            .status(),
-        StatusCode::BAD_REQUEST
-    );
-    assert_eq!(
-        app.clone()
-            .oneshot(get_req("/api/v1/callbacks?role=bogus", &cookie))
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::BAD_REQUEST
-    );
-    let resp = app
-        .clone()
-        .oneshot(get_req("/api/v1/callbacks?role=pending", &cookie))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    assert_eq!(
-        crate::common::body_json(resp)
-            .await
-            .as_array()
-            .unwrap()
-            .len(),
-        0
-    );
-    assert_eq!(
-        app.clone()
-            .oneshot(get_req("/api/v1/callbacks?role=asked&limit=0", &cookie))
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::BAD_REQUEST
-    );
-    // Unknown status → 400 (consistent with role, not a silent empty list).
-    assert_eq!(
-        app.clone()
-            .oneshot(get_req(
-                "/api/v1/callbacks?role=asked&status=bogus",
-                &cookie
-            ))
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::BAD_REQUEST
-    );
+            .is(status);
+        if let Some(len) = len {
+            assert_eq!(body.as_array().unwrap().len(), len, "{query}");
+        }
+    }
 }
 
 /// The derived `kind` discriminant classifies each callback shape.
 #[tokio::test]
 async fn kind_discriminant_classifies_callbacks() {
-    let pool = crate::common::test_pool().await;
-    let asker = crate::common::create_test_agent(&pool, "asker", None).await;
-    let responder = crate::common::create_test_agent(&pool, "responder", None).await;
+    let pool = test_pool().await;
+    let asker = create_test_agent(&pool, "asker", None).await;
+    let responder = create_test_agent(&pool, "responder", None).await;
     let a = MessageSender::Agent(asker.id.clone());
-
-    let ask = db::create_callback(
-        &pool,
-        db::NewCallback {
-            question: Some("q"),
-            ..db::NewCallback::new(&a, Some(&responder.id), 60)
-        },
-    )
-    .await
-    .unwrap();
-    let spawn = db::create_callback(&pool, db::NewCallback::new(&a, Some(&responder.id), 60))
-        .await
-        .unwrap();
-    let cred = db::create_callback(
-        &pool,
-        db::NewCallback {
-            purpose: Some("integration_credential"),
-            purpose_ref: Some("int-1"),
-            ..db::NewCallback::new(&a, None, 60)
-        },
-    )
-    .await
-    .unwrap();
-    let signal = db::create_callback(
-        &pool,
-        db::NewCallback::new(&MessageSender::System, Some(&responder.id), 60),
-    )
-    .await
-    .unwrap();
-
-    let kind = |c: db::Callback| c.kind;
-    assert_eq!(
-        kind(db::get_callback(&pool, &ask.id).await.unwrap().unwrap()),
-        CallbackKind::Ask
-    );
-    assert_eq!(
-        kind(db::get_callback(&pool, &spawn.id).await.unwrap().unwrap()),
-        CallbackKind::Spawn
-    );
-    assert_eq!(
-        kind(db::get_callback(&pool, &cred.id).await.unwrap().unwrap()),
-        CallbackKind::Credential
-    );
-    assert_eq!(
-        kind(db::get_callback(&pool, &signal.id).await.unwrap().unwrap()),
-        CallbackKind::Signal
-    );
+    let to = Some(responder.id.as_str());
+    let ask = db::NewCallback {
+        question: Some("q"),
+        ..db::NewCallback::new(&a, to, 60)
+    };
+    let credential = db::NewCallback {
+        purpose: Some("integration_credential"),
+        purpose_ref: Some("int-1"),
+        ..db::NewCallback::new(&a, None, 60)
+    };
+    for (callback, kind) in [
+        (ask, CallbackKind::Ask),
+        (db::NewCallback::new(&a, to, 60), CallbackKind::Spawn),
+        (credential, CallbackKind::Credential),
+        (
+            db::NewCallback::new(&MessageSender::System, to, 60),
+            CallbackKind::Signal,
+        ),
+    ] {
+        let created = db::create_callback(&pool, callback).await.unwrap();
+        assert_eq!(callback_row(&pool, &created.id).await.kind, kind);
+    }
 }
 
 /// Batched ask_user (sub_questions set, scalar question NULL) round-trips
 /// and classifies as `Ask`.
 #[tokio::test]
 async fn batched_callback_sub_questions_round_trip_and_classifies_as_ask() {
-    let pool = crate::common::test_pool().await;
-    let asker = crate::common::create_test_agent(&pool, "asker", None).await;
+    let pool = test_pool().await;
+    let asker = create_test_agent(&pool, "asker", None).await;
     let subs = vec![
         db::SubQuestion {
             question: "Color?".to_string(),
@@ -277,19 +179,15 @@ async fn batched_callback_sub_questions_round_trip_and_classifies_as_ask() {
             options: vec![],
         },
     ];
-    let cb = db::create_callback(
-        &pool,
-        db::NewCallback {
-            sub_questions: Some(&subs),
-            ..db::NewCallback::new(&MessageSender::Agent(asker.id.clone()), None, 60)
-        },
-    )
-    .await
-    .unwrap();
+    let asker = MessageSender::Agent(asker.id.clone());
+    let cb = db::NewCallback {
+        sub_questions: Some(&subs),
+        ..db::NewCallback::new(&asker, None, 60)
+    };
+    let cb = db::create_callback(&pool, cb).await.unwrap();
 
-    let reread = db::get_callback(&pool, &cb.id).await.unwrap().unwrap();
+    let reread = callback_row(&pool, &cb.id).await;
     assert_eq!(reread.sub_questions.as_deref(), Some(subs.as_slice()));
-    // Scalar question/options stay NULL for a batch.
     assert!(reread.question.is_none());
     assert!(reread.options.is_none());
     assert_eq!(reread.kind, CallbackKind::Ask);
@@ -299,223 +197,75 @@ async fn batched_callback_sub_questions_round_trip_and_classifies_as_ask() {
 /// `target_id` stays null there (only the unified endpoint derives it).
 #[tokio::test]
 async fn alias_asked_returns_array_with_kind() {
-    let (app, pool) = crate::common::test_app().await;
-    let cookie = crate::common::make_test_cookie(&app, "user-a")
-        .await
-        .unwrap();
-    let agent_x = crate::common::create_test_agent(&pool, "agent-x", None).await;
-    assert_eq!(
-        app.clone()
-            .oneshot(post_ask(&agent_x.id, &cookie, "q"))
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::ACCEPTED
-    );
+    let (app, pool) = test_app().await;
+    let user = Api::login(&app, "user-a").await;
+    let agent_x = create_test_agent(&pool, "agent-x", None).await;
+    ask(&user, &agent_x.id, "q").await.is(StatusCode::ACCEPTED);
 
-    let resp = app
-        .clone()
-        .oneshot(get_req("/api/v1/callbacks/asked", &cookie))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let arr = crate::common::body_json(resp).await;
-    let arr = arr.as_array().unwrap();
-    assert_eq!(arr.len(), 1);
-    assert_eq!(arr[0]["kind"], "ask");
+    let asks = user.get("/api/v1/callbacks/asked").await.ok();
+    assert_eq!(asks.as_array().unwrap().len(), 1);
+    assert_eq!(asks[0]["kind"], "ask");
     assert!(
-        arr[0]["target_id"].is_null(),
+        asks[0]["target_id"].is_null(),
         "legacy alias does not derive target_id"
     );
 }
 
-/// POST an ask and return the created callback id (from the response body).
-async fn ask(app: &axum::Router, agent_id: &str, cookie: &str, q: &str) -> String {
-    let resp = app
-        .clone()
-        .oneshot(post_ask(agent_id, cookie, q))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::ACCEPTED);
-    crate::common::body_json(resp).await["callback_id"]
-        .as_str()
-        .unwrap()
-        .to_string()
-}
-
-async fn count(app: &axum::Router, uri: &str, cookie: &str) -> usize {
-    let resp = app.clone().oneshot(get_req(uri, cookie)).await.unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    crate::common::body_json(resp)
-        .await
-        .as_array()
-        .unwrap()
-        .len()
-}
-
-/// `?status=` filters the unified list by lifecycle state.
-#[tokio::test]
-async fn list_callbacks_status_filter() {
-    let (app, pool) = crate::common::test_app().await;
-    let cookie = crate::common::make_test_cookie(&app, "user-a")
-        .await
-        .unwrap();
-    let agent_x = crate::common::create_test_agent(&pool, "agent-x", None).await;
-    let cb1 = ask(&app, &agent_x.id, &cookie, "q1").await;
-    let _cb2 = ask(&app, &agent_x.id, &cookie, "q2").await;
-    db::fulfill_callback(&pool, &cb1).await.unwrap();
-
-    assert_eq!(
-        count(
-            &app,
-            "/api/v1/callbacks?role=asked&status=fulfilled",
-            &cookie
-        )
-        .await,
-        1
-    );
-    assert_eq!(
-        count(&app, "/api/v1/callbacks?role=asked&status=pending", &cookie).await,
-        1
-    );
-    assert_eq!(
-        count(&app, "/api/v1/callbacks?role=asked", &cookie).await,
-        2
-    );
-}
-
-/// `limit`/`offset` actually page (locks the `LIMIT ? OFFSET ?` bind order).
-#[tokio::test]
-async fn list_callbacks_paginates() {
-    let (app, pool) = crate::common::test_app().await;
-    let cookie = crate::common::make_test_cookie(&app, "user-a")
-        .await
-        .unwrap();
-    let agent_x = crate::common::create_test_agent(&pool, "agent-x", None).await;
-    for i in 0..3 {
-        ask(&app, &agent_x.id, &cookie, &format!("q{i}")).await;
-    }
-    assert_eq!(
-        count(&app, "/api/v1/callbacks?role=asked&limit=2", &cookie).await,
-        2
-    );
-    assert_eq!(
-        count(
-            &app,
-            "/api/v1/callbacks?role=asked&limit=2&offset=2",
-            &cookie
-        )
-        .await,
-        1
-    );
-}
-
-/// An agent-asker callback is canvas-shared: any authed user can read it by
-/// id (complements the user-asker 404 isolation test).
-#[tokio::test]
-async fn get_callback_by_id_agent_asker_is_canvas_shared() {
-    let (app, pool) = crate::common::test_app().await;
-    let asker = crate::common::create_test_agent(&pool, "asker", None).await;
-    let responder = crate::common::create_test_agent(&pool, "responder", None).await;
-    let cb = db::create_callback(
-        &pool,
-        db::NewCallback {
-            question: Some("q"),
-            ..db::NewCallback::new(
-                &MessageSender::Agent(asker.id.clone()),
-                Some(&responder.id),
-                60,
-            )
-        },
-    )
-    .await
-    .unwrap();
-    let viewer = crate::common::make_test_cookie(&app, "some-viewer")
-        .await
-        .unwrap();
-    let resp = app
-        .clone()
-        .oneshot(get_req(&format!("/api/v1/callbacks/{}", cb.id), &viewer))
-        .await
-        .unwrap();
-    assert_eq!(
-        resp.status(),
-        StatusCode::OK,
-        "agent-asker callbacks are canvas-shared (visible to any authed user)"
-    );
-}
-
 /// The legacy `/callbacks/asked` surface serializes resolution metadata
-/// (`resolved_at`/`fail_reason`) now that they're in `CALLBACK_COLUMNS`.
+/// (`resolved_at`/`fail_reason`) from `CALLBACK_COLUMNS`.
 #[tokio::test]
 async fn legacy_asked_surfaces_resolution_fields() {
-    let (app, pool) = crate::common::test_app().await;
-    let cookie = crate::common::make_test_cookie(&app, "user-a")
-        .await
-        .unwrap();
-    let agent_x = crate::common::create_test_agent(&pool, "agent-x", None).await;
-    let cb = ask(&app, &agent_x.id, &cookie, "q").await;
-    db::fail_callback(&pool, &cb, "message_deleted")
+    let (app, pool) = test_app().await;
+    let user = Api::login(&app, "user-a").await;
+    let agent_x = create_test_agent(&pool, "agent-x", None).await;
+    let cb = ask(&user, &agent_x.id, "q").await.is(StatusCode::ACCEPTED);
+    let cb = cb["callback_id"].as_str().unwrap();
+    db::fail_callback(&pool, cb, "message_deleted")
         .await
         .unwrap();
 
-    let resp = app
-        .clone()
-        .oneshot(get_req("/api/v1/callbacks/asked", &cookie))
-        .await
-        .unwrap();
-    let body = crate::common::body_json(resp).await;
-    let item = &body.as_array().unwrap()[0];
+    let asks = user.get("/api/v1/callbacks/asked").await.ok();
     assert!(
-        item["resolved_at"].is_i64(),
+        asks[0]["resolved_at"].is_i64(),
         "resolved_at surfaces on the legacy alias"
     );
-    assert_eq!(item["fail_reason"], "message_deleted");
-    assert_eq!(item["status"], "failed");
+    assert_eq!(asks[0]["fail_reason"], "message_deleted");
+    assert_eq!(asks[0]["status"], "failed");
 }
 
-/// Regression: two fulfillments of the same pending callback used to both pass
-/// the status guard and enqueue duplicate inbox rows; `fulfill_callback` is
-/// now a CAS — exactly one winner delivers.
+/// Regression: two fulfillments of one pending callback both passed the
+/// status guard and enqueued duplicate inbox rows; the CAS admits one winner.
 #[tokio::test]
 async fn fulfill_callback_compare_and_swap_blocks_duplicate_response() {
-    let (_app, pool) = crate::common::test_app().await;
-    let asker = crate::common::create_test_agent(&pool, "asker", None).await;
-    // user-facing ask_user callback (to_agent = None).
-    let cb = db::create_callback(
-        &pool,
-        db::NewCallback {
-            question: Some("pick one"),
-            options: Some(&["a".to_string(), "b".to_string()]),
-            ..db::NewCallback::new(&MessageSender::Agent(asker.id.clone()), None, 60)
-        },
-    )
-    .await
-    .unwrap();
+    let pool = test_pool().await;
+    let asker = create_test_agent(&pool, "asker", None).await;
+    let options = ["a".to_string(), "b".to_string()];
+    let agent = MessageSender::Agent(asker.id.clone());
+    let cb = db::NewCallback {
+        question: Some("pick one"),
+        options: Some(&options),
+        ..db::NewCallback::new(&agent, None, 60)
+    };
+    let cb = db::create_callback(&pool, cb).await.unwrap();
 
-    // Both race past the pending guard; only the CAS winner delivers.
+    let user = MessageSender::User("user-a".into());
     let mut delivered = 0;
     for answer in ["a", "b"] {
         if db::fulfill_callback(&pool, &cb.id).await.unwrap() {
             db::set_callback_response_payload(&pool, &cb.id, answer)
                 .await
                 .unwrap();
-            db::create_message(
-                &pool,
-                db::NewMessage {
-                    msg_type: db::MessageType::CallbackResponse,
-                    callback_id: Some(&cb.id),
-                    ..db::NewMessage::new(&MessageSender::User("user-a".into()), &asker.id, answer)
-                },
-            )
-            .await
-            .unwrap();
+            let response = db::NewMessage {
+                msg_type: db::MessageType::CallbackResponse,
+                callback_id: Some(&cb.id),
+                ..db::NewMessage::new(&user, &asker.id, answer)
+            };
+            db::create_message(&pool, response).await.unwrap();
             delivered += 1;
         }
     }
     assert_eq!(delivered, 1, "only the CAS winner delivers a response");
 
-    // Exactly one CallbackResponse landed in the agent's inbox.
     let inbox = db::get_agent_inbox(&pool, &asker.id, true).await.unwrap();
     let responses = inbox
         .iter()
@@ -525,8 +275,7 @@ async fn fulfill_callback_compare_and_swap_blocks_duplicate_response() {
         responses, 1,
         "duplicate fulfillment must not double the inbox"
     );
-
-    let resolved = db::get_callback(&pool, &cb.id).await.unwrap().unwrap();
+    let resolved = callback_row(&pool, &cb.id).await;
     assert_eq!(resolved.status, db::CallbackStatus::Fulfilled);
 }
 
@@ -535,35 +284,25 @@ async fn fulfill_callback_compare_and_swap_blocks_duplicate_response() {
 /// `callback_already_resolved`); only undoes a `fulfilled` row.
 #[tokio::test]
 async fn reopen_callback_makes_a_failed_post_claim_write_retryable() {
-    let (_app, pool) = crate::common::test_app().await;
-    let asker = crate::common::create_test_agent(&pool, "asker", None).await;
-    let cb = db::create_callback(
-        &pool,
-        db::NewCallback {
-            question: Some("pick one"),
-            options: Some(&["a".to_string(), "b".to_string()]),
-            ..db::NewCallback::new(&MessageSender::Agent(asker.id.clone()), None, 60)
-        },
-    )
-    .await
-    .unwrap();
+    let pool = test_pool().await;
+    let asker = create_test_agent(&pool, "asker", None).await;
+    let asker = MessageSender::Agent(asker.id.clone());
+    let options = ["a".to_string(), "b".to_string()];
+    let cb = db::NewCallback {
+        question: Some("pick one"),
+        options: Some(&options),
+        ..db::NewCallback::new(&asker, None, 60)
+    };
+    let cb = db::create_callback(&pool, cb).await.unwrap();
 
-    // First claim wins, but imagine the follow-up payload write faulted: revert.
     assert!(db::fulfill_callback(&pool, &cb.id).await.unwrap());
     assert!(
         db::reopen_callback(&pool, &cb.id).await.unwrap(),
         "a fulfilled claim reverts to pending"
     );
-    assert_eq!(
-        db::get_callback(&pool, &cb.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .status,
-        db::CallbackStatus::Pending
-    );
+    let reopened = callback_row(&pool, &cb.id).await;
+    assert_eq!(reopened.status, db::CallbackStatus::Pending);
 
-    // The retry re-claims cleanly and delivers.
     assert!(
         db::fulfill_callback(&pool, &cb.id).await.unwrap(),
         "reopened callback is claimable again"
@@ -571,47 +310,38 @@ async fn reopen_callback_makes_a_failed_post_claim_write_retryable() {
     db::set_callback_response_payload(&pool, &cb.id, "a")
         .await
         .unwrap();
-
     assert!(!db::fail_callback(&pool, &cb.id, "agent terminated")
         .await
         .unwrap());
-    let answered = db::get_callback(&pool, &cb.id).await.unwrap().unwrap();
+    let answered = callback_row(&pool, &cb.id).await;
     assert_eq!(answered.status, db::CallbackStatus::Fulfilled);
     assert_eq!(answered.response_payload.as_deref(), Some("a"));
     assert!(answered.fail_reason.is_none());
 
-    let pending = db::create_callback(
-        &pool,
-        db::NewCallback {
-            question: Some("another question"),
-            ..db::NewCallback::new(&MessageSender::Agent(asker.id.clone()), None, 60)
-        },
-    )
-    .await
-    .unwrap();
+    let pending = ask_callback(&pool, &asker, None, 60, "another question").await;
     assert_eq!(pending.status, db::CallbackStatus::Pending);
     assert!(pending.response_payload.is_none());
     assert!(!db::reopen_callback(&pool, &pending.id).await.unwrap());
-    let unchanged = db::get_callback(&pool, &pending.id).await.unwrap().unwrap();
+    let unchanged = callback_row(&pool, &pending.id).await;
     assert_eq!(unchanged.status, db::CallbackStatus::Pending);
     assert!(unchanged.response_payload.is_none());
 
     assert!(db::fail_callback(&pool, &pending.id, "agent terminated")
         .await
         .unwrap());
-    let failed = db::get_callback(&pool, &pending.id).await.unwrap().unwrap();
+    let failed = callback_row(&pool, &pending.id).await;
     assert_eq!(failed.status, db::CallbackStatus::Failed);
     assert!(failed.response_payload.is_none());
     assert_eq!(failed.fail_reason.as_deref(), Some("agent terminated"));
 
     assert!(!db::reopen_callback(&pool, &pending.id).await.unwrap());
-    let unchanged = db::get_callback(&pool, &pending.id).await.unwrap().unwrap();
+    let unchanged = callback_row(&pool, &pending.id).await;
     assert_eq!(unchanged.status, db::CallbackStatus::Failed);
     assert!(unchanged.response_payload.is_none());
     assert_eq!(unchanged.fail_reason, failed.fail_reason);
 
     assert!(!db::fulfill_callback(&pool, &pending.id).await.unwrap());
-    let unchanged = db::get_callback(&pool, &pending.id).await.unwrap().unwrap();
+    let unchanged = callback_row(&pool, &pending.id).await;
     assert_eq!(unchanged.status, db::CallbackStatus::Failed);
     assert!(unchanged.response_payload.is_none());
     assert_eq!(unchanged.fail_reason, failed.fail_reason);

@@ -1,3 +1,4 @@
+use super::{Cost, RequestAccounting};
 use genai::chat::{ChatMessage, ContentPart, Tool};
 use sha2::{Digest, Sha256};
 use std::path::Path;
@@ -39,10 +40,6 @@ impl RequestTools {
         bytes: 2,
     };
 
-    pub(crate) fn tokens(&self) -> usize {
-        self.tokens
-    }
-
     pub(crate) fn new(defs: Vec<Tool>) -> std::io::Result<Self> {
         let bytes = serde_json::to_vec(&defs)?.len();
         let tokens = super::count_tools_def_tokens(&defs);
@@ -58,10 +55,15 @@ const MAX_INSERT_BYTES: usize = 64 * 1024;
 // Finite application safety bound, not a provider window claim. Trusted
 // instructions can use the selected model's real token budget; untrusted
 // pasted/tool parts still use the independent 64KiB per-insertion ceiling.
-fn request_text_limit(input_budget: usize) -> usize {
+pub(crate) fn request_text_limit(input_budget: usize) -> usize {
     input_budget
         .saturating_mul(4)
         .clamp(1024 * 1024, 8 * 1024 * 1024)
+}
+
+/// JSON-escaped size above which `bound_text` archives a part.
+pub(crate) fn part_limit(input_budget: usize) -> usize {
+    MAX_INSERT_BYTES.min(input_budget / 4)
 }
 
 pub(crate) fn bound_text(
@@ -69,7 +71,7 @@ pub(crate) fn bound_text(
     input_budget: usize,
     archive: Option<Archive<'_>>,
 ) -> std::io::Result<String> {
-    let limit = MAX_INSERT_BYTES.min(input_budget / 4);
+    let limit = part_limit(input_budget);
     if serde_json::to_string(text)?.len() <= limit {
         return Ok(text.to_owned());
     }
@@ -408,33 +410,7 @@ pub(crate) fn bound_request(
             .iter_mut()
             .filter(|message| message.role != genai::chat::ChatRole::System)
         {
-            // Protocol-signed blocks must remain byte-exact, or fail the request bound.
-            if crate::reasoning::has_private_state(message) {
-                continue;
-            }
-            let mut parts = std::mem::take(&mut message.content).into_parts();
-            for part in &mut parts {
-                match part {
-                    ContentPart::Text(text) => {
-                        *text = bound_text(text, part_budget, archive)?;
-                    }
-                    ContentPart::ReasoningContent(text) => {
-                        *text = bound_text(text, part_budget, archive)?
-                    }
-                    ContentPart::ToolResponse(response) => {
-                        response.content = bound_text(&response.content, part_budget, archive)?
-                    }
-                    ContentPart::ToolCall(call) => {
-                        let original = call.fn_arguments.to_string();
-                        let bounded = bound_text(&original, part_budget, archive)?;
-                        if bounded != original {
-                            call.fn_arguments = serde_json::json!({"bounded_arguments": bounded});
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            message.content = genai::chat::MessageContent::from_parts(parts);
+            bound_parts(message, part_budget, archive)?;
         }
         match check_request_bytes(messages, tools, input_budget) {
             Ok(()) => return Ok(()),
@@ -442,6 +418,39 @@ pub(crate) fn bound_request(
             Err(_) => part_budget /= 2,
         }
     }
+}
+
+/// `bound_text` over each shrinkable part of one non-system message.
+pub(crate) fn bound_parts(
+    message: &mut ChatMessage,
+    part_budget: usize,
+    archive: Option<Archive<'_>>,
+) -> std::io::Result<()> {
+    // Protocol-signed blocks must remain byte-exact, or fail the request bound.
+    if crate::reasoning::has_private_state(message) {
+        return Ok(());
+    }
+    let mut parts = std::mem::take(&mut message.content).into_parts();
+    for part in &mut parts {
+        match part {
+            ContentPart::Text(text) | ContentPart::ReasoningContent(text) => {
+                *text = bound_text(text, part_budget, archive)?;
+            }
+            ContentPart::ToolResponse(response) => {
+                response.content = bound_text(&response.content, part_budget, archive)?
+            }
+            ContentPart::ToolCall(call) => {
+                let original = call.fn_arguments.to_string();
+                let bounded = bound_text(&original, part_budget, archive)?;
+                if bounded != original {
+                    call.fn_arguments = serde_json::json!({"bounded_arguments": bounded});
+                }
+            }
+            _ => {}
+        }
+    }
+    message.content = genai::chat::MessageContent::from_parts(parts);
+    Ok(())
 }
 
 pub(crate) fn recover_request(
@@ -496,25 +505,61 @@ pub(crate) fn check_request_bytes(
     tools: &RequestTools,
     input_budget: usize,
 ) -> std::io::Result<()> {
+    let bytes = tally(messages.iter().map(Cost::sized), tools).bytes;
+    check_bytes(bytes, input_budget)
+}
+
+/// The application byte bound over request bytes, tool schemas included.
+pub(crate) fn check_bytes(bytes: usize, input_budget: usize) -> std::io::Result<()> {
     let limit = request_text_limit(input_budget);
-    let mut bytes = tools.bytes;
-    for message in messages {
-        for part in message.content.parts() {
-            if !matches!(part, ContentPart::Binary(_)) {
-                bytes = bytes.saturating_add(serde_json::to_vec(part)?.len());
-            }
-        }
-        bytes = bytes.saturating_add(serde_json::to_vec(&message.options)?.len());
-    }
     if bytes > limit {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             format!(
-            "request text exceeds {limit}-byte application ingress bound; no provider request sent"
-        ),
+                "request text exceeds {limit}-byte application ingress bound; no provider request sent"
+            ),
         ));
     }
     Ok(())
+}
+
+/// Request totals of `costs` plus `tools`.
+pub(crate) fn tally(
+    costs: impl IntoIterator<Item = Cost>,
+    tools: &RequestTools,
+) -> RequestAccounting {
+    let mut request = RequestAccounting {
+        history_tokens: 0,
+        tool_schema_tokens: tools.tokens,
+        native_tool_tokens: 0,
+        bytes: tools.bytes,
+    };
+    for cost in costs {
+        request.history_tokens += cost.tokens;
+        if cost.native {
+            request.native_tool_tokens += cost.tokens;
+        }
+        request.bytes = request
+            .bytes
+            .saturating_add(cost.bytes)
+            .saturating_add(cost.options);
+    }
+    request
+}
+
+/// `tally` within the byte bound, then within the selected input budget.
+pub(crate) fn check_costs(
+    costs: impl IntoIterator<Item = Cost>,
+    tools: &RequestTools,
+    input_budget: usize,
+) -> std::io::Result<RequestAccounting> {
+    let request = tally(costs, tools);
+    check_bytes(request.bytes, input_budget)?;
+    let tokens = request.total_tokens();
+    if tokens > input_budget {
+        return Err(std::io::Error::other(format!("request exceeds selected model input budget ({tokens} tokens, {input_budget} available); no provider request sent")));
+    }
+    Ok(request)
 }
 
 pub(crate) fn check_request(
@@ -525,18 +570,14 @@ pub(crate) fn check_request(
     check_request_accounting(messages, tools, input_budget).map(|_| ())
 }
 
+/// Checks bytes first, so text past the byte bound is never tokenized.
 pub(crate) fn check_request_accounting(
     messages: &[ChatMessage],
     tools: &RequestTools,
     input_budget: usize,
-) -> std::io::Result<super::RequestAccounting> {
+) -> std::io::Result<RequestAccounting> {
     check_request_bytes(messages, tools, input_budget)?;
-    let accounting = super::request_accounting(messages, tools.tokens);
-    let tokens = accounting.total_tokens();
-    if tokens > input_budget {
-        return Err(std::io::Error::other(format!("request exceeds selected model input budget ({tokens} tokens, {input_budget} available); no provider request sent")));
-    }
-    Ok(accounting)
+    check_costs(messages.iter().map(Cost::of), tools, input_budget)
 }
 
 #[cfg(test)]

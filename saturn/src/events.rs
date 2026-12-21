@@ -1,4 +1,4 @@
-use crate::db::MessageSender;
+use crate::db::{Agent, AgentStatus, Callback, MessageSender};
 use serde::Serialize;
 use tokio::sync::broadcast;
 
@@ -491,6 +491,72 @@ pub enum SystemEvent {
 }
 
 impl SystemEvent {
+    pub fn agent_spawned(agent: &Agent) -> Self {
+        Self::AgentSpawned {
+            ephemeral_parent_id: agent.ephemeral_parent_id.clone(),
+            id: agent.id.clone(),
+            parent_id: agent.parent_id.clone(),
+            title: agent.title.clone(),
+            role: agent.role.clone(),
+            avatar_path: agent.avatar_path.clone(),
+        }
+    }
+
+    pub fn status_changed(id: impl Into<String>, status: AgentStatus) -> Self {
+        Self::AgentStatusChanged {
+            id: id.into(),
+            status: status.as_str().to_string(),
+        }
+    }
+
+    /// `from` is the asker (agent id, `user:<id>` or `system`); `to` is the
+    /// responder, or `user` for a user-facing ask.
+    pub fn callback_created(callback: &Callback) -> Self {
+        Self::CallbackCreated {
+            id: callback.id.clone(),
+            from: match &callback.asker {
+                MessageSender::Agent(id) => id.clone(),
+                MessageSender::User(id) => format!("user:{id}"),
+                MessageSender::System => "system".to_string(),
+            },
+            to: callback.to_agent.clone().unwrap_or_else(|| "user".into()),
+        }
+    }
+
+    /// The prompt for a user-facing callback row, as `agent_id` asked it.
+    pub fn ask_user(
+        agent_id: impl Into<String>,
+        agent_title: impl Into<String>,
+        callback: &Callback,
+    ) -> Self {
+        Self::AgentAskUser {
+            agent_id: agent_id.into(),
+            agent_title: agent_title.into(),
+            callback_id: callback.id.clone(),
+            question: callback.question.clone().unwrap_or_default(),
+            options: callback.options.clone().unwrap_or_default(),
+            sub_questions: callback.sub_questions.clone().unwrap_or_default(),
+            target_user: callback.target_user_id.clone(),
+            purpose: callback.purpose.clone(),
+        }
+    }
+
+    pub fn integration_updated(
+        id: impl Into<String>,
+        agent_id: impl Into<String>,
+        kind: impl Into<String>,
+        fields_changed: impl IntoIterator<Item = impl Into<String>>,
+        by: IntegrationActor,
+    ) -> Self {
+        Self::IntegrationUpdated {
+            id: id.into(),
+            agent_id: agent_id.into(),
+            kind: kind.into(),
+            fields_changed: fields_changed.into_iter().map(Into::into).collect(),
+            by,
+        }
+    }
+
     pub(crate) fn for_viewer(self, viewer_id: &str) -> Option<Self> {
         match self {
             Self::ForViewer {
@@ -787,6 +853,115 @@ mod tests {
             stamp_history_entry(json!({"role": "user"}), "self", &row).expect("an object stamps");
         assert_eq!(stamped.get("seq"), Some(&json!(7)));
         assert_eq!(stamped.get("from"), Some(&json!("self")));
+    }
+
+    fn wire(event: SystemEvent) -> serde_json::Value {
+        serde_json::to_value(event).unwrap()
+    }
+
+    fn callback(asker: serde_json::Value, extra: serde_json::Value) -> Callback {
+        let mut row = json!({"id": "cb-1", "asker": asker, "status": "pending",
+            "created_at": 0, "expected_wait_secs": 60, "kind": "ask"});
+        row.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        serde_json::from_value(row).unwrap()
+    }
+
+    #[test]
+    fn agent_spawned_carries_the_row_identity() {
+        let agent: Agent = serde_json::from_value(json!({"id": "f-1", "title": "Fork",
+            "status": "idle", "last_activity": 0, "created_at": 0, "role": "r",
+            "auto_terminate_after_callback": false, "is_skill_scout": false,
+            "parent_id": "p-1", "ephemeral_parent_id": "t-1", "avatar_path": "a.png"}))
+        .unwrap();
+        assert_eq!(
+            wire(SystemEvent::agent_spawned(&agent)),
+            json!({"type": "agent_spawned", "ephemeral_parent_id": "t-1", "id": "f-1",
+                "parent_id": "p-1", "title": "Fork", "role": "r", "avatar_path": "a.png"})
+        );
+    }
+
+    #[test]
+    fn status_changed_uses_the_status_wire_string() {
+        for (status, text) in [
+            (AgentStatus::Idle, "idle"),
+            (AgentStatus::Executing, "executing"),
+            (AgentStatus::Reconnecting, "reconnecting"),
+            (AgentStatus::Errored, "errored"),
+            (AgentStatus::Terminated, "terminated"),
+        ] {
+            assert_eq!(
+                wire(SystemEvent::status_changed("a-1", status)),
+                json!({"type": "agent_status_changed", "id": "a-1", "status": text})
+            );
+        }
+    }
+
+    #[test]
+    fn callback_created_labels_the_asker_and_responder() {
+        for (asker, to_agent, from, to) in [
+            (
+                json!({"kind": "agent", "id": "a-1"}),
+                json!(null),
+                "a-1",
+                "user",
+            ),
+            (
+                json!({"kind": "user", "id": "u-1"}),
+                json!("f-1"),
+                "user:u-1",
+                "f-1",
+            ),
+            (json!({"kind": "system"}), json!("f-2"), "system", "f-2"),
+        ] {
+            let row = callback(asker, json!({"to_agent": to_agent}));
+            assert_eq!(
+                wire(SystemEvent::callback_created(&row)),
+                json!({"type": "callback_created", "id": "cb-1", "from": from, "to": to})
+            );
+        }
+    }
+
+    #[test]
+    fn ask_user_projects_single_and_batched_rows() {
+        let agent = json!({"kind": "agent", "id": "a-1"});
+        let single = callback(
+            agent.clone(),
+            json!({"question": "Q?", "options": ["y", "n"], "target_user_id": "u-1",
+                "purpose": "integration_credential"}),
+        );
+        assert_eq!(
+            wire(SystemEvent::ask_user("a-1", "Agent", &single)),
+            json!({"type": "agent_ask_user", "agent_id": "a-1", "agent_title": "Agent",
+                "callback_id": "cb-1", "question": "Q?", "options": ["y", "n"],
+                "target_user": "u-1", "purpose": "integration_credential"})
+        );
+        let batch = callback(
+            agent,
+            json!({"sub_questions": [{"question": "Size?", "options": []}]}),
+        );
+        assert_eq!(
+            wire(SystemEvent::ask_user("a-1", "Agent", &batch)),
+            json!({"type": "agent_ask_user", "agent_id": "a-1", "agent_title": "Agent",
+                "callback_id": "cb-1", "question": "", "options": [],
+                "sub_questions": [{"question": "Size?", "options": []}],
+                "target_user": null, "purpose": null})
+        );
+    }
+
+    #[test]
+    fn integration_updated_accepts_static_and_owned_field_lists() {
+        let expected = json!({"type": "integration_updated", "id": "i-1", "agent_id": "a-1",
+            "kind": "mcp", "fields_changed": ["status", "last_error"],
+            "by": {"kind": "agent", "id": "a-1"}});
+        let by = || IntegrationActor::Agent("a-1".into());
+        let fields = ["status", "last_error"];
+        let event = SystemEvent::integration_updated("i-1", "a-1", "mcp", fields, by());
+        assert_eq!(wire(event), expected);
+        let owned = vec!["status".to_string(), "last_error".to_string()];
+        let event = SystemEvent::integration_updated("i-1", "a-1", "mcp", owned, by());
+        assert_eq!(wire(event), expected);
     }
 
     #[test]

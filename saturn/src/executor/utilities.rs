@@ -10,7 +10,7 @@ use tokio::sync::broadcast;
 use super::message_builder::build_assistant_message_with_tools_and_reasoning;
 use super::ExecutorContext;
 use crate::interrupt::InterruptCause;
-pub(super) use replay::coalesce_consecutive_user_messages;
+pub(super) use replay::{coalesce_consecutive_user_messages, replay_message};
 use replay::{
     normalize_replayed_reasoning, normalize_tool_rounds, sanitize_tool_call_ids_for_provider,
 };
@@ -526,14 +526,6 @@ impl ExecutorContext {
             .counted(self.context_config.compact_tail_tokens)
     }
 
-    pub(super) fn bound_context(
-        &self,
-        messages: &mut Vec<ChatMessage>,
-        input_budget: usize,
-    ) -> std::io::Result<bool> {
-        crate::context::ingress::bound_messages(messages, input_budget, Some(self.archive()))
-    }
-
     /// Referenced, provider-normalized copy of `messages`.
     pub(super) async fn provider_history(
         &self,
@@ -590,7 +582,11 @@ impl ExecutorContext {
         let mut history = self
             .provider_history(agent_id, &history, retry, interrupt_rx)
             .await?;
-        let projected = self.bound_context(&mut history, self.input_budget())?;
+        let projected = crate::context::ingress::bound_messages(
+            &mut history,
+            self.input_budget(),
+            Some(self.archive()),
+        )?;
         Ok((history, projected))
     }
 
@@ -993,5 +989,7 @@ pub(super) fn redact_tool_args(args: &serde_json::Value) -> String {
     }
 }
 
+#[cfg(test)]
+mod ledger_tests;
 #[cfg(test)]
 mod tests;

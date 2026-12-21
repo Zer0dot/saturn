@@ -155,31 +155,79 @@ impl FromRef<AppState> for Key {
     }
 }
 
-/// Standard JSON error response.
-#[derive(serde::Serialize)]
-struct ApiError {
-    error: String,
-    code: String,
+/// An error reply: `status` with JSON body `{"error": message, "code": code}`.
+#[derive(Debug)]
+pub(crate) struct ApiError {
+    pub status: StatusCode,
+    pub code: String,
+    pub message: String,
 }
 
-/// Build a 500 response for database errors, logging the real error server-side.
+impl ApiError {
+    pub fn new(status: StatusCode, code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            code: code.into(),
+            message: message.into(),
+        }
+    }
+
+    pub fn bad_request(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, code, message)
+    }
+
+    pub fn not_found(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::new(StatusCode::NOT_FOUND, code, message)
+    }
+
+    pub fn conflict(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::new(StatusCode::CONFLICT, code, message)
+    }
+
+    pub fn agent_not_found() -> Self {
+        Self::not_found("not_found", "Agent not found")
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        #[derive(serde::Serialize)]
+        struct Body<'a> {
+            error: &'a str,
+            code: &'a str,
+        }
+        let body = Body {
+            error: &self.message,
+            code: &self.code,
+        };
+        (self.status, axum::Json(body)).into_response()
+    }
+}
+
+/// Logs the real error server-side; the client sees a generic 500.
+impl From<sqlx::Error> for ApiError {
+    fn from(e: sqlx::Error) -> Self {
+        tracing::error!("Database error: {}", e);
+        Self::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "db_error",
+            "Internal database error",
+        )
+    }
+}
+
 fn db_error(e: sqlx::Error) -> Response {
-    tracing::error!("Database error: {}", e);
-    error_response(
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "db_error",
-        "Internal database error",
-    )
+    ApiError::from(e).into_response()
+}
+
+fn error_response(status: StatusCode, code: &str, message: &str) -> Response {
+    ApiError::new(status, code, message).into_response()
 }
 
 async fn ensure_agent_exists(state: &AppState, agent_id: &str) -> Result<(), Response> {
     match crate::db::agent_exists(&state.pool, agent_id).await {
         Ok(true) => Ok(()),
-        Ok(false) => Err(error_response(
-            StatusCode::NOT_FOUND,
-            "not_found",
-            "Agent not found",
-        )),
+        Ok(false) => Err(ApiError::agent_not_found().into_response()),
         Err(e) => Err(db_error(e)),
     }
 }
@@ -188,11 +236,7 @@ async fn ensure_agent_exists(state: &AppState, agent_id: &str) -> Result<(), Res
 async fn require_agent(pool: &SqlitePool, id: &str) -> Result<crate::db::Agent, Response> {
     match crate::db::get_agent(pool, id).await {
         Ok(Some(agent)) => Ok(agent),
-        Ok(None) => Err(error_response(
-            StatusCode::NOT_FOUND,
-            "not_found",
-            "Agent not found",
-        )),
+        Ok(None) => Err(ApiError::agent_not_found().into_response()),
         Err(e) => Err(db_error(e)),
     }
 }
@@ -203,28 +247,16 @@ const MAX_PAGINATION_LIMIT: i64 = 500;
 /// Validate `limit`/`offset` on paginated endpoints; 400 on violation.
 #[allow(clippy::result_large_err)]
 fn validate_pagination(limit: i64, offset: i64) -> Result<(), Response> {
-    if offset < 0 {
-        return Err(error_response(
-            StatusCode::BAD_REQUEST,
-            "invalid_query_param",
-            "offset must be >= 0",
-        ));
-    }
-    if limit <= 0 {
-        return Err(error_response(
-            StatusCode::BAD_REQUEST,
-            "invalid_query_param",
-            "limit must be > 0",
-        ));
-    }
-    if limit > MAX_PAGINATION_LIMIT {
-        return Err(error_response(
-            StatusCode::BAD_REQUEST,
-            "invalid_query_param",
-            &format!("limit must be <= {}", MAX_PAGINATION_LIMIT),
-        ));
-    }
-    Ok(())
+    let message = if offset < 0 {
+        "offset must be >= 0".to_string()
+    } else if limit <= 0 {
+        "limit must be > 0".to_string()
+    } else if limit > MAX_PAGINATION_LIMIT {
+        format!("limit must be <= {}", MAX_PAGINATION_LIMIT)
+    } else {
+        return Ok(());
+    };
+    Err(ApiError::bad_request("invalid_query_param", message).into_response())
 }
 
 /// Loads an agent; 404 `not_found` / 409 `agent_terminated` (detail from
@@ -236,17 +268,11 @@ pub(crate) async fn require_live_agent(
     terminated_message: &str,
 ) -> Result<crate::db::Agent, Response> {
     match crate::db::get_agent(pool, id).await {
-        Ok(Some(a)) if a.status == crate::db::AgentStatus::Terminated => Err(error_response(
-            StatusCode::CONFLICT,
-            "agent_terminated",
-            terminated_message,
-        )),
+        Ok(Some(a)) if a.status == crate::db::AgentStatus::Terminated => {
+            Err(ApiError::conflict("agent_terminated", terminated_message).into_response())
+        }
         Ok(Some(a)) => Ok(a),
-        Ok(None) => Err(error_response(
-            StatusCode::NOT_FOUND,
-            "not_found",
-            "Agent not found",
-        )),
+        Ok(None) => Err(ApiError::agent_not_found().into_response()),
         Err(e) => Err(db_error(e)),
     }
 }
@@ -263,25 +289,18 @@ pub(crate) async fn require_live_persistent_agent(
     terminated_detail: &str,
     fork_detail: &str,
 ) -> Result<crate::db::Agent, Response> {
-    match crate::db::get_agent(pool, id).await {
-        Ok(Some(a)) if a.status == crate::db::AgentStatus::Terminated => Err(error_response(
-            StatusCode::BAD_REQUEST,
-            &format!("{}_terminated", code_prefix),
-            terminated_detail,
-        )),
-        Ok(Some(a)) if a.ephemeral_parent_id.is_some() => Err(error_response(
-            StatusCode::BAD_REQUEST,
-            &format!("{}_is_ephemeral_fork", code_prefix),
-            fork_detail,
-        )),
-        Ok(Some(a)) => Ok(a),
-        Ok(None) => Err(error_response(
-            StatusCode::NOT_FOUND,
-            &format!("{}_not_found", code_prefix),
-            not_found_detail,
-        )),
-        Err(e) => Err(db_error(e)),
-    }
+    let error = match crate::db::get_agent(pool, id).await {
+        Ok(Some(a)) if a.status == crate::db::AgentStatus::Terminated => {
+            ApiError::bad_request(format!("{code_prefix}_terminated"), terminated_detail)
+        }
+        Ok(Some(a)) if a.ephemeral_parent_id.is_some() => {
+            ApiError::bad_request(format!("{code_prefix}_is_ephemeral_fork"), fork_detail)
+        }
+        Ok(Some(a)) => return Ok(a),
+        Ok(None) => ApiError::not_found(format!("{code_prefix}_not_found"), not_found_detail),
+        Err(e) => ApiError::from(e),
+    };
+    Err(error.into_response())
 }
 
 /// Verify each path canonicalizes to a location inside `uploads_dir`.
@@ -305,21 +324,6 @@ pub(crate) fn validate_attachments_in_uploads_dir(
 /// Liveness probe: 200 once the HTTP server accepts requests.
 async fn health() -> &'static str {
     "ok"
-}
-
-/// Helper to build error responses.
-fn error_response(status: StatusCode, code: &str, message: &str) -> Response {
-    let body = serde_json::to_string(&ApiError {
-        error: message.to_string(),
-        code: code.to_string(),
-    })
-    .unwrap();
-    (
-        status,
-        [(axum::http::header::CONTENT_TYPE, "application/json")],
-        body,
-    )
-        .into_response()
 }
 
 /// Build the API router with all route groups.
@@ -472,4 +476,46 @@ async fn refresh_user_store(
 ) -> axum::response::Response {
     state.user_store.refresh().await;
     next.run(request).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn parts(response: Response) -> (StatusCode, String, String) {
+        let status = response.status();
+        let content_type = response.headers()[axum::http::header::CONTENT_TYPE].clone();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        (status, content_type.to_str().unwrap().to_string(), body)
+    }
+
+    #[tokio::test]
+    async fn api_error_renders_the_standard_json_body() {
+        let json = "application/json".to_string();
+        let reply = parts(ApiError::conflict("agent_terminated", "gone").into_response()).await;
+        let body = r#"{"error":"gone","code":"agent_terminated"}"#.to_string();
+        assert_eq!(reply, (StatusCode::CONFLICT, json.clone(), body));
+        let reply = parts(db_error(sqlx::Error::RowNotFound)).await;
+        let body = r#"{"error":"Internal database error","code":"db_error"}"#.to_string();
+        assert_eq!(reply, (StatusCode::INTERNAL_SERVER_ERROR, json, body));
+    }
+
+    #[tokio::test]
+    async fn pagination_rejects_out_of_range_values_in_order() {
+        assert!(validate_pagination(MAX_PAGINATION_LIMIT, 0).is_ok());
+        for (limit, offset, message) in [
+            (0, -1, "offset must be >= 0"),
+            (0, 0, "limit must be > 0"),
+            (MAX_PAGINATION_LIMIT + 1, 0, "limit must be <= 500"),
+        ] {
+            let (status, _, body) = parts(validate_pagination(limit, offset).unwrap_err()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(body["error"], message);
+            assert_eq!(body["code"], "invalid_query_param");
+        }
+    }
 }

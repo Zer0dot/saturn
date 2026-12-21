@@ -1,26 +1,15 @@
 //! Tool-call dispatch: routes a named tool call to its handler, plus the
 //! name-validation machinery and per-path file locks that dispatch relies on.
 
+use futures::future::BoxFuture;
 use serde_json::Value;
 use sqlx::SqlitePool;
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::{Arc, Mutex, OnceLock};
 use tokio::sync::Mutex as AsyncMutex;
 
-use super::registry::{builtin_tool_names, ephemeral_tool_denied};
-use super::{
-    ask_agent, ask_user, attach_integration, attach_skill, bash, browse_skills,
-    create_http_integration, create_inbound_webhook, create_mcp_integration,
-    create_remote_mcp_integration, create_schedule, create_skill, create_watcher,
-    defer_callback_reminders, delete_http_integration, delete_schedule, delete_skill,
-    delete_watcher, detach_skill, edit_file, fork_skill, get_timezone, http_integration,
-    install_common_integration, list_common_integrations, list_http_integrations,
-    list_pending_callbacks, list_schedules, list_watchers, read_file, read_skill, read_upload,
-    request_github_repo, request_private_host, search_agents, search_integrations, send_message,
-    show_integrations, spawn_agent, uninstall_common_integration, update_http_integration,
-    update_schedule, update_skill, update_watcher, use_skill, web_search, workstream, write_file,
-    ToolContext, ToolResult,
-};
+use super::{http_integration, registry, ToolContext, ToolResult};
 
 type FileLocks = Mutex<HashMap<String, Arc<AsyncMutex<()>>>>;
 static FILE_LOCKS: OnceLock<FileLocks> = OnceLock::new();
@@ -57,7 +46,7 @@ pub async fn validate_http_integration_tool_name(
     tool_name: &str,
 ) -> Result<(), String> {
     validate_tool_name(tool_name)?;
-    if builtin_tool_names().contains(&tool_name) {
+    if registry::spec(tool_name).is_some() {
         return Err(format!(
             "Tool name '{}' collides with a built-in tool",
             tool_name
@@ -127,6 +116,28 @@ pub(crate) struct Receipt<'a> {
     pub state: DispatchState,
 }
 
+/// One builtin tool call, as dispatch hands it to the tool's handler.
+pub(crate) struct Call<'a, 'r> {
+    pub ctx: &'a ToolContext<'a>,
+    pub name: &'a str,
+    pub args: &'a Value,
+    pub activity: Option<&'a mut ToolActivity>,
+    pub receipt: &'a mut Receipt<'r>,
+}
+
+pub(crate) type Run = for<'a, 'r> fn(Call<'a, 'r>) -> BoxFuture<'a, ToolResult>;
+
+/// Boxes a handler's future; the handler may return a `ToolResult` or a `ToolOut`.
+pub(crate) fn finish<'a, R: Into<ToolResult>>(
+    out: impl Future<Output = R> + Send + 'a,
+) -> BoxFuture<'a, ToolResult> {
+    Box::pin(async move { out.await.into() })
+}
+
+pub(crate) fn fail(message: &'static str) -> BoxFuture<'static, ToolResult> {
+    Box::pin(std::future::ready(ToolResult::Error(message.into())))
+}
+
 /// Route built-in or attached tools without a chat activity sink.
 pub async fn execute_tool(ctx: &ToolContext<'_>, name: &str, args: &Value) -> ToolResult {
     execute_tool_with_activity(ctx, name, args, None, None, &mut Receipt::default()).await
@@ -142,182 +153,203 @@ pub(crate) async fn execute_tool_with_activity(
 ) -> ToolResult {
     let repaired = repair_stringified_args(args);
     let args = repaired.as_ref().unwrap_or(args);
-    if ephemeral_tool_denied(name, ctx.ephemeral_parent_id.is_some(), ctx.is_skill_scout)
-        && !super::tool_package::is_curation(name)
-    {
+    let spec = registry::spec(name);
+    if registry::fork_refused(name, ctx.ephemeral_parent_id.is_some(), ctx.is_skill_scout) {
         return ToolResult::Error(format!(
             "Tool '{}' is unavailable to ephemeral forks. You're a one-turn responder, not a state-changer — write your answer as your reply and end your turn; it goes back to whoever asked. Read-only tools (read_file, bash, web_search, ask_agent, search_agents, etc.) remain available.",
             name
         ));
     }
-    if effect.is_some()
-        && (builtin_tool_names().contains(&name) || ctx.mcp_namespace_map.contains_key(name))
-    {
+    if effect.is_some() && (spec.is_some() || ctx.mcp_namespace_map.contains_key(name)) {
         return ToolResult::Error("integration_target_changed".into());
     }
-    match name {
-        "spawn_agent" => spawn_agent::exec(ctx, args).await,
-        "send_message" => send_message::exec(ctx, args).await,
-        "search_agents" => search_agents::exec(ctx, args).await,
-        "ask_user" => ask_user::exec(ctx, args).await,
-        "request_tool_approval" => {
-            ToolResult::Error("Tool approval requires the active turn's blocked call".into())
-        }
-        "ask_agent" => ask_agent::exec(ctx, args).await,
-        "list_pending_callbacks" => list_pending_callbacks::exec(ctx, args).await,
-        "defer_callback_reminders" => defer_callback_reminders::exec(ctx, args).await,
-        "request_github_repo" => request_github_repo::exec(ctx, args).await,
-        "request_private_host" => request_private_host::exec(ctx, args).await,
-        "enter_workstream" => workstream::exec_enter(ctx, args).await,
-        "exit_workstream" => workstream::exec_exit(ctx, args).await,
-        "invite_to_workstream" => workstream::exec_invite(ctx, args).await,
-        "bash" => bash::exec(ctx, args, receipt).await,
-        "shell_read" | "shell_write" | "shell_kill" | "shell_list" => {
-            super::shell::exec(ctx, name, args).await
-        }
-        "publish_app" => super::publish_app::exec(ctx, args).await,
-        "publish_scene" => super::publish_scene::exec(ctx, args).await,
-        "processes" => super::processes::exec(ctx, args).await,
-        "read_file" => read_file::exec(ctx, args).await,
-        "search_files" => super::search_files::exec(ctx, args).await,
-        "read_upload" => read_upload::exec(ctx, args).await,
-        "edit_file" => edit_file::exec(ctx, args).await,
-        "write_file" => write_file::exec(ctx, args).await,
-        #[cfg(target_os = "linux")]
-        "recursive_remove"
-            if ctx.workspace_dir.is_some()
-                && ctx.shared_dir.is_some()
-                && super::recursive_remove_available() =>
-        {
-            super::recursive_remove::exec(ctx, args).await
-        }
-        "recursive_remove" => ToolResult::Error("Private workspace cleanup unavailable".into()),
-        "search_web" => web_search::exec(ctx, args).await,
-        "search_integrations" => search_integrations::exec(ctx, args).await,
-        "show_integrations" => {
-            let Some(activity) = activity else {
-                return ToolResult::Error("This tool needs a chat to show integrations".into());
-            };
-            show_integrations::exec(ctx, args, &mut activity.shown_integrations).await
-        }
-        "attach_integration" => attach_integration::exec(ctx, args).await,
-        "create_http_integration" => create_http_integration::exec(ctx, args).await,
-        "list_http_integrations" => list_http_integrations::exec(ctx, args).await,
-        "update_http_integration" => update_http_integration::exec(ctx, args).await,
-        "delete_http_integration" => delete_http_integration::exec(ctx, args).await,
-        "create_inbound_webhook" => create_inbound_webhook::exec(ctx, args).await,
-        "create_mcp_integration" => create_mcp_integration::exec(ctx, args).await,
-        "create_remote_mcp_integration" => {
-            create_remote_mcp_integration::exec(ctx, args, activity).await
-        }
-        "create_schedule" => create_schedule::exec(ctx, args).await,
-        "list_schedules" => list_schedules::exec(ctx, args).await,
-        "update_schedule" => update_schedule::exec(ctx, args).await,
-        "delete_schedule" => delete_schedule::exec(ctx, args).await,
-        "create_watcher" => create_watcher::exec(ctx, args).await,
-        "list_watchers" => list_watchers::exec(ctx, args).await,
-        "update_watcher" => update_watcher::exec(ctx, args).await,
-        "delete_watcher" => delete_watcher::exec(ctx, args).await,
-        "list_common_integrations" => list_common_integrations::exec(ctx, args).await,
-        "install_common_integration" => install_common_integration::exec(ctx, args, activity).await,
-        "uninstall_common_integration" => uninstall_common_integration::exec(ctx, args).await,
-        "get_timezone" => get_timezone::exec(ctx, args).await,
-        "use_skill" => use_skill::exec(ctx, args).await,
-        "browse_skills" => browse_skills::exec(ctx, args).await,
-        "read_skill" => read_skill::exec(ctx, args).await,
-        "create_skill" => create_skill::exec(ctx, args).await,
-        "fork_skill" => fork_skill::exec(ctx, args).await,
-        "update_skill" => update_skill::exec(ctx, args).await,
-        "delete_skill" => delete_skill::exec(ctx, args).await,
-        "attach_skill" => attach_skill::exec(ctx, args).await,
-        "detach_skill" => detach_skill::exec(ctx, args).await,
-        "recommend_skill" => super::recommend_skill::exec(ctx, args).await,
-        "save_tool" | "browse_tools" | "use_tool" | "attach_tool" | "detach_tool" | "swap_tool"
-        | "recommend_tool" => super::tool_package::exec(ctx, name, args).await,
+    if let Some(spec) = spec {
+        let call = Call {
+            ctx,
+            name,
+            args,
+            activity,
+            receipt,
+        };
+        return (spec.run)(call).await;
+    }
+    // MCP dispatch: `mcp_{integration}_{tool}` was injected per-turn;
+    // namespace map holds (integration_id, original_name).
+    if let Some((int_id, original_name)) = ctx.mcp_namespace_map.get(name) {
+        return call_mcp(ctx, name, int_id, original_name, args, activity).await;
+    }
+    match ctx
+        .injected_integrations
+        .iter()
+        .find(|n| n.config.get("tool_name").and_then(|v| v.as_str()) == Some(name))
+    {
+        // Host grants follow the integration: a fork runs the parent's
+        // injected tools, so it must read the parent's approvals or an
+        // inherited private-host integration dead-ends (the fork can't
+        // call request_private_host — it's on the ephemeral denylist).
+        Some(node) => http_integration::exec_in_context(ctx, node, args, effect).await,
+        None => ToolResult::Error(format!("Unknown tool: {}", name)),
+    }
+}
+
+async fn call_mcp(
+    ctx: &ToolContext<'_>,
+    name: &str,
+    int_id: &str,
+    original_name: &str,
+    args: &Value,
+    activity: Option<&mut ToolActivity>,
+) -> ToolResult {
+    let arguments = match args {
+        Value::Object(map) => Some(map.clone()),
+        Value::Null => None,
         _ => {
-            // MCP dispatch: `mcp_{integration}_{tool}` was injected per-turn;
-            // namespace map holds (integration_id, original_name).
-            if let Some((int_id, original_name)) = ctx.mcp_namespace_map.get(name) {
-                let arguments = match args {
-                    Value::Object(map) => Some(map.clone()),
-                    Value::Null => None,
-                    _ => {
-                        return ToolResult::Error(format!(
-                            "MCP tool '{}' arguments must be a JSON object, got {}",
-                            name,
-                            match args {
-                                Value::Array(_) => "array",
-                                Value::String(_) => "string",
-                                Value::Number(_) => "number",
-                                Value::Bool(_) => "bool",
-                                _ => "other",
-                            }
-                        ));
-                    }
-                };
-                let call = if activity.is_some() && ctx.ephemeral_parent_id.is_none() {
-                    ctx.mcp
-                        .call_tool_for_agent(int_id, original_name, arguments)
-                        .await
-                } else {
-                    ctx.mcp.call_tool(int_id, original_name, arguments).await
-                };
-                return match call {
-                    Ok(result) => {
-                        // In-band tool error -> ToolResult::Error, not Success.
-                        if matches!(result.is_error, Some(true)) {
-                            let text = serde_json::to_string(&result.content)
-                                .unwrap_or_else(|_| "<unserializable error content>".into());
-                            ToolResult::Error(format!("MCP tool reported error: {}", text))
-                        } else {
-                            // Text-only; binary blocks not surfaced yet.
-                            match serde_json::to_value(&result) {
-                                Ok(v) => ToolResult::Success(v),
-                                Err(e) => ToolResult::Error(format!(
-                                    "MCP tool returned ok but result didn't serialize: {}",
-                                    e
-                                )),
-                            }
-                        }
-                    }
-                    Err(crate::mcp::McpError::NeedsAuthorization(msg)) => {
-                        if let Some(activity) =
-                            activity.filter(|_| ctx.ephemeral_parent_id.is_none())
-                        {
-                            activity.awaiting_authorization.push(int_id.clone());
-                            ToolResult::Error("The integration needs authorization in chat. End your turn; Saturn will let you know when it connects.".into())
-                        } else {
-                            ToolResult::Error(msg)
-                        }
-                    }
-                    Err(e) => ToolResult::Error(format!(
-                        "MCP call failed (transport / server error): {}. The integration may have \
-                         crashed or never connected; check its status and recreate if needed.",
-                        e
-                    )),
-                };
-            }
-            if let Some(node) = ctx
-                .injected_integrations
-                .iter()
-                .find(|n| n.config.get("tool_name").and_then(|v| v.as_str()) == Some(name))
-            {
-                // Host grants follow the integration: a fork runs the parent's
-                // injected tools, so it must read the parent's approvals or an
-                // inherited private-host integration dead-ends (the fork can't
-                // call request_private_host — it's on the ephemeral denylist).
-                http_integration::exec_in_context(ctx, node, args, effect).await
+            return ToolResult::Error(format!(
+                "MCP tool '{}' arguments must be a JSON object, got {}",
+                name,
+                match args {
+                    Value::Array(_) => "array",
+                    Value::String(_) => "string",
+                    Value::Number(_) => "number",
+                    Value::Bool(_) => "bool",
+                    _ => "other",
+                }
+            ));
+        }
+    };
+    let call = if activity.is_some() && ctx.ephemeral_parent_id.is_none() {
+        ctx.mcp
+            .call_tool_for_agent(int_id, original_name, arguments)
+            .await
+    } else {
+        ctx.mcp.call_tool(int_id, original_name, arguments).await
+    };
+    match call {
+        // In-band tool error -> ToolResult::Error, not Success.
+        Ok(result) if matches!(result.is_error, Some(true)) => {
+            let text = serde_json::to_string(&result.content)
+                .unwrap_or_else(|_| "<unserializable error content>".into());
+            ToolResult::Error(format!("MCP tool reported error: {}", text))
+        }
+        // Text-only; binary blocks not surfaced yet.
+        Ok(result) => match serde_json::to_value(&result) {
+            Ok(v) => ToolResult::Success(v),
+            Err(e) => ToolResult::Error(format!(
+                "MCP tool returned ok but result didn't serialize: {}",
+                e
+            )),
+        },
+        Err(crate::mcp::McpError::NeedsAuthorization(msg)) => {
+            if let Some(activity) = activity.filter(|_| ctx.ephemeral_parent_id.is_none()) {
+                activity.awaiting_authorization.push(int_id.to_string());
+                ToolResult::Error("The integration needs authorization in chat. End your turn; Saturn will let you know when it connects.".into())
             } else {
-                ToolResult::Error(format!("Unknown tool: {}", name))
+                ToolResult::Error(msg)
             }
         }
+        Err(e) => ToolResult::Error(format!(
+            "MCP call failed (transport / server error): {}. The integration may have \
+             crashed or never connected; check its status and recreate if needed.",
+            e
+        )),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::repair_stringified_args;
+    use super::{finish, repair_stringified_args};
+    use crate::tools::{execute_tool, ToolContext, ToolError, ToolOut, ToolResult};
     use serde_json::json;
+
+    async fn error(ctx: &ToolContext<'_>, name: &str) -> String {
+        match execute_tool(ctx, name, &json!({})).await {
+            ToolResult::Error(message) => message,
+            _ => panic!("{name} did not fail"),
+        }
+    }
+
+    #[tokio::test]
+    async fn dispatch_reaches_each_hand_wired_handler_and_the_fork_gate() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        crate::db::run_migrations(&pool).await.unwrap();
+        let config = crate::config::Config::default();
+        let mut ctx = ToolContext {
+            pool: &pool,
+            agent_id: "no-such-agent",
+            config: &config.tools,
+            workspace: &config.workspace,
+            limits: &config.limits,
+            skills: &config.skills,
+            mcp_config: &config.mcp,
+            api: &config.api,
+            events: &tokio::sync::broadcast::channel(16).0,
+            sandbox: &Default::default(),
+            protected_paths: &Default::default(),
+            uploads_dir: "",
+            injected_integrations: &[],
+            resolved_tiers: &config.resolve_tiers().unwrap(),
+            workspace_dir: None,
+            shared_dir: None,
+            github: None,
+            github_config: &config.github,
+            credential_key: &crate::credentials::CredentialKey::from_secret("dispatch test"),
+            mcp: &crate::mcp::McpSupervisor::new(pool.clone(), Default::default()),
+            demos: Default::default(),
+            mcp_namespace_map: &Default::default(),
+            ephemeral_parent_id: None,
+            is_skill_scout: false,
+            interrupt_map: &Default::default(),
+            sync_parked: &crate::skills::sync_wait::new_parked(),
+            watcher_runtime: &crate::watcher::WatcherRuntime::new(),
+        };
+        for (name, expected) in [
+            (
+                "request_tool_approval",
+                "Tool approval requires the active turn's blocked call",
+            ),
+            ("enter_workstream", "Missing 'workstream_id'"),
+            ("exit_workstream", "Agent not found"),
+            ("invite_to_workstream", "Missing 'to_agent'"),
+            (
+                "show_integrations",
+                "This tool needs a chat to show integrations",
+            ),
+            ("recursive_remove", "Private workspace cleanup unavailable"),
+        ] {
+            assert_eq!(error(&ctx, name).await, expected, "{name}");
+        }
+
+        ctx.ephemeral_parent_id = Some("parent");
+        for (is_scout, name, refused) in [
+            (false, "write_file", true),
+            (false, "create_skill", true),
+            (true, "write_file", true),
+            (true, "create_skill", false),
+        ] {
+            ctx.is_skill_scout = is_scout;
+            let message = error(&ctx, name).await;
+            let refusal = format!("Tool '{name}' is unavailable to ephemeral forks.");
+            assert_eq!(message.starts_with(&refusal), refused, "{name}: {message}");
+        }
+    }
+
+    #[tokio::test]
+    async fn handlers_may_return_a_tool_result_or_a_tool_out() {
+        let ok: ToolOut = Ok(json!({"status": "done"}));
+        let ok = finish(async { ok }).await;
+        assert!(matches!(ok, ToolResult::Success(v) if v == json!({"status": "done"})));
+        let missing: ToolOut = Err("Missing 'x'".into());
+        let missing = finish(async { missing }).await;
+        assert!(matches!(missing, ToolResult::Error(m) if m == "Missing 'x'"));
+        let legacy = finish(async { ToolResult::Error("legacy".into()) }).await;
+        assert!(matches!(legacy, ToolResult::Error(m) if m == "legacy"));
+        let db = ToolError::from(sqlx::Error::RowNotFound);
+        assert_eq!(db.0, format!("DB error: {}", sqlx::Error::RowNotFound));
+    }
 
     #[test]
     fn repairs_only_a_string_that_parses_to_an_object() {

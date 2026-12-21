@@ -120,8 +120,10 @@ impl ExecutorContext {
         let (history, _) = self
             .load_provider_history(&agent.id, false, retry, interrupt_rx)
             .await?;
-        let token_count = context::count_history_tokens(&history);
-        if token_count >= self.compaction_trigger(self.input_budget()) {
+        let trigger = self.compaction_trigger(self.input_budget());
+        if let (_, Some(token_count)) =
+            context::count_history_tokens_reaching(history, trigger).await
+        {
             info!(agent_id = %agent.id, tokens = token_count, "Post-turn compaction triggered");
             match self
                 .compact_with_retry(&agent.id, token_count, Some(interrupt_rx), retry)

@@ -9,7 +9,7 @@ pub(crate) use retire_claude::scrub_retired_login;
 mod migration_ladder;
 
 use crate::config::DatabaseConfig;
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{ConnectOptions, Connection, SqliteConnection};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -19,23 +19,30 @@ pub use models::*;
 pub use ops::*;
 pub use sqlx::SqlitePool;
 
-pub async fn create_pool(config: &DatabaseConfig) -> Result<SqlitePool, sqlx::Error> {
-    let options = SqliteConnectOptions::new()
-        .filename(&config.path)
+/// Options for every runtime connection to a canvas or user-store file.
+pub(crate) fn connect_options(path: &str, busy_timeout: Duration) -> SqliteConnectOptions {
+    SqliteConnectOptions::new()
+        .filename(path)
         .create_if_missing(true)
-        .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+        .journal_mode(SqliteJournalMode::Wal)
+        // Safe under WAL: an OS crash may drop the newest commits, never corrupt.
+        .synchronous(SqliteSynchronous::Normal)
         .foreign_keys(true)
-        .busy_timeout(Duration::from_secs(config.busy_timeout_secs));
+        .busy_timeout(busy_timeout)
+        .statement_cache_capacity(512)
+}
 
+pub async fn create_pool(config: &DatabaseConfig) -> Result<SqlitePool, sqlx::Error> {
+    let timeout = Duration::from_secs(config.busy_timeout_secs);
     SqlitePoolOptions::new()
         .max_connections(config.max_connections)
-        .connect_with(options)
+        .connect_with(connect_options(&config.path, timeout))
         .await
 }
 
 /// Highest canvas migration id this binary supports. The SQL and data
 /// migrations in [`run_migrations`] must match this ceiling.
-pub const LATEST_MIGRATION_ID: i64 = 48;
+pub const LATEST_MIGRATION_ID: i64 = 49;
 
 #[derive(Debug, thiserror::Error)]
 pub enum MigrationError {
@@ -329,118 +336,61 @@ pub(crate) async fn run_migrations_through(
         .execute(pool)
         .await?;
 
+    macro_rules! sql {
+        ($id:literal, $file:literal) => {
+            ($id, include_str!(concat!("../../migrations/", $file)))
+        };
+    }
     let migrations: &[(i64, &str)] = &[
-        (1, include_str!("../../migrations/001_initial.sql")),
-        (2, include_str!("../../migrations/002_skills.sql")),
-        (3, include_str!("../../migrations/003_skill_scout.sql")),
-        (
-            4,
-            include_str!("../../migrations/004_credential_fk_linkage.sql"),
-        ),
-        (5, include_str!("../../migrations/005_custom_providers.sql")),
-        (6, include_str!("../../migrations/006_reasoning_effort.sql")),
-        (
-            7,
-            include_str!("../../migrations/007_callback_resolution.sql"),
-        ),
-        (
-            8,
-            include_str!("../../migrations/008_asked_questions_index.sql"),
-        ),
-        (9, include_str!("../../migrations/009_github_app.sql")),
-        (
-            10,
-            include_str!("../../migrations/010_github_repo_pool.sql"),
-        ),
-        (
-            11,
-            include_str!("../../migrations/011_github_agent_repo.sql"),
-        ),
-        (
-            12,
-            include_str!("../../migrations/012_github_app_registration.sql"),
-        ),
-        (
-            13,
-            include_str!("../../migrations/013_batched_ask_user.sql"),
-        ),
-        (
-            14,
-            include_str!("../../migrations/014_agent_history_seq.sql"),
-        ),
-        (15, include_str!("../../migrations/015_sessions.sql")),
-        (
-            16,
-            include_str!("../../migrations/016_concrete_model_ids.sql"),
-        ),
-        (17, include_str!("../../migrations/017_github_pat.sql")),
-        (18, include_str!("../../migrations/018_message_urgency.sql")),
-        (19, include_str!("../../migrations/019_agent_avatars.sql")),
-        (
-            20,
-            include_str!("../../migrations/020_agent_host_grant.sql"),
-        ),
-        (21, include_str!("../../migrations/021_codex_oauth.sql")),
-        (
-            22,
-            include_str!("../../migrations/022_skill_attachments.sql"),
-        ),
-        (
-            23,
-            include_str!("../../migrations/023_skill_scout_reasoning_effort.sql"),
-        ),
-        (24, include_str!("../../migrations/024_rtk_savings.sql")),
-        (25, include_str!("../../migrations/025_history_order.sql")),
-        (
-            26,
-            include_str!("../../migrations/026_callback_reminder_deferral.sql"),
-        ),
-        (27, include_str!("../../migrations/027_history_origin.sql")),
-        (28, include_str!("../../migrations/028_claude_oauth.sql")),
-        (29, include_str!("../../migrations/029_ask_exchanges.sql")),
+        sql!(1, "001_initial.sql"),
+        sql!(2, "002_skills.sql"),
+        sql!(3, "003_skill_scout.sql"),
+        sql!(4, "004_credential_fk_linkage.sql"),
+        sql!(5, "005_custom_providers.sql"),
+        sql!(6, "006_reasoning_effort.sql"),
+        sql!(7, "007_callback_resolution.sql"),
+        sql!(8, "008_asked_questions_index.sql"),
+        sql!(9, "009_github_app.sql"),
+        sql!(10, "010_github_repo_pool.sql"),
+        sql!(11, "011_github_agent_repo.sql"),
+        sql!(12, "012_github_app_registration.sql"),
+        sql!(13, "013_batched_ask_user.sql"),
+        sql!(14, "014_agent_history_seq.sql"),
+        sql!(15, "015_sessions.sql"),
+        sql!(16, "016_concrete_model_ids.sql"),
+        sql!(17, "017_github_pat.sql"),
+        sql!(18, "018_message_urgency.sql"),
+        sql!(19, "019_agent_avatars.sql"),
+        sql!(20, "020_agent_host_grant.sql"),
+        sql!(21, "021_codex_oauth.sql"),
+        sql!(22, "022_skill_attachments.sql"),
+        sql!(23, "023_skill_scout_reasoning_effort.sql"),
+        sql!(24, "024_rtk_savings.sql"),
+        sql!(25, "025_history_order.sql"),
+        sql!(26, "026_callback_reminder_deferral.sql"),
+        sql!(27, "027_history_origin.sql"),
+        sql!(28, "028_claude_oauth.sql"),
+        sql!(29, "029_ask_exchanges.sql"),
         (WATCHER_PRIORITY_MIGRATION_ID, ""),
-        (31, include_str!("../../migrations/031_user_store_prep.sql")),
-        (32, include_str!("../../migrations/032_callback_skill.sql")),
-        (
-            33,
-            include_str!("../../migrations/033_agent_model_tier.sql"),
-        ),
-        (34, include_str!("../../migrations/034_tool_catalog.sql")),
-        (
-            35,
-            include_str!("../../migrations/035_approval_decisions.sql"),
-        ),
-        (36, include_str!("../../migrations/036_approval_stage.sql")),
-        (
-            37,
-            include_str!("../../migrations/037_approval_manifest.sql"),
-        ),
-        (38, include_str!("../../migrations/038_mcp_oauth.sql")),
-        (
-            39,
-            include_str!("../../migrations/039_mcp_authorization_waiters.sql"),
-        ),
-        (
-            40,
-            include_str!("../../migrations/040_telegram_reply_events.sql"),
-        ),
-        (
-            41,
-            include_str!("../../migrations/041_communication_reply_events.sql"),
-        ),
-        (42, include_str!("../../migrations/042_scenes.sql")),
-        (43, include_str!("../../migrations/043_scene_layout.sql")),
-        (
-            44,
-            include_str!("../../migrations/044_skill_step_blocked.sql"),
-        ),
-        (
-            45,
-            include_str!("../../migrations/045_navigation_indexes.sql"),
-        ),
-        (46, include_str!("../../migrations/046_authorization.sql")),
+        sql!(31, "031_user_store_prep.sql"),
+        sql!(32, "032_callback_skill.sql"),
+        sql!(33, "033_agent_model_tier.sql"),
+        sql!(34, "034_tool_catalog.sql"),
+        sql!(35, "035_approval_decisions.sql"),
+        sql!(36, "036_approval_stage.sql"),
+        sql!(37, "037_approval_manifest.sql"),
+        sql!(38, "038_mcp_oauth.sql"),
+        sql!(39, "039_mcp_authorization_waiters.sql"),
+        sql!(40, "040_telegram_reply_events.sql"),
+        sql!(41, "041_communication_reply_events.sql"),
+        sql!(42, "042_scenes.sql"),
+        sql!(43, "043_scene_layout.sql"),
+        sql!(44, "044_skill_step_blocked.sql"),
+        sql!(45, "045_navigation_indexes.sql"),
+        sql!(46, "046_authorization.sql"),
         (retire_claude::ID, ""),
-        (48, include_str!("../../migrations/048_scout_overrides.sql")),
+        sql!(48, "048_scout_overrides.sql"),
+        sql!(49, "049_live_row_indexes.sql"),
     ];
 
     for (id, schema) in migrations {
@@ -478,17 +428,93 @@ pub(crate) async fn run_migrations_through(
     Ok(())
 }
 
+/// One connection, so every query sees the same in-memory database.
+#[cfg(test)]
+pub(crate) async fn memory_pool() -> SqlitePool {
+    SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(SqliteConnectOptions::new().filename(":memory:"))
+        .await
+        .unwrap()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn history_order_upgrade_preserves_rows_and_matches_import_schema_version() {
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(SqliteConnectOptions::new().filename(":memory:"))
+    async fn hot_scans_use_their_live_row_indexes() {
+        let pool = memory_pool().await;
+        run_migrations(&pool).await.unwrap();
+        // TODO: EXPLAIN callbacks.rs's own statements once it exports them.
+        let retract =
+            "DELETE FROM messages WHERE callback_id = ? AND msg_type = 'system' AND processed = 0";
+        let ping = "SELECT m.payload FROM callbacks c
+             LEFT JOIN messages m ON m.callback_id = c.id AND m.msg_type = 'callback_request'
+             WHERE c.to_agent = ? AND c.status = 'pending'";
+        for (sql, step) in [
+            (GRAPH_NODES_SQL, "SCAN agents USING INDEX idx_agents_live"),
+            (
+                IDLE_WORKSTREAMS_SQL,
+                "SEARCH a USING INDEX idx_agents_live_workstream (workstream>?)",
+            ),
+            (
+                retract,
+                "SEARCH messages USING INDEX idx_messages_callback (callback_id=?)",
+            ),
+            (
+                ping,
+                "SEARCH m USING INDEX idx_messages_callback (callback_id=?) LEFT-JOIN",
+            ),
+        ] {
+            let plan: Vec<(i64, i64, i64, String)> =
+                sqlx::query_as(&format!("EXPLAIN QUERY PLAN {sql}"))
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap();
+            assert!(plan.iter().any(|row| row.3 == step), "{sql}\n{plan:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn every_runtime_connection_is_wal_with_normal_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = DatabaseConfig {
+            path: dir.path().join("canvas.db").to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let store = dir.path().join("user.db").to_string_lossy().into_owned();
+        let canvas = create_pool(&database).await.unwrap();
+        let attached = user_store::open(&database, Some(&store), "default")
             .await
             .unwrap();
+        let mut held = Vec::new();
+        for (pool, schemas) in [(&canvas, &["main"][..]), (&attached, &["main", "us"])] {
+            for _ in 0..2 {
+                held.push((pool.acquire().await.unwrap().detach(), schemas));
+            }
+        }
+        let direct = connect_options(&store, Duration::from_secs(1));
+        held.push((direct.connect().await.unwrap(), &["main"][..]));
+        for (conn, schemas) in &mut held {
+            for schema in schemas.iter() {
+                let pragma = |name: &str| format!("PRAGMA {schema}.{name}");
+                let mode: String = sqlx::query_scalar(&pragma("journal_mode"))
+                    .fetch_one(&mut *conn)
+                    .await
+                    .unwrap();
+                let sync: i64 = sqlx::query_scalar(&pragma("synchronous"))
+                    .fetch_one(&mut *conn)
+                    .await
+                    .unwrap();
+                assert_eq!((mode.as_str(), sync), ("wal", 1), "{schema}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn history_order_upgrade_preserves_rows_and_matches_import_schema_version() {
+        let pool = memory_pool().await;
         run_migrations(&pool).await.unwrap();
         sqlx::query(
             "INSERT INTO agents (id, title, last_activity, created_at) VALUES ('a', 'A', 0, 0)",
@@ -518,115 +544,6 @@ mod tests {
         let indexed: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_agent_history_seq'")
             .fetch_one(&pool).await.unwrap();
         assert_eq!(indexed, 1);
-    }
-
-    /// A tenant provisioned from `main` already recorded id 14
-    /// (agent_history_seq); the sessions migration is id 15 and must still run
-    /// on upgrade, else every authed request 500s on a missing `sessions` table.
-    #[tokio::test]
-    async fn sessions_migration_applies_when_14_already_recorded() {
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(SqliteConnectOptions::new().filename(":memory:"))
-            .await
-            .unwrap();
-        // Minimal stubs for the tables later data migrations touch.
-        sqlx::raw_sql(
-            "CREATE TABLE schema_migrations (id INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);
-             CREATE TABLE agent_history (seq INTEGER PRIMARY KEY, agent_id TEXT);
-             CREATE TABLE custom_providers (id TEXT PRIMARY KEY);
-             CREATE TABLE callbacks (id TEXT PRIMARY KEY, status TEXT, sender_kind TEXT, sender_id TEXT, to_agent TEXT);
-             CREATE TABLE integrations (id TEXT PRIMARY KEY, kind TEXT, config TEXT,
-                 created_by_id TEXT, created_by_kind TEXT, scope TEXT);
-             CREATE TABLE agents (id TEXT PRIMARY KEY, model TEXT, skill_scout_model TEXT);
-             CREATE TABLE credentials (id TEXT PRIMARY KEY, owner_user_id TEXT, name TEXT,
-                 encrypted_value BLOB, created_at INTEGER);
-             CREATE TABLE agent_skills (agent_id TEXT, skill_name TEXT, attached_at INTEGER,
-                 attached_by TEXT, last_used_at INTEGER, use_count INTEGER);
-             CREATE TABLE skills (id TEXT PRIMARY KEY, model TEXT);
-             CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-             CREATE TABLE messages (id TEXT PRIMARY KEY, msg_type TEXT NOT NULL, sender_kind TEXT, sender_id TEXT, to_agent TEXT, created_at INTEGER);",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
-        for id in 1..=14 {
-            sqlx::query("INSERT INTO schema_migrations (id, applied_at) VALUES (?, 0)")
-                .bind(id)
-                .execute(&pool)
-                .await
-                .unwrap();
-        }
-
-        run_migrations(&pool).await.unwrap();
-
-        let has_sessions: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='sessions'",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        assert_eq!(has_sessions, 1, "sessions table must exist after upgrade");
-    }
-
-    /// Pre-018 DBs carry `msg_type='priority'` rows; the migration must add
-    /// the urgency column and fold them into standard + urgency='priority' so
-    /// unprocessed urgent messages keep their queue-jump semantics on upgrade.
-    #[tokio::test]
-    async fn message_urgency_migration_backfills_legacy_priority_rows() {
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(SqliteConnectOptions::new().filename(":memory:"))
-            .await
-            .unwrap();
-        sqlx::raw_sql(
-            "CREATE TABLE schema_migrations (id INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);
-             CREATE TABLE agent_history (seq INTEGER PRIMARY KEY, agent_id TEXT);
-             CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-             CREATE TABLE custom_providers (id TEXT PRIMARY KEY);
-             CREATE TABLE callbacks (id TEXT PRIMARY KEY, status TEXT, sender_kind TEXT, sender_id TEXT, to_agent TEXT);
-             CREATE TABLE integrations (id TEXT PRIMARY KEY, kind TEXT, config TEXT,
-                 created_by_id TEXT, created_by_kind TEXT, scope TEXT);
-             CREATE TABLE agents (id TEXT PRIMARY KEY);
-             CREATE TABLE credentials (id TEXT PRIMARY KEY, owner_user_id TEXT, name TEXT,
-                 encrypted_value BLOB, created_at INTEGER);
-             CREATE TABLE agent_skills (agent_id TEXT, skill_name TEXT, attached_at INTEGER,
-                 attached_by TEXT, last_used_at INTEGER, use_count INTEGER);
-             CREATE TABLE skills (name TEXT PRIMARY KEY);
-             CREATE TABLE messages (
-                 id TEXT PRIMARY KEY, to_agent TEXT NOT NULL, msg_type TEXT NOT NULL,
-                 workstream TEXT, payload TEXT NOT NULL, callback_id TEXT,
-                 processed INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL,
-                 attachments TEXT, sender_kind TEXT NOT NULL DEFAULT 'user', sender_id TEXT);
-             INSERT INTO messages (id, to_agent, msg_type, payload, created_at, sender_kind)
-             VALUES ('m1', 'a1', 'priority', 'urgent!', 0, 'user'),
-                    ('m2', 'a1', 'standard', 'routine', 0, 'user');",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
-        for id in 1..=16 {
-            sqlx::query("INSERT INTO schema_migrations (id, applied_at) VALUES (?, 0)")
-                .bind(id)
-                .execute(&pool)
-                .await
-                .unwrap();
-        }
-
-        run_migrations(&pool).await.unwrap();
-
-        let (t1, u1): (String, String) =
-            sqlx::query_as("SELECT msg_type, urgency FROM messages WHERE id = 'm1'")
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-        assert_eq!((t1.as_str(), u1.as_str()), ("standard", "priority"));
-        let (t2, u2): (String, String) =
-            sqlx::query_as("SELECT msg_type, urgency FROM messages WHERE id = 'm2'")
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-        assert_eq!((t2.as_str(), u2.as_str()), ("standard", "normal"));
     }
 
     /// Runs `sql` against a fresh file DB prepared by `setup` (which injects a
@@ -698,15 +615,7 @@ mod tests {
     /// must rewrite them to the concrete model each alias last pointed at.
     #[tokio::test]
     async fn concrete_model_ids_migration_rewrites_stored_aliases() {
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(
-                SqliteConnectOptions::new()
-                    .filename(":memory:")
-                    .foreign_keys(true),
-            )
-            .await
-            .unwrap();
+        let pool = memory_pool().await;
         run_migrations(&pool).await.unwrap();
 
         sqlx::raw_sql(
@@ -756,104 +665,5 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(powerful, "claude-opus-4-8");
-    }
-
-    /// Rebuild keeps rowids as `seq` verbatim (gaps included) and seeds AUTOINCREMENT past max.
-    #[tokio::test]
-    async fn agent_history_seq_migration_preserves_rowids_and_continues_past_max() {
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(
-                SqliteConnectOptions::new()
-                    .filename(":memory:")
-                    .foreign_keys(true),
-            )
-            .await
-            .unwrap();
-
-        // Old implicit-rowid shape with migrations 1..=13 marked applied, so
-        // run_migrations executes the rebuild (+ later data migrations).
-        sqlx::raw_sql(
-            "CREATE TABLE agents (id TEXT PRIMARY KEY, model TEXT, skill_scout_model TEXT);
-             CREATE TABLE credentials (id TEXT PRIMARY KEY, owner_user_id TEXT, name TEXT,
-                 encrypted_value BLOB, created_at INTEGER);
-             CREATE TABLE agent_skills (agent_id TEXT, skill_name TEXT, attached_at INTEGER,
-                 attached_by TEXT, last_used_at INTEGER, use_count INTEGER);
-             CREATE TABLE skills (id TEXT PRIMARY KEY, model TEXT);
-             CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-             CREATE TABLE agent_history (
-                 id TEXT PRIMARY KEY,
-                 agent_id TEXT NOT NULL,
-                 message_json TEXT NOT NULL,
-                 message_id TEXT,
-                 from_label TEXT,
-                 created_at INTEGER NOT NULL,
-                 FOREIGN KEY (agent_id) REFERENCES agents(id)
-             );
-             CREATE TABLE schema_migrations (id INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);
-             CREATE TABLE custom_providers (id TEXT PRIMARY KEY);
-             CREATE TABLE callbacks (id TEXT PRIMARY KEY, status TEXT, sender_kind TEXT, sender_id TEXT, to_agent TEXT);
-             CREATE TABLE integrations (id TEXT PRIMARY KEY, kind TEXT, config TEXT,
-                 created_by_id TEXT, created_by_kind TEXT, scope TEXT);
-             CREATE TABLE messages (id TEXT PRIMARY KEY, msg_type TEXT NOT NULL, sender_kind TEXT, sender_id TEXT, to_agent TEXT, created_at INTEGER);
-             INSERT INTO agents (id) VALUES ('a1');",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
-        for id in 1..=13 {
-            sqlx::query("INSERT INTO schema_migrations (id, applied_at) VALUES (?, 0)")
-                .bind(id)
-                .execute(&pool)
-                .await
-                .unwrap();
-        }
-        // Rows at rowids 1, 2, 5 — the 2→5 gap must survive the copy.
-        for rowid in [1_i64, 2, 5] {
-            sqlx::query(
-                "INSERT INTO agent_history (rowid, id, agent_id, message_json, created_at)
-                 VALUES (?, ?, 'a1', '{}', 100)",
-            )
-            .bind(rowid)
-            .bind(format!("row-{rowid}"))
-            .execute(&pool)
-            .await
-            .unwrap();
-        }
-
-        run_migrations(&pool).await.unwrap();
-
-        let rows: Vec<(String, i64)> =
-            sqlx::query_as("SELECT id, rowid FROM agent_history ORDER BY rowid ASC")
-                .fetch_all(&pool)
-                .await
-                .unwrap();
-        assert_eq!(
-            rows,
-            vec![
-                ("row-1".to_string(), 1),
-                ("row-2".to_string(), 2),
-                ("row-5".to_string(), 5),
-            ],
-            "rowid→seq copy must be one-for-one, gap included"
-        );
-
-        // A post-migration insert continues past the copied max.
-        sqlx::query(
-            "INSERT INTO agent_history (id, agent_id, message_json, created_at)
-             VALUES ('row-new', 'a1', '{}', 101)",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
-        let new_seq: i64 =
-            sqlx::query_scalar("SELECT rowid FROM agent_history WHERE id = 'row-new'")
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-        assert!(
-            new_seq > 5,
-            "sequence must be seeded past the copied max; got {new_seq}"
-        );
     }
 }

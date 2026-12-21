@@ -77,53 +77,12 @@ pub(crate) async fn run(bash: crate::config::BashConfig) {
         .await
         .unwrap();
     db::run_migrations(&pool).await.unwrap();
-    let executor = ExecutorContext {
-        pool: pool.clone(),
-        model: Arc::new("test".into()),
-        reasoning_effort: Arc::new("off".into()),
-        tools_config: {
-            let mut tools = config.tools.clone();
-            tools.read_file.max_binary_read_bytes = 4;
-            tools
-        },
-        workspace_config: Default::default(),
-        mcp_config: config.mcp.clone(),
-        limits_config: config.limits.clone(),
-        skills_config: config.skills.clone(),
-        api_config: config.api.clone(),
-        context_config: config.context.clone(),
-        max_output_tokens: None,
-        max_output_override: None,
-        uploads_dir: config.uploads.dir.clone(),
-        events: tokio::sync::broadcast::channel(64).0,
-        sandbox: Default::default(),
-        protected_paths: Default::default(),
-        client: genai::Client::new().expect("genai client builds"),
-        resolved_tiers: Arc::new(config.resolve_tiers().unwrap()),
+    let mut executor = ExecutorContext {
         workspace_dir: Some("/data/workspace".into()),
         shared_dir: Some("/data/workspace/shared".into()),
-        credential_key: Arc::new(crate::credentials::CredentialKey::from_secret(
-            "disposable-test-key-00000000000000000000000",
-        )),
-        mcp: crate::mcp::McpSupervisor::new(pool.clone(), Default::default()),
-        demos: Default::default(),
-        interrupt_map: Default::default(),
-        provider_keys: Arc::new(std::sync::RwLock::new(
-            crate::provider_keys::ProviderKeys::empty(),
-        )),
-        models_overrides: Default::default(),
-        model_context: Default::default(),
-        discovered_models: Default::default(),
-        scout_tracker: crate::skills::scout::new_tracker(),
-        skills_prompt_cache: crate::skills::prompt_cache::new_cache(),
-        sync_parked: crate::skills::sync_wait::new_parked(),
-        watcher_runtime: crate::watcher::WatcherRuntime::new(),
-        github_config: config.github.clone(),
-        github_token_cache: crate::github_app::GithubTokenCache::new(),
-        token_ratio: Default::default(),
-        selfhost_native: false,
-        config: Arc::new(config.clone()),
+        ..ExecutorContext::for_tests(pool.clone(), config.clone())
     };
+    executor.tools_config.read_file.max_binary_read_bytes = 4;
     let sender = db::create_agent(&pool, db::NewAgent::new("queued-probe-sender"))
         .await
         .unwrap();

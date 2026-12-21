@@ -62,18 +62,6 @@ fn fixtures() -> BTreeMap<i64, Fixture> {
         .collect()
 }
 
-async fn memory_pool() -> SqlitePool {
-    SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(
-            SqliteConnectOptions::new()
-                .filename(":memory:")
-                .foreign_keys(true),
-        )
-        .await
-        .unwrap()
-}
-
 async fn schema(pool: &SqlitePool) -> Vec<(String, String, Option<String>)> {
     sqlx::query_as(
         "SELECT type, name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name",
@@ -81,6 +69,13 @@ async fn schema(pool: &SqlitePool) -> Vec<(String, String, Option<String>)> {
     .fetch_all(pool)
     .await
     .unwrap()
+}
+
+async fn settings(pool: &SqlitePool) -> Vec<(String, String)> {
+    sqlx::query_as("SELECT key, value FROM settings ORDER BY key")
+        .fetch_all(pool)
+        .await
+        .unwrap()
 }
 
 async fn max_applied(pool: &SqlitePool) -> i64 {
@@ -289,129 +284,11 @@ async fn model_tier_migration_crash_rolls_back_and_preserves_legacy_pins() {
     }
 }
 
+/// Every self-recording migration rolls back whole when its marker write
+/// fails, survives a restart, and applies cleanly once the fault is gone.
 #[tokio::test]
-async fn catalog_marker_failure_rolls_back_shapes_and_can_retry() {
-    let dir = tempfile::tempdir().unwrap();
-    let cfg = DatabaseConfig {
-        path: dir.path().join("ladder.db").to_string_lossy().into_owned(),
-        ..Default::default()
-    };
-    let pool = create_pool(&cfg).await.unwrap();
-    run_migrations_through(&pool, 33).await.unwrap();
-    sqlx::query("CREATE TRIGGER fail_catalog BEFORE INSERT ON schema_migrations WHEN NEW.id=34 BEGIN SELECT RAISE(ABORT,'fixture'); END").execute(&pool).await.unwrap();
-    assert!(run_migrations(&pool).await.is_err());
-    pool.close().await;
-    let pool = create_pool(&cfg).await.unwrap();
-    assert_eq!(max_applied(&pool).await, 33);
-    let partial:i64=sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('tool_packages','tool_pins','tool_local_uses','tool_applied_notices','tool_pin_notices')").fetch_one(&pool).await.unwrap();
-    assert_eq!(partial, 0);
-    sqlx::query("DROP TRIGGER fail_catalog")
-        .execute(&pool)
-        .await
-        .unwrap();
-    run_migrations(&pool).await.unwrap();
-}
-
-#[tokio::test]
-async fn mcp_waiter_migration_marker_failure_rolls_back_table() {
-    let dir = tempfile::tempdir().unwrap();
-    let cfg = DatabaseConfig {
-        path: dir.path().join("waiters.db").to_string_lossy().into_owned(),
-        ..Default::default()
-    };
-    let pool = create_pool(&cfg).await.unwrap();
-    run_migrations_through(&pool, 38).await.unwrap();
-    sqlx::query("CREATE TRIGGER fail_waiter_marker BEFORE INSERT ON schema_migrations WHEN NEW.id=39 BEGIN SELECT RAISE(ABORT,'fixture'); END")
-        .execute(&pool)
-        .await
-        .unwrap();
-    let before = schema(&pool).await;
-    assert!(run_migrations(&pool).await.is_err());
-    pool.close().await;
-    let pool = create_pool(&cfg).await.unwrap();
-    assert_eq!(max_applied(&pool).await, 38);
-    assert_eq!(schema(&pool).await, before);
-    sqlx::query("DROP TRIGGER fail_waiter_marker")
-        .execute(&pool)
-        .await
-        .unwrap();
-    run_migrations(&pool).await.unwrap();
-    assert_eq!(max_applied(&pool).await, LATEST_MIGRATION_ID);
-}
-
-#[tokio::test]
-async fn telegram_reply_migration_marker_failure_rolls_back_table() {
-    let dir = tempfile::tempdir().unwrap();
-    let cfg = DatabaseConfig {
-        path: dir
-            .path()
-            .join("telegram.db")
-            .to_string_lossy()
-            .into_owned(),
-        ..Default::default()
-    };
-    let pool = create_pool(&cfg).await.unwrap();
-    run_migrations_through(&pool, 39).await.unwrap();
-    sqlx::query("CREATE TRIGGER fail_reply_marker BEFORE INSERT ON schema_migrations WHEN NEW.id=40 BEGIN SELECT RAISE(ABORT,'fixture'); END")
-        .execute(&pool)
-        .await
-        .unwrap();
-    let before = schema(&pool).await;
-    assert!(run_migrations(&pool).await.is_err());
-    pool.close().await;
-    let pool = create_pool(&cfg).await.unwrap();
-    assert_eq!(max_applied(&pool).await, 39);
-    assert_eq!(schema(&pool).await, before);
-    sqlx::query("DROP TRIGGER fail_reply_marker")
-        .execute(&pool)
-        .await
-        .unwrap();
-    run_migrations(&pool).await.unwrap();
-    assert_eq!(max_applied(&pool).await, LATEST_MIGRATION_ID);
-}
-
-#[tokio::test]
-async fn communication_reply_migration_marker_failure_rolls_back_table() {
-    let dir = tempfile::tempdir().unwrap();
-    let cfg = DatabaseConfig {
-        path: dir
-            .path()
-            .join("communication.db")
-            .to_string_lossy()
-            .into_owned(),
-        ..Default::default()
-    };
-    let pool = create_pool(&cfg).await.unwrap();
-    run_migrations_through(&pool, 40).await.unwrap();
-    sqlx::query("CREATE TRIGGER fail_reply_marker BEFORE INSERT ON schema_migrations WHEN NEW.id=41 BEGIN SELECT RAISE(ABORT,'fixture'); END")
-        .execute(&pool)
-        .await
-        .unwrap();
-    let legacy = "approval_telegram_destination:legacy";
-    let unrelated = "approval_telegram_destination_other";
-    for key in [legacy, unrelated] {
-        set_setting(&pool, key, "fixture").await.unwrap();
-    }
-    let before = schema(&pool).await;
-    assert!(run_migrations(&pool).await.is_err());
-    pool.close().await;
-    let pool = create_pool(&cfg).await.unwrap();
-    assert_eq!(max_applied(&pool).await, 40);
-    assert_eq!(schema(&pool).await, before);
-    assert!(get_setting(&pool, legacy).await.unwrap().is_some());
-    sqlx::query("DROP TRIGGER fail_reply_marker")
-        .execute(&pool)
-        .await
-        .unwrap();
-    run_migrations(&pool).await.unwrap();
-    assert_eq!(max_applied(&pool).await, LATEST_MIGRATION_ID);
-    assert!(get_setting(&pool, legacy).await.unwrap().is_none());
-    assert!(get_setting(&pool, unrelated).await.unwrap().is_some());
-}
-
-#[tokio::test]
-async fn schema_migration_marker_failure_rolls_back_schema() {
-    for version in [42, 43, 44, 45, 46, 47, 48] {
+async fn self_recording_migration_marker_failure_rolls_back_schema_and_data() {
+    for version in FIRST_SELF_RECORDING_SQL + 1..=LATEST_MIGRATION_ID {
         let dir = tempfile::tempdir().unwrap();
         let cfg = DatabaseConfig {
             path: dir.path().join("schema.db").to_string_lossy().into_owned(),
@@ -420,13 +297,20 @@ async fn schema_migration_marker_failure_rolls_back_schema() {
         let pool = create_pool(&cfg).await.unwrap();
         run_migrations_through(&pool, version - 1).await.unwrap();
         sqlx::query(&format!("CREATE TRIGGER fail_marker BEFORE INSERT ON schema_migrations WHEN NEW.id={version} BEGIN SELECT RAISE(ABORT,'fixture'); END"))
-        .execute(&pool).await.unwrap();
-        let before = schema(&pool).await;
+            .execute(&pool)
+            .await
+            .unwrap();
+        // 041 deletes this key, so its failed run must restore it.
+        set_setting(&pool, "approval_telegram_destination:legacy", "fixture")
+            .await
+            .unwrap();
+        let before = (schema(&pool).await, settings(&pool).await);
         assert!(run_migrations(&pool).await.is_err());
         pool.close().await;
         let pool = create_pool(&cfg).await.unwrap();
         assert_eq!(max_applied(&pool).await, version - 1);
-        assert_eq!(schema(&pool).await, before);
+        let after = (schema(&pool).await, settings(&pool).await);
+        assert_eq!(after, before, "migration {version}");
         sqlx::query("DROP TRIGGER fail_marker")
             .execute(&pool)
             .await

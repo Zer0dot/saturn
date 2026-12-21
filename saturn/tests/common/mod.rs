@@ -1,5 +1,24 @@
-// Unused per test binary (each test is its own crate); allow dead_code module-wide.
-#![allow(dead_code)]
+// Each test binary is its own crate and uses only part of the kit.
+#![allow(dead_code, unused_imports)]
+
+mod http;
+mod llm;
+mod rig;
+mod seed;
+
+pub use http::{Api, Reply};
+pub use llm::{
+    anthropic_sse, llm_client, llm_requests, mock_llm, openai_chat_sse, openai_tool_call,
+    sse_events, InOrder,
+};
+pub use rig::{
+    exec_tool, exec_tool_with, exec_tool_with_events, run_turn, test_executor, ToolResultExt,
+    ToolRig,
+};
+pub use seed::{
+    agent_row, ask_callback, callback_row, drain, exec, fork, history_len, insert_user, say,
+    scalar, terminate,
+};
 
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
@@ -63,14 +82,24 @@ pub fn test_credential_key() -> Arc<CredentialKey> {
 
 /// Empty `InterruptMap` for tests that need one but don't need it populated.
 pub fn empty_interrupt_map() -> saturn::InterruptMap {
-    Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()))
+    Default::default()
 }
 
 pub fn test_config() -> Config {
-    let mut cfg = Config::default();
-    cfg.session.secret = Some(TEST_SESSION_SECRET.to_string());
-    cfg.credentials.key = Some(TEST_CREDENTIAL_KEY.to_string());
-    cfg.selfhost.operator_token = Some(TEST_OPERATOR_TOKEN.to_string());
+    with_test_secrets(Config::default())
+}
+
+/// Fills in whichever test secrets `cfg` leaves unset.
+fn with_test_secrets(mut cfg: Config) -> Config {
+    cfg.session
+        .secret
+        .get_or_insert_with(|| TEST_SESSION_SECRET.to_string());
+    cfg.credentials
+        .key
+        .get_or_insert_with(|| TEST_CREDENTIAL_KEY.to_string());
+    cfg.selfhost
+        .operator_token
+        .get_or_insert_with(|| TEST_OPERATOR_TOKEN.to_string());
     cfg
 }
 
@@ -99,23 +128,10 @@ pub async fn test_pool() -> SqlitePool {
     pool
 }
 
-/// Builds the AppState-backed router; the `test_app*` fns wrap this. `None`
-/// uses test defaults; a supplied config gets missing secrets backfilled.
+/// Builds the AppState-backed router over `pool` (default: a fresh
+/// [`test_pool`]); a supplied config gets missing secrets backfilled. A pool
+/// with a user store attached gets the cross-runtime credential refresh.
 async fn build_app(
-    config: Option<Config>,
-) -> (
-    Router,
-    SqlitePool,
-    broadcast::Sender<SystemEvent>,
-    saturn::watcher::WatcherRuntime,
-    AppState,
-) {
-    build_app_on(config, None).await
-}
-
-/// [`build_app`] over a caller-supplied pool; one with a user store attached
-/// gets the cross-runtime credential refresh, as in `main.rs`.
-async fn build_app_on(
     config: Option<Config>,
     pool: Option<SqlitePool>,
 ) -> (
@@ -125,16 +141,7 @@ async fn build_app_on(
     saturn::watcher::WatcherRuntime,
     AppState,
 ) {
-    let mut cfg = config.unwrap_or_else(test_config);
-    if cfg.session.secret.is_none() {
-        cfg.session.secret = Some(TEST_SESSION_SECRET.to_string());
-    }
-    if cfg.credentials.key.is_none() {
-        cfg.credentials.key = Some(TEST_CREDENTIAL_KEY.to_string());
-    }
-    if cfg.selfhost.operator_token.is_none() {
-        cfg.selfhost.operator_token = Some(TEST_OPERATOR_TOKEN.to_string());
-    }
+    let mut cfg = with_test_secrets(config.unwrap_or_default());
     // Keep tests hermetic: a key POST for a discovery-capable provider spawns
     // a background model discovery — never let it reach the real API. Tests
     // that exercise discovery override this with a local mock URL.
@@ -225,25 +232,25 @@ async fn synthetic_browser_metadata(
 
 /// Build the API router backed by an isolated in-memory DB.
 pub async fn test_app() -> (Router, SqlitePool) {
-    let (router, pool, _, _, _) = build_app(None).await;
+    let (router, pool, _, _, _) = build_app(None, None).await;
     (router, pool)
 }
 
 /// Build the API router + broadcast sender for SSE testing.
 pub async fn test_app_with_events() -> (Router, SqlitePool, broadcast::Sender<SystemEvent>) {
-    let (router, pool, events, _, _) = build_app(None).await;
+    let (router, pool, events, _, _) = build_app(None, None).await;
     (router, pool, events)
 }
 
 /// Build the API router + `WatcherRuntime`, so a test can `tick()` and
 /// assert REST delete cancels it.
 pub async fn test_app_with_watcher() -> (Router, SqlitePool, saturn::watcher::WatcherRuntime) {
-    let (router, pool, _, watcher, _) = build_app(None).await;
+    let (router, pool, _, watcher, _) = build_app(None, None).await;
     (router, pool, watcher)
 }
 
 pub async fn test_app_with_config(config: Config) -> (Router, SqlitePool) {
-    let (router, pool, _, _, _) = build_app(Some(config)).await;
+    let (router, pool, _, _, _) = build_app(Some(config), None).await;
     (router, pool)
 }
 
@@ -251,14 +258,14 @@ pub async fn test_app_with_config(config: Config) -> (Router, SqlitePool) {
 pub async fn test_app_with_config_and_events(
     config: Config,
 ) -> (Router, SqlitePool, broadcast::Sender<SystemEvent>) {
-    let (router, pool, events, _, _) = build_app(Some(config)).await;
+    let (router, pool, events, _, _) = build_app(Some(config), None).await;
     (router, pool, events)
 }
 
 /// Build the API router with a custom config, exposing the full `AppState`
 /// (e.g. to seed or observe the discovered-models store).
 pub async fn test_app_with_config_and_state(config: Config) -> (Router, AppState) {
-    let (router, _, _, _, state) = build_app(Some(config)).await;
+    let (router, _, _, _, state) = build_app(Some(config), None).await;
     (router, state)
 }
 
@@ -282,7 +289,7 @@ pub async fn test_app_on_user_store(
     config.skills.canvas_id = canvas_id.to_string();
     config.paths.canvas_id = canvas_id.to_string();
     config.github.canvas_id = canvas_id.to_string();
-    let (router, _, _, _, state) = build_app_on(Some(config), Some(pool)).await;
+    let (router, _, _, _, state) = build_app(Some(config), Some(pool)).await;
     (router, state)
 }
 
@@ -304,14 +311,7 @@ pub fn get_req(uri: &str, cookie: &str) -> Request<Body> {
 
 /// Build a bodyless request of any method carrying a session cookie.
 pub fn req(method: Method, uri: &str, cookie: &str) -> Request<Body> {
-    Request::builder()
-        .method(method)
-        .uri(uri)
-        .header("Cookie", cookie)
-        .header("Host", "localhost")
-        .header("Origin", TEST_ORIGIN)
-        .body(Body::empty())
-        .unwrap()
+    request(method, uri, Some(cookie), None)
 }
 
 /// Build a JSON-body request of any method carrying a session cookie.
@@ -321,15 +321,31 @@ pub fn json_req(
     cookie: &str,
     body: &serde_json::Value,
 ) -> Request<Body> {
-    Request::builder()
+    request(method, uri, Some(cookie), Some(body))
+}
+
+/// Same-origin browser request; `cookie: None` sends no `Cookie` header.
+fn request(
+    method: Method,
+    uri: &str,
+    cookie: Option<&str>,
+    body: Option<&serde_json::Value>,
+) -> Request<Body> {
+    let mut builder = Request::builder()
         .method(method)
         .uri(uri)
-        .header("Cookie", cookie)
         .header("Host", "localhost")
-        .header("Origin", TEST_ORIGIN)
-        .header("Content-Type", "application/json")
-        .body(Body::from(body.to_string()))
-        .unwrap()
+        .header("Origin", TEST_ORIGIN);
+    if let Some(cookie) = cookie {
+        builder = builder.header("Cookie", cookie);
+    }
+    match body {
+        Some(body) => builder
+            .header("Content-Type", "application/json")
+            .body(Body::from(body.to_string())),
+        None => builder.body(Body::empty()),
+    }
+    .unwrap()
 }
 
 /// Insert an agent directly via the DB layer.
@@ -547,80 +563,4 @@ pub async fn advance_clock(by: std::time::Duration) {
 /// spawned task has reached the database (e.g. is queued behind a lock).
 pub fn connections_in_use(pool: &SqlitePool) -> u32 {
     pool.size() - pool.num_idle() as u32
-}
-
-/// Runs one built-in tool through `execute_tool` as `agent_id`, with default
-/// config and no workspace — for tool-path behaviour without an executor.
-pub async fn exec_tool(
-    pool: &SqlitePool,
-    agent_id: &str,
-    name: &str,
-    args: serde_json::Value,
-) -> saturn::tools::ToolResult {
-    exec_tool_with(pool, agent_id, &test_config(), name, args).await
-}
-
-/// [`exec_tool`] under `config` (e.g. a canvas id and skills dir).
-pub async fn exec_tool_with(
-    pool: &SqlitePool,
-    agent_id: &str,
-    config: &Config,
-    name: &str,
-    args: serde_json::Value,
-) -> saturn::tools::ToolResult {
-    let (events, _) = broadcast::channel(32);
-    exec_tool_with_events(pool, agent_id, config, name, args, &events).await
-}
-
-pub async fn exec_tool_with_events(
-    pool: &SqlitePool,
-    agent_id: &str,
-    config: &Config,
-    name: &str,
-    args: serde_json::Value,
-    events: &broadcast::Sender<SystemEvent>,
-) -> saturn::tools::ToolResult {
-    let tiers = config.resolve_tiers().unwrap();
-    let uploads = tempfile::tempdir().unwrap();
-    let sandbox = saturn::tools::sandbox::SandboxPolicy {
-        enabled: false,
-        allowed_roots: vec![],
-    };
-    let protected = saturn::tools::protected::ProtectedPaths::default();
-    let credential_key = CredentialKey::from_secret(TEST_CREDENTIAL_KEY);
-    let mcp = McpSupervisor::new(pool.clone(), saturn::mcp::McpSpawnConfig::default());
-    let watchers = saturn::watcher::WatcherRuntime::new();
-    let interrupts = empty_interrupt_map();
-    let parked = saturn::skills::sync_wait::new_parked();
-    let namespaces = std::collections::HashMap::new();
-    let ctx = saturn::tools::ToolContext {
-        pool,
-        agent_id,
-        config: &config.tools,
-        workspace: &config.workspace,
-        limits: &config.limits,
-        skills: &config.skills,
-        mcp_config: &config.mcp,
-        api: &config.api,
-        events,
-        sandbox: &sandbox,
-        protected_paths: &protected,
-        uploads_dir: uploads.path().to_str().unwrap(),
-        injected_integrations: &[],
-        resolved_tiers: &tiers,
-        workspace_dir: None,
-        shared_dir: None,
-        github: None,
-        github_config: &config.github,
-        credential_key: &credential_key,
-        mcp: &mcp,
-        demos: Default::default(),
-        mcp_namespace_map: &namespaces,
-        ephemeral_parent_id: None,
-        is_skill_scout: false,
-        interrupt_map: &interrupts,
-        sync_parked: &parked,
-        watcher_runtime: &watchers,
-    };
-    saturn::tools::execute_tool(&ctx, name, &args).await
 }

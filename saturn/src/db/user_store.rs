@@ -12,8 +12,9 @@
 //! `BEGIN IMMEDIATE`, so a canvas's immediate transactions briefly serialize
 //! user-store writers on other canvases; `busy_timeout` absorbs the wait.
 
+use super::connect_options as store_options;
 use crate::config::DatabaseConfig;
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+use sqlx::sqlite::SqlitePoolOptions;
 use sqlx::{ConnectOptions, Connection, Row, SqliteConnection, SqlitePool};
 use std::time::Duration;
 
@@ -475,15 +476,6 @@ fn generation_triggers() -> String {
     sql
 }
 
-fn store_options(path: &str, busy_timeout: Duration) -> SqliteConnectOptions {
-    SqliteConnectOptions::new()
-        .filename(path)
-        .create_if_missing(true)
-        .journal_mode(SqliteJournalMode::Wal)
-        .foreign_keys(true)
-        .busy_timeout(busy_timeout)
-}
-
 /// Creates the store if missing and brings its schema to head. Safe to race
 /// from several runtimes: the ladder runs under the store's write lock.
 pub async fn migrate_store(path: &str, busy_timeout: Duration) -> Result<(), UserStoreError> {
@@ -565,6 +557,10 @@ async fn migrate_store_on(conn: &mut SqliteConnection) -> Result<(), UserStoreEr
 async fn attach(conn: &mut SqliteConnection, store: &str) -> Result<(), sqlx::Error> {
     sqlx::query("ATTACH DATABASE ? AS us")
         .bind(store)
+        .execute(&mut *conn)
+        .await?;
+    // ATTACH starts the schema at FULL; the store is WAL like the canvas.
+    sqlx::query("PRAGMA us.synchronous = NORMAL")
         .execute(conn)
         .await?;
     Ok(())

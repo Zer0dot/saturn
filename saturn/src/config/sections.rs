@@ -895,7 +895,12 @@ fn default_busy_timeout() -> u64 {
 }
 
 fn default_max_connections() -> u32 {
-    10
+    max_connections_for(std::thread::available_parallelism().map_or(1, |n| n.get()))
+}
+
+/// Writers hold a connection while they wait for SQLite's write lock.
+fn max_connections_for(cores: usize) -> u32 {
+    cores.saturating_mul(4).clamp(10, 32) as u32
 }
 
 fn default_poll_interval() -> u64 {
@@ -1362,5 +1367,34 @@ mod logging_tests {
         let cfg: LoggingConfig =
             serde_json::from_value(serde_json::json!({"dir": "/data/state/logs"})).unwrap();
         assert_eq!(cfg.dir.as_deref(), Some("/data/state/logs"));
+    }
+}
+
+#[cfg(test)]
+mod database_tests {
+    use super::max_connections_for;
+    use crate::config::Config;
+
+    #[test]
+    fn default_pool_is_four_connections_per_core_within_10_to_32() {
+        for (cores, max) in [(1, 10), (2, 10), (3, 12), (4, 16), (8, 32), (64, 32)] {
+            assert_eq!(max_connections_for(cores), max, "{cores} cores");
+        }
+    }
+
+    #[test]
+    fn toml_and_env_max_connections_override_the_default() {
+        let toml = || {
+            config::Config::builder().add_source(config::File::from_str(
+                "[database]\nmax_connections = 7",
+                config::FileFormat::Toml,
+            ))
+        };
+        assert_eq!(Config::load_from(toml).unwrap().database.max_connections, 7);
+        // SAFETY: no other test sets or reads this variable.
+        unsafe { std::env::set_var("SATURN_DATABASE__MAX_CONNECTIONS", "3") };
+        let loaded = Config::load();
+        unsafe { std::env::remove_var("SATURN_DATABASE__MAX_CONNECTIONS") };
+        assert_eq!(loaded.unwrap().database.max_connections, 3);
     }
 }

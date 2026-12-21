@@ -3,6 +3,12 @@ use sqlx::SqlitePool;
 
 use super::agents::{row_to_agent, AGENT_COLUMNS};
 
+/// Workstreams whose every live member is idle.
+pub(crate) const IDLE_WORKSTREAMS_SQL: &str = "SELECT a.workstream FROM agents a
+     WHERE a.workstream IS NOT NULL AND a.status != 'terminated'
+     GROUP BY a.workstream
+     HAVING COUNT(CASE WHEN a.status != 'idle' THEN 1 END) = 0";
+
 /// List active workstreams with agent counts.
 pub async fn list_workstreams(pool: &SqlitePool) -> Result<Vec<(String, i64)>, sqlx::Error> {
     sqlx::query_as(
@@ -28,49 +34,27 @@ pub async fn get_workstream_agents(
     .map(|rows| rows.into_iter().map(row_to_agent).collect())
 }
 
-/// Find workstreams where ALL member agents are idle (no executing agents).
 pub async fn list_idle_workstreams(pool: &SqlitePool) -> Result<Vec<String>, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT a.workstream FROM agents a
-         WHERE a.workstream IS NOT NULL AND a.status != 'terminated'
-         GROUP BY a.workstream
-         HAVING COUNT(CASE WHEN a.status != 'idle' THEN 1 END) = 0",
-    )
-    .fetch_all(pool)
-    .await
+    sqlx::query_scalar(IDLE_WORKSTREAMS_SQL)
+        .fetch_all(pool)
+        .await
 }
 
-/// Clear workstream for all agents in a given workstream.
-pub async fn dissolve_workstream(
-    pool: &SqlitePool,
-    workstream: &str,
-) -> Result<Vec<(String, String)>, sqlx::Error> {
-    clear_workstream(pool, workstream, false).await
-}
-
-/// A candidate scan can race with a member waking up or joining.
+/// Clears the workstream only if every live member is still idle: a
+/// candidate scan can race with a member waking up or joining.
 pub async fn dissolve_idle_workstream(
     pool: &SqlitePool,
     workstream: &str,
 ) -> Result<Vec<(String, String)>, sqlx::Error> {
-    clear_workstream(pool, workstream, true).await
-}
-
-async fn clear_workstream(
-    pool: &SqlitePool,
-    workstream: &str,
-    require_idle: bool,
-) -> Result<Vec<(String, String)>, sqlx::Error> {
     sqlx::query_as(
         "UPDATE agents SET workstream = NULL
-         WHERE workstream = ? AND status != 'terminated'
-           AND (NOT ? OR NOT EXISTS (
-               SELECT 1 FROM agents WHERE workstream = ? AND status NOT IN ('idle', 'terminated')
-           ))
+         WHERE workstream = ?1 AND status != 'terminated'
+           AND NOT EXISTS (
+               SELECT 1 FROM agents
+               WHERE workstream = ?1 AND status != 'terminated' AND status != 'idle'
+           )
          RETURNING id, title",
     )
-    .bind(workstream)
-    .bind(require_idle)
     .bind(workstream)
     .fetch_all(pool)
     .await
