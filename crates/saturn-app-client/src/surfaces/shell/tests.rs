@@ -511,68 +511,6 @@ fn working_avatar_matches_canonical_two_sided_orbit_and_round_identity() {
     assert!(!html.contains("ui-shell-avatar-diamond"));
 }
 
-#[cfg(feature = "ui-gallery")]
-mod fixture {
-    use super::super::preview::*;
-    use super::*;
-    #[test]
-    fn create_failure_keeps_draft_but_failed_send_clears_it_and_is_dismiss_only() {
-        let mut state = StartFixture {
-            draft: "Actual submitted text".into(),
-            ..Default::default()
-        };
-        state.submit(FirstSendResult::CreateFailure);
-        assert_eq!(state.draft, "Actual submitted text");
-        assert!(state.created_agent.is_none());
-        assert_eq!(state.phase, StartPhase::Start);
-        state.submit(FirstSendResult::SendFailure);
-        let created = state.created_agent.clone();
-        assert_eq!(state.submitted, "Actual submitted text");
-        assert!(state.draft.is_empty());
-        assert_eq!(state.operation, StartOperation::SendFailed);
-        state.submit(FirstSendResult::Success);
-        assert_eq!(state.operation, StartOperation::SendFailed);
-        assert_eq!(state.submitted, "Actual submitted text");
-        assert_eq!(state.created_agent, created);
-        assert_eq!(state.creates, 1);
-        state.dismiss_failed();
-        assert!(state.submitted.is_empty());
-        assert_eq!(state.operation, StartOperation::Ready);
-        assert_eq!(state.created_agent, created);
-        state.draft = "Different message".into();
-        state.submit(FirstSendResult::Success);
-        assert_eq!(state.submitted, "Different message");
-        assert_eq!(state.created_agent, created);
-        assert_eq!(state.creates, 1);
-    }
-    #[test]
-    fn explicit_new_chat_after_creation_cannot_reuse_previous_agent() {
-        let mut state = StartFixture {
-            draft: "First".into(),
-            ..Default::default()
-        };
-        state.submit(FirstSendResult::Success);
-        let first = state.created_agent.clone();
-        state.enter_new_chat();
-        assert!(state.created_agent.is_none());
-        assert_eq!(state.phase, StartPhase::Start);
-        state.draft = "Second".into();
-        state.submit(FirstSendResult::Success);
-        assert_ne!(state.created_agent, first);
-        assert_eq!(state.creates, 2);
-    }
-    #[test]
-    fn empty_submit_and_navigation_alone_create_nothing() {
-        let mut state = StartFixture::default();
-        state.submit(FirstSendResult::Success);
-        assert!(state.created_agent.is_none());
-        assert_eq!(state.creates, 0);
-        assert_eq!(fixture_navigation(true).agents.len(), 4);
-        assert_eq!(needs_you_total(&fixture_navigation(true).needs_you), 3);
-        assert!(fixture_navigation(false).agents.is_empty());
-    }
-}
-
 #[test]
 fn approved_art_keeps_opaque_suffixes_and_full_source_animation() {
     // CLI 0.7.9's extension dispatch is case-sensitive. Lowercase these and the

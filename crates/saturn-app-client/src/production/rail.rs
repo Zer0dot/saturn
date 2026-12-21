@@ -35,7 +35,7 @@ pub(super) fn use_rail_data() -> Vec<String> {
     // re-trigger themselves.
     let recent_stale = use_memo(move || recent.read().stale);
     let work_stale = use_memo(move || work.read().stale);
-    let session = use_memo(move || signed_in(&current_user.read()));
+    let session = use_memo(move || super::navigation::authenticated_user(&current_user.read()));
 
     use_effect(move || {
         let _stale = recent_stale();
@@ -75,10 +75,4 @@ pub(super) fn use_rail_data() -> Vec<String> {
 
     let recent_ids = recent.read().agents.clone();
     recent_ids
-}
-
-fn signed_in(auth: &CurrentUserState) -> Option<String> {
-    (auth.bootstrap_complete && !auth.loading)
-        .then(|| auth.user.as_ref().map(|user| user.id.clone()))
-        .flatten()
 }

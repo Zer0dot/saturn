@@ -28,9 +28,51 @@ fn hide_popover_by_id(id: &str) {
     }
 }
 
+/// `n noun`, with the plural form unless `n` is exactly one.
+fn counted(n: u32, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+fn stop_all_toast(resp: &api::StopAllResponse) -> String {
+    // UI says "callback" for wire's obligations_failed_total.
+    let mut msg = format!("Stopped {}", counted(resp.stopped, "agent", "agents"));
+    if resp.obligations_failed_total > 0 {
+        let failed = resp.obligations_failed_total;
+        msg += &format!(
+            " — {} failed",
+            counted(failed, "pending callback", "pending callbacks"),
+        );
+    }
+    msg
+}
+
+/// Zero-count tail clauses are left out.
+fn clear_all_toast(resp: &api::ClearAllResponse) -> String {
+    let mut parts = vec![format!(
+        "Cleared {} — {} deleted",
+        counted(resp.agents_cleared, "inbox", "inboxes"),
+        counted(resp.messages_deleted_total, "message", "messages"),
+    )];
+    let callbacks_failed = resp.outbound_callbacks_failed
+        + resp.awaiting_user_callbacks_failed
+        + resp.inbound_callbacks_failed;
+    if callbacks_failed > 0 {
+        parts.push(format!(
+            "{} failed",
+            counted(callbacks_failed, "callback", "callbacks")
+        ));
+    }
+    if resp.auto_terminated_forks > 0 {
+        parts.push(format!(
+            "{} terminated",
+            counted(resp.auto_terminated_forks, "fork", "forks")
+        ));
+    }
+    parts.join(" — ")
+}
+
 #[component]
 pub fn Toolbar() -> Element {
-    let graph = use_context::<Signal<GraphState>>();
     let mut ui = use_context::<Signal<UiState>>();
     let current_user = use_context::<Signal<CurrentUserState>>();
 
@@ -39,9 +81,6 @@ pub fn Toolbar() -> Element {
 
     let mut toasts = use_context::<Signal<ToastState>>();
     let paused = dispatcher.read().paused;
-
-    // Single read avoids a transient-write race; feeds Stop/Clear-all modal counts.
-    let (live_count, executing_count) = graph.read().live_executing_counts();
     let display_name = current_user
         .read()
         .user
@@ -50,20 +89,27 @@ pub fn Toolbar() -> Element {
 
     // Hint chips mirror current keybindings; rebinding in Settings updates them.
     let keymap = use_context::<Signal<Keymap>>();
-    let (nodes_hint, chat_hint, dev_hint, fit_hint, search_hint, create_hint) = {
-        let km = keymap.read();
-        (
-            km.binding(Action::ToggleNodesSidebar).display(),
-            km.binding(Action::ToggleAgentPanel).display(),
-            km.binding(Action::ToggleDevPanel).display(),
-            km.binding(Action::FitToViewport).display(),
-            km.binding(Action::ToggleAgentLauncher).display(),
-            km.binding(Action::CreateAgent).display(),
-        )
-    };
+    let hints = [
+        (Action::ToggleNodesSidebar, "agents"),
+        (Action::ToggleAgentPanel, "chat"),
+        (Action::ToggleDevPanel, "dev"),
+        (Action::FitToViewport, "fit"),
+        (Action::ToggleAgentLauncher, "search"),
+        (Action::CreateAgent, "create"),
+    ]
+    .map(|(action, label)| (keymap.read().binding(action).display(), label));
 
-    // Gate the hotkey-hint chip group; opt-in via Settings, off by default.
-    let show_hotkey_hints = ui.read().show_hotkey_hints;
+    // Only these flags re-render the bar; `UiState` changes at drag rate.
+    let flags = use_memo(move || {
+        let ui = ui.read();
+        (
+            ui.show_hotkey_hints,
+            ui.settings_modal_open,
+            ui.confirm_stop_all,
+            ui.confirm_clear_all,
+        )
+    });
+    let (show_hotkey_hints, settings_open, confirm_stop_all, confirm_clear_all) = flags();
 
     rsx! {
         div {
@@ -93,12 +139,9 @@ pub fn Toolbar() -> Element {
             div {
                 class: "flex items-center gap-2.5 whitespace-nowrap shrink-0",
                 if show_hotkey_hints {
-                    KbdHint { combo: nodes_hint.clone(), label: "agents" }
-                    KbdHint { combo: chat_hint, label: "chat" }
-                    KbdHint { combo: dev_hint, label: "dev" }
-                    KbdHint { combo: fit_hint, label: "fit" }
-                    KbdHint { combo: search_hint, label: "search" }
-                    KbdHint { combo: create_hint, label: "create" }
+                    for (combo, label) in hints {
+                        KbdHint { combo, label }
+                    }
                     span { class: "w-px h-3.5 bg-gray-700 mx-1" }
                 }
                 // Files toggle; also closes the questions popover (one click, not two).
@@ -107,7 +150,7 @@ pub fn Toolbar() -> Element {
                     title: "Files received from agents",
                     onclick: move |_| {
                         hide_popover_by_id("questions-panel");
-                        let current = ui.read().files_panel_open;
+                        let current = ui.peek().files_panel_open;
                         ui.write().files_panel_open = !current;
                     },
                     svg {
@@ -186,35 +229,17 @@ pub fn Toolbar() -> Element {
         if paused {
             PausedBanner {}
         }
-        if ui.read().settings_modal_open {
+        if settings_open {
             SettingsModal {
                 on_close: move |_| ui.write().settings_modal_open = false,
             }
         }
-        if ui.read().confirm_stop_all {
+        if confirm_stop_all {
             StopAllModal {
-                live_count,
-                executing_count,
                 on_close: move |_| ui.write().confirm_stop_all = false,
                 on_confirmed: move |resp: api::StopAllResponse| {
                     ui.write().confirm_stop_all = false;
-                    // UI says "callback" for wire's obligations_failed_total.
-                    let msg = if resp.obligations_failed_total > 0 {
-                        format!(
-                            "Stopped {} agent{} — {} pending callback{} failed",
-                            resp.stopped,
-                            if resp.stopped == 1 { "" } else { "s" },
-                            resp.obligations_failed_total,
-                            if resp.obligations_failed_total == 1 { "" } else { "s" },
-                        )
-                    } else {
-                        format!(
-                            "Stopped {} agent{}",
-                            resp.stopped,
-                            if resp.stopped == 1 { "" } else { "s" },
-                        )
-                    };
-                    toasts.write().push(ToastKind::Info, msg);
+                    toasts.write().push(ToastKind::Info, stop_all_toast(&resp));
                 },
                 on_error: move |e: String| {
                     ui.write().confirm_stop_all = false;
@@ -222,38 +247,12 @@ pub fn Toolbar() -> Element {
                 },
             }
         }
-        if ui.read().confirm_clear_all {
+        if confirm_clear_all {
             ClearAllModal {
-                live_count,
                 on_close: move |_| ui.write().confirm_clear_all = false,
                 on_confirmed: move |resp: api::ClearAllResponse| {
                     ui.write().confirm_clear_all = false;
-                    // Built incrementally so zero-count branches collapse.
-                    let mut parts = vec![format!(
-                        "Cleared {} inbox{} — {} message{} deleted",
-                        resp.agents_cleared,
-                        if resp.agents_cleared == 1 { "" } else { "es" },
-                        resp.messages_deleted_total,
-                        if resp.messages_deleted_total == 1 { "" } else { "s" },
-                    )];
-                    let callbacks_failed = resp.outbound_callbacks_failed
-                        + resp.awaiting_user_callbacks_failed
-                        + resp.inbound_callbacks_failed;
-                    if callbacks_failed > 0 {
-                        parts.push(format!(
-                            "{} callback{} failed",
-                            callbacks_failed,
-                            if callbacks_failed == 1 { "" } else { "s" },
-                        ));
-                    }
-                    if resp.auto_terminated_forks > 0 {
-                        parts.push(format!(
-                            "{} fork{} terminated",
-                            resp.auto_terminated_forks,
-                            if resp.auto_terminated_forks == 1 { "" } else { "s" },
-                        ));
-                    }
-                    toasts.write().push(ToastKind::Info, parts.join(" — "));
+                    toasts.write().push(ToastKind::Info, clear_all_toast(&resp));
                 },
                 on_error: move |e: String| {
                     ui.write().confirm_clear_all = false;
@@ -268,13 +267,14 @@ pub fn Toolbar() -> Element {
 /// Gated on `stopping()` (no mid-call unmount); parent handles toast + close.
 #[component]
 fn StopAllModal(
-    live_count: u32,
-    executing_count: u32,
     on_close: EventHandler<()>,
     on_confirmed: EventHandler<api::StopAllResponse>,
     on_error: EventHandler<String>,
 ) -> Element {
     let mut stopping = use_signal(|| false);
+    let (live_count, executing_count) = use_context::<Signal<GraphState>>()
+        .read()
+        .live_executing_counts();
 
     rsx! {
         ModalBackdrop {
@@ -342,12 +342,14 @@ fn StopAllModal(
 /// then inboxes drain). Counts are lazy-loaded, so the toast reports after.
 #[component]
 fn ClearAllModal(
-    live_count: u32,
     on_close: EventHandler<()>,
     on_confirmed: EventHandler<api::ClearAllResponse>,
     on_error: EventHandler<String>,
 ) -> Element {
     let mut clearing = use_signal(|| false);
+    let (live_count, _) = use_context::<Signal<GraphState>>()
+        .read()
+        .live_executing_counts();
 
     rsx! {
         ModalBackdrop {
@@ -497,6 +499,60 @@ fn KbdHint(combo: String, label: &'static str) -> Element {
                 "{combo}"
             }
             span { "{label}" }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stop_all_toast_counts_agents_and_failed_callbacks() {
+        for (stopped, failed, want) in [
+            (0, 0, "Stopped 0 agents"),
+            (1, 0, "Stopped 1 agent"),
+            (2, 1, "Stopped 2 agents — 1 pending callback failed"),
+            (1, 3, "Stopped 1 agent — 3 pending callbacks failed"),
+        ] {
+            let resp = api::StopAllResponse {
+                stopped,
+                obligations_failed_total: failed,
+            };
+            assert_eq!(stop_all_toast(&resp), want);
+        }
+    }
+
+    #[test]
+    fn clear_all_toast_omits_zero_count_clauses() {
+        // (inboxes, messages, [outbound, awaiting user, inbound], forks)
+        for (inboxes, messages, [out, user, inb], forks, want) in [
+            (0, 0, [0, 0, 0], 0, "Cleared 0 inboxes — 0 messages deleted"),
+            (1, 1, [0, 0, 0], 0, "Cleared 1 inbox — 1 message deleted"),
+            (
+                2,
+                5,
+                [1, 0, 0],
+                1,
+                "Cleared 2 inboxes — 5 messages deleted — 1 callback failed — 1 fork terminated",
+            ),
+            (
+                1,
+                2,
+                [1, 1, 1],
+                2,
+                "Cleared 1 inbox — 2 messages deleted — 3 callbacks failed — 2 forks terminated",
+            ),
+        ] {
+            let resp = api::ClearAllResponse {
+                agents_cleared: inboxes,
+                messages_deleted_total: messages,
+                outbound_callbacks_failed: out,
+                awaiting_user_callbacks_failed: user,
+                inbound_callbacks_failed: inb,
+                auto_terminated_forks: forks,
+            };
+            assert_eq!(clear_all_toast(&resp), want);
         }
     }
 }

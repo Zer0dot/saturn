@@ -25,8 +25,7 @@ pub fn BoxSelectMenu() -> Element {
     let selected: Vec<String> = bs.selected.iter().cloned().collect();
     drop(bs);
 
-    // Re-derived from graph each render so SSE status flips while the menu is
-    // open keep the label honest; a fully-vanished selection renders nothing.
+    // Re-derived per render so SSE status flips keep the label honest.
     let statuses: Vec<AgentStatus> = {
         let graph_r = graph.read();
         selected
@@ -58,8 +57,7 @@ pub fn BoxSelectMenu() -> Element {
                 style: "color: {color}; font-family: 'JetBrains Mono', monospace; \
                         font-size: 10px; letter-spacing: 0.12em;",
                 onclick: move |_| {
-                    // Re-filter at click time: only graph-present agents (SSE
-                    // may have flipped/removed some since drag end).
+                    // Re-filter at click time: SSE may have removed some since.
                     let present: Vec<(String, AgentStatus, bool)> = {
                         let graph_r = graph.read();
                         selected
@@ -74,47 +72,38 @@ pub fn BoxSelectMenu() -> Element {
                     };
                     box_select.write().clear();
                     let mut toasts_c = toasts;
-                    match action {
+                    let targets: Vec<(String, bool)> = match action {
                         BoxMenuAction::Delete => {
                             let split = delete_partition(present);
-                            // Lingering grey nodes are already terminated
-                            // server-side; dismiss them client-side only.
+                            // Already terminated server-side: dismiss client-side only.
                             for t in &split.lingering {
                                 remove_agent_node(removal, &t.id, t.ephemeral, js_sys::Date::now());
                             }
-                            wasm_bindgen_futures::spawn_local(async move {
-                                let mut errors = Vec::new();
-                                for t in split.live {
-                                    let result =
-                                        delete_and_remove(removal, &t.id, t.ephemeral).await;
-                                    if let Err(e) = result {
-                                        errors.push(e);
-                                    }
-                                }
-                                for msg in batch_error_messages(action, &errors) {
-                                    toasts_c.write().push(ToastKind::Error, msg);
-                                }
-                            });
+                            split.live.into_iter().map(|t| (t.id, t.ephemeral)).collect()
                         }
-                        BoxMenuAction::Restore => {
-                            let targets: Vec<String> = present
-                                .into_iter()
-                                .filter(|(_, s, _)| matches!(s, AgentStatus::Terminated))
-                                .map(|(id, _, _)| id)
-                                .collect();
-                            wasm_bindgen_futures::spawn_local(async move {
-                                let mut errors = Vec::new();
-                                for id in targets {
-                                    if let Err(e) = crate::net::api::restore_agent(&id).await {
-                                        errors.push(e);
-                                    }
+                        BoxMenuAction::Restore => present
+                            .into_iter()
+                            .filter(|(_, s, _)| matches!(s, AgentStatus::Terminated))
+                            .map(|(id, _, ephemeral)| (id, ephemeral))
+                            .collect(),
+                    };
+                    wasm_bindgen_futures::spawn_local(async move {
+                        let mut errors = Vec::new();
+                        for (id, ephemeral) in targets {
+                            let result = match action {
+                                BoxMenuAction::Delete => {
+                                    delete_and_remove(removal, &id, ephemeral).await
                                 }
-                                for msg in batch_error_messages(action, &errors) {
-                                    toasts_c.write().push(ToastKind::Error, msg);
-                                }
-                            });
+                                BoxMenuAction::Restore => crate::net::api::restore_agent(&id).await,
+                            };
+                            if let Err(e) = result {
+                                errors.push(e);
+                            }
                         }
-                    }
+                        for msg in batch_error_messages(action, &errors) {
+                            toasts_c.write().push(ToastKind::Error, msg);
+                        }
+                    });
                 },
                 "{label}"
             }
@@ -122,9 +111,8 @@ pub fn BoxSelectMenu() -> Element {
     }
 }
 
-/// Batch failures → unique toast messages: drops errors whose outcome matched
-/// the click anyway (removal-confirming deletes, already-live restores) and
-/// collapses duplicates so a near-cap restore toasts once.
+/// Unique toasts for batch failures, minus errors whose outcome matched the
+/// click anyway (confirmed removals, already-live restores).
 fn batch_error_messages(action: BoxMenuAction, errors: &[String]) -> Vec<String> {
     let benign = |e: &String| match action {
         // A toast here would contradict the node the delete just removed.
@@ -153,57 +141,54 @@ mod tests {
     use super::*;
 
     #[test]
-    fn already_terminated_delete_failures_are_silent() {
-        let errors = ["terminate_agent returned 409: {\"error\":\"Agent is already terminated\",\"code\":\"already_terminated\"}".to_string()];
-        assert!(batch_error_messages(BoxMenuAction::Delete, &errors).is_empty());
-    }
-
-    #[test]
-    fn not_found_delete_failures_are_silent() {
-        // 404 confirms removal — a "Delete failed" toast would contradict
-        // the node that just vanished.
-        let errors = [
-            "terminate_agent returned 404: {\"error\":\"Agent not found\",\"code\":\"not_found\"}"
-                .to_string(),
+    fn batch_errors_drop_benign_outcomes_and_collapse_duplicates() {
+        let cap = "restore_agent returned 429: agent_cap_reached";
+        let cases: [(BoxMenuAction, &[&str], &[&str]); 6] = [
+            (
+                BoxMenuAction::Delete,
+                &["terminate_agent returned 409: {\"error\":\"Agent is already terminated\",\"code\":\"already_terminated\"}"],
+                &[],
+            ),
+            // 404 confirms the removal the node already shows.
+            (
+                BoxMenuAction::Delete,
+                &["terminate_agent returned 404: {\"error\":\"Agent not found\",\"code\":\"not_found\"}"],
+                &[],
+            ),
+            (
+                BoxMenuAction::Delete,
+                &["terminate_agent returned 500: boom"],
+                &["Delete failed: terminate_agent returned 500: boom"],
+            ),
+            (
+                BoxMenuAction::Restore,
+                &["restore_agent returned 409: not_terminated"],
+                &[],
+            ),
+            (
+                BoxMenuAction::Restore,
+                &[cap, cap, cap],
+                &["Agent cap reached — terminate an agent to make room."],
+            ),
+            (
+                BoxMenuAction::Restore,
+                &[
+                    "restore_agent returned 409: name_collision",
+                    "restore_agent returned 500: boom",
+                ],
+                &[
+                    "Can't restore — a live agent now has that name. Rename it first.",
+                    "Restore failed: restore_agent returned 500: boom",
+                ],
+            ),
         ];
-        assert!(batch_error_messages(BoxMenuAction::Delete, &errors).is_empty());
-    }
-
-    #[test]
-    fn real_delete_failures_toast_with_the_error() {
-        let errors = ["terminate_agent returned 500: boom".to_string()];
-        let msgs = batch_error_messages(BoxMenuAction::Delete, &errors);
-        assert_eq!(
-            msgs,
-            vec!["Delete failed: terminate_agent returned 500: boom".to_string()]
-        );
-    }
-
-    #[test]
-    fn already_live_restore_failures_are_silent() {
-        let errors = ["restore_agent returned 409: not_terminated".to_string()];
-        assert!(batch_error_messages(BoxMenuAction::Restore, &errors).is_empty());
-    }
-
-    #[test]
-    fn duplicate_cap_failures_collapse_to_one_toast() {
-        let cap = "restore_agent returned 429: agent_cap_reached".to_string();
-        let msgs = batch_error_messages(BoxMenuAction::Restore, &[cap.clone(), cap.clone(), cap]);
-        assert_eq!(
-            msgs,
-            vec!["Agent cap reached — terminate an agent to make room.".to_string()]
-        );
-    }
-
-    #[test]
-    fn distinct_failures_each_get_a_toast() {
-        let errors = [
-            "restore_agent returned 409: name_collision".to_string(),
-            "restore_agent returned 500: boom".to_string(),
-        ];
-        let msgs = batch_error_messages(BoxMenuAction::Restore, &errors);
-        assert_eq!(msgs.len(), 2);
-        assert!(msgs[0].contains("live agent now has that name"));
-        assert!(msgs[1].contains("Restore failed"));
+        for (action, errors, expected) in cases {
+            let errors: Vec<String> = errors.iter().map(|e| e.to_string()).collect();
+            assert_eq!(
+                batch_error_messages(action, &errors),
+                expected,
+                "{errors:?}"
+            );
+        }
     }
 }

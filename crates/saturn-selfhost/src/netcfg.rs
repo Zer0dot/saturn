@@ -198,106 +198,61 @@ mod tests {
         PortMap { bind, host, guest }
     }
 
-    fn loopback_map(host: u16, guest: u16) -> PortMap {
-        map(Ipv4Addr::LOCALHOST, host, guest)
-    }
-
     #[test]
-    fn passt_args_pin_the_guest_link_and_forward() {
-        let args = passt_args("/run/passt.sock", &[loopback_map(8080, 8080)]);
-        // Foreground + control socket + fixed link, then the TCP forward.
-        assert_eq!(&args[0..3], &["-f", "-s", "/run/passt.sock"]);
-        let joined = args.join(" ");
-        assert!(joined.contains("-a 172.16.0.2"));
-        assert!(joined.contains("-n 24"));
-        assert!(joined.contains("-g 172.16.0.1"));
-        assert!(joined.contains("-t 127.0.0.1/8080:8080"));
-    }
-
-    #[test]
-    fn passt_args_disable_guest_to_host_loopback_and_global_mapping() {
-        // Without these, the guest reaches host loopback via the gateway addr
-        // (172.16.0.1) and the host global addr — the TSI leak the net device
-        // is meant to close.
-        let args = passt_args("/s", &[loopback_map(8080, 8080)]);
-        let joined = args.join(" ");
-        assert!(joined.contains("--map-host-loopback none"));
-        assert!(joined.contains("--map-guest-addr none"));
-    }
-
-    #[test]
-    fn passt_forwards_bind_loopback_only() {
-        // The default config's forwards are loopback-scoped so the guest is
-        // reachable from the host, never the LAN.
-        let args = passt_args("/s", &[loopback_map(18090, 8080), loopback_map(9099, 9099)]);
-        for (i, a) in args.iter().enumerate() {
-            if a == "-t" {
-                assert!(
-                    args[i + 1].starts_with("127.0.0.1/"),
-                    "forward {} not loopback-scoped",
-                    args[i + 1]
-                );
-            }
+    fn passt_args_pin_the_link_and_emit_one_bind_scoped_forward_per_pair() {
+        // The --map-* pair closes the guest's route to host loopback (TSI leak).
+        let head = [
+            "-f",
+            "-s",
+            "/run/passt.sock",
+            "-a",
+            "172.16.0.2",
+            "-n",
+            "24",
+            "-g",
+            "172.16.0.1",
+            "--map-host-loopback",
+            "none",
+            "--map-guest-addr",
+            "none",
+            "--one-off",
+        ];
+        let lo = Ipv4Addr::LOCALHOST;
+        let any = Ipv4Addr::UNSPECIFIED;
+        let cases: &[(&[PortMap], &[&str])] = &[
+            (&[], &[]),
+            // Loopback forwards reach the guest from the host, never the LAN.
+            (&[map(lo, 8080, 8080)], &["127.0.0.1/8080:8080"]),
+            (
+                &[map(lo, 18090, 8080), map(lo, 9099, 9099)],
+                &["127.0.0.1/18090:8080", "127.0.0.1/9099:9099"],
+            ),
+            (
+                &[map(Ipv4Addr::new(100, 64, 0, 5), 9000, 8080)],
+                &["100.64.0.5/9000:8080"],
+            ),
+            // passt only accepts "all interfaces" as an address-less -t spec.
+            (&[map(any, 9000, 8080)], &["9000:8080"]),
+            // A non-loopback --bind keeps the loopback forward on the same ports.
+            (
+                &[
+                    map(lo, 9000, 8080),
+                    map(Ipv4Addr::new(192, 168, 1, 10), 9000, 8080),
+                ],
+                &["127.0.0.1/9000:8080", "192.168.1.10/9000:8080"],
+            ),
+            // The Codex callback stays loopback even when the app binds 0.0.0.0.
+            (
+                &[map(any, 9000, 8080), map(lo, 1455, 1455)],
+                &["9000:8080", "127.0.0.1/1455:1455"],
+            ),
+        ];
+        for (forwards, specs) in cases {
+            let args = passt_args("/run/passt.sock", forwards);
+            assert_eq!(&args[..head.len()], &head[..]);
+            let tail: Vec<&str> = specs.iter().flat_map(|s| ["-t", s]).collect();
+            assert_eq!(&args[head.len()..], &tail[..], "{specs:?}");
         }
-    }
-
-    #[test]
-    fn passt_args_emit_one_forward_per_pair() {
-        let args = passt_args("/s", &[loopback_map(18090, 8080), loopback_map(9099, 9099)]);
-        let ts = args.iter().filter(|a| a.as_str() == "-t").count();
-        assert_eq!(ts, 2, "one -t per host->guest pair");
-        assert!(args.iter().any(|a| a == "127.0.0.1/18090:8080"));
-        assert!(args.iter().any(|a| a == "127.0.0.1/9099:9099"));
-    }
-
-    #[test]
-    fn passt_args_with_no_forwards_still_configure_the_link() {
-        let args = passt_args("/s", &[]);
-        assert!(!args.iter().any(|a| a == "-t"), "no forward => no -t");
-        assert!(args.iter().any(|a| a == "-a"));
-    }
-
-    #[test]
-    fn passt_args_qualify_an_explicit_non_loopback_bind() {
-        let args = passt_args("/s", &[map(Ipv4Addr::new(100, 64, 0, 5), 9000, 8080)]);
-        assert!(args.iter().any(|a| a == "100.64.0.5/9000:8080"));
-    }
-
-    #[test]
-    fn passt_args_unspecified_bind_is_an_unqualified_forward() {
-        // passt only accepts "all interfaces" as an address-less -t spec.
-        let args = passt_args("/s", &[map(Ipv4Addr::UNSPECIFIED, 9000, 8080)]);
-        let t = args.iter().position(|a| a == "-t").unwrap();
-        assert_eq!(args[t + 1], "9000:8080");
-    }
-
-    #[test]
-    fn passt_forwards_both_loopback_and_an_explicit_non_loopback_bind() {
-        // A non-loopback --bind keeps the loopback forward too (same ports on
-        // both), so a later bare command's loopback probe stays correct.
-        let args = passt_args(
-            "/s",
-            &[
-                loopback_map(9000, 8080),
-                map(Ipv4Addr::new(192, 168, 1, 10), 9000, 8080),
-            ],
-        );
-        assert!(args.iter().any(|a| a == "127.0.0.1/9000:8080"));
-        assert!(args.iter().any(|a| a == "192.168.1.10/9000:8080"));
-        assert_eq!(args.iter().filter(|a| a.as_str() == "-t").count(), 2);
-    }
-
-    #[test]
-    fn passt_codex_forward_stays_loopback_when_app_bind_is_unspecified() {
-        let args = passt_args(
-            "/s",
-            &[
-                map(Ipv4Addr::UNSPECIFIED, 9000, 8080),
-                loopback_map(1455, 1455),
-            ],
-        );
-        assert!(args.iter().any(|a| a == "9000:8080"));
-        assert!(args.iter().any(|a| a == "127.0.0.1/1455:1455"));
     }
 
     #[test]
@@ -329,33 +284,37 @@ mod tests {
     }
 
     #[test]
-    fn resolv_cmd_is_byte_identical_for_passt() {
-        // The Linux guest boot line must not change across the backend split.
-        assert_eq!(
-            resolv_conf_cmd(&PASST),
-            "printf 'nameserver 1.1.1.1\\nnameserver 8.8.8.8\\n' > /etc/resolv.conf; "
-        );
-    }
-
-    #[test]
-    fn resolv_cmd_for_gvproxy_leads_with_the_gateway_dns() {
+    fn resolv_cmd_seeds_each_backends_resolvers_in_order() {
         // gvproxy serves DNS at the gateway; public resolvers back it up.
-        let cmd = resolv_conf_cmd(&GVPROXY);
-        let gw = cmd.find("nameserver 192.168.127.1").unwrap();
-        let public = cmd.find("nameserver 1.1.1.1").unwrap();
-        assert!(gw < public, "gateway DNS must be first");
-        assert!(cmd.ends_with("> /etc/resolv.conf; "));
+        for (backend, servers) in [
+            (&PASST, "1.1.1.1\\nnameserver 8.8.8.8"),
+            (
+                &GVPROXY,
+                "192.168.127.1\\nnameserver 1.1.1.1\\nnameserver 8.8.8.8",
+            ),
+        ] {
+            assert_eq!(
+                resolv_conf_cmd(backend),
+                format!("printf 'nameserver {servers}\\n' > /etc/resolv.conf; ")
+            );
+        }
     }
 
     #[test]
     fn gvproxy_args_wire_config_vfkit_and_api_sockets() {
-        let args = gvproxy_args("/run/net.sock", "/run/api.sock", "/run/gvproxy.yaml");
-        let joined = args.join(" ");
-        assert!(joined.contains("-config /run/gvproxy.yaml"));
-        assert!(joined.contains("-listen-vfkit unixgram:///run/net.sock"));
-        assert!(joined.contains("-listen unix:///run/api.sock"));
         // The forward rides the expose API, never argv.
-        assert!(!joined.contains("-forward"));
+        let args = gvproxy_args("/run/net.sock", "/run/api.sock", "/run/gvproxy.yaml");
+        assert_eq!(
+            args,
+            [
+                "-config",
+                "/run/gvproxy.yaml",
+                "-listen-vfkit",
+                "unixgram:///run/net.sock",
+                "-listen",
+                "unix:///run/api.sock",
+            ]
+        );
     }
 
     #[test]
@@ -373,35 +332,22 @@ mod tests {
     }
 
     #[test]
-    fn gvproxy_expose_binds_loopback_and_targets_the_guest() {
-        let body = gvproxy_expose_body(&loopback_map(9000, 8080));
-        assert_eq!(
-            body,
-            "{\"local\":\"127.0.0.1:9000\",\"remote\":\"192.168.127.2:8080\"}"
-        );
-    }
-
-    #[test]
-    fn gvproxy_expose_body_binds_the_wildcard_for_an_unspecified_bind() {
-        let body = gvproxy_expose_body(&map(Ipv4Addr::UNSPECIFIED, 9000, 8080));
-        assert_eq!(
-            body,
-            "{\"local\":\"0.0.0.0:9000\",\"remote\":\"192.168.127.2:8080\"}"
-        );
-    }
-
-    #[test]
-    fn gvproxy_expose_body_reflects_an_explicit_non_loopback_bind() {
-        let body = gvproxy_expose_body(&map(Ipv4Addr::new(100, 64, 0, 5), 9000, 8080));
-        assert_eq!(
-            body,
-            "{\"local\":\"100.64.0.5:9000\",\"remote\":\"192.168.127.2:8080\"}"
-        );
+    fn gvproxy_expose_body_binds_the_requested_address_and_targets_the_guest() {
+        for (bind, local) in [
+            (Ipv4Addr::LOCALHOST, "127.0.0.1"),
+            (Ipv4Addr::UNSPECIFIED, "0.0.0.0"),
+            (Ipv4Addr::new(100, 64, 0, 5), "100.64.0.5"),
+        ] {
+            assert_eq!(
+                gvproxy_expose_body(&map(bind, 9000, 8080)),
+                format!("{{\"local\":\"{local}:9000\",\"remote\":\"192.168.127.2:8080\"}}")
+            );
+        }
     }
 
     #[test]
     fn gvproxy_expose_request_is_well_formed_http() {
-        let req = gvproxy_expose_request(&loopback_map(9000, 8080));
+        let req = gvproxy_expose_request(&map(Ipv4Addr::LOCALHOST, 9000, 8080));
         assert!(req.starts_with("POST /services/forwarder/expose HTTP/1.1\r\n"));
         let body = req.split("\r\n\r\n").nth(1).unwrap();
         assert!(req.contains(&format!("Content-Length: {}\r\n", body.len())));

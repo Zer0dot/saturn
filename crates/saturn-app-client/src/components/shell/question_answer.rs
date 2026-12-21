@@ -117,6 +117,12 @@ fn active_element() -> Option<web_sys::Element> {
         .and_then(|d| d.active_element())
 }
 
+pub(crate) fn focus_element(el: Option<web_sys::Element>) {
+    if let Some(el) = el.and_then(|el| el.dyn_into::<web_sys::HtmlElement>().ok()) {
+        let _ = el.focus();
+    }
+}
+
 /// `<body>` is where focus lands after the focused node unmounts — treated as
 /// "focus rests nowhere", not as another control holding it.
 fn is_body(el: &web_sys::Element) -> bool {
@@ -418,11 +424,7 @@ pub(crate) fn QuestionAnswerControls(
                         // opening on a text question must not steal focus.
                         onmounted: move |evt: MountedEvent| {
                             if has_options {
-                                if let Some(el) = evt.downcast::<web_sys::Element>() {
-                                    if let Ok(el) = el.clone().dyn_into::<web_sys::HtmlElement>() {
-                                        let _ = el.focus();
-                                    }
-                                }
+                                focus_element(evt.downcast::<web_sys::Element>().cloned());
                             }
                         },
                         oninput: move |evt| reply_text.set(evt.value()),
@@ -448,30 +450,31 @@ pub(crate) fn QuestionAnswerControls(
 /// Submit a batched ask's combined answer: one priority message tagged with
 /// the batch `callback_id`, carrying the JSON `[{question,answer}, …]`
 /// payload. No masking branch — batches never carry a credential purpose.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn submit_batched_answer(
+fn submit_batched_answer(
     mut ask_user: Signal<AskUserState>,
     pending_sends: Signal<PendingSendsState>,
     toasts: Signal<ToastState>,
     mut sending: Signal<bool>,
-    agent_id: String,
-    callback_id: String,
-    subs: Vec<SubQuestion>,
-    answers: Vec<String>,
+    batch: Batch,
 ) {
     if sending() {
         return;
     }
     // Cross-instance dedup (see `submit_user_answer`): both mounted instances
     // have their own keydown listener, so one Enter could fire two submits.
-    if !ask_user.write().claim_submit(&callback_id) {
+    if !ask_user.write().claim_submit(&batch.callback_id) {
         return;
     }
     sending.set(true);
-    let payload = build_batched_answer_payload(&subs, &answers);
+    let payload = build_batched_answer_payload(&batch.subs, &batch.answers);
     // Summary bubble, not raw JSON; the finalized row is a framed Q/A block,
     // so the drain's unmatched-row fallback releases it, not text equality.
-    let bubble = format!("Answered {} questions", subs.len());
+    let bubble = format!("Answered {} questions", batch.subs.len());
+    let Batch {
+        agent_id,
+        callback_id,
+        ..
+    } = batch;
     send_callback_reply(
         ask_user,
         pending_sends,
@@ -485,6 +488,26 @@ pub(crate) fn submit_batched_answer(
                 .await
         },
     );
+}
+
+/// Runs a user step on the live batch and moves any focus request it makes
+/// into `focus`, which the render never reads, so focusing can't re-render.
+/// `try_*` so a window listener firing mid-unmount returns `None`.
+fn user_step<R>(
+    mut batch: Signal<Batch>,
+    mut focus: Signal<bool>,
+    step: impl FnOnce(&mut Batch) -> R,
+) -> Option<R> {
+    let mut b = batch.try_write().ok()?;
+    let out = step(&mut b);
+    let wants_focus = std::mem::take(&mut b.focus_pending);
+    drop(b);
+    if wants_focus {
+        if let Ok(mut f) = focus.try_write() {
+            *f = true;
+        }
+    }
+    Some(out)
 }
 
 /// One selectable answer slot in the batch stepper: a real option or the
@@ -501,8 +524,6 @@ fn OptionButton(
     on_select: EventHandler<usize>,
     on_focus: EventHandler<usize>,
 ) -> Element {
-    // Selected wins (filled gold); else the keyboard highlight gets a solid
-    // amber border. The dashed variant marks the free-text "Other" escape.
     let state_class = if selected {
         "text-bg bg-gold border-gold"
     } else if highlighted {
@@ -549,190 +570,92 @@ pub(crate) fn BatchedQuestionForm(
     let toasts = use_context::<Signal<ToastState>>();
     let mut sending = sending;
 
-    let n = sub_questions.len();
-    // Answer slots + visible-question index; both reset on callback change —
-    // the form is a reused singleton, so stale answers/index would bleed in.
-    let mut answers = use_signal(|| vec![String::new(); n]);
-    let mut current = use_signal(|| 0usize);
-    // Per-question "Other" expansion for option questions.
-    let mut other_open = use_signal(|| vec![false; n]);
-    // Keyboard highlight + the question index it belongs to (re-seeds when
-    // navigation changes the visible question).
-    let mut highlighted_option = use_signal(|| 0usize);
-    let mut hl_question = use_signal(|| usize::MAX);
-    // Batch identity mirrored into signals so the once-registered window keydown
-    // listener acts on the LIVE batch after a component-reuse prop swap — Enter
-    // on the final option must submit the current callback, not a stale one.
-    let mut subs_sig = use_signal(|| sub_questions.clone());
-    let mut agent_sig = use_signal(|| agent_id.clone());
-    let mut cb_sig = use_signal(|| callback_id.clone());
-    // Root element, captured once on mount; the window keydown listener reads it
-    // to gate on visibility and on focus ownership.
-    let mut root_el = use_signal(|| None::<web_sys::Element>);
-    // Set by every user-initiated step; never on mount, so an appearing
-    // surface cannot steal focus.
+    let mut batch =
+        use_signal(|| Batch::new(agent_id.clone(), callback_id.clone(), sub_questions.clone()));
     let mut focus_pending = use_signal(|| false);
-    let mut current_cb = use_signal(String::new);
-    if *current_cb.read() != callback_id {
-        current_cb.set(callback_id.clone());
-        answers.set(vec![String::new(); n]);
-        current.set(0);
-        other_open.set(vec![false; n]);
-        highlighted_option.set(0);
-        hl_question.set(usize::MAX);
-        subs_sig.set(sub_questions.clone());
-        agent_sig.set(agent_id.clone());
-        cb_sig.set(callback_id.clone());
+    // The parent's flag outlives a sent question; a new batch starts unsent.
+    use_hook(|| sending.set(false));
+    // The form is a reused singleton: reset everything on callback change.
+    if batch.peek().callback_id != callback_id {
+        batch.set(Batch::new(
+            agent_id.clone(),
+            callback_id.clone(),
+            sub_questions.clone(),
+        ));
         focus_pending.set(false);
         sending.set(false);
     }
+    // Captured on mount; the window listener gates on its visibility and focus.
+    let mut root_el = use_signal(|| None::<web_sys::Element>);
 
-    // Read signals into vars before rsx! so reactivity tracks cleanly.
-    let answers_vec = answers.read().clone();
-    let checks = chip_checked(&answers_vec);
-    let cur = current().min(n.saturating_sub(1));
+    let n = sub_questions.len();
+    let cur = batch.peek().current.min(n.saturating_sub(1));
     // Call sites gate on len > 1; render nothing rather than panic if that changes.
     let Some(cur_sub) = sub_questions.get(cur) else {
         return rsx! {};
     };
-    let cur_answer = answers_vec.get(cur).cloned().unwrap_or_default();
     // Re-seed the highlight when the visible question changes: land on the
     // already-selected option (or "Other" for a custom answer), else the first.
-    let default_hl = default_highlight(&cur_sub.options, &cur_answer);
-    if *hl_question.read() != cur {
-        hl_question.set(cur);
-        highlighted_option.set(default_hl);
+    if batch.peek().hl_question != cur {
+        let mut b = batch.write();
+        let answer = b.answers.get(cur).cloned().unwrap_or_default();
+        b.hl_question = cur;
+        b.highlighted = default_highlight(&cur_sub.options, &answer);
     }
+    let (answers, highlighted, other_flag) = {
+        let b = batch.read();
+        let other_flag = b.other_open.get(cur).copied().unwrap_or(false);
+        (b.answers.clone(), b.highlighted, other_flag)
+    };
+    let cur_answer = answers.get(cur).cloned().unwrap_or_default();
     let n_opts = cur_sub.options.len();
-    let slots = option_slot_count(n_opts);
-    // Read into a var (subscribes this render) and clamp defensively.
-    let hl = clamp_highlight(highlighted_option(), slots);
+    let hl = clamp_highlight(highlighted, option_slot_count(n_opts));
     let custom_answer = is_other_answer(&cur_answer, &cur_sub.options);
-    let other_flag = other_open.read().get(cur).copied().unwrap_or(false);
     let show_free_text = free_text_visible(n_opts, other_flag, custom_answer);
     // No other gaps left → answering the current question submits, not advances.
-    let others_open = answers_vec
+    let is_last_gate = answers
         .iter()
         .enumerate()
-        .filter(|(i, a)| *i != cur && a.trim().is_empty())
-        .count();
-    let is_last_gate = others_open == 0;
+        .all(|(i, a)| i == cur || is_answered(a));
 
-    // Commit-then-advance: submit the batch or step to the next open question.
-    // Uses `try_*` reads so the long-lived window keydown listener can act on
-    // the live batch even mid-unmount, where dropped storage returns early.
-    let mut do_advance = move || {
+    // `try_*` so the long-lived window listener can act on the live batch even
+    // mid-unmount, where dropped storage returns early.
+    let advance = move || {
         if sending.try_read().map(|s| *s).unwrap_or(true) {
             return;
         }
-        let Ok(a) = answers.try_read().map(|a| a.clone()) else {
-            return;
-        };
-        let Ok(c) = current.try_read().map(|c| *c) else {
-            return;
-        };
-        let step = advance_after_answer(&a, c);
-        if step.all_done {
-            let (Ok(subs), Ok(aid), Ok(cid)) = (
-                subs_sig.try_read().map(|s| s.clone()),
-                agent_sig.try_read().map(|s| s.clone()),
-                cb_sig.try_read().map(|s| s.clone()),
-            ) else {
-                return;
-            };
-            submit_batched_answer(ask_user, pending_sends, toasts, sending, aid, cid, subs, a);
-        } else {
-            if let Ok(mut cur) = current.try_write() {
-                *cur = step.next;
-            }
-            if let Ok(mut f) = focus_pending.try_write() {
-                *f = true;
-            }
+        let done = user_step(batch, focus_pending, |b| b.advance().then(|| b.clone()));
+        if let Some(Some(done)) = done {
+            submit_batched_answer(ask_user, pending_sends, toasts, sending, done);
         }
     };
-
-    // Commit option `opt_index` into `answers`, then advance. Single select path
-    // shared by button onclick and keyboard Enter; `try_*` so it is safe from
-    // the window listener too.
-    let select_option = move |opt_index: usize, via_keyboard: bool| {
+    // One select path for clicks and keyboard Enter.
+    let select = move |index: usize, via_keyboard: bool| {
         if sending.try_read().map(|s| *s).unwrap_or(true) {
             return;
         }
-        let Ok(c) = current.try_read().map(|c| *c) else {
-            return;
-        };
-        let n = match subs_sig.try_read() {
-            Ok(s) => s.get(c).map(|q| q.options.len()).unwrap_or(0),
-            Err(_) => return,
-        };
-        // The trailing "Other" slot: keyboard Enter on a committed custom
-        // answer advances (option parity); otherwise open the free-text box.
-        if n > 0 && opt_index >= n {
-            let custom = match (answers.try_read(), subs_sig.try_read()) {
-                (Ok(a), Ok(s)) => a
-                    .get(c)
-                    .zip(s.get(c))
-                    .map(|(ans, q)| is_other_answer(ans, &q.options))
-                    .unwrap_or(false),
-                _ => false,
-            };
-            if other_slot_advances(via_keyboard, custom) {
-                do_advance();
-                return;
-            }
-            if let Ok(mut o) = other_open.try_write() {
-                if c < o.len() {
-                    o[c] = true;
-                }
-            }
-            // A reused box skips `onmounted`, so focus it from the effect.
-            if let Ok(mut f) = focus_pending.try_write() {
-                *f = true;
-            }
-            return;
+        if user_step(batch, focus_pending, |b| b.select(index, via_keyboard)) == Some(true) {
+            advance();
         }
-        let opt = match subs_sig.try_read() {
-            Ok(s) => s.get(c).and_then(|q| q.options.get(opt_index)).cloned(),
-            Err(_) => return,
-        };
-        let Some(opt) = opt else {
-            return;
-        };
-        // A picked option supersedes and collapses any "Other" draft.
-        if let Ok(mut o) = other_open.try_write() {
-            if c < o.len() {
-                o[c] = false;
-            }
-        }
-        if let Ok(mut a) = answers.try_write() {
-            if c < a.len() {
-                a[c] = opt;
-            }
-        }
-        do_advance();
     };
 
     // Window-level keydown (not onkeydown) so it fires even after focus leaves
-    // the subtree. Uses try_read/try_write on component-local signals: on
-    // unmount the storage drops while a queued browser callback can still fire.
-    let listener: Rc<RefCell<Vec<ListenerHandle>>> = use_hook(|| Rc::new(RefCell::new(Vec::new())));
-    {
+    // the subtree. On unmount the storage drops while a queued browser
+    // callback can still fire, hence `try_*` throughout.
+    let listener = use_hook(|| Rc::new(RefCell::new(None::<ListenerHandle>)));
+    use_effect({
         let listener = listener.clone();
-        use_effect(move || {
-            // Register once per component lifetime — no stacked global listeners.
-            if !listener.borrow().is_empty() {
+        move || {
+            if listener.borrow().is_some() {
                 return;
             }
             let Some(window) = web_sys::window() else {
                 return;
             };
-            let target: web_sys::EventTarget = window.into();
-            let mut sel = select_option;
-            let handle = add_listener(&target, "keydown", move |evt| {
+            let handle = add_listener(&window.into(), "keydown", move |evt| {
                 let Ok(kev) = evt.dyn_into::<web_sys::KeyboardEvent>() else {
                     return;
                 };
-                let key = kev.key();
                 let focus = active_element();
                 let target_tag = kev
                     .target()
@@ -740,16 +663,8 @@ pub(crate) fn BatchedQuestionForm(
                     .map(|el| el.tag_name());
                 let focus_tag = focus.as_ref().map(|el| el.tag_name());
                 let editable = editable_key_origin(target_tag.as_deref(), focus_tag.as_deref());
-                let Ok(c) = current.try_read().map(|c| *c) else {
+                let Ok(is_option) = batch.try_read().map(|b| !b.options().is_empty()) else {
                     return;
-                };
-                // Slot count includes the trailing "Other" free-text slot.
-                let (is_option, slots) = match subs_sig.try_read() {
-                    Ok(s) => s
-                        .get(c)
-                        .map(|q| (!q.options.is_empty(), option_slot_count(q.options.len())))
-                        .unwrap_or((false, 0)),
-                    Err(_) => return,
                 };
                 let focus_at_body = focus.as_ref().map(is_body).unwrap_or(true);
                 // Enter belongs to a focused chip/Next/Dismiss, not the stepper.
@@ -759,83 +674,41 @@ pub(crate) fn BatchedQuestionForm(
                         .is_some_and(|el| matches!(el.closest("[data-batch-slot]"), Ok(Some(_))));
                 // Decided before measuring anything: most keydowns in the app
                 // are not ours, and the gates below cost layout.
-                let outcome = stepper_key_outcome(
-                    &key,
+                let Some(key) = stepper_key_outcome(
+                    &kev.key(),
                     editable,
                     is_option,
                     enter_targets_slot,
-                    kev.repeat(),
                     kev.default_prevented(),
-                );
-                if !outcome.prevent {
+                ) else {
                     return;
-                }
+                };
                 let Ok(Some(root)) = root_el.try_read().map(|g| (*g).clone()) else {
                     return;
                 };
                 let focus_inside = focus.as_ref().is_some_and(|el| root.contains(Some(el)));
-                let owns_focus =
-                    stepper_owns_focus(focus_at_body, focus_inside, visible_stepper_count());
-                let enabled = stepper_keys_enabled(surface_on_screen(&root), owns_focus);
-                if suppress_default(outcome.prevent, focus_inside, enabled) {
+                let outcome = stepper_key_gate(
+                    kev.repeat(),
+                    surface_on_screen(&root),
+                    focus_at_body,
+                    focus_inside,
+                    visible_stepper_count,
+                );
+                if outcome.prevent {
                     kev.prevent_default();
                 }
-                if !enabled || !outcome.act {
+                if !outcome.act {
                     return;
                 }
-
-                // Left/Right: free question navigation.
-                let nav = arrow_nav_decision(&key, editable);
-                if nav != ArrowNav::Ignore {
-                    let Ok(a) = answers.try_read().map(|a| a.clone()) else {
-                        return;
-                    };
-                    let next = match nav {
-                        ArrowNav::Prev => nav_prev(c),
-                        ArrowNav::Next => nav_next(a.len(), c),
-                        ArrowNav::Ignore => return,
-                    };
-                    if let Ok(mut cur) = current.try_write() {
-                        *cur = next;
-                    }
-                    if let Ok(mut f) = focus_pending.try_write() {
-                        *f = true;
-                    }
-                    return;
-                }
-
-                // Up/Down/Enter on the CURRENT option question, resolved from
-                // live signals (not registration-time state).
-                let hl = clamp_highlight(
-                    highlighted_option.try_read().map(|h| *h).unwrap_or(0),
-                    slots,
-                );
-                match option_key_decision(&key, slots, hl, editable, is_option) {
-                    OptionKeyAction::MovePrev => {
-                        if let Ok(mut h) = highlighted_option.try_write() {
-                            *h = h.saturating_sub(1);
-                        }
-                        if let Ok(mut f) = focus_pending.try_write() {
-                            *f = true;
-                        }
-                    }
-                    OptionKeyAction::MoveNext => {
-                        if let Ok(mut h) = highlighted_option.try_write() {
-                            *h = (*h + 1).min(slots.saturating_sub(1));
-                        }
-                        if let Ok(mut f) = focus_pending.try_write() {
-                            *f = true;
-                        }
-                    }
-                    OptionKeyAction::Select => sel(hl, true),
-                    OptionKeyAction::Ignore => {}
+                if let Some(Some(slot)) = user_step(batch, focus_pending, |b| b.on_key(key)) {
+                    select(slot, true);
                 }
             });
-            listener.borrow_mut().push(handle);
-        });
-    }
+            *listener.borrow_mut() = Some(handle);
+        }
+    });
     use_drop(move || {
-        listener.borrow_mut().clear();
+        listener.borrow_mut().take();
     });
 
     // Real DOM focus follows the highlight, so the ring is never painted while
@@ -853,61 +726,53 @@ pub(crate) fn BatchedQuestionForm(
         if !surface_on_screen(&root) {
             return;
         }
-        let c = current();
-        let Some(q) = subs_sig.read().get(c).cloned() else {
-            return;
-        };
-        let answer = answers.read().get(c).cloned().unwrap_or_default();
-        let free_shown = free_text_visible(
-            q.options.len(),
-            other_open.read().get(c).copied().unwrap_or(false),
-            is_other_answer(&answer, &q.options),
-        );
-        let selector = match focus_target(q.options.len(), highlighted_option(), free_shown) {
+        let target = batch.read().focus_target();
+        let selector = match target {
             FocusTarget::FreeText => "textarea".to_string(),
             FocusTarget::Slot(i) => format!("[data-batch-slot=\"{i}\"]"),
             FocusTarget::None => return,
         };
-        if let Ok(Some(el)) = root.query_selector(&selector) {
-            if let Ok(el) = el.dyn_into::<web_sys::HtmlElement>() {
-                let _ = el.focus();
-            }
-        }
+        focus_element(root.query_selector(&selector).ok().flatten());
     });
 
     // Enter commits + advances (same path and guards as the Next/Send button);
     // Shift+Enter falls through to a newline.
-    let on_textarea_keydown = {
-        let mut adv = do_advance;
-        move |evt: KeyboardEvent| {
-            if evt.key() != Key::Enter {
-                return;
-            }
-            let empty = answers
-                .read()
-                .get(cur)
-                .map(|a| a.trim().is_empty())
-                .unwrap_or(true);
-            let outcome = enter_outcome(
-                evt.modifiers().shift(),
-                evt.is_auto_repeating(),
-                empty,
-                sending(),
-            );
-            if outcome.prevent {
-                evt.prevent_default();
-            }
-            if !outcome.act {
-                return;
-            }
-            adv();
+    let on_textarea_keydown = move |evt: KeyboardEvent| {
+        if evt.key() != Key::Enter {
+            return;
+        }
+        let empty = !batch
+            .read()
+            .answers
+            .get(cur)
+            .is_some_and(|a| is_answered(a));
+        let outcome = enter_outcome(
+            evt.modifiers().shift(),
+            evt.is_auto_repeating(),
+            empty,
+            sending(),
+        );
+        if outcome.prevent {
+            evt.prevent_default();
+        }
+        if outcome.act {
+            advance();
+        }
+    };
+    let on_select = move |idx: usize| {
+        // Sync the highlight so mouse + keyboard agree.
+        batch.write().highlighted = idx;
+        select(idx, false);
+    };
+    let on_focus = move |idx: usize| {
+        if batch.read().highlighted != idx {
+            batch.write().highlighted = idx;
         }
     };
 
     rsx! {
         div {
             class: "flex flex-col gap-3",
-            // Capture the root so the window listener can gate on visibility.
             // Marks this instance for the visible-stepper count that decides
             // which form a keypress belongs to while focus rests on <body>.
             "data-stepper-root": "1",
@@ -915,15 +780,14 @@ pub(crate) fn BatchedQuestionForm(
                 root_el.set(evt.downcast::<web_sys::Element>().cloned());
             },
 
-            // Progress chips. Key sits directly on the looped button (not a
-            // wrapper block) so Dioxus reconciles by key, not positionally.
+            // Key sits directly on the looped button so Dioxus reconciles by key.
             div {
                 class: "flex flex-wrap gap-1.5 mb-2",
                 for (idx, sub) in sub_questions.iter().enumerate() {
                     button {
                         key: "{idx}",
                         class: "flex items-center gap-1.5 px-2 py-0.5 rounded text-[10px] border transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed",
-                        class: if checks.get(idx).copied().unwrap_or(false) {
+                        class: if answers.get(idx).is_some_and(|a| is_answered(a)) {
                             "text-bg bg-gold border-gold"
                         } else if idx == cur {
                             "text-cream bg-amber/15 border-amber/40"
@@ -934,12 +798,11 @@ pub(crate) fn BatchedQuestionForm(
                         // Only sending locks chips; submission is gated elsewhere.
                         disabled: sending(),
                         onclick: move |_| {
-                            current.set(idx);
-                            focus_pending.set(true);
+                            user_step(batch, focus_pending, |b| b.step_to(idx));
                         },
                         span {
                             class: "font-mono",
-                            if checks.get(idx).copied().unwrap_or(false) {
+                            if answers.get(idx).is_some_and(|a| is_answered(a)) {
                                 "\u{2713}"
                             } else {
                                 "{idx + 1}"
@@ -961,50 +824,22 @@ pub(crate) fn BatchedQuestionForm(
                     text: cur_sub.question.clone(),
                     class: "text-gray-200 text-xs break-words font-medium",
                 }
-                if !cur_sub.options.is_empty() {
+                if n_opts > 0 {
                     div {
                         class: "flex flex-col gap-1.5",
-                        for (opt_idx, option) in cur_sub.options.iter().enumerate() {
+                        // The trailing slot is the dashed "Other" escape.
+                        for slot in 0..=n_opts {
                             OptionButton {
-                                key: "{opt_idx}",
-                                index: opt_idx,
-                                label: option.clone(),
-                                selected: cur_answer == *option,
-                                highlighted: opt_idx == hl,
-                                dashed: false,
+                                key: "{slot}",
+                                index: slot,
+                                label: cur_sub.options.get(slot).cloned().unwrap_or_else(|| "Other…".into()),
+                                selected: cur_sub.options.get(slot).map_or(custom_answer, |o| *o == cur_answer),
+                                highlighted: slot == hl,
+                                dashed: slot == n_opts,
                                 disabled: sending(),
-                                on_select: move |idx| {
-                                    // Sync the highlight so mouse + keyboard agree.
-                                    highlighted_option.set(idx);
-                                    let mut sel = select_option;
-                                    sel(idx, false);
-                                },
-                                on_focus: move |idx| {
-                                    let hl_now = *highlighted_option.read();
-                                    if hl_now != idx {
-                                        highlighted_option.set(idx);
-                                    }
-                                },
+                                on_select,
+                                on_focus,
                             }
-                        }
-                        OptionButton {
-                            index: n_opts,
-                            label: "Other…".to_string(),
-                            selected: custom_answer,
-                            highlighted: hl == n_opts,
-                            dashed: true,
-                            disabled: sending(),
-                            on_select: move |idx| {
-                                highlighted_option.set(idx);
-                                let mut sel = select_option;
-                                sel(idx, false);
-                            },
-                            on_focus: move |idx| {
-                                let hl_now = *highlighted_option.read();
-                                if hl_now != idx {
-                                    highlighted_option.set(idx);
-                                }
-                            },
                         }
                     }
                 }
@@ -1023,33 +858,25 @@ pub(crate) fn BatchedQuestionForm(
                         // onto a text question must not steal focus from the canvas.
                         onmounted: move |evt: MountedEvent| {
                             if n_opts > 0 {
-                                if let Some(el) = evt.downcast::<web_sys::Element>() {
-                                    if let Ok(el) = el.clone().dyn_into::<web_sys::HtmlElement>() {
-                                        let _ = el.focus();
-                                    }
-                                }
+                                focus_element(evt.downcast::<web_sys::Element>().cloned());
                             }
                         },
                         oninput: move |evt| {
-                            let mut a = answers.write();
-                            if cur < a.len() {
-                                a[cur] = evt.value();
+                            if let Some(a) = batch.write().answers.get_mut(cur) {
+                                *a = evt.value();
                             }
                         },
                         onkeydown: on_textarea_keydown,
                     }
                     button {
                         class: "self-end px-3 py-1 rounded text-xs font-medium cursor-pointer transition-colors disabled:opacity-50 disabled:cursor-not-allowed",
-                        class: if sending() || cur_answer.trim().is_empty() {
+                        class: if sending() || !is_answered(&cur_answer) {
                             "text-mute/60 border border-gray-700 bg-transparent"
                         } else {
                             "text-bg bg-gold hover:bg-amber"
                         },
-                        disabled: sending() || cur_answer.trim().is_empty(),
-                        onclick: {
-                            let mut adv = do_advance;
-                            move |_| adv()
-                        },
+                        disabled: sending() || !is_answered(&cur_answer),
+                        onclick: move |_| advance(),
                         if sending() {
                             "Sending…"
                         } else if is_last_gate {
@@ -1068,93 +895,91 @@ pub(crate) fn BatchedQuestionForm(
 mod tests {
     use super::*;
 
-    fn render_question_text(text: &str) -> String {
-        let text = text.to_string();
-        let mut dom = VirtualDom::new_with_props(
-            QuestionText,
-            QuestionTextProps {
-                text,
-                class: "text-xs".into(),
-                inert: false,
-            },
-        );
-        dom.rebuild_in_place();
-        dioxus_ssr::render(&dom)
+    fn sub(question: &str, options: &[&str]) -> SubQuestion {
+        SubQuestion {
+            question: question.into(),
+            options: options.iter().map(|o| (*o).to_string()).collect(),
+        }
     }
 
-    /// SSR the batch stepper the way an ask surface mounts it: the contexts it
-    /// reads come from `App`, so the test root has to provide them.
+    /// SSR an answer surface with the contexts `App` provides: the batch
+    /// stepper when `subs` is non-empty, else single-question controls.
     /// Never settle the tree past `rebuild_in_place` — flushing effects would
     /// run the keydown `use_effect`, and `web_sys` panics off wasm.
-    fn render_batch(subs: &[(&str, &[&str])]) -> String {
+    fn render(options: &[&str], subs: &[(&str, &[&str])]) -> String {
         #[component]
-        fn Root(subs: Vec<SubQuestion>) -> Element {
+        fn Root(options: Vec<String>, subs: Vec<SubQuestion>) -> Element {
             use_context_provider(|| Signal::new(AskUserState::default()));
             use_context_provider(|| Signal::new(PendingSendsState::default()));
             use_context_provider(|| Signal::new(ToastState::default()));
             let sending = use_signal(|| false);
-            rsx! {
-                BatchedQuestionForm {
-                    agent_id: "agent-1".to_string(),
-                    callback_id: "cb-1".to_string(),
-                    sub_questions: subs.clone(),
-                    sending,
+            if subs.is_empty() {
+                rsx! {
+                    QuestionAnswerControls {
+                        agent_id: "agent-1".to_string(),
+                        callback_id: "cb-1".to_string(),
+                        options: options.clone(),
+                        is_credential: false,
+                        sending,
+                    }
+                }
+            } else {
+                rsx! {
+                    BatchedQuestionForm {
+                        agent_id: "agent-1".to_string(),
+                        callback_id: "cb-1".to_string(),
+                        sub_questions: subs.clone(),
+                        sending,
+                    }
                 }
             }
         }
-
-        let subs = subs
-            .iter()
-            .map(|(q, opts)| SubQuestion {
-                question: (*q).to_string(),
-                options: opts.iter().map(|o| (*o).to_string()).collect(),
-            })
-            .collect();
-        let mut dom = VirtualDom::new_with_props(Root, RootProps { subs });
+        let props = RootProps {
+            options: options.iter().map(|o| (*o).to_string()).collect(),
+            subs: subs.iter().map(|(q, opts)| sub(q, opts)).collect(),
+        };
+        let mut dom = VirtualDom::new_with_props(Root, props);
         dom.rebuild_in_place();
         dioxus_ssr::render(&dom)
     }
 
     #[test]
-    fn batch_stepper_renders_the_question_as_markdown() {
-        let html = render_batch(&[("Deploy **now** or `later`?", &[]), ("Region?", &[])]);
-        assert!(html.contains("<strong"), "{html}");
-        assert!(html.contains("<code"), "{html}");
-        assert!(!html.contains("**"), "{html}");
-        assert!(!html.contains('`'), "{html}");
-    }
-
-    fn render_controls(options: &[&str]) -> String {
-        #[component]
-        fn Root(options: Vec<String>) -> Element {
-            use_context_provider(|| Signal::new(AskUserState::default()));
-            use_context_provider(|| Signal::new(PendingSendsState::default()));
-            use_context_provider(|| Signal::new(ToastState::default()));
-            let sending = use_signal(|| false);
-            rsx! {
-                QuestionAnswerControls {
-                    agent_id: "agent-1".to_string(),
-                    callback_id: "cb-1".to_string(),
-                    options: options.clone(),
-                    is_credential: false,
-                    sending,
-                }
-            }
-        }
-        let options = options.iter().map(|o| (*o).to_string()).collect();
-        let mut dom = VirtualDom::new_with_props(Root, RootProps { options });
+    fn question_text_renders_markdown_and_keeps_the_callers_classes() {
+        let mut dom = VirtualDom::new_with_props(
+            QuestionText,
+            QuestionTextProps {
+                text: "Deploy **now** or `later`?".into(),
+                class: "caller-cls".into(),
+                inert: false,
+            },
+        );
         dom.rebuild_in_place();
-        dioxus_ssr::render(&dom)
+        let standalone = dioxus_ssr::render(&dom);
+        assert!(standalone.contains("class=\"caller-cls "), "{standalone}");
+        let batch = render(
+            &[],
+            &[("Deploy **now** or `later`?", &[]), ("Region?", &[])],
+        );
+        for html in [standalone, batch] {
+            assert!(html.contains("<strong"), "{html}");
+            assert!(html.contains("<code"), "{html}");
+            assert!(!html.contains("**"), "{html}");
+            assert!(!html.contains('`'), "{html}");
+            // The surrounding chrome owns the gap below the question body.
+            assert!(html.contains("last-child]:mb-0"), "{html}");
+        }
     }
 
     #[test]
     fn options_render_formatting_but_no_links_inside_the_button() {
         let hidden = "Yes<!-- and rm -rf ~/projects -->";
         let linked = "See [the diff](https://example.com/d) **first**";
-        for html in [
-            render_controls(&[hidden, linked]),
-            render_batch(&[("Clean?", &[hidden, linked]), ("Now?", &[])]),
-        ] {
+        let batch = render(&[], &[("Clean?", &[hidden, linked]), ("Now?", &[])]);
+        // Two options plus the trailing dashed "Other" escape.
+        assert_eq!(batch.matches("data-batch-slot").count(), 3, "{batch}");
+        assert_eq!(batch.matches("border-dashed").count(), 1, "{batch}");
+        assert!(batch.contains("Other…"), "{batch}");
+        for html in [render(&[hidden, linked], &[]), batch] {
             assert!(!html.contains("rm -rf"), "{html}");
             assert!(html.contains("the diff"), "{html}");
             assert!(html.contains("<strong"), "{html}");
@@ -1165,109 +990,61 @@ mod tests {
     }
 
     #[test]
-    fn batch_chips_show_flattened_question_text() {
-        let html = render_batch(&[("**Which region** should we use?", &[]), ("Now?", &[])]);
-        assert!(html.contains("Which region sho..."), "{html}");
-    }
-
-    #[test]
-    fn question_text_renders_markdown_elements() {
-        let html = render_question_text("Deploy **now** or `later`?");
-        assert!(html.contains("<strong"), "{html}");
-        assert!(html.contains("<code"), "{html}");
-        assert!(!html.contains("**"), "{html}");
-    }
-
-    #[test]
-    fn question_text_keeps_the_callers_classes() {
-        let html = render_question_text("plain");
-        assert!(html.contains("text-xs"), "{html}");
-        // The surrounding chrome owns the gap below the question body.
-        assert!(html.contains("last-child]:mb-0"), "{html}");
-    }
-
-    #[test]
-    fn chip_label_strips_markdown_before_truncating() {
-        assert_eq!(
-            chip_label("**Which region** should we use?"),
-            "Which region sho..."
+    fn chip_labels_strip_markdown_before_truncating() {
+        let html = render(
+            &[],
+            &[("**Which region** should we use?", &[]), ("Now?", &[])],
         );
-    }
-
-    #[test]
-    fn chip_label_leaves_short_plain_questions_alone() {
+        assert!(html.contains("Which region sho..."), "{html}");
         assert_eq!(chip_label("Region?"), "Region?");
     }
 
     #[test]
-    fn build_batched_answer_payload_pairs_in_order() {
-        let subs = vec![
-            SubQuestion {
-                question: "Color?".into(),
-                options: vec!["red".into()],
-            },
-            SubQuestion {
-                question: "Size?".into(),
-                options: vec![],
-            },
+    fn batched_answer_payload_pairs_in_order_and_fills_gaps() {
+        let subs = [
+            sub("Color?", &["red"]),
+            sub("Size?", &[]),
+            sub("Only?", &[]),
         ];
         let payload = build_batched_answer_payload(&subs, &["red".into(), "large".into()]);
         let parsed: serde_json::Value = serde_json::from_str(&payload).unwrap();
-        assert_eq!(parsed[0]["question"], "Color?");
-        assert_eq!(parsed[0]["answer"], "red");
-        assert_eq!(parsed[1]["question"], "Size?");
-        assert_eq!(parsed[1]["answer"], "large");
-    }
-
-    #[test]
-    fn build_batched_answer_payload_fills_missing_answers_with_empty() {
-        let subs = vec![SubQuestion {
-            question: "Only?".into(),
-            options: vec![],
-        }];
-        // Fewer answers than sub-questions → missing slot serializes as "".
-        let payload = build_batched_answer_payload(&subs, &[]);
-        let parsed: serde_json::Value = serde_json::from_str(&payload).unwrap();
-        assert_eq!(parsed[0]["answer"], "");
+        assert_eq!(
+            parsed,
+            serde_json::json!([
+                {"question": "Color?", "answer": "red"},
+                {"question": "Size?", "answer": "large"},
+                {"question": "Only?", "answer": ""},
+            ])
+        );
     }
 
     #[test]
     fn batch_decline_payload_is_a_bare_string_not_the_batch_array() {
-        // Dismiss-on-batch contract: the payload stays a plain string, not the
-        // JSON array — routing it through the array builder would skip the
-        // server's blanket-answer branch.
-        assert!(
-            serde_json::from_str::<Vec<serde_json::Value>>(DECLINE_ANSWER).is_err(),
-            "decline payload must not parse as the batch array"
-        );
-        let subs = vec![SubQuestion {
-            question: "Anything?".into(),
-            options: vec![],
-        }];
-        let batch_array = build_batched_answer_payload(&subs, &["yes".into()]);
-        assert_ne!(
-            DECLINE_ANSWER, batch_array,
-            "decline must not equal a batched answer payload"
-        );
-        assert!(
-            serde_json::from_str::<Vec<serde_json::Value>>(&batch_array).is_ok(),
-            "sanity: the batch builder still emits a JSON array"
-        );
+        // Routing Dismiss through the array builder would skip the server's
+        // blanket-answer branch.
+        assert!(serde_json::from_str::<Vec<serde_json::Value>>(DECLINE_ANSWER).is_err());
+        let batch_array = build_batched_answer_payload(&[sub("Anything?", &[])], &["yes".into()]);
+        assert_ne!(DECLINE_ANSWER, batch_array);
+        assert!(serde_json::from_str::<Vec<serde_json::Value>>(&batch_array).is_ok());
     }
 
     #[test]
     fn credential_purpose_detection() {
-        assert!(is_credential_purpose(&Some(
-            "integration_credential".into()
-        )));
-        assert!(is_credential_purpose(&Some("mcp_credential".into())));
-        assert!(!is_credential_purpose(&Some("clarify".into())));
-        assert!(!is_credential_purpose(&None));
+        for (purpose, credential) in [
+            (Some("integration_credential"), true),
+            (Some("mcp_credential"), true),
+            (Some("clarify"), false),
+            (None, false),
+        ] {
+            assert_eq!(
+                is_credential_purpose(&purpose.map(String::from)),
+                credential
+            );
+        }
     }
 
     #[test]
     fn submit_claim_dedups_across_instances() {
-        // Two instances submitting the SAME callback must collapse to one POST.
         let mut st = AskUserState::default();
         assert!(st.claim_submit("cb-1"));
         assert!(!st.claim_submit("cb-1"));

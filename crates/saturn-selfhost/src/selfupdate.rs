@@ -304,14 +304,15 @@ fn install_new_app_dir(
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
 fn exchange_paths(a: &Path, b: &Path) -> std::io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
-    let ca = std::ffi::CString::new(a.as_os_str().as_bytes())
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
-    let cb = std::ffi::CString::new(b.as_os_str().as_bytes())
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    let cpath = |p: &Path| {
+        std::ffi::CString::new(p.as_os_str().as_bytes())
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))
+    };
+    let (ca, cb) = (cpath(a)?, cpath(b)?);
     // SAFETY: two valid NUL-terminated paths; the syscall touches nothing else.
+    #[cfg(target_os = "linux")]
     let rc = unsafe {
         libc::syscall(
             libc::SYS_renameat2,
@@ -322,32 +323,14 @@ fn exchange_paths(a: &Path, b: &Path) -> std::io::Result<()> {
             libc::RENAME_EXCHANGE,
         )
     };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn exchange_paths(a: &Path, b: &Path) -> std::io::Result<()> {
-    use std::os::unix::ffi::OsStrExt;
-    let ca = std::ffi::CString::new(a.as_os_str().as_bytes())
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
-    let cb = std::ffi::CString::new(b.as_os_str().as_bytes())
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
-    // SAFETY: two valid NUL-terminated paths; the syscall touches nothing else.
+    // SAFETY: as above.
+    #[cfg(target_os = "macos")]
     let rc = unsafe { libc::renamex_np(ca.as_ptr(), cb.as_ptr(), libc::RENAME_SWAP) };
     if rc == 0 {
         Ok(())
     } else {
         Err(std::io::Error::last_os_error())
     }
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn exchange_paths(_a: &Path, _b: &Path) -> std::io::Result<()> {
-    Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
 }
 
 /// Unpack dropping the tarball's single top-level dir (install.sh's
@@ -965,12 +948,9 @@ mod tests {
         fs::write(dir.join(".saturn.new"), b"stale").unwrap();
         replace_appimage(&target, ELF).unwrap();
         assert_eq!(fs::read(&target).unwrap(), ELF);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(&target).unwrap().permissions().mode();
-            assert_eq!(mode & 0o777, 0o755);
-        }
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&target).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o755);
         // No staged temp file left beside the target.
         let leftovers: Vec<_> = fs::read_dir(&dir).unwrap().collect();
         assert_eq!(leftovers.len(), 1);
@@ -1011,19 +991,35 @@ mod tests {
         assert!(!dir.join(".saturn.new").exists());
     }
 
-    fn make_tgz(entries: &[(&str, &[u8], u32)]) -> Vec<u8> {
+    type Tgz = tar::Builder<flate2::write::GzEncoder<Vec<u8>>>;
+
+    fn tgz(build: impl FnOnce(&mut Tgz)) -> Vec<u8> {
         let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(
             Vec::new(),
             flate2::Compression::fast(),
         ));
-        for (path, data, mode) in entries {
-            let mut h = tar::Header::new_gnu();
-            h.set_size(data.len() as u64);
-            h.set_mode(*mode);
-            h.set_cksum();
-            builder.append_data(&mut h, path, *data).unwrap();
-        }
+        build(&mut builder);
         builder.into_inner().unwrap().finish().unwrap()
+    }
+
+    /// An empty GNU entry header of `kind` and `mode`.
+    fn header(kind: tar::EntryType, mode: u32) -> tar::Header {
+        let mut h = tar::Header::new_gnu();
+        h.set_entry_type(kind);
+        h.set_size(0);
+        h.set_mode(mode);
+        h
+    }
+
+    fn make_tgz(entries: &[(&str, &[u8], u32)]) -> Vec<u8> {
+        tgz(|builder| {
+            for (path, data, mode) in entries {
+                let mut h = tar::Header::new_gnu();
+                h.set_size(data.len() as u64);
+                h.set_mode(*mode);
+                builder.append_data(&mut h, path, *data).unwrap();
+            }
+        })
     }
 
     #[test]
@@ -1044,20 +1040,10 @@ mod tests {
         replace_tarball_app(&app, &tgz).unwrap();
         assert_eq!(fs::read(app.join("AppRun")).unwrap(), b"new-run");
         assert_eq!(fs::read(app.join("usr/bin/saturn-selfhost")).unwrap(), ELF);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let run = fs::metadata(app.join("AppRun"))
-                .unwrap()
-                .permissions()
-                .mode();
-            assert_eq!(run & 0o777, 0o755, "exec bit must survive the unpack");
-            let lib = fs::metadata(app.join("usr/lib/data"))
-                .unwrap()
-                .permissions()
-                .mode();
-            assert_eq!(lib & 0o777, 0o644);
-        }
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &str| fs::metadata(app.join(p)).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode("AppRun"), 0o755, "exec bit must survive the unpack");
+        assert_eq!(mode("usr/lib/data"), 0o644);
         // A crashed run's stale tree must never merge into the installed app.
         assert!(!app.join("stale").exists());
         // Swap dirs must not linger next to the app root.
@@ -1109,22 +1095,14 @@ mod tests {
 
     #[test]
     fn unpack_rejects_sparse_entries() {
-        let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(
-            Vec::new(),
-            flate2::Compression::fast(),
-        ));
-        let mut h = tar::Header::new_gnu();
-        h.set_entry_type(tar::EntryType::GNUSparse);
-        h.set_size(0);
-        h.set_mode(0o644);
+        let mut h = header(tar::EntryType::GNUSparse, 0o644);
         // tar-rs reads real_size while iterating sparse entries; a valid
         // octal field is needed for the entry to reach the guard at all.
         h.as_gnu_mut().unwrap().realsize = *b"00000000000\0";
-        h.set_cksum();
-        builder
-            .append_data(&mut h, "saturn/usr/bin/sparse", &[][..])
-            .unwrap();
-        let tgz = builder.into_inner().unwrap().finish().unwrap();
+        let tgz = tgz(|b| {
+            b.append_data(&mut h, "saturn/usr/bin/sparse", &[][..])
+                .unwrap()
+        });
         let err = unpack_stripped(&tgz, &tmp_scratch()).unwrap_err();
         assert!(err.to_string().contains("sparse"), "{err}");
     }
@@ -1161,7 +1139,6 @@ mod tests {
         assert!(!dir.join("app.new").exists());
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn exchange_paths_swaps_both_directories() {
         let dir = tmp_scratch();
@@ -1198,10 +1175,6 @@ mod tests {
     fn unpack_rejects_traversal_entries() {
         // tar's Builder refuses `..` itself, so forge the header name raw —
         // the on-wire form a hostile archive would carry.
-        let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(
-            Vec::new(),
-            flate2::Compression::fast(),
-        ));
         let data = b"x";
         let mut h = tar::Header::new_gnu();
         {
@@ -1211,8 +1184,7 @@ mod tests {
         h.set_size(data.len() as u64);
         h.set_mode(0o644);
         h.set_cksum();
-        builder.append(&h, &data[..]).unwrap();
-        let tgz = builder.into_inner().unwrap().finish().unwrap();
+        let tgz = tgz(|b| b.append(&h, &data[..]).unwrap());
 
         // Nested dest: escape would land in `outer`, which we own and assert on.
         let outer = tmp_scratch();
@@ -1224,18 +1196,11 @@ mod tests {
 
     #[test]
     fn unpack_rejects_hard_links() {
-        let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(
-            Vec::new(),
-            flate2::Compression::fast(),
-        ));
-        let mut h = tar::Header::new_gnu();
-        h.set_entry_type(tar::EntryType::Link);
-        h.set_size(0);
-        h.set_mode(0o644);
-        builder
-            .append_link(&mut h, "saturn/usr/lib/x", "sub/victim")
-            .unwrap();
-        let tgz = builder.into_inner().unwrap().finish().unwrap();
+        let mut h = header(tar::EntryType::Link, 0o644);
+        let tgz = tgz(|b| {
+            b.append_link(&mut h, "saturn/usr/lib/x", "sub/victim")
+                .unwrap()
+        });
         let dir = tmp_scratch();
         let err = unpack_stripped(&tgz, &dir).unwrap_err();
         assert!(err.to_string().contains("hard link"), "{err}");
@@ -1243,50 +1208,21 @@ mod tests {
 
     #[test]
     fn unpack_rejects_escaping_symlinks_and_keeps_relative_ones() {
+        let symlink = |path: &str, target: &str| {
+            let mut h = header(tar::EntryType::Symlink, 0o777);
+            tgz(|b| b.append_link(&mut h, path, target).unwrap())
+        };
         let dir = tmp_scratch();
-        let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(
-            Vec::new(),
-            flate2::Compression::fast(),
-        ));
-        let mut h = tar::Header::new_gnu();
-        h.set_entry_type(tar::EntryType::Symlink);
-        h.set_size(0);
-        h.set_mode(0o777);
-        builder
-            .append_link(&mut h, "saturn/usr/lib/libkrun.so.1", "libkrun.so.1.9.9")
-            .unwrap();
-        let tgz = builder.into_inner().unwrap().finish().unwrap();
+        let tgz = symlink("saturn/usr/lib/libkrun.so.1", "libkrun.so.1.9.9");
         unpack_stripped(&tgz, &dir).unwrap();
         let link = fs::read_link(dir.join("usr/lib/libkrun.so.1")).unwrap();
         assert_eq!(link, PathBuf::from("libkrun.so.1.9.9"));
-
-        let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(
-            Vec::new(),
-            flate2::Compression::fast(),
-        ));
-        let mut h = tar::Header::new_gnu();
-        h.set_entry_type(tar::EntryType::Symlink);
-        h.set_size(0);
-        h.set_mode(0o777);
-        builder
-            .append_link(&mut h, "saturn/usr/lib/evil", "../../../etc/passwd")
-            .unwrap();
-        let tgz = builder.into_inner().unwrap().finish().unwrap();
-        assert!(unpack_stripped(&tgz, &tmp_scratch()).is_err());
-
-        let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(
-            Vec::new(),
-            flate2::Compression::fast(),
-        ));
-        let mut h = tar::Header::new_gnu();
-        h.set_entry_type(tar::EntryType::Symlink);
-        h.set_size(0);
-        h.set_mode(0o777);
-        builder
-            .append_link(&mut h, "saturn/usr/lib/abs", "/etc/passwd")
-            .unwrap();
-        let tgz = builder.into_inner().unwrap().finish().unwrap();
-        assert!(unpack_stripped(&tgz, &tmp_scratch()).is_err());
+        for (path, target) in [
+            ("saturn/usr/lib/evil", "../../../etc/passwd"),
+            ("saturn/usr/lib/abs", "/etc/passwd"),
+        ] {
+            assert!(unpack_stripped(&symlink(path, target), &tmp_scratch()).is_err());
+        }
     }
 
     #[test]
@@ -1301,16 +1237,8 @@ mod tests {
 
     #[test]
     fn unpack_skips_non_file_entry_types() {
-        let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(
-            Vec::new(),
-            flate2::Compression::fast(),
-        ));
-        let mut h = tar::Header::new_gnu();
-        h.set_entry_type(tar::EntryType::Fifo);
-        h.set_size(0);
-        h.set_mode(0o644);
-        builder.append_data(&mut h, "saturn/pipe", &[][..]).unwrap();
-        let tgz = builder.into_inner().unwrap().finish().unwrap();
+        let mut h = header(tar::EntryType::Fifo, 0o644);
+        let tgz = tgz(|b| b.append_data(&mut h, "saturn/pipe", &[][..]).unwrap());
         let dir = tmp_scratch();
         unpack_stripped(&tgz, &dir).unwrap();
         assert!(!dir.join("pipe").exists());

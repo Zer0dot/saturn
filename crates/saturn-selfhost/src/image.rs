@@ -66,11 +66,7 @@ fn pull_and_unpack_with_client(
     }
     let _ = fs::remove_file(version_file);
     let seal = dest.with_file_name("rootfs-seal.json");
-    match fs::remove_file(&seal) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error).context("clearing image seal"),
-    }
+    crate::fsutil::remove_if_exists(&seal).context("clearing image seal")?;
     fs::create_dir_all(dest).with_context(|| format!("creating {}", dest.display()))?;
 
     let result = rt.block_on(fetch_and_apply(client, &reference, &auth, dest));
@@ -270,23 +266,15 @@ async fn fetch_version_label(
     while let Some(chunk) = stream.next().await {
         buf.extend_from_slice(&chunk.ok()?);
     }
-    parse_version_label(&buf)
+    version_label(&buf)
 }
 
-/// The version label out of a raw config-blob body; `None` for any malformed or
-/// truncated body (a mid-stream error can hand us a JSON prefix).
-fn parse_version_label(buf: &[u8]) -> Option<String> {
-    let parsed: serde_json::Value = serde_json::from_slice(buf).ok()?;
-    version_label(&parsed).map(str::to_string)
-}
-
-/// The version label from a parsed OCI image config (`.config.Labels`).
-fn version_label(config: &serde_json::Value) -> Option<&str> {
-    config
-        .get("config")?
-        .get("Labels")?
-        .get(VERSION_LABEL)?
-        .as_str()
+/// The `.config.Labels` version out of a raw config-blob body; `None` for any
+/// malformed or truncated body (a mid-stream error can hand us a JSON prefix).
+fn version_label(buf: &[u8]) -> Option<String> {
+    let config: serde_json::Value = serde_json::from_slice(buf).ok()?;
+    let label = config.get("config")?.get("Labels")?.get(VERSION_LABEL)?;
+    label.as_str().map(str::to_string)
 }
 
 /// Best available version for a pulled image: the version label when the build
@@ -311,8 +299,8 @@ fn total_layer_bytes(layers: &[OciDescriptor]) -> u64 {
     layers.iter().map(|l| l.size.max(0) as u64).sum()
 }
 
-/// Pale-gold progress styling (256-color). A bad color token makes
-/// `with_template` fail and silently drops all styling.
+/// Pale-gold progress styling (256-color) over the default thick block chars
+/// (█). A bad color token makes `with_template` fail and drops all styling.
 const BAR_TEMPLATE: &str =
     "{spinner:.222} {bytes:.222}/{total_bytes:.222} {wide_bar:.222/238} {eta:.222}";
 const SPINNER_TEMPLATE: &str = "{spinner:.222} {bytes:.222} downloaded";
@@ -321,16 +309,11 @@ const SPINNER_TEMPLATE: &str = "{spinner:.222} {bytes:.222} downloaded";
 /// default stderr target auto-hides when stderr is not a TTY, so piped/CI output
 /// stays clean without any explicit guard.
 fn progress_bar(total: u64) -> ProgressBar {
-    if total == 0 {
-        let bar = ProgressBar::new_spinner();
-        if let Ok(style) = ProgressStyle::with_template(SPINNER_TEMPLATE) {
-            bar.set_style(style);
-        }
-        return bar;
-    }
-    let bar = ProgressBar::new(total);
-    if let Ok(style) = ProgressStyle::with_template(BAR_TEMPLATE) {
-        // Default block chars (█) — the thicker bar; only the color is themed.
+    let (bar, template) = match total {
+        0 => (ProgressBar::new_spinner(), SPINNER_TEMPLATE),
+        _ => (ProgressBar::new(total), BAR_TEMPLATE),
+    };
+    if let Ok(style) = ProgressStyle::with_template(template) {
         bar.set_style(style);
     }
     bar
@@ -531,6 +514,7 @@ mod recovery_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fsutil::scratch;
 
     #[test]
     fn fresh_unpack_stages_data_before_sealing_and_keeps_existing_directory() {
@@ -710,25 +694,13 @@ mod tests {
         assert_eq!(select_guest_manifest(&entries, "riscv64"), None);
     }
 
-    pub(super) fn scratch() -> std::path::PathBuf {
-        let mut s = [0u8; 8];
-        getrandom::fill(&mut s).unwrap();
-        let dir = std::env::temp_dir().join(format!("selfhost-image-test-{}", hex::encode(s)));
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
     /// Build an in-memory tar from (path, contents) pairs.
-    fn tar_with(entries: &[(&str, &[u8])]) -> Vec<u8> {
-        let mut b = tar::Builder::new(Vec::new());
-        for (path, data) in entries {
-            let mut h = tar::Header::new_gnu();
-            h.set_size(data.len() as u64);
-            h.set_mode(0o644);
-            h.set_cksum();
-            b.append_data(&mut h, path, *data).unwrap();
-        }
-        b.into_inner().unwrap()
+    pub(super) fn tar_with(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        built(|b| {
+            for (path, data) in entries {
+                append_file(b, path, data);
+            }
+        })
     }
 
     /// Hand-build a ustar archive that may contain `..`/absolute paths — the
@@ -777,97 +749,15 @@ mod tests {
         }
     }
 
-    #[test]
-    fn version_label_reads_oci_config_labels() {
-        let cfg = serde_json::json!({
-            "config": {"Labels": {"org.opencontainers.image.version": "0.2.0"}}
-        });
-        assert_eq!(version_label(&cfg), Some("0.2.0"));
-        assert_eq!(version_label(&serde_json::json!({"config": {}})), None);
-        assert_eq!(version_label(&serde_json::json!({})), None);
-        let non_string = serde_json::json!({
-            "config": {"Labels": {"org.opencontainers.image.version": 2}}
-        });
-        assert_eq!(version_label(&non_string), None);
+    /// Apply an uncompressed tar layer, which must succeed.
+    fn apply(dest: &Path, tar: Vec<u8>) {
+        apply_layer(&layer(manifest::IMAGE_LAYER_MEDIA_TYPE, tar), dest).unwrap();
     }
 
-    #[test]
-    fn derive_version_prefers_label_then_pinned_tag_then_digest() {
-        let d = "sha256:0123456789abcdef";
-        assert_eq!(
-            derive_version(Some("0.2.0".into()), Some("latest"), d),
-            "0.2.0"
-        );
-        // A pinned release tag reads as its version; other tags pass through.
-        assert_eq!(derive_version(None, Some("selfhost-v0.1.2"), d), "0.1.2");
-        assert_eq!(derive_version(None, Some("abc123"), d), "abc123");
-        // `latest`, no tag, and an empty label all fall to the short digest.
-        assert_eq!(derive_version(None, Some("latest"), d), "0123456789ab");
-        assert_eq!(derive_version(None, None, d), "0123456789ab");
-        assert_eq!(derive_version(Some(String::new()), None, d), "0123456789ab");
-        assert_eq!(derive_version(None, Some(""), d), "0123456789ab");
-        assert_eq!(derive_version(None, None, "sha256:ab"), "ab");
-    }
-
-    #[test]
-    fn parse_version_label_degrades_to_none_on_bad_bodies() {
-        let good = br#"{"config":{"Labels":{"org.opencontainers.image.version":"0.2.0"}}}"#;
-        assert_eq!(parse_version_label(good), Some("0.2.0".into()));
-        // Truncated (mid-stream error prefix), garbage, and empty bodies must
-        // all read as "no label", never an error that fails the pull.
-        assert_eq!(parse_version_label(&good[..30]), None);
-        assert_eq!(parse_version_label(b"\x1f\x8b not json"), None);
-        assert_eq!(parse_version_label(b""), None);
-    }
-
-    #[test]
-    fn unpacks_a_plain_tar_layer() {
-        let dest = scratch();
-        let l = layer(
-            manifest::IMAGE_LAYER_MEDIA_TYPE,
-            tar_with(&[("etc/hello", b"hi")]),
-        );
-        apply_layer(&l, &dest).unwrap();
-        assert_eq!(fs::read(dest.join("etc/hello")).unwrap(), b"hi");
-    }
-
-    #[test]
-    fn unpacks_a_gzip_layer() {
-        let dest = scratch();
-        let l = layer(
-            manifest::IMAGE_LAYER_GZIP_MEDIA_TYPE,
-            gzip(&tar_with(&[("etc/hello", b"hi")])),
-        );
-        apply_layer(&l, &dest).unwrap();
-        assert_eq!(fs::read(dest.join("etc/hello")).unwrap(), b"hi");
-    }
-
-    #[test]
-    fn later_layer_overwrites_earlier_file() {
-        // Last-writer-wins: a base layer applied after the `useradd` layer
-        // would revert /etc/passwd to the agent-less base.
-        let dest = scratch();
-        apply_layer(
-            &layer(
-                manifest::IMAGE_LAYER_MEDIA_TYPE,
-                tar_with(&[("etc/passwd", b"root:x:0:0:::")]),
-            ),
-            &dest,
-        )
-        .unwrap();
-        apply_layer(
-            &layer(
-                manifest::IMAGE_LAYER_MEDIA_TYPE,
-                tar_with(&[("etc/passwd", b"root:x:0:0:::\nagent:x:1001:1001:::")]),
-            ),
-            &dest,
-        )
-        .unwrap();
-        assert_eq!(
-            fs::read(dest.join("etc/passwd")).unwrap(),
-            b"root:x:0:0:::\nagent:x:1001:1001:::",
-            "the later layer must win — a reordered apply would corrupt the rootfs"
-        );
+    fn built(entries: impl FnOnce(&mut tar::Builder<Vec<u8>>)) -> Vec<u8> {
+        let mut b = tar::Builder::new(Vec::new());
+        entries(&mut b);
+        b.into_inner().unwrap()
     }
 
     fn append_file(b: &mut tar::Builder<Vec<u8>>, path: &str, data: &[u8]) {
@@ -897,53 +787,107 @@ mod tests {
     }
 
     #[test]
+    fn derive_version_prefers_label_then_pinned_tag_then_digest() {
+        let d = "sha256:0123456789abcdef";
+        assert_eq!(
+            derive_version(Some("0.2.0".into()), Some("latest"), d),
+            "0.2.0"
+        );
+        // A pinned release tag reads as its version; other tags pass through.
+        assert_eq!(derive_version(None, Some("selfhost-v0.1.2"), d), "0.1.2");
+        assert_eq!(derive_version(None, Some("abc123"), d), "abc123");
+        // `latest`, no tag, and an empty label all fall to the short digest.
+        assert_eq!(derive_version(None, Some("latest"), d), "0123456789ab");
+        assert_eq!(derive_version(None, None, d), "0123456789ab");
+        assert_eq!(derive_version(Some(String::new()), None, d), "0123456789ab");
+        assert_eq!(derive_version(None, Some(""), d), "0123456789ab");
+        assert_eq!(derive_version(None, None, "sha256:ab"), "ab");
+    }
+
+    #[test]
+    fn version_label_reads_oci_config_labels_and_degrades_to_none() {
+        let good = br#"{"config":{"Labels":{"org.opencontainers.image.version":"0.2.0"}}}"#;
+        assert_eq!(version_label(good), Some("0.2.0".into()));
+        // Truncated (mid-stream error prefix), garbage, empty, label-less and
+        // non-string bodies all read as "no label", never a failed pull.
+        for bad in [
+            &good[..30],
+            b"\x1f\x8b not json",
+            b"",
+            br#"{"config":{}}"#,
+            b"{}",
+            br#"{"config":{"Labels":{"org.opencontainers.image.version":2}}}"#,
+        ] {
+            assert_eq!(version_label(bad), None);
+        }
+    }
+
+    #[test]
+    fn unpacks_plain_and_gzip_layers() {
+        let tar = tar_with(&[("etc/hello", b"hi")]);
+        for l in [
+            layer(manifest::IMAGE_LAYER_MEDIA_TYPE, tar.clone()),
+            layer(manifest::IMAGE_LAYER_GZIP_MEDIA_TYPE, gzip(&tar)),
+        ] {
+            let dest = scratch();
+            apply_layer(&l, &dest).unwrap();
+            assert_eq!(fs::read(dest.join("etc/hello")).unwrap(), b"hi");
+        }
+    }
+
+    #[test]
+    fn later_layer_overwrites_earlier_file() {
+        // Last-writer-wins: a base layer applied after the `useradd` layer
+        // would revert /etc/passwd to the agent-less base.
+        let dest = scratch();
+        apply(&dest, tar_with(&[("etc/passwd", b"root:x:0:0:::")]));
+        apply(
+            &dest,
+            tar_with(&[("etc/passwd", b"root:x:0:0:::\nagent:x:1001:1001:::")]),
+        );
+        assert_eq!(
+            fs::read(dest.join("etc/passwd")).unwrap(),
+            b"root:x:0:0:::\nagent:x:1001:1001:::",
+            "the later layer must win — a reordered apply would corrupt the rootfs"
+        );
+    }
+
+    #[test]
     fn hard_link_entry_replaces_lower_layer_file() {
         // dpkg layers ship e.g. `perl5.38.2` as a hard link to `perl` while a
         // lower layer has both as plain files — fs::hard_link EEXISTs unless the
         // conflicting path is cleared first.
         let dest = scratch();
-        apply_layer(
-            &layer(
-                manifest::IMAGE_LAYER_MEDIA_TYPE,
-                tar_with(&[("usr/bin/perl", b"old"), ("usr/bin/perl5.38.2", b"old")]),
-            ),
+        apply(
             &dest,
-        )
-        .unwrap();
-        let mut b = tar::Builder::new(Vec::new());
-        append_file(&mut b, "usr/bin/perl", b"new");
-        append_link(
-            &mut b,
-            tar::EntryType::Link,
-            "usr/bin/perl5.38.2",
-            "usr/bin/perl",
+            tar_with(&[("usr/bin/perl", b"old"), ("usr/bin/perl5.38.2", b"old")]),
         );
-        apply_layer(
-            &layer(manifest::IMAGE_LAYER_MEDIA_TYPE, b.into_inner().unwrap()),
+        apply(
             &dest,
-        )
-        .unwrap();
+            built(|b| {
+                append_file(b, "usr/bin/perl", b"new");
+                append_link(
+                    b,
+                    tar::EntryType::Link,
+                    "usr/bin/perl5.38.2",
+                    "usr/bin/perl",
+                );
+            }),
+        );
         assert_eq!(fs::read(dest.join("usr/bin/perl5.38.2")).unwrap(), b"new");
     }
 
     #[test]
     fn symlink_entry_replaces_lower_layer_file() {
         let dest = scratch();
-        apply_layer(
-            &layer(
-                manifest::IMAGE_LAYER_MEDIA_TYPE,
-                tar_with(&[("etc/editor", b"vi"), ("etc/vim", b"vim")]),
-            ),
+        apply(
             &dest,
-        )
-        .unwrap();
-        let mut b = tar::Builder::new(Vec::new());
-        append_link(&mut b, tar::EntryType::Symlink, "etc/editor", "vim");
-        apply_layer(
-            &layer(manifest::IMAGE_LAYER_MEDIA_TYPE, b.into_inner().unwrap()),
+            tar_with(&[("etc/editor", b"vi"), ("etc/vim", b"vim")]),
+        );
+        apply(
             &dest,
-        )
-        .unwrap();
+            built(|b| append_link(b, tar::EntryType::Symlink, "etc/editor", "vim")),
+        );
         let meta = fs::symlink_metadata(dest.join("etc/editor")).unwrap();
         assert!(meta.file_type().is_symlink());
     }
@@ -953,22 +897,14 @@ mod tests {
         // The upper file must land at the symlink's own path — writing through
         // the link would clobber its target instead.
         let dest = scratch();
-        let mut b = tar::Builder::new(Vec::new());
-        append_file(&mut b, "data/real", b"keep");
-        append_link(&mut b, tar::EntryType::Symlink, "data/alias", "real");
-        apply_layer(
-            &layer(manifest::IMAGE_LAYER_MEDIA_TYPE, b.into_inner().unwrap()),
+        apply(
             &dest,
-        )
-        .unwrap();
-        apply_layer(
-            &layer(
-                manifest::IMAGE_LAYER_MEDIA_TYPE,
-                tar_with(&[("data/alias", b"new")]),
-            ),
-            &dest,
-        )
-        .unwrap();
+            built(|b| {
+                append_file(b, "data/real", b"keep");
+                append_link(b, tar::EntryType::Symlink, "data/alias", "real");
+            }),
+        );
+        apply(&dest, tar_with(&[("data/alias", b"new")]));
         assert!(!fs::symlink_metadata(dest.join("data/alias"))
             .unwrap()
             .file_type()
@@ -982,22 +918,14 @@ mod tests {
         // Overlay dirs merge: an upper layer's directory entry must NOT wipe the
         // lower layer's contents (only whiteouts delete).
         let dest = scratch();
-        apply_layer(
-            &layer(
-                manifest::IMAGE_LAYER_MEDIA_TYPE,
-                tar_with(&[("opt/app/keep", b"k")]),
-            ),
+        apply(&dest, tar_with(&[("opt/app/keep", b"k")]));
+        apply(
             &dest,
-        )
-        .unwrap();
-        let mut b = tar::Builder::new(Vec::new());
-        append_dir(&mut b, "opt/app/");
-        append_file(&mut b, "opt/app/new", b"n");
-        apply_layer(
-            &layer(manifest::IMAGE_LAYER_MEDIA_TYPE, b.into_inner().unwrap()),
-            &dest,
-        )
-        .unwrap();
+            built(|b| {
+                append_dir(b, "opt/app/");
+                append_file(b, "opt/app/new", b"n");
+            }),
+        );
         assert_eq!(fs::read(dest.join("opt/app/keep")).unwrap(), b"k");
         assert_eq!(fs::read(dest.join("opt/app/new")).unwrap(), b"n");
     }
@@ -1005,23 +933,8 @@ mod tests {
     #[test]
     fn whiteout_deletes_a_lower_layer_file() {
         let dest = scratch();
-        apply_layer(
-            &layer(
-                manifest::IMAGE_LAYER_MEDIA_TYPE,
-                tar_with(&[("var/keep", b"x")]),
-            ),
-            &dest,
-        )
-        .unwrap();
-        // Upper layer whiteouts var/keep.
-        apply_layer(
-            &layer(
-                manifest::IMAGE_LAYER_MEDIA_TYPE,
-                tar_with(&[("var/.wh.keep", b"")]),
-            ),
-            &dest,
-        )
-        .unwrap();
+        apply(&dest, tar_with(&[("var/keep", b"x")]));
+        apply(&dest, tar_with(&[("var/.wh.keep", b"")]));
         assert!(
             !dest.join("var/keep").exists(),
             "whiteout must delete the file"
@@ -1031,22 +944,8 @@ mod tests {
     #[test]
     fn opaque_whiteout_empties_directory() {
         let dest = scratch();
-        apply_layer(
-            &layer(
-                manifest::IMAGE_LAYER_MEDIA_TYPE,
-                tar_with(&[("opt/a", b"1"), ("opt/b", b"2")]),
-            ),
-            &dest,
-        )
-        .unwrap();
-        apply_layer(
-            &layer(
-                manifest::IMAGE_LAYER_MEDIA_TYPE,
-                tar_with(&[("opt/.wh..wh..opq", b"")]),
-            ),
-            &dest,
-        )
-        .unwrap();
+        apply(&dest, tar_with(&[("opt/a", b"1"), ("opt/b", b"2")]));
+        apply(&dest, tar_with(&[("opt/.wh..wh..opq", b"")]));
         assert!(!dest.join("opt/a").exists());
         assert!(!dest.join("opt/b").exists());
     }
@@ -1061,14 +960,7 @@ mod tests {
         fs::write(&sentinel, b"precious").unwrap();
 
         // Entry "../.wh.SENTINEL" → parent "..", would resolve to base/SENTINEL.
-        apply_layer(
-            &layer(
-                manifest::IMAGE_LAYER_MEDIA_TYPE,
-                raw_tar(&[("../.wh.SENTINEL", b"")]),
-            ),
-            &dest,
-        )
-        .unwrap();
+        apply(&dest, raw_tar(&[("../.wh.SENTINEL", b"")]));
         assert!(
             sentinel.exists(),
             "whiteout escaped the rootfs and deleted a host file"
@@ -1085,21 +977,13 @@ mod tests {
         fs::write(sibling.join("keep"), b"x").unwrap();
 
         // "../other/.wh..wh..opq" → opaque on base/other would wipe its contents.
-        apply_layer(
-            &layer(
-                manifest::IMAGE_LAYER_MEDIA_TYPE,
-                raw_tar(&[("../other/.wh..wh..opq", b"")]),
-            ),
-            &dest,
-        )
-        .unwrap();
+        apply(&dest, raw_tar(&[("../other/.wh..wh..opq", b"")]));
         assert!(
             sibling.join("keep").exists(),
             "opaque whiteout wiped a host dir"
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn whiteout_cannot_escape_through_a_symlinked_component() {
         // A prior layer plants a symlink inside the rootfs pointing out; a later
@@ -1114,11 +998,7 @@ mod tests {
 
         // File + opaque whiteouts that resolve through the symlink to `outside`.
         for entry in ["evil/.wh.target", "evil/.wh..wh..opq"] {
-            apply_layer(
-                &layer(manifest::IMAGE_LAYER_MEDIA_TYPE, raw_tar(&[(entry, b"")])),
-                &dest,
-            )
-            .unwrap();
+            apply(&dest, raw_tar(&[(entry, b"")]));
         }
         assert!(
             outside.join("target").exists(),
@@ -1179,7 +1059,7 @@ mod tests {
     }
 
     #[test]
-    fn clear_on_failure_removes_partial_rootfs() {
+    fn clear_on_failure_removes_only_a_partial_rootfs() {
         // A failed pull must leave nothing behind: a partial tree would be seen
         // as "present" and booted (never re-pulled) on the next run.
         let dest = scratch();
@@ -1187,10 +1067,7 @@ mod tests {
         let err = clear_on_failure::<()>(&dest, Err(anyhow::anyhow!("layer 2 truncated")));
         assert!(err.is_err());
         assert!(!dest.exists(), "partial rootfs must be cleared on failure");
-    }
 
-    #[test]
-    fn clear_on_failure_keeps_rootfs_on_success() {
         let dest = scratch();
         fs::write(dest.join("etc-passwd"), b"x").unwrap();
         clear_on_failure(&dest, Ok(())).unwrap();

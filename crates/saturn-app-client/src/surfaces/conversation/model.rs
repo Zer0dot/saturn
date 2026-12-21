@@ -200,7 +200,6 @@ pub struct QueuedMessage {
 #[derive(Clone, Copy, PartialEq)]
 pub enum QueueState {
     Queued,
-    Claimed,
     Pending,
     Checking,
     Unconfirmed,
@@ -210,7 +209,6 @@ impl QueueState {
     pub fn status(self) -> Option<&'static str> {
         match self {
             Self::Queued => None,
-            Self::Claimed => Some("Processing"),
             Self::Pending => Some("Pending"),
             Self::Checking => Some("Checking history…"),
             Self::Unconfirmed => {
@@ -472,8 +470,6 @@ pub struct AskPromotion {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum AskPresentation {
-    ContextQuestion,
-    ContextAnswer,
     SeparateQuestion { answer_follows: bool },
     SeparateAnswer,
     SeparateFailure,

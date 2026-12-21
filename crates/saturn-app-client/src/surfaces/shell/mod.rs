@@ -24,8 +24,6 @@ pub use switch::{use_agent_switch, AgentSwitch, GlassHole, SwitchGlass, SwitchSe
 pub const APPROVED_PLANET_MOTION: Asset = asset!("/src/surfaces/shell/art/planet-motion.WEBP");
 pub const APPROVED_PLANET_STILL: Asset = asset!("/src/surfaces/shell/art/planet.PNG");
 
-#[cfg(feature = "ui-gallery")]
-pub mod preview;
 #[cfg(test)]
 mod tests;
 

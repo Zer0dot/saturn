@@ -43,14 +43,10 @@ mod workstream_state_tests {
         assert_eq!(s.workstreams["ws"].agent_count, 1);
         s.decrement("ws");
         assert!(!s.workstreams.contains_key("ws"));
-    }
-
-    #[test]
-    fn decrement_tolerates_missing_and_zero_count_entries() {
         let mut s = state(0);
         s.decrement("ws");
-        assert!(!s.workstreams.contains_key("ws"));
         s.decrement("ghost");
+        assert!(s.workstreams.is_empty());
     }
 }
 
@@ -64,12 +60,10 @@ pub struct PendingQuestion {
     pub callback_id: String,
     pub question: String,
     pub options: Vec<String>,
-    /// Batched ask: 2+ questions as one unit (empty = single, use
-    /// `question`/`options`). Non-empty renders one grouped form, one combined answer.
+    /// Batched ask rendered as one form; empty means a single question.
     pub sub_questions: Vec<crate::models::SubQuestion>,
     pub target_user: Option<String>,
-    /// Server-side intent hint; `None` for plain `ask_user`. Values ending in
-    /// `_credential` (e.g. `mcp_credential`) request a masked-input + lock affordance.
+    /// Intent hint; a `_credential` suffix requests masked input.
     pub purpose: Option<String>,
     pub created_at: f64,
 }
@@ -92,9 +86,7 @@ pub struct AskUserState {
     pub pending: Vec<PendingQuestion>,
     /// Browser-local callback IDs, scoped to this canvas and user.
     pub deferred: HashSet<String>,
-    /// Callback ids with an answer POST in flight. `QuestionsPanel` and the
-    /// in-chat takeover can both mount controls for the same callback with
-    /// separate listeners, so this set collapses double-submits to one send.
+    /// Answer POSTs in flight; collapses double-submits from sibling controls.
     pub submitting: HashSet<String>,
     /// Settled callbacks cannot be resurrected by an older REST response.
     settled: HashSet<String>,
@@ -476,8 +468,7 @@ mod ask_user_state_tests {
     }
 }
 
-/// A file reference from some agent's history, cached for the global Files
-/// panel so it doesn't re-scan history every render.
+/// A file reference from some agent's history, cached for the Files panel.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FileRef {
     pub filename: String,
@@ -493,8 +484,7 @@ pub struct FilesState {
 }
 
 impl FilesState {
-    /// Dedups by (filename, agent_id) — content-addressed, so that pair
-    /// always names one file. Keeps the earliest `created_at`.
+    /// Dedups by content-addressed (filename, agent_id); keeps the earliest time.
     pub fn insert_unique(&mut self, file: FileRef) {
         if let Some(existing) = self
             .files
@@ -507,6 +497,47 @@ impl FilesState {
             return;
         }
         self.files.push(file);
+    }
+}
+
+#[cfg(test)]
+mod files_state_tests {
+    use super::*;
+
+    #[test]
+    fn insert_unique_dedups_per_agent_and_keeps_earliest_time() {
+        let file = |name: &str, agent: &str, created_at| FileRef {
+            filename: name.into(),
+            mime_type: "text/plain".into(),
+            agent_id: agent.into(),
+            created_at,
+        };
+        let mut state = FilesState::default();
+        for f in [
+            file("a.txt", "x", 5.0),
+            file("a.txt", "y", 6.0),
+            file("a.txt", "x", 3.0),
+            file("a.txt", "x", 4.0),
+            file("b.txt", "x", 7.0),
+        ] {
+            state.insert_unique(f);
+        }
+        assert_eq!(
+            state.files,
+            [
+                file("a.txt", "x", 3.0),
+                file("a.txt", "y", 6.0),
+                file("b.txt", "x", 7.0)
+            ]
+        );
+
+        state.files.retain(|f| f.agent_id != "x");
+        state.insert_unique(file("b.txt", "x", 9.0));
+        state.insert_unique(file("a.txt", "y", 8.0));
+        assert_eq!(
+            state.files,
+            [file("a.txt", "y", 6.0), file("b.txt", "x", 9.0)]
+        );
     }
 }
 
@@ -533,16 +564,13 @@ pub struct ToastState {
     dialog_hosts: Vec<String>,
 }
 
-/// The one notification path: every notice is pushed here, rendered by the
-/// shared top-right stack, and expires on its own per-id deadline.
+/// The one notification path; each notice expires on its own per-id deadline.
 impl ToastState {
     pub fn push(&mut self, kind: ToastKind, message: impl Into<String>) {
         self.push_with_id(kind, message);
     }
 
-    /// Adds a notice and returns its id. An identical visible notice is
-    /// replaced (fresh id, fresh deadline) rather than stacked; the replaced
-    /// id's pending deadlines then find nothing to act on.
+    /// An identical visible notice is replaced with a fresh id and deadline.
     pub fn push_with_id(&mut self, kind: ToastKind, message: impl Into<String>) -> u64 {
         self.insert(kind, message.into(), None)
     }
@@ -696,21 +724,17 @@ mod toast_state_tests {
     }
 }
 
-/// Per-agent cache of integration summaries plus a detail cache populated
-/// lazily on Edit-modal open. SSE invalidation bumps a counter (like
-/// `HistoryStreamState.invalidations`) to trigger a refetch in the consumer.
+/// Per-agent integration summaries plus lazily fetched details.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct IntegrationsState {
     pub summaries: HashMap<String, Vec<crate::models::IntegrationSummary>>,
     pub details: HashMap<String, crate::models::Integration>,
-    /// Bumped on integration created/updated/deleted events; IntegrationsView
-    /// watches this to re-fetch the summary list.
+    /// Per-agent refetch counter bumped by integration SSE events.
     pub invalidations: HashMap<String, u64>,
     pub embeds: EmbedInvalidations,
 }
 
-/// Tracks which rows from a same-scope snapshot can still be shown during a read.
-/// Watcher/trigger delivery agents may differ from all agents using that definition.
+/// Which rows of a same-scope snapshot are still current during a read.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct EmbedInvalidations {
     pub revision: u64,
@@ -754,8 +778,7 @@ impl EmbedInvalidations {
 
 impl IntegrationsState {
     pub fn invalidate_agent(&mut self, agent_id: &str) {
-        let n = self.invalidations.entry(agent_id.to_string()).or_insert(0);
-        *n += 1;
+        *self.invalidations.entry(agent_id.to_string()).or_default() += 1;
     }
 
     pub fn put_summaries(
@@ -778,16 +801,14 @@ impl IntegrationsState {
     }
 }
 
-/// Full-screen image viewer state: `Some(url)` shows it, `None` hides it.
-/// Triggered by clicking a chat-bubble image; cleared by backdrop click or Esc.
+/// Full-screen image viewer; `Some(url)` shows it.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct LightboxState {
     pub url: Option<String>,
 }
 
-/// Avatar crop modal state: `Some(agent_id)` shows it, `None` hides it.
-/// App-root mounted — the agent panel's `transform` makes it the containing
-/// block for fixed-pos descendants, trapping an inline modal in the panel.
+/// Avatar crop modal; mounted at the app root because the agent panel's
+/// `transform` would trap a fixed-position modal inside it.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct AvatarModalState {
     pub agent_id: Option<String>,
@@ -832,10 +853,7 @@ pub struct GithubCandidate {
     pub suspended: bool,
 }
 
-/// GitHub App connect-panel state, from `GET /auth/github/status` (which
-/// reconciles against GitHub) + SSE (`github.connected/.disconnected/…`).
-/// Lifecycle: NotProvisioned → Provisioned → Connected; KeyError and
-/// AppUnreachable are stuck-but-provisioned states with explicit exits.
+/// GitHub App connect-panel state from `GET /auth/github/status` and SSE.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub enum GithubAuthState {
     #[default]
@@ -870,8 +888,7 @@ pub enum GithubAuthState {
     },
 }
 
-/// Which credential agents use for GitHub: the App installation or a
-/// personal access token.
+/// Which GitHub credential agents use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum GithubAuthMode {
     #[default]
@@ -888,8 +905,7 @@ pub enum GithubCanGrant {
     Denied,
 }
 
-/// PAT half of the GitHub connect panel, alongside [`GithubAuthState`] (the
-/// App half). Both configurations coexist; `mode` says which one is active.
+/// PAT half of the GitHub connect panel; `mode` picks the active credential.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct GithubPatState {
     pub mode: GithubAuthMode,
@@ -905,9 +921,8 @@ pub struct GithubPatState {
     pub stale: bool,
 }
 
-/// Built-ins added from the "+ Add provider" catalog but not yet keyed. Held
-/// app-lifetime (not in the Settings component) so light-dismissing Settings
-/// mid-add doesn't drop the row before its key is saved.
+/// Catalog-added built-ins awaiting a key; app-lifetime so closing Settings
+/// mid-add keeps the row.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct PendingBuiltinKeysState {
     ids: Vec<&'static str>,
@@ -922,7 +937,6 @@ impl PendingBuiltinKeysState {
         self.ids.contains(&id)
     }
 
-    /// Idempotent — a second add of the same built-in is a no-op.
     pub fn add(&mut self, id: &'static str) {
         if !self.contains(id) {
             self.ids.push(id);

@@ -159,20 +159,11 @@ fn should_open_browser(
     get_env: impl Fn(&str) -> Option<String>,
     wsl: bool,
 ) -> bool {
-    if no_open_flag {
-        return false;
-    }
-    if get_env("SATURN_NO_OPEN").is_some() {
-        return false;
-    }
-    if cfg!(target_os = "linux")
+    let headless = cfg!(target_os = "linux")
         && !wsl
         && get_env("DISPLAY").is_none()
-        && get_env("WAYLAND_DISPLAY").is_none()
-    {
-        return false;
-    }
-    true
+        && get_env("WAYLAND_DISPLAY").is_none();
+    !no_open_flag && get_env("SATURN_NO_OPEN").is_none() && !headless
 }
 
 /// Detect WSL by the kernel release string, which carries "microsoft" under WSL1
@@ -198,64 +189,36 @@ mod tests {
     }
 
     #[test]
-    fn no_open_flag_suppresses() {
-        assert!(!should_open_browser(
-            true,
-            env_from(&[("DISPLAY", ":0")]),
-            false
-        ));
-    }
-
-    #[test]
-    fn env_escape_suppresses() {
-        assert!(!should_open_browser(
-            false,
-            env_from(&[("DISPLAY", ":0"), ("SATURN_NO_OPEN", "1")]),
-            false
-        ));
-        // Presence is what counts, even an empty value.
-        assert!(!should_open_browser(
-            false,
-            env_from(&[("DISPLAY", ":0"), ("SATURN_NO_OPEN", "")]),
-            false
-        ));
-        // SATURN_NO_OPEN wins even on WSL.
-        assert!(!should_open_browser(
-            false,
-            env_from(&[("SATURN_NO_OPEN", "1")]),
-            true
-        ));
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn headless_linux_skips() {
-        assert!(!should_open_browser(false, env_from(&[]), false));
-        // Either display var present → not headless.
-        assert!(should_open_browser(
-            false,
-            env_from(&[("DISPLAY", ":0")]),
-            false
-        ));
-        assert!(should_open_browser(
-            false,
-            env_from(&[("WAYLAND_DISPLAY", "wayland-0")]),
-            false
-        ));
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn wsl_without_display_still_opens() {
-        // WSL (no WSLg) lacks DISPLAY/WAYLAND but the open crate launches the
-        // Windows host browser, so the headless guard must not suppress it.
-        assert!(should_open_browser(false, env_from(&[]), true));
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    #[test]
-    fn non_linux_ignores_display() {
-        // No headless guard off Linux: macOS/Windows always have a GUI session.
-        assert!(should_open_browser(false, env_from(&[]), false));
+    fn should_open_browser_honors_suppression_and_headless_linux() {
+        let linux = cfg!(target_os = "linux");
+        type Case = (bool, &'static [(&'static str, &'static str)], bool, bool);
+        let cases: [Case; 8] = [
+            (true, &[("DISPLAY", ":0")], false, false),
+            (
+                false,
+                &[("DISPLAY", ":0"), ("SATURN_NO_OPEN", "1")],
+                false,
+                false,
+            ),
+            // Presence is what counts, even an empty value.
+            (
+                false,
+                &[("DISPLAY", ":0"), ("SATURN_NO_OPEN", "")],
+                false,
+                false,
+            ),
+            // SATURN_NO_OPEN wins even on WSL.
+            (false, &[("SATURN_NO_OPEN", "1")], true, false),
+            // Headless Linux skips; other platforms always have a GUI session.
+            (false, &[], false, !linux),
+            (false, &[("DISPLAY", ":0")], false, true),
+            (false, &[("WAYLAND_DISPLAY", "wayland-0")], false, true),
+            // WSL without WSLg: the open crate reaches the Windows host browser.
+            (false, &[], true, true),
+        ];
+        for (no_open, env, wsl, expected) in cases {
+            let got = should_open_browser(no_open, env_from(env), wsl);
+            assert_eq!(got, expected, "no_open={no_open} env={env:?} wsl={wsl}");
+        }
     }
 }

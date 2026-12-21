@@ -375,7 +375,7 @@ mod tests {
     #[test]
     fn only_the_explicit_param_selects_the_viewer() {
         assert_eq!(requested_from(""), None);
-        assert_eq!(requested_from("?ui-gallery=1"), None);
+        assert_eq!(requested_from("?other=1"), None);
         assert_eq!(requested_from("?debug-transcriptx=a"), None);
         assert_eq!(requested_from("?debug-transcript"), Some(String::new()));
         assert_eq!(

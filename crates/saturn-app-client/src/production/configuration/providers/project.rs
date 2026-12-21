@@ -2,7 +2,7 @@ use super::state::*;
 use crate::helpers::provider_models::{
     is_builtin, key_only, label_for, prefill_tiers, supports_discovery, PROVIDERS,
 };
-use crate::models::{placeholder_defaults_for, DiscoveredContextDefaults, ModelEntry, TierName};
+use crate::models::{placeholder_defaults_for, DiscoveredContextDefaults, ModelEntry};
 use saturn_app_client::surfaces::settings::providers::checklist::{
     project_checklist, ChecklistContext,
 };
@@ -336,33 +336,32 @@ pub fn project(state: &State) -> ModelsProvidersData {
         .filter(|(id, label)| {
             (snapshot.keys.get(id) || state.chosen == *id) && (matches(label) || kept.contains(*id))
         })
-        .map(|(id, label)| ProviderRow {
-            key_only: key_only(id),
-            id: id.to_string(),
-            label: label.to_string(),
-            configured: snapshot.keys.get(id),
-            key: state
-                .keys
-                .get(&format!("provider:{id}"))
-                .cloned()
-                .unwrap_or_default(),
-            can_discover: supports_discovery(id),
-            checklist: checklist_view(state, snapshot, id),
-            models: snapshot
+        .map(|(id, label)| {
+            let models: Vec<_> = snapshot
                 .models
                 .iter()
-                .filter(|model| model.provider == *id)
+                .filter(|model| model.provider == id)
                 .map(|model| CatalogModel {
                     id: model.id.clone(),
                     label: model.label.clone(),
                 })
-                .collect(),
-            model_count: snapshot
-                .models
-                .iter()
-                .filter(|model| model.provider == *id)
-                .count(),
-            status: state.status(&format!("provider:{id}")),
+                .collect();
+            ProviderRow {
+                key_only: key_only(id),
+                id: id.to_string(),
+                label: label.to_string(),
+                configured: snapshot.keys.get(id),
+                key: state
+                    .keys
+                    .get(&format!("provider:{id}"))
+                    .cloned()
+                    .unwrap_or_default(),
+                can_discover: supports_discovery(id),
+                checklist: checklist_view(state, snapshot, id),
+                model_count: models.len(),
+                models,
+                status: state.status(&format!("provider:{id}")),
+            }
         })
         .collect();
     data.custom = snapshot
@@ -415,14 +414,6 @@ pub fn project(state: &State) -> ModelsProvidersData {
     data.selected = state.row.clone();
     data
 }
-pub fn tier(value: &str) -> Option<TierName> {
-    match value {
-        "cheap" => Some(TierName::Cheap),
-        "normal" => Some(TierName::Normal),
-        "powerful" => Some(TierName::Powerful),
-        _ => None,
-    }
-}
 
 /// Blank output-limit default: the reported limit, else the provider's.
 fn output_limit_label(discovered: Option<&DiscoveredContextDefaults>) -> String {
@@ -434,7 +425,7 @@ fn output_limit_label(discovered: Option<&DiscoveredContextDefaults>) -> String 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{ModelEntry, TierEfforts, TierModels};
+    use crate::models::{ModelEntry, TierEfforts, TierModels, TierName};
     use dioxus::prelude::*;
 
     fn html(data: ModelsProvidersData) -> String {
@@ -446,14 +437,11 @@ mod tests {
         dioxus_ssr::render(&dom)
     }
 
-    fn model(id: &str, efforts: Option<&[&str]>) -> ModelEntry {
-        let mut value = serde_json::json!({
+    fn model(id: &str, efforts: &[&str]) -> ModelEntry {
+        entry(serde_json::json!({
             "id": id, "genai_name": id, "provider": "anthropic", "label": id, "dispatchable": true,
-        });
-        if let Some(efforts) = efforts {
-            value["reasoning_efforts"] = serde_json::json!(efforts);
-        }
-        serde_json::from_value(value).unwrap()
+            "reasoning_efforts": efforts,
+        }))
     }
     const FULL: &[&str] = &["off", "low", "medium", "high", "max"];
 
@@ -461,10 +449,10 @@ mod tests {
         State {
             snapshot: Some(Snapshot {
                 models: vec![
-                    model("haiku", Some(&[])),
-                    model("sonnet", Some(FULL)),
-                    model("opus", Some(FULL)),
-                    model("gpt", Some(&["low", "medium", "high", "xhigh"])),
+                    model("haiku", &[]),
+                    model("sonnet", FULL),
+                    model("opus", FULL),
+                    model("gpt", &["low", "medium", "high", "xhigh"]),
                 ],
                 tiers: TierModels {
                     cheap: "haiku".into(),
@@ -624,7 +612,7 @@ mod tests {
     #[test]
     fn custom_entries_expose_input_switches_from_get_models() {
         let mut state = with_custom();
-        let entry: ModelEntry = serde_json::from_value(serde_json::json!({
+        let coder = entry(serde_json::json!({
             "id": "openai::qwen/coder", "genai_name": "openai::qwen/coder", "provider": "custom",
             "provider_id": "or", "label": "qwen/coder", "dispatchable": true,
             "input_modalities": {
@@ -632,9 +620,8 @@ mod tests {
                 "pdf": {"enabled": false, "source": "builtin"},
                 "audio": {"enabled": false, "source": "unsupported"}
             }
-        }))
-        .unwrap();
-        state.snapshot.as_mut().unwrap().models.push(entry);
+        }));
+        state.snapshot.as_mut().unwrap().models.push(coder);
         let view = checklist_view(&state, state.snapshot.as_ref().unwrap(), "custom:or").unwrap();
         let coder = view.enabled.iter().find(|r| r.id == "qwen/coder").unwrap();
         let inputs = coder

@@ -40,18 +40,11 @@ impl Position {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct NodePositions {
     pub positions: HashMap<String, Position>,
-    /// True once the WS `Welcome` snapshot (or bootstrap fallback timeout)
-    /// arrived; before that, positions are seeded ring fallbacks, not the
-    /// saved layout. Auto-fit and the force sim's agent tick gate on this.
+    /// Welcome snapshot (or fallback timeout) arrived; gates auto-fit and sim.
     pub authoritative: bool,
-    /// True once the first WS `Welcome` snapshot was consumed (applied, or
-    /// nothing restorable). Distinct from `authoritative` (which the fallback
-    /// timeout also flips); reconnect Welcomes check this so sim-drifted
-    /// nodes don't snap back.
+    /// First Welcome consumed; reconnect Welcomes then leave drifted nodes be.
     pub seeded: bool,
-    /// True after auto-fit wrote its initial camera. GraphLayer stays empty
-    /// until then, or nodes paint at the default transform and visibly jump.
-    /// Set in the same write as the camera so one paint sees both.
+    /// Auto-fit wrote its camera in this same write; GraphLayer waits on it.
     pub display_ready: bool,
 }
 
@@ -151,142 +144,76 @@ mod tests {
 
     fn moving(x: f64, y: f64) -> Position {
         Position {
-            x,
-            y,
             vx: 3.0,
             vy: -2.0,
+            ..Position::at(x, y)
+        }
+    }
+
+    fn positions(entries: &[(&str, Position)]) -> NodePositions {
+        NodePositions {
+            positions: entries
+                .iter()
+                .map(|(id, p)| (id.to_string(), p.clone()))
+                .collect(),
             ..Default::default()
         }
     }
 
     #[test]
-    fn upsert_xy_preserves_velocity() {
-        let mut np = NodePositions::default();
-        np.insert("a".into(), moving(1.0, 2.0));
+    fn remote_echo_keeps_velocity_but_snap_kills_it() {
+        let mut np = positions(&[("a", moving(1.0, 2.0)), ("b", moving(1.0, 2.0))]);
         np.upsert_xy("a".into(), 10.0, 20.0);
-        let p = &np.positions["a"];
-        assert_eq!((p.x, p.y), (10.0, 20.0));
-        assert_eq!((p.vx, p.vy), (3.0, -2.0));
+        np.snap_xy("b".into(), 10.0, 20.0);
+        np.snap_xy("c".into(), 5.0, 6.0);
+        assert_eq!(np.positions["a"], moving(10.0, 20.0));
+        assert_eq!(np.positions["b"], Position::at(10.0, 20.0));
+        assert_eq!(np.positions["c"], Position::at(5.0, 6.0));
     }
 
     #[test]
-    fn snap_xy_zeroes_velocity() {
-        let mut np = NodePositions::default();
-        np.insert("a".into(), moving(1.0, 2.0));
-        np.snap_xy("a".into(), 10.0, 20.0);
-        let p = &np.positions["a"];
-        assert_eq!((p.x, p.y), (10.0, 20.0));
-        assert_eq!((p.vx, p.vy), (0.0, 0.0));
-    }
-
-    #[test]
-    fn snap_xy_inserts_when_absent() {
-        let mut np = NodePositions::default();
-        np.snap_xy("a".into(), 5.0, 6.0);
-        assert_eq!(np.xy("a"), Some((5.0, 6.0)));
-    }
-
-    #[test]
-    fn rekey_migrates_entry_preserving_coords() {
-        let mut np = NodePositions::default();
-        np.insert("local-1".into(), Position::at(7.0, 8.0));
-        np.rekey("local-1", "uuid-1");
-        assert!(!np.positions.contains_key("local-1"));
-        assert_eq!(np.xy("uuid-1"), Some((7.0, 8.0)));
-    }
-
-    #[test]
-    fn rekey_missing_old_id_keeps_existing_entry() {
-        let mut np = NodePositions::default();
-        np.insert("uuid-1".into(), Position::at(7.0, 8.0));
-        np.rekey("local-1", "uuid-1");
-        assert_eq!(np.xy("uuid-1"), Some((7.0, 8.0)));
-    }
-
-    #[test]
-    fn rekey_for_broadcast_reports_migrated_placement_with_pin() {
-        let mut np = NodePositions::default();
-        np.insert(
-            "local-1".into(),
-            Position {
-                pinned: true,
-                ..Position::at(7.0, 8.0)
-            },
-        );
-        let out = np.rekey_for_broadcast("local-1", "uuid-1");
-        assert_eq!(out, Some((7.0, 8.0, true)));
-        assert!(!np.positions.contains_key("local-1"));
-        assert_eq!(np.xy("uuid-1"), Some((7.0, 8.0)));
-    }
-
-    #[test]
-    fn rekey_for_broadcast_reads_back_echo_migrated_entry() {
-        // SSE spawn echo already moved the entry to the UUID: the rekey no-ops
-        // but the placement still comes back so the broadcast isn't lost.
-        let mut np = NodePositions::default();
-        np.insert("uuid-1".into(), Position::at(7.0, 8.0));
+    fn rekey_migrates_entries_and_reports_the_placement() {
+        let pinned = Position {
+            pinned: true,
+            ..Position::at(7.0, 8.0)
+        };
+        let mut np = positions(&[("local-1", pinned), ("uuid-2", Position::at(1.0, 2.0))]);
         assert_eq!(
             np.rekey_for_broadcast("local-1", "uuid-1"),
-            Some((7.0, 8.0, false))
+            Some((7.0, 8.0, true))
         );
+        // The SSE spawn echo already migrated the entry: still report it.
+        assert_eq!(
+            np.rekey_for_broadcast("local-2", "uuid-2"),
+            Some((1.0, 2.0, false))
+        );
+        assert_eq!(np.rekey_for_broadcast("local-3", "uuid-3"), None);
+        let mut keys: Vec<&String> = np.positions.keys().collect();
+        keys.sort();
+        assert_eq!(keys, ["uuid-1", "uuid-2"]);
     }
 
     #[test]
-    fn rekey_for_broadcast_none_when_no_entry_exists() {
-        let mut np = NodePositions::default();
-        assert_eq!(np.rekey_for_broadcast("local-1", "uuid-1"), None);
-    }
-
-    #[test]
-    fn translate_group_preserves_relative_offsets_across_steps() {
-        let mut np = NodePositions::default();
-        np.insert("a".into(), moving(0.0, 0.0));
-        np.insert("b".into(), moving(10.0, 5.0));
-        let ids = ["a".to_string(), "b".to_string()];
+    fn group_drag_pins_moves_rigidly_and_releases_without_creating_nodes() {
+        let mut np = positions(&[("a", moving(0.0, 0.0)), ("b", moving(10.0, 5.0))]);
+        let ids = ["a".to_string(), "b".to_string(), "gone".to_string()];
         np.translate_group(&ids, 3.0, -1.0);
-        np.translate_group(&ids, -0.5, 2.5);
-        let (ax, ay) = np.xy("a").unwrap();
-        let (bx, by) = np.xy("b").unwrap();
-        assert_eq!((bx - ax, by - ay), (10.0, 5.0));
-        assert_eq!((ax, ay), (2.5, 1.5));
-    }
-
-    #[test]
-    fn translate_group_pins_and_zeroes_velocity() {
-        let mut np = NodePositions::default();
-        np.insert("a".into(), moving(1.0, 2.0));
-        let moved = np.translate_group(&["a".to_string()], 1.0, 1.0);
-        assert_eq!(moved, vec![("a".to_string(), 2.0, 3.0)]);
-        let p = &np.positions["a"];
-        assert_eq!((p.vx, p.vy), (0.0, 0.0));
-        assert!(p.pinned);
-    }
-
-    #[test]
-    fn translate_group_skips_absent_ids() {
-        let mut np = NodePositions::default();
-        np.insert("a".into(), Position::at(1.0, 1.0));
-        let moved = np.translate_group(&["a".to_string(), "gone".to_string()], 1.0, 0.0);
-        assert_eq!(moved, vec![("a".to_string(), 2.0, 1.0)]);
-        assert!(!np.positions.contains_key("gone"));
-    }
-
-    #[test]
-    fn release_group_unpins_and_reports_final_coords() {
-        let mut np = NodePositions::default();
-        np.insert(
-            "a".into(),
-            Position {
-                pinned: true,
-                vx: 3.0,
-                vy: -2.0,
-                ..Position::at(4.0, 5.0)
-            },
+        let moved = np.translate_group(&ids, -0.5, 2.5);
+        assert_eq!(
+            moved,
+            [("a".to_string(), 2.5, 1.5), ("b".to_string(), 12.5, 6.5)]
         );
-        let released = np.release_group(&["a".to_string(), "gone".to_string()]);
-        assert_eq!(released, vec![("a".to_string(), 4.0, 5.0)]);
-        let p = &np.positions["a"];
-        assert!(!p.pinned);
-        assert_eq!((p.vx, p.vy), (0.0, 0.0));
+        let held = Position {
+            pinned: true,
+            ..Position::at(2.5, 1.5)
+        };
+        assert_eq!(np.positions["a"], held);
+        assert!(!np.positions.contains_key("gone"));
+        let a = np.positions.get_mut("a").unwrap();
+        (a.vx, a.vy) = (3.0, -2.0);
+        let released = np.release_group(&ids);
+        assert_eq!(released, moved);
+        assert_eq!(np.positions["a"], Position::at(2.5, 1.5));
+        assert_eq!(np.positions.len(), 2);
     }
 }

@@ -25,6 +25,10 @@ mod transcript;
 use inbox::{project_accepted, project_inbox};
 #[cfg(test)]
 pub(super) use transcript::entries_with_stream;
+#[cfg(test)]
+fn event_ids(block: &ActivityBlock) -> Vec<&str> {
+    block.events.iter().map(|event| event.id.as_str()).collect()
+}
 use transcript::{append_live_entries, entries_from_canonical, project_history, Canonical};
 
 #[derive(Default)]
@@ -50,6 +54,23 @@ pub(super) struct View {
 }
 
 impl View {
+    fn ledger(&self) -> Option<&QueueLedger> {
+        self.queue_ledgers.get(&self.id)
+    }
+
+    fn ledger_mut(&mut self) -> &mut QueueLedger {
+        self.queue_ledgers.entry(self.id.clone()).or_default()
+    }
+
+    fn read_identity(&self, epoch: HistoryEpoch) -> ReadIdentity {
+        ReadIdentity {
+            agent: self.id.clone(),
+            session: epoch.session,
+            revision: epoch.revision,
+            generation: self.generation,
+        }
+    }
+
     pub fn follow_latest(&mut self) {
         let id = self.id.clone();
         self.following.insert(id, true);
@@ -192,29 +213,30 @@ struct SelectedStream {
 
 #[derive(Clone, PartialEq)]
 struct CanonicalInputs {
-    identity: (String, String, String),
+    agent: String,
+    me: String,
     rows: Vec<crate::models::HistoryEntry>,
 }
 
 impl CanonicalInputs {
     fn project(&self) -> Canonical {
         crate::render_health::desktop::history(self.rows.len());
-        project_history(
-            &self.rows,
-            &self.identity.0,
-            &self.identity.1,
-            &self.identity.2,
-        )
+        project_history(&self.rows, &self.agent, &self.me)
     }
 }
 
+// The agent title is not an input, so a rename never re-projects history.
 fn use_canonical_inputs(
     view: Signal<View>,
     identity: Memo<(String, String, String)>,
 ) -> Memo<CanonicalInputs> {
-    use_memo(move || CanonicalInputs {
-        identity: identity(),
-        rows: view.read().snapshot.entries.clone(),
+    use_memo(move || {
+        let (agent, _, me) = identity();
+        CanonicalInputs {
+            agent,
+            me,
+            rows: view.read().snapshot.entries.clone(),
+        }
     })
 }
 
@@ -259,52 +281,67 @@ fn use_stream_preview(
     })
 }
 
-// Inbox management authority matches the existing API and legacy per-item Delete.
+// Delete authority mirrors the API: any unprocessed row, any sender.
 fn deletable(message: &InboxMessage) -> bool {
     !message.processed
 }
 
-impl History {
-    pub fn queued_delete_warning(&self, id: &str) -> Option<String> {
-        let view = self.view.peek();
-        let message = view
+impl View {
+    fn queued_delete_warning(&self, id: &str) -> Option<String> {
+        let message = self
             .inbox
             .iter()
             .find(|message| message.id == id && deletable(message))?;
-        if message.msg_type == crate::models::MessageType::CallbackRequest {
-            Some("Delete this queued callback request? Its callback will fail, the asker will be notified, and any ephemeral respondent fork may be terminated. This affects only this item, not the rest of the queue.".into())
+        let question = if message.msg_type == crate::models::MessageType::CallbackRequest {
+            "Delete this queued callback request? Its callback will fail, the asker will be notified, and any ephemeral respondent fork may be terminated."
         } else if message
             .sender
             .as_ref()
             .is_some_and(|sender| sender.kind == "user")
         {
-            Some("Delete this queued message from another person? It will not be processed. This affects only this item, not the rest of the queue.".into())
+            "Delete this queued message from another person? It will not be processed."
         } else {
-            Some("Delete this queued message? It will not be processed. This affects only this item, not the rest of the queue.".into())
-        }
+            "Delete this queued message? It will not be processed."
+        };
+        Some(format!(
+            "{question} This affects only this item, not the rest of the queue."
+        ))
     }
-    pub fn queued_delete_current(&self, id: &str, epoch: HistoryEpoch, generation: u64) -> bool {
-        let view = self.view.peek();
-        self.actions.live()
-            && self.actions.send_capable(&view.id)
-            && self.current(&view.id, epoch, generation)
-            && view
-                .inbox
+
+    /// Still a deletable inbox row that no processed/removed SSE event claimed.
+    fn unclaimed(&self, stream: &InboxStreamState, agent: &str, id: &str) -> bool {
+        self.inbox
+            .iter()
+            .any(|message| message.id == id && deletable(message))
+            && [&stream.processed_ids, &stream.removed_ids]
                 .iter()
-                .any(|message| message.id == id && deletable(message))
-            && self
-                .inbox_stream
-                .peek()
-                .processed_ids
-                .get(&view.id)
-                .is_none_or(|ids| !ids.iter().any(|held| held == id))
-            && self
-                .inbox_stream
-                .peek()
-                .removed_ids
-                .get(&view.id)
-                .is_none_or(|ids| !ids.iter().any(|held| held == id))
+                .all(|held| {
+                    held.get(agent)
+                        .is_none_or(|ids| ids.iter().all(|held| held != id))
+                })
     }
+}
+
+impl History {
+    pub fn queued_delete_warning(&self, id: &str) -> Option<String> {
+        self.view.peek().queued_delete_warning(id)
+    }
+
+    pub fn queued_delete_current(&self, id: &str, epoch: HistoryEpoch, generation: u64) -> bool {
+        let agent = self.view.peek().id.clone();
+        self.actions.live()
+            && self.actions.send_capable(&agent)
+            && self.current(&agent, epoch, generation)
+            && self.unclaimed(&agent, id)
+    }
+
+    fn unclaimed(&self, agent: &str, id: &str) -> bool {
+        let (Ok(view), Ok(stream)) = (self.view.try_peek(), self.inbox_stream.try_peek()) else {
+            return false;
+        };
+        view.unclaimed(&stream, agent, id)
+    }
+
     fn current(&self, id: &str, epoch: HistoryEpoch, generation: u64) -> bool {
         let (Ok(ui), Ok(stream), Ok(view)) = (
             self.actions.ui.try_peek(),
@@ -313,7 +350,6 @@ impl History {
         ) else {
             return false;
         };
-        let current_epoch = stream.epoch(id);
         ReadIdentity {
             agent: id.to_owned(),
             session: epoch.session,
@@ -321,12 +357,7 @@ impl History {
             generation,
         }
         .current(
-            &ReadIdentity {
-                agent: view.id.clone(),
-                session: current_epoch.session,
-                revision: current_epoch.revision,
-                generation: view.generation,
-            },
+            &view.read_identity(stream.epoch(id)),
             ui.selected_node.as_deref(),
         )
     }
@@ -413,11 +444,7 @@ impl History {
             self.view.write().older = false;
             match result {
                 Ok(batch) => {
-                    for row in &batch {
-                        for file in parse_file_refs(row, &id) {
-                            self.files.write().insert_unique(file);
-                        }
-                    }
+                    index_files(self.files, &id, &batch);
                     let mut view = self.view.write();
                     view.snapshot.prepend_older(batch, limit, offset);
                     self.stream
@@ -443,23 +470,11 @@ impl History {
             && self.actions.send_capable(agent)
             && self.stream.try_peek().is_ok_and(|stream| stream.connected)
             && self.current(agent, epoch, generation)
-            && self.view.try_peek().is_ok_and(|view| {
-                view.removing.contains(id)
-                    && view
-                        .inbox
-                        .iter()
-                        .any(|message| message.id == id && deletable(message))
-            })
-            && self.inbox_stream.try_peek().is_ok_and(|stream| {
-                stream
-                    .processed_ids
-                    .get(agent)
-                    .is_none_or(|ids| ids.iter().all(|held| held != id))
-                    && stream
-                        .removed_ids
-                        .get(agent)
-                        .is_none_or(|ids| ids.iter().all(|held| held != id))
-            })
+            && self
+                .view
+                .try_peek()
+                .is_ok_and(|view| view.removing.contains(id))
+            && self.unclaimed(agent, id)
     }
 
     pub fn remove_queued(mut self, id: String) {
@@ -683,11 +698,7 @@ pub(super) fn use_history(actions: Actions) -> History {
                         let buffered = initial.stream.write().take(&id);
                         initial.stream.write().take_lost_fresh(&id);
                         snapshot.merge_live(buffered);
-                        for row in &snapshot.entries {
-                            for file in parse_file_refs(row, &id) {
-                                initial.files.write().insert_unique(file);
-                            }
-                        }
+                        index_files(initial.files, &id, &snapshot.entries);
                         initial
                             .stream
                             .write()
@@ -746,14 +757,9 @@ pub(super) fn use_history(actions: Actions) -> History {
                 .new_messages
                 .get(&id)
                 .is_some_and(|rows| !rows.is_empty())
-                || inbox
-                    .processed_ids
-                    .get(&id)
-                    .is_some_and(|rows| !rows.is_empty())
-                || inbox
-                    .removed_ids
-                    .get(&id)
-                    .is_some_and(|rows| !rows.is_empty())
+                || [&inbox.processed_ids, &inbox.removed_ids]
+                    .iter()
+                    .any(|held| held.get(&id).is_some_and(|ids| !ids.is_empty()))
         };
         if (!loaded && !sync.enabled()) || view_epoch != Some(epoch) {
             return;
@@ -775,11 +781,7 @@ pub(super) fn use_history(actions: Actions) -> History {
                 if !following {
                     history.view.write().unseen += fresh.len();
                 }
-                for row in fresh {
-                    for file in parse_file_refs(&row, &id) {
-                        history.files.write().insert_unique(file);
-                    }
-                }
+                index_files(history.files, &id, &fresh);
             }
         }
         if inbox_pending && inbox_loaded {
@@ -798,7 +800,7 @@ pub(super) fn use_history(actions: Actions) -> History {
     use_effect(move || {
         let view = receipt_view.read();
         let revision = stream.read().rewind_revision(&view.id);
-        let ledger = view.queue_ledgers.get(&view.id);
+        let ledger = view.ledger();
         let user = view
             .session
             .as_ref()
@@ -859,12 +861,7 @@ pub(super) fn use_history(actions: Actions) -> History {
         let has_text = agent_text.read().is_some();
         let epoch = handoff_history.stream.read().epoch(&view.id);
         let selected = handoff_history.actions.ui.read().selected_node.clone();
-        let identity = (has_text || view.loaded).then(|| ReadIdentity {
-            agent: view.id.clone(),
-            session: epoch.session,
-            revision: epoch.revision,
-            generation: view.generation,
-        });
+        let identity = (has_text || view.loaded).then(|| view.read_identity(epoch));
         let valid = selected.as_deref() == Some(view.id.as_str())
             && view.epoch == Some(epoch)
             && view.error.is_none()
@@ -921,27 +918,18 @@ pub(super) fn use_history(actions: Actions) -> History {
             });
         }
     });
-    // Keep the owner returned below; the effect owns only a clone.
-    History {
-        view,
-        sync,
-        handoff,
-        batch,
-        stream,
-        inbox_stream,
-        retry,
-        requests: use_context::<api::HistoryRequests>(),
-        files,
-        actions,
-        identity,
-        selected,
-        canonical_inputs,
-        canonical,
-        live,
-    }
+    history
 }
 
 mod receipts;
+
+fn index_files(mut files: Signal<FilesState>, agent: &str, rows: &[crate::models::HistoryEntry]) {
+    for row in rows {
+        for file in parse_file_refs(row, agent) {
+            files.write().insert_unique(file);
+        }
+    }
+}
 
 fn fold_inbox(
     view: &mut View,
@@ -1100,15 +1088,8 @@ pub(super) fn use_display(
             let inserted = replacement
                 .is_some_and(|seq| view.snapshot.entries.iter().any(|row| row.seq == Some(seq)));
             view.epoch.filter(|_| !inserted).and_then(|epoch| {
-                handoff
-                    .read()
-                    .reasoning_for(&ReadIdentity {
-                        agent: view.id.clone(),
-                        session: epoch.session,
-                        revision: epoch.revision,
-                        generation: view.generation,
-                    })
-                    .map(str::to_owned)
+                let identity = view.read_identity(epoch);
+                handoff.read().reasoning_for(&identity).map(str::to_owned)
             })
         } else {
             None
@@ -1236,11 +1217,7 @@ fn echo_evidence(view: &View, echo: &Echo, revision: u64) -> Option<Evidence> {
         return None;
     }
     let id = echo.reserved()?;
-    if view
-        .queue_ledgers
-        .get(&view.id)
-        .is_some_and(|ledger| !ledger.accepts(id))
-    {
+    if view.ledger().is_some_and(|ledger| !ledger.accepts(id)) {
         return Some(Evidence::Removed);
     }
     if view
@@ -1263,10 +1240,7 @@ fn echo_evidence(view: &View, echo: &Echo, revision: u64) -> Option<Evidence> {
     {
         return None;
     }
-    let receipt = view
-        .queue_ledgers
-        .get(&view.id)
-        .and_then(|ledger| ledger.receipt(id));
+    let receipt = view.ledger().and_then(|ledger| ledger.receipt(id));
     use super::queue::Receipt;
     match receipt {
         Some(Receipt::Recorded) => return Some(Evidence::History),
@@ -1370,83 +1344,103 @@ mod view_tests {
         };
         let page = HistorySnapshot::from_page(vec![], 50);
         stream.cache.admit("a", &page, 0);
-        view.open(
-            "a".into(),
-            stream.epoch("a"),
-            session.clone(),
-            stream.cache.get("a", 1),
-        );
+        let open = |view: &mut View, stream: &mut HistoryStreamState, id: &str, now| {
+            let epoch = stream.epoch(id);
+            view.open(id.into(), epoch, session.clone(), stream.cache.get(id, now));
+        };
+        open(&mut view, &mut stream, "a", 1);
         let generation = view.generation;
-        view.open(
-            "b".into(),
-            stream.epoch("b"),
-            session.clone(),
-            stream.cache.get("b", 2),
-        );
+        open(&mut view, &mut stream, "b", 2);
         assert!(view.loading && !view.loaded);
         view.error = Some("failed B".into());
         view.inbox_loaded = true;
-        view.open(
-            "a".into(),
-            stream.epoch("a"),
-            session.clone(),
-            stream.cache.get("a", 3),
-        );
+        open(&mut view, &mut stream, "a", 3);
         assert!(view.loaded && !view.loading && !view.inbox_loaded);
         assert_eq!(view.snapshot, page);
         assert!(view.error.is_none());
         assert_ne!(view.generation, generation);
         stream.invalidate("a");
-        view.open(
-            "a".into(),
-            stream.epoch("a"),
-            session,
-            stream.cache.get("a", 4),
-        );
+        open(&mut view, &mut stream, "a", 4);
         assert!(view.loading && !view.loaded);
     }
 
     #[test]
     fn management_deletes_all_actual_unprocessed_senders_and_unknown_metadata_but_not_claimed() {
-        let make = |sender, kind, callback| {
-            serde_json::from_value::<InboxMessage>(serde_json::json!({
-                "id":"canonical-id", "sender":{"kind":sender,"id":"other"}, "msg_type":kind,
-                "urgency":"normal", "payload":"identical payload", "processed":false,
-                "created_at":1, "callback_id":callback,
+        use serde_json::json;
+        let plain = "Delete this queued message? It will not be processed. This affects only this item, not the rest of the queue.";
+        let person = "Delete this queued message from another person? It will not be processed. This affects only this item, not the rest of the queue.";
+        let callback = "Delete this queued callback request? Its callback will fail, the asker will be notified, and any ephemeral respondent fork may be terminated. This affects only this item, not the rest of the queue.";
+        let agent = json!({"kind":"agent", "id":"other"});
+        for (sender, kind, processed, warning) in [
+            (json!(null), "standard", false, Some(plain)),
+            (agent.clone(), "standard", false, Some(plain)),
+            (agent.clone(), "callback_request", false, Some(callback)),
+            (
+                json!({"kind":"user", "id":"other"}),
+                "standard",
+                false,
+                Some(person),
+            ),
+            (
+                json!({"kind":"system", "id":"other"}),
+                "system",
+                false,
+                Some(plain),
+            ),
+            (agent, "callback_request", true, None),
+        ] {
+            let message: InboxMessage = serde_json::from_value(json!({
+                "id":"canonical-id", "sender":sender, "msg_type":kind, "urgency":"normal",
+                "payload":"identical payload", "processed":processed, "created_at":1,
+                "callback_id":(kind == "callback_request").then_some("cb"),
             }))
-            .unwrap()
+            .unwrap();
+            assert_eq!(deletable(&message), !processed);
+            let view = View {
+                inbox: vec![message],
+                ..View::default()
+            };
+            assert_eq!(
+                view.queued_delete_warning("canonical-id").as_deref(),
+                warning
+            );
+            assert!(view.queued_delete_warning("missing").is_none());
+            let held = |agent: &str, id: &str| HashMap::from([(agent.into(), vec![id.into()])]);
+            for (processed_ids, removed_ids, claimed) in [
+                (HashMap::new(), HashMap::new(), false),
+                (held("b", "canonical-id"), held("a", "other-id"), false),
+                (held("a", "canonical-id"), HashMap::new(), true),
+                (HashMap::new(), held("a", "canonical-id"), true),
+            ] {
+                let stream = InboxStreamState {
+                    processed_ids,
+                    removed_ids,
+                    ..Default::default()
+                };
+                let unclaimed = !processed && !claimed;
+                assert_eq!(view.unclaimed(&stream, "a", "canonical-id"), unclaimed);
+                assert!(!view.unclaimed(&stream, "a", "missing"));
+            }
+        }
+    }
+
+    #[test]
+    fn sending_while_scrolled_up_resumes_following_and_clears_unseen() {
+        let mut view = View {
+            id: "a".into(),
+            unseen: 3,
+            ..View::default()
         };
-        let agent = make("agent", "standard", serde_json::Value::Null);
-        let callback = make("agent", "callback_request", serde_json::json!("cb"));
-        let unknown = InboxMessage {
-            sender: None,
-            from_agent: None,
-            ..agent.clone()
-        };
-        assert!(deletable(&unknown));
-        assert!(deletable(&agent));
-        assert!(deletable(&callback));
-        assert!(deletable(&make(
-            "user",
-            "standard",
-            serde_json::Value::Null
-        )));
-        assert!(!deletable(&InboxMessage {
-            processed: true,
-            ..callback
-        }));
-        assert!(deletable(&make(
-            "system",
-            "system",
-            serde_json::Value::Null
-        )));
+        view.following.insert("a".into(), false);
+        view.follow_latest();
+        assert_eq!(view.following.get("a"), Some(&true));
+        assert_eq!(view.unseen, 0);
     }
 }
 
 #[cfg(test)]
 mod projection_tests {
     use super::*;
-    use crate::models::HistoryEntry;
     use dioxus::dioxus_core::NoOpMutations;
     use std::cell::{Cell, RefCell};
 
@@ -1461,38 +1455,34 @@ mod projection_tests {
     }
     thread_local! {
         static INPUTS: RefCell<Option<Inputs>> = const { RefCell::new(None) };
-        static COUNTS: Cell<(usize, usize, usize)> = const { Cell::new((0, 0, 0)) };
+        // Recomputations of [canonical, transcript, selected stream].
+        static COUNTS: Cell<[usize; 3]> = const { Cell::new([0; 3]) };
         static OUTPUT: RefCell<(Vec<TranscriptEntry>, Option<SelectedStream>)> = const { RefCell::new((Vec::new(), None)) };
+    }
+
+    fn bump(index: usize) {
+        COUNTS.with(|count| {
+            let mut counts = count.get();
+            counts[index] += 1;
+            count.set(counts);
+        });
+    }
+
+    fn inputs() -> Inputs {
+        INPUTS.with(|slot| slot.borrow().unwrap())
     }
 
     fn root() -> Element {
         let view = use_signal(|| View {
             id: "a".into(),
             snapshot: HistorySnapshot {
-                entries: vec![
-                    HistoryEntry {
-                        integration_ids: Vec::new(),
-                        origin: None,
-                        msg_type: None,
-                        message_id: None,
-                        seq: Some(1),
-                        role: "assistant".into(),
-                        content: serde_json::json!("history"),
-                        created_at: 1.0,
-                        from: None,
-                    },
-                    HistoryEntry {
-                        integration_ids: Vec::new(),
-                        origin: Some(crate::models::HistoryOrigin::User),
-                        msg_type: Some(crate::models::HistorySourceType::Standard),
-                        message_id: Some("own-message".into()),
-                        seq: Some(2),
-                        role: "user".into(),
-                        content: serde_json::json!("own question"),
-                        created_at: 2.0,
-                        from: Some("user:u:Original".into()),
-                    },
-                ],
+                entries: serde_json::from_value(serde_json::json!([
+                    {"seq":1, "role":"assistant", "content":"history", "created_at":1.0},
+                    {"origin":"user", "msg_type":"standard", "message_id":"own-message", "seq":2,
+                     "role":"user", "content":"own question", "created_at":2.0,
+                     "from":"user:u:Original"}
+                ]))
+                .unwrap(),
                 ..Default::default()
             },
             ..Default::default()
@@ -1516,26 +1506,17 @@ mod projection_tests {
         let identity = use_memo(move || identity.read().clone());
         let inputs = use_canonical_inputs(view, identity);
         let canonical = use_memo(move || {
-            COUNTS.with(|count| {
-                let (a, b, c) = count.get();
-                count.set((a + 1, b, c));
-            });
+            bump(0);
             inputs.read().project()
         });
         let live = use_selected_stream(identity, streaming, stream);
         let selected = use_memo(move || {
-            COUNTS.with(|count| {
-                let (a, b, c) = count.get();
-                count.set((a, b, c + 1));
-            });
+            bump(2);
             live()
         });
         let preview = use_stream_preview(visible, live, identity, handoff);
         let transcript = use_memo(move || {
-            COUNTS.with(|count| {
-                let (a, b, c) = count.get();
-                count.set((a, b + 1, c));
-            });
+            bump(1);
             let preview = preview();
             entries_from_canonical(&canonical.read(), vec![], preview)
         });
@@ -1547,7 +1528,7 @@ mod projection_tests {
 
     #[test]
     fn draft_typewriter_and_foreign_streams_skip_history_projection() {
-        COUNTS.with(|count| count.set((0, 0, 0)));
+        COUNTS.with(|count| count.set([0; 3]));
         let mut dom = VirtualDom::new(root);
         dom.rebuild_in_place();
         OUTPUT.with(|output| {
@@ -1557,14 +1538,14 @@ mod projection_tests {
                     && message.can_edit)));
         });
         dom.in_runtime(|| {
-            let mut input = INPUTS.with(|slot| slot.borrow().unwrap());
+            let mut input = inputs();
             input.visible.set(Some("s".into()));
         });
         dom.render_immediate(&mut NoOpMutations);
-        assert_eq!(COUNTS.with(Cell::get), (1, 2, 1));
+        assert_eq!(COUNTS.with(Cell::get), [1, 2, 1]);
         for n in 2..5 {
             dom.in_runtime(|| {
-                let mut input = INPUTS.with(|slot| slot.borrow().unwrap());
+                let mut input = inputs();
                 input.visible.set(Some("界".repeat(n)));
                 input.draft.set(format!("draft {n}"));
                 input
@@ -1586,9 +1567,9 @@ mod projection_tests {
             });
             dom.render_immediate(&mut NoOpMutations);
         }
-        assert_eq!(COUNTS.with(Cell::get), (1, 2, 1));
+        assert_eq!(COUNTS.with(Cell::get), [1, 2, 1]);
         dom.in_runtime(|| {
-            let mut input = INPUTS.with(|slot| slot.borrow().unwrap());
+            let mut input = inputs();
             input
                 .streaming
                 .write()
@@ -1601,7 +1582,7 @@ mod projection_tests {
                 .insert("a".into(), "selected reasoning".into());
         });
         dom.render_immediate(&mut NoOpMutations);
-        assert_eq!(COUNTS.with(Cell::get), (1, 2, 2));
+        assert_eq!(COUNTS.with(Cell::get), [1, 2, 2]);
         OUTPUT.with(|output| {
             let output = output.borrow();
             let selected = output.1.as_ref().unwrap();
@@ -1609,19 +1590,31 @@ mod projection_tests {
             assert_eq!(selected.reasoning.as_deref(), Some("selected reasoning"));
         });
         dom.in_runtime(|| {
-            let mut input = INPUTS.with(|slot| slot.borrow().unwrap());
+            let mut input = inputs();
             input.view.write().snapshot.entries[0].content = serde_json::json!("changed");
         });
         dom.render_immediate(&mut NoOpMutations);
-        assert_eq!(COUNTS.with(Cell::get), (2, 3, 2));
+        assert_eq!(COUNTS.with(Cell::get), [2, 3, 2]);
         dom.in_runtime(|| {
-            let mut input = INPUTS.with(|slot| slot.borrow().unwrap());
+            let mut input = inputs();
+            input
+                .identity
+                .set(("a".into(), "Renamed".into(), "u".into()));
+        });
+        dom.render_immediate(&mut NoOpMutations);
+        assert_eq!(
+            COUNTS.with(Cell::get),
+            [2, 3, 2],
+            "a rename never re-projects"
+        );
+        dom.in_runtime(|| {
+            let mut input = inputs();
             input
                 .identity
                 .set(("b".into(), "B".into(), "other-user".into()));
         });
         dom.render_immediate(&mut NoOpMutations);
-        let (canonical, transcript, _) = COUNTS.with(Cell::get);
+        let [canonical, transcript, _] = COUNTS.with(Cell::get);
         assert_eq!((canonical, transcript), (3, 4));
         OUTPUT.with(|output| {
             let output = output.borrow();
@@ -1633,24 +1626,6 @@ mod projection_tests {
             assert!(!selected.live);
             assert!(selected.reasoning.is_none());
         });
-    }
-}
-
-#[cfg(test)]
-mod follow_latest_tests {
-    use super::View;
-
-    #[test]
-    fn sending_while_scrolled_up_resumes_following_and_clears_unseen() {
-        let mut view = View {
-            id: "a".into(),
-            unseen: 3,
-            ..View::default()
-        };
-        view.following.insert("a".into(), false);
-        view.follow_latest();
-        assert_eq!(view.following.get("a"), Some(&true));
-        assert_eq!(view.unseen, 0);
     }
 }
 

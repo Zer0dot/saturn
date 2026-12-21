@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use saturn_app_client::surfaces::conversation::{HumanMessage, TranscriptEntry};
+use saturn_app_client::surfaces::conversation::{AttachmentDisplay, HumanMessage, TranscriptEntry};
 
 use crate::models::{InboxMessage, MessageType};
 use crate::net::api::AcceptedMessage;
@@ -98,14 +98,17 @@ pub(super) fn human(message: &InboxMessage, viewer: &str) -> HumanMessage {
         sender_id: viewer.to_owned(),
         sender_name: "You".into(),
         text: message.payload.clone(),
-        attachments: message
-            .attachments
-            .iter()
-            .map(|path| super::projection::uploaded_attachment(path, ""))
-            .collect(),
+        attachments: attachments(&message.attachments),
         edit: None,
         can_edit: false,
     }
+}
+
+pub(super) fn attachments(paths: &[String]) -> Vec<AttachmentDisplay> {
+    paths
+        .iter()
+        .map(|path| super::projection::uploaded_attachment(path, ""))
+        .collect()
 }
 
 #[cfg(test)]

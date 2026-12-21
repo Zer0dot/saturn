@@ -7,8 +7,6 @@ pub mod question_answer;
 pub mod questions_panel;
 pub mod settings_modal;
 pub mod spotlight;
-#[cfg(feature = "ui-gallery")]
-pub mod spotlight_demo;
 mod toasts;
 pub(crate) mod tool_approval;
 mod toolbar;
@@ -17,8 +15,6 @@ pub use add_provider_modal::AddProviderModal;
 pub use dev_panel::*;
 pub use inputs::{LabeledInput, LabeledTextarea};
 pub use modal_backdrop::ModalBackdrop;
-#[cfg(feature = "ui-gallery")]
-pub use spotlight_demo::{demo_enabled, SpotlightDemo};
 pub use toasts::*;
 pub use toolbar::*;
 

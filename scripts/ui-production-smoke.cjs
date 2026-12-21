@@ -1,5 +1,5 @@
 // Real authenticated App/controllers. The server is isolated deterministic REST+
-// SSE transport; this is not gallery evidence or a live-runtime certification.
+// SSE transport; this is not a live-runtime certification.
 const assert = require('node:assert/strict');
 const {chromium} = require('playwright-core');
 const base = new URL(process.env.UI_PRODUCTION_URL || 'http://127.0.0.1:8140/');
@@ -64,7 +64,6 @@ async function until(read, check, label) {
     assert.deepEqual(theme,{background:'#0a0b0c',font:'13px'},'real production root mounts the shared foundation, not legacy defaults');
     assert.equal(await page.locator('link[rel=stylesheet]').evaluateAll(nodes=>nodes.filter(n=>/\/ui-dxh[^/]*\.css(?:$|\?)/.test(n.href)).length),1,'one shared foundation stylesheet');
     assert.equal(await page.locator('#canvas').count(),0,'legacy controllers/tree not mounted beside opt-in');
-    assert.equal(await page.locator('html[data-ui-gallery]').count(),0,'real App, no gallery bypass');
     const input=page.locator('.cv-composer-text');
     assert.equal(await input.count(),1,'one persistent composer');
     assert.ok(await input.evaluate(el => el.clientHeight === el.offsetHeight),

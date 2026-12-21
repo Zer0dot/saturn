@@ -11,9 +11,7 @@ pub struct HostGrantEntry {
     pub granted_at: i64,
 }
 
-/// Bumped on every `host_grant.*` event. The Settings list is a `use_resource`
-/// keyed on this, so an approval landing while the panel is open refreshes it
-/// without holding the rows themselves in a context signal.
+/// Bumped on every `host_grant.*` event to refetch the Settings list.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct HostGrantsRevision(pub u32);
 

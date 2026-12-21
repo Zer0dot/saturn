@@ -2,7 +2,8 @@
 
 use wasm_bindgen::JsValue;
 
-use super::{post, BASE_URL};
+use super::auth::{authority_required, local_canvas_session};
+use super::post;
 
 const INVALID_INVITE: &str = "This invite link is invalid or has expired";
 
@@ -55,19 +56,16 @@ fn classify(status: u16) -> Outcome {
 /// the first member-gated request. `None`: no link, or it waits for sign-in.
 pub async fn accept_pending_invite() -> Option<Result<(), &'static str>> {
     let token = pending_token()?;
-    let status = match post(&format!("{BASE_URL}/canvas/invites/accept"))
-        .json(&serde_json::json!({ "token": token }))
-    {
-        Ok(request) => match request.send().await {
-            Ok(response) if super::auth::missing_operator_authority(&response).await => {
-                super::auth::local_canvas_session(Some(&token))
-                    .await
-                    .unwrap_or(403)
-            }
-            Ok(response) => response.status(),
-            Err(_) => 0,
-        },
-        Err(_) => 0,
+    let accepted = post("canvas/invites/accept")
+        .body(serde_json::json!({ "token": token }))
+        .send("accept_invite")
+        .await;
+    let status = match accepted {
+        Ok(response) => response.status(),
+        Err(e) if e.status() == Some(403) && e.body().is_some_and(|b| authority_required(&b)) => {
+            local_canvas_session(Some(&token)).await.unwrap_or(403)
+        }
+        Err(e) => e.status().unwrap_or(0),
     };
     match classify(status) {
         Outcome::SignInFirst => None,

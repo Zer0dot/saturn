@@ -1,42 +1,30 @@
 use serde::Deserialize;
+use serde_json::json;
 use std::collections::HashMap;
+use web_sys::RequestCache;
 
-use super::{api_call, api_call_unit, delete, get, post, put, BASE_URL};
+use super::{delete, get, post, put, ApiError, Stage};
 use crate::models::{HttpAuthKind, Integration, IntegrationEmbed, IntegrationSummary};
 
 /// `GET /agents/{id}/integrations` — list summaries connected to this agent.
 pub async fn fetch_integrations(agent_id: &str) -> Result<Vec<IntegrationSummary>, String> {
-    api_call(
-        get(&format!("{BASE_URL}/agents/{agent_id}/integrations")),
-        None,
-        "fetch_integrations",
-        false,
-    )
-    .await
+    get(format!("agents/{agent_id}/integrations"))
+        .json("fetch_integrations")
+        .await
 }
 
 pub async fn fetch_integration_embeds(agent_id: &str) -> Result<Vec<IntegrationEmbed>, String> {
-    api_call(
-        get(&format!("{BASE_URL}/agents/{agent_id}/integration-embeds"))
-            .cache(web_sys::RequestCache::NoStore),
-        None,
-        "fetch_integration_embeds",
-        false,
-    )
-    .await
+    get(format!("agents/{agent_id}/integration-embeds"))
+        .map(|req| req.cache(RequestCache::NoStore))
+        .json("fetch_integration_embeds")
+        .await
 }
 
 /// `GET /agents/{id}/integrations/{int_id}`: full detail w/ kind config, for Edit modal.
 pub async fn fetch_integration_detail(agent_id: &str, int_id: &str) -> Result<Integration, String> {
-    api_call(
-        get(&format!(
-            "{BASE_URL}/agents/{agent_id}/integrations/{int_id}"
-        )),
-        None,
-        "fetch_integration_detail",
-        false,
-    )
-    .await
+    get(format!("agents/{agent_id}/integrations/{int_id}"))
+        .json("fetch_integration_detail")
+        .await
 }
 
 /// `POST /agents/{id}/integrations`: creates an HTTP integration (only kind
@@ -55,38 +43,25 @@ pub async fn create_http_integration(
     tool_name: &str,
     tool_description: &str,
 ) -> Result<Integration, String> {
-    let auth_str = match auth_kind {
-        HttpAuthKind::None => "none",
-        HttpAuthKind::Bearer => "bearer",
-        HttpAuthKind::Bot => "bot",
-        HttpAuthKind::ApiKey => "api_key",
-        HttpAuthKind::Basic => "basic",
-        HttpAuthKind::UrlInline => "url_inline",
-    };
-    let mut body = serde_json::json!({
+    let mut body = json!({
         "kind": "http",
         "name": name,
         "url": url,
         "method": method,
         "headers": headers,
         "body_schema": body_schema,
-        "auth_kind": auth_str,
+        "auth_kind": auth_kind,
         "tool_name": tool_name,
         "tool_description": tool_description,
     });
-    if let Some(tok) = credential_token {
-        if !tok.is_empty() {
-            body["credential_token"] = serde_json::json!(tok);
-        }
+    if let Some(tok) = credential_token.filter(|tok| !tok.is_empty()) {
+        body["credential_token"] = json!(tok);
     }
-
-    api_call(
-        post(&format!("{BASE_URL}/agents/{agent_id}/integrations")),
-        Some(&body),
-        "create_http_integration",
-        true,
-    )
-    .await
+    post(format!("agents/{agent_id}/integrations"))
+        .body(body)
+        .verbose()
+        .json("create_http_integration")
+        .await
 }
 
 /// `PUT /agents/{id}/integrations/{int_id}`: partial update `{name?, config_patch?}`;
@@ -97,45 +72,32 @@ pub async fn update_integration(
     name: Option<&str>,
     config_patch: Option<&serde_json::Value>,
 ) -> Result<Integration, String> {
-    let mut body = serde_json::json!({});
+    let mut body = json!({});
     if let Some(n) = name {
-        body["name"] = serde_json::json!(n);
+        body["name"] = json!(n);
     }
     if let Some(patch) = config_patch {
         body["config_patch"] = patch.clone();
     }
-
-    api_call(
-        put(&format!(
-            "{BASE_URL}/agents/{agent_id}/integrations/{int_id}"
-        )),
-        Some(&body),
-        "update_integration",
-        true,
-    )
-    .await
+    put(format!("agents/{agent_id}/integrations/{int_id}"))
+        .body(body)
+        .verbose()
+        .json("update_integration")
+        .await
 }
 
 /// `DELETE /agents/{id}/integrations/{int_id}` — works for all kinds.
 pub async fn delete_integration(agent_id: &str, int_id: &str) -> Result<(), String> {
-    api_call_unit(
-        delete(&format!(
-            "{BASE_URL}/agents/{agent_id}/integrations/{int_id}"
-        )),
-        None,
-        "delete_integration",
-        false,
-    )
-    .await
+    delete(format!("agents/{agent_id}/integrations/{int_id}"))
+        .unit("delete_integration")
+        .await
 }
 
 /// HTTP `/test` response. `ok` is `true` iff Saturn got a 2xx/3xx back.
 #[derive(Debug, Deserialize)]
 pub struct IntegrationTestResponse {
     pub ok: bool,
-    #[serde(default)]
     pub status: Option<u16>,
-    #[serde(default)]
     pub error: Option<String>,
 }
 
@@ -146,18 +108,14 @@ pub async fn test_http_integration(
     payload: Option<&serde_json::Value>,
 ) -> Result<IntegrationTestResponse, String> {
     let body = match payload {
-        Some(p) => serde_json::json!({ "payload": p }),
-        None => serde_json::json!({}),
+        Some(p) => json!({ "payload": p }),
+        None => json!({}),
     };
-    api_call(
-        post(&format!(
-            "{BASE_URL}/agents/{agent_id}/integrations/{int_id}/test"
-        )),
-        Some(&body),
-        "test_http_integration",
-        true,
-    )
-    .await
+    post(format!("agents/{agent_id}/integrations/{int_id}/test"))
+        .body(body)
+        .verbose()
+        .json("test_http_integration")
+        .await
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -178,26 +136,14 @@ pub struct IntegrationInventoryEntry {
 }
 
 pub async fn fetch_integration_inventory() -> Result<Vec<IntegrationInventoryEntry>, String> {
-    api_call(
-        get(&format!("{BASE_URL}/integrations")),
-        None,
-        "integration_inventory",
-        false,
-    )
-    .await
+    get("integrations").json("integration_inventory").await
 }
 
 #[cfg(feature = "ui-production")]
 pub async fn attach_agent_integration(agent: &str, id: &str) -> Result<(), String> {
-    api_call_unit(
-        post(&format!(
-            "{BASE_URL}/agents/{agent}/integrations/{id}/attach"
-        )),
-        None,
-        "attach_integration",
-        false,
-    )
-    .await
+    post(format!("agents/{agent}/integrations/{id}/attach"))
+        .unit("attach_integration")
+        .await
 }
 
 #[cfg(feature = "ui-production")]
@@ -211,26 +157,16 @@ pub async fn detach_agent_integration(
     agent: &str,
     id: &str,
 ) -> Result<IntegrationDetachOutcome, String> {
-    api_call(
-        delete(&format!(
-            "{BASE_URL}/agents/{agent}/integrations/{id}/attachment"
-        )),
-        None,
-        "detach_integration",
-        false,
-    )
-    .await
+    delete(format!("agents/{agent}/integrations/{id}/attachment"))
+        .json("detach_integration")
+        .await
 }
 
 #[cfg(feature = "ui-production")]
 pub async fn delete_integration_definition(id: &str) -> Result<(), String> {
-    api_call_unit(
-        delete(&format!("{BASE_URL}/integrations/{id}")),
-        None,
-        "delete_integration_definition",
-        false,
-    )
-    .await
+    delete(format!("integrations/{id}"))
+        .unit("delete_integration_definition")
+        .await
 }
 
 #[cfg(feature = "ui-production")]
@@ -238,13 +174,10 @@ pub async fn create_http_definition(
     agent: &str,
     body: &serde_json::Value,
 ) -> Result<HttpDefinition, String> {
-    api_call(
-        post(&format!("{BASE_URL}/agents/{agent}/integrations")),
-        Some(body),
-        "create_http_definition",
-        false,
-    )
-    .await
+    post(format!("agents/{agent}/integrations"))
+        .body(body.clone())
+        .json("create_http_definition")
+        .await
 }
 
 #[cfg(feature = "ui-production")]
@@ -257,13 +190,9 @@ pub struct HttpDefinition {
 
 #[cfg(feature = "ui-production")]
 pub async fn fetch_http_definition(agent: &str, id: &str) -> Result<HttpDefinition, String> {
-    api_call(
-        get(&format!("{BASE_URL}/agents/{agent}/integrations/{id}")),
-        None,
-        "http_definition",
-        false,
-    )
-    .await
+    get(format!("agents/{agent}/integrations/{id}"))
+        .json("http_definition")
+        .await
 }
 
 #[cfg(feature = "ui-production")]
@@ -273,13 +202,10 @@ pub async fn save_http_definition(
     name: &str,
     patch: &serde_json::Value,
 ) -> Result<HttpDefinition, String> {
-    api_call(
-        put(&format!("{BASE_URL}/agents/{agent}/integrations/{id}")),
-        Some(&serde_json::json!({"name":name, "config_patch":patch})),
-        "save_http_definition",
-        false,
-    )
-    .await
+    put(format!("agents/{agent}/integrations/{id}"))
+        .body(json!({"name":name, "config_patch":patch}))
+        .json("save_http_definition")
+        .await
 }
 
 #[cfg(feature = "ui-production")]
@@ -294,13 +220,9 @@ pub struct SafeIntegrationDetail {
 
 #[cfg(feature = "ui-production")]
 pub async fn fetch_safe_integration_detail(id: &str) -> Result<SafeIntegrationDetail, String> {
-    api_call(
-        get(&format!("{BASE_URL}/integrations/{id}")),
-        None,
-        "safe_integration_detail",
-        false,
-    )
-    .await
+    get(format!("integrations/{id}"))
+        .json("safe_integration_detail")
+        .await
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -346,41 +268,32 @@ pub async fn authorize_mcp_integration(
     agent_id: Option<&str>,
     submission: Option<serde_json::Value>,
 ) -> Result<McpAuthorization, String> {
-    let endpoint = format!("{BASE_URL}/integrations/{id}/mcp/authorize");
-    let mut request = post(&endpoint);
+    let mut call = post(format!("integrations/{id}/mcp/authorize"));
     if saturn_app_client::desktop_platform().0 {
-        request = request.query([("desktop", "true")]);
+        call = call.map(|req| req.query([("desktop", "true")]));
     }
     if let Some(agent) = agent_id {
-        request = request.query([("agent_id", agent)]);
+        call = call.map(|req| req.query([("agent_id", agent)]));
     }
     let submitting = submission.is_some();
-    let response = match submission {
-        Some(body) => {
-            request
-                .json(&body)
-                .map_err(|_| "Check client details.")?
-                .send()
-                .await
-        }
-        None => request.send().await,
+    if let Some(body) = submission {
+        call = call.body(body);
     }
-    .map_err(|_| "Could not reach Saturn. Check your connection and retry.")?;
-    if !response.ok() {
-        return Err(authorization_failure(response.status(), submitting).into());
-    }
-    response
-        .json()
-        .await
-        .map_err(|_| "Unexpected OAuth response. Reload Saturn and retry.".into())
+    let result = call.json::<_, ApiError>("authorize_mcp").await;
+    result.map_err(|e| authorization_failure(e.stage, submitting).into())
 }
 
 // Never echo a response body from a credential submission.
-fn authorization_failure(status: u16, submitting: bool) -> &'static str {
-    match status {
-        401 | 403 => "Reopen Saturn from the launcher and sign in again.",
-        404 | 409 => "Integration or callback unavailable. Refresh Integrations and retry.",
-        501 => "Remote MCP OAuth requires self-hosted Saturn.",
+fn authorization_failure(stage: Stage, submitting: bool) -> &'static str {
+    match stage {
+        Stage::Build => "Check client details.",
+        Stage::Send => "Could not reach Saturn. Check your connection and retry.",
+        Stage::Decode => "Unexpected OAuth response. Reload Saturn and retry.",
+        Stage::Status(401 | 403) => "Reopen Saturn from the launcher and sign in again.",
+        Stage::Status(404 | 409) => {
+            "Integration or callback unavailable. Refresh Integrations and retry."
+        }
+        Stage::Status(501) => "Remote MCP OAuth requires self-hosted Saturn.",
         _ if submitting => {
             "Reopen setup. Check the registered redirect URI, client details and scopes."
         }
@@ -395,30 +308,108 @@ pub struct SlackPairingCode {
 }
 
 pub async fn generate_slack_code(agent: &str, id: &str) -> Result<SlackPairingCode, &'static str> {
-    const FAILED: &str = "Could not generate a code. Try again.";
-    let response = post(&format!(
-        "{BASE_URL}/agents/{agent}/integrations/{id}/slack-pair"
-    ))
-    .cache(web_sys::RequestCache::NoStore)
-    .send()
-    .await
-    .map_err(|_| FAILED)?;
-    match response.status() {
-        200 => response.json().await.map_err(|_| FAILED),
-        403 => Err("Only the owner of both Slack tokens can generate a code."),
-        409 => {
-            let body = response
-                .json::<serde_json::Value>()
-                .await
-                .map_err(|_| FAILED)?;
-            Err(match body["code"].as_str() {
-                Some("slack_already_paired") => "Slack is already paired.",
-                Some("slack_not_ready") => {
-                    "Enable Slack and complete both token prompts. Reinstall legacy watchers."
-                }
-                _ => FAILED,
-            })
+    let result = post(format!("agents/{agent}/integrations/{id}/slack-pair"))
+        .map(|req| req.cache(RequestCache::NoStore))
+        .accept(200..=200)
+        .json::<_, ApiError>("slack_pair")
+        .await;
+    result.map_err(|e| pairing_failure(e.status(), &e.code()))
+}
+
+fn pairing_failure(status: Option<u16>, code: &str) -> &'static str {
+    match (status, code) {
+        (Some(403), _) => "Only the owner of both Slack tokens can generate a code.",
+        (Some(409), "slack_already_paired") => "Slack is already paired.",
+        (Some(409), "slack_not_ready") => {
+            "Enable Slack and complete both token prompts. Reinstall legacy watchers."
         }
-        _ => Err(FAILED),
+        _ => "Could not generate a code. Try again.",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auth_kinds_serialize_to_their_wire_names() {
+        for (kind, wire) in [
+            (HttpAuthKind::None, "none"),
+            (HttpAuthKind::Bearer, "bearer"),
+            (HttpAuthKind::Bot, "bot"),
+            (HttpAuthKind::ApiKey, "api_key"),
+            (HttpAuthKind::Basic, "basic"),
+            (HttpAuthKind::UrlInline, "url_inline"),
+        ] {
+            assert_eq!(json!({ "auth_kind": kind })["auth_kind"], wire);
+        }
+    }
+
+    #[test]
+    fn mcp_authorization_failures_never_depend_on_the_response_body() {
+        let reopen = "Reopen setup. Check the registered redirect URI, client details and scopes.";
+        let prepare = "Could not prepare sign-in. Check the MCP server URL and OAuth support.";
+        let unavailable = "Integration or callback unavailable. Refresh Integrations and retry.";
+        for (stage, submitting, expected) in [
+            (Stage::Build, true, "Check client details."),
+            (
+                Stage::Send,
+                false,
+                "Could not reach Saturn. Check your connection and retry.",
+            ),
+            (
+                Stage::Decode,
+                true,
+                "Unexpected OAuth response. Reload Saturn and retry.",
+            ),
+            (
+                Stage::Status(401),
+                true,
+                "Reopen Saturn from the launcher and sign in again.",
+            ),
+            (
+                Stage::Status(403),
+                false,
+                "Reopen Saturn from the launcher and sign in again.",
+            ),
+            (Stage::Status(404), true, unavailable),
+            (Stage::Status(409), false, unavailable),
+            (
+                Stage::Status(501),
+                true,
+                "Remote MCP OAuth requires self-hosted Saturn.",
+            ),
+            (Stage::Status(400), true, reopen),
+            (Stage::Status(500), false, prepare),
+        ] {
+            assert_eq!(authorization_failure(stage, submitting), expected);
+        }
+    }
+
+    #[test]
+    fn slack_pairing_failures_follow_status_and_wire_code() {
+        let retry = "Could not generate a code. Try again.";
+        for (status, code, expected) in [
+            (
+                Some(403),
+                "",
+                "Only the owner of both Slack tokens can generate a code.",
+            ),
+            (
+                Some(409),
+                "slack_already_paired",
+                "Slack is already paired.",
+            ),
+            (
+                Some(409),
+                "slack_not_ready",
+                "Enable Slack and complete both token prompts. Reinstall legacy watchers.",
+            ),
+            (Some(409), "other", retry),
+            (Some(500), "slack_already_paired", retry),
+            (None, "", retry),
+        ] {
+            assert_eq!(pairing_failure(status, code), expected);
+        }
     }
 }

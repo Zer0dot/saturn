@@ -2,9 +2,10 @@
 //! `on_spawn` carries prompt + model alias (`None` = keep the default tier).
 
 use dioxus::prelude::*;
-use wasm_bindgen::closure::Closure;
-use wasm_bindgen::JsCast;
 
+use super::script::GoalChip;
+use crate::components::shell::question_answer::focus_element;
+use crate::helpers::dom::next_frame;
 use crate::helpers::provider_models::{label_for, PROVIDERS};
 use crate::models::{
     can_spawn_agents, ModelEntry, ModelsState, ProviderKeysState, TierModelsState,
@@ -13,21 +14,15 @@ use crate::net::api;
 
 const CUSTOM_GOAL_ID: &str = "tutorial-goal-custom";
 
-/// rAF-deferred focus: box mounts on the Other-select render; wait a frame.
+/// The box mounts on the Other-select render, so focus waits a frame.
 fn focus_custom_goal() {
-    let cb = Closure::once(move || {
-        if let Some(ta) = web_sys::window()
-            .and_then(|w| w.document())
-            .and_then(|d| d.get_element_by_id(CUSTOM_GOAL_ID))
-            .and_then(|el| el.dyn_into::<web_sys::HtmlTextAreaElement>().ok())
-        {
-            let _ = ta.focus();
-        }
+    next_frame(|| {
+        focus_element(
+            web_sys::window()
+                .and_then(|w| w.document())
+                .and_then(|d| d.get_element_by_id(CUSTOM_GOAL_ID)),
+        );
     });
-    if let Some(win) = web_sys::window() {
-        let _ = win.request_animation_frame(cb.as_ref().unchecked_ref());
-    }
-    cb.forget();
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -45,9 +40,12 @@ enum Pick {
 
 /// Staged goal: preset prompt or trimmed custom text. `None` (blank or
 /// out-of-range) drives the Spawn button's disabled state.
-fn resolve_goal(pick: Pick, chips: &[(String, String)], custom: &str) -> Option<String> {
+fn resolve_goal(pick: Pick, chips: &[GoalChip], custom: &str) -> Option<String> {
     let goal = match pick {
-        Pick::Preset(i) => chips.get(i).map(|c| c.1.clone()).unwrap_or_default(),
+        Pick::Preset(i) => chips
+            .get(i)
+            .map(|c| c.prompt.to_string())
+            .unwrap_or_default(),
         Pick::Other => custom.trim().to_string(),
     };
     if goal.is_empty() {
@@ -67,13 +65,17 @@ pub struct SpawnRequest {
 
 #[component]
 pub fn GoalPicker(
-    chips: Vec<(String, String)>,
+    chips: &'static [GoalChip],
     on_spawn: Callback<SpawnRequest>,
     on_skip: Callback<()>,
 ) -> Element {
     // Owned here so the staged goal survives the goal↔gate phase swap.
-    let initial = chips.first().map(|c| c.1.clone()).unwrap_or_default();
-    let text = use_signal(move || initial);
+    let text = use_signal(|| {
+        chips
+            .first()
+            .map(|c| c.prompt.to_string())
+            .unwrap_or_default()
+    });
     let phase = use_signal(|| Phase::Goal);
 
     match phase() {
@@ -85,7 +87,7 @@ pub fn GoalPicker(
 #[component]
 fn GoalPhase(
     text: Signal<String>,
-    chips: Vec<(String, String)>,
+    chips: &'static [GoalChip],
     on_spawn: Callback<SpawnRequest>,
     phase: Signal<Phase>,
 ) -> Element {
@@ -99,24 +101,16 @@ fn GoalPhase(
 
     let is_other = selected() == Pick::Other;
     let custom_now = custom.read().clone();
-    let spawn_disabled = resolve_goal(selected(), &chips, &custom_now).is_none();
-    let chips_for_spawn = chips.clone();
+    let spawn_disabled = resolve_goal(selected(), chips, &custom_now).is_none();
 
     rsx! {
         div {
             // min() keeps 400px width from overflowing narrow viewports.
             class: "flex flex-col gap-3",
             style: "width: min(400px, 80vw);",
-            div {
-                h3 {
-                    class: "font-mono text-[11px] text-gold font-bold mb-1",
-                    style: "letter-spacing: 0.18em;",
-                    "PICK A GOAL"
-                }
-                p {
-                    class: "text-cream/70 text-xs",
-                    "Give your agent something interesting. It'll build a team to handle it."
-                }
+            Heading {
+                title: "PICK A GOAL",
+                blurb: "Give your agent something interesting. It'll build a team to handle it.",
             }
             // Picking a row stages the goal; user confirms with Spawn.
             div {
@@ -125,8 +119,8 @@ fn GoalPhase(
                     OptionRow {
                         key: "{i}",
                         selected: selected() == Pick::Preset(i),
-                        title: chip.0.clone(),
-                        preview: Some(chip.1.clone()),
+                        title: chip.title.to_string(),
+                        preview: Some(chip.prompt.to_string()),
                         on_pick: move |_| selected.set(Pick::Preset(i)),
                     }
                 }
@@ -159,7 +153,7 @@ fn GoalPhase(
                     disabled: spawn_disabled,
                     onclick: move |_| {
                         let custom_val = custom.read().clone();
-                        let Some(prompt) = resolve_goal(selected(), &chips_for_spawn, &custom_val)
+                        let Some(prompt) = resolve_goal(selected(), chips, &custom_val)
                         else {
                             return;
                         };
@@ -257,16 +251,9 @@ fn KeyModelGate(
             style: "width: min(400px, 80vw);",
 
             if !any_set {
-                div {
-                    h3 {
-                        class: "font-mono text-[11px] text-gold font-bold mb-1",
-                        style: "letter-spacing: 0.18em;",
-                        "ONE THING FIRST"
-                    }
-                    p {
-                        class: "text-cream/70 text-xs",
-                        "Saturn runs on your own LLM key — encrypted at rest, never echoed back. Your agents think with it."
-                    }
+                Heading {
+                    title: "ONE THING FIRST",
+                    blurb: "Saturn runs on your own LLM key — encrypted at rest, never echoed back. Your agents think with it.",
                 }
                 div {
                     class: "flex gap-2",
@@ -311,16 +298,9 @@ fn KeyModelGate(
                     p { class: "text-xs text-red-400", "{err}" }
                 }
             } else {
-                div {
-                    h3 {
-                        class: "font-mono text-[11px] text-gold font-bold mb-1",
-                        style: "letter-spacing: 0.18em;",
-                        "\u{2713} KEY SAVED"
-                    }
-                    p {
-                        class: "text-cream/70 text-xs",
-                        "Which model should your council think with?"
-                    }
+                Heading {
+                    title: "\u{2713} KEY SAVED",
+                    blurb: "Which model should your council think with?",
                 }
                 if model_opts.len() > 1 {
                     select {
@@ -365,6 +345,20 @@ fn KeyModelGate(
                 onclick: move |_| on_skip.call(()),
                 "Skip for now"
             }
+        }
+    }
+}
+
+#[component]
+fn Heading(title: &'static str, blurb: &'static str) -> Element {
+    rsx! {
+        div {
+            h3 {
+                class: "font-mono text-[11px] text-gold font-bold mb-1",
+                style: "letter-spacing: 0.18em;",
+                "{title}"
+            }
+            p { class: "text-cream/70 text-xs", "{blurb}" }
         }
     }
 }
@@ -492,40 +486,33 @@ mod tests {
         assert_eq!(clamp("openai", &[], "anthropic"), "anthropic"); // empty → fallback
     }
 
-    fn sample_chips() -> Vec<(String, String)> {
-        vec![
-            ("Product".into(), "debate the best product".into()),
-            ("Focus".into(), "what to focus on".into()),
-        ]
-    }
-
     #[test]
-    fn resolve_goal_preset_returns_full_prompt() {
-        let chips = sample_chips();
-        assert_eq!(
-            resolve_goal(Pick::Preset(0), &chips, ""),
-            Some("debate the best product".to_string())
-        );
-        assert_eq!(
-            resolve_goal(Pick::Preset(1), &chips, "ignored"),
-            Some("what to focus on".to_string())
-        );
-    }
-
-    #[test]
-    fn resolve_goal_other_uses_trimmed_custom() {
-        let chips = sample_chips();
-        assert_eq!(
-            resolve_goal(Pick::Other, &chips, "  build a thing  "),
-            Some("build a thing".to_string())
-        );
-        // Blank custom text → nothing staged (Spawn stays disabled).
-        assert_eq!(resolve_goal(Pick::Other, &chips, "   "), None);
-    }
-
-    #[test]
-    fn resolve_goal_out_of_range_preset_is_none() {
-        assert_eq!(resolve_goal(Pick::Preset(9), &sample_chips(), ""), None);
+    fn resolve_goal_stages_the_preset_prompt_or_trimmed_custom_text() {
+        let chips = [
+            GoalChip {
+                title: "Product",
+                prompt: "debate the best product",
+            },
+            GoalChip {
+                title: "Focus",
+                prompt: "what to focus on",
+            },
+        ];
+        let cases = [
+            (Pick::Preset(0), "", Some("debate the best product")),
+            (Pick::Preset(1), "ignored", Some("what to focus on")),
+            (Pick::Preset(9), "", None),
+            (Pick::Other, "  build a thing  ", Some("build a thing")),
+            // Blank custom text stages nothing, so Spawn stays disabled.
+            (Pick::Other, "   ", None),
+        ];
+        for (pick, custom, want) in cases {
+            assert_eq!(
+                resolve_goal(pick, &chips, custom).as_deref(),
+                want,
+                "{custom:?}"
+            );
+        }
     }
 
     #[test]

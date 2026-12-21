@@ -1,7 +1,7 @@
 //! Integrations tab body.
 //!
 //! Reads `IntegrationsState` (per-agent cache); SSE invalidation bumps a
-//! per-agent counter to trigger refetch; edit modal lazy-fetches detail.
+//! per-agent counter to trigger refetch; the edit modal refetches detail.
 //! HTTP is the only authoring path — schedules/webhooks are read-only,
 //! created via self-tools (`create_schedule`, `create_inbound_webhook`).
 
@@ -14,13 +14,13 @@ use crate::components::integrations::row_menu::RowKebabMenu;
 use crate::components::integrations::schedule_form::ScheduleDetailModal;
 use crate::components::integrations::watcher_form::WatcherDetailModal;
 use crate::helpers::color::user_color;
-use crate::helpers::format::relative_time;
+use crate::helpers::format::{relative_time, truncate_text};
 use crate::helpers::hooks::{call_if_mounted, use_mounted, use_tick};
 use crate::helpers::schedule::human_readable_schedule;
 use crate::helpers::watcher::human_readable_watcher;
 use crate::models::{
-    GraphState, Integration, IntegrationKind, IntegrationScope, IntegrationSummary,
-    IntegrationsState, ToastKind, ToastState, UsersState,
+    GraphState, Integration, IntegrationConfig, IntegrationKind, IntegrationScope,
+    IntegrationSummary, IntegrationsState, ToastKind, ToastState, UsersState,
 };
 use crate::net::api;
 
@@ -35,21 +35,13 @@ pub fn IntegrationsView(agent_id: String) -> Element {
     let mut error = use_signal(|| Option::<String>::None);
     let mut last_invalidation = use_signal(|| 0u64);
 
-    // Modal state, kind-routed. http_modal: Some(None)=Add, Some(Some(d))=Edit;
-    // schedule/mcp/watcher_modal: Some(detail) = read-only view.
-    let mut http_modal = use_signal(|| Option::<Option<Integration>>::None);
-    let mut schedule_modal = use_signal(|| Option::<Integration>::None);
-    let mut mcp_modal = use_signal(|| Option::<Integration>::None);
-    let mut watcher_modal = use_signal(|| Option::<Integration>::None);
+    let mut modal = use_signal(|| Option::<Modal>::None);
 
     if *current_agent.read() != agent_id {
         current_agent.set(agent_id.clone());
         loaded.set(false);
         error.set(None);
-        http_modal.set(None);
-        schedule_modal.set(None);
-        mcp_modal.set(None);
-        watcher_modal.set(None);
+        modal.set(None);
         last_invalidation.set(
             integrations
                 .read()
@@ -75,7 +67,8 @@ pub fn IntegrationsView(agent_id: String) -> Element {
         }
     });
 
-    // Re-runs on loaded()->false; list omits per-kind detail, fetched per row.
+    // Re-runs on loaded()->false; the list omits the schedule/watcher detail
+    // their rows show, so it is fetched per row.
     let _fetch = use_resource(move || {
         let id = current_agent.read().clone();
         async move {
@@ -101,14 +94,10 @@ pub fn IntegrationsView(agent_id: String) -> Element {
                     error.set(None);
                     for int_id in detail_ids {
                         let aid = id.clone();
-                        let mut integrations = integrations;
                         wasm_bindgen_futures::spawn_local(async move {
                             match api::fetch_integration_detail(&aid, &int_id).await {
-                                Ok(d) => {
-                                    integrations.write().put_detail(d);
-                                }
+                                Ok(d) => integrations.write().put_detail(d),
                                 Err(e) => {
-                                    // avoids stuck "loading schedule…" on failure
                                     crate::helpers::errors::report_api_error(
                                         &mut toasts,
                                         &format!("Load integration {int_id}"),
@@ -137,32 +126,8 @@ pub fn IntegrationsView(agent_id: String) -> Element {
     let is_loading = !loaded();
     let err = error.read().clone();
 
-    let http: Vec<IntegrationSummary> = list
-        .iter()
-        .filter(|s| s.kind == IntegrationKind::Http)
-        .cloned()
-        .collect();
-    let mcp: Vec<IntegrationSummary> = list
-        .iter()
-        .filter(|s| s.kind == IntegrationKind::Mcp)
-        .cloned()
-        .collect();
-    let triggers: Vec<IntegrationSummary> = list
-        .iter()
-        .filter(|s| {
-            matches!(
-                s.kind,
-                IntegrationKind::Schedule | IntegrationKind::Webhook | IntegrationKind::Watcher
-            )
-        })
-        .cloned()
-        .collect();
-
     let all_empty = list.is_empty();
-
-    let open_add = use_callback(move |_: ()| {
-        http_modal.set(Some(None));
-    });
+    let open_add = use_callback(move |_: ()| modal.set(Some(Modal::Http(None))));
 
     rsx! {
         div {
@@ -212,96 +177,95 @@ pub fn IntegrationsView(agent_id: String) -> Element {
             div {
                 class: if !is_loading && err.is_none() && !all_empty { "" } else { "hidden" },
 
-                IntegrationSection {
-                    title: "HTTP".to_string(),
-                    entries: http,
-                    this_agent_id: agent_id.clone(),
-                    empty_label: "No HTTP integrations".to_string(),
-                    show_add: true,
-                    on_add: move |_| open_add(()),
-                    on_edit_click: move |detail: Integration| route_open_modal(detail, http_modal, schedule_modal, mcp_modal, watcher_modal),
-                }
-                IntegrationSection {
-                    title: "MCP".to_string(),
-                    entries: mcp,
-                    this_agent_id: agent_id.clone(),
-                    empty_label: "No MCP integrations".to_string(),
-                    show_add: false,
-                    on_add: move |_| {},
-                    on_edit_click: move |detail: Integration| route_open_modal(detail, http_modal, schedule_modal, mcp_modal, watcher_modal),
-                }
-                IntegrationSection {
-                    title: "Triggers".to_string(),
-                    entries: triggers,
-                    this_agent_id: agent_id.clone(),
-                    empty_label: "No schedules or webhooks".to_string(),
-                    show_add: false,
-                    on_add: move |_| {},
-                    on_edit_click: move |detail: Integration| route_open_modal(detail, http_modal, schedule_modal, mcp_modal, watcher_modal),
+                for (title, kinds, empty_label, addable) in SECTIONS {
+                    IntegrationSection {
+                        key: "{title}",
+                        title,
+                        entries: list.iter().filter(|s| kinds.contains(&s.kind)).cloned().collect::<Vec<_>>(),
+                        this_agent_id: agent_id.clone(),
+                        empty_label,
+                        on_add: addable.then_some(open_add),
+                        on_edit_click: move |detail: Integration| modal.set(Some(Modal::open(detail))),
+                    }
                 }
             }
 
             // Outside the loaded gate so live forks show even with zero integrations.
             EphemeralForksSection { agent_id: agent_id.clone() }
 
-            if let Some(state) = http_modal.read().clone() {
-                HttpFormModal {
-                    agent_id: agent_id.clone(),
-                    existing: state,
-                    on_close: move |_| http_modal.set(None),
-                }
-            }
-
-            if let Some(detail) = schedule_modal.read().clone() {
-                ScheduleDetailModal {
-                    integration: detail,
-                    on_close: move |_| schedule_modal.set(None),
-                }
-            }
-
-            if let Some(detail) = mcp_modal.read().clone() {
-                McpDetailModal {
-                    integration: detail,
-                    on_close: move |_| mcp_modal.set(None),
-                }
-            }
-
-            if let Some(detail) = watcher_modal.read().clone() {
-                WatcherDetailModal {
-                    integration: detail,
-                    on_close: move |_| watcher_modal.set(None),
-                }
+            match modal() {
+                Some(Modal::Http(existing)) => rsx! {
+                    HttpFormModal {
+                        agent_id: agent_id.clone(),
+                        existing,
+                        on_close: move |_| modal.set(None),
+                    }
+                },
+                Some(Modal::Schedule(integration)) => rsx! {
+                    ScheduleDetailModal { integration, on_close: move |_| modal.set(None) }
+                },
+                Some(Modal::Mcp(integration)) => rsx! {
+                    McpDetailModal { integration, on_close: move |_| modal.set(None) }
+                },
+                Some(Modal::Watcher(integration)) => rsx! {
+                    WatcherDetailModal { integration, on_close: move |_| modal.set(None) }
+                },
+                None => rsx! {},
             }
         }
     }
 }
 
-/// Routes to the modal for an integration kind (webhook falls back to the
-/// HTTP form; no dedicated detail view yet).
-fn route_open_modal(
-    detail: Integration,
-    mut http_modal: Signal<Option<Option<Integration>>>,
-    mut schedule_modal: Signal<Option<Integration>>,
-    mut mcp_modal: Signal<Option<Integration>>,
-    mut watcher_modal: Signal<Option<Integration>>,
-) {
-    match detail.kind {
-        IntegrationKind::Schedule => schedule_modal.set(Some(detail)),
-        IntegrationKind::Mcp => mcp_modal.set(Some(detail)),
-        IntegrationKind::Watcher => watcher_modal.set(Some(detail)),
-        _ => http_modal.set(Some(Some(detail))),
+const SECTIONS: [(&str, &[IntegrationKind], &str, bool); 3] = [
+    (
+        "HTTP",
+        &[IntegrationKind::Http],
+        "No HTTP integrations",
+        true,
+    ),
+    ("MCP", &[IntegrationKind::Mcp], "No MCP integrations", false),
+    (
+        "Triggers",
+        &[
+            IntegrationKind::Schedule,
+            IntegrationKind::Webhook,
+            IntegrationKind::Watcher,
+        ],
+        "No schedules or webhooks",
+        false,
+    ),
+];
+
+/// The open modal. HTTP holds `None` to add and `Some` to edit; the
+/// others are read-only views.
+#[derive(Clone)]
+enum Modal {
+    Http(Option<Integration>),
+    Schedule(Integration),
+    Mcp(Integration),
+    Watcher(Integration),
+}
+
+impl Modal {
+    /// Webhooks have no dedicated view and fall back to the HTTP form.
+    fn open(detail: Integration) -> Self {
+        match detail.kind {
+            IntegrationKind::Schedule => Self::Schedule(detail),
+            IntegrationKind::Mcp => Self::Mcp(detail),
+            IntegrationKind::Watcher => Self::Watcher(detail),
+            _ => Self::Http(Some(detail)),
+        }
     }
 }
 
 #[component]
 fn IntegrationSection(
-    title: String,
+    title: &'static str,
     entries: Vec<IntegrationSummary>,
     this_agent_id: String,
-    empty_label: String,
-    show_add: bool,
-    on_add: EventHandler<()>,
-    on_edit_click: EventHandler<crate::models::Integration>,
+    empty_label: &'static str,
+    on_add: Option<EventHandler<()>>,
+    on_edit_click: EventHandler<Integration>,
 ) -> Element {
     let is_empty = entries.is_empty();
     rsx! {
@@ -313,7 +277,7 @@ fn IntegrationSection(
                     class: "text-[10px] uppercase tracking-wider text-gray-500 font-semibold",
                     "{title}"
                 }
-                if show_add {
+                if let Some(on_add) = on_add {
                     button {
                         class: "text-[10px] px-1.5 py-0.5 bg-gray-800 hover:bg-gray-700 border border-gray-700 rounded text-gray-300",
                         onclick: move |_| on_add.call(()),
@@ -341,7 +305,7 @@ fn IntegrationSection(
 fn IntegrationRow(
     summary: IntegrationSummary,
     this_agent_id: String,
-    on_edit_click: EventHandler<crate::models::Integration>,
+    on_edit_click: EventHandler<Integration>,
 ) -> Element {
     let users = use_context::<Signal<UsersState>>();
     let graph = use_context::<Signal<GraphState>>();
@@ -351,7 +315,7 @@ fn IntegrationRow(
     let mut test_status = use_signal(|| Option::<TestPill>::None);
     let mounted = use_mounted();
 
-    let provenance = resolve_provenance(&summary, &this_agent_id, &users.read(), &graph.read());
+    let (provenance, provenance_color) = provenance(&summary, &this_agent_id, users, graph);
 
     let (scope_label, scope_class) = match summary.scope {
         IntegrationScope::SelfOnly => ("self-only", "text-gray-500 bg-gray-800"),
@@ -436,32 +400,21 @@ fn IntegrationRow(
         let aid = aid_test.clone();
         let id = id_test.clone();
         wasm_bindgen_futures::spawn_local(async move {
-            match api::test_http_integration(&aid, &id, None).await {
-                Ok(resp) => {
-                    if resp.ok {
-                        if let Ok(mut s) = test_status.try_write() {
-                            *s = Some(TestPill::Ok(resp.status.unwrap_or(0)));
-                        }
-                    } else {
-                        let msg = resp
-                            .error
-                            .or_else(|| resp.status.map(|s| format!("HTTP {s}")))
-                            .unwrap_or_else(|| "failed".to_string());
-                        if let Ok(mut s) = test_status.try_write() {
-                            *s = Some(TestPill::Err(msg));
-                        }
-                    }
-                }
-                Err(e) => {
-                    if let Ok(mut s) = test_status.try_write() {
-                        *s = Some(TestPill::Err(e));
-                    }
-                }
+            let pill = match api::test_http_integration(&aid, &id, None).await {
+                Ok(resp) if resp.ok => TestPill::Ok(resp.status.unwrap_or(0)),
+                Ok(resp) => TestPill::Err(
+                    resp.error
+                        .or_else(|| resp.status.map(|s| format!("HTTP {s}")))
+                        .unwrap_or_else(|| "failed".to_string()),
+                ),
+                Err(e) => TestPill::Err(e),
+            };
+            if let Ok(mut s) = test_status.try_write() {
+                *s = Some(pill);
             }
         });
     };
 
-    let summary_for_body = summary.clone();
     let id_short = short_id(&summary.id);
 
     rsx! {
@@ -492,18 +445,17 @@ fn IntegrationRow(
                 }
             }
 
-            // Schedules show cached cron/next-fire; other kinds keep the status pill.
-            {row_body(&summary_for_body, status_pill, test_status.read().clone(), integrations)}
+            {row_body(&summary, status_pill, test_status.read().clone(), integrations)}
 
             div {
                 class: "mt-1 flex items-center gap-1.5 text-[10px] text-gray-500",
-                if let Some(c) = provenance.color.as_ref() {
+                if let Some(c) = provenance_color {
                     div {
                         class: "w-1.5 h-1.5 rounded-full shrink-0",
                         style: "background-color: {c};",
                     }
                 }
-                span { "{provenance.label}" }
+                span { "{provenance}" }
                 span { class: "text-gray-700", "·" }
                 span { "{relative_time(summary.created_at as f64)}" }
                 span { class: "text-gray-700", "·" }
@@ -526,71 +478,42 @@ fn row_body(
     test_pill: Option<TestPill>,
     integrations: Signal<IntegrationsState>,
 ) -> Element {
-    if summary.kind == IntegrationKind::Schedule {
-        let detail = integrations.read().details.get(&summary.id).cloned();
-        return render_schedule_body(detail);
-    }
-    if summary.kind == IntegrationKind::Watcher {
-        let detail = integrations.read().details.get(&summary.id).cloned();
-        return render_watcher_body(detail);
-    }
-    rsx! {
-        div {
-            class: "flex items-center gap-2 text-[10px]",
-            {status_pill}
-            if let Some(pill) = test_pill {
-                {render_test_pill(&pill)}
+    let noun = match summary.kind {
+        IntegrationKind::Schedule => "schedule",
+        IntegrationKind::Watcher => "watcher",
+        _ => {
+            return rsx! {
+                div {
+                    class: "flex items-center gap-2 text-[10px]",
+                    {status_pill}
+                    if let Some(pill) = test_pill {
+                        {render_test_pill(&pill)}
+                    }
+                }
             }
         }
-    }
-}
-
-fn render_schedule_body(detail: Option<Integration>) -> Element {
-    let Some(integration) = detail else {
+    };
+    let Some(integration) = integrations.read().details.get(&summary.id).cloned() else {
         return rsx! {
-            div { class: "text-[10px] text-gray-500 italic", "loading schedule…" }
+            div { class: "text-[10px] text-gray-500 italic", "loading {noun}…" }
         };
     };
-    let crate::models::IntegrationConfig::Schedule(ref cfg) = integration.config else {
-        return rsx! {};
+    let (primary, message) = match (summary.kind, &integration.config) {
+        (IntegrationKind::Schedule, IntegrationConfig::Schedule(cfg)) => {
+            (human_readable_schedule(&integration), &cfg.message)
+        }
+        (IntegrationKind::Watcher, IntegrationConfig::Watcher(cfg)) => {
+            (human_readable_watcher(&integration), &cfg.on_fire_message)
+        }
+        _ => return rsx! {},
     };
-
-    let primary = human_readable_schedule(&integration);
-    let message_preview = crate::helpers::format::truncate_text(&cfg.message, 60);
-
+    let preview = truncate_text(message, 60);
     rsx! {
         div {
             class: "text-[10px] text-gray-100",
             "{primary}"
         }
-        if !cfg.message.is_empty() {
-            div {
-                class: "mt-0.5 text-[10px] text-gray-500 truncate",
-                "\u{201C}{message_preview}\u{201D}"
-            }
-        }
-    }
-}
-
-fn render_watcher_body(detail: Option<Integration>) -> Element {
-    let Some(integration) = detail else {
-        return rsx! {
-            div { class: "text-[10px] text-gray-500 italic", "loading watcher…" }
-        };
-    };
-    let crate::models::IntegrationConfig::Watcher(ref cfg) = integration.config else {
-        return rsx! {};
-    };
-
-    let primary = human_readable_watcher(&integration);
-    let preview = crate::helpers::format::truncate_text(&cfg.on_fire_message, 60);
-
-    rsx! {
-        div {
-            class: "text-[10px] text-gray-100",
-            "{primary}"
-        }
-        if !cfg.on_fire_message.is_empty() {
+        if !message.is_empty() {
             div {
                 class: "mt-0.5 text-[10px] text-gray-500 truncate",
                 "\u{201C}{preview}\u{201D}"
@@ -615,7 +538,7 @@ fn render_test_pill(pill: &TestPill) -> Element {
             span { class: "text-good", "test ok ({status})" }
         },
         TestPill::Err(msg) => {
-            let truncated = crate::helpers::format::truncate_text(msg, 40).to_string();
+            let truncated = truncate_text(msg, 40);
             rsx! {
                 span { class: "text-hot", title: "{msg}", "test failed: {truncated}" }
             }
@@ -659,54 +582,38 @@ fn render_status_pill(summary: &IntegrationSummary) -> Element {
     }
 }
 
-struct ProvenanceLabel {
-    label: String,
-    color: Option<String>,
-}
-
-fn resolve_provenance(
+/// Creator label and optional user colour. Graph and users are read only
+/// when the label needs them, so rows don't re-render on unrelated events.
+fn provenance(
     summary: &IntegrationSummary,
     this_agent_id: &str,
-    users: &UsersState,
-    graph: &GraphState,
-) -> ProvenanceLabel {
+    users: Signal<UsersState>,
+    graph: Signal<GraphState>,
+) -> (String, Option<String>) {
     if let Some(user) = summary.created_by.as_ref() {
-        let known = users.users.values().find(|u| u.id == user.id);
-        let name = known
+        let name = users
+            .read()
+            .users
+            .get(&user.id)
             .map(|u| u.display_name.clone())
             .unwrap_or_else(|| user.display_name.clone());
-        let color = user_color(&user.id).to_string();
-        return ProvenanceLabel {
-            label: format!("by @{name}"),
-            color: Some(color),
-        };
+        return (
+            format!("by @{name}"),
+            Some(user_color(&user.id).to_string()),
+        );
     }
-
-    if let Some(agent_id) = summary.created_by_agent.as_ref() {
-        if agent_id == this_agent_id {
-            return ProvenanceLabel {
-                label: "by this agent".to_string(),
-                color: None,
-            };
-        }
-        if let Some(node) = graph.nodes.get(agent_id) {
-            let short = agent_id.chars().take(8).collect::<String>();
-            return ProvenanceLabel {
-                label: format!("by {} ({})", node.title, short),
-                color: None,
-            };
-        }
-        let short = agent_id.chars().take(8).collect::<String>();
-        return ProvenanceLabel {
-            label: format!("by agent {short}\u{2026}"),
-            color: None,
-        };
+    let Some(agent_id) = summary.created_by_agent.as_ref() else {
+        return ("shared".to_string(), None);
+    };
+    if agent_id == this_agent_id {
+        return ("by this agent".to_string(), None);
     }
-
-    ProvenanceLabel {
-        label: "shared".to_string(),
-        color: None,
-    }
+    let short = short_id(agent_id);
+    let label = match graph.read().nodes.get(agent_id) {
+        Some(node) => format!("by {} ({short})", node.title),
+        None => format!("by agent {short}\u{2026}"),
+    };
+    (label, None)
 }
 
 /// First 8 chars of an integration UUID, enough to match a runtime log line.
@@ -717,14 +624,11 @@ fn short_id(id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
-    fn short_id_takes_first_eight_chars() {
+    fn short_id_takes_up_to_eight_chars() {
         assert_eq!(short_id("d1d9ac76-572b-4042-ba8d-234a84c53767"), "d1d9ac76");
-    }
-
-    #[test]
-    fn short_id_handles_shorter_input() {
         assert_eq!(short_id("abc"), "abc");
         assert_eq!(short_id(""), "");
     }
@@ -744,5 +648,101 @@ mod tests {
         let html = dioxus_ssr::render(&dom);
         assert!(html.contains(">authorize<"), "{html}");
         assert!(html.contains("click Authorize"), "{html}");
+    }
+
+    #[test]
+    fn modal_opens_by_kind_and_webhooks_fall_back_to_the_http_form() {
+        let detail = |kind: &str| -> Integration {
+            serde_json::from_value(serde_json::json!({
+                "id": "i1", "agent_id": "a1", "kind": kind, "name": "n",
+                "scope": "self_only", "created_at": 0,
+                "config": { "kind": "webhook", "url": "" }
+            }))
+            .unwrap()
+        };
+        assert!(matches!(Modal::open(detail("http")), Modal::Http(Some(_))));
+        assert!(matches!(
+            Modal::open(detail("webhook")),
+            Modal::Http(Some(_))
+        ));
+        assert!(matches!(
+            Modal::open(detail("schedule")),
+            Modal::Schedule(_)
+        ));
+        assert!(matches!(Modal::open(detail("mcp")), Modal::Mcp(_)));
+        assert!(matches!(Modal::open(detail("watcher")), Modal::Watcher(_)));
+    }
+
+    #[test]
+    fn each_kind_lists_in_one_section_and_only_http_offers_add() {
+        let cases = [
+            (IntegrationKind::Http, "HTTP"),
+            (IntegrationKind::Mcp, "MCP"),
+            (IntegrationKind::Schedule, "Triggers"),
+            (IntegrationKind::Webhook, "Triggers"),
+            (IntegrationKind::Watcher, "Triggers"),
+        ];
+        for (kind, title) in cases {
+            let homes: Vec<_> = SECTIONS
+                .iter()
+                .filter(|section| section.1.contains(&kind))
+                .map(|section| section.0)
+                .collect();
+            assert_eq!(homes, [title], "{kind:?}");
+        }
+        let addable: Vec<_> = SECTIONS.iter().filter(|s| s.3).map(|s| s.0).collect();
+        assert_eq!(addable, ["HTTP"]);
+    }
+
+    #[test]
+    fn provenance_names_the_creating_user_or_agent() {
+        let mut dom = VirtualDom::new(|| rsx! {});
+        dom.rebuild_in_place();
+        dom.in_scope(ScopeId::ROOT, || {
+            let mut users = UsersState::default();
+            let alice = crate::models::User {
+                id: "u1".into(),
+                display_name: "Alice".into(),
+                ..Default::default()
+            };
+            users.users.insert("u1".into(), alice);
+            let mut graph = GraphState::default();
+            let known = "agent-known-1";
+            let node =
+                crate::models::AgentNode::new(known.into(), "Scout".into(), None, None, None);
+            graph.nodes.insert(known.into(), node);
+            let (users, graph) = (Signal::new(users), Signal::new(graph));
+            let cases = [
+                (
+                    json!({ "id": "u1", "display_name": "stale" }),
+                    json!(null),
+                    "by @Alice",
+                ),
+                (
+                    json!({ "id": "u9", "display_name": "Bob" }),
+                    json!(null),
+                    "by @Bob",
+                ),
+                (json!(null), json!("self-agent"), "by this agent"),
+                (json!(null), json!(known), "by Scout (agent-kn)"),
+                (
+                    json!(null),
+                    json!("agent-gone-2"),
+                    "by agent agent-go\u{2026}",
+                ),
+                (json!(null), json!(null), "shared"),
+            ];
+            for (user, agent, label) in cases {
+                let color = user["id"].as_str().map(|id| user_color(id).to_string());
+                let summary: IntegrationSummary = serde_json::from_value(json!({
+                    "id": "i1", "agent_id": "self-agent", "kind": "http", "name": "n",
+                    "scope": "self_only", "created_at": 0, "status": "",
+                    "created_by": user, "created_by_agent": agent
+                }))
+                .unwrap();
+                let got = provenance(&summary, "self-agent", users, graph);
+                assert_eq!(got, (label.to_string(), color), "{label}");
+            }
+        });
     }
 }

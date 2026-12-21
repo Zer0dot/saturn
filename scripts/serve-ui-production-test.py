@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Loopback-only deterministic transport for the REAL opt-in App (never a proxy).
 
-Serves an immutable client build without the gallery marker. REST/SSE fixtures are
+Serves an immutable client build. REST/SSE fixtures are
 explicit test data, NOT a claim that a live Saturn runtime was exercised. Unknown
 API calls fail closed. No real credentials, backend or production data is used.
 """

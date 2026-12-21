@@ -1,9 +1,13 @@
-use gloo_net::http::RequestBuilder;
-use serde::de::DeserializeOwned;
+use std::fmt::Display;
+use std::ops::RangeInclusive;
+
+use gloo_net::http::{Request, RequestBuilder, Response};
+use serde::{de::DeserializeOwned, Deserialize};
 use web_sys::RequestCredentials;
 
 mod agents;
 mod auth;
+#[cfg(feature = "ui-production")]
 mod backup;
 mod callbacks;
 #[cfg(feature = "ui-production")]
@@ -32,6 +36,7 @@ mod work;
 // Glob re-exports avoid the bin-crate unused_imports lint per-name re-exports trip.
 pub use agents::*;
 pub use auth::*;
+#[cfg(feature = "ui-production")]
 pub use backup::*;
 pub use callbacks::*;
 #[cfg(feature = "ui-production")]
@@ -60,95 +65,198 @@ pub use work::*;
 /// Displays as `{prefix}/api/v1`, so every request stays inside this canvas.
 pub const BASE_URL: saturn_app_client::canvas::ApiBase = saturn_app_client::canvas::ApiBase;
 
-// All API calls must go through these, not gloo_net::http::Request::* directly,
-// so the session cookie is sent (Saturn gates all non-/login endpoints on it).
-
-pub(super) fn get(url: &str) -> RequestBuilder {
-    gloo_net::http::Request::get(url).credentials(RequestCredentials::Include)
+fn url(path: impl Display) -> String {
+    format!("{BASE_URL}/{path}")
 }
 
-pub(super) fn post(url: &str) -> RequestBuilder {
-    gloo_net::http::Request::post(url).credentials(RequestCredentials::Include)
+fn get(path: impl Display) -> Call {
+    Call::new(Request::get(&url(path)))
 }
 
-pub(super) fn put(url: &str) -> RequestBuilder {
-    gloo_net::http::Request::put(url).credentials(RequestCredentials::Include)
+fn post(path: impl Display) -> Call {
+    Call::new(Request::post(&url(path)))
 }
 
-pub(super) fn delete(url: &str) -> RequestBuilder {
-    gloo_net::http::Request::delete(url).credentials(RequestCredentials::Include)
+fn put(path: impl Display) -> Call {
+    Call::new(Request::put(&url(path)))
 }
 
-// Shared JSON-call helpers: one prefixed error per failure layer (serialize,
-// send, non-2xx, parse); `verbose_error` includes the response body text.
-pub(super) async fn api_send(
+fn delete(path: impl Display) -> Call {
+    Call::new(Request::delete(&url(path)))
+}
+
+/// One REST request. `new` attaches the session cookie, which Saturn requires
+/// on every endpoint but `/login`; never send a bare `gloo_net` request.
+struct Call {
     req: RequestBuilder,
-    body: Option<&serde_json::Value>,
-    name: &str,
-    verbose_error: bool,
-) -> Result<gloo_net::http::Response, String> {
-    let resp = match body {
-        Some(b) => {
-            req.json(b)
-                .map_err(|e| format!("{name} serialize failed: {e}"))?
-                .send()
-                .await
-        }
-        None => req.send().await,
-    }
-    .map_err(|e| format!("{name} request failed: {e}"))?;
+    body: Option<serde_json::Value>,
+    accept: RangeInclusive<u16>,
+    verbose: bool,
+}
 
-    if !resp.ok() {
+impl Call {
+    fn new(req: RequestBuilder) -> Self {
+        Self {
+            req: req.credentials(RequestCredentials::Include),
+            body: None,
+            accept: 200..=299,
+            verbose: false,
+        }
+    }
+
+    fn body(self, body: serde_json::Value) -> Self {
+        Self {
+            body: Some(body),
+            ..self
+        }
+    }
+
+    /// Statuses that succeed; every other status is a rejection.
+    fn accept(self, accept: RangeInclusive<u16>) -> Self {
+        Self { accept, ..self }
+    }
+
+    /// Rejection text carries the response body, where the wire code lives.
+    fn verbose(self) -> Self {
+        Self {
+            verbose: true,
+            ..self
+        }
+    }
+
+    fn map(self, f: impl FnOnce(RequestBuilder) -> RequestBuilder) -> Self {
+        Self {
+            req: f(self.req),
+            ..self
+        }
+    }
+
+    async fn send(self, name: &str) -> Result<Response, ApiError> {
+        let sent = match self.body {
+            Some(body) => {
+                let req = self.req.json(&body).map_err(|e| {
+                    ApiError::new(Stage::Build, format!("{name} serialize failed: {e}"))
+                })?;
+                req.send().await
+            }
+            None => self.req.send().await,
+        };
+        let resp =
+            sent.map_err(|e| ApiError::new(Stage::Send, format!("{name} request failed: {e}")))?;
         let status = resp.status();
-        if verbose_error {
-            let text = resp.text().await.unwrap_or_default();
-            return Err(format!("{name} returned {status}: {text}"));
+        if self.accept.contains(&status) {
+            return Ok(resp);
         }
-        return Err(format!("{name} returned status {status}"));
+        let text = resp.text().await.unwrap_or_default();
+        Err(rejection(name, status, text, self.verbose))
     }
-    Ok(resp)
+
+    /// The response status; `None` when the request was never answered.
+    async fn status(self) -> Option<u16> {
+        let sent = self.accept(0..=u16::MAX).send("").await;
+        sent.ok().map(|resp| resp.status())
+    }
+
+    async fn json<T: DeserializeOwned, E: From<ApiError>>(self, name: &str) -> Result<T, E> {
+        let resp = self.send(name).await?;
+        resp.json()
+            .await
+            .map_err(|e| ApiError::new(Stage::Decode, format!("{name} parse failed: {e}")).into())
+    }
+
+    async fn unit<E: From<ApiError>>(self, name: &str) -> Result<(), E> {
+        self.send(name).await?;
+        Ok(())
+    }
+
+    async fn optional<T: DeserializeOwned>(self, name: &str) -> Result<Option<T>, String> {
+        let result = self.json::<T, ApiError>(name).await;
+        result.map(Some).or_else(|e| absent(name, e))
+    }
 }
 
-pub(super) async fn api_call<T: DeserializeOwned>(
-    req: RequestBuilder,
-    body: Option<&serde_json::Value>,
-    name: &str,
-    verbose_error: bool,
-) -> Result<T, String> {
-    let resp = api_send(req, body, name, verbose_error).await?;
-    resp.json::<T>()
-        .await
-        .map_err(|e| format!("{name} parse failed: {e}"))
+fn rejection(name: &str, status: u16, text: String, verbose: bool) -> ApiError {
+    let message = if verbose {
+        format!("{name} returned {status}: {text}")
+    } else {
+        format!("{name} returned status {status}")
+    };
+    ApiError {
+        stage: Stage::Status(status),
+        text,
+        message,
+    }
 }
 
-pub(super) async fn api_call_unit(
-    req: RequestBuilder,
-    body: Option<&serde_json::Value>,
-    name: &str,
-    verbose_error: bool,
-) -> Result<(), String> {
-    api_send(req, body, name, verbose_error).await.map(|_| ())
+/// A 404 (route absent on this runtime) reads as `None`.
+fn absent<T>(name: &str, e: ApiError) -> Result<Option<T>, String> {
+    match e.status() {
+        Some(404) => Ok(None),
+        Some(status) => Err(format!("{name} returned {status}")),
+        None => Err(e.into()),
+    }
 }
 
-/// GET where a 404 (route absent on this runtime) reads as `None`.
-pub(super) async fn api_get_optional<T: DeserializeOwned>(
-    url: &str,
-    name: &str,
-) -> Result<Option<T>, String> {
-    let resp = get(url)
-        .send()
-        .await
-        .map_err(|e| format!("{name} request failed: {e}"))?;
-    if resp.status() == 404 {
-        return Ok(None);
+/// A failed `Call`; `message` is the `{name} …` text callers match on.
+struct ApiError {
+    stage: Stage,
+    /// Body of a rejected response.
+    text: String,
+    message: String,
+}
+
+#[derive(Clone, Copy)]
+enum Stage {
+    Build,
+    Send,
+    Status(u16),
+    Decode,
+}
+
+impl ApiError {
+    fn new(stage: Stage, message: String) -> Self {
+        Self {
+            stage,
+            text: String::new(),
+            message,
+        }
     }
-    if !resp.ok() {
-        return Err(format!("{name} returned {}", resp.status()));
+
+    fn status(&self) -> Option<u16> {
+        match self.stage {
+            Stage::Status(status) => Some(status),
+            _ => None,
+        }
     }
-    resp.json::<T>()
-        .await
-        .map(Some)
-        .map_err(|e| format!("{name} parse failed: {e}"))
+
+    fn body(&self) -> Option<ErrorBody> {
+        serde_json::from_str(&self.text).ok()
+    }
+
+    fn code(&self) -> String {
+        wire_code(&self.text)
+    }
+}
+
+/// A rejection body's string `code`, read apart from its other fields; or "".
+fn wire_code(text: &str) -> String {
+    let body: serde_json::Value = serde_json::from_str(text).unwrap_or_default();
+    body["code"].as_str().unwrap_or_default().to_owned()
+}
+
+impl From<ApiError> for String {
+    fn from(e: ApiError) -> Self {
+        e.message
+    }
+}
+
+/// A rejection's JSON body; any field may be absent.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct ErrorBody {
+    error: String,
+    code: String,
+    name: Option<String>,
 }
 
 /// Errors for auth-flow endpoints (`/login`, `/logout`, `/me`, `/users`).
@@ -165,7 +273,17 @@ pub enum AuthError {
     Network(String),
 }
 
-impl std::fmt::Display for AuthError {
+impl From<ApiError> for AuthError {
+    fn from(e: ApiError) -> Self {
+        if e.status() == Some(401) {
+            AuthError::Unauthorized
+        } else {
+            AuthError::Network(e.into())
+        }
+    }
+}
+
+impl Display for AuthError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             AuthError::Unauthorized => write!(f, "not logged in"),
@@ -173,5 +291,97 @@ impl std::fmt::Display for AuthError {
             AuthError::NameExists(name) => write!(f, "a user named '{name}' already exists"),
             AuthError::Network(msg) => write!(f, "{msg}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejection_text_is_the_wire_contract_callers_match() {
+        let body = r#"{"error":"bad","code":"x"}"#;
+        for (verbose, expected) in [
+            (false, "save_authorization returned status 409"),
+            (
+                true,
+                r#"save_authorization returned 409: {"error":"bad","code":"x"}"#,
+            ),
+        ] {
+            let e = rejection("save_authorization", 409, body.into(), verbose);
+            assert_eq!(e.status(), Some(409));
+            assert_eq!(e.code(), "x");
+            assert_eq!(String::from(e), expected);
+        }
+        assert_eq!(
+            absent::<()>("n", rejection("n", 404, "".into(), true)),
+            Ok(None)
+        );
+        assert_eq!(
+            absent::<()>("n", rejection("n", 500, "".into(), true)),
+            Err("n returned 500".into())
+        );
+        let failed = ApiError::new(Stage::Send, "n request failed: down".into());
+        assert_eq!(failed.status(), None);
+        assert_eq!(
+            absent::<()>("n", failed),
+            Err("n request failed: down".into())
+        );
+    }
+
+    #[test]
+    fn only_a_401_ends_an_auth_call_as_unauthorized() {
+        for (e, expected) in [
+            (rejection("x", 401, "".into(), false), None),
+            (
+                rejection("x", 403, "".into(), false),
+                Some("x returned status 403"),
+            ),
+            (
+                rejection("x", 500, "".into(), false),
+                Some("x returned status 500"),
+            ),
+            (
+                ApiError::new(Stage::Send, "x request failed: e".into()),
+                Some("x request failed: e"),
+            ),
+            (
+                ApiError::new(Stage::Decode, "x parse failed: e".into()),
+                Some("x parse failed: e"),
+            ),
+        ] {
+            match (AuthError::from(e), expected) {
+                (AuthError::Unauthorized, None) => {}
+                (AuthError::Network(msg), Some(expected)) => assert_eq!(msg, expected),
+                (other, expected) => panic!("{other:?} for {expected:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn wire_code_reads_only_a_string_code() {
+        for (text, code) in [
+            (
+                r#"{"code":"canvas_limit","error":null,"name":7}"#,
+                "canvas_limit",
+            ),
+            (
+                r#"{"error":"x","code":"name_exists","name":"Ada"}"#,
+                "name_exists",
+            ),
+            (r#"{"code":5}"#, ""),
+            (r#"{"error":"x"}"#, ""),
+            ("Bad Gateway", ""),
+            ("", ""),
+        ] {
+            assert_eq!(wire_code(text), code, "{text}");
+        }
+        let e = rejection("x", 409, r#"{"error":"taken","name":"Ada"}"#.into(), false);
+        let body = e.body().unwrap();
+        assert_eq!((body.error.as_str(), body.code.as_str()), ("taken", ""));
+        assert_eq!(body.name.as_deref(), Some("Ada"));
+        assert!(rejection("x", 502, "Bad Gateway".into(), false)
+            .body()
+            .is_none());
     }
 }

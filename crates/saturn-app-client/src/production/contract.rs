@@ -1,4 +1,4 @@
-//! Binary-only adapter composition contract. No fixture or second transport owner.
+//! Slots and handlers each production adapter hands to the shell root.
 use dioxus::prelude::*;
 use saturn_app_client::surfaces::shell::{
     HeaderModel, NavigationModel, NeedsYouRow, ShellIntent, SidebarState, StartOperation,
@@ -6,7 +6,6 @@ use saturn_app_client::surfaces::shell::{
 };
 
 /// Conversation is the sole owner of selection/request targeting and first send.
-/// Slots use real adapter models/handlers; never the fixture controllers.
 pub(super) struct ConversationAdapter {
     pub create: CreateControls,
     pub files: Element,
@@ -21,7 +20,7 @@ pub(super) struct ConversationAdapter {
     pub request_composer_focus: EventHandler<String>,
 }
 
-/// Graph projection plus presentation-local state. No callback submission store.
+/// Graph projection plus presentation-local state.
 pub(super) struct NavigationAdapter {
     pub navigation: NavigationModel,
     pub header: Option<HeaderModel>,

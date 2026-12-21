@@ -1,8 +1,9 @@
-//! Production binary adapters within the EXISTING authenticated App/context tree.
-//! Main mounts this tree only after all adapters replace the scaffold.
+//! Production shell adapters over the existing authenticated App contexts.
 mod configuration;
 mod contract;
 mod conversation;
+#[cfg(target_arch = "wasm32")]
+mod listener;
 mod management;
 mod navigation;
 mod rail;
@@ -44,7 +45,6 @@ fn shell_requested(search: &str, desktop: bool) -> bool {
 
 #[component]
 pub(crate) fn ProductionRoot() -> Element {
-    // All hooks are unconditional; the existing App is the only context/bootstrap.
     let preferences = use_context::<Signal<crate::models::UiState>>();
     let keymap = use_context::<Signal<crate::models::Keymap>>();
     let font_scale = preferences.read().agent_panel_font_scale.clamp(0.5, 2.0);
@@ -96,8 +96,7 @@ pub(crate) fn ProductionRoot() -> Element {
     nav.navigation.recent_sent = rail::use_rail_data();
     let on_management_committed =
         use_callback(move |completion: management::ManagementCommitted| {
-            // The leaf has already rechecked its session. The sole selection owner
-            // still waits for canonical graph liveness rather than optimistic removal.
+            // Selection waits for canonical graph liveness, not optimistic removal.
             if user
                 .peek()
                 .user
@@ -121,13 +120,14 @@ pub(crate) fn ProductionRoot() -> Element {
     create_resolver.set(config.resolve_create);
     create_committed.set(config.on_create_committed);
     nav.navigation.can_manage_agents = user.read().user.is_some();
-    if let Some(header) = nav.header.as_mut() {
+    let menu_header = nav
+        .navigation
+        .agent_menu
+        .as_mut()
+        .map(|menu| &mut menu.header);
+    for header in nav.header.iter_mut().chain(menu_header) {
         header.capabilities.delete = header.capabilities.loadout;
         header.capabilities.avatar = header.capabilities.loadout;
-    }
-    if let Some(menu) = nav.navigation.agent_menu.as_mut() {
-        menu.header.capabilities.delete = menu.header.capabilities.loadout;
-        menu.header.capabilities.avatar = menu.header.capabilities.loadout;
     }
     let on_chat = chat.on_shell_intent;
     let on_nav = nav.on_shell_intent;
@@ -141,166 +141,157 @@ pub(crate) fn ProductionRoot() -> Element {
             request_composer_focus.call(id);
         }
     });
-    // Guarded selections reach dispatch only after the Loadout guard admits them,
-    // so the glass (Work map picks only) starts once the user has continued. A
-    // Work map pick the guard holds is remembered so its resume still glides;
-    // any newer request drops it.
+    // A Work map pick held by the Loadout guard resumes with the glass; any
+    // newer request drops it.
     let switch = use_agent_switch("production-shell", select);
     let mut held_work_map_pick = use_hook(|| CopyValue::new(None::<String>));
     let reduced_motion = config.reduced_motion;
     let create_navigation_guard = config.request_navigation;
-    let dispatch =
-        use_callback(move |(intent, user_selection): (ShellIntent, bool)| {
-            if let ShellIntent::AgentAction { agent_id, .. } = &intent {
-                if preferences.peek().selected_node.as_ref() != Some(agent_id) {
-                    on_chat.call(ShellIntent::SelectAgent(agent_id.clone()));
-                    on_nav.call(ShellIntent::SelectAgent(agent_id.clone()));
+    let dispatch = use_callback(move |(intent, user_selection): (ShellIntent, bool)| {
+        if let ShellIntent::AgentAction { agent_id, .. } = &intent {
+            if preferences.peek().selected_node.as_ref() != Some(agent_id) {
+                on_chat.call(ShellIntent::SelectAgent(agent_id.clone()));
+                on_nav.call(ShellIntent::SelectAgent(agent_id.clone()));
+            }
+        }
+        match intent {
+            ShellIntent::SelectAgent(id) => {
+                let current = preferences.peek().selected_node.clone();
+                if !switch.request(
+                    id.clone(),
+                    user_selection,
+                    current.as_deref(),
+                    reduced_motion,
+                ) {
+                    select.call((id, user_selection));
                 }
             }
-            match intent {
-                ShellIntent::SelectAgent(id) => {
-                    let current = preferences.peek().selected_node.clone();
-                    if !switch.request(
-                        id.clone(),
-                        user_selection,
-                        current.as_deref(),
-                        reduced_motion,
-                    ) {
-                        select.call((id, user_selection));
-                    }
+            ShellIntent::CreateAgentNamed(name) => {
+                let name = name.trim().to_owned();
+                let Some(owner) = user.peek().user.as_ref().map(|user| user.id.clone()) else {
+                    return;
+                };
+                if name.is_empty() || launcher_creation.peek().pending {
+                    return;
                 }
-                ShellIntent::CreateAgentNamed(name) => {
-                    let name = name.trim().to_owned();
-                    let Some(owner) = user.peek().user.as_ref().map(|user| user.id.clone()) else {
-                        return;
-                    };
-                    if name.is_empty() || launcher_creation.peek().pending {
+                let selected = preferences.peek().selected_node.clone();
+                let activation = launcher_snapshot.call(());
+                if !launcher_create_matches(&name, &activation) {
+                    return;
+                }
+                creation_serial += 1;
+                let serial = *creation_serial.peek();
+                launcher_creation.set(LauncherCreation {
+                    owner: owner.clone(),
+                    name: name.clone(),
+                    pending: true,
+                    ..Default::default()
+                });
+                let serial_current = move || {
+                    creation_serial
+                        .try_peek()
+                        .is_ok_and(|current| *current == serial)
+                };
+                let owner_current = {
+                    let owner = owner.clone();
+                    move || {
+                        user.try_peek().is_ok_and(|user| {
+                            user.user.as_ref().is_some_and(|user| user.id == owner)
+                        })
+                    }
+                };
+                spawn(async move {
+                    // Recheck immediately before the side effect, not just when
+                    // the event scheduled this task or after the response.
+                    if !owner_current()
+                        || !serial_current()
+                        || launcher_snapshot.call(()) != activation
+                        || preferences.peek().selected_node != selected
+                    {
+                        if serial_current() {
+                            launcher_creation.set(LauncherCreation::default());
+                        }
                         return;
                     }
-                    let selected = preferences.peek().selected_node.clone();
-                    let activation = launcher_snapshot.call(());
-                    if !launcher_create_matches(&name, &activation) {
-                        return;
-                    }
-                    creation_serial += 1;
-                    let serial = *creation_serial.peek();
-                    launcher_creation.set(LauncherCreation {
-                        owner: owner.clone(),
-                        name: name.clone(),
-                        pending: true,
-                        ..Default::default()
-                    });
-                    spawn(async move {
-                        // Recheck immediately before the side effect, not just when
-                        // the event scheduled this task or after the response.
-                        if !user.try_peek().is_ok_and(|user| {
-                            user.user.as_ref().is_some_and(|user| user.id == owner)
-                        }) || !creation_serial
-                            .try_peek()
-                            .is_ok_and(|current| *current == serial)
-                            || launcher_snapshot.call(()) != activation
-                            || preferences.peek().selected_node != selected
-                        {
-                            if creation_serial
-                                .try_peek()
-                                .is_ok_and(|current| *current == serial)
-                            {
-                                launcher_creation.set(LauncherCreation::default());
-                            }
-                            return;
-                        }
-                        let response = crate::net::api::create_agent(&name, None, None, None).await;
-                        if !user.try_peek().is_ok_and(|user| {
-                            user.user.as_ref().is_some_and(|user| user.id == owner)
-                        }) {
-                            return;
-                        }
-                        if !creation_serial
-                            .try_peek()
-                            .is_ok_and(|current| *current == serial)
-                        {
-                            return;
-                        }
-                        if !launcher_creation.try_peek().is_ok_and(|state| {
+                    let response = crate::net::api::create_agent(&name, None, None, None).await;
+                    if !owner_current()
+                        || !serial_current()
+                        || !launcher_creation.try_peek().is_ok_and(|state| {
                             state.owner == owner && state.name == name && state.pending
-                        }) {
-                            return;
-                        }
-                        match response {
-                            Ok(response) => {
-                                let id = response.id;
-                                let mut node = crate::models::AgentNode::new(
-                                    id.clone(),
-                                    response.title.unwrap_or(name),
-                                    None,
-                                    None,
-                                    None,
-                                );
-                                node.prompt_addendum = response.system_prompt;
-                                node.model = response.model;
-                                node.model_tier = response.model_tier;
-                                node.model_binding_edited = false;
-                                node.reasoning_effort = response.reasoning_effort;
-                                node.skill_scout_model = response.skill_scout_model;
-                                node.skill_scout_reasoning_effort =
-                                    response.skill_scout_reasoning_effort;
-                                node.config_loaded = true;
-                                graph.write().nodes.entry(id.clone()).or_insert(node);
-                                {
-                                    let mut state = launcher_creation.write();
-                                    state.pending = false;
-                                }
-                                if activation.1
-                                    && launcher_snapshot.call(()) == activation
-                                    && preferences.peek().selected_node == selected
-                                    && create_navigation_guard
-                                        .call(ShellIntent::SelectAgent(id.clone()))
-                                {
-                                    direct_create_revision += 1;
-                                    select.call((id, true));
-                                }
-                            }
-                            Err(error) => {
-                                let mut state = launcher_creation.write();
-                                state.pending = false;
-                                state.error = Some(format!("Could not create agent: {error}"));
+                        })
+                    {
+                        return;
+                    }
+                    match response {
+                        Ok(response) => {
+                            let id = response.id;
+                            let mut node = crate::models::AgentNode::new(
+                                id.clone(),
+                                response.title.unwrap_or(name),
+                                None,
+                                None,
+                                None,
+                            );
+                            node.prompt_addendum = response.system_prompt;
+                            node.model = response.model;
+                            node.model_tier = response.model_tier;
+                            node.model_binding_edited = false;
+                            node.reasoning_effort = response.reasoning_effort;
+                            node.skill_scout_model = response.skill_scout_model;
+                            node.skill_scout_reasoning_effort =
+                                response.skill_scout_reasoning_effort;
+                            node.config_loaded = true;
+                            graph.write().nodes.entry(id.clone()).or_insert(node);
+                            launcher_creation.write().pending = false;
+                            if activation.1
+                                && launcher_snapshot.call(()) == activation
+                                && preferences.peek().selected_node == selected
+                                && create_navigation_guard
+                                    .call(ShellIntent::SelectAgent(id.clone()))
+                            {
+                                direct_create_revision += 1;
+                                select.call((id, true));
                             }
                         }
-                    });
-                }
-                ShellIntent::CreateAgent => {
-                    // C/+ enters optional pre-create configuration; only chat's creator
-                    // later allocates an id. New chat itself remains frictionless.
-                    on_chat.call(ShellIntent::NewChat);
-                    on_config.call(ShellIntent::CreateAgent);
-                }
-                ShellIntent::ManageAgents | ShellIntent::Files => on_config.call(intent),
-                ShellIntent::AgentAction {
-                    agent_id,
-                    action: AgentAction::Avatar,
-                } => on_management.call(management::ManagementIntent::EditAvatar(agent_id)),
-                ShellIntent::AgentAction {
-                    agent_id,
-                    action: AgentAction::Delete,
-                } => on_management.call(management::ManagementIntent::Terminate(vec![agent_id])),
-                ShellIntent::NewChat
-                | ShellIntent::FilesGoToMessage { .. }
-                | ShellIntent::OpenRequest { .. }
-                | ShellIntent::AgentAction {
-                    action: AgentAction::Ask,
-                    ..
-                } => on_chat.call(intent),
-                ShellIntent::Settings
-                | ShellIntent::CloseLoadout
-                | ShellIntent::AgentAction {
-                    action: AgentAction::Loadout,
-                    ..
-                } => on_config.call(intent),
-                _ => on_nav.call(intent),
+                        Err(error) => {
+                            let mut state = launcher_creation.write();
+                            state.pending = false;
+                            state.error = Some(format!("Could not create agent: {error}"));
+                        }
+                    }
+                });
             }
-        });
-    // A resumed guard action was already admitted after explicit discard. Do not
-    // send it through the guard a second time or select behind the user's dialog.
+            ShellIntent::CreateAgent => {
+                // Opens pre-create configuration; only chat's creator allocates an id.
+                on_chat.call(ShellIntent::NewChat);
+                on_config.call(ShellIntent::CreateAgent);
+            }
+            ShellIntent::ManageAgents | ShellIntent::Files => on_config.call(intent),
+            ShellIntent::AgentAction {
+                agent_id,
+                action: AgentAction::Avatar,
+            } => on_management.call(management::ManagementIntent::EditAvatar(agent_id)),
+            ShellIntent::AgentAction {
+                agent_id,
+                action: AgentAction::Delete,
+            } => on_management.call(management::ManagementIntent::Terminate(vec![agent_id])),
+            ShellIntent::NewChat
+            | ShellIntent::FilesGoToMessage { .. }
+            | ShellIntent::OpenRequest { .. }
+            | ShellIntent::AgentAction {
+                action: AgentAction::Ask,
+                ..
+            } => on_chat.call(intent),
+            ShellIntent::Settings
+            | ShellIntent::CloseLoadout
+            | ShellIntent::AgentAction {
+                action: AgentAction::Loadout,
+                ..
+            } => on_config.call(intent),
+            _ => on_nav.call(intent),
+        }
+    });
+    // Resumes were admitted after an explicit discard; never re-guard them.
     resume_route.set(use_callback(move |intent: ShellIntent| {
         let held = held_work_map_pick.write().take();
         if resumes_held_pick(&intent, held.as_deref()) {
@@ -310,18 +301,6 @@ pub(crate) fn ProductionRoot() -> Element {
         }
     }));
     let request_navigation = config.request_navigation;
-    let route = use_callback(move |intent: ShellIntent| {
-        if let ShellIntent::CreateAgentNamed(name) = &intent {
-            if !launcher_create_matches(name, &launcher_snapshot.call(())) {
-                return;
-            }
-        }
-        held_work_map_pick.write().take();
-        if request_navigation.call(intent.clone()) {
-            dispatch.call((intent, true));
-        }
-    });
-    file_navigation.set(route);
     let request = use_callback(move |(intent, user_selection): (ShellIntent, bool)| {
         if let ShellIntent::CreateAgentNamed(name) = &intent {
             if !launcher_create_matches(name, &launcher_snapshot.call(())) {
@@ -338,6 +317,13 @@ pub(crate) fn ProductionRoot() -> Element {
             false
         }
     });
+    let route = use_callback(move |intent: ShellIntent| {
+        // Rail routes never hold a Work map pick.
+        if !request.call((intent, true)) {
+            held_work_map_pick.write().take();
+        }
+    });
+    file_navigation.set(route);
     navigation::routes::use_routes(request);
     let available = use_callback(move |id: String| {
         user.read().user.is_some()
@@ -386,9 +372,7 @@ pub(crate) fn ProductionRoot() -> Element {
     });
     let (work_map, workspace) = work::use_slots(dock, switch, navigate);
     let on_unhandled_escape = shortcuts::use_shortcuts(shortcuts::Routes {
-        chat: route,
-        navigation: route,
-        configuration: route,
+        route,
         selected: nav.navigation.selected_agent.clone(),
         menu_open: nav.header.as_ref().is_some_and(|h| h.menu_open),
         launcher_open: nav.navigation.launcher_open,
@@ -398,8 +382,7 @@ pub(crate) fn ProductionRoot() -> Element {
         UiTheme {
             div { "data-production-ui": "opt-in",
                 onwheel: saturn_app_client::scenes::column_wheel,
-                // Shared foundation owns tokens/controls; this host owns only
-                // the viewport bound required by percentage-height Shell.
+                // This host owns only the viewport bound percentage-height Shell needs.
                 style: "height:100dvh;min-height:0;width:100%;overflow:hidden;--cv-scale:{font_scale};--ui-chat-width:{chat_width}px",
                 "data-hotkey-hints": show_hints.to_string(),
                 ShellFrame {
@@ -422,8 +405,7 @@ pub(crate) fn ProductionRoot() -> Element {
     }
 }
 
-/// The selection a guard-held request should resume with the glass: Work map
-/// agent picks only.
+/// The selection a guard-held request resumes with the glass: Work map picks.
 fn held_pick(work_map: bool, intent: &ShellIntent) -> Option<String> {
     match intent {
         ShellIntent::SelectAgent(id) if work_map => Some(id.clone()),
@@ -481,7 +463,7 @@ mod tests {
     fn browser_requires_explicit_query_opt_in() {
         for value in [
             "",
-            "?ui-gallery=1",
+            "?other=1",
             "?ui-production=0",
             "?not-ui-production=1",
             "?ui-production=11",

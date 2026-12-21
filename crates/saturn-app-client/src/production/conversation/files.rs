@@ -29,12 +29,9 @@ pub(super) fn use_files(
     }
     let mut generation = use_signal(|| 0_u64);
     let expected_session = actions.flow.peek().session.clone();
+    let jump_session = expected_session.clone();
     let on_jump = use_callback(move |file: FileRef| {
-        if !actions.session_current(&expected_session) {
-            return;
-        }
-        if !actions.graph.peek().nodes.contains_key(&file.agent_id) {
-            toasts.write().push(ToastKind::Info, SOURCE_AGENT_GONE);
+        if !source_available(actions, &jump_session, toasts, &file) {
             return;
         }
         generation += 1;
@@ -101,7 +98,6 @@ pub(super) fn use_files(
             toasts.write().push(ToastKind::Info, SOURCE_MESSAGE_GONE);
         }
     });
-    let expected_session = actions.flow.peek().session.clone();
     Files {
         on_jump,
         content: rsx! {
@@ -114,11 +110,7 @@ pub(super) fn use_files(
                         on_jump: {
                             let expected_session = expected_session.clone();
                             move |file: FileRef| {
-                                if !actions.session_current(&expected_session) { return; }
-                                if !actions.graph.peek().nodes.contains_key(&file.agent_id) {
-                                    toasts.write().push(ToastKind::Info, SOURCE_AGENT_GONE);
-                                    return;
-                                }
+                                if !source_available(actions, &expected_session, toasts, &file) { return; }
                                 on_navigate.peek().call(saturn_app_client::surfaces::shell::ShellIntent::FilesGoToMessage {
                                     agent_id:file.agent_id, filename:file.filename,
                                     mime_type:file.mime_type, created_at:file.created_at,
@@ -130,6 +122,22 @@ pub(super) fn use_files(
             }
         },
     }
+}
+
+fn source_available(
+    actions: Actions,
+    session: &super::flow::Session,
+    mut toasts: Signal<ToastState>,
+    file: &FileRef,
+) -> bool {
+    if !actions.session_current(session) {
+        return false;
+    }
+    let present = actions.graph.peek().nodes.contains_key(&file.agent_id);
+    if !present {
+        toasts.write().push(ToastKind::Info, SOURCE_AGENT_GONE);
+    }
+    present
 }
 
 fn find_origin<'a>(rows: &'a [HistoryEntry], file: &FileRef) -> Option<&'a HistoryEntry> {
@@ -205,48 +213,30 @@ fn scroll_origin(agent: &str, entry: &str) {
 }
 
 #[cfg(test)]
-mod timestamp_tests {
-    use super::*;
-    #[test]
-    fn origin_timestamp_uses_full_precision_not_same_second_neighbor() {
-        let rows: Vec<HistoryEntry> = serde_json::from_value(serde_json::json!([
-            {"role":"Assistant","created_at":10.1,"seq":1,"content":"first"},
-            {"role":"Assistant","created_at":10.2,"seq":2,"content":[{"Text":"[File: unknown.txt (text/plain)]"}]}
-        ]))
-        .unwrap();
-        let file = FileRef {
-            filename: "unknown.txt".into(),
-            mime_type: "text/plain".into(),
-            agent_id: "agent".into(),
-            created_at: 10.2,
-        };
-        assert_eq!(find_origin(&rows, &file).unwrap().seq, Some(2));
-        assert!(find_origin(
-            &rows,
-            &FileRef {
-                created_at: 10.3,
-                ..file
-            }
-        )
-        .is_none());
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn same_second_file_origins_match_the_file_not_the_first_timestamp() {
+    fn origin_matches_full_precision_timestamp_and_filename() {
         let rows: Vec<HistoryEntry> = serde_json::from_value(serde_json::json!([
-            {"role":"Assistant","content":[{"Text":"[File: other.png (image/png)]"}],"created_at":1,"seq":1},
-            {"role":"Assistant","content":[{"Text":"[File: wanted.png (image/png)]"}],"created_at":1,"seq":2}
-        ])).unwrap();
-        let file = FileRef {
-            filename: "wanted.png".into(),
-            mime_type: "image/png".into(),
-            agent_id: "agent".into(),
-            created_at: 1.0,
-        };
-        assert_eq!(find_origin(&rows, &file).unwrap().seq, Some(2));
+            {"role":"Assistant","created_at":10.1,"seq":1,"content":"first"},
+            {"role":"Assistant","created_at":10.2,"seq":2,"content":[{"Text":"[File: unknown.txt (text/plain)]"}]},
+            {"role":"Assistant","content":[{"Text":"[File: other.png (image/png)]"}],"created_at":1,"seq":3},
+            {"role":"Assistant","content":[{"Text":"[File: wanted.png (image/png)]"}],"created_at":1,"seq":4}
+        ]))
+        .unwrap();
+        for (filename, mime_type, created_at, seq) in [
+            ("unknown.txt", "text/plain", 10.2, Some(2)),
+            ("unknown.txt", "text/plain", 10.3, None),
+            ("wanted.png", "image/png", 1.0, Some(4)),
+        ] {
+            let file = FileRef {
+                filename: filename.into(),
+                mime_type: mime_type.into(),
+                agent_id: "agent".into(),
+                created_at,
+            };
+            let origin = find_origin(&rows, &file).and_then(|row| row.seq);
+            assert_eq!(origin, seq, "{filename} at {created_at}");
+        }
     }
 }

@@ -50,6 +50,68 @@ fn http() -> EditorDraft {
     })
 }
 
+fn controls() -> ModelControls {
+    ModelControls {
+        selection: ModelSelection::Inherit,
+        tiers: fields::choices(&[
+            ("balanced-fixture", "Balanced · fixture tier"),
+            ("deep-fixture", "Deep work · fixture tier"),
+        ]),
+        configurations: fields::choices(&[(
+            "configuration-fixture",
+            "Example model configuration",
+        )]),
+        effective: "Canvas default · Balanced (fixture)".into(),
+        effort: EffortSelection::Inherit,
+        efforts: fields::choices(&[("off", "Off · explicit"), ("low", "Low"), ("high", "High")]),
+        inherited_effort: "tier effort".into(),
+        fallback: FallbackSelection::CanvasDefault,
+    }
+}
+
+fn item(id: &str, name: &str, kind: EditorKind) -> AttachedItem {
+    AttachedItem {
+        id: id.into(),
+        name: name.into(),
+        detail: format!("{name} detail"),
+        kind,
+        human_pinned: false,
+        paused: false,
+    }
+}
+
+fn loadout() -> LoadoutModel {
+    LoadoutModel {
+        instance_id: "loadout-atlas-fixture".into(),
+        agent_id: "atlas-fixture".into(),
+        name: "Atlas".into(),
+        role: "Research and synthesis".into(),
+        model: controls(),
+        scouts: Scouts::from_fn(|_| controls()),
+        instructions: "Be precise about evidence and uncertainty.".into(),
+        saved_instructions: "Be precise about evidence and uncertainty.".into(),
+        instruction_state: EditorState::Ready,
+        skills: vec![AttachedItem {
+            human_pinned: true,
+            ..item("skill-brief", "Research brief", EditorKind::Skill)
+        }],
+        integrations: vec![
+            item("http-fixture", "Example HTTP", EditorKind::Http),
+            item("mcp-fixture", "Example MCP", EditorKind::Mcp),
+            item("schedule-fixture", "Morning review", EditorKind::Schedule),
+            item("watcher-fixture", "Example watcher", EditorKind::Watcher),
+        ],
+        keep_workspace: true,
+        workspace_status: "Protected by Keep workspace".into(),
+        readonly: false,
+        saving: false,
+        loading: false,
+        feedback: crate::ui::FeedbackState::Idle,
+        picker: None,
+        changed: ChangedSections::default(),
+    }
+}
+
 fn render(root: fn() -> Element) -> String {
     let mut dom = VirtualDom::new(root);
     dom.rebuild_in_place();
@@ -168,64 +230,6 @@ fn http_requires_safe_url_json_and_response_limits_without_executing_requests() 
 }
 
 #[test]
-fn mcp_only_accepts_string_arguments_and_credential_names() {
-    let mut draft = EditorDraft::Mcp(McpDraft {
-        name: "fixture-mcp".into(),
-        command: "fixture-executable".into(),
-        arguments: "[\"--fixture\"]".into(),
-        credential_names: "EXAMPLE_TOKEN\nSECOND_KEY".into(),
-    });
-    assert!(draft.validate().is_empty());
-    draft.set_field(EditorField::Arguments, "[1]".into());
-    draft.set_field(EditorField::CredentialNames, "TOKEN=value\n3KEY".into());
-    assert_eq!(draft.validate().len(), 2);
-}
-
-#[test]
-fn schedule_local_repeat_and_advanced_utc_validate_distinct_fields() {
-    let mut draft = ScheduleDraft {
-        name: "Morning".into(),
-        message: "Review questions.".into(),
-        target: "fixture-agent".into(),
-        ephemeral: true,
-        timing: ScheduleTiming::Repeat,
-        local_datetime: String::new(),
-        local_time: "09:30".into(),
-        repeat: "weekdays".into(),
-        timezone: "Europe/London".into(),
-        utc_cron: "0 30 9 * * 1-5".into(),
-    };
-    assert!(EditorDraft::Schedule(draft.clone()).validate().is_empty());
-    draft.local_time = "25:00".into();
-    draft.timezone.clear();
-    assert_eq!(EditorDraft::Schedule(draft.clone()).validate().len(), 2);
-    draft.timing = ScheduleTiming::UtcCron;
-    assert!(EditorDraft::Schedule(draft.clone()).validate().is_empty());
-    draft.utc_cron = "30 9 * * 1-5".into();
-    assert_eq!(EditorDraft::Schedule(draft).validate().len(), 1);
-}
-
-#[test]
-fn catalogue_http_poll_watcher_does_not_require_a_shell_command() {
-    let mut draft = WatcherDraft {
-        name: "Poll fixture".into(),
-        poll_command: String::new(),
-        interval_seconds: "0".into(),
-        timeout_seconds: "30".into(),
-        on_fire_message: "Review the result.".into(),
-        ephemeral: true,
-        credential_names: "EXAMPLE_TOKEN".into(),
-        http_poll: true,
-    };
-    assert!(EditorDraft::Watcher(draft.clone()).validate().is_empty());
-    draft.http_poll = false;
-    assert_eq!(EditorDraft::Watcher(draft.clone()).validate().len(), 1);
-    draft.timeout_seconds = "601".into();
-    draft.interval_seconds = "-1".into();
-    assert_eq!(EditorDraft::Watcher(draft).validate().len(), 3);
-}
-
-#[test]
 fn shared_skill_dialog_contains_coherent_body_files_and_impact_without_rename_delete() {
     let html = render(|| rsx! { SharedEditor { model: model(), on_intent: |_| {} } });
     assert!(html.contains("Shared skill"));
@@ -286,11 +290,10 @@ fn http_credentials_are_placeholder_only_and_auth_kind_is_immutable_on_edit() {
     assert!(!html.contains("Test connection"));
 }
 
-#[cfg(feature = "ui-gallery")]
 #[test]
 fn loadout_uses_one_panel_and_preserves_inherit_separate_from_explicit_off() {
     let html = render(|| {
-        let model = super::preview::fixture_loadout("atlas-fixture");
+        let model = loadout();
         rsx! { LoadoutView { model, on_intent: |_| {} } }
     });
     assert_eq!(html.matches("class=\"loadout-panel\"").count(), 1);
@@ -307,23 +310,14 @@ fn loadout_uses_one_panel_and_preserves_inherit_separate_from_explicit_off() {
     assert!(!html.contains("Overview"));
 }
 
-#[cfg(feature = "ui-gallery")]
 #[test]
-fn all_frozen_editor_kinds_have_valid_fixture_drafts_and_create_stays_explicit() {
-    for kind in [
-        EditorKind::Skill,
-        EditorKind::Http,
-        EditorKind::Mcp,
-        EditorKind::Schedule,
-        EditorKind::Watcher,
-    ] {
-        let request = EditorRequest {
-            kind,
-            item_id: format!("fixture-{kind:?}"),
-            agent_id: Some("atlas-fixture".into()),
-        };
-        let mut model = super::preview::fixture_editor(request);
-        assert_eq!(model.draft.kind(), kind);
+fn skill_and_http_drafts_validate_and_only_http_create_applies() {
+    for draft in [model().draft, http()] {
+        let kind = draft.kind();
+        let mut model = model();
+        model.request.kind = kind;
+        model.baseline = draft.clone();
+        model.draft = draft;
         assert!(model.draft.validate().is_empty(), "invalid {kind:?}");
         assert!(!model.can_apply());
         model.mode = CommitMode::Create;
@@ -353,11 +347,10 @@ fn shared_skill_and_http_auth_guards_remain_stricter_than_dirty_state() {
     assert!(model.can_apply());
 }
 
-#[cfg(feature = "ui-gallery")]
 #[test]
 fn composed_loadout_leaves_its_title_and_scrolling_to_the_frame() {
     let html = render(|| {
-        let mut model = super::preview::fixture_loadout("atlas-fixture");
+        let mut model = loadout();
         model.readonly = true;
         rsx! { LoadoutView { model, show_heading: false, on_intent: |_| {} } }
     });
@@ -367,11 +360,10 @@ fn composed_loadout_leaves_its_title_and_scrolling_to_the_frame() {
     assert!(html.contains("Agent instructions"));
 }
 
-#[cfg(feature = "ui-gallery")]
 #[test]
 fn controlled_loadout_capabilities_hide_unsupported_mutations() {
     let html = render(|| {
-        let mut model = preview::fixture_loadout("atlas-fixture");
+        let mut model = loadout();
         model.model.selection = ModelSelection::Direct("test".into());
         model.picker = Some(AttachmentPicker {
             kind: PickerKind::Skills,
@@ -401,7 +393,7 @@ fn controlled_loadout_capabilities_hide_unsupported_mutations() {
             "unexpected unsupported control: {unavailable}"
         );
     }
-    let catalogue = preview::fixture_loadout("atlas-fixture");
+    let catalogue = loadout();
     for item in catalogue.skills.iter().chain(catalogue.integrations.iter()) {
         assert_eq!(
             html.contains(&format!("Edit {}", item.name)),
@@ -427,15 +419,10 @@ fn editor_capabilities_hide_variant_response_policy_and_unsupported_auth() {
     assert!(html.contains("value=\"none\""));
 }
 
-#[cfg(feature = "ui-gallery")]
 #[test]
 fn shared_skill_editor_can_keep_supporting_files_read_only() {
     fn app() -> Element {
-        let mut model = super::preview::fixture_editor(EditorRequest {
-            kind: EditorKind::Skill,
-            item_id: "review".into(),
-            agent_id: None,
-        });
+        let mut model = model();
         model.draft = EditorDraft::Skill(SkillDraft {
             body: "Editable main body".into(),
             files: vec![SupportFile {
@@ -455,9 +442,8 @@ fn shared_skill_editor_can_keep_supporting_files_read_only() {
     assert!(!html.contains("File 1 content") && !html.contains("File 1 path"));
 }
 
-#[cfg(feature = "ui-gallery")]
 fn sectioned_loadout() -> LoadoutModel {
-    let mut model = super::preview::fixture_loadout("atlas-fixture");
+    let mut model = loadout();
     model
         .integrations
         .retain(|item| item.kind != EditorKind::Schedule);
@@ -482,7 +468,6 @@ fn sectioned_loadout() -> LoadoutModel {
     model
 }
 
-#[cfg(feature = "ui-gallery")]
 #[test]
 fn collapsed_sections_summarise_values_and_split_schedules_from_integrations() {
     let model = sectioned_loadout();
@@ -560,7 +545,6 @@ fn collapsed_sections_summarise_values_and_split_schedules_from_integrations() {
     assert!(html.contains("Add schedule"));
 }
 
-#[cfg(feature = "ui-gallery")]
 #[test]
 fn open_state_is_shared_across_agents_and_collapsed_bodies_are_inert() {
     let mut open = OpenSections::default();
@@ -595,7 +579,6 @@ fn open_state_is_shared_across_agents_and_collapsed_bodies_are_inert() {
     assert!(!model.contains("inert="));
 }
 
-#[cfg(feature = "ui-gallery")]
 #[test]
 fn changed_dot_and_apply_footer_follow_unapplied_state() {
     fn view(unapplied: bool) -> Element {

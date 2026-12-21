@@ -1,36 +1,24 @@
-//! Bottom-left camera readout — zoom factor, world-space viewport center, fit
-//! hint. Read-only glass strip. Mono-caps, mute on glass with cream values.
+//! Bottom-left read-only readout: zoom, world-space viewport center, fit key.
 
 use dioxus::prelude::*;
 
+use crate::components::canvas::canvas_size;
 use crate::models::{CameraState, UiState};
 
 #[component]
 pub fn CameraHud() -> Element {
     let ui = use_context::<Signal<UiState>>();
     let camera = use_context::<Signal<CameraState>>();
-    // Hidden unless the user opts in from Settings.
     if !ui.read().show_xyzoom {
         return rsx! {};
     }
     let cam = camera.read().camera.clone();
-
-    // Viewport-center world coords, not top-left; 1000×700 is pre-paint fallback.
-    let (canvas_w, canvas_h) = web_sys::window()
-        .and_then(|w| w.document())
-        .and_then(|d| d.get_element_by_id("canvas"))
-        .map(|el| {
-            let rect = el.get_bounding_client_rect();
-            (rect.width(), rect.height())
-        })
-        .unwrap_or((1000.0, 700.0));
-    let center_wx = (canvas_w / 2.0 - cam.x) / cam.zoom;
-    let center_wy = (canvas_h / 2.0 - cam.y) / cam.zoom;
+    let (canvas_w, canvas_h) = canvas_size();
+    let (center_wx, center_wy) = cam.screen_to_world(canvas_w / 2.0, canvas_h / 2.0);
 
     rsx! {
         div {
-            // pointer-events:none — read-only, doesn't block canvas panning.
-            // hidden md:flex — hides below ~768px to avoid the Thumbnail overlap.
+            // Hidden below md so it never overlaps the minimap.
             class: "absolute pointer-events-none hidden md:flex items-center gap-3 px-3 py-1.5",
             style: "bottom: 16px; left: 16px; height: 24px; \
                     background-color: rgba(20,26,36,0.72); backdrop-filter: blur(8px); \

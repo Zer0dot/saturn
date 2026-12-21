@@ -5,9 +5,10 @@ use saturn_app_client::surfaces::conversation::ScenePublication;
 use serde_json::Value;
 
 use super::{
-    comm_batch_header, comm_label, get_text, is_comm_tool, iter_parts, DisplayItem, ToolBatchItem,
+    comm_batch_header, comm_label, get_text, is_comm_tool, iter_parts, DisplayItem, Titles,
+    ToolBatchItem,
 };
-use crate::models::{GraphState, HistoryEntry};
+use crate::models::HistoryEntry;
 
 fn call_id(part: &Value) -> Option<&str> {
     part.get("call_id")?.as_str().filter(|id| !id.is_empty())
@@ -64,7 +65,7 @@ pub(super) fn append_tools(
     row: &HistoryEntry,
     next: Option<&HistoryEntry>,
     index: usize,
-    graph: &GraphState,
+    titles: &Titles,
 ) {
     let assistant = row.role == "Assistant";
     let result = if assistant { next } else { Some(row) };
@@ -89,14 +90,14 @@ pub(super) fn append_tools(
             if name == "publish_scene" {
                 // Do not put the scene source into expandable call details.
                 if let Some((row, response)) = result.zip(response) {
-                    append_result(items, row, response, &id, name, graph);
+                    append_result(items, row, response, &id, name, titles);
                 }
                 continue;
             }
             let content = wrap_single_part("ToolCall", call);
             items.push(DisplayItem::ToolUse {
                 key: format!("tool-{id}-{ts}"),
-                comm: comm_label(&name, Some(&content), graph),
+                comm: comm_label(&name, Some(&content), titles),
                 tool_name: name,
                 call_entry: Some(with_content(row, content)),
                 result_entry: result.zip(response).map(|(r, part)| {
@@ -126,7 +127,7 @@ pub(super) fn append_tools(
         let name = tool_name_from_fields(part, RESPONSE_NAME_FIELDS)
             .filter(|n| *n != id)
             .unwrap_or_else(|| "tool".into());
-        append_result(items, result, part, &id, name, graph);
+        append_result(items, result, part, &id, name, titles);
     }
     append_integration_embeds(items, result);
 }
@@ -137,7 +138,7 @@ fn append_result(
     part: &Value,
     id: &str,
     name: String,
-    graph: &GraphState,
+    titles: &Titles,
 ) {
     let ts = result.created_at as i64;
     if name == "publish_scene" {
@@ -152,7 +153,7 @@ fn append_result(
     }
     items.push(DisplayItem::ToolUse {
         key: format!("tool-{id}-{ts}"),
-        comm: comm_label(&name, None, graph),
+        comm: comm_label(&name, None, titles),
         tool_name: name,
         call_entry: None,
         result_entry: Some(Box::new(with_content(
@@ -180,11 +181,7 @@ fn extract_text_parts(content: &Value) -> Option<Value> {
     let has_content = parts
         .iter()
         .any(|item| get_text(item).is_some_and(|s| !s.trim().is_empty()) || is_reasoning(item));
-    if has_content {
-        Some(Value::Array(parts))
-    } else {
-        None
-    }
+    has_content.then_some(Value::Array(parts))
 }
 
 /// Name fields probed on tool-call parts, in priority order.
@@ -254,16 +251,14 @@ pub(super) fn coalesce_tool_runs(items: Vec<DisplayItem>) -> Vec<DisplayItem> {
             out.push(first);
             continue;
         };
-        let same = |item: &DisplayItem| matches!(item, DisplayItem::ToolUse { tool_name: other, .. } if other == tool_name);
-        let Some(second) = rows.next_if(same) else {
+        let same = |name: &str, item: &DisplayItem| matches!(item, DisplayItem::ToolUse { tool_name, .. } if tool_name == name);
+        if !rows.peek().is_some_and(|next| same(tool_name, next)) {
             out.push(first);
             continue;
-        };
+        }
         let tool_name = tool_name.clone();
-        let mut batch = vec![batch_item(first), batch_item(second)];
-        while let Some(next) = rows.next_if(|item| {
-            matches!(item, DisplayItem::ToolUse { tool_name: other, .. } if *other == tool_name)
-        }) {
+        let mut batch = vec![batch_item(first)];
+        while let Some(next) = rows.next_if(|next| same(&tool_name, next)) {
             batch.push(batch_item(next));
         }
         out.push(DisplayItem::ToolUseBatch {

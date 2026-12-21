@@ -120,7 +120,8 @@ fn rename_error(error: RenameCanvasError) -> &'static str {
     }
 }
 
-fn submitted(draft: &str) -> Option<String> {
+/// A canvas name as submitted: trimmed, 1–64 characters.
+pub(super) fn canvas_name(draft: &str) -> Option<String> {
     let name = draft.trim();
     (1..=MAX_NAME_CHARS)
         .contains(&name.chars().count())
@@ -211,6 +212,13 @@ fn navigate(href: &str) {
 
 pub(super) fn use_canvases(collapsed: bool) -> CanvasSwitcher {
     let user = use_context::<Signal<CurrentUserState>>();
+    let peek_user_id = move || user.peek().user.as_ref().map(|user| user.id.clone());
+    let is_signed_in_as = move |owner: &str| {
+        user.peek()
+            .user
+            .as_ref()
+            .is_some_and(|user| user.id == owner)
+    };
     let mut renamed = use_signal(|| None::<RenamedCanvas>);
     let mut saving_name = use_signal(|| false);
     let mut deletion = use_signal(|| None::<Deletion>);
@@ -236,16 +244,31 @@ pub(super) fn use_canvases(collapsed: bool) -> CanvasSwitcher {
     });
     let mut menu = use_signal(|| Menu::Closed);
     let mut tickets = use_signal(|| 0_u64);
-    let search = use_hook(current_search);
-    let create_search = search.clone();
-    let create = use_callback(move |name: String| {
+    let mut begin_pending = move |name: String| {
         let ticket = *tickets.peek() + 1;
         tickets.set(ticket);
-        menu.set(Menu::Pending {
-            name: name.clone(),
-            ticket,
-        });
-        let search = create_search.clone();
+        menu.set(Menu::Pending { name, ticket });
+        ticket
+    };
+    let search = use_hook(current_search);
+    let ready_search = search.clone();
+    // Navigates to a started canvas unless the menu moved on; else relists.
+    let settle_pending = use_callback(
+        move |(ticket, ready_path, failure): (u64, Option<String>, Failure)| {
+            if let Some(path) = ready_path.filter(|_| menu.peek().pending(ticket)) {
+                navigate(&home_href(&path, &ready_search));
+                return;
+            }
+            listed.restart();
+            if menu.peek().pending(ticket) {
+                menu.set(Menu::Open {
+                    failure: Some(failure),
+                });
+            }
+        },
+    );
+    let create = use_callback(move |name: String| {
+        let ticket = begin_pending(name.clone());
         spawn(async move {
             let canvas = match api::create_canvas(&name).await {
                 Ok(canvas) => canvas,
@@ -260,75 +283,41 @@ pub(super) fn use_canvases(collapsed: bool) -> CanvasSwitcher {
                 }
             };
             let ready = api::wait_until_ready(&canvas.path).await;
-            if ready && menu.peek().pending(ticket) {
-                navigate(&home_href(&canvas.path, &search));
-                return;
-            }
-            listed.restart();
-            if menu.peek().pending(ticket) {
-                menu.set(Menu::Open {
-                    failure: Some(Failure::Start),
-                });
-            }
+            settle_pending.call((ticket, ready.then_some(canvas.path), Failure::Start));
         });
     });
 
-    let import_search = search.clone();
     let import_created = use_callback(move |canvas: Canvas| {
         let Some(owner) = importing.peek().clone() else {
             return;
         };
-        if user
-            .peek()
-            .user
-            .as_ref()
-            .is_none_or(|user| user.id != owner)
-        {
+        if !is_signed_in_as(&owner) {
             return;
         }
         importing.set(None);
-        let ticket = *tickets.peek() + 1;
-        tickets.set(ticket);
-        menu.set(Menu::Pending {
-            name: canvas.name.clone(),
-            ticket,
-        });
+        let ticket = begin_pending(canvas.name.clone());
         focus_switch();
-        let search = import_search.clone();
         spawn(async move {
             let ready = api::wait_until_ready(&canvas.path).await;
-            if user
-                .peek()
-                .user
-                .as_ref()
-                .is_none_or(|user| user.id != owner)
-            {
+            if !is_signed_in_as(&owner) {
                 if menu.peek().pending(ticket) {
                     menu.set(Menu::Closed);
                 }
                 return;
             }
-            if ready && menu.peek().pending(ticket) {
-                navigate(&home_href(&canvas.path, &search));
-                return;
-            }
-            listed.restart();
-            if menu.peek().pending(ticket) {
-                menu.set(Menu::Open {
-                    failure: Some(Failure::ImportStarting),
-                });
-            }
+            let ready_path = ready.then_some(canvas.path);
+            settle_pending.call((ticket, ready_path, Failure::ImportStarting));
         });
     });
 
     let rename = use_callback(move |(target, draft): (Canvas, String)| {
-        let Some(name) = submitted(&draft).filter(|name| *name != target.name) else {
+        let Some(name) = canvas_name(&draft).filter(|name| *name != target.name) else {
             return;
         };
         if *saving_name.peek() {
             return;
         }
-        let Some(user_id) = user.peek().user.as_ref().map(|user| user.id.clone()) else {
+        let Some(user_id) = peek_user_id() else {
             return;
         };
         saving_name.set(true);
@@ -343,12 +332,7 @@ pub(super) fn use_canvases(collapsed: bool) -> CanvasSwitcher {
                     .ok_or(RenameCanvasError::Failed)
             });
             saving_name.set(false);
-            if user
-                .peek()
-                .user
-                .as_ref()
-                .is_none_or(|user| user.id != user_id)
-            {
+            if !is_signed_in_as(&user_id) {
                 return;
             }
             let editor_open = matches!(*menu.peek(), Menu::Renaming { .. });
@@ -392,13 +376,12 @@ pub(super) fn use_canvases(collapsed: bool) -> CanvasSwitcher {
     let delete_rows = canvases.clone();
     let delete_search = search.clone();
     let remove = use_callback(move |_: ()| {
-        let user_id = user.peek().user.as_ref().map(|user| user.id.clone());
         let owner = {
             let mut state = deletion.write();
             let Some(state) = state.as_mut() else {
                 return;
             };
-            if !state.begin(user_id.as_deref(), &delete_rows) {
+            if !state.begin(peek_user_id().as_deref(), &delete_rows) {
                 return;
             }
             state.user_id.clone()
@@ -406,12 +389,7 @@ pub(super) fn use_canvases(collapsed: bool) -> CanvasSwitcher {
         let search = delete_search.clone();
         spawn(async move {
             let result = api::delete_canvas().await;
-            if user
-                .peek()
-                .user
-                .as_ref()
-                .is_none_or(|user| user.id != owner)
-            {
+            if !is_signed_in_as(&owner) {
                 return;
             }
             match result {
@@ -508,7 +486,7 @@ pub(super) fn use_canvases(collapsed: bool) -> CanvasSwitcher {
                                     Menu::Naming { draft, .. } => draft.clone(),
                                     _ => return,
                                 };
-                                if let Some(name) = submitted(&draft) {
+                                if let Some(name) = canvas_name(&draft) {
                                     create.call(name);
                                 }
                             },
@@ -527,7 +505,7 @@ pub(super) fn use_canvases(collapsed: bool) -> CanvasSwitcher {
                     },
                     Menu::Renaming { draft, error } if can_rename => {
                         let target = target.expect("current canvas can rename");
-                        let save_disabled = saving || submitted(&draft).is_none_or(|name| name == target.name);
+                        let save_disabled = saving || canvas_name(&draft).is_none_or(|name| name == target.name);
                         let submit_target = target;
                         rsx! {
                             form { aria_label: "Rename canvas", aria_busy: saving.to_string(),
@@ -592,7 +570,7 @@ pub(super) fn use_canvases(collapsed: bool) -> CanvasSwitcher {
                         if let Some(target) = delete_target {
                             button { class: "ui-shell-menu-action", r#type: "button", disabled: saving,
                                 onclick: move |_| {
-                                    if let Some(user_id) = user.peek().user.as_ref().map(|user| user.id.clone()) {
+                                    if let Some(user_id) = peek_user_id() {
                                         deletion.set(Some(Deletion { target: target.clone(), user_id, pending: false, error: None }));
                                     }
                                 },
@@ -603,7 +581,7 @@ pub(super) fn use_canvases(collapsed: bool) -> CanvasSwitcher {
                         if import_allowed {
                             button { class: "ui-shell-menu-action", r#type: "button",
                                 onclick: move |_| {
-                                    if let Some(owner) = user.peek().user.as_ref().map(|user| user.id.clone()) {
+                                    if let Some(owner) = peek_user_id() {
                                         menu.set(Menu::Closed);
                                         focus_switch();
                                         importing.set(Some(owner));
@@ -713,9 +691,7 @@ mod tests {
 
     #[test]
     fn the_switcher_names_any_listed_current_canvas_and_nothing_else() {
-        // No registry (or no answer): nothing.
         assert_eq!(current(&[]), None);
-        // One canvas: its name, and a menu of just that canvas, current.
         let single = listed(&[("Default", "")]);
         assert_eq!(current(&single).map(|c| c.name.as_str()), Some("Default"));
         assert_eq!(
@@ -770,13 +746,15 @@ mod tests {
 
     #[test]
     fn a_new_canvas_name_is_trimmed_and_bounded() {
-        assert_eq!(submitted("  Research  ").as_deref(), Some("Research"));
-        assert_eq!(submitted("   "), None);
+        assert_eq!(canvas_name("  Research  ").as_deref(), Some("Research"));
+        assert_eq!(canvas_name("   "), None);
+        let spaced = format!(" {} ", "é".repeat(64));
+        assert_eq!(canvas_name(&spaced).map(|n| n.chars().count()), Some(64));
         assert_eq!(
-            submitted(&"é".repeat(64)).map(|n| n.chars().count()),
+            canvas_name(&"é".repeat(64)).map(|n| n.chars().count()),
             Some(64)
         );
-        assert_eq!(submitted(&"é".repeat(65)), None);
+        assert_eq!(canvas_name(&"é".repeat(65)), None);
     }
 
     #[test]

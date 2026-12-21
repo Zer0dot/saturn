@@ -4,7 +4,7 @@ use futures_util::future::{FutureExt, LocalBoxFuture, Shared};
 
 use crate::models::{HistoryEntry, HistoryEpoch};
 
-use super::{api_call, get, BASE_URL};
+use super::get;
 
 type HistoryResponse = Result<Vec<HistoryEntry>, String>;
 type HistoryFuture = Shared<LocalBoxFuture<'static, HistoryResponse>>;
@@ -102,14 +102,10 @@ async fn fetch_history(request: HistoryRequest) -> HistoryResponse {
         || format!("offset={offset}"),
         |seq| format!("before_seq={seq}"),
     );
-    let mut entries: Vec<HistoryEntry> = api_call(
-        get(&format!(
-            "{BASE_URL}/agents/{agent_id}/history?limit={limit}&{page}&order=desc"
-        )),
-        None,
-        "fetch_history",
-        false,
-    )
+    let mut entries: Vec<HistoryEntry> = get(format!(
+        "agents/{agent_id}/history?limit={limit}&{page}&order=desc"
+    ))
+    .json::<_, String>("fetch_history")
     .await?;
     entries.reverse();
     Ok(entries)
@@ -124,14 +120,11 @@ pub async fn fetch_stored_history_page(
 ) -> Result<Vec<serde_json::Value>, String> {
     let agent = String::from(js_sys::encode_uri_component(agent_id));
     let page = before_seq.map_or_else(String::new, |seq| format!("&before_seq={seq}"));
-    api_call(
-        get(&format!(
-            "{BASE_URL}/agents/{agent}/history?limit={limit}&order=desc{page}"
-        )),
-        None,
-        "fetch_stored_history_page",
-        true,
-    )
+    get(format!(
+        "agents/{agent}/history?limit={limit}&order=desc{page}"
+    ))
+    .verbose()
+    .json("fetch_stored_history_page")
     .await
 }
 

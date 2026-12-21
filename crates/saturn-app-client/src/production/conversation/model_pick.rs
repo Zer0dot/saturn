@@ -324,6 +324,14 @@ mod tests {
         }
     }
 
+    fn choose_in(pick: &Pick, intent: ModelPickerIntent) -> Pick {
+        choose(pick, intent, &catalog(), &tiers())
+    }
+
+    fn shown(pick: &Pick) -> ModelPickerDisplay {
+        display("p", pick, &catalog(), &tiers(), false)
+    }
+
     fn pick(binding: Binding, effort: Option<&str>) -> Pick {
         Pick {
             binding,
@@ -333,7 +341,7 @@ mod tests {
 
     #[test]
     fn default_is_normal_tier_with_inherited_effort_and_tiers_show_resolved_models() {
-        let view = display("p", &Pick::default(), &catalog(), &tiers(), false);
+        let view = shown(&Pick::default());
         assert_eq!(view.label, "Normal · gemini-4-neon");
         assert_eq!(view.effort.as_deref(), Some("Medium"));
         let rows: Vec<_> = view
@@ -353,12 +361,12 @@ mod tests {
 
     #[test]
     fn effort_menu_lists_only_supported_levels_and_hides_for_fixed_effort_models() {
-        let view = display("p", &Pick::default(), &catalog(), &tiers(), false);
+        let view = shown(&Pick::default());
         let efforts: Vec<_> = view.efforts.iter().map(|row| row.title.as_str()).collect();
         assert_eq!(efforts, ["Low", "Medium", "High", "Default"]);
         assert!(view.efforts.last().unwrap().selected);
         let fast = pick(Binding::Tier(TierName::Cheap), None);
-        let view = display("p", &fast, &catalog(), &tiers(), false);
+        let view = shown(&fast);
         assert!(view.efforts.is_empty());
         assert_eq!(view.effort, None);
         let unknown = pick(Binding::Model("operator-alias".into()), None);
@@ -371,51 +379,26 @@ mod tests {
 
     #[test]
     fn switching_to_a_model_without_the_effort_drops_it_to_default() {
-        let chosen = choose(
-            &Pick::default(),
-            ModelPickerIntent::Effort("medium".into()),
-            &catalog(),
-            &tiers(),
-        );
+        let chosen = choose_in(&Pick::default(), ModelPickerIntent::Effort("medium".into()));
         assert_eq!(chosen.effort.as_deref(), Some("medium"));
-        let powerful = choose(
-            &chosen,
-            ModelPickerIntent::Tier("powerful".into()),
-            &catalog(),
-            &tiers(),
-        );
+        let powerful = choose_in(&chosen, ModelPickerIntent::Tier("powerful".into()));
         assert_eq!(powerful, pick(Binding::Tier(TierName::Powerful), None));
-        let high = choose(
-            &powerful,
-            ModelPickerIntent::Effort("high".into()),
-            &catalog(),
-            &tiers(),
-        );
-        let view = display("p", &high, &catalog(), &tiers(), false);
+        let high = choose_in(&powerful, ModelPickerIntent::Effort("high".into()));
+        let view = shown(&high);
         assert_eq!(view.effort.as_deref(), Some("High"));
-        let model = choose(
-            &high,
-            ModelPickerIntent::Model("gemini-4-neon".into()),
-            &catalog(),
-            &tiers(),
-        );
+        let model = choose_in(&high, ModelPickerIntent::Model("gemini-4-neon".into()));
         assert_eq!(
             model,
             pick(Binding::Model("gemini-4-neon".into()), Some("high"))
         );
-        let bogus = choose(
-            &Pick::default(),
-            ModelPickerIntent::Tier("jev".into()),
-            &catalog(),
-            &tiers(),
-        );
+        let bogus = choose_in(&Pick::default(), ModelPickerIntent::Tier("jev".into()));
         assert_eq!(bogus, Pick::default());
     }
 
     #[test]
     fn more_models_groups_dispatchable_models_by_provider_without_jev() {
         let chosen = pick(Binding::Model("opus-9".into()), None);
-        let view = display("p", &chosen, &catalog(), &tiers(), false);
+        let view = shown(&chosen);
         let groups: Vec<_> = view
             .groups
             .iter()

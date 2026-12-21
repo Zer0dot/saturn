@@ -1,4 +1,4 @@
-//! Pure request/race bookkeeping. This is not an agent/selection/callback store.
+//! Pure request/race bookkeeping for agent actions, plus per-session favorites.
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 
@@ -130,18 +130,27 @@ pub(super) fn record_recent(recent: &mut Vec<String>, id: &str) {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn retry_does_not_require_stop_consent() {
-        assert!(super::Action::Stop.requires_confirmation());
-        assert!(!super::Action::Retry.requires_confirmation());
-        assert!(!super::Action::Duplicate.requires_confirmation());
-    }
-
     use super::*;
+    use std::{
+        cell::{Cell, RefCell},
+        rc::Rc,
+        task::{Context, Poll, Waker},
+    };
+
     fn active() -> Requests {
         let mut r = Requests::default();
         r.observe(Some("u"), Some("a"));
         r
+    }
+    fn poll_once<T>(future: impl Future<Output = T>) -> Poll<T> {
+        let mut context = Context::from_waker(Waker::noop());
+        std::pin::pin!(future).as_mut().poll(&mut context)
+    }
+    #[test]
+    fn retry_does_not_require_stop_consent() {
+        assert!(Action::Stop.requires_confirmation());
+        assert!(!Action::Retry.requires_confirmation());
+        assert!(!Action::Duplicate.requires_confirmation());
     }
     #[test]
     fn current_agent_activation_is_unique_mru_and_caps_at_five() {
@@ -198,11 +207,6 @@ mod tests {
     // change. This proves no mutation starts, not merely that its result is ignored.
     #[test]
     fn queued_first_poll_invalidation_sends_zero_network_mutations() {
-        use std::{
-            cell::{Cell, RefCell},
-            rc::Rc,
-            task::{Context, Poll, Waker},
-        };
         #[derive(Clone, Copy, Debug)]
         enum Invalidate {
             Auth,
@@ -263,13 +267,8 @@ mod tests {
                     Invalidate::Connection => connected.set(false),
                     Invalidate::Unmount => alive.set(false),
                 }
-                let waker = Waker::noop();
-                let mut context = Context::from_waker(waker);
                 assert!(
-                    matches!(
-                        std::pin::pin!(queued).as_mut().poll(&mut context),
-                        Poll::Ready(None)
-                    ),
+                    matches!(poll_once(queued), Poll::Ready(None)),
                     "{action:?}/{invalidation:?}"
                 );
                 assert_eq!(network_mutations.get(), 0, "{action:?}/{invalidation:?}");
@@ -278,10 +277,6 @@ mod tests {
     }
     #[test]
     fn valid_first_poll_dispatches_once_for_each_supported_action() {
-        use std::{
-            cell::Cell,
-            task::{Context, Poll, Waker},
-        };
         for action in [Action::Stop, Action::Retry, Action::Duplicate] {
             let mut local = active();
             let ticket = local.begin("u", "a", action).unwrap();
@@ -303,12 +298,7 @@ mod tests {
                     network_mutations.set(network_mutations.get() + 1);
                 },
             );
-            let waker = Waker::noop();
-            let mut context = Context::from_waker(waker);
-            assert!(matches!(
-                std::pin::pin!(queued).as_mut().poll(&mut context),
-                Poll::Ready(Some(()))
-            ));
+            assert!(matches!(poll_once(queued), Poll::Ready(Some(()))));
             assert_eq!(network_mutations.get(), 1);
         }
     }

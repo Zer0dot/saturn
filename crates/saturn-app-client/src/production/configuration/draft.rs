@@ -280,6 +280,19 @@ mod tests {
         assert!(!draft.pending_conflict(&baseline, &canonical, SavePart::Instructions));
     }
 
+    fn untouched(patch: &AgentPatch, name: &str) {
+        assert_eq!(patch.name.as_deref(), Some(name));
+        assert_eq!(patch.instructions, None);
+        for value in [
+            &patch.model,
+            &patch.effort,
+            &patch.scouts.skill.model,
+            &patch.scouts.skill.effort,
+        ] {
+            assert_eq!(value, &Override::Omit);
+        }
+    }
+
     #[test]
     fn name_commit_does_not_apply_other_local_configuration_or_prompt_drafts() {
         let baseline = saved();
@@ -298,16 +311,7 @@ mod tests {
             },
         };
         let patch = draft.patch(&baseline, true, SavePart::Name).unwrap();
-        assert_eq!(patch.name.as_deref(), Some("Renamed"));
-        assert_eq!(patch.instructions, None);
-        for value in [
-            &patch.model,
-            &patch.effort,
-            &patch.scouts.skill.model,
-            &patch.scouts.skill.effort,
-        ] {
-            assert_eq!(value, &Override::Omit);
-        }
+        untouched(&patch, "Renamed");
         let canonical = AgentValues {
             name: "Renamed".into(),
             ..baseline.clone()
@@ -329,12 +333,19 @@ mod tests {
     }
 
     #[test]
-    fn name_commit_requires_hydration_a_nonblank_changed_name() {
+    fn commit_requires_hydration_and_a_nonblank_changed_name() {
         let baseline = saved();
         assert!(baseline.patch(&baseline, true, SavePart::Name).is_none());
         let mut draft = baseline.clone();
         draft.name = "Renamed".into();
         assert!(draft.patch(&baseline, false, SavePart::Name).is_none());
+        let unhydrated = AgentValues {
+            name: "new".into(),
+            ..Default::default()
+        };
+        assert!(unhydrated
+            .patch(&baseline, false, SavePart::Configuration)
+            .is_none());
         draft.name = "  ".into();
         assert!(draft.patch(&baseline, true, SavePart::Name).is_none());
     }
@@ -351,8 +362,7 @@ mod tests {
         let rename = draft
             .patch(&baseline, true, SavePart::Configuration)
             .unwrap();
-        assert_eq!(rename.effort, Override::Omit);
-        assert_eq!(rename.scouts.skill.effort, Override::Omit);
+        untouched(&rename, "Renamed");
         let canonical = AgentValues {
             name: "Canonical rename".into(),
             ..baseline.clone()
@@ -393,31 +403,6 @@ mod tests {
         assert!(instructions.canonical_title_available(&None));
     }
 
-    #[test]
-    fn rename_omits_every_untouched_override() {
-        let original = saved();
-        let mut draft = original.clone();
-        draft.name = "Atlas two".into();
-        let patch = draft
-            .patch(&original, true, SavePart::Configuration)
-            .unwrap();
-        assert_eq!(patch.name.as_deref(), Some("Atlas two"));
-        assert_eq!(patch.instructions, None);
-        assert_eq!(patch.model, Override::Omit);
-        assert_eq!(patch.effort, Override::Omit);
-        assert_eq!(patch.scouts.skill.model, Override::Omit);
-        assert_eq!(patch.scouts.skill.effort, Override::Omit);
-    }
-    #[test]
-    fn unhydrated_edits_never_form_a_put() {
-        let draft = AgentValues {
-            name: "new".into(),
-            ..Default::default()
-        };
-        assert!(draft
-            .patch(&saved(), false, SavePart::Configuration)
-            .is_none());
-    }
     #[test]
     fn explicit_inherit_clears_only_requested_field() {
         let original = saved();

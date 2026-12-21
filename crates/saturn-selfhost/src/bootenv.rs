@@ -16,6 +16,12 @@ pub const GUEST_BOOT_DIR: &str = "/run/saturn-boot";
 /// The env file's basename inside [`GUEST_BOOT_DIR`].
 pub const ENV_FILE_NAME: &str = "env.sh";
 pub const CLOCK_SYNC_NAME: &str = "clock_sync.py";
+/// The Linux data-custody record's basename inside the boot dir.
+pub const CUSTODY_FILE: &str = "canvas-custody";
+/// Every boot-share file a cleanup must remove.
+const STAGED: [&str; 3] = [ENV_FILE_NAME, crate::netcfg::SCRIPT_NAME, CLOCK_SYNC_NAME];
+/// Values containing any of these are single-quoted to stay inert.
+const SHELL_META: &str = "\"'\\$`()<>|&;*?[]{}~#!";
 
 /// Render the guest env list as sourceable `export KEY=value` lines.
 ///
@@ -51,17 +57,7 @@ fn render_value(v: &str) -> Option<String> {
     if is_shell_word_value(v) {
         return Some(v.to_string());
     }
-    let mut out = String::with_capacity(v.len() + 2);
-    out.push('\'');
-    for c in v.chars() {
-        if c == '\'' {
-            out.push_str("'\\''");
-        } else {
-            out.push(c);
-        }
-    }
-    out.push('\'');
-    Some(out)
+    Some(format!("'{}'", v.replace('\'', "'\\''")))
 }
 
 /// A key must be a POSIX-ish env identifier: `[A-Za-z_][A-Za-z0-9_]*`.
@@ -77,35 +73,9 @@ fn is_shell_word_key(k: &str) -> bool {
 /// A value safe to place after `=` unquoted: printable ASCII with no whitespace
 /// and none of the shell metacharacters that would need quoting to stay inert.
 fn is_shell_word_value(v: &str) -> bool {
-    if v.is_empty() {
-        return false;
-    }
-    v.chars().all(|c| {
-        c.is_ascii_graphic()
-            && !matches!(
-                c,
-                '"' | '\''
-                    | '\\'
-                    | '$'
-                    | '`'
-                    | '('
-                    | ')'
-                    | '<'
-                    | '>'
-                    | '|'
-                    | '&'
-                    | ';'
-                    | '*'
-                    | '?'
-                    | '['
-                    | ']'
-                    | '{'
-                    | '}'
-                    | '~'
-                    | '#'
-                    | '!'
-            )
-    })
+    !v.is_empty()
+        && v.chars()
+            .all(|c| c.is_ascii_graphic() && !SHELL_META.contains(c))
 }
 
 /// Stage the env file for a boot: (re)create `dir` as `0700`, write `env.sh`
@@ -141,25 +111,16 @@ pub fn stage_custody(dir: &Path, record: &str) -> Result<()> {
         .ok_or_else(|| anyhow::anyhow!("missing boot directory parent"))?;
     fs::create_dir_all(parent)?;
     crate::fsutil::ensure_owner_dir(dir)?;
-    crate::fsutil::write_private_atomic(&dir.join("canvas-custody"), record.as_bytes())
+    crate::fsutil::write_private_atomic(&dir.join(CUSTODY_FILE), record.as_bytes())
 }
 
 #[cfg(target_os = "linux")]
 pub fn cleanup_custody(dir: &Path) -> Result<()> {
     if crate::fsutil::check_owner_dir(dir)? {
-        for name in [
-            ENV_FILE_NAME,
-            crate::netcfg::SCRIPT_NAME,
-            CLOCK_SYNC_NAME,
-            "canvas-custody",
-        ] {
+        for name in STAGED.into_iter().chain([CUSTODY_FILE]) {
             let path = dir.join(name);
             for path in [crate::fsutil::temp_path(&path), path] {
-                match fs::remove_file(&path) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(error.into()),
-                }
+                crate::fsutil::remove_if_exists(&path)?;
             }
         }
         fs::remove_dir(dir)?;
@@ -170,11 +131,11 @@ pub fn cleanup_custody(dir: &Path) -> Result<()> {
 /// Delete the staged boot-share files once boot has reached health; best-effort —
 /// a fresh `up` rewrites them, and the guest already unmounted its copy.
 pub fn cleanup(dir: &Path) {
-    let _ = fs::remove_file(dir.join(ENV_FILE_NAME));
-    let _ = fs::remove_file(dir.join(crate::netcfg::SCRIPT_NAME));
-    let _ = fs::remove_file(dir.join(CLOCK_SYNC_NAME));
+    for name in STAGED {
+        let _ = fs::remove_file(dir.join(name));
+    }
     #[cfg(target_os = "linux")]
-    if dir.join("canvas-custody").exists() {
+    if dir.join(CUSTODY_FILE).exists() {
         let _ = cleanup_custody(dir);
     }
 }
@@ -182,17 +143,7 @@ pub fn cleanup(dir: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
-
-    fn scratch() -> PathBuf {
-        use std::sync::atomic::{AtomicU32, Ordering};
-        static N: AtomicU32 = AtomicU32::new(0);
-        let n = N.fetch_add(1, Ordering::Relaxed);
-        let dir =
-            std::env::temp_dir().join(format!("saturn-bootenv-test-{}-{n}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir.canonicalize().unwrap()
-    }
+    use crate::fsutil::scratch;
 
     fn env(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
         pairs
@@ -255,18 +206,30 @@ mod tests {
         assert!(!body.contains('"'));
     }
 
-    #[cfg(unix)]
     #[test]
     fn dash_sources_quoted_value_verbatim() {
-        let note = "Mounted at /data/workspace/docs (read-only) — it's here.";
-        let body = render_env_file(&env(&[("MOUNTS", note)])).unwrap();
+        let note = "Mounted at /data/workspace/docs (read-only) — it's here.".to_string();
+        // A literal copy: dropping a char from SHELL_META must fail here.
+        let metachars = "'\\$`()<>|&;*?[]{}~#!".chars().map(|c| format!("a{c}b"));
+        let values: Vec<String> = std::iter::once(note).chain(metachars).collect();
+        let mut pairs = Vec::new();
+        let mut printf = String::from("printf '%s\\n'");
+        for (i, value) in values.iter().enumerate() {
+            pairs.push((format!("K{i}"), value.clone()));
+            printf.push_str(&format!(" \"$K{i}\""));
+        }
+        let body = render_env_file(&pairs).unwrap();
+        for (line, (key, _)) in body.lines().zip(&pairs) {
+            assert!(line.starts_with(&format!("export {key}='")), "{line}");
+        }
         let out = std::process::Command::new("sh")
             .arg("-c")
-            .arg(format!("{body}printf '%s' \"$MOUNTS\""))
+            .arg(format!("{body}{printf}"))
             .output()
             .expect("sh must run");
         assert!(out.status.success());
-        assert_eq!(String::from_utf8(out.stdout).unwrap(), note);
+        let printed: Vec<&str> = std::str::from_utf8(&out.stdout).unwrap().lines().collect();
+        assert_eq!(printed, values);
     }
 
     #[test]
@@ -286,93 +249,50 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
-    fn staged_file_is_0600_in_0700_dir() {
+    fn staged_file_is_0600_in_0700_dir_across_rewrites() {
         use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
         let dir = scratch().join("boot");
         let path = stage(&dir, &env(&[("ROLE", "tenant")])).unwrap();
-        let fmode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        let dmode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
-        assert_eq!(fmode, 0o600, "env file must be owner-only");
-        assert_eq!(dmode, 0o700, "boot dir must be owner-only");
+        assert_eq!(mode(&path), 0o600, "env file must be owner-only");
+        assert_eq!(mode(&dir), 0o700, "boot dir must be owner-only");
         assert_eq!(path.file_name().unwrap(), ENV_FILE_NAME);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn stage_overwrites_and_stays_0600() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = scratch().join("boot");
-        stage(&dir, &env(&[("ROLE", "tenant")])).unwrap();
         let path = stage(
             &dir,
             &env(&[("ROLE", "tenant"), ("VIZ_DB_PATH", "/data/state/viz.db")]),
         )
         .unwrap();
-        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600, "rewrite must keep owner-only perms");
-        let body = fs::read_to_string(&path).unwrap();
-        assert!(body.contains("VIZ_DB_PATH"));
+        assert_eq!(mode(&path), 0o600, "rewrite must keep owner-only perms");
+        assert!(fs::read_to_string(&path).unwrap().contains("VIZ_DB_PATH"));
     }
 
     #[test]
-    fn cleanup_removes_the_env_file() {
-        let dir = scratch().join("boot");
-        stage(&dir, &env(&[("ROLE", "tenant")])).unwrap();
-        cleanup(&dir);
-        assert!(!dir.join(ENV_FILE_NAME).exists());
-    }
-
-    #[test]
-    fn stage_netcfg_writes_the_script_and_cleanup_removes_it() {
-        let dir = scratch().join("boot");
-        let path = stage_netcfg(&dir, "print('hi')\n").unwrap();
-        assert_eq!(path.file_name().unwrap(), crate::netcfg::SCRIPT_NAME);
-        assert_eq!(fs::read_to_string(&path).unwrap(), "print('hi')\n");
-        // cleanup removes both the env file and the netcfg script.
-        stage(&dir, &env(&[("ROLE", "tenant")])).unwrap();
-        cleanup(&dir);
-        assert!(!path.exists());
-        assert!(!dir.join(ENV_FILE_NAME).exists());
-    }
-
-    #[test]
-    fn guest_clock_worker_is_staged_privately_and_removed_after_boot() {
+    fn cleanup_removes_every_staged_file_and_is_idempotent() {
         use std::os::unix::fs::PermissionsExt;
-
         let dir = scratch().join("boot");
-        stage(&dir, &env(&[("ROLE", "tenant")])).unwrap();
+        cleanup(&dir);
+        // A boot that never reached health must not leave secrets behind.
+        let secrets = env(&[
+            ("SATURN_SESSION__SECRET", &"aa".repeat(32)),
+            ("SATURN_CREDENTIALS__KEY", &"bb".repeat(32)),
+        ]);
+        let env_file = stage(&dir, &secrets).unwrap();
+        let netcfg = stage_netcfg(&dir, "print('hi')\n").unwrap();
+        assert_eq!(netcfg.file_name().unwrap(), crate::netcfg::SCRIPT_NAME);
+        assert_eq!(fs::read_to_string(&netcfg).unwrap(), "print('hi')\n");
         stage_clock_sync(&dir).unwrap();
-        let path = dir.join(CLOCK_SYNC_NAME);
-        assert_eq!(
-            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
+        let clock = dir.join(CLOCK_SYNC_NAME);
+        let mode = fs::metadata(&clock).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
         cleanup(&dir);
-        assert!(!path.exists());
-    }
-
-    #[test]
-    fn cleanup_leaves_no_secrets_after_a_boot_that_never_reached_health() {
-        let dir = scratch().join("boot");
-        let path = stage(
-            &dir,
-            &env(&[
-                ("SATURN_SESSION__SECRET", &"aa".repeat(32)),
-                ("SATURN_CREDENTIALS__KEY", &"bb".repeat(32)),
-            ]),
-        )
-        .unwrap();
+        for path in [env_file, netcfg, clock] {
+            assert!(
+                !path.exists(),
+                "{} must not linger past boot",
+                path.display()
+            );
+        }
         cleanup(&dir);
-        assert!(!path.exists(), "staged secrets must not linger past boot");
-    }
-
-    #[test]
-    fn cleanup_is_idempotent_with_no_staged_file() {
-        let dir = scratch().join("boot");
-        cleanup(&dir);
-        cleanup(&dir);
-        assert!(!dir.join(ENV_FILE_NAME).exists());
     }
 }

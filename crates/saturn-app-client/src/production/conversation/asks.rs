@@ -1,11 +1,12 @@
-//! Verified read-only-context asks use the existing ephemeral ask API.
+use std::collections::{HashMap, HashSet};
+
 use dioxus::prelude::*;
 use saturn_app_client::surfaces::conversation::*;
 
 use super::{actions::Actions, flow::Session, timeline::Timed};
 use crate::models::{
-    AgentNode, AskedQuestion, AskedQuestionStatus, AskedQuestionsState, Asker, HistoryEpoch,
-    HistoryStreamState, ToastKind, ToastState, ASKED_PAGE_SIZE,
+    AgentNode, AskedQuestion, AskedQuestionStatus, AskedQuestionsState, Asker, GraphState,
+    HistoryEpoch, HistoryStreamState, ToastKind, ToastState, ASKED_PAGE_SIZE,
 };
 use crate::net::api;
 
@@ -41,7 +42,7 @@ fn exchange_requests(
     let Some(rows) = asked.by_target.get(target) else {
         return Vec::new();
     };
-    let mut indices = std::collections::HashMap::new();
+    let mut indices = HashMap::new();
     let mut requests = Vec::new();
     for row in rows {
         let id = row.exchange_id.as_deref().unwrap_or(&row.callback_id);
@@ -107,23 +108,23 @@ fn exchange_pending(exchange: &api::AskExchangeResponse, asked: &AskedQuestionsS
 
 #[derive(Default)]
 pub(super) struct AskState {
-    pub docked: std::collections::HashMap<String, String>,
-    pub errors: std::collections::HashMap<String, String>,
-    loading: std::collections::HashMap<String, u64>,
-    history_errors: std::collections::HashMap<String, String>,
-    older_errors: std::collections::HashSet<String>,
+    pub docked: HashMap<String, String>,
+    pub errors: HashMap<String, String>,
+    loading: HashMap<String, u64>,
+    history_errors: HashSet<String>,
+    older_errors: HashSet<String>,
     selected: Option<String>,
     generation: u64,
     session: Option<Session>,
-    exchanges: std::collections::HashMap<String, api::AskExchangeResponse>,
-    drafts: std::collections::HashMap<String, String>,
-    attempts: std::collections::HashMap<String, (String, String)>,
-    continuing: std::collections::HashSet<String>,
-    collapsed: std::collections::HashSet<String>,
-    exchange_errors: std::collections::HashMap<String, String>,
-    exchange_reads: std::collections::HashMap<String, u64>,
-    promoted: std::collections::HashMap<String, AskPromotion>,
-    completed: std::collections::HashMap<String, ExchangeRequest>,
+    exchanges: HashMap<String, api::AskExchangeResponse>,
+    drafts: HashMap<String, String>,
+    attempts: HashMap<String, (String, String)>,
+    continuing: HashSet<String>,
+    collapsed: HashSet<String>,
+    exchange_errors: HashMap<String, String>,
+    exchange_reads: HashMap<String, u64>,
+    promoted: HashMap<String, AskPromotion>,
+    completed: HashMap<String, ExchangeRequest>,
 }
 
 impl AskState {
@@ -308,26 +309,15 @@ impl Asks {
             }
             match response {
                 Ok(response) => {
-                    let asker = ticket
-                        .session
-                        .user
-                        .clone()
-                        .map(Asker::User)
-                        .unwrap_or(Asker::System);
                     self.asked.write().push(
                         target.clone(),
-                        AskedQuestion {
-                            skill_name: None,
-                            callback_id: response.callback_id.clone(),
-                            exchange_id: Some(response.exchange_id.clone()),
-                            asker,
-                            fork_id: response.fork_id,
-                            question: text.clone(),
-                            options: vec![],
-                            // AskedQuestionRow hydration and existing SSE both use millis.
-                            asked_at: js_sys::Date::now(),
-                            status: AskedQuestionStatus::Pending,
-                        },
+                        pending_turn(
+                            &ticket.session,
+                            response.callback_id,
+                            response.exchange_id.clone(),
+                            response.fork_id,
+                            text,
+                        ),
                     );
                     self.state
                         .write()
@@ -485,25 +475,32 @@ impl Asks {
         }
     }
 
+    /// The selected target and a verified exchange that can take a new turn.
+    fn open_exchange(&self, id: &str) -> Option<(String, String, api::AskExchangeResponse)> {
+        let target = self.actions.ui.peek().selected_node.clone()?;
+        let exchange_id = self.resolve(&target, id)?;
+        let exchange = self.state.peek().exchanges.get(&exchange_id).cloned()?;
+        let open = self.actions.live()
+            && self.capable(&target)
+            && self.state.peek().verified(&exchange_id)
+            && exchange.promoted_agent_id.is_none()
+            && !self.state.peek().promoted.contains_key(&exchange_id)
+            && !exchange_pending(&exchange, &self.asked.peek());
+        open.then_some((target, exchange_id, exchange))
+    }
+
+    fn fail_exchange(mut self, id: &str, error: &str) {
+        self.state
+            .write()
+            .exchange_errors
+            .insert(id.to_owned(), error.into());
+        self.refresh(id);
+    }
+
     pub fn follow_up(mut self, id: String) {
-        let Some(target) = self.actions.ui.peek().selected_node.clone() else {
+        let Some((target, exchange_id, exchange)) = self.open_exchange(&id) else {
             return;
         };
-        let Some(exchange_id) = self.resolve(&target, &id) else {
-            return;
-        };
-        let Some(exchange) = self.state.peek().exchanges.get(&exchange_id).cloned() else {
-            return;
-        };
-        if !self.actions.live()
-            || !self.capable(&target)
-            || !self.state.peek().verified(&exchange_id)
-            || exchange.promoted_agent_id.is_some()
-            || self.state.peek().promoted.contains_key(&exchange_id)
-            || exchange_pending(&exchange, &self.asked.peek())
-        {
-            return;
-        }
         let source = self
             .state
             .peek()
@@ -545,25 +542,15 @@ impl Asks {
             }
             match result {
                 Some(Ok(response)) if response.exchange_id == exchange_id => {
-                    let asker = ticket
-                        .session
-                        .user
-                        .clone()
-                        .map(Asker::User)
-                        .unwrap_or(Asker::System);
                     self.asked.write().push(
                         target.clone(),
-                        AskedQuestion {
-                            skill_name: None,
-                            callback_id: response.callback_id,
-                            exchange_id: Some(exchange_id.clone()),
-                            asker,
-                            fork_id: response.fork_id,
-                            question: text,
-                            options: vec![],
-                            asked_at: js_sys::Date::now(),
-                            status: AskedQuestionStatus::Pending,
-                        },
+                        pending_turn(
+                            &ticket.session,
+                            response.callback_id,
+                            exchange_id.clone(),
+                            response.fork_id,
+                            text,
+                        ),
                     );
                     let mut state = self.state.write();
                     if state.drafts.get(&exchange_id) == Some(&source) {
@@ -571,15 +558,10 @@ impl Asks {
                     }
                     state.attempts.remove(&exchange_id);
                 }
-                _ => {
-                    let mut state = self.state.write();
-                    state.exchange_errors.insert(
-                        exchange_id.clone(),
-                        "Follow-up was not confirmed. Draft kept; refresh before retrying.".into(),
-                    );
-                    drop(state);
-                    self.refresh(&exchange_id);
-                }
+                _ => self.fail_exchange(
+                    &exchange_id,
+                    "Follow-up was not confirmed. Draft kept; refresh before retrying.",
+                ),
             }
             self.actions.flow.write().finish(&ticket, None, false);
         });
@@ -587,24 +569,9 @@ impl Asks {
 
     pub fn promote(mut self, id: String) {
         self.open(&id, false);
-        let Some(target) = self.actions.ui.peek().selected_node.clone() else {
+        let Some((target, exchange_id, exchange)) = self.open_exchange(&id) else {
             return;
         };
-        let Some(exchange_id) = self.resolve(&target, &id) else {
-            return;
-        };
-        let Some(exchange) = self.state.peek().exchanges.get(&exchange_id).cloned() else {
-            return;
-        };
-        if !self.actions.live()
-            || !self.capable(&target)
-            || !self.state.peek().verified(&exchange_id)
-            || exchange.promoted_agent_id.is_some()
-            || self.state.peek().promoted.contains_key(&exchange_id)
-            || exchange_pending(&exchange, &self.asked.peek())
-        {
-            return;
-        }
         let key = format!("ask-exchange:{exchange_id}");
         let Some(ticket) = self.actions.flow.write().begin(&key, false) else {
             return;
@@ -651,28 +618,18 @@ impl Asks {
                         format!("Created {title}. Original conversation unchanged."),
                     );
                 }
-                _ => {
-                    let mut state = self.state.write();
-                    state.exchange_errors.insert(
-                        exchange_id.clone(),
-                        "New agent was not confirmed. Refresh the Ask before retrying.".into(),
-                    );
-                    drop(state);
-                    self.refresh(&exchange_id);
-                }
+                _ => self.fail_exchange(
+                    &exchange_id,
+                    "New agent was not confirmed. Refresh the Ask before retrying.",
+                ),
             }
             self.actions.flow.write().finish(&ticket, None, false);
         });
     }
 
     pub fn load_older(mut self, target: String) {
-        if !self
-            .actions
-            .session_current(&self.actions.flow.peek().session)
-        {
-            return;
-        }
-        if self.actions.ui.peek().selected_node.as_deref() != Some(target.as_str())
+        if !self.actions.flow_session_current()
+            || self.actions.ui.peek().selected_node.as_deref() != Some(target.as_str())
             || self.state.peek().loading.contains_key(&target)
         {
             return;
@@ -684,7 +641,7 @@ impl Asks {
             .get(&target)
             .cloned()
             .unwrap_or_default();
-        if self.state.write().history_errors.remove(&target).is_some() {
+        if self.state.write().history_errors.remove(&target) {
             *self.asked.write().invalidations.entry(target).or_default() += 1;
             return;
         }
@@ -692,11 +649,10 @@ impl Asks {
             return;
         }
         let generation = self.state.peek().generation;
-        self.state
-            .write()
-            .loading
-            .insert(target.clone(), generation);
-        self.state.write().older_errors.remove(&target);
+        let mut state = self.state.write();
+        state.loading.insert(target.clone(), generation);
+        state.older_errors.remove(&target);
+        drop(state);
         let session = self.actions.flow.peek().session.clone();
         let epoch = self.history.peek().epoch(&target);
         spawn(async move {
@@ -745,12 +701,14 @@ impl Asks {
             .cloned()
             .unwrap_or_default();
         let state = self.state.read();
-        let error = state.history_errors.get(target).cloned().or_else(|| {
+        let error = if state.history_errors.contains(target) {
+            Some("Could not load asks.".into())
+        } else {
             state
                 .older_errors
                 .contains(target)
                 .then(|| "Could not load older asks.".into())
-        });
+        };
         let loading = state.loading.contains_key(target);
         let covered = page.oldest_ms.is_some_and(|at| (at as f64) < frontier);
         if (!page.has_more || covered) && error.is_none() && !loading {
@@ -787,21 +745,13 @@ impl Asks {
             let agent = exchange?.promoted_agent_id.as_ref()?;
             Some(AskPromotion {
                 id: agent.clone(),
-                title: graph
-                    .nodes
-                    .get(agent)
-                    .map(|n| n.title.clone())
-                    .unwrap_or_else(|| "Continued agent".into()),
+                title: title(&graph, agent).unwrap_or_else(|| "Continued agent".into()),
             })
         });
         AskExchangeDisplay {
             id: format!("ask-{id}"),
             exchange_id: id.into(),
-            respondent: graph
-                .nodes
-                .get(target)
-                .map(|n| n.title.clone())
-                .unwrap_or_else(|| target.into()),
+            respondent: title(&graph, target).unwrap_or_else(|| target.into()),
             turns: turns
                 .iter()
                 .map(|row| {
@@ -848,6 +798,7 @@ impl Asks {
         });
         let mut entries = Vec::new();
         let mut groups: Vec<(String, Vec<AskedQuestion>)> = Vec::new();
+        let mut group_of: HashMap<String, usize> = HashMap::new();
         for question in rows {
             // Skill callbacks are activities regardless of who invoked them;
             // never group them into human Ask cards or local continuations.
@@ -861,9 +812,10 @@ impl Asks {
                 .exchange_id
                 .clone()
                 .unwrap_or_else(|| question.callback_id.clone());
-            if let Some((_, rows)) = groups.iter_mut().find(|(key, _)| key == &id) {
-                rows.push(question);
+            if let Some(&index) = group_of.get(&id) {
+                groups[index].1.push(question);
             } else {
+                group_of.insert(id.clone(), groups.len());
                 groups.push((id, vec![question]));
             }
         }
@@ -903,18 +855,10 @@ impl Asks {
                 let graph = self.actions.graph.read();
                 let name = match &question.asker {
                     Asker::User(_) => "Person".into(),
-                    Asker::Agent(id) => graph
-                        .nodes
-                        .get(id)
-                        .map(|node| node.title.clone())
-                        .unwrap_or_else(|| id.clone()),
+                    Asker::Agent(id) => title(&graph, id).unwrap_or_else(|| id.clone()),
                     Asker::System => "Schedule".into(),
                 };
-                let respondent = graph
-                    .nodes
-                    .get(target)
-                    .map(|node| node.title.clone())
-                    .unwrap_or_else(|| target.into());
+                let respondent = title(&graph, target).unwrap_or_else(|| target.into());
                 entries.extend(project_ask_activity(
                     question.clone(),
                     name,
@@ -924,6 +868,35 @@ impl Asks {
             }
         }
         entries
+    }
+}
+
+fn title(graph: &GraphState, id: &str) -> Option<String> {
+    graph.nodes.get(id).map(|node| node.title.clone())
+}
+
+fn pending_turn(
+    session: &Session,
+    callback_id: String,
+    exchange_id: String,
+    fork_id: String,
+    question: String,
+) -> AskedQuestion {
+    AskedQuestion {
+        skill_name: None,
+        callback_id,
+        exchange_id: Some(exchange_id),
+        asker: session
+            .user
+            .clone()
+            .map(Asker::User)
+            .unwrap_or(Asker::System),
+        fork_id,
+        question,
+        options: vec![],
+        // AskedQuestionRow hydration and existing SSE both use millis.
+        asked_at: js_sys::Date::now(),
+        status: AskedQuestionStatus::Pending,
     }
 }
 
@@ -995,69 +968,60 @@ fn project_ask_activity(
     let action = (!matches!(question.asker, Asker::System)).then(|| question.callback_id.clone());
     let id = format!("ask-{}", question.callback_id);
     let resolved = matches!(&question.status, AskedQuestionStatus::Resolved { .. });
+    let ask = AgentAsk {
+        failure: None,
+        open_id: action.clone(),
+        continue_id: None,
+        asker: name.clone(),
+        respondent: respondent.clone(),
+        question: question.question.clone(),
+        answer: None,
+        delivery: AskDelivery::Snapshot,
+        presentation: AskPresentation::SeparateQuestion {
+            answer_follows: resolved,
+        },
+    };
+    let continue_id = action.filter(|_| verified);
+    // A terminal update is a separate event at its own timestamp; it never
+    // rewrites the question's arrival label or folds the answer back into it.
+    let terminal = match question.status {
+        AskedQuestionStatus::Resolved { response, at, .. } => Some((
+            at,
+            "answer",
+            format!("{respondent} answered {name}"),
+            AgentAsk {
+                continue_id,
+                answer: Some(response),
+                presentation: AskPresentation::SeparateAnswer,
+                ..ask.clone()
+            },
+        )),
+        AskedQuestionStatus::Failed { at, reason } => Some((
+            at,
+            "failed",
+            format!("{name}'s ask failed"),
+            AgentAsk {
+                failure: Some(crate::helpers::format::friendly_callback_reason(&reason).to_owned()),
+                continue_id,
+                presentation: AskPresentation::SeparateFailure,
+                ..ask.clone()
+            },
+        )),
+        AskedQuestionStatus::Pending => None,
+    };
     let mut entries = vec![Timed::millis(
         question.asked_at,
         ask_event(
             id.clone(),
             format!("{name} asked {respondent}"),
-            ActivityDetail::Ask(AgentAsk {
-                failure: None,
-                open_id: action.clone(),
-                continue_id: None,
-                asker: name.clone(),
-                respondent: respondent.clone(),
-                question: question.question.clone(),
-                answer: None,
-                delivery: AskDelivery::Snapshot,
-                presentation: AskPresentation::SeparateQuestion {
-                    answer_follows: resolved,
-                },
-            }),
+            ActivityDetail::Ask(ask),
         ),
     )];
-    // Terminal updates are a NEW event at their canonical terminal timestamp.
-    // They never rewrite the original arrival label or fold a later answer back
-    // across intervening human/assistant history into the question disclosure.
-    match question.status {
-        AskedQuestionStatus::Resolved { response, at, .. } => entries.push(Timed::millis(
+    if let Some((at, suffix, label, ask)) = terminal {
+        entries.push(Timed::millis(
             at.max(question.asked_at),
-            ask_event(
-                format!("{id}-answer"),
-                format!("{respondent} answered {name}"),
-                ActivityDetail::Ask(AgentAsk {
-                    failure: None,
-                    open_id: action.clone(),
-                    continue_id: action.filter(|_| verified),
-                    asker: name,
-                    respondent,
-                    question: question.question,
-                    answer: Some(response),
-                    delivery: AskDelivery::Snapshot,
-                    presentation: AskPresentation::SeparateAnswer,
-                }),
-            ),
-        )),
-        AskedQuestionStatus::Failed { at, reason } => entries.push(Timed::millis(
-            at.max(question.asked_at),
-            ask_event(
-                format!("{id}-failed"),
-                format!("{name}'s ask failed"),
-                ActivityDetail::Ask(AgentAsk {
-                    failure: Some(
-                        crate::helpers::format::friendly_callback_reason(&reason).to_owned(),
-                    ),
-                    open_id: action.clone(),
-                    continue_id: action.filter(|_| verified),
-                    asker: name,
-                    respondent,
-                    question: question.question,
-                    answer: None,
-                    delivery: AskDelivery::Snapshot,
-                    presentation: AskPresentation::SeparateFailure,
-                }),
-            ),
-        )),
-        AskedQuestionStatus::Pending => {}
+            ask_event(format!("{id}-{suffix}"), label, ActivityDetail::Ask(ask)),
+        ));
     }
     entries
 }
@@ -1151,10 +1115,7 @@ pub(super) fn use_asks(actions: Actions) -> Asks {
                     }
                 }
                 Err(_) => {
-                    asks.state
-                        .write()
-                        .history_errors
-                        .insert(target, "Could not load asks.".into());
+                    asks.state.write().history_errors.insert(target);
                 }
             }
         }
@@ -1163,8 +1124,9 @@ pub(super) fn use_asks(actions: Actions) -> Asks {
 }
 
 #[cfg(test)]
-mod chronology_tests {
+mod exchange_tests {
     use super::*;
+
     fn question(status: AskedQuestionStatus) -> AskedQuestion {
         AskedQuestion {
             skill_name: None,
@@ -1262,28 +1224,17 @@ mod chronology_tests {
 
     #[test]
     fn terminal_updates_preserve_question_identity_and_arrival_label() {
-        let pending = project_ask(
-            question(AskedQuestionStatus::Pending),
-            "Asker".into(),
-            "Target".into(),
-        );
-        let resolved = project_ask(
-            question(AskedQuestionStatus::Resolved {
-                response: "Answer".into(),
-                options: vec![],
-                at: 3_000.0,
-            }),
-            "Asker".into(),
-            "Target".into(),
-        );
-        let failed = project_ask(
-            question(AskedQuestionStatus::Failed {
-                reason: "responder_terminated".into(),
-                at: 4_000.0,
-            }),
-            "Asker".into(),
-            "Target".into(),
-        );
+        let project = |status| project_ask(question(status), "Asker".into(), "Target".into());
+        let pending = project(AskedQuestionStatus::Pending);
+        let resolved = project(AskedQuestionStatus::Resolved {
+            response: "Answer".into(),
+            options: vec![],
+            at: 3_000.0,
+        });
+        let failed = project(AskedQuestionStatus::Failed {
+            reason: "responder_terminated".into(),
+            at: 4_000.0,
+        });
         assert_eq!(block(&pending[0]).id, block(&resolved[0]).id);
         assert_eq!(
             block(&pending[0]).events[0].arrival_label,
@@ -1314,11 +1265,7 @@ mod chronology_tests {
         };
         assert!(pending.continue_id.is_none());
     }
-}
 
-#[cfg(test)]
-mod paging_identity_tests {
-    use super::AskState;
     #[test]
     fn old_ask_page_cannot_commit_after_selection_replacement_or_return() {
         let mut state = AskState {
@@ -1336,11 +1283,6 @@ mod paging_identity_tests {
         assert!(!state.current_read("a", 4));
         assert!(state.current_read("a", 6));
     }
-}
-
-#[cfg(test)]
-mod exchange_tests {
-    use super::*;
 
     pub(super) fn exchange() -> api::AskExchangeResponse {
         serde_json::from_value(serde_json::json!({

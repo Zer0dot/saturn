@@ -3,10 +3,7 @@ mod model;
 mod view;
 
 use super::sections::{SectionGuardCommand, SectionTarget, SectionsInput};
-use crate::{
-    models::{ModelsState, TierModelsState},
-    production::contract::{CreateCommitted, CreateControls, CreateOptions, CreateTarget},
-};
+use crate::production::contract::{CreateCommitted, CreateControls, CreateOptions, CreateTarget};
 use dioxus::prelude::*;
 use model::Draft;
 
@@ -33,18 +30,25 @@ impl Current {
                 session.user_id == target.user_id && self.input.accepts(session)
             })
     }
+
+    fn guard_target(&self, draft: &Draft) -> SectionTarget {
+        let valid = draft
+            .target
+            .as_ref()
+            .is_some_and(|target| self.accepts(target));
+        draft.guard_target(valid, self.controls.pending)
+    }
 }
 
 pub(super) fn use_precreate(input: SectionsInput, controls: CreateControls) -> PrecreateOutput {
     let mut draft = use_signal(Draft::default);
-    let mut current = use_signal(|| Current {
+    let latest = Current {
         input: input.clone(),
         controls: controls.clone(),
-    });
-    current.set(Current {
-        input: input.clone(),
-        controls: controls.clone(),
-    });
+    };
+    let mut current = use_signal(|| latest.clone());
+    // Unconditional: the view's validity also reads state outside `Current`.
+    current.set(latest);
     let target = controls.target.clone();
     let session = input.session.clone();
     use_effect(use_reactive(
@@ -118,8 +122,6 @@ pub(super) fn use_precreate(input: SectionsInput, controls: CreateControls) -> P
         }
         value.open = true;
     });
-    let models = use_context::<Signal<ModelsState>>();
-    let tiers = use_context::<Signal<TierModelsState>>();
     let read_targets = use_callback(move |_| {
         let Ok(active) = current.try_peek() else {
             return vec![];
@@ -127,11 +129,7 @@ pub(super) fn use_precreate(input: SectionsInput, controls: CreateControls) -> P
         let Ok(value) = draft.try_peek() else {
             return vec![];
         };
-        let valid = value
-            .target
-            .as_ref()
-            .is_some_and(|target| active.accepts(target));
-        vec![value.guard_target(valid, active.controls.pending)]
+        vec![active.guard_target(&value)]
     });
     let on_guard = use_callback(move |command| {
         if !matches!(command,SectionGuardCommand::Discard(ref id) if id=="precreate") {
@@ -150,16 +148,9 @@ pub(super) fn use_precreate(input: SectionsInput, controls: CreateControls) -> P
         value.open = false;
         true
     });
-    let value = draft.read();
-    let render = Current { input, controls };
-    let valid = value
-        .target
-        .as_ref()
-        .is_some_and(|target| render.accepts(target));
-    let targets = vec![value.guard_target(valid, render.controls.pending)];
-    drop(value);
+    let targets = vec![current.peek().guard_target(&draft.read())];
     PrecreateOutput {
-        overlays: rsx! {view::PrecreateView {draft,current,models:models.read().clone(),tiers:tiers.read().clone()}},
+        overlays: rsx! {view::PrecreateView {draft,current}},
         on_open,
         resolve_create,
         on_create_committed,
@@ -195,8 +186,6 @@ mod callback_tests {
         }
     }
     fn root() -> Element {
-        use_context_provider(|| Signal::new(ModelsState::default()));
-        use_context_provider(|| Signal::new(TierModelsState::default()));
         let target = TARGET.with(|current| current.borrow().clone());
         let session = SectionSession {
             user_id: target.user_id.clone(),

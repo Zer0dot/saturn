@@ -28,10 +28,8 @@ pub fn RemoteCursors() -> Element {
             g {
                 key: "{cursor.user_id}",
                 pointer_events: "none",
-                // CSS transition smooths 30Hz position updates
                 style: "transition: transform 50ms linear;",
                 transform: "translate({cursor.world_x}, {cursor.world_y})",
-                // Arrow shape, tip at origin
                 path {
                     d: "M 0 0 L 4 14 L 7 10 L 12 12 L 5.5 7.5 L 10 5.5 Z",
                     fill: "{cursor.color}",

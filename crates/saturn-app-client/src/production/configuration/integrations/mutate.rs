@@ -98,8 +98,6 @@ impl Context {
                 }
             }
             if success {
-                // Announced on the shared expiring stack, never as a
-                // persistent Settings status line.
                 if let Ok(mut toasts) = self.toasts.try_write() {
                     toasts.push(
                         ToastKind::Success,

@@ -1,6 +1,6 @@
 use dioxus::prelude::*;
 
-use crate::components::shell::settings_modal::save_flow::{self, flash_saved};
+use crate::components::shell::settings_modal::save_flow::{self, flash_saved, SaveMark};
 use crate::models::{
     parse_override_inputs, GlobalContextConfig, ModelContextOverride, ModelContextState, ToastState,
 };
@@ -18,53 +18,44 @@ pub fn ModelRowEditor(
     global: GlobalContextConfig,
     active: bool,
 ) -> Element {
-    let mut model_context = use_context::<Signal<ModelContextState>>();
-    let mut toasts = use_context::<Signal<ToastState>>();
-    let mut saving = use_signal(|| false);
-    let mut dirty = use_signal(|| false);
-    let just_saved = use_signal(|| false);
-    let mut error_msg = use_signal(|| None::<String>);
-    let mut max_input = use_signal(String::new);
-    let mut threshold_input = use_signal(String::new);
-    let mut retain_input = use_signal(String::new);
-    let mut output_input = use_signal(String::new);
+    let ed = Editor {
+        inputs: use_signal(Inputs::default),
+        synced: use_signal(|| None),
+        model_context: use_context(),
+        toasts: use_context(),
+        saving: use_signal(|| false),
+        dirty: use_signal(|| false),
+        just_saved: use_signal(|| false),
+        error_msg: use_signal(|| None),
+    };
+    let Editor {
+        mut inputs,
+        mut synced,
+        mut model_context,
+        mut toasts,
+        mut saving,
+        mut dirty,
+        just_saved,
+        mut error_msg,
+    } = ed;
+
     // Dioxus reuses component instances on prop change — resync inputs when the
     // row identity moves or the saved override changes with no pending edits.
-    let mut synced: Signal<Option<(String, Option<ModelContextOverride>)>> = use_signal(|| None);
-
-    let max_now = max_input.read().clone();
-    let threshold_now = threshold_input.read().clone();
-    let retain_now = retain_input.read().clone();
-    let output_now = output_input.read().clone();
+    let now = inputs.read().clone();
     let prev = synced.read().clone();
     if should_resync(
         prev.as_ref(),
         &model_key,
         &current,
-        (&max_now, &threshold_now, &retain_now, &output_now),
+        now.each_ref().map(String::as_str),
     ) {
-        output_input.set(opt_to_string(
-            current.as_ref().and_then(|o| o.max_output_tokens),
-        ));
-        max_input.set(opt_to_string(current.as_ref().and_then(|o| o.max_tokens)));
-        threshold_input.set(opt_to_string(
-            current.as_ref().and_then(|o| o.compact_threshold),
-        ));
-        retain_input.set(opt_to_string(
-            current
-                .as_ref()
-                .and_then(|o| o.retain_percent.map(u64::from)),
-        ));
+        inputs.set(inputs_of(current.as_ref()));
         synced.set(Some((model_key.clone(), current.clone())));
     }
 
     let title = concrete_id.clone();
     let has_override = current.is_some();
-
-    let max_val = max_input.read().clone();
-    let threshold_val = threshold_input.read().clone();
-    let retain_val = retain_input.read().clone();
-    let output_val = output_input.read().clone();
+    let [max_val, threshold_val, retain_val, output_val] = inputs.read().clone();
 
     let save_key = model_key.clone();
     let on_save = move |_| {
@@ -78,23 +69,7 @@ pub fn ModelRowEditor(
         dirty.set(false);
         saving.set(true);
         model_context.write().pending += 1;
-        wasm_bindgen_futures::spawn_local(save_loop(
-            save_key.clone(),
-            has_override,
-            SaveSignals {
-                max_input,
-                threshold_input,
-                retain_input,
-                output_input,
-                model_context,
-                toasts,
-                saving,
-                dirty,
-                just_saved,
-                error_msg,
-                synced,
-            },
-        ));
+        wasm_bindgen_futures::spawn_local(save_loop(save_key.clone(), has_override, ed));
     };
 
     let reset_key = model_key.clone();
@@ -154,14 +129,7 @@ pub fn ModelRowEditor(
                         span { class: "text-[10px] text-gold flex-shrink-0", "override" }
                     }
                 }
-                span {
-                    class: "w-4 text-center text-xs flex-shrink-0",
-                    if saving() {
-                        span { class: "inline-block animate-spin text-mute", title: "Saving…", "⟳" }
-                    } else if just_saved() {
-                        span { class: "text-gold", title: "Saved", "✓" }
-                    }
-                }
+                SaveMark { saving: saving(), just_saved: just_saved() }
                 if has_override {
                     button {
                         class: "text-[11px] px-2 py-0.5 rounded text-mute hover:text-cream hover:bg-gray-800 disabled:opacity-30 flex-shrink-0",
@@ -183,7 +151,7 @@ pub fn ModelRowEditor(
                             min: "1000",
                             placeholder: "{max_placeholder}",
                             value: "{max_val}",
-                            oninput: move |evt| max_input.set(evt.value()),
+                            oninput: move |evt| inputs.write()[MAX] = evt.value(),
                             onchange: on_save.clone(),
                         }
                     }
@@ -196,7 +164,7 @@ pub fn ModelRowEditor(
                             min: "1000",
                             placeholder: "{threshold_placeholder}",
                             value: "{threshold_val}",
-                            oninput: move |evt| threshold_input.set(evt.value()),
+                            oninput: move |evt| inputs.write()[THRESHOLD] = evt.value(),
                             onchange: on_save.clone(),
                         }
                     }
@@ -213,7 +181,7 @@ pub fn ModelRowEditor(
                                 title: "% of the compact threshold to keep after a compaction",
                                 placeholder: "1–90",
                                 value: "{retain_val}",
-                                oninput: move |evt| retain_input.set(evt.value()),
+                                oninput: move |evt| inputs.write()[RETAIN] = evt.value(),
                                 onchange: on_save.clone(),
                             }
                         }
@@ -229,7 +197,7 @@ pub fn ModelRowEditor(
                             title: "Longest reply per request; at most half the context limit",
                             placeholder: "{output_placeholder}",
                             value: "{output_val}",
-                            oninput: move |evt| output_input.set(evt.value()),
+                            oninput: move |evt| inputs.write()[OUTPUT] = evt.value(),
                             onchange: on_save,
                         }
                     }
@@ -241,6 +209,23 @@ pub fn ModelRowEditor(
     }
 }
 
+/// Draft fields, indexed by the constants below.
+type Inputs = [String; 4];
+const MAX: usize = 0;
+const THRESHOLD: usize = 1;
+const RETAIN: usize = 2;
+const OUTPUT: usize = 3;
+
+fn inputs_of(o: Option<&ModelContextOverride>) -> Inputs {
+    let field = |get: fn(&ModelContextOverride) -> Option<u64>| opt_to_string(o.and_then(get));
+    [
+        field(|o| o.max_tokens),
+        field(|o| o.compact_threshold),
+        field(|o| o.retain_percent.map(u64::from)),
+        field(|o| o.max_output_tokens),
+    ]
+}
+
 /// Whether the editor should overwrite its inputs from `current`. Resync on a
 /// row-identity change, or when the saved override moved *and* the user has no
 /// uncommitted edits (inputs still equal the last-synced override) — so an
@@ -249,61 +234,44 @@ fn should_resync(
     prev: Option<&(String, Option<ModelContextOverride>)>,
     model_key: &str,
     current: &Option<ModelContextOverride>,
-    inputs: (&str, &str, &str, &str),
+    inputs: [&str; 4],
 ) -> bool {
-    let Some((prev_key, prev_current)) = prev else {
-        return true;
-    };
-    if prev_key != model_key {
-        return true;
+    match prev {
+        None => true,
+        Some((prev_key, _)) if prev_key != model_key => true,
+        Some((_, prev_current)) => {
+            prev_current != current && inputs_of(prev_current.as_ref()) == inputs
+        }
     }
-    if prev_current == current {
-        return false;
-    }
-    let (max, threshold, retain, output) = inputs;
-    max == opt_to_string(prev_current.as_ref().and_then(|o| o.max_tokens))
-        && threshold == opt_to_string(prev_current.as_ref().and_then(|o| o.compact_threshold))
-        && retain
-            == opt_to_string(
-                prev_current
-                    .as_ref()
-                    .and_then(|o| o.retain_percent.map(u64::from)),
-            )
-        && output == opt_to_string(prev_current.as_ref().and_then(|o| o.max_output_tokens))
 }
 
-/// Grouped signals threaded into `save_loop` (keeps the arg list sane).
-struct SaveSignals {
-    max_input: Signal<String>,
-    threshold_input: Signal<String>,
-    retain_input: Signal<String>,
-    output_input: Signal<String>,
+/// The editor's signals, shared with its detached save loop.
+#[derive(Clone, Copy)]
+struct Editor {
+    inputs: Signal<Inputs>,
+    synced: Signal<Option<(String, Option<ModelContextOverride>)>>,
     model_context: Signal<ModelContextState>,
     toasts: Signal<ToastState>,
     saving: Signal<bool>,
     dirty: Signal<bool>,
     just_saved: Signal<bool>,
     error_msg: Signal<Option<String>>,
-    synced: Signal<Option<(String, Option<ModelContextOverride>)>>,
 }
 
 /// Runs the model's save, then re-runs while `dirty` — edits that landed during
 /// the in-flight request are coalesced into a follow-up write. The caller has
 /// already set `saving` and incremented `pending` for the first pass.
-async fn save_loop(model: String, has_override: bool, sig: SaveSignals) {
-    let SaveSignals {
-        max_input,
-        threshold_input,
-        retain_input,
-        output_input,
+async fn save_loop(model: String, has_override: bool, ed: Editor) {
+    let Editor {
+        inputs,
+        mut synced,
         mut model_context,
         mut toasts,
         mut saving,
         mut dirty,
         just_saved,
         mut error_msg,
-        mut synced,
-    } = sig;
+    } = ed;
     // Tracks server truth across coalesced re-runs so a clear that lands after
     // a create in the same loop still DELETEs instead of taking the skip branch.
     let mut has_override = has_override;
@@ -314,10 +282,7 @@ async fn save_loop(model: String, has_override: bool, sig: SaveSignals) {
             model_context.write().pending += 1;
         }
         first = false;
-        let max_s = max_input.read().clone();
-        let threshold_s = threshold_input.read().clone();
-        let retain_s = retain_input.read().clone();
-        let output_s = output_input.read().clone();
+        let [max_s, threshold_s, retain_s, output_s] = inputs.read().clone();
         let parsed = {
             let st = model_context.read();
             parse_override_inputs(
@@ -454,63 +419,60 @@ mod tests {
     }
 
     #[test]
-    fn should_resync_on_first_mount_and_identity_change() {
-        assert!(should_resync(None, "k", &None, ("", "", "", "")));
-        let prev = ("old".to_string(), None);
-        assert!(should_resync(Some(&prev), "new", &None, ("", "", "", "")));
-    }
-
-    #[test]
-    fn should_resync_skips_when_override_unchanged() {
-        let cur = Some(ovr(Some(1000), None, None));
-        let prev = ("k".to_string(), cur.clone());
-        assert!(!should_resync(Some(&prev), "k", &cur, ("1000", "", "", "")));
-    }
-
-    #[test]
-    fn should_resync_when_override_changed_and_inputs_clean() {
-        // Inputs still equal the last-synced override → safe to adopt the new one.
-        let prev = ("k".to_string(), None);
-        let next = Some(ovr(Some(2000), None, None));
-        assert!(should_resync(Some(&prev), "k", &next, ("", "", "", "")));
-    }
-
-    #[test]
-    fn should_resync_clears_inputs_on_reset_after_add() {
-        // Add persisted an override (synced advanced to Some); Clear deletes it,
-        // so current→None while inputs still hold the saved value — resync clears.
-        let prev = ("k".to_string(), Some(ovr(Some(50000), None, None)));
-        assert!(should_resync(
-            Some(&prev),
-            "k",
-            &None,
-            ("50000", "", "", "")
+    fn should_resync_adopts_saved_overrides_without_clobbering_drafts() {
+        let max = |n| Some(ovr(Some(n), None, None));
+        let resync = |prev: Option<(&str, _)>, current, inputs| {
+            let prev = prev.map(|(key, saved): (&str, _)| (key.to_string(), saved));
+            should_resync(prev.as_ref(), "k", &current, inputs)
+        };
+        let blank = ["", "", "", ""];
+        assert!(resync(None, None, blank), "first mount");
+        assert!(resync(Some(("old", None)), None, blank), "identity change");
+        assert!(!resync(
+            Some(("k", max(1000))),
+            max(1000),
+            ["1000", "", "", ""]
+        ));
+        // Inputs still equal the last-synced override: adopt the new one.
+        assert!(resync(Some(("k", None)), max(2000), blank));
+        // Add persisted (synced advanced), then Clear deleted it: resync clears.
+        assert!(resync(Some(("k", max(50000))), None, ["50000", "", "", ""]));
+        // A landed save must not wipe sibling fields typed meanwhile.
+        assert!(!resync(
+            Some(("k", None)),
+            max(2000),
+            ["2000", "1500", "20", ""]
+        ));
+        assert!(!resync(
+            Some(("k", None)),
+            max(2000),
+            ["2000", "", "", "8000"]
+        ));
+        let threshold = Some(ovr(None, Some(1500), None));
+        assert!(resync(
+            Some(("k", threshold.clone())),
+            max(2000),
+            ["", "1500", "", ""]
+        ));
+        assert!(!resync(
+            Some(("k", threshold)),
+            max(2000),
+            ["", "1600", "", ""]
         ));
     }
 
     #[test]
-    fn should_resync_blocks_clobber_of_mid_edit_siblings() {
-        // Save of field 1 lands (override now has max); user has typed threshold
-        // and retain that aren't committed yet — those inputs must survive.
-        let prev = ("k".to_string(), None);
-        let next = Some(ovr(Some(2000), None, None));
-        assert!(!should_resync(
-            Some(&prev),
-            "k",
-            &next,
-            ("2000", "1500", "20", "")
-        ));
-    }
-
-    #[test]
-    fn should_resync_keeps_an_uncommitted_output_limit() {
-        let prev = ("k".to_string(), None);
-        let next = Some(ovr(Some(2000), None, None));
-        assert!(!should_resync(
-            Some(&prev),
-            "k",
-            &next,
-            ("2000", "", "", "8000")
-        ));
+    fn inputs_follow_the_draft_field_indices() {
+        let full = ModelContextOverride {
+            max_tokens: Some(1),
+            compact_threshold: Some(2),
+            retain_percent: Some(3),
+            max_output_tokens: Some(4),
+        };
+        let inputs = inputs_of(Some(&full));
+        assert_eq!(inputs[MAX], "1");
+        assert_eq!(inputs[THRESHOLD], "2");
+        assert_eq!(inputs[RETAIN], "3");
+        assert_eq!(inputs[OUTPUT], "4");
     }
 }

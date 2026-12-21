@@ -1,4 +1,4 @@
-//! Transport-independent admission/identity rules, also runnable with `rustc --test`.
+//! Transport-independent admission and identity rules.
 use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -61,16 +61,11 @@ impl Flow {
         self.operations.clear();
         self.errors.clear();
         self.waiting.clear();
-        self.fresh_start();
-        true
-    }
-
-    pub fn fresh_start(&mut self) {
-        self.next = self.next.wrapping_add(1);
         self.new_key = format!(
             "production-new:{}",
             self.session.user.as_deref().unwrap_or("signed-out")
         );
+        true
     }
 
     pub fn serial(&mut self) -> u64 {
@@ -111,9 +106,6 @@ impl Flow {
         }
         self.flights.remove(&ticket.key);
         self.operations.remove(&ticket.key);
-        if self.new_key == ticket.key {
-            self.fresh_start();
-        }
         ticket.key = id.to_owned();
         self.flights.insert(ticket.key.clone(), ticket.serial);
         self.operations
@@ -146,6 +138,15 @@ impl Flow {
     }
 }
 
+/// Payload-independent, deterministic default. Existing agents are never renamed.
+pub(super) fn automatic_name<'a>(names: impl IntoIterator<Item = &'a str>) -> String {
+    let names: HashSet<_> = names.into_iter().map(str::to_lowercase).collect();
+    (1..)
+        .map(|number| format!("Agent {number}"))
+        .find(|name| !names.contains(&name.to_lowercase()))
+        .expect("unbounded sequence")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -174,7 +175,6 @@ mod tests {
         let key = flow.new_key.clone();
         let mut ticket = flow.begin(&key, true).unwrap();
         assert!(flow.created(&mut ticket, "created"));
-        assert_eq!(flow.new_key, key); // A stable user-scoped unsent draft survives reloads.
         assert!(flow.finish(&ticket, Some("send failed".into()), false));
         let retry = flow.begin("created", false).unwrap();
         assert_eq!(retry.key, "created");
@@ -184,12 +184,17 @@ mod tests {
     #[test]
     fn identity_aba_cannot_apply_old_completion() {
         let mut flow = flow();
-        let mut ticket = flow.begin("draft", true).unwrap();
-        flow.sync_user(Some("bob".into()));
-        flow.sync_user(Some("alice".into()));
-        assert!(!flow.created(&mut ticket, "foreign-session-id"));
-        assert!(!flow.finish(&ticket, Some("stale".into()), true));
-        assert!(flow.errors.is_empty());
+        for interim in [Some("bob".to_string()), None] {
+            let mut ticket = flow.begin("draft", true).unwrap();
+            let serial = flow.serial();
+            flow.sync_user(interim);
+            flow.sync_user(Some("alice".into()));
+            assert_ne!(flow.serial(), serial);
+            assert!(!flow.current(&ticket));
+            assert!(!flow.created(&mut ticket, "foreign-session-id"));
+            assert!(!flow.finish(&ticket, Some("stale".into()), true));
+            assert!(flow.errors.is_empty());
+        }
     }
 
     #[test]
@@ -204,28 +209,11 @@ mod tests {
         assert_eq!(flow.operations["b"], Operation::Ready);
     }
     #[test]
-    fn serials_prevent_removed_readded_upload_completion_aba() {
-        let mut flow = flow();
-        let old = flow.serial();
-        let replacement = flow.serial();
-        assert_ne!(old, replacement);
-    }
-
-    #[test]
-    fn waits_for_two_agents_are_independent_and_cancel_is_local() {
-        let mut flow = flow();
-        flow.waiting.insert("a".into());
-        flow.waiting.insert("b".into());
-        flow.waiting.remove("b");
-        assert!(flow.waiting.contains("a"));
-    }
-
-    #[test]
     fn stable_start_draft_is_user_scoped_and_survives_new_root() {
         let mut first = flow();
         let key = first.new_key.clone();
-        first.serial();
-        first.fresh_start();
+        let mut ticket = first.begin(&key, true).unwrap();
+        assert!(first.created(&mut ticket, "created"));
         assert_eq!(first.new_key, key);
         assert_eq!(flow().new_key, key);
         first.sync_user(Some("bob".into()));
@@ -261,29 +249,6 @@ mod tests {
     }
 
     #[test]
-    fn mock_transport_partial_failure_never_recreates_on_send_retry() {
-        #[derive(Default)]
-        struct Mock {
-            creates: usize,
-            sends: Vec<String>,
-        }
-        let mut transport = Mock::default();
-        let mut flow = flow();
-        let key = flow.new_key.clone();
-        let mut ticket = flow.begin(&key, true).unwrap();
-        transport.creates += 1;
-        assert!(flow.created(&mut ticket, "real-id"));
-        transport.sends.push(ticket.key.clone());
-        flow.finish(&ticket, Some("transport failure".into()), false);
-        let retry = flow.begin("real-id", false).unwrap();
-        transport.sends.push(retry.key.clone());
-        flow.finish(&retry, None, false);
-        assert_eq!(transport.creates, 1);
-        assert_eq!(transport.sends, ["real-id", "real-id"]);
-        assert!(!flow.current(&ticket));
-    }
-
-    #[test]
     fn failed_create_never_admits_first_send() {
         let mut flow = flow();
         let key = flow.new_key.clone();
@@ -292,20 +257,7 @@ mod tests {
         assert!(!flow.created(&mut ticket, "unexpected"));
         assert_eq!(flow.operations[&key], Operation::CreateFailed);
     }
-}
 
-/// Payload-independent, deterministic default. Existing agents are never renamed.
-pub(super) fn automatic_name<'a>(names: impl IntoIterator<Item = &'a str>) -> String {
-    let names: std::collections::HashSet<_> = names.into_iter().map(str::to_lowercase).collect();
-    (1..)
-        .map(|number| format!("Agent {number}"))
-        .find(|name| !names.contains(&name.to_lowercase()))
-        .expect("unbounded sequence")
-}
-
-#[cfg(test)]
-mod naming_tests {
-    use super::automatic_name;
     #[test]
     fn first_available_neutral_name_never_uses_message_payload() {
         assert_eq!(automatic_name([]), "Agent 1");

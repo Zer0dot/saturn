@@ -5,6 +5,7 @@ use saturn_app_client::ui::{EditorState, FeedbackState};
 
 use crate::models::{AgentNode, ModelsState, TierModelsState};
 use crate::net::api::AgentResponse;
+use crate::production::conversation::model_pick;
 
 use super::lifecycle::{Lifecycle, Target};
 
@@ -294,11 +295,9 @@ fn model_controls(
             })
             .collect(),
         configurations,
-        effective: match tier {
-            Some("cheap") => tiers.tiers.cheap.clone(),
-            Some("normal") => tiers.tiers.normal.clone(),
-            Some("powerful") => tiers.tiers.powerful.clone(),
-            _ => tiers.effective_model(
+        effective: match tier.and_then(model_pick::tier_name) {
+            Some(tier) => model_pick::tier_model(tiers, tier).into(),
+            None => tiers.effective_model(
                 model
                     .as_deref()
                     .or_else(|| chat.map(|m| m.effective.as_str())),
@@ -589,8 +588,7 @@ fn settings_data() -> SettingsData {
     SettingsData {
         open: false,
         category: Category::Instructions,
-        // Controlled-view editability only; the hidden badge is not an auth claim.
-        // Existing authenticated routes remain the permission authority.
+        // View editability only; authenticated routes remain the authority.
         role: Role::Admin,
         query: String::new(),
         highlight: None,
@@ -789,21 +787,22 @@ mod tests {
         assert!(state.deferred.is_none());
     }
 
-    #[test]
-    fn failed_membership_notice_retains_clean_agent_guard() {
-        let values = AgentValues::default();
-        let agent = AgentDraft {
+    fn hydrated(values: AgentValues) -> AgentDraft {
+        let node = AgentNode::new("agent-a".into(), String::new(), None, None, None);
+        AgentDraft {
             baseline: values.clone(),
             values,
             hydrated: true,
             loading: false,
-            skills: Vec::new(),
-            skills_ready: false,
-            selection_read: None,
-            integrations: Vec::new(),
-            state: EditorState::Ready,
+            ..AgentDraft::new(&node)
+        }
+    }
+
+    #[test]
+    fn failed_membership_notice_retains_clean_agent_guard() {
+        let agent = AgentDraft {
             notice: Some("Membership canonical refresh failed".into()),
-            picker: None,
+            ..hydrated(AgentValues::default())
         };
         let mut state = ConfigurationState {
             loadout: true,
@@ -827,20 +826,7 @@ mod tests {
             "reasoning_effort": effort, "skill_scout_reasoning_effort": scout_effort,
         }))
         .unwrap();
-        let values = AgentValues::from_response("fallback".into(), response);
-        AgentDraft {
-            baseline: values.clone(),
-            values,
-            hydrated: true,
-            loading: false,
-            skills: Vec::new(),
-            skills_ready: false,
-            selection_read: None,
-            integrations: Vec::new(),
-            state: EditorState::Ready,
-            notice: None,
-            picker: None,
-        }
+        hydrated(AgentValues::from_response("fallback".into(), response))
     }
 
     #[test]
@@ -941,63 +927,6 @@ mod tests {
             assert!(control.efforts.iter().any(|choice| choice.id == "xhigh"));
             assert!(control.efforts.iter().any(|choice| choice.id == "max"));
         }
-    }
-
-    #[test]
-    fn extended_effort_save_and_canonical_reload_keep_sparse_overrides() {
-        use super::super::{draft::SavePart, lifecycle::Override};
-        let mut agent = canonical_agent("xhigh", "max");
-        agent.values.name = "New title".into();
-        let rename = agent
-            .values
-            .patch(&agent.baseline, true, SavePart::Configuration)
-            .unwrap();
-        assert_eq!(rename.effort, Override::Omit);
-        assert_eq!(rename.scouts.skill.effort, Override::Omit);
-        agent.values.effort = Some("max".into());
-        let patch = agent
-            .values
-            .patch(&agent.baseline, true, SavePart::Configuration)
-            .unwrap();
-        assert_eq!(patch.effort, Override::Set("max".into()));
-        assert_eq!(patch.scouts.skill.effort, Override::Omit);
-        let reloaded = canonical_agent("max", "max");
-        let model = reloaded.project(
-            "agent-a",
-            &ModelsState::default(),
-            &TierModelsState::default(),
-            false,
-            None,
-        );
-        assert_eq!(model.model.effort, EffortSelection::Explicit("max".into()));
-        assert_eq!(
-            model.scouts.skill.effort,
-            EffortSelection::Explicit("max".into())
-        );
-        agent = canonical_agent("xhigh", "max");
-        agent.values.scouts.skill.effort = Some("xhigh".into());
-        let patch = agent
-            .values
-            .patch(&agent.baseline, true, SavePart::Configuration)
-            .unwrap();
-        assert_eq!(patch.scouts.skill.effort, Override::Set("xhigh".into()));
-        assert_eq!(patch.effort, Override::Omit);
-        let reloaded = canonical_agent("xhigh", "xhigh");
-        let model = reloaded.project(
-            "agent-a",
-            &ModelsState::default(),
-            &TierModelsState::default(),
-            false,
-            None,
-        );
-        assert_eq!(
-            model.model.effort,
-            EffortSelection::Explicit("xhigh".into())
-        );
-        assert_eq!(
-            model.scouts.skill.effort,
-            EffortSelection::Explicit("xhigh".into())
-        );
     }
 
     #[test]

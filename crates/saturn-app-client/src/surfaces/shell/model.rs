@@ -3,14 +3,12 @@
 pub enum StartPhase {
     #[default]
     Start,
-    Transitioning,
     Chat,
 }
 impl StartPhase {
     pub fn class(self) -> &'static str {
         match self {
             Self::Start => "start",
-            Self::Transitioning => "transitioning",
             Self::Chat => "chat",
         }
     }
@@ -91,17 +89,6 @@ impl AgentStatus {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum AvatarShape {
     Circle,
-    Rounded,
-    Diamond,
-}
-impl AvatarShape {
-    pub fn class(self) -> &'static str {
-        match self {
-            Self::Circle => "circle",
-            Self::Rounded => "rounded",
-            Self::Diamond => "diamond",
-        }
-    }
 }
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AgentRow {

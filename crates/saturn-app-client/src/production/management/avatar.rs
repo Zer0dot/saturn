@@ -1,5 +1,6 @@
 use super::*;
-use crate::models::{AgentStatus, AvatarWriteGuard};
+use crate::models::AvatarWriteGuard;
+use crate::production::navigation::projection::persistent;
 
 impl Controller {
     pub(super) fn edit_avatar(mut self, session: SectionSession, id: String) {
@@ -33,13 +34,12 @@ impl Controller {
             write_guard: Some(guard),
         };
     }
-    fn avatar_capable(self, id: &str) -> bool {
+    pub(super) fn avatar_capable(self, id: &str) -> bool {
         !id.starts_with("local-")
-            && self.graph.try_peek().is_ok_and(|graph| {
-                graph.nodes.get(id).is_some_and(|node| {
-                    !node.is_ephemeral() && node.status != AgentStatus::Terminated
-                })
-            })
+            && self
+                .graph
+                .try_peek()
+                .is_ok_and(|graph| graph.nodes.get(id).is_some_and(persistent))
     }
     fn avatar_current(self, session: &SectionSession, id: &str, identity: u64) -> bool {
         self.live(session)

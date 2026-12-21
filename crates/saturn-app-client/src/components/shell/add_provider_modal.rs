@@ -143,6 +143,14 @@ pub fn AddProviderModal(
         });
     };
 
+    let mut add_manual = move || {
+        let id = manual_id.read().trim().to_string();
+        if !id.is_empty() && !chosen.read().iter().any(|(m, _)| m == &id) {
+            chosen.write().push((id.clone(), id));
+            manual_id.set(String::new());
+        }
+    };
+
     let testing_now = testing();
     let saving_now = saving();
     let discovered_list = discovered.read().clone();
@@ -302,24 +310,14 @@ pub fn AddProviderModal(
                                 onkeydown: move |e: KeyboardEvent| {
                                     if e.key() == Key::Enter {
                                         e.prevent_default();
-                                        let id = manual_id.read().trim().to_string();
-                                        if !id.is_empty() && !chosen.read().iter().any(|(m, _)| m == &id) {
-                                            chosen.write().push((id.clone(), id));
-                                            manual_id.set(String::new());
-                                        }
+                                        add_manual();
                                     }
                                 },
                             }
                         }
                         button {
                             class: "text-xs px-3 py-1.5 rounded border border-gray-700 text-mute hover:text-cream hover:border-gray-600 flex-shrink-0",
-                            onclick: move |_| {
-                                let id = manual_id.read().trim().to_string();
-                                if !id.is_empty() && !chosen.read().iter().any(|(m, _)| m == &id) {
-                                    chosen.write().push((id.clone(), id));
-                                    manual_id.set(String::new());
-                                }
-                            },
+                            onclick: move |_| add_manual(),
                             "Add"
                         }
                     }

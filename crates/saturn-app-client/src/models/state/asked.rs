@@ -1,10 +1,6 @@
 use std::collections::HashMap;
 
-/// In-flight `ask_agent` relationships; drives the dotted asker→target edge
-/// while a fork answers. Populated on `agent.ask_agent` SSE, removed on the
-/// matching `callback.fulfilled`/`callback.failed`.
-///
-/// Agent-as-asker only — `user.ask_agent` skips this (no user node to anchor to).
+/// In-flight agent `ask_agent` edges, keyed by callback until it settles.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct AskedEdgesState {
     /// `callback_id` → `(asker_id, target_id)`.
@@ -17,10 +13,7 @@ pub struct AskedEdge {
     pub target_id: String,
 }
 
-/// Per-target history of questions asked of an agent; seeded via paginated
-/// backfill from `GET /agents/{id}/asked-questions`, then kept live by
-/// `agent.ask_agent`/`user.ask_agent` SSE. Per-target invalidation counter
-/// lets the Asked tab subscribe to only its own slice (mirrors `InboxStreamState`).
+/// Per-target questions asked of an agent: paged backfill plus live SSE.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct AskedQuestionsState {
     pub by_target: HashMap<String, Vec<AskedQuestion>>,
@@ -29,8 +22,7 @@ pub struct AskedQuestionsState {
 }
 
 impl AskedQuestionsState {
-    /// Appends a live (SSE) ask; no-op if `callback_id` already exists (may have
-    /// arrived via hydration — ids are unique, so a repeat is always a duplicate).
+    /// Appends a live ask; a known `callback_id` only gains missing provenance.
     pub fn push(&mut self, target_id: String, q: AskedQuestion) {
         let entries = self.by_target.entry(target_id.clone()).or_default();
         if let Some(existing) = entries.iter_mut().find(|e| e.callback_id == q.callback_id) {
@@ -48,8 +40,6 @@ impl AskedQuestionsState {
         *self.invalidations.entry(target_id).or_insert(0) += 1;
     }
 
-    /// Finds an entry by callback id, updates its status, and bumps that
-    /// target's invalidation counter.
     pub fn update_status(&mut self, callback_id: &str, status: AskedQuestionStatus) {
         for (target_id, entries) in self.by_target.iter_mut() {
             if let Some(entry) = entries.iter_mut().find(|e| e.callback_id == callback_id) {
@@ -62,10 +52,7 @@ impl AskedQuestionsState {
         }
     }
 
-    /// Merges a fetched page for `target_id`: upserts by `callback_id` (never
-    /// regresses a terminal status to Pending — live SSE can be fresher than
-    /// the fetch). Advances the cursor; `has_more` iff the server returned a
-    /// full page. Bumps invalidation once.
+    /// Upserts a fetched page and advances the cursor; `has_more` iff full.
     pub fn hydrate_page(
         &mut self,
         target_id: String,
@@ -103,10 +90,7 @@ impl AskedQuestionsState {
         }
     }
 
-    /// Upserts a fresh page-0 batch WITHOUT advancing the cursor — for a
-    /// reconnect refresh that picks up changes during the disconnect window
-    /// while leaving scroll pagination intact. Tradeoff: only the newest page
-    /// is repaired; deeper rows stay stale until a full reload.
+    /// Upserts a reconnect page-0 batch without moving the scroll cursor.
     pub fn merge_refresh(&mut self, target_id: String, fetched: Vec<AskedQuestion>) {
         if fetched.is_empty() {
             return;
@@ -149,12 +133,10 @@ impl AskedQuestionsState {
     }
 }
 
-/// Backfill page size for `GET /agents/{id}/asked-questions`. Shared by the
-/// Asked tab's initial/scroll fetches and the SSE reconnect refresh.
+/// Backfill page size for `GET /agents/{id}/asked-questions`.
 pub const ASKED_PAGE_SIZE: usize = 50;
 
-/// Pagination cursor for one target's Asked-tab backfill; held in
-/// `AskedQuestionsState` (not the view) so a stale-hook remount doesn't re-page from zero.
+/// Backfill cursor, held in state so a remount doesn't re-page from zero.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct AskedPage {
     pub next_offset: usize,
@@ -297,74 +279,34 @@ mod asked_tests {
     }
 
     #[test]
-    fn hydrate_page_dedups_by_callback_id_and_advances_cursor() {
+    fn hydrate_page_dedups_advances_cursor_and_never_regresses_terminal() {
         let mut s = AskedQuestionsState::default();
-        // Page 0: two rows, full page (requested 2) → has_more.
+        s.push("t".into(), q("c1", AskedQuestionStatus::Pending));
+        s.push("t".into(), q("c2", resolved()));
+        let bumps = s.invalidations["t"];
+        s.push("t".into(), q("c1", resolved()));
+        assert_eq!(s.invalidations["t"], bumps, "duplicate push is ignored");
+        // Full page: c1 advances to terminal, stale pending c2 stays resolved.
         s.hydrate_page(
-            "t".to_string(),
-            vec![q("c1", AskedQuestionStatus::Pending), q("c2", resolved())],
+            "t".into(),
+            vec![q("c1", resolved()), q("c2", AskedQuestionStatus::Pending)],
             2,
         );
-        // Page 1 overlaps c2 (server window shifted) + adds c3; short page.
+        assert!(s.pages["t"].has_more);
+        // The window shifted: c2 again plus c3 on a short page.
         s.hydrate_page(
-            "t".to_string(),
+            "t".into(),
             vec![q("c2", resolved()), q("c3", AskedQuestionStatus::Pending)],
-            2,
-        );
-        let entries = &s.by_target["t"];
-        assert_eq!(entries.len(), 3, "c2 is not duplicated across pages");
-        let page = &s.pages["t"];
-        // next_offset = 4 (2+2 returned); has_more reflects requested==returned,
-        // not the client-side dedup count.
-        assert_eq!(page.next_offset, 4);
-        assert!(page.initial_loaded);
-    }
-
-    #[test]
-    fn hydrate_page_does_not_regress_terminal_to_pending() {
-        let mut s = AskedQuestionsState::default();
-        s.push("t".to_string(), q("c1", resolved()));
-        // A later (stale) fetch snapshot still shows it pending.
-        s.hydrate_page(
-            "t".to_string(),
-            vec![q("c1", AskedQuestionStatus::Pending)],
-            1,
-        );
-        assert!(
-            s.by_target["t"][0].status.is_terminal(),
-            "a terminal status survives a stale pending hydrate"
-        );
-    }
-
-    #[test]
-    fn hydrate_page_advances_pending_to_terminal() {
-        let mut s = AskedQuestionsState::default();
-        s.push("t".to_string(), q("c1", AskedQuestionStatus::Pending));
-        s.hydrate_page("t".to_string(), vec![q("c1", resolved())], 1);
-        assert!(s.by_target["t"][0].status.is_terminal());
-    }
-
-    #[test]
-    fn has_more_false_on_short_page() {
-        let mut s = AskedQuestionsState::default();
-        s.hydrate_page(
-            "t".to_string(),
-            vec![q("c1", AskedQuestionStatus::Pending)],
             50,
         );
-        assert!(
-            !s.pages["t"].has_more,
-            "1 row for a 50-row request → no more"
-        );
-    }
-
-    #[test]
-    fn push_is_noop_for_existing_callback_id() {
-        let mut s = AskedQuestionsState::default();
-        s.push("t".to_string(), q("c1", AskedQuestionStatus::Pending));
-        let inv = s.invalidations["t"];
-        s.push("t".to_string(), q("c1", resolved()));
-        assert_eq!(s.by_target["t"].len(), 1, "duplicate push ignored");
-        assert_eq!(s.invalidations["t"], inv, "no invalidation bump on dup");
+        let statuses: Vec<(&str, bool)> = s.by_target["t"]
+            .iter()
+            .map(|e| (e.callback_id.as_str(), e.status.is_terminal()))
+            .collect();
+        assert_eq!(statuses, [("c1", true), ("c2", true), ("c3", false)]);
+        // The cursor counts returned rows, not the deduped count.
+        let page = &s.pages["t"];
+        assert_eq!(page.next_offset, 4);
+        assert!(page.initial_loaded && !page.has_more);
     }
 }

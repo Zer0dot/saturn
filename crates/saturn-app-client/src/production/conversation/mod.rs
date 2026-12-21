@@ -16,7 +16,6 @@ mod history;
 pub(super) mod model_pick;
 mod projection;
 mod queue;
-mod reconciliation;
 mod selection_focus;
 mod timeline;
 mod typing;
@@ -130,11 +129,8 @@ pub(super) fn use_conversation(
             ui.write().selected_node = None;
             focus_composer();
         }
-        ShellIntent::CreateAgent => {
-            // C/+ is deferred canvas placement, NOT the New chat orchestration.
-            // Preserve selection/draft and truthfully expose the absent root seam.
-            toasts.write().push(ToastKind::Info, PLACEMENT_NOTICE);
-        }
+        // Canvas placement, not New chat: selection and draft stay untouched.
+        ShellIntent::CreateAgent => toasts.write().push(ToastKind::Info, PLACEMENT_NOTICE),
         ShellIntent::SelectAgent(id) => {
             if graph.peek().nodes.contains_key(&id) {
                 ui.write().selected_node = Some(id);
@@ -283,8 +279,7 @@ pub(super) fn use_conversation(
                     open_file(path);
                 }
             }
-            // Unsupported queue editing/send-now and destructive history rewrite are
-            // never exposed. An injected intent has no effect.
+            // Queue editing, send-now and history rewrite are never exposed.
             _ => {}
         }
     });
@@ -444,31 +439,40 @@ pub(super) fn use_conversation(
     let key = actions.key();
     let selected = ui.read().selected_node.clone();
     let draft = drafts.read().chat.get(&key).cloned().unwrap_or_default();
-    let operation = flow
-        .read()
-        .operations
-        .get(&key)
-        .copied()
-        .unwrap_or_default();
-    let chat_busy = flow.read().busy(&key);
-    let busy = chat_busy || flow.read().busy(&format!("ask:{key}"));
-    let waiting = flow.read().waiting.contains(&key);
-    let agent_working = graph.read().nodes.get(&key).is_some_and(|node| {
+    let flow_now = flow.read();
+    let operation = flow_now.operations.get(&key).copied().unwrap_or_default();
+    let chat_busy = flow_now.busy(&key);
+    let busy = chat_busy || flow_now.busy(&format!("ask:{key}"));
+    let waiting = flow_now.waiting.contains(&key);
+    let error = flow_now.errors.get(&key).cloned();
+    let session_revision = flow_now.session.revision;
+    let create_key = flow_now.new_key.clone();
+    let create_pending = flow_now.busy(&create_key);
+    let create_error = flow_now.errors.get(&create_key).cloned();
+    drop(flow_now);
+    let nodes = graph.read();
+    let node = selected.as_ref().and_then(|id| nodes.nodes.get(id));
+    let agent_working = node.is_some_and(|node| {
         matches!(
             node.status,
             AgentStatus::Executing | AgentStatus::Reconnecting
         )
     });
-    let readonly = selected.as_ref().is_some_and(|id| {
-        graph.read().nodes.get(id).is_none_or(|node| {
+    let readonly = selected.is_some()
+        && node.is_none_or(|node| {
             matches!(node.status, AgentStatus::Terminated) || node.id.starts_with("local-")
-        })
-    });
+        });
+    let compacting = node.and_then(projection::compacting);
+    let agent_error = node.and_then(projection::agent_error);
+    let ask_available =
+        node.is_some_and(|node| !node.id.starts_with("local-") && !node.is_ephemeral());
+    let command_target = node.map(|node| node.title.clone());
+    drop(nodes);
     // While the echo owns the outgoing snapshot, present a cleared composer;
     // the underlying draft stays locked until acceptance or a real failure.
     let echoed = chat_busy && draft.is_priority && operation == Operation::Sending;
     let display = ComposerDisplay {
-        height_owner: format!("{}:{key}", flow.peek().session.revision),
+        height_owner: format!("{session_revision}:{key}"),
         manual_height: draft.manual_height,
         id: "production-composer".into(),
         text: if echoed { String::new() } else { draft.text },
@@ -521,59 +525,41 @@ pub(super) fn use_conversation(
     });
     let mut conversation = conversation_display();
     conversation.working = agent_working;
-    conversation.compacting = graph
-        .read()
-        .nodes
-        .get(&key)
-        .and_then(projection::compacting);
+    conversation.compacting = compacting;
     if let Some(id) = &selected {
         conversation.entries.extend(answers.entries(id));
     }
-    let needs_you = projection::needs_you(&answers.questions());
+    let questions = answers.questions();
+    let needs_you = projection::needs_you(&questions);
     let secure = answer_state.read().secure.clone().and_then(|id| {
-        answers
-            .questions()
+        questions
             .into_iter()
             .find(|question| question.callback_id == id && projection::protected(question))
     });
     let ask_error = selected
         .as_ref()
         .and_then(|id| asks.state.read().errors.get(id).cloned());
-    let agent_error = selected
-        .as_ref()
-        .and_then(|id| graph.read().nodes.get(id).and_then(projection::agent_error));
     let retry_target = selected.clone();
-    let ask_available = selected.as_ref().is_some_and(|id| {
-        graph
-            .read()
-            .nodes
-            .get(id)
-            .is_some_and(|node| !node.id.starts_with("local-") && !node.is_ephemeral())
-    });
-    let command_target = selected
-        .as_ref()
-        .and_then(|id| graph.read().nodes.get(id).map(|node| node.title.clone()));
     let commands = slash_skills
         .read()
         .as_ref()
         .filter(|(id, _)| Some(id) == selected.as_ref())
         .map(|(_, skills)| skills.clone())
         .unwrap_or_default();
-    let error = flow.read().errors.get(&key).cloned();
-    let inbox_error = history.view.read().inbox_error.clone();
-    let removing = !history.view.read().removing.is_empty();
+    let view = history.view.read();
+    let inbox_error = view.inbox_error.clone();
+    let removing = !view.removing.is_empty();
+    let older_failed = view.older_failed;
+    let repair_failed = view.repair_failed;
+    drop(view);
     let older_asks = older_asks();
-    let older_failed = history.view.read().older_failed;
-    let repair_failed = history.view.read().repair_failed;
     let repair = history.sync;
     let preview_display = preview.read().clone();
     let copy_feedback = clipboard.read().feedback.clone();
     let on_copy = use_callback(move |request| clipboard::copy(clipboard, request));
-    let session_revision = flow.read().session.revision;
     let mut retry_history = history.clone();
-    let create_key = actions.flow.read().new_key.clone();
     let picker = selected.is_none().then(|| {
-        let disabled = busy || waiting || actions.flow.read().busy(&create_key);
+        let disabled = busy || waiting || create_pending;
         let (models, tiers) = (models.read(), tiers.read());
         let current = model_pick::effective(&pick.read(), &models, &tiers);
         model_pick::display(
@@ -600,8 +586,8 @@ pub(super) fn use_conversation(
             .is_none()
             .then(|| actions.create_target())
             .flatten(),
-        pending: actions.flow.read().busy(&create_key),
-        error: actions.flow.read().errors.get(&create_key).cloned(),
+        pending: create_pending,
+        error: create_error,
         on_create_only: use_callback(move |target| actions.create_only(target)),
     };
     let submit_disabled = selected.is_some() && model_writes.read().contains(&key);
@@ -721,41 +707,23 @@ fn submit_and_follow(mut view: Signal<history::View>, submit: impl FnOnce() -> b
 }
 
 #[cfg(test)]
-mod submit_follow_tests {
+mod tests {
     use super::*;
-
-    fn run(accepted: bool) -> (Option<bool>, usize) {
-        #[component]
-        fn Root(accepted: bool) -> Element {
-            let view = use_signal(|| {
-                let mut view = history::View::default();
-                view.id = "a".into();
-                view.unseen = 2;
-                view.following.insert("a".into(), false);
-                view
-            });
-            submit_and_follow(view, || accepted);
-            let view = view.peek();
-            let out = format!("{:?}|{}", view.following.get("a"), view.unseen);
-            rsx! { "{out}" }
-        }
-        let mut dom = VirtualDom::new_with_props(Root, RootProps { accepted });
-        dom.rebuild_in_place();
-        let html = dioxus_ssr::render(&dom);
-        let (following, unseen) = html.split_once('|').unwrap();
-        (
-            match following {
-                "Some(true)" => Some(true),
-                "Some(false)" => Some(false),
-                _ => None,
-            },
-            unseen.parse().unwrap(),
-        )
-    }
 
     #[test]
     fn accepted_submit_follows_latest_and_rejected_does_not() {
-        assert_eq!(run(true), (Some(true), 0));
-        assert_eq!(run(false), (Some(false), 2));
+        for (accepted, following, unseen) in [(true, true, 0), (false, false, 2)] {
+            let mut dom = VirtualDom::new(|| rsx! {});
+            dom.rebuild_in_place();
+            dom.in_scope(ScopeId::ROOT, || {
+                let mut view = Signal::new(history::View::default());
+                view.write().id = "a".into();
+                view.write().unseen = 2;
+                view.write().following.insert("a".into(), false);
+                submit_and_follow(view, || accepted);
+                assert_eq!(view.peek().following.get("a"), Some(&following));
+                assert_eq!(view.peek().unseen, unseen);
+            });
+        }
     }
 }

@@ -31,21 +31,23 @@ pub(crate) fn use_embed_lookup(
     let user = use_context::<Signal<CurrentUserState>>();
     let history = use_context::<Signal<HistoryStreamState>>();
     let integrations = use_context::<Signal<IntegrationsState>>();
+    // History is written per streamed event; only its connected epoch matters.
+    let session = use_memo(move || {
+        let stream = history.read();
+        stream.connected.then_some(stream.session_epoch)
+    });
     let scope = use_memo(move || {
+        let session = session()?;
         let agent = agent_with_references()?;
         if ui.read().selected_node.as_deref() != Some(&agent) || agent.starts_with("local-") {
             return None;
         }
         let user = user.read().user.as_ref()?.id.clone();
-        let stream = history.read();
-        if !stream.connected {
-            return None;
-        }
         Some(ReadScope {
             agent,
             user,
             canvas: saturn_app_client::canvas::prefix(),
-            session: stream.session_epoch,
+            session,
         })
     });
     let revision = use_memo(move || integrations.read().embeds.revision);

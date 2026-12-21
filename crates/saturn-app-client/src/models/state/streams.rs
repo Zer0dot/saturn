@@ -5,37 +5,31 @@ use crate::models::{
     history_now_ms, HistoryCache, HistoryEntry, HistoryEpoch, HistorySnapshot, InboxMessage,
 };
 
-/// Per-agent history buffer high watermark: drain when exceeded.
+/// Per-agent buffer watermarks: past HIGH, drain down to LOW.
 pub const HISTORY_BUFFER_HIGH: usize = 200;
-/// Per-agent history buffer low watermark: drain down to this many.
 pub const HISTORY_BUFFER_LOW: usize = 100;
-/// Inbox buffer high watermark: drain when exceeded.
 pub const INBOX_BUFFER_HIGH: usize = 200;
-/// Inbox buffer low watermark: drain down to this many.
 pub const INBOX_BUFFER_LOW: usize = 100;
 /// Cap on preserved-evidence user rows per agent (see `lost_fresh`).
 const LOST_FRESH_CAP: usize = 100;
 
-/// Per-agent SSE history buffer; partitioned so a chatty agent can't evict
-/// another's queued entries. `invalidations` counts structural rewrites
-/// (e.g. compaction) that `HistoryView` refetches on, and drains on reopen.
+/// Per-agent SSE history buffers, so a chatty agent can't evict another's
+/// rows; `invalidations` counts rewrites that force a refetch.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct HistoryStreamState {
     pub cache: HistoryCache,
     pub session_epoch: u64,
     pub decode_revision: u64,
     pub connected: bool,
-    /// High-water assistant sequence learned only from fresh SSE appends.
-    /// REST initial loads/refetches/older pages cannot advance a live-turn fence.
+    /// Highest assistant seq seen on fresh SSE; REST loads never advance it.
     pub assistant_sequence: HashMap<String, i64>,
     user_id: Option<String>,
     arrivals: HashMap<String, u64>,
     pub buffers: HashMap<String, Vec<HistoryEntry>>,
     pub invalidations: HashMap<String, u64>,
-    #[cfg(feature = "ui-production")]
+    #[cfg_attr(not(feature = "ui-production"), allow(dead_code))]
     rewind_revisions: HashMap<String, u64>,
-    /// User rows evicted or invalidated before any drain: kept as reconcile
-    /// evidence (never re-merged) so their pending bubbles can still release.
+    /// Undrained user rows kept as reconcile evidence, never re-merged.
     pub lost_fresh: HashMap<String, Vec<HistoryEntry>>,
 }
 
@@ -72,7 +66,6 @@ impl HistoryStreamState {
         }
     }
 
-    /// Push an entry into the target agent's bucket, applying the per-agent cap.
     pub fn push(&mut self, agent_id: String, entry: HistoryEntry) {
         if entry.role.eq_ignore_ascii_case("assistant") {
             if let Some(seq) = entry.seq {
@@ -110,21 +103,13 @@ impl HistoryStreamState {
         }
     }
 
-    /// Drain preserved user rows whose buffer copy died undrained (eviction or
-    /// invalidation). Reconcile-only evidence — never merge into the view.
+    /// Reconcile-only evidence: never merge these rows into the view.
     pub fn take_lost_fresh(&mut self, agent_id: &str) -> Vec<HistoryEntry> {
-        self.lost_fresh
-            .get_mut(agent_id)
-            .map(std::mem::take)
-            .unwrap_or_default()
+        take(&mut self.lost_fresh, agent_id)
     }
 
-    /// Remove and return all queued entries for an agent (empty Vec if none).
     pub fn take(&mut self, agent_id: &str) -> Vec<HistoryEntry> {
-        self.buffers
-            .get_mut(agent_id)
-            .map(std::mem::take)
-            .unwrap_or_default()
+        take(&mut self.buffers, agent_id)
     }
 
     pub fn arrival_mark(&self, agent_id: &str) -> u64 {
@@ -162,7 +147,6 @@ impl HistoryStreamState {
         }
     }
 
-    /// Non-destructive peek — used to check whether a drain is worth scheduling.
     pub fn has_pending(&self, agent_id: &str) -> bool {
         self.buffers.get(agent_id).is_some_and(|v| !v.is_empty())
     }
@@ -176,27 +160,18 @@ impl HistoryStreamState {
     }
 
     pub fn rewind(&mut self, agent_id: &str) {
-        #[cfg(feature = "ui-production")]
-        {
-            *self
-                .rewind_revisions
-                .entry(agent_id.to_owned())
-                .or_default() += 1;
-        }
+        *self.rewind_revisions.entry(agent_id.into()).or_default() += 1;
         self.invalidate(agent_id);
     }
 
-    /// Marks an agent's cached history stale: clears queued SSE entries (would
-    /// be pre-rewrite garbage) and bumps the counter so HistoryView refetches.
-    /// Cleared user rows survive as `lost_fresh` — the sends they finalize
-    /// still happened, so their bubbles must still reconcile on reopen.
+    /// Drops queued pre-rewrite rows and bumps the refetch counter; user rows
+    /// survive as `lost_fresh` so their bubbles still reconcile on reopen.
     pub fn invalidate(&mut self, agent_id: &str) {
         self.cache.remove(agent_id);
         if let Some(dropped) = self.buffers.remove(agent_id) {
             self.preserve_lost_fresh(agent_id.to_string(), dropped);
         }
-        let counter = self.invalidations.entry(agent_id.to_string()).or_insert(0);
-        *counter += 1;
+        *self.invalidations.entry(agent_id.to_string()).or_default() += 1;
     }
 }
 
@@ -206,8 +181,7 @@ pub struct StreamingState {
     pub reasoning: HashMap<String, String>, // agent_id → accumulated live reasoning
 }
 
-/// Per-agent SSE inbox buffer; mirrors HistoryStreamState's partitioning.
-/// `invalidations` lets AgentPanel subscribe to just its own bumps.
+/// Per-agent SSE inbox buffers, capped like `HistoryStreamState`'s.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct InboxStreamState {
     pub new_messages: HashMap<String, Vec<InboxMessage>>,
@@ -218,138 +192,63 @@ pub struct InboxStreamState {
 
 impl InboxStreamState {
     pub fn push_new(&mut self, agent_id: String, msg: InboxMessage) {
-        let bucket = self.new_messages.entry(agent_id).or_default();
-        bucket.push(msg);
-        if bucket.len() > INBOX_BUFFER_HIGH {
-            let excess = bucket.len() - INBOX_BUFFER_LOW;
-            bucket.drain(..excess);
-        }
+        push_inbox_capped(&mut self.new_messages, agent_id, msg);
     }
 
     pub fn push_processed(&mut self, agent_id: String, id: String) {
-        let bucket = self.processed_ids.entry(agent_id).or_default();
-        bucket.push(id);
-        if bucket.len() > INBOX_BUFFER_HIGH {
-            let excess = bucket.len() - INBOX_BUFFER_LOW;
-            bucket.drain(..excess);
-        }
+        push_inbox_capped(&mut self.processed_ids, agent_id, id);
     }
 
     pub fn push_removed(&mut self, agent_id: String, id: String) {
-        let bucket = self.removed_ids.entry(agent_id).or_default();
-        bucket.push(id);
-        if bucket.len() > INBOX_BUFFER_HIGH {
-            let excess = bucket.len() - INBOX_BUFFER_LOW;
-            bucket.drain(..excess);
-        }
+        push_inbox_capped(&mut self.removed_ids, agent_id, id);
     }
 
     pub fn take_new(&mut self, agent_id: &str) -> Vec<InboxMessage> {
-        self.new_messages
-            .get_mut(agent_id)
-            .map(std::mem::take)
-            .unwrap_or_default()
+        take(&mut self.new_messages, agent_id)
     }
 
     pub fn take_processed(&mut self, agent_id: &str) -> Vec<String> {
-        self.processed_ids
-            .get_mut(agent_id)
-            .map(std::mem::take)
-            .unwrap_or_default()
+        take(&mut self.processed_ids, agent_id)
     }
 
     pub fn take_removed(&mut self, agent_id: &str) -> Vec<String> {
-        self.removed_ids
-            .get_mut(agent_id)
-            .map(std::mem::take)
-            .unwrap_or_default()
+        take(&mut self.removed_ids, agent_id)
     }
 
     pub fn invalidate_agent(&mut self, agent_id: &str) {
-        let n = self.invalidations.entry(agent_id.to_string()).or_insert(0);
-        *n += 1;
+        *self.invalidations.entry(agent_id.to_string()).or_default() += 1;
     }
 }
 
-#[cfg(test)]
-mod lost_fresh_tests {
-    use super::{HistoryStreamState, HISTORY_BUFFER_HIGH, LOST_FRESH_CAP};
-    use crate::models::HistoryEntry;
-
-    fn row(from: &str, content: &str, seq: i64) -> HistoryEntry {
-        HistoryEntry {
-            integration_ids: Vec::new(),
-            origin: None,
-            msg_type: None,
-            message_id: None,
-            role: "user".to_string(),
-            content: serde_json::Value::String(content.to_string()),
-            created_at: 100.0,
-            seq: Some(seq),
-            from: Some(from.to_string()),
-        }
-    }
-
-    #[test]
-    fn eviction_preserves_user_rows_as_lost_fresh() {
-        // Card closed long enough for the cap to evict a user row: its
-        // reconcile evidence must survive or its bubble ghosts forever.
-        let mut s = HistoryStreamState::default();
-        s.push("a".into(), row("user:u1:Alice", "answer", 0));
-        for i in 1..=(HISTORY_BUFFER_HIGH as i64) {
-            s.push("a".into(), row("self", "agent chatter", i));
-        }
-        let lost = s.take_lost_fresh("a");
-        assert_eq!(lost.len(), 1, "only the evicted user row is preserved");
-        assert_eq!(lost[0].from.as_deref(), Some("user:u1:Alice"));
-        assert!(s.take_lost_fresh("a").is_empty(), "take drains");
-        assert!(s.has_pending("a"), "surviving buffer rows untouched");
-    }
-
-    #[test]
-    fn invalidate_preserves_user_rows_as_lost_fresh() {
-        let mut s = HistoryStreamState::default();
-        s.push("a".into(), row("user:u1:Alice", "answer", 1));
-        s.push("a".into(), row("self", "reply", 2));
-        s.invalidate("a");
-        assert!(s.take("a").is_empty(), "buffer cleared by invalidation");
-        let lost = s.take_lost_fresh("a");
-        assert_eq!(lost.len(), 1);
-        assert_eq!(lost[0].from.as_deref(), Some("user:u1:Alice"));
-    }
-
-    #[test]
-    fn lost_fresh_is_capped_dropping_oldest() {
-        let mut s = HistoryStreamState::default();
-        for i in 0..=(HISTORY_BUFFER_HIGH as i64) {
-            s.push("a".into(), row("user:u1:Alice", &format!("m{i}"), i));
-        }
-        let lost = s.take_lost_fresh("a");
-        assert_eq!(lost.len(), LOST_FRESH_CAP);
-        assert_eq!(
-            lost[0].content,
-            serde_json::Value::String("m1".into()),
-            "oldest evidence row dropped once over the cap"
-        );
+fn push_inbox_capped<T>(buffers: &mut HashMap<String, Vec<T>>, agent_id: String, item: T) {
+    let bucket = buffers.entry(agent_id).or_default();
+    bucket.push(item);
+    if bucket.len() > INBOX_BUFFER_HIGH {
+        bucket.drain(..bucket.len() - INBOX_BUFFER_LOW);
     }
 }
 
+fn take<T>(buffers: &mut HashMap<String, Vec<T>>, agent_id: &str) -> Vec<T> {
+    buffers
+        .get_mut(agent_id)
+        .map(std::mem::take)
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
-mod history_cache_stream_tests {
+mod tests {
     use super::*;
 
     fn row(seq: i64) -> HistoryEntry {
-        HistoryEntry {
-            integration_ids: Vec::new(),
-            origin: None,
-            msg_type: None,
-            message_id: None,
-            role: "assistant".into(),
-            content: serde_json::json!(seq),
-            created_at: 1.0,
-            seq: Some(seq),
-            from: Some("self".into()),
-        }
+        HistoryEntry::test_row(seq, "assistant", "self")
+    }
+
+    fn user_row(seq: i64) -> HistoryEntry {
+        HistoryEntry::test_row(seq, "user", "user:u1:Alice")
+    }
+
+    fn seqs(rows: &[HistoryEntry]) -> Vec<i64> {
+        rows.iter().map(|row| row.seq.unwrap()).collect()
     }
 
     fn admitted() -> HistoryStreamState {
@@ -370,6 +269,34 @@ mod history_cache_stream_tests {
     }
 
     #[test]
+    fn eviction_and_invalidation_preserve_user_rows_as_capped_lost_fresh() {
+        // A closed card's evicted user row must survive as reconcile evidence
+        // or its bubble ghosts forever. Selection is by sender, not role.
+        let not_user_sent = |seq| HistoryEntry::test_row(seq, "user", "self");
+        let mut s = HistoryStreamState::default();
+        s.push("a".into(), user_row(0));
+        for i in 1..=(HISTORY_BUFFER_HIGH as i64) {
+            s.push("a".into(), not_user_sent(i));
+        }
+        assert_eq!(seqs(&s.take_lost_fresh("a")), [0]);
+        assert!(s.take_lost_fresh("a").is_empty(), "take drains");
+        assert!(s.has_pending("a"), "surviving buffer rows untouched");
+
+        s.push("b".into(), user_row(1));
+        s.push("b".into(), not_user_sent(2));
+        s.invalidate("b");
+        assert!(s.take("b").is_empty(), "buffer cleared by invalidation");
+        assert_eq!(seqs(&s.take_lost_fresh("b")), [1]);
+
+        for i in 0..=(HISTORY_BUFFER_HIGH as i64) {
+            s.push("c".into(), user_row(i));
+        }
+        let lost = s.take_lost_fresh("c");
+        assert_eq!(lost.len(), LOST_FRESH_CAP);
+        assert_eq!(lost[0].seq, Some(1), "oldest evidence dropped over the cap");
+    }
+
+    #[test]
     fn retained_snapshot_survives_closed_agent_buffer_eviction_without_holes() {
         let mut stream = admitted();
         let epoch = stream.epoch("a");
@@ -377,12 +304,11 @@ mod history_cache_stream_tests {
             stream.push("a".into(), row(seq));
         }
         assert!(stream.buffers["a"].len() < 350);
-        assert_eq!(stream.cache.peek("a").unwrap().entries.len(), 350);
-        assert_eq!(stream.epoch("a"), epoch);
         assert_eq!(
-            stream.cache.peek("a").unwrap().entries.last().unwrap().seq,
-            Some(350)
+            seqs(&stream.cache.peek("a").unwrap().entries),
+            (1..=350).collect::<Vec<_>>()
         );
+        assert_eq!(stream.epoch("a"), epoch);
     }
 
     #[test]
@@ -434,67 +360,52 @@ mod history_cache_stream_tests {
     #[test]
     fn disconnect_keeps_reconcile_evidence_but_identity_change_clears_it() {
         let mut stream = admitted();
-        let mut entry = row(2);
-        entry.from = Some("user:u:Name".into());
-        stream.push("a".into(), entry);
+        stream.push("a".into(), user_row(2));
         stream.set_connected(false);
         assert_eq!(stream.lost_fresh["a"].len(), 1);
         stream.sync_user(None);
         assert!(stream.lost_fresh.is_empty());
     }
-}
 
-#[cfg(test)]
-mod page_admission_race_tests {
-    use super::*;
-
-    fn snapshot(first: i64, last: i64) -> HistorySnapshot {
-        HistorySnapshot {
+    #[test]
+    fn older_page_admission_preserves_undrained_live_rows_after_buffer_overflow() {
+        let snapshot = |first: i64, last: i64| HistorySnapshot {
             entries: (first..=last).map(row).collect(),
             all_loaded: false,
             offset: (last - first + 1) as u32,
             ..Default::default()
-        }
-    }
-
-    fn row(seq: i64) -> HistoryEntry {
-        HistoryEntry {
-            integration_ids: Vec::new(),
-            origin: None,
-            msg_type: None,
-            message_id: None,
-            role: "Assistant".into(),
-            content: serde_json::json!(seq),
-            created_at: 1.0,
-            seq: Some(seq),
-            from: Some("self".into()),
-        }
-    }
-
-    #[test]
-    fn older_page_admission_preserves_undrained_live_rows_after_buffer_overflow() {
+        };
         let mut stream = HistoryStreamState::default();
         let mut held = snapshot(191, 240);
         stream.cache.admit("a", &held, history_now_ms());
         let epoch = stream.epoch("a");
         stream.push("a".into(), row(241));
-        let page = snapshot(141, 190);
-        held.prepend_older(page.entries, 50, 50);
+        held.prepend_older(snapshot(141, 190).entries, 50, 50);
         stream.cache.admit("a", &held, history_now_ms());
         for seq in 242..=450 {
             stream.push("a".into(), row(seq));
         }
         let mut reopened = stream.cache.get("a", history_now_ms()).unwrap();
         reopened.merge_live(stream.take("a"));
-        assert_eq!(
-            reopened
-                .entries
-                .iter()
-                .map(|entry| entry.seq.unwrap())
-                .collect::<Vec<_>>(),
-            (141..=450).collect::<Vec<_>>()
-        );
+        assert_eq!(seqs(&reopened.entries), (141..=450).collect::<Vec<_>>());
         assert_eq!(reopened.offset, 310);
         assert_eq!(stream.epoch("a"), epoch);
+    }
+
+    #[test]
+    fn inbox_buffers_cap_per_agent_and_drain_on_take() {
+        let mut s = InboxStreamState::default();
+        for i in 0..=INBOX_BUFFER_HIGH {
+            s.push_processed("a".into(), i.to_string());
+        }
+        s.push_removed("b".into(), "m".into());
+        let processed = s.take_processed("a");
+        assert_eq!(processed.len(), INBOX_BUFFER_LOW);
+        assert_eq!(
+            processed[0],
+            (INBOX_BUFFER_HIGH + 1 - INBOX_BUFFER_LOW).to_string()
+        );
+        assert!(s.take_processed("a").is_empty());
+        assert_eq!(s.take_removed("b"), ["m"]);
     }
 }

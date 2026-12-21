@@ -1,12 +1,13 @@
 use dioxus::prelude::*;
 
 use crate::components::card::history::items::fork_up_to_seq;
+use crate::helpers::dom::revoke_object_urls;
 use crate::models::{DraftsState, PendingFile, ToastKind, ToastState, UiState};
 use crate::net::api;
 
-/// Replace the composer draft with `text`; `focus` requests composer focus
-/// (skip when the panel isn't switching there). Staged files are dropped and
-/// returned — the caller must revoke their object URLs.
+/// Replace the composer draft with `text`; returns the dropped staged files
+/// to revoke. `focus` requests composer focus (skip when the panel isn't
+/// switching there).
 fn prefill_composer(
     drafts: &mut DraftsState,
     ui: &mut UiState,
@@ -23,7 +24,7 @@ fn prefill_composer(
 }
 
 /// Wraps a chat bubble with a hover-revealed action row underneath:
-/// Fork From (stub), Edit (user messages only, confirm-gated), Copy.
+/// Fork From, Edit (user messages only, confirm-gated), Copy.
 #[component]
 pub(in crate::components::card::history) fn BubbleWithActions(
     agent_id: String,
@@ -88,8 +89,8 @@ fn ActionRow(
     let copy_text = text.clone();
     let edit_agent = agent_id.clone();
     let edit_text = text.clone();
-    let fork_agent = agent_id.clone();
-    let fork_text = text.clone();
+    let fork_agent = agent_id;
+    let fork_text = text;
     let copy_class = if copied() {
         "text-good"
     } else {
@@ -136,12 +137,10 @@ fn ActionRow(
                                 match api::revert_agent(&aid, anchor).await {
                                     Ok(()) => {
                                         // Prefill only after the rewind landed.
-                                        let removed = {
-                                            let mut d = drafts.write();
-                                            let mut u = ui.write();
-                                            prefill_composer(&mut d, &mut u, &aid, &t, true)
-                                        };
-                                        crate::helpers::dom::revoke_object_urls(&removed);
+                                        let removed = prefill_composer(
+                                            &mut drafts.write(), &mut ui.write(), &aid, &t, true,
+                                        );
+                                        revoke_object_urls(&removed);
                                     }
                                     Err(e) => {
                                         toasts
@@ -191,14 +190,14 @@ fn ActionRow(
                                                 on_src
                                             };
                                             if let Some(t) = prefill {
-                                                let removed = {
-                                                    let mut d = drafts.write();
-                                                    let mut u = ui.write();
-                                                    prefill_composer(
-                                                        &mut d, &mut u, &copy.id, &t, switched,
-                                                    )
-                                                };
-                                                crate::helpers::dom::revoke_object_urls(&removed);
+                                                let removed = prefill_composer(
+                                                    &mut drafts.write(),
+                                                    &mut ui.write(),
+                                                    &copy.id,
+                                                    &t,
+                                                    switched,
+                                                );
+                                                revoke_object_urls(&removed);
                                             }
                                             toasts.write().push(
                                                 ToastKind::Success,
@@ -263,7 +262,7 @@ fn ActionRow(
     }
 }
 
-fn fork_icon() -> Element {
+fn icon(shape: Element) -> Element {
     rsx! {
         svg {
             class: "w-3 h-3",
@@ -273,87 +272,61 @@ fn fork_icon() -> Element {
             stroke_width: "2",
             stroke_linecap: "round",
             stroke_linejoin: "round",
-            line { x1: "6", y1: "3", x2: "6", y2: "15" }
-            circle { cx: "18", cy: "6", r: "3" }
-            circle { cx: "6", cy: "18", r: "3" }
-            path { d: "M18 9a9 9 0 0 1-9 9" }
+            {shape}
         }
     }
+}
+
+fn fork_icon() -> Element {
+    icon(rsx! {
+        line { x1: "6", y1: "3", x2: "6", y2: "15" }
+        circle { cx: "18", cy: "6", r: "3" }
+        circle { cx: "6", cy: "18", r: "3" }
+        path { d: "M18 9a9 9 0 0 1-9 9" }
+    })
 }
 
 fn pencil_icon() -> Element {
-    rsx! {
-        svg {
-            class: "w-3 h-3",
-            view_box: "0 0 24 24",
-            fill: "none",
-            stroke: "currentColor",
-            stroke_width: "2",
-            stroke_linecap: "round",
-            stroke_linejoin: "round",
-            path { d: "M17 3a2.828 2.828 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z" }
-        }
-    }
+    icon(rsx! {
+        path { d: "M17 3a2.828 2.828 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z" }
+    })
 }
 
 fn copy_icon() -> Element {
-    rsx! {
-        svg {
-            class: "w-3 h-3",
-            view_box: "0 0 24 24",
-            fill: "none",
-            stroke: "currentColor",
-            stroke_width: "2",
-            stroke_linecap: "round",
-            stroke_linejoin: "round",
-            rect { x: "9", y: "9", width: "13", height: "13", rx: "2", ry: "2" }
-            path { d: "M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" }
-        }
-    }
+    icon(rsx! {
+        rect { x: "9", y: "9", width: "13", height: "13", rx: "2", ry: "2" }
+        path { d: "M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" }
+    })
 }
 
 fn check_icon() -> Element {
-    rsx! {
-        svg {
-            class: "w-3 h-3",
-            view_box: "0 0 24 24",
-            fill: "none",
-            stroke: "currentColor",
-            stroke_width: "2",
-            stroke_linecap: "round",
-            stroke_linejoin: "round",
-            polyline { points: "20 6 9 17 4 12" }
-        }
-    }
+    icon(rsx! {
+        polyline { points: "20 6 9 17 4 12" }
+    })
 }
 
 fn x_icon() -> Element {
-    rsx! {
-        svg {
-            class: "w-3 h-3",
-            view_box: "0 0 24 24",
-            fill: "none",
-            stroke: "currentColor",
-            stroke_width: "2",
-            stroke_linecap: "round",
-            stroke_linejoin: "round",
-            line { x1: "18", y1: "6", x2: "6", y2: "18" }
-            line { x1: "6", y1: "6", x2: "18", y2: "18" }
-        }
-    }
+    icon(rsx! {
+        line { x1: "18", y1: "6", x2: "6", y2: "18" }
+        line { x1: "6", y1: "6", x2: "18", y2: "18" }
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn provide_contexts() {
+        use_context_provider(|| Signal::new(DraftsState::default()));
+        use_context_provider(|| Signal::new(UiState::default()));
+        use_context_provider(|| Signal::new(ToastState::default()));
+    }
+
     // Never settle past `rebuild_in_place` — effects would hit web_sys off wasm.
-    fn render_with_seq(can_edit: bool, text: &str, seq: Option<i64>) -> String {
+    fn render_bubble(can_edit: bool, text: &str, seq: Option<i64>) -> String {
         #[component]
         fn Root(can_edit: bool, text: String, seq: Option<i64>) -> Element {
-            use_context_provider(|| Signal::new(DraftsState::default()));
-            use_context_provider(|| Signal::new(UiState::default()));
-            use_context_provider(|| Signal::new(ToastState::default()));
+            provide_contexts();
             rsx! {
                 BubbleWithActions {
                     agent_id: "a1".to_string(),
@@ -366,11 +339,12 @@ mod tests {
                 }
             }
         }
+        let text = text.to_string();
         let mut dom = VirtualDom::new_with_props(
             Root,
             RootProps {
                 can_edit,
-                text: text.to_string(),
+                text,
                 seq,
             },
         );
@@ -378,80 +352,12 @@ mod tests {
         dioxus_ssr::render(&dom)
     }
 
-    fn render(can_edit: bool, text: &str) -> String {
-        render_with_seq(can_edit, text, Some(3))
-    }
-
-    #[test]
-    fn user_bubbles_offer_fork_edit_copy() {
-        let html = render(true, "hello");
-        assert!(html.contains("Fork From"), "{html}");
-        assert!(html.contains("Edit message"), "{html}");
-        assert!(html.contains("Copy message"), "{html}");
-    }
-
-    #[test]
-    fn agent_bubbles_have_no_edit() {
-        let html = render(false, "hello");
-        assert!(!html.contains("Edit message"), "{html}");
-        assert!(html.contains("Fork From"), "{html}");
-        assert!(html.contains("Copy message"), "{html}");
-    }
-
-    // The reveal mechanics live in two places: the named group on the wrapper
-    // and the gated classes on the row — losing either kills hover reveal.
-    #[test]
-    // focus-within keeps the tabbable buttons from being invisible-but-active.
-    fn actions_start_hidden_and_reveal_on_hover_or_focus() {
-        let html = render(true, "hello");
-        assert!(html.contains("group/bubble"), "{html}");
-        assert!(html.contains("opacity-0"), "{html}");
-        assert!(html.contains("group-hover/bubble:opacity-100"), "{html}");
-        assert!(
-            html.contains("group-focus-within/bubble:opacity-100"),
-            "{html}"
-        );
-        assert!(html.contains("pointer-events-none"), "{html}");
-        assert!(
-            html.contains("group-hover/bubble:pointer-events-auto"),
-            "{html}"
-        );
-        assert!(
-            html.contains("group-focus-within/bubble:pointer-events-auto"),
-            "{html}"
-        );
-    }
-
-    #[test]
-    fn reset_confirm_absent_in_initial_render() {
-        let html = render(true, "hello");
-        assert!(!html.contains("Reset conversation?"), "{html}");
-    }
-
-    // Reasoning-only / attachment-only entries have no text worth copying.
-    #[test]
-    fn copy_hidden_when_message_has_no_text() {
-        let html = render(false, "");
-        assert!(!html.contains("Copy message"), "{html}");
-        assert!(html.contains("Fork From"), "{html}");
-    }
-
-    // Old-Saturn rows without seq have no anchor to fork or revert from.
-    #[test]
-    fn fork_hidden_without_a_seq_anchor() {
-        let html = render_with_seq(false, "hello", None);
-        assert!(!html.contains("Fork From"), "{html}");
-        assert!(html.contains("Copy message"), "{html}");
-    }
-
     // Renders ActionRow directly with pre-set state, which SSR can't reach
     // through BubbleWithActions (no click events off-wasm).
     fn render_row(confirming: bool, copied: bool, align_end: bool) -> String {
         #[component]
         fn Root(confirming: bool, copied: bool, align_end: bool) -> Element {
-            use_context_provider(|| Signal::new(DraftsState::default()));
-            use_context_provider(|| Signal::new(UiState::default()));
-            use_context_provider(|| Signal::new(ToastState::default()));
+            provide_contexts();
             let confirming = use_signal(move || confirming);
             let copied = use_signal(move || copied);
             rsx! {
@@ -467,33 +373,67 @@ mod tests {
                 }
             }
         }
-        let mut dom = VirtualDom::new_with_props(
-            Root,
-            RootProps {
-                confirming,
-                copied,
-                align_end,
-            },
-        );
+        let props = RootProps {
+            confirming,
+            copied,
+            align_end,
+        };
+        let mut dom = VirtualDom::new_with_props(Root, props);
         dom.rebuild_in_place();
         dioxus_ssr::render(&dom)
+    }
+
+    // Old-Saturn rows without seq have no anchor to fork or revert from;
+    // reasoning-only / attachment-only entries have no text worth copying.
+    #[test]
+    fn actions_follow_editability_anchor_and_text() {
+        let cases = [
+            (true, "hello", Some(3), [true, true, true]),
+            (false, "hello", Some(3), [true, false, true]),
+            (false, "", Some(3), [true, false, false]),
+            (false, "hello", None, [false, false, true]),
+        ];
+        for (can_edit, text, seq, shown) in cases {
+            let html = render_bubble(can_edit, text, seq);
+            for (label, shown) in ["Fork From", "Edit message", "Copy message"]
+                .iter()
+                .zip(shown)
+            {
+                assert_eq!(html.contains(label), shown, "{label}: {html}");
+            }
+            assert!(!html.contains("Reset conversation?"), "{html}");
+        }
+    }
+
+    // The reveal mechanics live in two places: the named group on the wrapper
+    // and the gated classes on the row — losing either kills hover reveal;
+    // focus-within keeps the tabbable buttons from being invisible-but-active.
+    #[test]
+    fn actions_start_hidden_and_reveal_on_hover_or_focus() {
+        let html = render_bubble(true, "hello", Some(3));
+        for class in [
+            "group/bubble",
+            "opacity-0",
+            "group-hover/bubble:opacity-100",
+            "group-focus-within/bubble:opacity-100",
+            "pointer-events-none",
+            "group-hover/bubble:pointer-events-auto",
+            "group-focus-within/bubble:pointer-events-auto",
+        ] {
+            assert!(html.contains(class), "{class}: {html}");
+        }
     }
 
     // Confirming replaces the icons with the reset prompt, ✗ before ✓ so a
     // double-click on the pencil's slot cancels instead of confirming.
     #[test]
-    fn confirm_state_shows_prompt_with_cancel_before_confirm() {
+    fn confirm_state_shows_readable_prompt_with_cancel_before_confirm() {
         let html = render_row(true, false, false);
         assert!(html.contains("Reset conversation?"), "{html}");
         assert!(!html.contains("Fork From"), "{html}");
         let cancel = html.find("Cancel").expect("cancel button");
         let confirm = html.find("Confirm reset").expect("confirm button");
         assert!(cancel < confirm, "{html}");
-    }
-
-    #[test]
-    fn reset_confirmation_is_readable_and_interactive_without_hover() {
-        let html = render_row(true, false, false);
         assert!(html.contains("min-h-8 text-xs opacity-100 pointer-events-auto"));
         assert!(!html.contains("opacity-0"));
         assert!(!html.contains("pointer-events-none"));
@@ -508,21 +448,18 @@ mod tests {
         assert!(!html.contains("Copy message"), "{html}");
     }
 
-    #[test]
-    fn align_end_right_aligns_the_row() {
-        assert!(render_row(false, false, true).contains("justify-end"));
-        assert!(render_row(false, false, false).contains("justify-start"));
-    }
-
     // The h-4 height token is mirrored by the streaming/pending spacers; their
     // tests pin those, this pins the row itself — change all three together.
     #[test]
-    fn action_row_height_matches_the_reserved_spacers() {
-        assert!(render_row(false, false, false).contains("h-4"));
+    fn row_alignment_and_reserved_height() {
+        let start = render_row(false, false, false);
+        assert!(start.contains("justify-start"));
+        assert!(start.contains("h-4"));
+        assert!(render_row(false, false, true).contains("justify-end"));
     }
 
     #[test]
-    fn prefill_replaces_draft_and_returns_staged_files_for_revocation() {
+    fn prefill_replaces_draft_and_drops_staged_files() {
         let mut drafts = DraftsState::default();
         drafts.set_chat_text("a1", "in-progress draft".to_string());
         drafts.add_file(
@@ -541,9 +478,9 @@ mod tests {
         assert_eq!(ui.focus_composer.as_deref(), Some("a1"));
 
         // focus=false: draft still lands, but no stale focus request is left.
-        let mut ui2 = UiState::default();
-        prefill_composer(&mut drafts, &mut ui2, "a2", "quiet text", false);
+        let mut quiet_ui = UiState::default();
+        prefill_composer(&mut drafts, &mut quiet_ui, "a2", "quiet text", false);
         assert_eq!(drafts.chat_text("a2"), "quiet text");
-        assert!(ui2.focus_composer.is_none());
+        assert!(quiet_ui.focus_composer.is_none());
     }
 }

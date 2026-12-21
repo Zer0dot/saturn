@@ -56,29 +56,25 @@ fn set_edge_position(
     let Some(element) = document.get_element_by_id(element_id) else {
         return;
     };
-    let Some(position) = edge_position(positions, from, to) else {
+    let Some((x1, y1, x2, y2)) = edge_position(positions, from, to) else {
         let _ = element.set_attribute("visibility", "hidden");
         return;
     };
-    let _ = element.set_attribute("x1", &position.x1.to_string());
-    let _ = element.set_attribute("y1", &position.y1.to_string());
-    let _ = element.set_attribute("x2", &position.x2.to_string());
-    let _ = element.set_attribute("y2", &position.y2.to_string());
+    for (name, value) in [("x1", x1), ("y1", y1), ("x2", x2), ("y2", y2)] {
+        let _ = element.set_attribute(name, &value.to_string());
+    }
     let _ = element.set_attribute("visibility", "visible");
 }
 
-#[derive(Debug, PartialEq)]
-struct EdgePosition {
-    x1: f64,
-    y1: f64,
-    x2: f64,
-    y2: f64,
-}
-
-fn edge_position(positions: &NodePositions, from: &str, to: &str) -> Option<EdgePosition> {
+/// Line endpoints, or `None` while either node is unplaced.
+pub(super) fn edge_position(
+    positions: &NodePositions,
+    from: &str,
+    to: &str,
+) -> Option<(f64, f64, f64, f64)> {
     let (x1, y1) = positions.xy(from)?;
     let (x2, y2) = positions.xy(to)?;
-    Some(EdgePosition { x1, y1, x2, y2 })
+    Some((x1, y1, x2, y2))
 }
 
 #[cfg(test)]
@@ -87,34 +83,21 @@ mod tests {
     use crate::models::Position;
 
     #[test]
-    fn edge_batch_resolves_each_complete_topology_edge_once() {
+    fn edge_endpoints_need_both_nodes_placed() {
         let mut positions = NodePositions::default();
         positions.insert("a".into(), Position::at(1.0, 2.0));
         positions.insert("b".into(), Position::at(3.0, 4.0));
         positions.insert("c".into(), Position::at(5.0, 6.0));
 
-        let updates: Vec<_> = [("a", "b"), ("b", "c"), ("a", "z")]
-            .into_iter()
-            .filter_map(|(from, to)| edge_position(&positions, from, to))
-            .collect();
-
         assert_eq!(
-            updates,
-            vec![
-                EdgePosition {
-                    x1: 1.0,
-                    y1: 2.0,
-                    x2: 3.0,
-                    y2: 4.0,
-                },
-                EdgePosition {
-                    x1: 3.0,
-                    y1: 4.0,
-                    x2: 5.0,
-                    y2: 6.0,
-                },
-            ]
+            edge_position(&positions, "a", "b"),
+            Some((1.0, 2.0, 3.0, 4.0))
         );
+        assert_eq!(
+            edge_position(&positions, "b", "c"),
+            Some((3.0, 4.0, 5.0, 6.0))
+        );
+        assert_eq!(edge_position(&positions, "a", "z"), None);
     }
 
     #[test]

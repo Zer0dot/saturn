@@ -49,12 +49,11 @@ pub fn SimLoop() -> Element {
             let cache_c = cache_c.clone();
 
             *cb.borrow_mut() = Some(Closure::new(move || {
+                let doc = web_sys::window().and_then(|w| w.document());
                 // Browsers may throttle rAF to ~1fps when hidden — skip stale work.
-                if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
-                    if doc.hidden() {
-                        schedule_next_frame(&cb_clone, &raf_id_clone);
-                        return;
-                    }
+                if doc.as_ref().is_some_and(|d| d.hidden()) {
+                    schedule_next_frame(&cb_clone, &raf_id_clone);
+                    return;
                 }
 
                 // CSS-animated particles: per-frame is an O(1) expiry check,
@@ -134,9 +133,9 @@ pub fn SimLoop() -> Element {
                 }
 
                 if positions_changed {
-                    if let Some(document) = web_sys::window().and_then(|window| window.document()) {
+                    if let Some(document) = &doc {
                         crate::components::graph::sync_document_positions(
-                            &document,
+                            document,
                             &graph.peek(),
                             &positions.peek(),
                             &asked_edges.peek(),
@@ -150,7 +149,7 @@ pub fn SimLoop() -> Element {
                 // Keeps particle cx/cy on the edge line; bypasses Dioxus,
                 // mutating the DOM via web_sys — no vdom diff/re-render.
                 if has_particles {
-                    if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+                    if let Some(doc) = &doc {
                         let particles_read = particles.read();
                         let positions_read = positions.read();
                         for p in &particles_read.particles {
@@ -175,15 +174,7 @@ pub fn SimLoop() -> Element {
                 schedule_next_frame(&cb_clone, &raf_id_clone);
             }));
 
-            if let Some(window) = web_sys::window() {
-                let cb_ref = cb.borrow();
-                if let Some(ref closure) = *cb_ref {
-                    if let Ok(id) = window.request_animation_frame(closure.as_ref().unchecked_ref())
-                    {
-                        raf_id.set(id);
-                    }
-                }
-            }
+            schedule_next_frame(&cb, &raf_id);
         }
     });
 
@@ -267,7 +258,7 @@ mod tests {
     }
 
     #[test]
-    fn production_removals_do_not_queue_bursts_without_a_sim_loop() {
+    fn disabled_particles_queue_no_bursts() {
         let mut particles = ParticleState {
             disabled: true,
             ..Default::default()
@@ -277,7 +268,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_particle_expiry() {
+    fn particles_expire_after_their_lifetime() {
         let mut particles = ParticleState::default();
         particles.particles.push(crate::models::ActiveParticle {
             key: 1,
@@ -294,19 +285,15 @@ mod tests {
     }
 
     #[test]
-    fn forces_gated_until_authoritative() {
-        assert!(!should_tick_forces(true, false));
-    }
-
-    #[test]
-    fn forces_tick_once_authoritative_via_either_path() {
+    fn forces_tick_only_while_running_on_the_authoritative_layout() {
         // Welcome and the bootstrap timeout both flip the same flag.
-        assert!(should_tick_forces(true, true));
-    }
-
-    #[test]
-    fn stopped_sim_never_ticks() {
-        assert!(!should_tick_forces(false, true));
-        assert!(!should_tick_forces(false, false));
+        for (running, authoritative, ticks) in [
+            (true, true, true),
+            (true, false, false),
+            (false, true, false),
+            (false, false, false),
+        ] {
+            assert_eq!(should_tick_forces(running, authoritative), ticks);
+        }
     }
 }

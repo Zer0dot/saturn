@@ -41,20 +41,21 @@ pub fn WatcherDetailModal(integration: Integration, on_close: EventHandler<()>) 
     rsx! {
         DetailModal {
             title: integration.name.clone(),
-            badge_text: badge_text.to_string(),
-            badge_class: badge_class.to_string(),
+            badge_text,
+            badge_class,
             header_truncate: true,
             agent_id: integration.agent_id.clone(),
             integration_id: integration.id.clone(),
-            remove_noun: "watcher".to_string(),
-            removed_toast: "Watcher removed".to_string(),
+            noun: "watcher",
+            removed_toast: "Watcher removed",
+            hint: "To change this watcher, ask the agent — for example: \u{201C}Update the poll interval to 60s.\u{201D} Direct edit isn't wired yet.",
             on_close: move |_| on_close.call(()),
 
             div {
                 class: "px-4 py-3 space-y-3 text-xs text-gray-300",
 
                 if cfg.common_install.as_ref().is_some_and(|install| install.slug == "slack") {
-                    DetailField { label: "Slack pairing".to_string(),
+                    DetailField { label: "Slack pairing",
                         SlackPairing {
                             key: "{integration.agent_id}:{integration.id}",
                             agent_id: integration.agent_id.clone(),
@@ -63,24 +64,24 @@ pub fn WatcherDetailModal(integration: Integration, on_close: EventHandler<()>) 
                     }
                 }
 
-                DetailField { label: "Cadence".to_string(),
+                DetailField { label: "Cadence",
                     div { class: "text-gray-100", "{cadence_line}" }
                 }
 
                 if let Some(last_poll) = cfg.last_polled_at {
-                    DetailField { label: "Last poll".to_string(),
+                    DetailField { label: "Last poll",
                         div { class: "text-gray-400", "{relative_time(last_poll as f64)}" }
                     }
                 }
 
                 if let Some(last_fire) = integration.last_fire_at {
-                    DetailField { label: "Last fire".to_string(),
+                    DetailField { label: "Last fire",
                         div { class: "text-gray-400", "{relative_time(last_fire as f64)}" }
                     }
                 }
 
                 if cfg.consecutive_errors > 0 {
-                    DetailField { label: "Consecutive errors".to_string(),
+                    DetailField { label: "Consecutive errors",
                         span { class: "text-amber-300", "{cfg.consecutive_errors}" }
                     }
                 }
@@ -100,14 +101,14 @@ pub fn WatcherDetailModal(integration: Integration, on_close: EventHandler<()>) 
                     }
                 }
 
-                DetailField { label: "Poll command".to_string(),
+                DetailField { label: "Poll command",
                     pre {
                         class: "px-2 py-1.5 bg-gray-950 border border-gray-800 rounded text-gray-200 whitespace-pre-wrap break-words font-mono text-[11px] max-h-40 overflow-y-auto",
                         "{cfg.poll_command}"
                     }
                 }
 
-                DetailField { label: "On-fire message".to_string(),
+                DetailField { label: "On-fire message",
                     pre {
                         class: "px-2 py-1.5 bg-gray-950 border border-gray-800 rounded text-gray-200 whitespace-pre-wrap break-words font-mono text-[11px] max-h-32 overflow-y-auto",
                         "{cfg.on_fire_message}"
@@ -115,13 +116,13 @@ pub fn WatcherDetailModal(integration: Integration, on_close: EventHandler<()>) 
                 }
 
                 if let Some(desc) = cfg.description.as_ref().filter(|d| !d.is_empty()) {
-                    DetailField { label: "Description".to_string(),
+                    DetailField { label: "Description",
                         div { class: "text-gray-300", "{desc}" }
                     }
                 }
 
                 if !cfg.credential_refs.is_empty() {
-                    DetailField { label: "Credentials".to_string(),
+                    DetailField { label: "Credentials",
                         div {
                             class: "space-y-0.5",
                             for cred in cfg.credential_refs.iter() {
@@ -134,14 +135,6 @@ pub fn WatcherDetailModal(integration: Integration, on_close: EventHandler<()>) 
                             }
                         }
                     }
-                }
-            }
-
-            div {
-                class: "px-4 py-2 border-t border-gray-800 bg-gray-950/50",
-                div {
-                    class: "text-[10px] text-gray-500 leading-relaxed",
-                    "To change this watcher, ask the agent — for example: \u{201C}Update the poll interval to 60s.\u{201D} Direct edit isn't wired yet."
                 }
             }
         }
@@ -183,5 +176,15 @@ mod tests {
                 .contains(button)
         );
         assert!(!render(json!({"kind":"watcher"})).contains(button));
+    }
+
+    #[test]
+    fn detail_footer_hint_sits_between_the_body_and_the_actions() {
+        let html = render(json!({"kind":"watcher"}));
+        let at = |needle: &str| html.find(needle).unwrap_or_else(|| panic!("{needle}"));
+        let hint = at("To change this watcher, ask the agent");
+        assert!(at("On-fire message") < hint);
+        assert!(hint < at(">Remove<"));
+        assert!(html.contains("shrink-0 px-1.5 py-0.5 rounded text-[10px] uppercase"));
     }
 }

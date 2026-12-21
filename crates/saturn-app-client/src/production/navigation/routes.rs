@@ -1,8 +1,12 @@
-//! Browser route projection only; selected-agent and drafts remain existing App owners.
+//! Browser route projection only; the App keeps owning selection and drafts.
 use dioxus::prelude::*;
 use saturn_app_client::surfaces::shell::ShellIntent;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(in crate::production) fn use_routes(_: Callback<(ShellIntent, bool), bool>) {}
+
 /// Rejected browser pops compensate without rewriting the popped history entry.
+#[cfg(target_arch = "wasm32")]
 pub(in crate::production) fn use_routes(request: Callback<(ShellIntent, bool), bool>) {
     let ui = use_context::<Signal<crate::models::UiState>>();
     let graph = use_context::<Signal<crate::models::GraphState>>();
@@ -12,34 +16,37 @@ pub(in crate::production) fn use_routes(request: Callback<(ShellIntent, bool), b
     let mut projected = use_signal(|| false);
     let listener_browser = browser.clone();
     let _listener = use_hook(move || {
-        #[cfg(target_arch = "wasm32")]
-        {
-            let browser = listener_browser.clone();
-            Listener::new(EventHandler::new(move |entry| {
-                use super::browser_history::Change;
-                let change = browser.entries.borrow_mut().pop(entry);
-                let change = if let Change::Request(target) = change {
-                    let exists = match &target.route {
+        let browser = listener_browser;
+        let on_pop = EventHandler::new(move |entry| {
+            use super::browser_history::Change;
+            let change = browser.entries.borrow_mut().pop(entry);
+            let change = if let Change::Request(target) = change {
+                let exists =
+                    match &target.route {
                         Route::New => true,
                         Route::Chat(id) => graph.peek().nodes.get(id).is_some_and(|node| {
                             node.status != crate::models::AgentStatus::Terminated
                         }),
                     };
-                    let admitted = exists && request.call((target.route.clone().intent(), true));
-                    browser.entries.borrow_mut().decide(target, admitted)
-                } else {
-                    change
-                };
-                browser.apply(change);
-                browser.project(ui.peek().selected_node.as_deref(), false);
-            }))
-            .map(std::rc::Rc::new)
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let _ = listener_browser;
-            None::<()>
-        }
+                let admitted = exists && request.call((target.route.clone().intent(), true));
+                browser.entries.borrow_mut().decide(target, admitted)
+            } else {
+                change
+            };
+            browser.apply(change);
+            browser.project(ui.peek().selected_node.as_deref(), false);
+        });
+        let listener = crate::production::listener::Listener::new(
+            web_sys::window()?.into(),
+            "popstate",
+            false,
+            move |_| {
+                if let Some(entry) = browser_entry() {
+                    on_pop.call(entry);
+                }
+            },
+        );
+        Some(std::rc::Rc::new(listener))
     });
     use_effect(move || {
         let selected = ui.read().selected_node.clone();
@@ -84,12 +91,15 @@ pub(in crate::production) fn use_routes(request: Callback<(ShellIntent, bool), b
     });
 }
 
+#[cfg(any(target_arch = "wasm32", test))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Route {
     New,
     Chat(String),
 }
+#[cfg(any(target_arch = "wasm32", test))]
 impl Route {
+    #[cfg(target_arch = "wasm32")]
     fn intent(self) -> ShellIntent {
         match self {
             Self::New => ShellIntent::NewChat,
@@ -97,7 +107,6 @@ impl Route {
         }
     }
 
-    #[cfg(any(target_arch = "wasm32", test))]
     pub fn parse(hash: &str) -> Option<Self> {
         if hash == "#saturn/new" {
             return Some(Self::New);
@@ -110,7 +119,6 @@ impl Route {
                 .all(|ch| ch.is_ascii_alphanumeric() || b"-_".contains(&ch)))
         .then(|| Self::Chat(id.into()))
     }
-    #[cfg(any(target_arch = "wasm32", test))]
     pub fn hash(&self) -> String {
         match self {
             Self::New => "#saturn/new".into(),
@@ -125,11 +133,6 @@ impl Route {
 #[cfg(target_arch = "wasm32")]
 fn current() -> Option<Route> {
     Route::parse(&web_sys::window()?.location().hash().ok()?)
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn current() -> Option<Route> {
-    None
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -169,16 +172,6 @@ impl Browser {
         }
     }
 }
-#[cfg(not(target_arch = "wasm32"))]
-#[derive(Clone)]
-struct Browser;
-#[cfg(not(target_arch = "wasm32"))]
-impl Browser {
-    fn new() -> Self {
-        Self
-    }
-    fn project(&self, _: Option<&str>, _: bool) {}
-}
 
 #[cfg(target_arch = "wasm32")]
 fn browser_entry() -> Option<super::browser_history::Entry> {
@@ -212,40 +205,6 @@ fn stamp(index: i32, hash: Option<&str>, replace: bool) {
         } else {
             history.push_state_with_url(&state, "", hash)
         };
-    }
-}
-
-#[cfg(target_arch = "wasm32")]
-pub(super) struct Listener {
-    window: web_sys::Window,
-    callback: wasm_bindgen::closure::Closure<dyn FnMut(web_sys::Event)>,
-}
-#[cfg(target_arch = "wasm32")]
-impl Listener {
-    pub fn new(
-        on_route: dioxus::prelude::EventHandler<super::browser_history::Entry>,
-    ) -> Option<Self> {
-        use wasm_bindgen::JsCast;
-        let window = web_sys::window()?;
-        let callback = wasm_bindgen::closure::Closure::wrap(Box::new(move |_: web_sys::Event| {
-            if let Some(entry) = browser_entry() {
-                on_route.call(entry);
-            }
-        }) as Box<dyn FnMut(_)>);
-        window
-            .add_event_listener_with_callback("popstate", callback.as_ref().unchecked_ref())
-            .ok()?;
-        Some(Self { window, callback })
-    }
-}
-#[cfg(target_arch = "wasm32")]
-impl Drop for Listener {
-    fn drop(&mut self) {
-        use wasm_bindgen::JsCast;
-        let _ = self.window.remove_event_listener_with_callback(
-            "popstate",
-            self.callback.as_ref().unchecked_ref(),
-        );
     }
 }
 

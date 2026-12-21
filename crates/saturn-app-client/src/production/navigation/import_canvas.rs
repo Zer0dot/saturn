@@ -1,4 +1,5 @@
 //! Import a backup into a separate canvas; the caller owns readiness/navigation.
+use super::canvases::canvas_name;
 use crate::{models::CurrentUserState, net::api};
 use dioxus::prelude::*;
 use saturn_app_client::ui::DialogFrame;
@@ -49,10 +50,6 @@ impl Attempt {
     }
 }
 
-fn valid_name(name: &str) -> bool {
-    (1..=64).contains(&name.trim().chars().count())
-}
-
 fn selected_file() -> Option<web_sys::File> {
     web_sys::window()?
         .document()?
@@ -74,10 +71,9 @@ pub(super) fn ImportCanvas(
     let mut attempt = use_signal(Attempt::default);
     let submit = move |event: FormEvent| {
         event.prevent_default();
-        let name = name.peek().trim().to_owned();
-        if !valid_name(&name) {
+        let Some(name) = canvas_name(&name.peek()) else {
             return;
-        }
+        };
         let Some(file) = file.peek().clone() else {
             return;
         };
@@ -114,7 +110,7 @@ pub(super) fn ImportCanvas(
     };
     let state = attempt();
     let busy = state.pending || state.completed;
-    let disabled = busy || !valid_name(&name()) || file.read().is_none();
+    let disabled = busy || canvas_name(&name()).is_none() || file.read().is_none();
     rsx! {
         DialogFrame { id: "production-new-canvas-import", title: "Import as new canvas",
             on_close: move |_| close(),
@@ -188,12 +184,5 @@ mod tests {
         assert!(state
             .start(|| panic!("completed request must not send again"))
             .is_none());
-    }
-
-    #[test]
-    fn import_name_is_trimmed_and_unicode_bounded() {
-        assert!(!valid_name("  "));
-        assert!(valid_name(&format!(" {} ", "é".repeat(64))));
-        assert!(!valid_name(&"é".repeat(65)));
     }
 }

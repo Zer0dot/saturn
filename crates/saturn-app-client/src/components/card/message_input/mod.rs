@@ -6,11 +6,12 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::rc::Rc;
 
+use dioxus::html::Modifiers;
 use dioxus::prelude::*;
 use wasm_bindgen::JsCast;
 
 use attachments::AttachmentChip;
-use handlers::{get_file_input, ingest_files};
+use handlers::{element_by_id, ingest_files};
 use markers::{pending_attachment_meta, resolve_markers, strip_marker};
 
 use crate::components::shell::question_answer::{
@@ -18,7 +19,7 @@ use crate::components::shell::question_answer::{
     QuestionText, UserAnswer,
 };
 use crate::components::shell::tool_approval::ToolApprovalControls;
-use crate::helpers::dom::{add_listener, revoke_object_urls, ListenerHandle};
+use crate::helpers::dom::{add_listener, next_frame, revoke_object_urls, ListenerHandle};
 use crate::models::{
     AgentStatus, AskUserState, CurrentUserState, DraftsState, GraphState, ModelsState,
     PendingQuestion, PendingSendsState, TierModelsState, ToastKind, ToastState, UiState,
@@ -35,11 +36,6 @@ fn submit_composer_enter(evt: &KeyboardEvent, mut send: impl FnMut()) {
     }
     evt.prevent_default();
     send();
-}
-
-/// False for unnamed `local-` drafts, which show "name me first" instead of chat.
-fn composer_enabled(agent_id: &str) -> bool {
-    !agent_id.starts_with("local-")
 }
 
 /// Oldest non-deferred pending index — the takeover target; `None` if all deferred/empty.
@@ -86,12 +82,11 @@ fn ctrl_left_nudge(
     value: &str,
     selection_start: u32,
     selection_end: u32,
-    ctrl: bool,
-    meta: bool,
-    shift: bool,
-    alt: bool,
+    modifiers: Modifiers,
 ) -> Option<u32> {
-    if !ctrl || meta || shift || alt || selection_start != selection_end {
+    let plain_ctrl =
+        modifiers.ctrl() && !modifiers.meta() && !modifiers.shift() && !modifiers.alt();
+    if !plain_ctrl || selection_start != selection_end {
         return None;
     }
     let units: Vec<u16> = value.encode_utf16().collect();
@@ -107,22 +102,15 @@ fn ctrl_left_nudge(
     }
 }
 
-fn prepare_ctrl_left(textarea_id: &str, ctrl: bool, meta: bool, shift: bool, alt: bool) {
-    if !ctrl || meta || shift || alt {
-        return;
-    }
-    let Some(textarea) = web_sys::window()
-        .and_then(|window| window.document())
-        .and_then(|document| document.get_element_by_id(textarea_id))
-        .and_then(|element| element.dyn_into::<web_sys::HtmlTextAreaElement>().ok())
-    else {
+fn prepare_ctrl_left(textarea_id: &str, modifiers: Modifiers) {
+    let Some(textarea) = element_by_id::<web_sys::HtmlTextAreaElement>(textarea_id) else {
         return;
     };
     let (Ok(Some(start)), Ok(Some(end))) = (textarea.selection_start(), textarea.selection_end())
     else {
         return;
     };
-    if let Some(position) = ctrl_left_nudge(&textarea.value(), start, end, ctrl, meta, shift, alt) {
+    if let Some(position) = ctrl_left_nudge(&textarea.value(), start, end, modifiers) {
         // The browser completes locale-aware word movement from the prior line.
         let _ = textarea.set_selection_range(position, position);
     }
@@ -157,42 +145,31 @@ pub fn MessageInput(agent_id: String) -> Element {
         model_probed.set(false);
     }
 
-    let resize_handles: Rc<RefCell<Vec<ListenerHandle>>> =
-        use_hook(|| Rc::new(RefCell::new(Vec::new())));
-    {
-        let resize_handles = resize_handles.clone();
-        use_effect(move || {
-            resize_handles.borrow_mut().clear();
-            let window = web_sys::window().unwrap();
-            let target: &web_sys::EventTarget = window.unchecked_ref();
-            let mut h = resize_handles.borrow_mut();
-
-            h.push(add_listener(target, "mousemove", move |evt| {
-                if !resizing() {
-                    return;
-                }
-                let mouse_evt: web_sys::MouseEvent = evt.unchecked_into();
-                let (start_y, start_h) = resize_start();
-                // Top-right handle: dragging up grows the textarea (delta_y > 0).
-                let delta_y = start_y - mouse_evt.client_y() as f64;
-                let new_h = (start_h + delta_y).clamp(TEXTAREA_MIN_HEIGHT, TEXTAREA_MAX_HEIGHT);
-                let id = aid.read().clone();
-                drafts.write().chat_mut(&id).manual_height = Some(new_h);
-            }));
-
-            h.push(add_listener(target, "mouseup", move |_| {
-                if resizing() {
-                    resizing.set(false);
-                }
-            }));
+    let resize_handles: Rc<RefCell<Vec<ListenerHandle>>> = use_hook(Rc::default);
+    let handles = resize_handles.clone();
+    use_effect(move || {
+        let window = web_sys::window().unwrap();
+        let target: &web_sys::EventTarget = window.unchecked_ref();
+        let mousemove = add_listener(target, "mousemove", move |evt| {
+            if !resizing() {
+                return;
+            }
+            let mouse_evt: web_sys::MouseEvent = evt.unchecked_into();
+            let (start_y, start_h) = resize_start();
+            // Top-right handle: dragging up grows the textarea (delta_y > 0).
+            let delta_y = start_y - mouse_evt.client_y() as f64;
+            let new_h = (start_h + delta_y).clamp(TEXTAREA_MIN_HEIGHT, TEXTAREA_MAX_HEIGHT);
+            let id = aid.read().clone();
+            drafts.write().chat_mut(&id).manual_height = Some(new_h);
         });
-    }
-    {
-        let resize_handles = resize_handles.clone();
-        use_drop(move || {
-            resize_handles.borrow_mut().clear();
+        let mouseup = add_listener(target, "mouseup", move |_| {
+            if resizing() {
+                resizing.set(false);
+            }
         });
-    }
+        *handles.borrow_mut() = vec![mousemove, mouseup];
+    });
+    use_drop(move || resize_handles.borrow_mut().clear());
 
     // Auto-grow skipped once manual resize is set; user's drag wins until send.
     let textarea_id_for_effect = format!("textarea-{}", aid.read());
@@ -205,12 +182,8 @@ pub fn MessageInput(agent_id: String) -> Element {
         }
         let id = textarea_id_for_effect.clone();
         // Defer to after Dioxus commits the new value into the DOM.
-        crate::helpers::dom::next_frame(move || {
-            if let Some(ta) = web_sys::window()
-                .and_then(|w| w.document())
-                .and_then(|d| d.get_element_by_id(&id))
-                .and_then(|el| el.dyn_into::<web_sys::HtmlElement>().ok())
-            {
+        next_frame(move || {
+            if let Some(ta) = element_by_id::<web_sys::HtmlElement>(&id) {
                 let style = ta.style();
                 // Reset to auto so scrollHeight reflects new content, not old height.
                 let _ = style.set_property("height", "auto");
@@ -221,14 +194,16 @@ pub fn MessageInput(agent_id: String) -> Element {
         });
     });
 
+    let file_input =
+        move || element_by_id::<web_sys::HtmlInputElement>(&format!("file-picker-{}", aid.read()));
     let open_file_picker = move |_| {
-        if let Some(input) = get_file_input(&aid.read()) {
+        if let Some(input) = file_input() {
             input.click();
         }
     };
 
     let on_file_input_change = move |_evt: Event<FormData>| {
-        if let Some(input) = get_file_input(&aid.read()) {
+        if let Some(input) = file_input() {
             if let Some(files) = input.files() {
                 let id = aid.read().clone();
                 ingest_files(&files, drafts, &id);
@@ -250,10 +225,7 @@ pub fn MessageInput(agent_id: String) -> Element {
     };
     let can_send = !files_snapshot
         .iter()
-        .any(|f| f.status == UploadStatus::Uploading)
-        && !files_snapshot
-            .iter()
-            .any(|f| matches!(f.status, UploadStatus::Error(_)));
+        .any(|f| matches!(f.status, UploadStatus::Uploading | UploadStatus::Error(_)));
 
     let mut pending_sends = use_context::<Signal<PendingSendsState>>();
     let mut toasts = use_context::<Signal<ToastState>>();
@@ -283,6 +255,10 @@ pub fn MessageInput(agent_id: String) -> Element {
                 .get(&probe_id)
                 .map(|c| c.files.clone())
                 .unwrap_or_default();
+            // No files, no probe: skip the graph read so agent events don't rerun this.
+            if files.is_empty() {
+                return;
+            }
             let known = {
                 let g = graph.read();
                 g.nodes.get(&probe_id).is_none_or(|n| n.model.is_some())
@@ -302,7 +278,10 @@ pub fn MessageInput(agent_id: String) -> Element {
         });
     }
 
-    let media_warning = {
+    // Without files there is no warning; skipping the reads avoids subscribing.
+    let media_warning = if files_snapshot.is_empty() {
+        None
+    } else {
         let agent_model = graph
             .read()
             .nodes
@@ -318,29 +297,22 @@ pub fn MessageInput(agent_id: String) -> Element {
 
     // Must subscribe (not peek) focus_composer to catch whichever render sets
     // it, then clear it; rAF defers focus until the new textarea mounts.
-    {
-        let mut ui = ui;
-        use_effect(move || {
-            let current = aid.read().clone();
-            let matches = ui.read().focus_composer.as_deref() == Some(current.as_str());
-            if !matches {
-                return;
+    use_effect(move || {
+        let current = aid.read().clone();
+        let matches = ui.read().focus_composer.as_deref() == Some(current.as_str());
+        if !matches {
+            return;
+        }
+        if let Ok(mut u) = ui.try_write() {
+            u.focus_composer = None;
+        }
+        let ta_id = format!("textarea-{current}");
+        next_frame(move || {
+            if let Some(ta) = element_by_id::<web_sys::HtmlTextAreaElement>(&ta_id) {
+                let _ = ta.focus();
             }
-            if let Ok(mut u) = ui.try_write() {
-                u.focus_composer = None;
-            }
-            let ta_id = format!("textarea-{current}");
-            crate::helpers::dom::next_frame(move || {
-                if let Some(ta) = web_sys::window()
-                    .and_then(|w| w.document())
-                    .and_then(|d| d.get_element_by_id(&ta_id))
-                    .and_then(|el| el.dyn_into::<web_sys::HtmlTextAreaElement>().ok())
-                {
-                    let _ = ta.focus();
-                }
-            });
         });
-    }
+    });
 
     let mut do_send = move || {
         if !can_send {
@@ -362,7 +334,6 @@ pub fn MessageInput(agent_id: String) -> Element {
             return;
         }
 
-        let priority = is_priority;
         // Capture executing-at-send once; push() derives the queued style from
         // it, so the agent flipping to executing on THIS send can't restyle it.
         let executing = graph.read().nodes.get(&id).is_some_and(|n| {
@@ -373,13 +344,13 @@ pub fn MessageInput(agent_id: String) -> Element {
         let send_id = pending_sends.write().push_with_attachments(
             id.clone(),
             payload.clone(),
-            priority,
+            is_priority,
             executing,
             attachment_meta,
         );
         let send_target = id.clone();
         wasm_bindgen_futures::spawn_local(async move {
-            let result = if priority {
+            let result = if is_priority {
                 api::send_priority_message(&send_target, &payload, &attachments, None).await
             } else {
                 api::send_message(&send_target, &payload, &attachments).await
@@ -397,7 +368,7 @@ pub fn MessageInput(agent_id: String) -> Element {
 
     // Unnamed local- draft: name step replaces the chat box; live edits write
     // graph.title (mirrored by the header); commit persists + re-keys to a UUID.
-    if !composer_enabled(&agent_id) {
+    if agent_id.starts_with("local-") {
         let draft_title = graph
             .read()
             .nodes
@@ -412,18 +383,14 @@ pub fn MessageInput(agent_id: String) -> Element {
         return rsx! {
             div {
                 class: "p-2 border-t border-gray-700",
-                if draft_name_prompt(naming()) == DraftNamePrompt::Entry {
+                if naming() {
                     input {
                         id: "{name_entry_id}",
                         class: "w-full bg-gray-800 text-cream text-xs p-2 rounded border border-gold/60 focus:outline-none",
                         r#type: "text",
                         value: "{draft_title}",
                         placeholder: "Name this agent…",
-                        oninput: move |evt| {
-                            let value = evt.value();
-                            let mut g = graph.write();
-                            set_node_title(&mut g, &input_agent_id, &value);
-                        },
+                        oninput: move |evt| set_node_title(&mut graph.write(), &input_agent_id, &evt.value()),
                         onkeydown: move |evt| {
                             match evt.key() {
                                 Key::Enter => {
@@ -459,7 +426,7 @@ pub fn MessageInput(agent_id: String) -> Element {
     // Pending question replaces the composer (credentials never typed in chat);
     // auto-takeover only over an empty box — oldest first, one at a time.
     let my_id = current_user.read().user.as_ref().map(|u| u.id.clone());
-    let (pending_for_agent, active_idx) = {
+    let (mut pending_for_agent, active_idx) = {
         let st = ask_user.read();
         let pending = questions_for_chat(&st.pending, &agent_id, my_id.as_deref());
         let idx = active_question_index(&pending, &st.deferred);
@@ -475,29 +442,24 @@ pub fn MessageInput(agent_id: String) -> Element {
             is_dragging.set(false);
         }
         let idx = active_idx.expect("should_take_over implies an active question");
-        let q = &pending_for_agent[idx];
+        let n = pending_for_agent.len();
+        let q = pending_for_agent.swap_remove(idx);
         if q.is_tool_approval() {
             return rsx! {
                 div { class: "p-2 border-t border-gold/40", style: "background-color: rgba(232,154,60,0.06);",
                     h3 { class: "font-mono text-[10px] text-amber font-bold mb-2", "TOOL APPROVAL" }
-                    ToolApprovalControls { key: "{q.callback_id}", callback_id: q.callback_id.clone(), preview: q.question.clone() }
+                    ToolApprovalControls { key: "{q.callback_id}", callback_id: q.callback_id.clone(), preview: q.question }
                 }
             };
         }
-        let n = pending_for_agent.len();
         let pos = idx + 1;
         let is_cred = is_credential_purpose(&q.purpose);
         let is_batch = q.sub_questions.len() > 1;
-        let q_agent = q.agent_id.clone();
-        let q_cb = q.callback_id.clone();
-        let q_question = q.question.clone();
-        let q_options = q.options.clone();
-        let q_purpose = q.purpose.clone();
-        let q_subs = q.sub_questions.clone();
-        let dismiss_agent = q_agent.clone();
-        let dismiss_cb = q_cb.clone();
-        let defer_cb = q_cb.clone();
-        let minimize_cb = q_cb.clone();
+        let sub_count = q.sub_questions.len();
+        let dismiss_agent = q.agent_id.clone();
+        let dismiss_cb = q.callback_id.clone();
+        let defer_cb = q.callback_id.clone();
+        let minimize_cb = q.callback_id.clone();
         return rsx! {
             div {
                 class: "p-2 border-t border-gold/40",
@@ -517,7 +479,7 @@ pub fn MessageInput(agent_id: String) -> Element {
                         if is_cred {
                             "AGENT NEEDS A CREDENTIAL"
                         } else if is_batch {
-                            "AGENT IS ASKING ({q_subs.len()})"
+                            "AGENT IS ASKING ({sub_count})"
                         } else {
                             "AGENT IS ASKING"
                         }
@@ -555,23 +517,23 @@ pub fn MessageInput(agent_id: String) -> Element {
                 }
                 if is_batch {
                     BatchedQuestionForm {
-                        agent_id: q_agent,
-                        callback_id: q_cb,
-                        sub_questions: q_subs,
+                        agent_id: q.agent_id,
+                        callback_id: q.callback_id,
+                        sub_questions: q.sub_questions,
                         sending: sending_answer,
                     }
                 } else {
                     QuestionText {
-                        text: q_question.clone(),
+                        text: q.question,
                         class: "text-gray-200 text-xs mb-2 break-words",
                     }
                     QuestionAnswerControls {
-                        agent_id: q_agent,
-                        callback_id: q_cb,
-                        options: q_options,
+                        agent_id: q.agent_id,
+                        callback_id: q.callback_id,
+                        options: q.options,
                         is_credential: is_cred,
                         sending: sending_answer,
-                        purpose: q_purpose,
+                        purpose: q.purpose,
                     }
                 }
                 button {
@@ -597,6 +559,9 @@ pub fn MessageInput(agent_id: String) -> Element {
         .map(|q| q.callback_id.clone())
         .collect();
 
+    let manual_height_style = manual_height
+        .map(|h| format!(" height: {h}px;"))
+        .unwrap_or_default();
     let container_id = format!("message-input-{}", aid.read());
     let file_picker_id = format!("file-picker-{}", aid.read());
     let textarea_id = format!("textarea-{}", aid.read());
@@ -697,9 +662,7 @@ pub fn MessageInput(agent_id: String) -> Element {
                                 // One write guard: remove + strip must not re-acquire drafts.
                                 let mut d = drafts.write();
                                 if let Some(file) = d.remove_file(&id, local_id) {
-                                    if let Some(ref url) = file.preview_url {
-                                        let _ = web_sys::Url::revoke_object_url(url);
-                                    }
+                                    revoke_object_urls(&[file]);
                                 }
                                 let marker = format!("[attachment:{}]", local_id + 1);
                                 let stripped = strip_marker(d.chat_text(&id), &marker);
@@ -717,10 +680,7 @@ pub fn MessageInput(agent_id: String) -> Element {
                 textarea {
                     id: "{textarea_id}",
                     class: "w-full bg-gray-800 text-gray-200 text-xs p-2 rounded resize-none border border-gray-600 focus:border-blue-500 focus:outline-none overflow-y-auto",
-                    style: match manual_height {
-                        Some(h) => format!("min-height: {TEXTAREA_MIN_HEIGHT}px; max-height: {TEXTAREA_MAX_HEIGHT}px; height: {h}px;"),
-                        None => format!("min-height: {TEXTAREA_MIN_HEIGHT}px; max-height: {TEXTAREA_MAX_HEIGHT}px;"),
-                    },
+                    style: "min-height: {TEXTAREA_MIN_HEIGHT}px; max-height: {TEXTAREA_MAX_HEIGHT}px;{manual_height_style}",
                     placeholder: "Send message...",
                     value: "{draft_text}",
                     oninput: move |evt| {
@@ -736,23 +696,14 @@ pub fn MessageInput(agent_id: String) -> Element {
                         }
                     },
                     onkeydown: move |evt| {
-                        // Esc dismisses UI only — never interrupts an executing agent
-                        // (the header STOP button owns that). Duplicates the window
-                        // handler, which skips when the textarea has focus.
+                        // Esc only dismisses UI (STOP owns interrupts); window skips focus.
                         if evt.key() == Key::Escape {
                             evt.prevent_default();
                             apply_composer_escape(&mut ui.write());
                             return;
                         }
                         if evt.key() == Key::ArrowLeft {
-                            let modifiers = evt.modifiers();
-                            prepare_ctrl_left(
-                                &textarea_id_for_keydown,
-                                modifiers.ctrl(),
-                                modifiers.meta(),
-                                modifiers.shift(),
-                                modifiers.alt(),
-                            );
+                            prepare_ctrl_left(&textarea_id_for_keydown, evt.modifiers());
                         }
                         submit_composer_enter(&evt, do_send);
                     },
@@ -764,10 +715,8 @@ pub fn MessageInput(agent_id: String) -> Element {
                     onmousedown: move |evt| {
                         evt.stop_propagation();
                         evt.prevent_default();
-                        let current_h = web_sys::window()
-                            .and_then(|w| w.document())
-                            .and_then(|d| d.get_element_by_id(&format!("textarea-{}", aid.read())))
-                            .and_then(|el| el.dyn_into::<web_sys::HtmlElement>().ok())
+                        let textarea_id = format!("textarea-{}", aid.read());
+                        let current_h = element_by_id::<web_sys::HtmlElement>(&textarea_id)
                             .map(|el| el.offset_height() as f64)
                             .unwrap_or(TEXTAREA_MIN_HEIGHT);
                         resize_start.set((evt.page_coordinates().y, current_h));
@@ -846,21 +795,6 @@ pub fn MessageInput(agent_id: String) -> Element {
     }
 }
 
-/// Draft composer naming affordance: click-to-name button, then text entry.
-#[derive(Debug, PartialEq, Eq)]
-enum DraftNamePrompt {
-    Button,
-    Entry,
-}
-
-fn draft_name_prompt(naming_active: bool) -> DraftNamePrompt {
-    if naming_active {
-        DraftNamePrompt::Entry
-    } else {
-        DraftNamePrompt::Button
-    }
-}
-
 /// Writes a node's title into shared graph state (mirrored live by the card
 /// header). No-op for an unknown id.
 fn set_node_title(state: &mut GraphState, id: &str, name: &str) {
@@ -911,12 +845,8 @@ fn commit_draft_name(
 
 /// rAF-deferred focus of the draft-name entry once it mounts.
 fn focus_draft_name(input_id: String) {
-    crate::helpers::dom::next_frame(move || {
-        if let Some(input) = web_sys::window()
-            .and_then(|w| w.document())
-            .and_then(|d| d.get_element_by_id(&input_id))
-            .and_then(|el| el.dyn_into::<web_sys::HtmlInputElement>().ok())
-        {
+    next_frame(move || {
+        if let Some(input) = element_by_id::<web_sys::HtmlInputElement>(&input_id) {
             let _ = input.focus();
         }
     });
@@ -927,7 +857,7 @@ mod tests {
     use super::*;
     use crate::models::AgentNode;
     use dioxus::dioxus_core::{ElementId, Mutation, Mutations};
-    use dioxus::html::{Code, HasKeyboardData, KeyboardData, Location, Modifiers};
+    use dioxus::html::{Code, HasKeyboardData, KeyboardData, Location};
 
     struct EnterKey {
         shift: bool,
@@ -1145,87 +1075,47 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_left_steps_before_shift_enter_newline_for_native_word_navigation() {
-        assert_eq!(
-            ctrl_left_nudge("alpha beta\n", 11, 11, true, false, false, false),
-            Some(10)
-        );
-        assert_eq!(
-            ctrl_left_nudge("alpha beta\n\n", 12, 12, true, false, false, false),
-            Some(10)
-        );
+    fn ctrl_left_nudge_steps_only_before_trailing_newlines() {
+        let ctrl = Modifiers::CONTROL;
+        let cases = [
+            ("alpha beta\n", 11, 11, ctrl, Some(10)),
+            ("alpha beta\n\n", 12, 12, ctrl, Some(10)),
+            // Intraline and document boundaries are left to the browser.
+            ("alpha beta", 10, 10, ctrl, None),
+            ("alpha beta", 0, 0, ctrl, None),
+            // Other platform shortcuts and selections are not claimed.
+            ("alpha beta\n", 11, 11, Modifiers::META, None),
+            ("alpha beta\n", 11, 11, ctrl | Modifiers::SHIFT, None),
+            ("alpha beta\n", 11, 11, ctrl | Modifiers::ALT, None),
+            ("alpha beta\n", 6, 11, ctrl, None),
+            // Offsets are the browser's UTF-16 units.
+            ("😀 beta\n", 8, 8, ctrl, Some(7)),
+        ];
+        for (value, start, end, modifiers, expected) in cases {
+            assert_eq!(
+                ctrl_left_nudge(value, start, end, modifiers),
+                expected,
+                "{value:?} {start}..{end} {modifiers:?}"
+            );
+        }
     }
 
     #[test]
-    fn ctrl_left_nudge_preserves_intraline_and_document_boundaries() {
-        assert_eq!(
-            ctrl_left_nudge("alpha beta", 10, 10, true, false, false, false),
-            None
-        );
-        assert_eq!(
-            ctrl_left_nudge("alpha beta", 0, 0, true, false, false, false),
-            None
-        );
+    fn local_draft_shows_the_naming_step_instead_of_chat() {
+        let output = Rc::new(RefCell::new(None));
+        let mut dom = VirtualDom::new_with_props(composer_fixture, output.clone());
+        dom.rebuild_in_place();
+        assert!(dioxus_ssr::render(&dom).contains("<textarea"));
+        let mut controls = output.borrow().unwrap();
+        dom.in_runtime(|| controls.agent.set("local-3".into()));
+        render_composer(&mut dom);
+        let html = dioxus_ssr::render(&dom);
+        assert!(html.contains("Name this agent to start chatting"), "{html}");
+        assert!(!html.contains("<textarea"), "{html}");
     }
 
     #[test]
-    fn ctrl_left_nudge_does_not_claim_other_platform_shortcuts_or_selections() {
-        let text = "alpha beta\n";
-        assert_eq!(
-            ctrl_left_nudge(text, 11, 11, false, true, false, false),
-            None
-        );
-        assert_eq!(
-            ctrl_left_nudge(text, 11, 11, true, false, true, false),
-            None
-        );
-        assert_eq!(
-            ctrl_left_nudge(text, 11, 11, true, false, false, true),
-            None
-        );
-        assert_eq!(
-            ctrl_left_nudge(text, 6, 11, true, false, false, false),
-            None
-        );
-    }
-
-    #[test]
-    fn ctrl_left_nudge_uses_browser_utf16_offsets() {
-        assert_eq!(
-            ctrl_left_nudge("😀 beta\n", 8, 8, true, false, false, false),
-            Some(7)
-        );
-    }
-
-    #[test]
-    fn composer_disabled_for_local_draft() {
-        assert!(!composer_enabled("local-3"));
-    }
-
-    #[test]
-    fn composer_enabled_for_persisted_agent() {
-        assert!(composer_enabled("3f9a1c2e-uuid"));
-    }
-
-    #[test]
-    fn draft_prompt_is_button_until_opened() {
-        assert_eq!(draft_name_prompt(false), DraftNamePrompt::Button);
-        assert_eq!(draft_name_prompt(true), DraftNamePrompt::Entry);
-    }
-
-    #[test]
-    fn set_node_title_writes_shared_title() {
-        let mut graph = GraphState::default();
-        graph.nodes.insert(
-            "local-1".to_string(),
-            AgentNode::new("local-1".to_string(), String::new(), None, None, None),
-        );
-        set_node_title(&mut graph, "local-1", "Scout");
-        assert_eq!(graph.nodes.get("local-1").unwrap().title, "Scout");
-    }
-
-    #[test]
-    fn set_node_title_noop_for_unknown_id() {
+    fn set_node_title_writes_only_known_nodes() {
         let mut graph = GraphState::default();
         graph.nodes.insert(
             "local-1".to_string(),
@@ -1234,6 +1124,8 @@ mod tests {
         set_node_title(&mut graph, "local-99", "Nope");
         assert_eq!(graph.nodes.get("local-1").unwrap().title, "Keep");
         assert!(!graph.nodes.contains_key("local-99"));
+        set_node_title(&mut graph, "local-1", "Scout");
+        assert_eq!(graph.nodes.get("local-1").unwrap().title, "Scout");
     }
 
     fn q(cb: &str) -> PendingQuestion {
@@ -1281,10 +1173,6 @@ mod tests {
         deferred.insert("c2".to_string());
         deferred.insert("c3".to_string());
         assert_eq!(active_question_index(&pending, &deferred), None);
-    }
-
-    #[test]
-    fn active_index_none_when_empty() {
         assert_eq!(active_question_index(&[], &HashSet::new()), None);
     }
 
@@ -1296,8 +1184,7 @@ mod tests {
         assert!(!should_take_over(false, true, true));
     }
 
-    // Pins the regression: Esc with the chat panel open used to stop an
-    // executing agent; it must only close the panel.
+    // Esc must only close the panel, never stop an executing agent.
     #[test]
     fn composer_escape_closes_open_panel() {
         let mut ui = UiState {

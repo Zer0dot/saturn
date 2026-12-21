@@ -24,40 +24,28 @@ impl HistoryScrollState {
     }
 }
 
-/// Split out from `UiState` so 60Hz mousemove writes during drag/pan don't
-/// invalidate subscribers of the larger UI signal (AgentPanel, HistoryView).
-/// Read by canvas (delta math) and graph layer (ghost-preview / connection-drag).
+/// Split out of `UiState` so 60Hz mousemove writes don't wake its readers.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct PointerState {
     pub last_mouse_x: f64,
     pub last_mouse_y: f64,
 }
 
-/// Right chat drawer width, split out of `UiState` like `PointerState`: a
-/// resize drag writes it every frame, which would otherwise re-render every
-/// `UiState` subscriber. Read by the drawer wrapper, agent panel, Files panel
-/// (jump-camera math), and minimap inset. `None` until first resize (persisted
-/// resizes reload as `Some`) — callers fall back to a viewport-relative default.
+/// Right chat drawer width, split out of `UiState` for per-frame resize
+/// writes; `None` until first resize (callers use a viewport default).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct AgentPanelWidth(pub Option<f64>);
 
-/// Per-agent persistent UI state for the docked agent panel: active tab plus
-/// a transient "just saved" marker that survives the local-N → UUID card
-/// migration (unmount/re-seed of ConfigView) so it can still flash once.
+/// Per-agent docked-panel state; survives the local-N → UUID re-key.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct CardState {
     pub tab: Option<String>,
-    /// Set when `perform_save` re-keys a local draft to its server UUID; the
-    /// re-seeded ConfigView consumes it once (shows "Saved!") then clears it.
-    /// `bool` not timestamp — an auto-clear timer owns the revert.
+    /// Consumed once by the re-seeded ConfigView to flash "Saved!".
     pub just_saved: bool,
 }
 
-/// A terminated agent armed for restore-placement. Set on "Restore" click;
-/// the canvas's next click places it at that world coordinate and fires
-/// `POST /agents/{id}/restore`. Carries display fields so the node renders
-/// optimistically before the `agent.restored` SSE echo. Mutually exclusive
-/// with `creating_node` — arming either cancels the other.
+/// A terminated agent armed for restore at the canvas's next click; mutually
+/// exclusive with `creating_node`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RestoreDraft {
     pub id: String,
@@ -65,19 +53,16 @@ pub struct RestoreDraft {
     pub role: Option<String>,
 }
 
-/// Split out of `UiState` so pan writes (every mousemove) don't re-render
-/// the many `UiState` subscribers.
+/// Split out of `UiState` so per-mousemove pan writes don't wake its readers.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CameraState {
     pub camera: Camera,
     pub panning: bool,
     pub mouse_down_x: f64,
     pub mouse_down_y: f64,
-    /// `Some(id)` while `animate_camera_to` runs; each rAF tick bails if the
-    /// id no longer matches. Direct camera writes must clear it.
+    /// Running tween id; direct camera writes must clear it.
     pub camera_anim_id: Option<u64>,
-    /// Backdrop parallax tracker: follows camera pan/fit/jump but not
-    /// zoom-around-cursor, so rings/stars hold still while zooming.
+    /// Follows pan/fit/jump but not zoom, so the backdrop holds still on zoom.
     pub parallax_pan: (f64, f64),
 }
 
@@ -116,76 +101,37 @@ pub struct UiState {
     pub pinned_node: Option<String>,
     pub sidebar_open: bool,
     pub creating_node: Option<&'static str>,
-    /// Set while a terminated agent is armed for restore-placement (see
-    /// [`RestoreDraft`]). `None` outside of an active restore.
     pub restoring_agent: Option<RestoreDraft>,
     pub next_node_number: u32,
-
     pub files_panel_open: bool,
-
     pub questions_panel_open: bool,
-
     pub agent_launcher_open: bool,
-
     pub agent_panel_open: bool,
-    /// Agent id whose card-header name editor opens in edit mode + focuses on
-    /// the next render. Set on draft placement (canvas drop); `CardHeader`
-    /// consumes it once. User-placed agents only — SSE spawns don't focus.
+    /// Agent whose name editor focuses on the next render; consumed once.
     pub focus_name_edit: Option<String>,
-    /// Agent id whose chat composer grabs focus on the next render (draft
-    /// naming save, edit-message prefill); `MessageInput` consumes it once
-    /// and clears it.
+    /// Agent whose composer focuses on the next render; consumed once.
     pub focus_composer: Option<String>,
-    /// Zoom factor applied to the right agent panel (chat/config/inbox).
-    /// 1.0 = default, 0.7..=1.6 is the dev-panel slider range.
+    /// Agent panel zoom; the dev-panel slider spans 0.7..=1.6.
     pub agent_panel_font_scale: f64,
-    /// Production chat column maximum in CSS pixels; viewport limits still apply.
+    /// Production chat column maximum in CSS pixels.
     pub chat_width: u32,
-    /// Set (e.g. by the Files panel) to request scroll-to-entry `(agent_id,
-    /// created_at)` in that agent's history view; cleared by HistoryView after.
+    /// Pending scroll-to-entry `(agent_id, created_at)`; consumed once.
     pub scroll_target: Option<(String, f64)>,
-
-    /// Position snapshot at drag-start. After drag-end, diffed against
-    /// current positions to broadcast `PositionUpdate` for tethered neighbors
-    /// the force sim pushed during the drag. `None` outside an active drag.
+    /// Positions at drag start, diffed at settle to broadcast pushed neighbours.
     pub drag_snapshot: Option<HashMap<String, (f64, f64)>>,
-    /// True between drag-end and the first sim-settle (or the 3s safety
-    /// timeout) — whichever fires first runs the diff-and-broadcast.
+    /// Drag ended; the first sim settle (or 3s timeout) runs the broadcast.
     pub pending_settle_broadcast: bool,
-
-    /// Master toggle for the per-character typewriter rendering of the LLM
-    /// streaming preview bubble. When false, falls back to snap-on-chunk.
     pub typewriter_enabled: bool,
-    /// Target chars-per-second for the typewriter loop while the stream is
-    /// still live (i.e. `agent.stream_chunk` events are arriving).
+    /// Typewriter chars per second while the stream is live.
     pub typewriter_rate_cps: f64,
-    /// Multiplier on `typewriter_rate_cps` after `agent.stream_end` fires but
-    /// the cursor hasn't caught up — drains the backlog before the finalized entry arrives.
+    /// Rate multiplier after `agent.stream_end` to drain the backlog.
     pub typewriter_drain_multiplier: f64,
-
-    /// When true, toolbar renders keyboard-shortcut hint chips (D/N/M/F-style).
-    /// Off by default; users opt in from Settings. Persisted.
     pub show_hotkey_hints: bool,
-
-    /// When true, the bottom-left coordinate/zoom readout overlay renders. Off
-    /// by default to keep the canvas clean; users opt in from Settings. Persisted.
     pub show_xyzoom: bool,
-
-    /// When true, the bottom-right minimap overlay renders. Off by default to
-    /// keep the canvas clean; users opt in from Settings. Persisted.
     pub show_minimap: bool,
-
-    /// Seconds an auto-terminated (expired / terminate-on-callback) node stays
-    /// greyed out on the canvas before it's swept off. Manual deletes skip the
-    /// linger and vanish immediately. Persisted.
+    /// Linger before an auto-terminated node is swept; manual deletes skip it.
     pub terminated_linger_secs: f64,
-
-    /// Toolbar gear icon + the BYOK spawn-gate both flip this. Lifted out of
-    /// Toolbar's local `use_signal` so CreateButton can open it without a router.
     pub settings_modal_open: bool,
-
-    /// Confirm-modal gates for canvas-wide Stop-all / Clear-all: trigger
-    /// buttons live in Settings, modals render at the toolbar root. Transient.
     pub confirm_stop_all: bool,
     pub confirm_clear_all: bool,
 }
@@ -255,14 +201,11 @@ impl UiState {
 /// Outcome of a request to toggle the docked agent panel.
 #[derive(Debug, PartialEq, Eq)]
 pub enum AgentPanelToggle {
-    /// Flip `agent_panel_open`.
     Toggle,
-    /// Refuse to open — nothing is selected, so the panel would mount empty.
+    /// Opening with nothing selected would mount an empty panel.
     NeedsAgent,
 }
 
-/// The agent panel only mounts for a selected agent, so opening it with nothing
-/// selected would render nothing. Closing is always allowed.
 pub fn resolve_agent_panel_toggle(panel_open: bool, has_agent: bool) -> AgentPanelToggle {
     if !panel_open && !has_agent {
         AgentPanelToggle::NeedsAgent
@@ -271,24 +214,19 @@ pub fn resolve_agent_panel_toggle(panel_open: bool, has_agent: bool) -> AgentPan
     }
 }
 
-/// Outcome of a request to create/place an agent (the CREATE button onclick and
-/// the keyboard shortcut share this).
+/// Outcome of the CREATE button or shortcut.
 #[derive(Debug, PartialEq, Eq)]
 pub enum CreateAgentOutcome {
-    /// No LLM key configured: cancel any armed placement and open the settings
-    /// modal. `toast` is true unless the modal was already open (avoid stacking
-    /// the same nudge on a re-press).
-    OpenByokGate { toast: bool },
-    /// Keys present and placement already armed: cancel it.
+    /// No LLM key: open settings; toast only if the modal was closed.
+    OpenByokGate {
+        toast: bool,
+    },
     CancelPlacement,
-    /// Keys present, nothing armed: arm a fresh placement (also clears any armed
-    /// restore — they share the canvas's next click and are mutually exclusive).
+    /// Also clears an armed restore: both claim the canvas's next click.
     ArmPlacement,
 }
 
-/// Spawning an agent with no LLM key would error on first dispatch, so gate on
-/// BYOK and funnel into settings instead. With keys present this toggles
-/// placement mode.
+/// Without an LLM key the first dispatch would fail, so funnel into settings.
 pub fn resolve_create_agent(
     has_keys: bool,
     modal_already_open: bool,
@@ -311,7 +249,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rekey_node_migrates_selection_drag_and_card() {
+    fn opt_in_readouts_start_hidden_and_terminated_linger_is_thirty_seconds() {
+        let ui = UiState::default();
+        assert!(!ui.show_hotkey_hints && !ui.show_xyzoom && !ui.show_minimap);
+        assert_eq!(ui.terminated_linger_secs, 30.0);
+    }
+
+    #[test]
+    fn rekey_node_migrates_only_the_rekeyed_selection_drag_and_card() {
         let mut ui = UiState {
             selected_node: Some("local-1".into()),
             dragging_node: Some("local-1".into()),
@@ -324,145 +269,51 @@ mod tests {
         assert_eq!(ui.dragging_node.as_deref(), Some("uuid-1"));
         assert!(!ui.cards.contains_key("local-1"));
         assert!(ui.cards["uuid-1"].just_saved);
+
+        let before = ui.clone();
+        ui.rekey_node("local-2", "uuid-2");
+        assert_eq!(ui, before);
     }
 
     #[test]
-    fn rekey_node_leaves_unrelated_state_alone() {
-        let mut ui = UiState {
-            selected_node: Some("other".into()),
-            dragging_node: Some("other".into()),
-            ..Default::default()
-        };
-        ui.rekey_node("local-1", "uuid-1");
-        assert_eq!(ui.selected_node.as_deref(), Some("other"));
-        assert_eq!(ui.dragging_node.as_deref(), Some("other"));
-        assert!(ui.cards.is_empty());
+    fn create_agent_and_panel_toggle_decisions() {
+        use CreateAgentOutcome::*;
+        // (has keys, modal open, placing)
+        for (args, want) in [
+            ((false, false, false), OpenByokGate { toast: true }),
+            ((false, false, true), OpenByokGate { toast: true }),
+            ((false, true, false), OpenByokGate { toast: false }),
+            ((true, false, false), ArmPlacement),
+            ((true, false, true), CancelPlacement),
+        ] {
+            assert_eq!(
+                resolve_create_agent(args.0, args.1, args.2),
+                want,
+                "{args:?}"
+            );
+        }
+        // (panel open, has agent): closing is always allowed.
+        for (args, want) in [
+            ((false, false), AgentPanelToggle::NeedsAgent),
+            ((false, true), AgentPanelToggle::Toggle),
+            ((true, false), AgentPanelToggle::Toggle),
+            ((true, true), AgentPanelToggle::Toggle),
+        ] {
+            assert_eq!(resolve_agent_panel_toggle(args.0, args.1), want, "{args:?}");
+        }
     }
 
     #[test]
-    fn create_agent_byok_gate_toasts_when_modal_closed() {
-        assert_eq!(
-            resolve_create_agent(false, false, false),
-            CreateAgentOutcome::OpenByokGate { toast: true }
-        );
-        // Armed placement is irrelevant once the gate fires — it gets cancelled.
-        assert_eq!(
-            resolve_create_agent(false, false, true),
-            CreateAgentOutcome::OpenByokGate { toast: true }
-        );
-    }
-
-    #[test]
-    fn create_agent_byok_gate_suppresses_toast_when_modal_open() {
-        assert_eq!(
-            resolve_create_agent(false, true, false),
-            CreateAgentOutcome::OpenByokGate { toast: false }
-        );
-    }
-
-    #[test]
-    fn create_agent_with_keys_arms_when_idle() {
-        assert_eq!(
-            resolve_create_agent(true, false, false),
-            CreateAgentOutcome::ArmPlacement
-        );
-    }
-
-    #[test]
-    fn create_agent_with_keys_cancels_when_already_placing() {
-        assert_eq!(
-            resolve_create_agent(true, false, true),
-            CreateAgentOutcome::CancelPlacement
-        );
-    }
-
-    #[test]
-    fn default_hides_hotkey_hints() {
-        // Off by default; hint chips hidden until the user opts in from Settings.
-        assert!(!UiState::default().show_hotkey_hints);
-    }
-
-    #[test]
-    fn default_terminated_linger_is_thirty_seconds() {
-        assert_eq!(UiState::default().terminated_linger_secs, 30.0);
-    }
-
-    #[test]
-    fn default_hides_xyzoom_and_minimap() {
-        // Both canvas readouts start hidden; users opt in from Settings.
-        let ui = UiState::default();
-        assert!(!ui.show_xyzoom);
-        assert!(!ui.show_minimap);
-    }
-
-    #[test]
-    fn agent_panel_toggle_blocks_open_without_agent() {
-        assert_eq!(
-            resolve_agent_panel_toggle(false, false),
-            AgentPanelToggle::NeedsAgent
-        );
-    }
-
-    #[test]
-    fn agent_panel_toggle_opens_when_agent_selected() {
-        assert_eq!(
-            resolve_agent_panel_toggle(false, true),
-            AgentPanelToggle::Toggle
-        );
-    }
-
-    #[test]
-    fn agent_panel_toggle_close_always_allowed() {
-        assert_eq!(
-            resolve_agent_panel_toggle(true, false),
-            AgentPanelToggle::Toggle
-        );
-        assert_eq!(
-            resolve_agent_panel_toggle(true, true),
-            AgentPanelToggle::Toggle
-        );
-    }
-
-    #[test]
-    fn history_scroll_positions_are_independent_per_agent() {
-        let state = HistoryScrollState::default();
-        let historical = HistoryScrollPosition {
-            top: 420,
-            at_bottom: false,
-        };
-        let following = HistoryScrollPosition {
-            top: 900,
-            at_bottom: true,
-        };
-
-        state.save("agent-a", historical);
-        state.save("agent-b", following);
-
-        assert_eq!(state.get("agent-a"), Some(historical));
-        assert_eq!(state.get("agent-b"), Some(following));
-        assert_eq!(state.get("agent-c"), None);
-    }
-
-    #[test]
-    fn history_scroll_state_survives_context_clone_and_rerender_updates() {
+    fn history_scroll_positions_are_per_agent_and_shared_across_clones() {
         let state = HistoryScrollState::default();
         let remounted = state.clone();
-        state.save(
-            "agent-a",
-            HistoryScrollPosition {
-                top: 120,
-                at_bottom: false,
-            },
-        );
-        remounted.save(
-            "agent-a",
-            HistoryScrollPosition {
-                top: 560,
-                at_bottom: false,
-            },
-        );
-
-        assert_eq!(state.get("agent-a").map(|position| position.top), Some(560));
+        let at = |top, at_bottom| HistoryScrollPosition { top, at_bottom };
+        state.save("agent-a", at(120, false));
+        state.save("agent-b", at(900, true));
+        remounted.save("agent-a", at(560, false));
+        assert_eq!(state.get("agent-a"), Some(at(560, false)));
+        assert_eq!(state.get("agent-b"), Some(at(900, true)));
+        assert_eq!(state.get("agent-c"), None);
     }
 
     #[test]

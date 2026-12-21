@@ -28,7 +28,8 @@ pub(in crate::components::card::history) fn HistoryItemRow(
 ) -> Element {
     let is_embed = matches!(item, DisplayItem::IntegrationEmbeds { .. });
     let entry_dom_id = (!is_embed).then(|| format!("history-entry-{}", item.timestamp_id()));
-    let self_key = item_key.clone();
+    let key = item_key.clone();
+    let toggle_self = use_callback(move |_: ()| on_toggle_key.call(key.clone()));
     let current_user = use_context::<Signal<CurrentUserState>>();
     let current_user_id = current_user.read().user.as_ref().map(|u| u.id.clone());
     rsx! {
@@ -37,7 +38,7 @@ pub(in crate::components::card::history) fn HistoryItemRow(
             "data-history-anchor": item.anchor_ids(&item_key),
             class: if matches!(item, DisplayItem::Scene { .. }) { Some("chat-scene-entry") } else { is_embed.then_some("chat-integration-entry") },
             match &item {
-                DisplayItem::UserMsg { entry, sender_name, sender_color, is_me } => rsx! {
+                DisplayItem::UserMsg { entry, .. } | DisplayItem::AssistantMsg(entry) => rsx! {
                     BubbleWithActions {
                         agent_id: agent_id.clone(),
                         text: extract_full_text(&entry.content),
@@ -45,28 +46,21 @@ pub(in crate::components::card::history) fn HistoryItemRow(
                         is_user: bubble_is_user(&item),
                         can_edit: !agent_is_fork
                             && bubble_can_edit(&item, current_user_id.as_deref()),
-                        align_end: *is_me,
-                        ChatBubbleHuman {
-                            entry: entry.clone(),
-                            sender_name: sender_name.clone(),
-                            sender_color: sender_color.clone(),
-                            is_me: *is_me,
-                            tick,
-                        }
-                    }
-                },
-                DisplayItem::AssistantMsg(entry) => rsx! {
-                    BubbleWithActions {
-                        agent_id: agent_id.clone(),
-                        text: extract_full_text(&entry.content),
-                        seq: if agent_is_fork { None } else { entry.seq },
-                        is_user: bubble_is_user(&item),
-                        can_edit: false,
-                        align_end: false,
-                        ChatBubbleAssistant {
-                            entry: entry.clone(),
-                            agent_title: agent_title.clone(),
-                            tick,
+                        align_end: matches!(item, DisplayItem::UserMsg { is_me: true, .. }),
+                        if let DisplayItem::UserMsg { sender_name, sender_color, is_me, .. } = &item {
+                            ChatBubbleHuman {
+                                entry: entry.clone(),
+                                sender_name: sender_name.clone(),
+                                sender_color: sender_color.clone(),
+                                is_me: *is_me,
+                                tick,
+                            }
+                        } else {
+                            ChatBubbleAssistant {
+                                entry: entry.clone(),
+                                agent_title: agent_title.clone(),
+                                tick,
+                            }
                         }
                     }
                 },
@@ -77,10 +71,7 @@ pub(in crate::components::card::history) fn HistoryItemRow(
                         call_content: call_entry.as_ref().map(|e| e.content.clone()),
                         result_content: result_entry.as_ref().map(|e| e.content.clone()),
                         expanded: is_expanded,
-                        on_toggle: {
-                            let k = self_key.clone();
-                            move |_| on_toggle_key.call(k.clone())
-                        },
+                        on_toggle: toggle_self,
                     }
                 },
                 DisplayItem::ToolUseBatch { tool_name, comm_label, items, .. } => rsx! {
@@ -90,10 +81,7 @@ pub(in crate::components::card::history) fn HistoryItemRow(
                         items: items.clone(),
                         batch_expanded: is_expanded,
                         child_expanded: child_expanded.clone(),
-                        on_toggle_self: {
-                            let k = self_key.clone();
-                            move |_| on_toggle_key.call(k.clone())
-                        },
+                        on_toggle_self: toggle_self,
                         on_toggle_child: on_toggle_key,
                     }
                 },
@@ -110,10 +98,7 @@ pub(in crate::components::card::history) fn HistoryItemRow(
                         agent_name: agent_name.clone(),
                         expanded: is_expanded,
                         tick,
-                        on_toggle: {
-                            let k = self_key.clone();
-                            move |_| on_toggle_key.call(k.clone())
-                        },
+                        on_toggle: toggle_self,
                     }
                 },
                 DisplayItem::ToolUseGroup { items, .. } => rsx! {
@@ -121,10 +106,7 @@ pub(in crate::components::card::history) fn HistoryItemRow(
                         items: items.clone(),
                         group_expanded: is_expanded,
                         child_expanded: child_expanded.clone(),
-                        on_toggle_self: {
-                            let k = self_key.clone();
-                            move |_| on_toggle_key.call(k.clone())
-                        },
+                        on_toggle_self: toggle_self,
                         on_toggle_child: on_toggle_key,
                     }
                 },

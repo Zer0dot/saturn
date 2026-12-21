@@ -2,8 +2,23 @@ use dioxus::prelude::*;
 
 use super::ModalBackdrop;
 use crate::components::tutorial::script::STEPS as TUTORIAL_STEPS;
-use crate::models::{CurrentUserState, SimState, TutorialState, UiState};
+use crate::models::{CurrentUserState, SimParams, SimState, TutorialState, UiState};
 use crate::net::api;
+
+type SimField = fn(&mut SimParams) -> &mut f64;
+
+/// Label, min, max and the force-sim field each slider edits.
+const SIM_SLIDERS: [(&str, f64, f64, SimField); 7] = [
+    ("Repulsion", 0.0, 1000.0, |s| &mut s.repulsion_strength),
+    ("Spring K", 0.0, 0.2, |s| &mut s.spring_stiffness),
+    ("Rest Length", 50.0, 500.0, |s| &mut s.spring_rest_length),
+    ("Damping", 0.5, 1.0, |s| &mut s.damping),
+    ("WS Attraction", 0.0, 0.1, |s| &mut s.workstream_attraction),
+    ("Max Velocity", 1.0, 20.0, |s| &mut s.max_velocity),
+    ("Sleep Velocity", 0.001, 1.0, |s| {
+        &mut s.equilibrium_threshold
+    }),
+];
 
 #[component]
 pub fn DevPanel() -> Element {
@@ -13,12 +28,16 @@ pub fn DevPanel() -> Element {
     let mut tutorial = use_context::<Signal<TutorialState>>();
     let tut_step = tutorial.read().step_index;
     let tut_total = TUTORIAL_STEPS.len();
-    let params = sim.read().params.clone();
-    let is_running = sim.read().running;
-    let font_scale = ui.read().agent_panel_font_scale;
-    let typewriter_enabled = ui.read().typewriter_enabled;
-    let typewriter_rate = ui.read().typewriter_rate_cps;
-    let typewriter_drain = ui.read().typewriter_drain_multiplier;
+    let (mut params, is_running) = {
+        let s = sim.read();
+        (s.params.clone(), s.running)
+    };
+    let ui_r = ui.read();
+    let font_scale = ui_r.agent_panel_font_scale;
+    let typewriter_enabled = ui_r.typewriter_enabled;
+    let typewriter_rate = ui_r.typewriter_rate_cps;
+    let typewriter_drain = ui_r.typewriter_drain_multiplier;
+    drop(ui_r);
     let logged_in_as = current_user
         .read()
         .user
@@ -33,14 +52,20 @@ pub fn DevPanel() -> Element {
     };
     let btn_text = if is_running { "Pause" } else { "Wake" };
 
+    let sim_sliders =
+        SIM_SLIDERS.map(|(label, min, max, field)| (label, *field(&mut params), min, max, field));
+    let batch = params.history_batch_size;
+    let fade_mins = format!("{:.0}", params.edge_fade_duration_secs / 60.0);
+    let min_pct = (params.edge_min_opacity * 100.0).round() as i32;
+    let font_pct = (font_scale * 100.0).round() as i32;
+    let rate_cps = typewriter_rate.round() as i32;
+    let drain_tenths = (typewriter_drain * 10.0).round() as i32;
+
     rsx! {
         // Transparent catcher: click-out + Esc dismiss without dimming the canvas.
         ModalBackdrop {
             backdrop_class: "fixed inset-0 z-50".to_string(),
-            on_close: move |_| {
-                let mut ui = ui;
-                ui.write().dev_panel_open = false;
-            },
+            on_close: move |_| ui.write().dev_panel_open = false,
             div {
             class: "fixed top-16 right-4 w-72 p-4 text-xs text-gray-300 z-50 shadow-2xl",
             style: "background-color: rgba(20,26,36,0.85); backdrop-filter: blur(8px); border: 1px solid rgba(139,168,200,0.16); border-radius: 2px;",
@@ -75,8 +100,6 @@ pub fn DevPanel() -> Element {
                 }
             }
 
-            // Step/replay the tutorial without Saturn; advance conditions are
-            // wired but inert until the swarm exists.
             div {
                 class: "flex items-center justify-between mb-3 pb-3 border-b border-gray-800",
                 div {
@@ -86,32 +109,25 @@ pub fn DevPanel() -> Element {
                 }
                 div {
                     class: "flex items-center gap-1",
-                    button {
-                        class: "px-1.5 py-0.5 rounded border border-gray-700 hover:border-gold text-cream",
-                        onclick: move |_| {
-                            let mut t = tutorial.write();
-                            t.launched = true;
-                            t.completed = false;
-                            if t.step_index > 0 {
-                                let i = t.step_index - 1;
-                                t.go_to(i);
-                            }
-                        },
-                        "\u{25c0}"
-                    }
-                    button {
-                        class: "px-1.5 py-0.5 rounded border border-gray-700 hover:border-gold text-cream",
-                        onclick: move |_| {
-                            let mut t = tutorial.write();
-                            t.launched = true;
-                            t.completed = false;
-                            let max = TUTORIAL_STEPS.len().saturating_sub(1);
-                            if t.step_index < max {
-                                let i = t.step_index + 1;
-                                t.go_to(i);
-                            }
-                        },
-                        "\u{25b6}"
+                    for (glyph, forward) in [("\u{25c0}", false), ("\u{25b6}", true)] {
+                        button {
+                            class: "px-1.5 py-0.5 rounded border border-gray-700 hover:border-gold text-cream",
+                            onclick: move |_| {
+                                let mut t = tutorial.write();
+                                t.launched = true;
+                                t.completed = false;
+                                let max = TUTORIAL_STEPS.len().saturating_sub(1);
+                                let next = if forward {
+                                    (t.step_index < max).then(|| t.step_index + 1)
+                                } else {
+                                    t.step_index.checked_sub(1)
+                                };
+                                if let Some(i) = next {
+                                    t.go_to(i);
+                                }
+                            },
+                            "{glyph}"
+                        }
                     }
                     button {
                         class: "px-2 py-0.5 rounded text-bg bg-gold hover:bg-amber font-medium",
@@ -121,119 +137,59 @@ pub fn DevPanel() -> Element {
                 }
             }
 
-            ParamSlider { label: "Repulsion", value: params.repulsion_strength, min: 0.0, max: 1000.0, field: "repulsion_strength" }
-            ParamSlider { label: "Spring K", value: params.spring_stiffness, min: 0.0, max: 0.2, field: "spring_stiffness" }
-            ParamSlider { label: "Rest Length", value: params.spring_rest_length, min: 50.0, max: 500.0, field: "spring_rest_length" }
-            ParamSlider { label: "Damping", value: params.damping, min: 0.5, max: 1.0, field: "damping" }
-            ParamSlider { label: "WS Attraction", value: params.workstream_attraction, min: 0.0, max: 0.1, field: "workstream_attraction" }
-
-            ParamSlider { label: "Max Velocity", value: params.max_velocity, min: 1.0, max: 20.0, field: "max_velocity" }
-            ParamSlider { label: "Sleep Velocity", value: params.equilibrium_threshold, min: 0.001, max: 1.0, field: "equilibrium_threshold" }
-
-            div {
-                class: "mb-2",
-                div {
-                    class: "flex justify-between mb-0.5",
-                    span { "History Batch" }
-                    span { class: "text-gray-500", "{params.history_batch_size}" }
-                }
-                input {
-                    r#type: "range",
-                    class: "w-full h-1 accent-blue-500",
-                    min: "10",
-                    max: "50",
-                    step: "10",
-                    value: "{params.history_batch_size}",
-                    oninput: move |evt| {
-                        if let Ok(v) = evt.value().parse::<u32>() {
-                            sim.write().params.history_batch_size = v;
-                        }
+            for (label, value, min, max, field) in sim_sliders {
+                Slider {
+                    key: "{label}",
+                    label,
+                    display: format!("{value:.3}"),
+                    value: value.to_string(),
+                    min,
+                    max,
+                    step: (max - min) / 200.0,
+                    on_input: move |v: f64| {
+                        let mut s = sim.write();
+                        *field(&mut s.params) = v;
+                        s.running = true;
                     },
                 }
             }
-
-            // Displayed in minutes; stored as seconds.
-            {
-                let fade_mins = params.edge_fade_duration_secs / 60.0;
-                let mut sim_inner = sim;
-                rsx! {
-                    div {
-                        class: "mb-2",
-                        div {
-                            class: "flex justify-between mb-0.5",
-                            span { "Edge Fade" }
-                            span { class: "text-gray-500", "{fade_mins:.0} min" }
-                        }
-                        input {
-                            r#type: "range",
-                            class: "w-full h-1 accent-blue-500",
-                            min: "1",
-                            max: "120",
-                            step: "1",
-                            value: "{fade_mins:.0}",
-                            oninput: move |evt| {
-                                if let Ok(v) = evt.value().parse::<f64>() {
-                                    sim_inner.write().params.edge_fade_duration_secs = v * 60.0;
-                                }
-                            },
-                        }
-                    }
-                }
+            Slider {
+                label: "History Batch",
+                display: batch.to_string(),
+                value: batch.to_string(),
+                min: 10.0,
+                max: 50.0,
+                step: 10.0,
+                on_input: move |v: f64| sim.write().params.history_batch_size = v as u32,
             }
-
-            {
-                let min_pct = (params.edge_min_opacity * 100.0).round() as i32;
-                let mut sim_inner = sim;
-                rsx! {
-                    div {
-                        class: "mb-2",
-                        div {
-                            class: "flex justify-between mb-0.5",
-                            span { "Edge Min Opacity" }
-                            span { class: "text-gray-500", "{min_pct}%" }
-                        }
-                        input {
-                            r#type: "range",
-                            class: "w-full h-1 accent-blue-500",
-                            min: "0",
-                            max: "100",
-                            step: "1",
-                            value: "{min_pct}",
-                            oninput: move |evt| {
-                                if let Ok(v) = evt.value().parse::<f64>() {
-                                    sim_inner.write().params.edge_min_opacity = (v / 100.0).clamp(0.0, 1.0);
-                                }
-                            },
-                        }
-                    }
-                }
+            Slider {
+                label: "Edge Fade",
+                display: format!("{fade_mins} min"),
+                value: fade_mins.clone(),
+                min: 1.0,
+                max: 120.0,
+                step: 1.0,
+                on_input: move |v: f64| sim.write().params.edge_fade_duration_secs = v * 60.0,
             }
-
-            {
-                let pct = (font_scale * 100.0).round() as i32;
-                rsx! {
-                    div {
-                        class: "mb-2",
-                        div {
-                            class: "flex justify-between mb-0.5",
-                            span { "Panel Font" }
-                            span { class: "text-gray-500", "{pct}%" }
-                        }
-                        input {
-                            r#type: "range",
-                            class: "w-full h-1 accent-blue-500",
-                            min: "50",
-                            max: "200",
-                            step: "5",
-                            value: "{pct}",
-                            oninput: move |evt| {
-                                if let Ok(v) = evt.value().parse::<f64>() {
-                                    ui.write().agent_panel_font_scale = (v / 100.0).clamp(0.5, 2.0);
-                                }
-                            },
-                        }
-                    }
-                }
+            Slider {
+                label: "Edge Min Opacity",
+                display: format!("{min_pct}%"),
+                value: min_pct.to_string(),
+                min: 0.0,
+                max: 100.0,
+                step: 1.0,
+                on_input: move |v: f64| {
+                    sim.write().params.edge_min_opacity = (v / 100.0).clamp(0.0, 1.0);
+                },
+            }
+            Slider {
+                label: "Panel Font",
+                display: format!("{font_pct}%"),
+                value: font_pct.to_string(),
+                min: 50.0,
+                max: 200.0,
+                step: 5.0,
+                on_input: move |v: f64| ui.write().agent_panel_font_scale = (v / 100.0).clamp(0.5, 2.0),
             }
 
             div {
@@ -252,62 +208,25 @@ pub fn DevPanel() -> Element {
                         span { "Typewriter streaming" }
                     }
                 }
-
-                // Operable even when visually gated by the disabled-looking state.
-                {
-                    let rate_pct = typewriter_rate.round() as i32;
-                    rsx! {
-                        div {
-                            class: "mb-2",
-                            div {
-                                class: "flex justify-between mb-0.5",
-                                span { "Typewriter Rate" }
-                                span { class: "text-gray-500", "{rate_pct} cps" }
-                            }
-                            input {
-                                r#type: "range",
-                                class: "w-full h-1 accent-blue-500",
-                                min: "30",
-                                max: "1500",
-                                step: "10",
-                                value: "{rate_pct}",
-                                oninput: move |evt| {
-                                    if let Ok(v) = evt.value().parse::<f64>() {
-                                        ui.write().typewriter_rate_cps = v.clamp(30.0, 1500.0);
-                                    }
-                                },
-                            }
-                        }
-                    }
+                Slider {
+                    label: "Typewriter Rate",
+                    display: format!("{rate_cps} cps"),
+                    value: rate_cps.to_string(),
+                    min: 30.0,
+                    max: 1500.0,
+                    step: 10.0,
+                    on_input: move |v: f64| ui.write().typewriter_rate_cps = v.clamp(30.0, 1500.0),
                 }
-
-                // Multiplier applied after stream_end.
-                {
-                    let drain_tenths = (typewriter_drain * 10.0).round() as i32;
-                    let drain_display = format!("{:.1}x", typewriter_drain);
-                    rsx! {
-                        div {
-                            class: "mb-2",
-                            div {
-                                class: "flex justify-between mb-0.5",
-                                span { "Drain Speedup" }
-                                span { class: "text-gray-500", "{drain_display}" }
-                            }
-                            input {
-                                r#type: "range",
-                                class: "w-full h-1 accent-blue-500",
-                                min: "10",
-                                max: "100",
-                                step: "5",
-                                value: "{drain_tenths}",
-                                oninput: move |evt| {
-                                    if let Ok(v) = evt.value().parse::<f64>() {
-                                        ui.write().typewriter_drain_multiplier = (v / 10.0).clamp(1.0, 10.0);
-                                    }
-                                },
-                            }
-                        }
-                    }
+                Slider {
+                    label: "Drain Speedup",
+                    display: format!("{typewriter_drain:.1}x"),
+                    value: drain_tenths.to_string(),
+                    min: 10.0,
+                    max: 100.0,
+                    step: 5.0,
+                    on_input: move |v: f64| {
+                        ui.write().typewriter_drain_multiplier = (v / 10.0).clamp(1.0, 10.0);
+                    },
                 }
             }
 
@@ -341,18 +260,22 @@ pub fn DevPanel() -> Element {
 }
 
 #[component]
-fn ParamSlider(label: String, value: f64, min: f64, max: f64, field: String) -> Element {
-    let mut sim = use_context::<Signal<SimState>>();
-    let step = (max - min) / 200.0;
-    let display_val = format!("{value:.3}");
-
+fn Slider(
+    label: &'static str,
+    display: String,
+    value: String,
+    min: f64,
+    max: f64,
+    step: f64,
+    on_input: EventHandler<f64>,
+) -> Element {
     rsx! {
         div {
             class: "mb-2",
             div {
                 class: "flex justify-between mb-0.5",
                 span { "{label}" }
-                span { class: "text-gray-500", "{display_val}" }
+                span { class: "text-gray-500", "{display}" }
             }
             input {
                 r#type: "range",
@@ -363,22 +286,37 @@ fn ParamSlider(label: String, value: f64, min: f64, max: f64, field: String) -> 
                 value: "{value}",
                 oninput: move |evt| {
                     if let Ok(v) = evt.value().parse::<f64>() {
-                        let mut s = sim.write();
-                        match field.as_str() {
-                            "repulsion_strength" => s.params.repulsion_strength = v,
-                            "spring_stiffness" => s.params.spring_stiffness = v,
-                            "spring_rest_length" => s.params.spring_rest_length = v,
-                            "damping" => s.params.damping = v,
-                            "workstream_attraction" => s.params.workstream_attraction = v,
-
-                            "max_velocity" => s.params.max_velocity = v,
-                            "equilibrium_threshold" => s.params.equilibrium_threshold = v,
-                            _ => {}
-                        }
-                        s.running = true;
+                        on_input.call(v);
                     }
                 },
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_sim_slider_edits_only_its_labelled_field() {
+        type Read = fn(&SimParams) -> f64;
+        let read: [(&str, Read); 7] = [
+            ("Repulsion", |p| p.repulsion_strength),
+            ("Spring K", |p| p.spring_stiffness),
+            ("Rest Length", |p| p.spring_rest_length),
+            ("Damping", |p| p.damping),
+            ("WS Attraction", |p| p.workstream_attraction),
+            ("Max Velocity", |p| p.max_velocity),
+            ("Sleep Velocity", |p| p.equilibrium_threshold),
+        ];
+        for ((label, _, _, field), (expected, get)) in SIM_SLIDERS.into_iter().zip(read) {
+            assert_eq!(label, expected);
+            let mut p = SimParams::default();
+            *field(&mut p) = -7.0;
+            assert_eq!(get(&p), -7.0, "{label}");
+            *field(&mut p) = *field(&mut SimParams::default());
+            assert_eq!(p, SimParams::default(), "{label} wrote another field");
         }
     }
 }

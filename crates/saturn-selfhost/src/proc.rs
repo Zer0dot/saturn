@@ -1,8 +1,6 @@
-//! Pidfile-based lifecycle for the single microVM instance.
-//!
-//! `boot` records the VM child's PID here; `status`, `down`, and the
-//! already-running check read it. libkrun renames the process mid-boot, so
-//! comm-matching would be ambiguous.
+//! Pidfile-based lifecycle for the microVM, its net backend and native
+//! sessions. libkrun renames the process mid-boot, so comm-matching would be
+//! ambiguous; a recorded start-time guards against PID reuse.
 
 use std::fs;
 use std::path::Path;
@@ -65,19 +63,34 @@ pub fn running_pid(pid_file: &Path) -> Option<i32> {
     Some(pid)
 }
 
-/// Process start-time (clock ticks since boot) from `/proc/<pid>/stat` field
-/// 22, parsed from the last `)` since `comm` may hold spaces and parens.
+#[cfg(target_os = "linux")]
+struct Stat {
+    dead: bool,
+    sid: Option<i32>,
+    /// Clock ticks since boot.
+    start: Option<u64>,
+}
+
+/// `/proc/<pid>/stat`, split after the last `)` since `comm` may hold spaces
+/// and parens: index 0 is state (field 3), 3 the session, 19 starttime (22).
+#[cfg(target_os = "linux")]
+fn stat(pid: i32) -> Option<Stat> {
+    parse_stat(&fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
+}
+
+#[cfg(target_os = "linux")]
+fn parse_stat(raw: &str) -> Option<Stat> {
+    let fields: Vec<&str> = raw.rsplit_once(')')?.1.split_whitespace().collect();
+    Some(Stat {
+        dead: matches!(*fields.first()?, "Z" | "X"),
+        sid: fields.get(3).and_then(|s| s.parse().ok()),
+        start: fields.get(19).and_then(|s| s.parse().ok()),
+    })
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) fn start_time(pid: i32) -> Option<u64> {
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    // Fields after the last ')': index 0 = state (field 3) … so starttime
-    // (field 22) is index 19.
-    stat.rsplit_once(')')?
-        .1
-        .split_whitespace()
-        .nth(19)?
-        .parse()
-        .ok()
+    stat(pid)?.start
 }
 
 #[cfg(target_os = "macos")]
@@ -101,11 +114,6 @@ fn process_info(pid: i32) -> Option<libc::proc_bsdinfo> {
 pub(crate) fn start_time(pid: i32) -> Option<u64> {
     let info = process_info(pid)?;
     Some(info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec)
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub(crate) fn start_time(_pid: i32) -> Option<u64> {
-    None
 }
 
 /// Threads left in `pid`'s group; a zombie leader keeps its fds while >1.
@@ -147,16 +155,7 @@ pub fn is_alive(pid: i32) -> bool {
         return false;
     }
     #[cfg(target_os = "linux")]
-    if fs::read_to_string(format!("/proc/{pid}/stat"))
-        .ok()
-        .and_then(|stat| {
-            stat.rsplit_once(')')
-                .and_then(|(_, fields)| fields.split_whitespace().next())
-                .map(str::to_owned)
-        })
-        .is_some_and(|state| matches!(state.as_str(), "Z" | "X"))
-        && thread_count(pid) <= 1
-    {
+    if stat(pid).is_some_and(|s| s.dead) && thread_count(pid) <= 1 {
         return false;
     }
     true
@@ -169,14 +168,15 @@ pub fn terminate(pid: i32) -> Result<()> {
     if !is_alive(pid) {
         return Ok(());
     }
+    let gone = || !is_alive(pid);
     signal(pid, libc::SIGTERM);
-    if wait_gone(pid, Duration::from_secs(5)) {
+    if poll_until(Duration::from_secs(5), gone) {
         return Ok(());
     }
     // Didn't honor SIGTERM — force it and give the port a moment to release.
     signal(pid, libc::SIGKILL);
     anyhow::ensure!(
-        wait_gone(pid, Duration::from_secs(3)),
+        poll_until(Duration::from_secs(3), gone),
         "process {pid} did not stop after SIGKILL"
     );
     Ok(())
@@ -186,13 +186,14 @@ pub fn terminate(pid: i32) -> Result<()> {
 /// recorded leader start-time), leader alive or not: SIGTERM, then SIGKILL.
 pub fn terminate_session(sid: i32, min_start: u64) -> Result<()> {
     anyhow::ensure!(sid > 1, "refusing to signal session {sid}");
+    let gone = || session_members(sid, min_start).is_empty();
     signal_session(sid, min_start, libc::SIGTERM);
-    if wait_session_gone(sid, min_start, Duration::from_secs(10)) {
+    if poll_until(Duration::from_secs(10), gone) {
         return Ok(());
     }
     signal_session(sid, min_start, libc::SIGKILL);
     anyhow::ensure!(
-        wait_session_gone(sid, min_start, Duration::from_secs(3)),
+        poll_until(Duration::from_secs(3), gone),
         "native session {sid} did not stop after SIGKILL"
     );
     Ok(())
@@ -215,10 +216,11 @@ fn signal_session(sid: i32, min_start: u64, sig: i32) {
     unsafe { libc::kill(-sid, sig) };
 }
 
-fn wait_session_gone(sid: i32, min_start: u64, timeout: Duration) -> bool {
+/// Poll `done` every 50ms until it holds or `timeout` elapses.
+fn poll_until(timeout: Duration, done: impl Fn() -> bool) -> bool {
     let deadline = std::time::Instant::now() + timeout;
     loop {
-        if session_members(sid, min_start).is_empty() {
+        if done() {
             return true;
         }
         if std::time::Instant::now() >= deadline {
@@ -238,18 +240,10 @@ pub fn session_members(sid: i32, min_start: u64) -> Vec<i32> {
     };
     entries
         .filter_map(|e| e.ok()?.file_name().to_str()?.parse::<i32>().ok())
-        .filter(|pid| {
-            let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
-                return false;
-            };
-            let Some((_, fields)) = stat.rsplit_once(')') else {
-                return false;
-            };
-            let fields: Vec<&str> = fields.split_whitespace().collect();
-            let start = fields.get(19).and_then(|s| s.parse::<u64>().ok());
-            !matches!(fields.first(), Some(&"Z") | Some(&"X") | None)
-                && fields.get(3).and_then(|s| s.parse::<i32>().ok()) == Some(sid)
-                && start.is_some_and(|s| s >= min_start)
+        .filter(|&pid| {
+            stat(pid).is_some_and(|s| {
+                !s.dead && s.sid == Some(sid) && s.start.is_some_and(|t| t >= min_start)
+            })
         })
         .collect()
 }
@@ -282,38 +276,10 @@ pub fn session_members(sid: i32, min_start: u64) -> Vec<i32> {
     pids
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub fn session_members(sid: i32, _min_start: u64) -> Vec<i32> {
-    let Ok(out) = std::process::Command::new("pgrep")
-        .args(["-s", &sid.to_string()])
-        .output()
-    else {
-        return Vec::new();
-    };
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(|l| l.trim().parse::<i32>().ok())
-        .filter(|pid| is_alive(*pid))
-        .collect()
-}
-
 /// Send `sig`, treating "already gone" as success.
 fn signal(pid: i32, sig: i32) {
     // SAFETY: signalling a pid we recorded; no memory effects.
     unsafe { libc::kill(pid, sig) };
-}
-
-/// Poll until `pid` is no longer alive or `timeout` elapses; returns whether it
-/// exited.
-fn wait_gone(pid: i32, timeout: Duration) -> bool {
-    let deadline = std::time::Instant::now() + timeout;
-    while std::time::Instant::now() < deadline {
-        if !is_alive(pid) {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    !is_alive(pid)
 }
 
 /// Remove the pidfile, ignoring its absence.
@@ -333,12 +299,45 @@ mod tests {
         dir
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
-    fn round_trips_pid_and_start() {
+    fn parse_stat_reads_state_session_and_start_after_the_last_paren() {
+        let tail = "1 7 7 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 4242 0";
+        let cases = [
+            (
+                format!("12 (a) (b c) S {tail}"),
+                Some((false, Some(7), Some(4242))),
+            ),
+            (
+                format!("12 (sh) Z {tail}"),
+                Some((true, Some(7), Some(4242))),
+            ),
+            (
+                format!("12 (sh) X {tail}"),
+                Some((true, Some(7), Some(4242))),
+            ),
+            ("12 (sh) S 1 7".to_string(), Some((false, None, None))),
+            ("12 (sh)".to_string(), None),
+            ("garbage".to_string(), None),
+        ];
+        for (raw, want) in cases {
+            let got = parse_stat(&raw).map(|s| (s.dead, s.sid, s.start));
+            assert_eq!(got, want, "{raw}");
+        }
+    }
+
+    #[test]
+    fn running_pid_requires_a_live_process_with_the_recorded_start() {
         let p = scratch().join("vm.pid");
-        write(&p, 4242).unwrap();
-        let (pid, _start) = read_entry(&p).unwrap();
-        assert_eq!(pid, 4242);
+        let me = std::process::id() as i32;
+        write(&p, me).unwrap();
+        assert_eq!(read_entry(&p).map(|(pid, _)| pid), Some(me));
+        assert_eq!(running_pid(&p), Some(me));
+        // A wrong start-time means a recycled PID: never reported or signalled.
+        for stale in [format!("{me} 1"), "2000000000 0".into()] {
+            fs::write(&p, &stale).unwrap();
+            assert_eq!(running_pid(&p), None, "{stale}");
+        }
     }
 
     #[test]
@@ -358,35 +357,6 @@ mod tests {
         fs::write(&p, "not-a-pid").unwrap();
         assert_eq!(read_entry(&p), None);
         assert_eq!(read_entry(Path::new("/nonexistent/vm.pid")), None);
-    }
-
-    #[test]
-    fn running_pid_matches_our_live_process() {
-        // Recording our own PID round-trips through the identity check: same PID,
-        // same start-time ⇒ "running".
-        let p = scratch().join("vm.pid");
-        write(&p, std::process::id() as i32).unwrap();
-        assert_eq!(running_pid(&p), Some(std::process::id() as i32));
-    }
-
-    #[test]
-    fn running_pid_rejects_a_reused_pid() {
-        // Our PID is alive, but a *wrong* recorded start-time means the number was
-        // recycled from a since-exited VM — must not report running / be signalled.
-        let p = scratch().join("vm.pid");
-        fs::write(&p, format!("{} 1", std::process::id())).unwrap();
-        assert_eq!(
-            running_pid(&p),
-            None,
-            "start-time mismatch must read as not-ours"
-        );
-    }
-
-    #[test]
-    fn running_pid_none_for_dead_pid() {
-        let p = scratch().join("vm.pid");
-        fs::write(&p, "2000000000 0").unwrap();
-        assert_eq!(running_pid(&p), None);
     }
 
     #[test]

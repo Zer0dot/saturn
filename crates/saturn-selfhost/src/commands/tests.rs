@@ -1,19 +1,10 @@
 use super::*;
+use crate::fsutil::scratch;
 
 mod boot;
 mod environment;
 mod lifecycle;
 mod network;
-
-/// A unique scratch dir under the system temp dir for filesystem-touching tests.
-fn tmp_scratch() -> PathBuf {
-    use std::sync::atomic::{AtomicU32, Ordering};
-    static N: AtomicU32 = AtomicU32::new(0);
-    let n = N.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("saturn-cmd-test-{}-{n}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
 
 fn test_cfg() -> Config {
     Config {
@@ -39,10 +30,32 @@ fn test_cfg() -> Config {
     }
 }
 
-fn cfg_with_mounts(mounts: Vec<Mount>) -> Config {
-    Config {
+fn fixed_spec(cfg: &Config, target_os: &str) -> VmSpec {
+    build_vm_spec_for(cfg, &fixed_secrets(), Path::new("/rootfs"), target_os)
+}
+
+fn linux_spec(cfg: &Config) -> VmSpec {
+    fixed_spec(cfg, "linux")
+}
+
+fn env_of(spec: &VmSpec) -> std::collections::HashMap<String, String> {
+    spec.env.iter().cloned().collect()
+}
+
+/// The Linux guest init script for a spec with these shares.
+fn init_script(mounts: Vec<Mount>) -> String {
+    let spec = linux_spec(&Config {
         mounts,
         ..test_cfg()
+    });
+    spec.entrypoint.last().unwrap().clone()
+}
+
+fn workspace_mount(guest: &str, writable: bool) -> Mount {
+    Mount {
+        host: PathBuf::from("/home/u/project"),
+        guest: PathBuf::from(guest),
+        writable,
     }
 }
 

@@ -5,7 +5,8 @@
 //! `Modal`/`Corner` float with no target; `Anchored` pins beside
 //! `target_dom_id` with a rAF-polled hole tracking pan/resize/scroll.
 
-#![cfg_attr(not(feature = "ui-gallery"), allow(dead_code))]
+// Reusable overlay API: not every variant or builder has a caller yet.
+#![allow(dead_code)]
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -25,7 +26,7 @@ pub enum SpotlightKind {
     Corner { corner: Corner },
     /// Pinned beside a DOM element, which is cut out of the dim layer.
     Anchored {
-        target_dom_id: String,
+        target_dom_id: &'static str,
         anchor: Anchor,
         /// px of breathing room around the target when cutting the hole.
         pad: f64,
@@ -103,29 +104,22 @@ pub struct SpotlightAction {
 }
 
 impl SpotlightAction {
-    pub fn primary(label: &'static str, on_click: Callback<()>) -> Self {
+    pub fn new(label: &'static str, style: ActionStyle, on_click: Callback<()>) -> Self {
         Self {
             label,
-            style: ActionStyle::Primary,
+            style,
             disabled: false,
             on_click,
         }
+    }
+    pub fn primary(label: &'static str, on_click: Callback<()>) -> Self {
+        Self::new(label, ActionStyle::Primary, on_click)
     }
     pub fn secondary(label: &'static str, on_click: Callback<()>) -> Self {
-        Self {
-            label,
-            style: ActionStyle::Secondary,
-            disabled: false,
-            on_click,
-        }
+        Self::new(label, ActionStyle::Secondary, on_click)
     }
     pub fn ghost(label: &'static str, on_click: Callback<()>) -> Self {
-        Self {
-            label,
-            style: ActionStyle::Ghost,
-            disabled: false,
-            on_click,
-        }
+        Self::new(label, ActionStyle::Ghost, on_click)
     }
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
@@ -190,62 +184,49 @@ pub fn Spotlight(
         move || listeners.borrow_mut().clear()
     });
 
-    match &kind {
-        SpotlightKind::Modal => rsx! {
-            // Wrapper is click-through; only the dim layer and card opt back in.
-            // Otherwise `Backdrop::None` would still swallow empty-area clicks.
-            div {
-                class: "fixed inset-0 z-[60] flex items-center justify-center",
-                style: "pointer-events: none;",
-                if let Backdrop::Dim { intensity } = backdrop {
-                    // Dim swallows clicks. intensity clamped: an invalid rgba
-                    // drops the whole rule → no dim (a `Required` trap).
-                    div {
-                        class: "absolute inset-0",
-                        style: "background-color: rgba(0,0,0,{intensity.clamp(0.0, 1.0)}); pointer-events: auto;",
-                    }
-                }
-                SpotlightCard { dismiss, on_dismiss, actions, {children} }
-            }
+    let layout = match &kind {
+        SpotlightKind::Modal => "items-center justify-center",
+        SpotlightKind::Corner { corner } => match corner {
+            Corner::TopLeft => "items-start justify-start p-6",
+            Corner::TopRight => "items-start justify-end p-6",
+            Corner::BottomLeft => "items-end justify-start p-6",
+            Corner::BottomRight => "items-end justify-end p-6",
         },
-        SpotlightKind::Corner { corner } => {
-            // Same click-through + dim semantics as Modal; only alignment differs.
-            let align = match corner {
-                Corner::TopLeft => "items-start justify-start",
-                Corner::TopRight => "items-start justify-end",
-                Corner::BottomLeft => "items-end justify-start",
-                Corner::BottomRight => "items-end justify-end",
-            };
-            rsx! {
-                div {
-                    class: "fixed inset-0 z-[60] flex {align} p-6",
-                    style: "pointer-events: none;",
-                    if let Backdrop::Dim { intensity } = backdrop {
-                        div {
-                            class: "absolute inset-0",
-                            style: "background-color: rgba(0,0,0,{intensity.clamp(0.0, 1.0)}); pointer-events: auto;",
-                        }
-                    }
-                    SpotlightCard { dismiss, on_dismiss, actions, {children} }
-                }
-            }
-        }
         SpotlightKind::Anchored {
             target_dom_id,
             anchor,
             pad,
-        } => rsx! {
-            AnchoredSpotlight {
-                target_dom_id: target_dom_id.clone(),
-                anchor: *anchor,
-                pad: *pad,
-                backdrop,
-                dismiss,
-                on_dismiss,
-                actions,
-                {children}
+        } => {
+            return rsx! {
+                AnchoredSpotlight {
+                    target_dom_id: *target_dom_id,
+                    anchor: *anchor,
+                    pad: *pad,
+                    backdrop,
+                    dismiss,
+                    on_dismiss,
+                    actions,
+                    {children}
+                }
+            };
+        }
+    };
+    rsx! {
+        // Wrapper is click-through; only the dim layer and card opt back in.
+        // Otherwise `Backdrop::None` would still swallow empty-area clicks.
+        div {
+            class: "fixed inset-0 z-[60] flex {layout}",
+            style: "pointer-events: none;",
+            if let Backdrop::Dim { intensity } = backdrop {
+                // Dim swallows clicks. intensity clamped: an invalid rgba
+                // drops the whole rule → no dim (a `Required` trap).
+                div {
+                    class: "absolute inset-0",
+                    style: "background-color: rgba(0,0,0,{intensity.clamp(0.0, 1.0)}); pointer-events: auto;",
+                }
             }
-        },
+            SpotlightCard { dismiss, on_dismiss, actions, {children} }
+        }
     }
 }
 
@@ -253,7 +234,7 @@ pub fn Spotlight(
 /// cutout dim around it, and pins the card to the chosen side.
 #[component]
 fn AnchoredSpotlight(
-    target_dom_id: String,
+    target_dom_id: &'static str,
     anchor: Anchor,
     pad: f64,
     backdrop: Backdrop,
@@ -281,16 +262,14 @@ fn AnchoredSpotlight(
     use_effect({
         let cb = cb.clone();
         let raf_id = raf_id.clone();
-        let target_dom_id = target_dom_id.clone();
         move || {
             let cb_clone = cb.clone();
             let raf_id_clone = raf_id.clone();
-            let target_dom_id = target_dom_id.clone();
             *cb.borrow_mut() = Some(Closure::new(move || {
                 if let Some(window) = web_sys::window() {
                     let next = window
                         .document()
-                        .and_then(|d| d.get_element_by_id(&target_dom_id))
+                        .and_then(|d| d.get_element_by_id(target_dom_id))
                         .map(|el| {
                             let r = el.get_bounding_client_rect();
                             let vw = window
@@ -564,136 +543,84 @@ fn schedule_next_frame(cb: &RafCallback, raf_id: &Rc<Cell<i32>>) {
 mod tests {
     use super::*;
 
-    fn geom(x: f64, y: f64, w: f64, h: f64) -> Geom {
-        Geom {
-            x,
-            y,
-            w,
-            h,
-            vw: 1000.0,
-            vh: 800.0,
+    #[test]
+    fn floating_kinds_lay_out_the_wrapper_and_pad_only_corners() {
+        let base = "fixed inset-0 z-[60] flex";
+        for (kind, layout) in [
+            (SpotlightKind::Modal, "items-center justify-center\""),
+            (
+                SpotlightKind::Corner {
+                    corner: Corner::TopLeft,
+                },
+                "items-start justify-start p-6\"",
+            ),
+            (
+                SpotlightKind::Corner {
+                    corner: Corner::BottomRight,
+                },
+                "items-end justify-end p-6\"",
+            ),
+        ] {
+            let props = SpotlightProps {
+                kind,
+                backdrop: Backdrop::None,
+                dismiss: DismissMode::Required,
+                on_dismiss: None,
+                actions: Vec::new(),
+                children: VNode::empty(),
+            };
+            // Never settle past `rebuild_in_place`: effects touch `web_sys`.
+            let mut dom = VirtualDom::new_with_props(Spotlight, props);
+            dom.rebuild_in_place();
+            let html = dioxus_ssr::render(&dom);
+            assert!(html.contains(&format!("class=\"{base} {layout}")), "{html}");
         }
     }
 
-    /// The invariant every dim-rect derivation relies on.
-    fn assert_invariant(b: HoleBounds, vw: f64, vh: f64) {
-        assert!(b.left >= 0.0, "left {} < 0", b.left);
-        assert!(b.top >= 0.0, "top {} < 0", b.top);
-        assert!(b.right >= b.left, "right {} < left {}", b.right, b.left);
-        assert!(b.bottom >= b.top, "bottom {} < top {}", b.bottom, b.top);
-        assert!(b.right <= vw, "right {} > vw {}", b.right, vw);
-        assert!(b.bottom <= vh, "bottom {} > vh {}", b.bottom, vh);
-    }
-
     #[test]
-    fn on_screen_target_hole_matches() {
-        let b = hole_bounds(&geom(100.0, 200.0, 50.0, 40.0));
-        assert_eq!(
-            b,
-            HoleBounds {
-                left: 100.0,
-                top: 200.0,
-                right: 150.0,
-                bottom: 240.0
-            }
-        );
-        assert_invariant(b, 1000.0, 800.0);
-    }
-
-    #[test]
-    fn target_off_screen_left_collapses_without_negatives() {
-        // Entirely left of the viewport: hole collapses to x=0, no negative edges.
-        let b = hole_bounds(&geom(-300.0, 200.0, 50.0, 40.0));
-        assert_eq!(b.left, 0.0);
-        assert_eq!(b.right, 0.0); // collapsed, not negative
-        assert_invariant(b, 1000.0, 800.0);
-    }
-
-    #[test]
-    fn target_off_screen_right_collapses_to_edge() {
-        let b = hole_bounds(&geom(1200.0, 200.0, 50.0, 40.0));
-        assert_eq!(b.left, 1000.0);
-        assert_eq!(b.right, 1000.0);
-        assert_invariant(b, 1000.0, 800.0);
-    }
-
-    #[test]
-    fn target_off_screen_above_collapses_to_top() {
-        let b = hole_bounds(&geom(100.0, -300.0, 50.0, 40.0));
-        assert_eq!(b.top, 0.0);
-        assert_eq!(b.bottom, 0.0);
-        assert_invariant(b, 1000.0, 800.0);
-    }
-
-    #[test]
-    fn target_larger_than_viewport_clamps() {
-        let b = hole_bounds(&geom(-50.0, -50.0, 2000.0, 2000.0));
-        assert_eq!(
-            b,
-            HoleBounds {
-                left: 0.0,
-                top: 0.0,
-                right: 1000.0,
-                bottom: 800.0
-            }
-        );
-        assert_invariant(b, 1000.0, 800.0);
-    }
-
-    #[test]
-    fn zero_size_target_is_valid() {
-        let b = hole_bounds(&geom(500.0, 400.0, 0.0, 0.0));
-        assert_eq!(
-            b,
-            HoleBounds {
-                left: 500.0,
-                top: 400.0,
-                right: 500.0,
-                bottom: 400.0
-            }
-        );
-        assert_invariant(b, 1000.0, 800.0);
-    }
-
-    /// Ring rect: pad via `padded_geom` BEFORE `hole_bounds`, as in `ring`.
-    fn ring_bounds(g: &Geom, pad: f64) -> HoleBounds {
-        hole_bounds(&padded_geom(g, pad))
-    }
-
-    #[test]
-    fn ring_on_screen_target_matches_padded_bounds() {
-        // Ring rect must equal the padded-clamped hole dim_rects derives.
-        let g = geom(100.0, 200.0, 50.0, 40.0);
-        let b = ring_bounds(&g, 8.0);
-        assert_eq!(
-            b,
-            HoleBounds {
-                left: 92.0,    // 100 - 8
-                top: 192.0,    // 200 - 8
-                right: 158.0,  // 150 + 8
-                bottom: 248.0, // 240 + 8
-            }
-        );
-        // width/height fed to the div are non-negative and exact.
-        assert_eq!(b.right - b.left, 66.0);
-        assert_eq!(b.bottom - b.top, 56.0);
-        assert_invariant(b, 1000.0, 800.0);
-    }
-
-    #[test]
-    fn ring_off_screen_target_collapses_to_zero_area() {
-        // Off-screen left: even with pad, zero width → the div renders nothing.
-        let b = ring_bounds(&geom(-300.0, 200.0, 50.0, 40.0), 8.0);
-        assert_eq!(b.left, 0.0);
-        assert_eq!(b.right, 0.0);
-        assert_eq!(b.right - b.left, 0.0); // zero area, no stray outline
-        assert_invariant(b, 1000.0, 800.0);
-
-        // Entirely above the viewport: zero height.
-        let b = ring_bounds(&geom(100.0, -300.0, 50.0, 40.0), 8.0);
-        assert_eq!(b.top, 0.0);
-        assert_eq!(b.bottom, 0.0);
-        assert_eq!(b.bottom - b.top, 0.0);
-        assert_invariant(b, 1000.0, 800.0);
+    fn hole_bounds_clamp_to_the_viewport_without_negative_edges() {
+        // (x, y, w, h, pad) -> (left, top, right, bottom) in a 1000x800 viewport.
+        let cases = [
+            (
+                (100.0, 200.0, 50.0, 40.0, 0.0),
+                (100.0, 200.0, 150.0, 240.0),
+            ),
+            // Off screen left, right and above: collapses to the edge.
+            ((-300.0, 200.0, 50.0, 40.0, 0.0), (0.0, 200.0, 0.0, 240.0)),
+            (
+                (1200.0, 200.0, 50.0, 40.0, 0.0),
+                (1000.0, 200.0, 1000.0, 240.0),
+            ),
+            ((100.0, -300.0, 50.0, 40.0, 0.0), (100.0, 0.0, 150.0, 0.0)),
+            (
+                (-50.0, -50.0, 2000.0, 2000.0, 0.0),
+                (0.0, 0.0, 1000.0, 800.0),
+            ),
+            ((500.0, 400.0, 0.0, 0.0, 0.0), (500.0, 400.0, 500.0, 400.0)),
+            // Ring and dim rects pad before clamping; off screen stays zero area.
+            ((100.0, 200.0, 50.0, 40.0, 8.0), (92.0, 192.0, 158.0, 248.0)),
+            ((-300.0, 200.0, 50.0, 40.0, 8.0), (0.0, 192.0, 0.0, 248.0)),
+            ((100.0, -300.0, 50.0, 40.0, 8.0), (92.0, 0.0, 158.0, 0.0)),
+        ];
+        for ((x, y, w, h, pad), (left, top, right, bottom)) in cases {
+            let g = Geom {
+                x,
+                y,
+                w,
+                h,
+                vw: 1000.0,
+                vh: 800.0,
+            };
+            let b = hole_bounds(&padded_geom(&g, pad));
+            let want = HoleBounds {
+                left,
+                top,
+                right,
+                bottom,
+            };
+            assert_eq!(b, want, "{x} {y} {w} {h} {pad}");
+            assert!(0.0 <= b.left && b.left <= b.right && b.right <= g.vw);
+            assert!(0.0 <= b.top && b.top <= b.bottom && b.bottom <= g.vh);
+        }
     }
 }

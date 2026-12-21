@@ -5,20 +5,20 @@ use std::collections::HashMap;
 
 use dioxus::prelude::*;
 
+use crate::helpers::color::node_fill;
 use crate::helpers::errors::report_api_error;
 use crate::models::{AgentNode, AgentStatus, GraphState, ToastState};
 use crate::net::api;
 
 /// Nodes whose `ephemeral_parent_id` is `parent_id`, excluding terminated
 /// ones, sorted by title for a stable list.
-fn forks_of(nodes: &HashMap<String, AgentNode>, parent_id: &str) -> Vec<AgentNode> {
-    let mut forks: Vec<AgentNode> = nodes
+fn forks_of<'a>(nodes: &'a HashMap<String, AgentNode>, parent_id: &str) -> Vec<&'a AgentNode> {
+    let mut forks: Vec<&AgentNode> = nodes
         .values()
         .filter(|n| {
             n.ephemeral_parent_id.as_deref() == Some(parent_id)
                 && !matches!(n.status, AgentStatus::Terminated)
         })
-        .cloned()
         .collect();
     forks.sort_by(|a, b| a.title.cmp(&b.title));
     forks
@@ -28,7 +28,8 @@ fn forks_of(nodes: &HashMap<String, AgentNode>, parent_id: &str) -> Vec<AgentNod
 pub fn EphemeralForksSection(agent_id: String) -> Element {
     let graph = use_context::<Signal<GraphState>>();
     // Reading the graph subscribes us, so forks appear/dissolve live.
-    let forks = forks_of(&graph.read().nodes, &agent_id);
+    let graph = graph.read();
+    let forks = forks_of(&graph.nodes, &agent_id);
     if forks.is_empty() {
         return rsx! {};
     }
@@ -65,13 +66,7 @@ fn ForkRow(id: String, title: String, status: AgentStatus) -> Element {
     let mut confirming = use_signal(|| false);
     let mut terminating = use_signal(|| false);
 
-    let dot_color = match status {
-        AgentStatus::Executing => "#e89a3c",
-        AgentStatus::Reconnecting => "#d4a857",
-        AgentStatus::Errored => "#ff9a3c",
-        AgentStatus::Idle => "#ede4c8",
-        AgentStatus::Terminated => "#7c8699",
-    };
+    let dot_color = node_fill(&status);
     let short_id = id.chars().take(8).collect::<String>();
     let term_id = id.clone();
 
@@ -151,33 +146,24 @@ mod tests {
     }
 
     #[test]
-    fn forks_of_filters_by_parent_and_excludes_non_forks() {
-        let mut nodes = HashMap::new();
-        nodes.insert("p".into(), node("p", "Parent", None)); // persistent, not a fork
-        nodes.insert("f1".into(), node("f1", "Zeta", Some("p")));
-        nodes.insert("f2".into(), node("f2", "Alpha", Some("p")));
-        nodes.insert("other".into(), node("other", "OtherFork", Some("q"))); // different parent
-                                                                             // Only this parent's forks, sorted by title (Alpha before Zeta).
-        let ids: Vec<String> = forks_of(&nodes, "p").into_iter().map(|f| f.id).collect();
-        assert_eq!(ids, vec!["f2".to_string(), "f1".to_string()]);
-    }
-
-    #[test]
-    fn forks_of_excludes_terminated() {
-        let mut nodes = HashMap::new();
-        let mut dead = node("f1", "Dead", Some("p"));
+    fn forks_of_lists_live_children_of_one_parent_by_title() {
+        let mut dead = node("f3", "Dead", Some("p"));
         dead.status = AgentStatus::Terminated;
-        nodes.insert("f1".into(), dead);
-        nodes.insert("f2".into(), node("f2", "Live", Some("p")));
-        let forks = forks_of(&nodes, "p");
-        assert_eq!(forks.len(), 1);
-        assert_eq!(forks[0].id, "f2");
-    }
-
-    #[test]
-    fn forks_of_empty_when_no_children() {
-        let mut nodes = HashMap::new();
-        nodes.insert("p".into(), node("p", "Parent", None));
-        assert!(forks_of(&nodes, "p").is_empty());
+        let nodes: HashMap<_, _> = [
+            node("p", "Parent", None),
+            node("f1", "Zeta", Some("p")),
+            node("f2", "Alpha", Some("p")),
+            node("other", "OtherFork", Some("q")),
+            dead,
+        ]
+        .into_iter()
+        .map(|n| (n.id.clone(), n))
+        .collect();
+        let ids: Vec<&str> = forks_of(&nodes, "p")
+            .iter()
+            .map(|f| f.id.as_str())
+            .collect();
+        assert_eq!(ids, ["f2", "f1"]);
+        assert!(forks_of(&nodes, "f1").is_empty());
     }
 }

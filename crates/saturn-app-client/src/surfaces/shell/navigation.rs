@@ -522,9 +522,40 @@ fn HeaderAction(
     rsx! { button { class: "ui-shell-header-button", r#type: "button", disabled, onclick, "{label}" } }
 }
 
-#[cfg(all(test, feature = "ui-gallery"))]
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    fn agents() -> Vec<AgentRow> {
+        [
+            ("atlas", "Atlas", "Research", 0, AgentStatus::Working, true),
+            ("sable", "Sable", "Sources", 1, AgentStatus::Idle, false),
+            (
+                "iris",
+                "Iris",
+                "Evidence",
+                2,
+                AgentStatus::Reconnecting,
+                false,
+            ),
+            ("forge", "Forge", "Build", 0, AgentStatus::Error, false),
+        ]
+        .into_iter()
+        .map(|(id, name, role, depth, status, favorite)| AgentRow {
+            avatar_src: None,
+            id: id.into(),
+            name: name.into(),
+            role: role.into(),
+            initial: name[..1].into(),
+            depth,
+            shape: AvatarShape::Circle,
+            status,
+            stale: false,
+            favorite,
+        })
+        .collect()
+    }
+
     #[test]
     fn only_native_context_key_or_shift_f10_opens_a_row_menu() {
         assert!(context_key(&Key::ContextMenu, false));
@@ -535,8 +566,7 @@ mod tests {
 
     #[test]
     fn depth_order_builds_real_branches_and_truthful_descendant_counts() {
-        let model = super::super::preview::fixture_navigation(true);
-        let branches = branch_rows(&model.agents);
+        let branches = branch_rows(&agents());
         assert_eq!(branches.len(), 2);
         assert_eq!(branches[0].agent.id, "atlas");
         assert_eq!(branches[0].descendants, 2);
@@ -555,9 +585,8 @@ mod tests {
     #[test]
     fn parent_selection_and_disclosure_are_distinct_native_controls() {
         let html = render(|| {
-            let model = super::super::preview::fixture_navigation(true);
             rsx! { AgentTreeBranch {
-                prefix: "tree", branch: branch_rows(&model.agents).remove(0),
+                prefix: "tree", branch: branch_rows(&agents()).remove(0),
                 selected_id: Some("atlas".into()), rail: false, on_intent: |_| {},
             } }
         });
@@ -580,8 +609,7 @@ mod tests {
     #[test]
     fn only_long_root_descendants_create_a_nested_scroll_boundary() {
         let html = render(|| {
-            let mut model = super::super::preview::fixture_navigation(true);
-            let mut rows = vec![model.agents.remove(0)];
+            let mut rows = vec![agents().remove(0)];
             for index in 0..8 {
                 let mut child = rows[0].clone();
                 child.id = format!("child-{index}");
@@ -601,9 +629,7 @@ mod tests {
     #[test]
     fn only_working_avatars_mount_execution_orbits() {
         let html = render(|| {
-            let agent = super::super::preview::fixture_navigation(true)
-                .agents
-                .remove(0);
+            let agent = agents().remove(0);
             rsx! {
                 for status in [AgentStatus::Working, AgentStatus::Idle, AgentStatus::Reconnecting, AgentStatus::Error, AgentStatus::Paused] {
                     div { "data-case": status.class(),
@@ -639,8 +665,7 @@ mod tests {
     #[test]
     fn uploaded_photo_keeps_status_orbits_and_full_accessible_row_name() {
         let html = render(|| {
-            let mut model = super::super::preview::fixture_navigation(true);
-            let mut agent = model.agents.remove(0);
+            let mut agent = agents().remove(0);
             agent.name = "Ship agent spawn time statistics and preserve the complete title".into();
             agent.avatar_src = Some("/api/v1/files/photo.png".into());
             rsx! { AgentNavRow { prefix: "test", agent, selected: true, on_intent: |_| {} } }

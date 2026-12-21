@@ -28,84 +28,10 @@ impl Context {
             };
             match result {
                 Ok(skills) => {
+                    let graph = self.graph.peek();
                     inventory.items = skills
                         .into_iter()
-                        .map(|skill| {
-                            let graph = self.graph.peek();
-                            let agents = skill
-                                .associations
-                                .iter()
-                                .map(|a| {
-                                    (
-                                        a.agent_id.clone(),
-                                        graph
-                                            .nodes
-                                            .get(&a.agent_id)
-                                            .map(|node| node.title.clone())
-                                            .unwrap_or_else(|| a.agent_id.clone()),
-                                    )
-                                })
-                                .collect();
-                            let details = vec![
-                                (
-                                    "Scope".into(),
-                                    "Shared definition; changes affect all uses".into(),
-                                ),
-                                ("Created".into(), skill.created_at.to_string()),
-                                ("Updated".into(), skill.updated_at.to_string()),
-                                (
-                                    "Last used".into(),
-                                    skill
-                                        .last_used_at
-                                        .map(|v| v.to_string())
-                                        .unwrap_or_else(|| "Never".into()),
-                                ),
-                                (
-                                    "Agent invocable".into(),
-                                    (!skill.disable_model_invocation).to_string(),
-                                ),
-                                ("User invocable".into(), skill.user_invocable.to_string()),
-                                ("When to use".into(), skill.when_to_use.unwrap_or_default()),
-                                ("Arguments".into(), skill.argument_hint.unwrap_or_default()),
-                                (
-                                    "Attachment provenance and usage".into(),
-                                    skill
-                                        .associations
-                                        .iter()
-                                        .map(|a| {
-                                            format!(
-                                                "{}: by {} at {}, uses {}, last {}",
-                                                a.agent_id,
-                                                a.attached_by,
-                                                a.attached_at,
-                                                a.use_count,
-                                                a.last_used_at
-                                                    .map(|v| v.to_string())
-                                                    .unwrap_or_else(|| "never".into())
-                                            )
-                                        })
-                                        .collect::<Vec<_>>()
-                                        .join("; "),
-                                ),
-                            ];
-                            InventoryItem {
-                                id: skill.name.clone(),
-                                name: skill.name,
-                                description: skill.description,
-                                kind: "Skill".into(),
-                                status: "Available".into(),
-                                origin: skill
-                                    .created_by_agent_id
-                                    .map(|id| format!("Agent {id}"))
-                                    .unwrap_or_else(|| "Operator / imported".into()),
-                                agents,
-                                details,
-                                instructions: None,
-                                files: Vec::new(),
-                                editor: Some(EditorKind::Skill),
-                                modification_route: String::new(),
-                            }
-                        })
+                        .map(|skill| inventory_item(skill, &graph))
                         .collect();
                     inventory.state = LoadState::Ready;
                 }
@@ -140,12 +66,7 @@ impl Context {
             if !self.valid(&ticket, false) {
                 return;
             }
-            let result = api::fetch_skill(&name).await;
-            let files = if let Ok(detail) = &result {
-                read_support_files(&name, &detail.files).await
-            } else {
-                Vec::new()
-            };
+            let result = fetch_skill_with_files(&name).await;
             if !self.valid(&ticket, false) {
                 return;
             }
@@ -162,7 +83,7 @@ impl Context {
                 return;
             };
             match result {
-                Ok(detail) => { item.instructions = Some(detail.body); item.files = files.into_iter().map(|f| (f.path, f.content)).collect(); }
+                Ok((detail, files)) => { item.instructions = Some(detail.body); item.files = files.into_iter().map(|f| (f.path, f.content)).collect(); }
                 Err(_) => item.instructions = Some("Could not read current skill instructions/supporting files. Return to all items and retry.".into()),
             }
         });
@@ -313,16 +234,7 @@ impl Context {
     }
 
     pub fn attach_skill(mut self, id: String, name: String, remove: bool) {
-        if self
-            .graph
-            .peek()
-            .nodes
-            .get(&id)
-            .is_none_or(|node| node.status == AgentStatus::Terminated || node.is_ephemeral())
-        {
-            return;
-        }
-        if !self.session_ready() {
+        if !self.writable(&id) || !self.session_ready() {
             return;
         }
         let ticket = {
@@ -357,11 +269,13 @@ impl Context {
             if !self.valid(&ticket, true) {
                 return;
             }
-            let mut state = self.state.write();
             let success = result
                 .as_ref()
                 .is_ok_and(|skills| skills.iter().any(|skill| skill.name == name) != remove);
-            if let Some(draft) = state.agents.get_mut(&id) {
+            self.finish(&ticket, success, |state| {
+                let Some(draft) = state.agents.get_mut(&id) else {
+                    return;
+                };
                 if success {
                     draft.skills = result
                         .unwrap()
@@ -381,9 +295,7 @@ impl Context {
                 } else {
                     draft.notice = Some("Skill change or canonical refresh failed. Draft and picker kept; refresh before retrying.".into());
                 }
-            }
-            state.life.finish_write(&ticket, success);
-            state.sync_dirty();
+            });
         });
     }
 
@@ -433,12 +345,7 @@ impl Context {
             if !self.valid(&ticket, false) {
                 return;
             }
-            let result = api::fetch_skill(&request.item_id).await;
-            let files = if let Ok(skill) = &result {
-                read_support_files(&request.item_id, &skill.files).await
-            } else {
-                Vec::new()
-            };
+            let result = fetch_skill_with_files(&request.item_id).await;
             if !self.valid(&ticket, false) {
                 return;
             }
@@ -452,7 +359,7 @@ impl Context {
             };
             editor.loading = false;
             match result {
-                Ok(skill) => {
+                Ok((skill, files)) => {
                     let draft = EditorDraft::Skill(SkillDraft {
                         body: skill.body,
                         files,
@@ -498,12 +405,7 @@ impl Context {
             if !self.valid(&ticket, false) {
                 return;
             }
-            let result = api::fetch_skill(&request.item_id).await;
-            let files = if let Ok(skill) = &result {
-                read_support_files(&request.item_id, &skill.files).await
-            } else {
-                Vec::new()
-            };
+            let result = fetch_skill_with_files(&request.item_id).await;
             if !self.valid(&ticket, false) {
                 return;
             }
@@ -516,7 +418,7 @@ impl Context {
                 return;
             };
             match result {
-                Ok(skill) => {
+                Ok((skill, files)) => {
                     let fresh = EditorDraft::Skill(SkillDraft {
                         body: skill.body,
                         files,
@@ -567,7 +469,10 @@ impl Context {
             }
             EditorIntent::Apply if request.kind == EditorKind::Http => self.save_http(),
             EditorIntent::TestHttp if request.kind == EditorKind::Http => self.test_http(),
-            EditorIntent::Field(field, value) if request.kind == EditorKind::Http => {
+            EditorIntent::Apply => self.save_skill(),
+            EditorIntent::Field(field, value)
+                if request.kind == EditorKind::Http || field == EditorField::Body =>
+            {
                 let mut state = self.state.write();
                 if let Some(editor) = state.editor.as_mut() {
                     if editor.blocked()
@@ -576,20 +481,6 @@ impl Context {
                         return;
                     }
                     editor.draft.set_field(field, value);
-                    if editor.state != EditorState::Conflict {
-                        editor.state = EditorState::Ready;
-                    }
-                }
-                state.sync_dirty();
-            }
-            EditorIntent::Apply => self.save_skill(),
-            EditorIntent::Field(EditorField::Body, body) => {
-                let mut state = self.state.write();
-                if let Some(editor) = state.editor.as_mut() {
-                    if editor.blocked() {
-                        return;
-                    }
-                    editor.draft.set_field(EditorField::Body, body);
                     if editor.state != EditorState::Conflict {
                         editor.state = EditorState::Ready;
                     }
@@ -648,28 +539,25 @@ impl Context {
             }
             match current {
                 Ok(skill) if skill.body != baseline_body && skill.body != body => {
-                    let mut state = self.state.write();
-                    if let Some(editor) = state.editor.as_mut() {
-                        editor.baseline = EditorDraft::Skill(SkillDraft {
-                            body: skill.body,
-                            files: Vec::new(),
-                        });
-                        editor.state = EditorState::Conflict;
-                    }
-                    state.life.finish_write(&ticket, false);
-                    state.sync_dirty();
-                    return;
+                    return self.finish(&ticket, false, |state| {
+                        if let Some(editor) = state.editor.as_mut() {
+                            editor.baseline = EditorDraft::Skill(SkillDraft {
+                                body: skill.body,
+                                files: Vec::new(),
+                            });
+                            editor.state = EditorState::Conflict;
+                        }
+                    });
                 }
                 Err(_) => {
-                    let mut state = self.state.write();
-                    if let Some(editor) = state.editor.as_mut() {
-                        editor.state = EditorState::Failed(
-                            "Could not verify current skill body. Draft kept; try again.".into(),
-                        );
-                    }
-                    state.life.finish_write(&ticket, false);
-                    state.sync_dirty();
-                    return;
+                    return self.finish(&ticket, false, |state| {
+                        if let Some(editor) = state.editor.as_mut() {
+                            editor.state = EditorState::Failed(
+                                "Could not verify current skill body. Draft kept; try again."
+                                    .into(),
+                            );
+                        }
+                    });
                 }
                 _ => {}
             }
@@ -687,23 +575,21 @@ impl Context {
             if !self.valid(&ticket, true) {
                 return;
             }
-            let files = if let Ok(skill) = &result {
-                read_support_files(&name, &skill.files).await
-            } else {
-                Vec::new()
+            let result = match result {
+                Ok(skill) => Ok((read_support_files(&name, &skill.files).await, skill)),
+                Err(error) => Err(error),
             };
             if !self.valid(&ticket, true) {
                 return;
             }
-            let mut state = self.state.write();
             let success = result.is_ok();
-            if let Some(editor) = state
-                .editor
-                .as_mut()
-                .filter(|editor| editor.request.item_id == name)
-            {
+            self.finish(&ticket, success, |state| {
+                let editor = state.editor.as_mut();
+                let Some(editor) = editor.filter(|editor| editor.request.item_id == name) else {
+                    return;
+                };
                 match result {
-                    Ok(skill) => {
+                    Ok((files, skill)) => {
                         let draft = EditorDraft::Skill(SkillDraft {
                             body: skill.body,
                             files,
@@ -712,21 +598,91 @@ impl Context {
                         editor.draft = draft;
                         editor.state = EditorState::Saved;
                     }
-                    Err(_) => {
-                        editor.state = EditorState::Failed(
-                            "Save or canonical refresh failed. Draft kept; retry is safe.".into(),
-                        )
-                    }
+                    Err(_) => editor.state = EditorState::Failed(SAVE_FAILED.into()),
                 }
-            }
-            state.life.finish_write(&ticket, success);
-            state.sync_dirty();
-            drop(state);
+            });
             if success {
                 self.load_skills();
             }
         });
     }
+}
+
+fn inventory_item(skill: api::SkillSummary, graph: &GraphState) -> InventoryItem {
+    let agents = skill
+        .associations
+        .iter()
+        .map(|a| {
+            let title = graph.nodes.get(&a.agent_id).map(|node| node.title.clone());
+            (
+                a.agent_id.clone(),
+                title.unwrap_or_else(|| a.agent_id.clone()),
+            )
+        })
+        .collect();
+    let usage = skill
+        .associations
+        .iter()
+        .map(|a| {
+            format!(
+                "{}: by {} at {}, uses {}, last {}",
+                a.agent_id,
+                a.attached_by,
+                a.attached_at,
+                a.use_count,
+                a.last_used_at
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "never".into())
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    let last_used = skill.last_used_at.map(|v| v.to_string());
+    let details = vec![
+        (
+            "Scope".into(),
+            "Shared definition; changes affect all uses".into(),
+        ),
+        ("Created".into(), skill.created_at.to_string()),
+        ("Updated".into(), skill.updated_at.to_string()),
+        (
+            "Last used".into(),
+            last_used.unwrap_or_else(|| "Never".into()),
+        ),
+        (
+            "Agent invocable".into(),
+            (!skill.disable_model_invocation).to_string(),
+        ),
+        ("User invocable".into(), skill.user_invocable.to_string()),
+        ("When to use".into(), skill.when_to_use.unwrap_or_default()),
+        ("Arguments".into(), skill.argument_hint.unwrap_or_default()),
+        ("Attachment provenance and usage".into(), usage),
+    ];
+    InventoryItem {
+        id: skill.name.clone(),
+        name: skill.name,
+        description: skill.description,
+        kind: "Skill".into(),
+        status: "Available".into(),
+        origin: skill
+            .created_by_agent_id
+            .map(|id| format!("Agent {id}"))
+            .unwrap_or_else(|| "Operator / imported".into()),
+        agents,
+        details,
+        instructions: None,
+        files: Vec::new(),
+        editor: Some(EditorKind::Skill),
+        modification_route: String::new(),
+    }
+}
+
+async fn fetch_skill_with_files(
+    name: &str,
+) -> Result<(api::SkillDetail, Vec<SupportFile>), String> {
+    let skill = api::fetch_skill(name).await?;
+    let files = read_support_files(name, &skill.files).await;
+    Ok((skill, files))
 }
 
 async fn read_support_files(name: &str, files: &[api::SupportingFileEntry]) -> Vec<SupportFile> {
@@ -760,6 +716,62 @@ async fn read_support_files(name: &str, files: &[api::SupportingFileEntry]) -> V
     entries
 }
 
-fn fork_target(source: &str) -> Target {
+pub(in crate::production::configuration) fn fork_target(source: &str) -> Target {
     Target::Skill(format!("fork:{source}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inventory_item_titles_known_agents_and_lists_details_in_order() {
+        let skill: api::SkillSummary = serde_json::from_value(serde_json::json!({
+            "name": "s",
+            "description": "d",
+            "when_to_use": null,
+            "argument_hint": "x",
+            "disable_model_invocation": true,
+            "user_invocable": true,
+            "created_by_agent_id": null,
+            "created_at": 1,
+            "updated_at": 2,
+            "last_used_at": null,
+            "associations": [{
+                "agent_id": "a",
+                "attached_by": "u",
+                "attached_at": 3,
+                "last_used_at": null,
+                "use_count": 4,
+            }],
+        }))
+        .unwrap();
+        let mut graph = GraphState::default();
+        let unknown = inventory_item(skill.clone(), &graph);
+        assert_eq!(unknown.agents, [("a".to_string(), "a".to_string())]);
+        let node = AgentNode::new("a".into(), "Alpha".into(), None, None, None);
+        graph.nodes.insert("a".into(), node);
+        let item = inventory_item(skill, &graph);
+        assert_eq!(item.agents, [("a".to_string(), "Alpha".to_string())]);
+        assert_eq!(item.origin, "Operator / imported");
+        let details: Vec<_> = item
+            .details
+            .iter()
+            .map(|(label, value)| format!("{label}={value}"))
+            .collect();
+        assert_eq!(
+            details,
+            [
+                "Scope=Shared definition; changes affect all uses",
+                "Created=1",
+                "Updated=2",
+                "Last used=Never",
+                "Agent invocable=false",
+                "User invocable=true",
+                "When to use=",
+                "Arguments=x",
+                "Attachment provenance and usage=a: by u at 3, uses 4, last never",
+            ]
+        );
+    }
 }

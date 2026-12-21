@@ -1,17 +1,16 @@
-//! Floating glass panel listing every live (non-fork) agent. Click a row to
-//! select, click again to pan to it. Toggled by `N`; visibility flag is
-//! `UiState.sidebar_open` (repurposed, kept for persisted-schema compat).
-//!
-//! Footer toggle reveals terminated agents (fetched on demand); each offers
-//! "Restore", arming restore-placement for the canvas's next click.
+//! Live (non-fork) agent list: click selects, a second click pans. Toggled by
+//! `N` through `UiState.sidebar_open` (name kept for persisted-schema compat).
+//! The footer reveals terminated agents, each able to arm restore-placement.
 
 use dioxus::prelude::*;
 
+use crate::components::agent_launcher::short_id;
+use crate::components::canvas::{camera_centered_on, canvas_size};
 use crate::helpers::camera_anim::animate_camera_to;
 use crate::helpers::color::node_fill;
 use crate::models::{
-    AgentNode, AgentStatus, Camera, CameraState, GraphState, NodePositions, RestoreDraft,
-    ToastKind, ToastState, UiState,
+    AgentStatus, CameraState, GraphState, NodePositions, RestoreDraft, ToastKind, ToastState,
+    UiState,
 };
 use crate::net::api::{fetch_terminated_agents, TerminatedAgent};
 
@@ -19,9 +18,8 @@ pub const PANEL_WIDTH_PX: i32 = 240;
 /// Top-left inset shared by the panel and the CreateButton.
 pub const PANEL_INSET_PX: i32 = 16;
 
-/// `left` px for the slide unit (NodesPanel + CreateButton): open position,
-/// shifted one inset+width left when closed (fully off-screen). Animates
-/// `left` not `transform` (transform on `backdrop-filter` fringes) — lockstep.
+/// `left` for the panel + CreateButton unit; closed parks it off-screen.
+/// Animates `left`: a transform fringes on `backdrop-filter`.
 pub fn slide_left_px(open_left_px: i32, open: bool) -> i32 {
     if open {
         open_left_px
@@ -30,9 +28,7 @@ pub fn slide_left_px(open_left_px: i32, open: bool) -> i32 {
     }
 }
 
-/// Filter + sort terminated agents down to Restore-eligible rows: persistent
-/// (forks aren't revivable) and not already live (drops a just-restored agent
-/// without a refetch). Sorted case-insensitively to match the live list.
+/// Restorable rows: no forks, nothing already live again; sorted like the list.
 fn restorable_terminated(
     fetched: Vec<TerminatedAgent>,
     live_ids: &std::collections::HashSet<String>,
@@ -45,12 +41,25 @@ fn restorable_terminated(
     v
 }
 
+/// Row label: the title, or a short id for an unnamed agent.
+fn row_title(title: &str, id: &str) -> String {
+    if title.is_empty() {
+        short_id(id).to_string()
+    } else {
+        title.to_string()
+    }
+}
+
+/// Case-insensitive sort key; an unnamed agent sorts by its full id.
+fn list_key(title: &str, id: &str) -> String {
+    if title.is_empty() { id } else { title }.to_lowercase()
+}
+
 #[component]
 pub fn NodesPanel() -> Element {
     let ui = use_context::<Signal<UiState>>();
     let graph = use_context::<Signal<GraphState>>();
 
-    // Hooks run unconditionally, before the closed-panel early return.
     let mut show_terminated = use_signal(|| false);
     let terminated_res = use_resource(move || async move {
         if show_terminated() {
@@ -66,16 +75,12 @@ pub fn NodesPanel() -> Element {
     drop(ui_r);
 
     let g = graph.read();
-    // Live section: persistent, non-terminated agents only; terminated agents
-    // live in the collapsible section below (API-sourced, includes prior sessions).
-    let mut agents: Vec<AgentNode> = g
+    let mut agents: Vec<(String, String, AgentStatus)> = g
         .nodes
         .values()
         .filter(|n| !n.is_ephemeral() && n.status != AgentStatus::Terminated)
-        .cloned()
+        .map(|n| (n.id.clone(), n.title.clone(), n.status.clone()))
         .collect();
-    // Ids live in the graph — drops just-restored agents from the terminated
-    // list without a refetch.
     let live_ids: std::collections::HashSet<String> = g
         .nodes
         .values()
@@ -83,21 +88,15 @@ pub fn NodesPanel() -> Element {
         .map(|n| n.id.clone())
         .collect();
     drop(g);
-    agents.sort_by(|a, b| {
-        let at = if a.title.is_empty() { &a.id } else { &a.title };
-        let bt = if b.title.is_empty() { &b.id } else { &b.title };
-        at.to_lowercase().cmp(&bt.to_lowercase())
-    });
+    agents.sort_by_cached_key(|(id, title, _)| list_key(title, id));
     let count = agents.len();
 
-    // Restorable: persistent, not already brought back live this session.
     let terminated =
         restorable_terminated(terminated_res.read().clone().unwrap_or_default(), &live_ids);
     let terminated_count = terminated.len();
     let show_term = show_terminated();
 
-    // Always-mounted so the `left` transition fires both ways (class-toggled
-    // keyframes only fire on insertion); same timing as CreateButton for lockstep.
+    // Always mounted so the `left` transition runs both ways.
     let left_px = slide_left_px(PANEL_INSET_PX, open);
     let pointer_events = if open { "auto" } else { "none" };
 
@@ -114,7 +113,6 @@ pub fn NodesPanel() -> Element {
             span { class: "brk bl" }
             span { class: "brk br" }
 
-            // Header — mono caps with gold tick, Saturn voice.
             div {
                 class: "flex items-center gap-2 px-3 py-2 flex-shrink-0",
                 style: "letter-spacing: 0.22em; border-bottom: 1px solid var(--border);",
@@ -132,8 +130,7 @@ pub fn NodesPanel() -> Element {
                 }
             }
 
-            // `min-h-0` lets the flex child shrink below content size so the
-            // inner scroll container scrolls instead of pushing past max-height.
+            // `min-h-0` lets this flex child shrink so it scrolls.
             div {
                 class: "flex-1 min-h-0 overflow-y-auto",
                 if count == 0 {
@@ -142,11 +139,13 @@ pub fn NodesPanel() -> Element {
                         "No agents yet"
                     }
                 }
-                for agent in agents {
+                for (id, title, status) in agents {
                     NodeRow {
-                        key: "{agent.id}",
-                        agent: agent.clone(),
-                        selected: selected_id.as_deref() == Some(agent.id.as_str()),
+                        key: "{id}",
+                        selected: selected_id.as_deref() == Some(id.as_str()),
+                        id: id.clone(),
+                        title,
+                        status,
                     }
                 }
 
@@ -176,8 +175,6 @@ pub fn NodesPanel() -> Element {
                 }
             }
 
-            // Footer toggle for the terminated section; use_resource only
-            // fetches while `show_terminated` is on (lazy).
             button {
                 r#type: "button",
                 class: "flex items-center gap-2 px-3 py-2 flex-shrink-0 cursor-pointer w-full text-left appearance-none saturn-row-hover",
@@ -197,21 +194,15 @@ pub fn NodesPanel() -> Element {
 }
 
 #[component]
-fn NodeRow(agent: AgentNode, selected: bool) -> Element {
+fn NodeRow(id: String, title: String, status: AgentStatus, selected: bool) -> Element {
     let mut ui = use_context::<Signal<UiState>>();
     let cam = use_context::<Signal<CameraState>>();
     let positions = use_context::<Signal<NodePositions>>();
 
-    let dot = node_fill(&agent.status);
-    let title = if agent.title.is_empty() {
-        agent.id[..8.min(agent.id.len())].to_string()
-    } else {
-        agent.title.clone()
-    };
+    let dot = node_fill(&status);
+    let title = row_title(&title, &id);
 
-    // `<button>` gives native Enter/Space + focus ring; reset classes strip UA
-    // appearance. Always set explicit `border-left-color`/`background-color`
-    // (never empty) — Dioxus won't diff away a previously-set inline value.
+    // Inline colors are never empty: Dioxus won't diff away a previous value.
     let base = "flex items-center gap-2 px-3 py-2 cursor-pointer border-l-2 transition-colors w-full text-left appearance-none";
     let row_class = if selected {
         base.to_string()
@@ -224,27 +215,26 @@ fn NodeRow(agent: AgentNode, selected: bool) -> Element {
         "border-left-color: transparent; background-color: transparent;"
     };
 
-    let pill_text = match agent.status {
+    let pill_text = match status {
         AgentStatus::Idle => "IDLE",
         AgentStatus::Executing => "RUN",
         AgentStatus::Reconnecting => "RECONN",
         AgentStatus::Errored => "ERR",
         AgentStatus::Terminated => "DEAD",
     };
-    let pill_style = match agent.status {
+    let pill_style = match status {
         AgentStatus::Idle => "color: var(--mute); border-color: var(--border);",
         AgentStatus::Executing => "color: var(--amber); border-color: rgba(232,154,60,0.4);",
         AgentStatus::Reconnecting => "color: var(--gold); border-color: rgba(212,168,87,0.45);",
         AgentStatus::Errored => "color: var(--hot); border-color: rgba(255,154,60,0.5);",
         AgentStatus::Terminated => "color: var(--mute); border-color: var(--border); opacity: 0.6;",
     };
-    let pill_class = if matches!(agent.status, AgentStatus::Reconnecting) {
+    let pill_class = if matches!(status, AgentStatus::Reconnecting) {
         "animate-pulse"
     } else {
         ""
     };
 
-    let id = agent.id.clone();
     let aria = format!("Select agent {title}");
     rsx! {
         button {
@@ -257,8 +247,7 @@ fn NodeRow(agent: AgentNode, selected: bool) -> Element {
                 let same = ui_r.selected_node.as_deref() == Some(id.as_str());
                 let panel_open = ui_r.agent_panel_open;
                 drop(ui_r);
-                // Re-clicking the same row while the panel is open pans the
-                // camera; otherwise (different row, or panel closed) select + open.
+                // Re-clicking the open agent pans; anything else selects it.
                 if same && panel_open {
                     pan_to_agent(cam, &positions, &id);
                 } else {
@@ -284,20 +273,14 @@ fn NodeRow(agent: AgentNode, selected: bool) -> Element {
     }
 }
 
-/// A terminated agent row: click reveals an inline "Restore" button; Restore
-/// arms restore-placement (canvas's next click drops the agent) and closes the menu.
+/// Click reveals Restore, which arms placement on the canvas's next click.
 #[component]
 fn TerminatedRow(agent: TerminatedAgent) -> Element {
     let mut ui = use_context::<Signal<UiState>>();
     let mut toasts = use_context::<Signal<ToastState>>();
     let mut menu_open = use_signal(|| false);
 
-    let title = if agent.title.is_empty() {
-        agent.id[..8.min(agent.id.len())].to_string()
-    } else {
-        agent.title.clone()
-    };
-
+    let title = row_title(&agent.title, &agent.id);
     let draft = RestoreDraft {
         id: agent.id.clone(),
         title: agent.title.clone(),
@@ -310,8 +293,6 @@ fn TerminatedRow(agent: TerminatedAgent) -> Element {
         div {
             class: "flex items-center gap-2 pr-3 w-full",
             style: "opacity: 0.7;",
-            // Whole-row toggle: dot + title fill the row, so clicking anywhere
-            // (not just the label) reveals the inline Restore action.
             button {
                 r#type: "button",
                 class: "flex items-center gap-2 flex-1 min-w-0 px-3 py-2 text-left appearance-none cursor-pointer bg-transparent saturn-row-hover",
@@ -338,7 +319,7 @@ fn TerminatedRow(agent: TerminatedAgent) -> Element {
                     onclick: move |_| {
                         menu_open.set(false);
                         let mut ui_w = ui.write();
-                        // Restore/create placement exclusive; arming one clears the other.
+                        // Restore and create placement are mutually exclusive.
                         ui_w.creating_node = None;
                         ui_w.restoring_agent = Some(draft.clone());
                         drop(ui_w);
@@ -355,23 +336,10 @@ fn TerminatedRow(agent: TerminatedAgent) -> Element {
 }
 
 fn pan_to_agent(cam: Signal<CameraState>, positions: &Signal<NodePositions>, id: &str) {
-    let Some((nx, ny)) = positions.read().xy(id) else {
+    let Some(node) = positions.read().xy(id) else {
         return;
     };
-    let (canvas_w, canvas_h) = web_sys::window()
-        .and_then(|w| w.document())
-        .and_then(|d| d.get_element_by_id("canvas"))
-        .map(|el| {
-            let rect = el.get_bounding_client_rect();
-            (rect.width(), rect.height())
-        })
-        .unwrap_or((1000.0, 700.0));
-    let zoom = cam.peek().camera.zoom;
-    let target = Camera {
-        x: canvas_w / 2.0 - nx * zoom,
-        y: canvas_h / 2.0 - ny * zoom,
-        zoom,
-    };
+    let target = camera_centered_on(canvas_size(), node, cam.peek().camera.zoom);
     animate_camera_to(cam, target, 350.0);
 }
 
@@ -403,26 +371,32 @@ mod tests {
     }
 
     #[test]
-    fn drops_ephemeral_forks() {
+    fn rows_fall_back_to_the_id_when_unnamed() {
+        let long = "d1d9ac76-572b-4042";
+        for (title, id, label, key) in [
+            ("Alice", long, "Alice", "alice"),
+            ("", long, "d1d9ac76", "d1d9ac76-572b-4042"),
+            ("", "AbC", "AbC", "abc"),
+        ] {
+            assert_eq!(row_title(title, id), label);
+            assert_eq!(list_key(title, id), key);
+        }
+    }
+
+    #[test]
+    fn restorable_drops_forks_and_live_agents_and_sorts_case_insensitively() {
         let fetched = vec![term("a", "Alice", None), term("f", "fork", Some("a"))];
         let out = restorable_terminated(fetched, &HashSet::new());
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].id, "a");
-    }
 
-    #[test]
-    fn drops_already_live_agents() {
-        // A just-restored agent is live in the graph again — it must fall out of
-        // the terminated list without a refetch.
+        // A just-restored agent is live again and leaves without a refetch.
         let fetched = vec![term("a", "Alice", None), term("b", "Bob", None)];
         let live: HashSet<String> = ["a".to_string()].into_iter().collect();
         let out = restorable_terminated(fetched, &live);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].id, "b");
-    }
 
-    #[test]
-    fn sorts_case_insensitively_by_title() {
         let fetched = vec![term("1", "zebra", None), term("2", "Apple", None)];
         let out = restorable_terminated(fetched, &HashSet::new());
         assert_eq!(out[0].title, "Apple");

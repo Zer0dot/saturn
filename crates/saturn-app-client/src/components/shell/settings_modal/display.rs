@@ -9,7 +9,7 @@ use crate::models::UiState;
 /// persisted `UiState` field it controls.
 #[component]
 pub fn DisplaySection() -> Element {
-    let ui = use_context::<Signal<UiState>>();
+    let mut ui = use_context::<Signal<UiState>>();
     let show_minimap = ui.read().show_minimap;
     let show_hotkey_hints = ui.read().show_hotkey_hints;
     let show_xyzoom = ui.read().show_xyzoom;
@@ -22,26 +22,17 @@ pub fn DisplaySection() -> Element {
                 DisplayToggle {
                     label: "Show minimap",
                     checked: show_minimap,
-                    on_toggle: move |v| {
-                        let mut ui = ui;
-                        ui.write().show_minimap = v;
-                    },
+                    on_toggle: move |v| ui.write().show_minimap = v,
                 }
                 DisplayToggle {
                     label: "Show hotkey hints",
                     checked: show_hotkey_hints,
-                    on_toggle: move |v| {
-                        let mut ui = ui;
-                        ui.write().show_hotkey_hints = v;
-                    },
+                    on_toggle: move |v| ui.write().show_hotkey_hints = v,
                 }
                 DisplayToggle {
                     label: "Show coordinates & zoom",
                     checked: show_xyzoom,
-                    on_toggle: move |v| {
-                        let mut ui = ui;
-                        ui.write().show_xyzoom = v;
-                    },
+                    on_toggle: move |v| ui.write().show_xyzoom = v,
                 }
                 LingerRow {}
             }
@@ -104,21 +95,14 @@ mod tests {
     use super::parse_linger_secs;
 
     #[test]
-    fn linger_input_accepts_in_range_seconds() {
+    fn linger_input_accepts_only_in_range_seconds() {
         assert_eq!(parse_linger_secs("30"), Some(30.0));
         assert_eq!(parse_linger_secs(" 1 "), Some(1.0));
         assert_eq!(parse_linger_secs("3600"), Some(3600.0));
-    }
-
-    #[test]
-    fn linger_input_rejects_out_of_range_and_garbage() {
         // Mid-edit values must not clobber the live setting.
-        assert_eq!(parse_linger_secs(""), None);
-        assert_eq!(parse_linger_secs("0"), None);
-        assert_eq!(parse_linger_secs("-5"), None);
-        assert_eq!(parse_linger_secs("3601"), None);
-        assert_eq!(parse_linger_secs("abc"), None);
-        assert_eq!(parse_linger_secs("NaN"), None);
+        for raw in ["", "0", "-5", "3601", "abc", "NaN"] {
+            assert_eq!(parse_linger_secs(raw), None, "{raw:?}");
+        }
     }
 }
 

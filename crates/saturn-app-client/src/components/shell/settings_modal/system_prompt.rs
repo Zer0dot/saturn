@@ -48,23 +48,17 @@ pub fn SystemPromptSection(on_close: EventHandler) -> Element {
         error_msg.set(None);
         let mounted = mounted.clone();
         dioxus::core::spawn_forever(async move {
-            match api::set_system_prompt(&text).await {
-                Ok(()) => {
-                    if let Ok(mut s) = saving.try_write() {
-                        *s = false;
-                    }
-                    call_if_mounted(&mounted, on_close, ());
-                }
-                Err(e) => {
-                    match error_msg.try_write() {
-                        Ok(mut em) => *em = Some(e),
-                        // Form is gone — a failed save must not be silent.
-                        Err(_) => report_api_error(&mut toasts, "Save system prompt", e),
-                    }
-                    if let Ok(mut s) = saving.try_write() {
-                        *s = false;
-                    }
-                }
+            let res = api::set_system_prompt(&text).await;
+            if let Ok(mut s) = saving.try_write() {
+                *s = false;
+            }
+            match res {
+                Ok(()) => call_if_mounted(&mounted, on_close, ()),
+                Err(e) => match error_msg.try_write() {
+                    Ok(mut em) => *em = Some(e),
+                    // Form is gone — a failed save must not be silent.
+                    Err(_) => report_api_error(&mut toasts, "Save system prompt", e),
+                },
             }
         });
     });

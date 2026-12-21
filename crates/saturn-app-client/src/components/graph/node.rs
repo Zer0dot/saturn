@@ -5,20 +5,16 @@ use crate::models::{
     AgentStatus, BoxSelectState, CameraState, NodePositions, PointerState, UiState,
 };
 
-/// Node visible radius, tuned for legibility and click precision; crosshair/
-/// pulse/focus geometry below scales in lockstep.
+/// Visible dot radius; the crosshair and ring radii below scale with it.
 pub const NODE_RADIUS: f64 = 10.5;
-/// Invisible click/drag hit target, wider than the dot for forgiving precision.
+/// Invisible click/drag target, wider than the dot.
 pub const HIT_RADIUS: f64 = 27.0;
 
-// Crosshair geometry, scaled in lockstep with NODE_RADIUS (all nodes same size).
 const CROSSHAIR_INNER_R: f64 = 24.0;
 const CROSSHAIR_OUTER_R: f64 = 42.0;
 const CROSSHAIR_TICK_INNER: f64 = 33.0;
 const CROSSHAIR_TICK_OUTER: f64 = 48.0;
 const SATURN_AMBER: &str = "#e89a3c";
-
-// Sits outside the crosshair so both can coexist.
 const REMOTE_FOCUS_R: f64 = 57.0;
 
 #[component]
@@ -26,14 +22,12 @@ pub fn NodeCircle(
     id: String,
     title: String,
     status: AgentStatus,
-    workstream: Option<String>,
     inbox_count: u32,
     selected: bool,
     compacting: bool,
     interrupted: bool,
     has_pending_question: bool,
     remote_focus: Option<String>,
-    current_user_color: Option<String>,
     is_ephemeral: bool,
     box_selected: bool,
     avatar: Option<(String, bool)>,
@@ -45,11 +39,8 @@ pub fn NodeCircle(
     let mut box_select = use_context::<Signal<BoxSelectState>>();
 
     let fill = node_fill(&status);
-    // workstream/current_user_color intentionally unused; kept for prop API.
-    let _ = (workstream, &current_user_color);
 
-    // Always-rendered <image> needs a real href when unset: "" would make the
-    // browser fetch the page URL itself.
+    // An empty href would make the always-rendered <image> fetch the page URL.
     const TRANSPARENT_PX: &str =
         "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
     let avatar_opacity = if avatar.is_some() { "1" } else { "0" };
@@ -62,8 +53,7 @@ pub fn NodeCircle(
         _ => String::new(),
     };
 
-    // Ephemeral forks render smaller + dimmer as transient probes; positioned
-    // by `sim::update_orbits` around their parent, no drag/right-click.
+    // Forks are smaller and dimmer, orbit their parent and take no drag.
     let radius = if is_ephemeral {
         NODE_RADIUS * 0.5
     } else {
@@ -85,10 +75,7 @@ pub fn NodeCircle(
     let is_executing = matches!(status, AgentStatus::Executing);
     let is_reconnecting = matches!(status, AgentStatus::Reconnecting);
 
-    // Status ring priority: interrupted > compacting > pending_question >
-    // executing > reconnecting. Each state uses a distinct animation class to
-    // stay visually distinct; reconnecting reuses compaction-ring's slower
-    // opacity pulse to read as "trying, degraded" vs executing's radar ping.
+    // Ring priority: interrupted > compacting > question > executing > reconnecting.
     let (status_stroke, status_class, status_r) = if interrupted {
         (Some("#ff9a3c"), "compaction-ring", 21.0_f64)
     } else if compacting {
@@ -108,24 +95,19 @@ pub fn NodeCircle(
 
     let tooltip = format!("{title} | {} | inbox: {}", status.label(), inbox_count);
 
-    // Inbox badge in absolute pixels (radius-relative would be illegible), NE of node.
+    // Inbox badge NE of the node, in absolute pixels.
     const BADGE_R: f64 = 7.0;
     const BADGE_X: f64 = 11.0;
     const BADGE_Y: f64 = -11.0;
     const BADGE_FONT_SIZE: f64 = 9.0;
     let badge_text_y = BADGE_Y + BADGE_FONT_SIZE * 0.39;
 
-    // Unselected: label just above the node; selected: above the whole
-    // crosshair so it doesn't clash with the N tick. CSS-transitioned.
+    // Selected labels clear the crosshair's N tick.
     let label_y = if selected {
         -(CROSSHAIR_TICK_OUTER + 6.0)
     } else {
         -(radius + 12.0)
     };
-
-    // Pre-negated: Dioxus rsx attributes reject a `-{expr}` format prefix.
-    let tick_in_neg = -CROSSHAIR_TICK_INNER;
-    let tick_out_neg = -CROSSHAIR_TICK_OUTER;
 
     let box_ring_opacity = if box_selected { "0.75" } else { "0" };
 
@@ -133,16 +115,13 @@ pub fn NodeCircle(
         g {
             opacity: "{opacity}",
 
-            // (1) Status ring: `saturn-pulse` animates `r` via keyframes, others
-            // animate opacity/dashoffset. Always-rendered + opacity-toggled — conditional
+            // Decorations are always rendered and opacity-toggled: conditional
             // inserts crash Dioxus 0.7 diffing on rapid re-renders.
             {
                 let visible = status_stroke.is_some();
                 let stroke = status_stroke.unwrap_or("none");
                 let op = if visible { "1" } else { "0" };
-                // Dasharray has no pathLength normalization: as saturn-pulse grows r,
-                // the fixed pattern wraps more (multi-arc burst). glow-ring needs
-                // dashoffset wraparound at exactly -circumference (--glow-cycle) to loop.
+                // glow-ring loops only if dashoffset wraps at -circumference.
                 let circumference = 2.0 * std::f64::consts::PI * status_r;
                 let dasharray = if status_class.is_empty() {
                     "none".to_string()
@@ -171,12 +150,18 @@ pub fn NodeCircle(
                 }
             }
 
-            // (2) Selection crosshair — inner solid ring + outer dashed ring
-            // + N/S/E/W ticks. Always-rendered + opacity-toggled.
             {
                 let op_solid = if selected { "0.75" } else { "0" };
                 let op_dashed = if selected { "0.55" } else { "0" };
                 let op_tick = if selected { "0.55" } else { "0" };
+                let (tin, tout) = (CROSSHAIR_TICK_INNER, CROSSHAIR_TICK_OUTER);
+                // N, S, E, W as (x1, y1, x2, y2).
+                let ticks = [
+                    (0.0, -tin, 0.0, -tout),
+                    (0.0, tin, 0.0, tout),
+                    (tin, 0.0, tout, 0.0),
+                    (-tin, 0.0, -tout, 0.0),
+                ];
                 rsx! {
                     circle {
                         cx: "0", cy: "0",
@@ -197,35 +182,18 @@ pub fn NodeCircle(
                         opacity: "{op_dashed}",
                         pointer_events: "none",
                     }
-                    // N/S/E/W ticks
-                    line {
-                        x1: "0", y1: "{tick_in_neg}",
-                        x2: "0", y2: "{tick_out_neg}",
-                        stroke: "{SATURN_AMBER}", stroke_width: "1.2",
-                        opacity: "{op_tick}", pointer_events: "none",
-                    }
-                    line {
-                        x1: "0", y1: "{CROSSHAIR_TICK_INNER}",
-                        x2: "0", y2: "{CROSSHAIR_TICK_OUTER}",
-                        stroke: "{SATURN_AMBER}", stroke_width: "1.2",
-                        opacity: "{op_tick}", pointer_events: "none",
-                    }
-                    line {
-                        x1: "{CROSSHAIR_TICK_INNER}", y1: "0",
-                        x2: "{CROSSHAIR_TICK_OUTER}", y2: "0",
-                        stroke: "{SATURN_AMBER}", stroke_width: "1.2",
-                        opacity: "{op_tick}", pointer_events: "none",
-                    }
-                    line {
-                        x1: "{tick_in_neg}", y1: "0",
-                        x2: "{tick_out_neg}", y2: "0",
-                        stroke: "{SATURN_AMBER}", stroke_width: "1.2",
-                        opacity: "{op_tick}", pointer_events: "none",
+                    for (x1, y1, x2, y2) in ticks {
+                        line {
+                            x1: "{x1}", y1: "{y1}",
+                            x2: "{x2}", y2: "{y2}",
+                            stroke: "{SATURN_AMBER}", stroke_width: "1.2",
+                            opacity: "{op_tick}", pointer_events: "none",
+                        }
                     }
                 }
             }
 
-            // (2b) Box-select marker — crosshair inner ring without the ticks.
+            // Box-select marker: the crosshair's inner ring alone.
             circle {
                 cx: "0", cy: "0",
                 r: "{CROSSHAIR_INNER_R}",
@@ -236,7 +204,7 @@ pub fn NodeCircle(
                 pointer_events: "none",
             }
 
-            // (3) Remote-user focus ring, outside the crosshair so both coexist.
+            // Remote-user focus ring, outside the crosshair.
             {
                 let (focus_stroke, focus_opacity) = match &remote_focus {
                     Some(c) => (c.as_str(), "0.55"),
@@ -255,8 +223,6 @@ pub fn NodeCircle(
                     }
                 }
             }
-            // (3b) Saturn ring — thin rust halo on every node; low opacity so
-            // it doesn't compete with status rings / pulse / crosshair.
             {
                 let ring_r = radius + 4.5;
                 rsx! {
@@ -273,7 +239,6 @@ pub fn NodeCircle(
                 }
             }
 
-            // (4) Visible node dot; pointer-events off so the hit target catches input.
             circle {
                 cx: "0",
                 cy: "0",
@@ -282,8 +247,7 @@ pub fn NodeCircle(
                 pointer_events: "none",
             }
 
-            // (4b) Avatar over the dot, status color demoted to a rim ring.
-            // Always-rendered + opacity-toggled like every other decoration.
+            // Avatar over the dot; the status color becomes a rim.
             defs {
                 clipPath {
                     id: "avatar-clip-{id}",
@@ -313,8 +277,7 @@ pub fn NodeCircle(
                 pointer_events: "none",
             }
 
-            // (5) Invisible hit target: `fill: none` + `pointer_events: all` is
-            // hit-testable without painting. All input handlers live here.
+            // Unpainted hit target that owns every input handler.
             circle {
                 cx: "0",
                 cy: "0",
@@ -352,8 +315,7 @@ pub fn NodeCircle(
                 },
                 onmousedown: move |evt| {
                     evt.stop_propagation();
-                    // Suppressed canvas mousedown can't dismiss — do it here.
-                    // A selected node becomes a group-drag handle instead.
+                    // The canvas never sees this mousedown, so dismiss here.
                     if !box_select.peek().is_inactive() {
                         box_select.write().begin_node_drag(&node_id_down);
                     }
@@ -378,7 +340,6 @@ pub fn NodeCircle(
                     ui_w.dragging_node = Some(node_id_down.clone());
                     ui_w.pinned_node = Some(node_id_down.clone());
                     drop(ui_w);
-                    // Canvas-frame coords: event target is the node, not the canvas.
                     let client = evt.client_coordinates();
                     if let Some((ex, ey)) =
                         crate::helpers::dom::client_to_canvas(client.x, client.y)
@@ -391,7 +352,6 @@ pub fn NodeCircle(
                 title { "{tooltip}" }
             }
 
-            // (6) Label — selected: amber UPPERCASE; busy: cream; idle: muted.
             {
                 let label_opacity = if is_ephemeral { "0" } else { "1" };
                 let (label_color, label_size, label_weight) = if selected {
@@ -405,8 +365,7 @@ pub fn NodeCircle(
                 rsx! {
                     text {
                         x: "0",
-                        // y="0" + translateY(): browsers don't reliably fire CSS
-                        // transitions off SVG `y` attribute diffs; transforms do.
+                        // translateY, not `y`: SVG attribute diffs don't transition.
                         y: "0",
                         text_anchor: "middle",
                         fill: "{label_color}",
@@ -423,7 +382,6 @@ pub fn NodeCircle(
                 }
             }
 
-            // (7) Inbox badge — always-rendered + opacity-toggled (VDOM workaround).
             {
                 let badge_opacity = if inbox_count > 0 { "1" } else { "0" };
                 rsx! {

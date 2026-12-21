@@ -6,6 +6,7 @@ mod draft;
 mod integrations;
 mod lifecycle;
 mod members;
+mod motion;
 mod personal;
 mod precreate;
 mod providers;
@@ -32,6 +33,7 @@ use crate::models::{
     CurrentUserState, GraphState, IntegrationsState, ModelsState, SkillLoadoutRevision,
     TierModelsState, UiState,
 };
+use crate::production::navigation::projection::visible;
 use data::{ConfigurationState, Destination};
 use draft::SavePart;
 use lifecycle::Target;
@@ -128,9 +130,7 @@ pub(super) fn use_configuration_with_controls(
         }
     });
 
-    // A peer's successful PUT invalidates configuration, even if its title did
-    // not change. Do not admit a read during a local write/in-flight hydration:
-    // observing that settlement replays the latest revision instead of losing it.
+    // Peer PUTs invalidate even without a title change; deferred reads replay.
     let mut configuration_seen =
         use_signal(std::collections::HashMap::<(String, String), (u64, u64, u32)>::new);
     use_effect(move || {
@@ -189,25 +189,23 @@ pub(super) fn use_configuration_with_controls(
         context.refresh_skill_editor(request);
     });
 
+    let is_current = use_callback(move |expected: sections::SectionSession| {
+        context.in_session(expected.epoch)
+            && context.state.peek().user.as_ref() == Some(&expected.user_id)
+    });
+    let current = state.read();
     let section_input = sections::SectionsInput {
-        session: state
-            .read()
+        session: current
             .user
             .clone()
             .map(|user_id| sections::SectionSession {
                 user_id,
-                epoch: state.peek().life.session,
+                epoch: current.life.session,
             }),
-        active: state
-            .read()
-            .settings
-            .open
-            .then_some(state.read().settings.category),
-        is_current: use_callback(move |expected: sections::SectionSession| {
-            context.in_session(expected.epoch)
-                && context.state.peek().user.as_ref() == Some(&expected.user_id)
-        }),
+        active: current.settings.open.then_some(current.settings.category),
+        is_current,
     };
+    drop(current);
     let sign_out = use_callback(move |_| {
         if context.in_session(state.peek().life.session) {
             context.navigate(Destination::SignOut);
@@ -353,9 +351,12 @@ pub(super) fn use_configuration_with_controls(
             busy,
             personal.scout_models.as_ref(),
         );
-        let inactive = context.graph.read().nodes.get(id).is_none_or(|node| {
-            node.status == crate::models::AgentStatus::Terminated || node.is_ephemeral()
-        });
+        let inactive = context
+            .graph
+            .read()
+            .nodes
+            .get(id)
+            .is_none_or(|node| !visible(node));
         model.readonly |= inactive;
         let reset_disabled = !draft.hydrated || busy || !draft.dirty();
         let apply_disabled = !draft.hydrated
@@ -425,14 +426,13 @@ pub(super) fn use_configuration_with_controls(
         Category::Connections => Some(provider_sections.connections),
         Category::ToolApproval => {
             let forward = approval.on_intent;
-            let readonly = settings_data.readonly();
-            let show_authorization = !readonly && approval.data.loaded;
+            // Intents are forwarded unguarded; a readonly role must regate them.
+            debug_assert!(!settings_data.readonly());
+            let show_authorization = approval.data.loaded;
             Some(rsx! {
-                ToolApprovalView { data: approval.data, readonly, refresh_in_header: true, on_intent: move |intent| match intent {
+                ToolApprovalView { data: approval.data, refresh_in_header: true, on_intent: move |intent| match intent {
                     ToolApprovalIntent::OpenProviders => on_settings.call(SettingsIntent::Navigate(Category::Models)),
-                    ToolApprovalIntent::Reload | ToolApprovalIntent::RefreshDecisions => forward.call(intent),
-                    intent if !readonly => forward.call(intent),
-                    _ => {},
+                    intent => forward.call(intent),
                 } }
                 if show_authorization { crate::components::shell::authorization::AuthorizationSettings {} }
             })
@@ -448,7 +448,7 @@ pub(super) fn use_configuration_with_controls(
         Category::Users => members,
         _ => personal.content,
     };
-    if settings_data.category == Category::Skills || category_content.is_some() {
+    if category_content.is_some() {
         settings_data.load = saturn_app_client::surfaces::settings::LoadState::Ready;
     }
     let editor = snapshot.editor.clone();
@@ -461,7 +461,7 @@ pub(super) fn use_configuration_with_controls(
             .into_iter()
             .find(|target| target.id == id)
     });
-    let slash_skills = context.ui.read().selected_node.as_ref().and_then(|id| {
+    let slash_skills = selected.as_ref().and_then(|id| {
         snapshot
             .agents
             .get(id)
@@ -533,49 +533,42 @@ pub(super) fn use_configuration_with_controls(
     }
 }
 
-mod motion;
-
 fn personal_controls() -> Vec<saturn_app_client::surfaces::settings::ControlDestination> {
     use saturn_app_client::surfaces::settings::{ControlDestination, CONTROLS};
+    const SHOWN: [&str; 16] = [
+        "display-name",
+        "identity",
+        "bindings",
+        "provider",
+        "tier",
+        "context",
+        "guidance",
+        "search",
+        "github",
+        "hosts",
+        "tool-approval",
+        "execution",
+        "backup",
+        "diagnostics",
+        "files",
+        "agent-management",
+    ];
     let mut controls: Vec<_> = CONTROLS
         .iter()
-        .copied()
-        .filter(|control| {
-            [
-                "display-name",
-                "identity",
-                "bindings",
-                "provider",
-                "tier",
-                "context",
-                "guidance",
-                "search",
-                "github",
-                "hosts",
-                "tool-approval",
-                "execution",
-                "backup",
-                "diagnostics",
-                "files",
-                "agent-management",
-            ]
-            .contains(&control.id)
+        .filter(|control| SHOWN.contains(&control.id))
+        .map(|&control| ControlDestination {
+            keywords: match control.id {
+                "diagnostics" if crate::render_health::desktop::active() => {
+                    "browser connection rtk estimate copy diagnostics"
+                }
+                "context" => "tokens compaction limits",
+                "tier" => "model effort default",
+                "execution" => "pause resume concurrency cap pending",
+                _ => control.keywords,
+            },
+            ..control
         })
         .collect();
-    for control in &mut controls {
-        if control.id == "diagnostics" && crate::render_health::desktop::active() {
-            control.keywords = "browser connection rtk estimate copy diagnostics";
-        }
-        if control.id == "context" {
-            control.keywords = "tokens compaction limits";
-        }
-        if control.id == "tier" {
-            control.keywords = "model effort default";
-        }
-        if control.id == "execution" {
-            control.keywords = "pause resume concurrency cap pending";
-        }
-    }
     controls.extend([
         ControlDestination {
             category: Category::Runtime,
@@ -666,5 +659,57 @@ mod refresh_tests {
         });
         dom.render_immediate(&mut NoOpMutations);
         assert_eq!(REFRESHES.with(Cell::get), 2);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::personal_controls;
+    use saturn_app_client::surfaces::settings::CONTROLS;
+
+    #[test]
+    fn personal_controls_filter_and_override_search_keywords() {
+        let controls = personal_controls();
+        let ids: Vec<_> = controls.iter().map(|control| control.id).collect();
+        assert_eq!(
+            ids,
+            [
+                "files",
+                "agent-management",
+                "display-name",
+                "identity",
+                "bindings",
+                "provider",
+                "tier",
+                "context",
+                "guidance",
+                "search",
+                "github",
+                "hosts",
+                "tool-approval",
+                "execution",
+                "backup",
+                "diagnostics",
+                "scout-models",
+                "scouts",
+                "display",
+                "streaming",
+            ]
+        );
+        let keywords = |id| {
+            controls
+                .iter()
+                .find(|control| control.id == id)
+                .unwrap()
+                .keywords
+        };
+        assert_eq!(keywords("context"), "tokens compaction limits");
+        assert_eq!(keywords("tier"), "model effort default");
+        assert_eq!(
+            keywords("execution"),
+            "pause resume concurrency cap pending"
+        );
+        let diagnostics = CONTROLS.iter().find(|c| c.id == "diagnostics").unwrap();
+        assert_eq!(keywords("diagnostics"), diagnostics.keywords);
     }
 }

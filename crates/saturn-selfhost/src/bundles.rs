@@ -226,32 +226,33 @@ fn prune_except(dir: &Path, version: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fsutil::scratch;
     use sha2::{Digest, Sha256};
     use std::cell::RefCell;
     use std::os::unix::fs::PermissionsExt;
 
-    fn scratch() -> PathBuf {
-        let mut s = [0u8; 8];
-        getrandom::fill(&mut s).unwrap();
-        let dir = std::env::temp_dir().join(format!("selfhost-bundles-test-{}", hex::encode(s)));
-        fs::create_dir_all(&dir).unwrap();
-        dir.canonicalize().unwrap()
-    }
-
-    fn tgz(top: &str, entries: &[(&str, &[u8], u32)]) -> Vec<u8> {
+    fn raw_tgz(
+        build: impl FnOnce(&mut tar::Builder<flate2::write::GzEncoder<Vec<u8>>>),
+    ) -> Vec<u8> {
         let mut b = tar::Builder::new(flate2::write::GzEncoder::new(
             Vec::new(),
             flate2::Compression::fast(),
         ));
-        for (path, data, mode) in entries {
-            let mut h = tar::Header::new_gnu();
-            h.set_size(data.len() as u64);
-            h.set_mode(*mode);
-            h.set_cksum();
-            b.append_data(&mut h, format!("{top}/{path}"), *data)
-                .unwrap();
-        }
+        build(&mut b);
         b.into_inner().unwrap().finish().unwrap()
+    }
+
+    fn tgz(top: &str, entries: &[(&str, &[u8], u32)]) -> Vec<u8> {
+        raw_tgz(|b| {
+            for (path, data, mode) in entries {
+                let mut h = tar::Header::new_gnu();
+                h.set_size(data.len() as u64);
+                h.set_mode(*mode);
+                h.set_cksum();
+                b.append_data(&mut h, format!("{top}/{path}"), *data)
+                    .unwrap();
+            }
+        })
     }
 
     fn bundle_tgz(version: &str, marker: &[u8]) -> Vec<u8> {
@@ -297,6 +298,12 @@ mod tests {
         asset_name(v, "linux", "x86_64").unwrap()
     }
 
+    /// An honest release of bundle `version` whose `bin/saturn` is `marker`.
+    fn serving(version: &str, marker: &[u8]) -> impl Fn(&str) -> Result<Vec<u8>> {
+        let good = bundle_tgz(version, marker);
+        release(asset(version), good.clone(), good)
+    }
+
     #[test]
     fn source_prefers_env_then_release_version_and_refuses_dev_builds() {
         let dir = Path::new("/b");
@@ -328,10 +335,8 @@ mod tests {
     #[test]
     fn ensure_installs_the_launchers_own_version_and_reuses_it() {
         let dir = scratch();
-        let good = bundle_tgz("0.3.0", b"v030");
-        let other = bundle_tgz("0.4.0", b"v040");
-        install(&dir, "0.4.0", &other).unwrap();
-        let fetch = release(asset("0.3.0"), good.clone(), good);
+        install(&dir, "0.4.0", &bundle_tgz("0.4.0", b"v040")).unwrap();
+        let fetch = serving("0.3.0", b"v030");
         let b = ensure(&dir, "0.3.0", "linux", "x86_64", &fetch, true).unwrap();
         assert_eq!(b.root, dir.join("0.3.0"));
         assert_eq!(fs::read(b.saturn()).unwrap(), b"v030");
@@ -426,8 +431,7 @@ mod tests {
         let dir = scratch();
         install(&dir, "0.3.0", &bundle_tgz("0.3.0", b"first")).unwrap();
         fs::remove_file(dir.join("0.3.0/bin/caddy")).unwrap();
-        let good = bundle_tgz("0.3.0", b"second");
-        let fetch = release(asset("0.3.0"), good.clone(), good);
+        let fetch = serving("0.3.0", b"second");
         let b = ensure(&dir, "0.3.0", "linux", "x86_64", &fetch, true).unwrap();
         assert_eq!(fs::read(b.saturn()).unwrap(), b"second");
     }
@@ -439,8 +443,7 @@ mod tests {
             install(&dir, v, &bundle_tgz(v, v.as_bytes())).unwrap();
         }
         fs::create_dir_all(dir.join("not-a-version")).unwrap();
-        let next = bundle_tgz("0.11.0", b"new");
-        let fetch = release(asset("0.11.0"), next.clone(), next);
+        let fetch = serving("0.11.0", b"new");
         ensure(&dir, "0.11.0", "linux", "x86_64", &fetch, true).unwrap();
         let mut left: Vec<_> = fs::read_dir(&dir)
             .unwrap()
@@ -460,8 +463,7 @@ mod tests {
         for v in ["0.1.0", "0.2.0"] {
             install(&dir, v, &bundle_tgz(v, b"x")).unwrap();
         }
-        let next = bundle_tgz("0.3.0", b"new");
-        let fetch = release(asset("0.3.0"), next.clone(), next);
+        let fetch = serving("0.3.0", b"new");
         ensure(&dir, "0.3.0", "linux", "x86_64", &fetch, false).unwrap();
         assert!(dir.join("0.1.0").exists());
     }
@@ -491,12 +493,10 @@ mod tests {
     fn stale_staging_dirs_are_swept_only_by_an_exclusive_install() {
         let dir = scratch();
         fs::create_dir_all(dir.join(".0.3.0.new-deadbeef/bin")).unwrap();
-        let next = bundle_tgz("0.3.0", b"new");
-        let fetch = release(asset("0.3.0"), next.clone(), next);
+        let fetch = serving("0.3.0", b"new");
         ensure(&dir, "0.3.0", "linux", "x86_64", &fetch, false).unwrap();
         assert!(dir.join(".0.3.0.new-deadbeef").exists());
-        let next = bundle_tgz("0.4.0", b"new");
-        let fetch = release(asset("0.4.0"), next.clone(), next);
+        let fetch = serving("0.4.0", b"new");
         ensure(&dir, "0.4.0", "linux", "x86_64", &fetch, true).unwrap();
         assert!(no_staging(&dir));
     }
@@ -515,17 +515,6 @@ mod tests {
             msg.contains(BUNDLE_ENV) && !msg.contains("check your connection"),
             "{msg}"
         );
-    }
-
-    fn raw_tgz(
-        build: impl FnOnce(&mut tar::Builder<flate2::write::GzEncoder<Vec<u8>>>),
-    ) -> Vec<u8> {
-        let mut b = tar::Builder::new(flate2::write::GzEncoder::new(
-            Vec::new(),
-            flate2::Compression::fast(),
-        ));
-        build(&mut b);
-        b.into_inner().unwrap().finish().unwrap()
     }
 
     #[test]

@@ -35,13 +35,12 @@ impl Context {
     fn current(&self, expected: &SectionSession, target: &str, ticket: u64) -> bool {
         self.accepts(expected) && self.state.peek().guards.current(target, ticket)
     }
-    fn reload(self) {
+    fn reload(mut self) {
         if !self.live() || self.state.peek().loading || self.state.peek().guards.busy() {
             return;
         }
-        let mut state = self.state;
         let generation = {
-            let mut state = state.write();
+            let mut state = self.state.write();
             state.loading = true;
             state.load_generation += 1;
             state.load_generation
@@ -60,8 +59,7 @@ impl Context {
             {
                 return;
             }
-            let mut state = self.state;
-            let mut state = state.write();
+            let mut state = self.state.write();
             state.loading = false;
             match result { Ok(fresh) => { state.snapshot = Some(fresh); state.error = None; }
                 Err(_) => state.error = Some("Could not load provider/model settings. Existing drafts are retained; refresh to retry.".into()) }
@@ -88,8 +86,7 @@ impl Context {
             Reload => self.reload(),
             Query(value) => self.state.write().query = value,
             Choose(value) => {
-                let mut state = self.state;
-                let mut state = state.write();
+                let mut state = self.state.write();
                 state.row = match value.as_str() {
                     "custom" => "custom-new".into(),
                     _ => value.clone(),
@@ -98,14 +95,12 @@ impl Context {
             }
             SelectRow(id) => self.state.write().row = id,
             LadderModel(tier, model) => {
-                if let Some(tier) = project::tier(&tier) {
+                if let Some(tier) = state::tier(&tier) {
                     self.state.write().set_tier_model(tier, &model);
                 }
             }
             LadderEffort(tier, level) => {
-                let Some(index) = project::tier(&tier)
-                    .and_then(|tier| state::TIER_ORDER.iter().position(|t| *t == tier))
-                else {
+                let Some(index) = state::TIER_ORDER.iter().position(|t| t.as_str() == tier) else {
                     return;
                 };
                 self.state.write().edit_ladder(|draft, snapshot| {
@@ -115,7 +110,7 @@ impl Context {
                 });
             }
             LadderDefault(tier) => {
-                if let Some(tier) = project::tier(&tier) {
+                if let Some(tier) = state::tier(&tier) {
                     self.state
                         .write()
                         .edit_ladder(|draft, _| draft.default_tier = tier);
@@ -143,15 +138,13 @@ impl Context {
                 } else {
                     format!("custom:{id}")
                 };
-                let mut state = self.state;
-                let mut state = state.write();
+                let mut state = self.state.write();
                 if state.guards.edit(&target, !value.is_empty()) {
                     state.keys.insert(target, value);
                 }
             }
             CustomField(field, value) => {
-                let mut state = self.state;
-                let mut state = state.write();
+                let mut state = self.state.write();
                 if state.guards.busy() || state.testing {
                     return;
                 }
@@ -167,8 +160,7 @@ impl Context {
                 state.guards.edit("custom:new", true);
             }
             SelectDiscovered(id, selected) => {
-                let mut state = self.state;
-                let mut state = state.write();
+                let mut state = self.state.write();
                 if state.guards.busy() {
                     return;
                 }
@@ -210,8 +202,7 @@ impl Context {
             OtherOpen(row, open) => self.checklist_ui(&row, |ui| ui.open = open),
             ManualModel(row, value) => self.checklist_ui(&row, |ui| ui.manual_input = value),
             ContextField(key, field, value) => {
-                let mut state = self.state;
-                let mut state = state.write();
+                let mut state = self.state.write();
                 if state.guards.busy() {
                     return;
                 }
@@ -236,8 +227,7 @@ impl Context {
                 state.guards.edit(&format!("context:{key}"), dirty);
             }
             CodexRedirect(value) => {
-                let mut state = self.state;
-                let mut state = state.write();
+                let mut state = self.state.write();
                 if state.guards.edit("codex:login", !value.is_empty()) {
                     state.redirect = value;
                 }
@@ -247,27 +237,35 @@ impl Context {
     }
 }
 async fn fetch() -> Result<Snapshot, String> {
-    let keys = api::fetch_provider_keys().await?;
-    let mut catalogs = std::collections::BTreeMap::new();
-    for provider in crate::helpers::provider_models::PROVIDERS {
-        if keys.get(provider.id) && supports_discovery(provider.id) {
-            if let Some(catalog) = api::fetch_provider_catalog(provider.id).await? {
-                catalogs.insert(provider.id.to_string(), catalog);
+    use futures_util::future::{try_join3, try_join4};
+    let keyed = async {
+        let keys = api::fetch_provider_keys().await?;
+        let mut catalogs = std::collections::BTreeMap::new();
+        for provider in crate::helpers::provider_models::PROVIDERS {
+            if keys.get(provider.id) && supports_discovery(provider.id) {
+                if let Some(catalog) = api::fetch_provider_catalog(provider.id).await? {
+                    catalogs.insert(provider.id.to_string(), catalog);
+                }
             }
         }
-    }
-    let (custom, models, context) = futures_util::future::try_join3(
-        api::fetch_custom_providers(),
-        api::fetch_models(),
-        api::fetch_model_context(),
-    )
-    .await?;
-    let (tiers, default_tier, effort) = futures_util::future::try_join3(
-        api::fetch_tier_models(),
-        api::fetch_default_tier(),
-        api::fetch_default_reasoning_effort(),
-    )
-    .await?;
+        Ok((keys, catalogs))
+    };
+    let ((keys, catalogs), (custom, models, context), (tiers, default_tier, effort), codex) =
+        try_join4(
+            keyed,
+            try_join3(
+                api::fetch_custom_providers(),
+                api::fetch_models(),
+                api::fetch_model_context(),
+            ),
+            try_join3(
+                api::fetch_tier_models(),
+                api::fetch_default_tier(),
+                api::fetch_default_reasoning_effort(),
+            ),
+            api::fetch_codex_status(),
+        )
+        .await?;
     Ok(Snapshot {
         keys,
         custom,
@@ -276,7 +274,7 @@ async fn fetch() -> Result<Snapshot, String> {
         default_tier,
         effort,
         context,
-        codex: api::fetch_codex_status().await?,
+        codex,
         catalogs,
     })
 }
@@ -286,7 +284,7 @@ pub fn use_sections(input: SectionsInput) -> SectionsOutput {
     if *latest.peek() != input {
         latest.set(input.clone());
     }
-    let state = use_signal(State::default);
+    let mut state = use_signal(State::default);
     let context = Context {
         state,
         input: latest,
@@ -294,7 +292,6 @@ pub fn use_sections(input: SectionsInput) -> SectionsOutput {
     use_effect(move || {
         let input = latest.read().clone();
         if state.peek().session != input.session {
-            let mut state = state;
             state.write().reset_session(input.session.clone());
         }
         if input.active == Some(Category::Models)
@@ -316,14 +313,7 @@ pub fn use_sections(input: SectionsInput) -> SectionsOutput {
     let connection_guard = connections.on_guard;
     let on_guard = use_callback(move |command: SectionGuardCommand| {
         let SectionGuardCommand::Discard(target) = &command;
-        if target.starts_with("provider:")
-            || target.starts_with("custom:")
-            || target.starts_with("context:")
-            || target.starts_with("tier:")
-            || target.starts_with("codex:")
-            || target.starts_with("models:")
-            || target.starts_with("discover:")
-        {
+        if state::is_model_target(target) {
             model_guard.call(command)
         } else {
             connection_guard.call(command)
@@ -345,7 +335,7 @@ pub fn use_sections(input: SectionsInput) -> SectionsOutput {
         Vec::new()
     };
     targets.extend(connections.targets);
-    let data = if context.live() {
+    let data = if context.live() && input.active == Some(Category::Models) {
         project::project(&state.read())
     } else {
         Default::default()

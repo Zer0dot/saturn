@@ -55,13 +55,6 @@ impl RuleRows {
             RuleList::Deny => &self.deny,
         }
     }
-    pub fn list_mut(&mut self, list: RuleList) -> &mut Vec<String> {
-        match list {
-            RuleList::Allow => &mut self.allow,
-            RuleList::AllowTools => &mut self.allow_tools,
-            RuleList::Deny => &mut self.deny,
-        }
-    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]

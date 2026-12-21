@@ -1,8 +1,6 @@
-//! Command handlers. Thin glue over [`crate::config`], [`crate::secrets`],
-//! [`crate::image`], [`crate::health`], and [`crate::runtime`]: resolve config,
-//! mint secrets, pull the image, boot, and poll for health. The actual
-//! hypervisor boot lives behind the `libkrun` feature (default builds report
-//! that they have no backend).
+//! The microVM backend's commands: resolve config, mint secrets, pull the
+//! image, build the boot spec, boot, and poll for health. The hypervisor boot
+//! lives behind the `libkrun` feature (default builds report no backend).
 
 use std::fs;
 use std::net::Ipv4Addr;
@@ -25,9 +23,7 @@ const GUEST_PORT: u16 = 8080;
 /// forward is host:1455 -> guest:1455 or the sign-in cannot work at all.
 pub(crate) const CODEX_CALLBACK_PORT: u16 = 1455;
 
-/// Assemble the full boot spec from config + secrets + the unpacked rootfs.
-///
-/// The env list and entrypoint are the contract with the tenant image. The env
+/// The boot spec; its env and entrypoint are the tenant image contract. The env
 /// never rides argv/envp (libkrun puts both on the world-readable guest kernel
 /// cmdline): it is staged `0600` on [`VmSpec::boot_env`] and sourced by init.
 pub(crate) fn build_vm_spec(cfg: &Config, secrets: &Secrets, rootfs: &Path) -> VmSpec {
@@ -52,42 +48,24 @@ pub(crate) fn codex_survives_port_check(enabled: bool, port_busy: bool) -> bool 
     enabled
 }
 
-/// App forward(s): loopback always, plus `cfg.bind` when it is any other
-/// concrete address (`127.0.0.2` included — `is_loopback()` is too wide).
-/// `bind` is not persisted, so every later bare command probes loopback;
-/// keeping that forward regardless of `--bind` is what makes them correct.
-/// Unspecified (`0.0.0.0`) already listens everywhere: a single entry.
+/// Loopback always (`bind` is not persisted, so later bare commands probe it),
+/// plus any other concrete `bind`, `127.0.0.2` included; `0.0.0.0` is one entry.
 fn app_port_maps(cfg: &Config) -> Vec<PortMap> {
-    if cfg.bind.is_unspecified() {
-        return vec![PortMap {
-            bind: cfg.bind,
-            host: cfg.port,
-            guest: GUEST_PORT,
-        }];
-    }
-    let loopback = PortMap {
-        bind: Ipv4Addr::LOCALHOST,
+    let binds = if cfg.bind.is_unspecified() || cfg.bind == Ipv4Addr::LOCALHOST {
+        vec![cfg.bind]
+    } else {
+        vec![Ipv4Addr::LOCALHOST, cfg.bind]
+    };
+    let to_guest = |bind| PortMap {
+        bind,
         host: cfg.port,
         guest: GUEST_PORT,
     };
-    if cfg.bind == Ipv4Addr::LOCALHOST {
-        vec![loopback]
-    } else {
-        vec![
-            loopback,
-            PortMap {
-                bind: cfg.bind,
-                host: cfg.port,
-                guest: GUEST_PORT,
-            },
-        ]
-    }
+    binds.into_iter().map(to_guest).collect()
 }
 
-/// The app forward(s), plus the Codex callback when the sign-in is enabled.
-/// The callback ALWAYS binds loopback, same port on both sides: OpenAI
-/// redirects the browser to `localhost:1455`, so the guest listener has to be
-/// what answers there regardless of where the app itself is exposed.
+/// The app forward(s), plus the Codex callback, which always binds loopback:
+/// OpenAI redirects the browser to `localhost:1455` wherever the app is exposed.
 fn codex_port_maps(cfg: &Config) -> Vec<PortMap> {
     let mut maps = app_port_maps(cfg);
     if codex_enabled(cfg) {
@@ -100,15 +78,13 @@ fn codex_port_maps(cfg: &Config) -> Vec<PortMap> {
     maps
 }
 
-/// Whether the guest may advertise the sign-in. Serving the app on 1455 takes
-/// the callback port, and a duplicate host forward would refuse to start — so
-/// the feature goes off rather than shipping a callback that hits Caddy.
+/// Serving the app on 1455 takes the callback port (a duplicate forward would
+/// refuse to start), so the sign-in goes off rather than hitting Caddy.
 fn codex_enabled(cfg: &Config) -> bool {
     cfg.codex_oauth && cfg.port != CODEX_CALLBACK_PORT
 }
 
-/// OS-explicit core of [`build_vm_spec`], so tests pin both platforms' specs
-/// from any host.
+/// OS-explicit core of [`build_vm_spec`], so tests pin both platforms' specs.
 pub(crate) fn build_vm_spec_for(
     cfg: &Config,
     secrets: &Secrets,
@@ -247,18 +223,29 @@ pub(crate) fn reject_unsupported_mounts(target_os: &str, mounts: &[Mount]) -> Re
     Ok(())
 }
 
+/// `passt`: AppImage `usr/bin`, then beside the launcher (extracted tarball).
+pub(crate) const PASST: crate::disk::Tool = crate::disk::Tool {
+    bin: "passt",
+    env_key: "SATURN_PASST",
+    appdir: Some("usr/bin"),
+    beside_exe: &[""],
+    system: &[],
+};
+
+/// `gvproxy`: `../libexec` (tarball / brew keg layout), then a sibling.
+pub(crate) const GVPROXY: crate::disk::Tool = crate::disk::Tool {
+    bin: "gvproxy",
+    env_key: "SATURN_GVPROXY",
+    appdir: None,
+    beside_exe: &["../libexec", ""],
+    system: &[],
+};
+
 /// The per-OS userspace network backend: passt on Linux, gvproxy on macOS.
 fn build_net_spec(cfg: &Config, target_os: &str) -> NetSpec {
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(Path::to_path_buf));
     if target_os == "macos" {
         NetSpec::Gvproxy(GvproxySpec {
-            bin: resolve_gvproxy(
-                |k| std::env::var(k).ok(),
-                exe_dir.as_deref(),
-                |p| p.is_file(),
-            ),
+            bin: crate::disk::host_tool(&GVPROXY),
             vfkit_sock: cfg.gvproxy_vfkit_sock(),
             api_sock: cfg.gvproxy_api_sock(),
             config_file: cfg.gvproxy_config_file(),
@@ -267,62 +254,12 @@ fn build_net_spec(cfg: &Config, target_os: &str) -> NetSpec {
         })
     } else {
         NetSpec::Passt(PasstSpec {
-            bin: resolve_passt(
-                |k| std::env::var(k).ok(),
-                exe_dir.as_deref(),
-                |p| p.is_file(),
-            ),
+            bin: crate::disk::host_tool(&PASST),
             sock: cfg.passt_sock(),
             pid_file: cfg.passt_pid_file(),
             log_file: cfg.passt_log_file(),
         })
     }
-}
-
-/// Locate `passt`: `SATURN_PASST` → `$APPDIR/usr/bin` (AppImage) → beside the
-/// running binary (extracted tarball) → `PATH` → the bare name.
-fn resolve_passt(
-    get_env: impl Fn(&str) -> Option<String>,
-    exe_dir: Option<&Path>,
-    exists: impl Fn(&Path) -> bool,
-) -> PathBuf {
-    if let Some(explicit) = get_env("SATURN_PASST") {
-        return PathBuf::from(explicit);
-    }
-    if let Some(appdir) = get_env("APPDIR") {
-        let bundled = Path::new(&appdir).join("usr/bin/passt");
-        if exists(&bundled) {
-            return bundled;
-        }
-    }
-    if let Some(dir) = exe_dir {
-        let sibling = dir.join("passt");
-        if exists(&sibling) {
-            return sibling;
-        }
-    }
-    crate::disk::find_on_path("passt", &get_env, &exists).unwrap_or_else(|| "passt".into())
-}
-
-/// Locate `gvproxy`: `SATURN_GVPROXY` → `../libexec/gvproxy` beside the binary
-/// (tarball / brew keg layout) → a sibling → `PATH` → the bare name.
-fn resolve_gvproxy(
-    get_env: impl Fn(&str) -> Option<String>,
-    exe_dir: Option<&Path>,
-    exists: impl Fn(&Path) -> bool,
-) -> PathBuf {
-    if let Some(explicit) = get_env("SATURN_GVPROXY") {
-        return PathBuf::from(explicit);
-    }
-    if let Some(dir) = exe_dir {
-        for rel in ["../libexec/gvproxy", "gvproxy"] {
-            let candidate = dir.join(rel);
-            if exists(&candidate) {
-                return candidate;
-            }
-        }
-    }
-    crate::disk::find_on_path("gvproxy", &get_env, &exists).unwrap_or_else(|| "gvproxy".into())
 }
 
 /// The tenant image's `agent` uid/gid; must match the upper id in
@@ -359,29 +296,6 @@ fn guest_init_script(
     let clock_sync = crate::bootenv::CLOCK_SYNC_NAME;
     // Linux keeps the `mount` command, which the idmapped share path needs.
     let syscall_mounts = matches!(boot_env, BootEnv::Block(_));
-    if syscall_mounts {
-        s.push_str(MOUNT_HELPERS);
-    }
-    s.push_str(&format!(
-        "{} || exit 1; {} || exit 1; ",
-        if syscall_mounts {
-            "m tmpfs /run tmpfs 0"
-        } else {
-            "mount -t tmpfs tmpfs /run"
-        },
-        if syscall_mounts {
-            "m tmpfs /tmp tmpfs 0"
-        } else {
-            "mount -t tmpfs tmpfs /tmp"
-        }
-    ));
-    s.push_str("chmod 0755 /run; chmod 1777 /tmp; cp -a /etc /run/etc-seed; ");
-    s.push_str(if syscall_mounts {
-        "m tmpfs /etc tmpfs 0 || exit 1; "
-    } else {
-        "mount -t tmpfs tmpfs /etc || exit 1; "
-    });
-    s.push_str("cp -a /run/etc-seed/. /etc/; rm -r /run/etc-seed; ");
     // MS_RDONLY, passed to mount(2) by the helper.
     let ro_flag = 1;
     let mount = |src: &str, tgt: &str, fstype: &str, flags: u32| -> String {
@@ -400,6 +314,20 @@ fn guest_init_script(
             format!("umount {tgt}")
         }
     };
+    if syscall_mounts {
+        s.push_str(MOUNT_HELPERS);
+    }
+    s.push_str(&format!(
+        "{} || exit 1; {} || exit 1; ",
+        mount("tmpfs", "/run", "tmpfs", 0),
+        mount("tmpfs", "/tmp", "tmpfs", 0)
+    ));
+    s.push_str("chmod 0755 /run; chmod 1777 /tmp; cp -a /etc /run/etc-seed; ");
+    s.push_str(&format!(
+        "{} || exit 1; ",
+        mount("tmpfs", "/etc", "tmpfs", 0)
+    ));
+    s.push_str("cp -a /run/etc-seed/. /etc/; rm -r /run/etc-seed; ");
 
     // Unmount the boot env carrier before starting the guest entrypoint.
     // A missing carrier aborts init; the netcfg script on it is best-effort.
@@ -419,8 +347,13 @@ fn guest_init_script(
          cp {boot_dir}/{clock_sync} /run/{clock_sync} || true; \
          {copy_custody}{umount_boot} || exit 1; ",
         copy_custody = if matches!(boot_env, BootEnv::Share(_)) {
-            "(umask 077; cat /run/saturn-boot/canvas-custody > /run/saturn-canvas-custody) || exit 1; "
-        } else { "" },
+            format!(
+                "(umask 077; cat {boot_dir}/{} > /run/saturn-canvas-custody) || exit 1; ",
+                crate::bootenv::CUSTODY_FILE
+            )
+        } else {
+            String::new()
+        },
         umount_boot = umount(boot_dir),
     ));
     for (i, disk) in disks.iter().enumerate() {
@@ -498,9 +431,8 @@ pub(crate) fn check_cmdline_budget(spec: &VmSpec) -> Result<()> {
     Ok(())
 }
 
-/// Compose the operator note surfaced to agents in their system prompt, listing
-/// each active host mount at its guest path with its read/write mode. `None` when
-/// there are no mounts, so the note key stays absent and the prompt is unchanged.
+/// The agents' system-prompt note listing each host mount and its mode; `None`
+/// without mounts, so the key stays absent and the prompt is unchanged.
 fn mounts_note(mounts: &[Mount]) -> Option<String> {
     if mounts.is_empty() {
         return None;
@@ -534,9 +466,8 @@ fn mount_warning(m: &Mount) -> String {
     )
 }
 
-/// Non-loopback bind exposes an unauthenticated Saturn beyond this host, at an
-/// address `app_url()` (fixed at `localhost`) doesn't advertise — the one
-/// boot-time warning line for that case, `None` on the loopback default.
+/// A non-loopback bind exposes an unauthenticated Saturn at an address
+/// `app_url()` (always `localhost`) doesn't advertise; `None` on loopback.
 pub(crate) fn bind_exposure_warning(bind: Ipv4Addr, port: u16) -> Option<String> {
     if bind.is_loopback() {
         return None;

@@ -152,25 +152,31 @@ mod tests {
         assert_eq!(probe_addr(addr), addr, "a concrete bind is used verbatim");
     }
 
+    /// A loopback server answering one request with `status`.
+    fn serve_once(status: &str) -> (u16, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let body = format!("HTTP/1.0 {status}\r\nContent-Length: 0\r\n\r\n");
+        let server = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut scratch = [0u8; 256];
+                let _ = s.read(&mut scratch);
+                let _ = s.write_all(body.as_bytes());
+            }
+        });
+        (port, server)
+    }
+
     #[test]
     fn is_healthy_true_on_200_false_on_500() {
         for (code, expect) in [("200 OK", true), ("500 Internal Server Error", false)] {
-            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-            let port = listener.local_addr().unwrap().port();
-            let body = format!("HTTP/1.0 {code}\r\nContent-Length: 0\r\n\r\n");
-            let h = std::thread::spawn(move || {
-                if let Ok((mut s, _)) = listener.accept() {
-                    let mut scratch = [0u8; 256];
-                    let _ = s.read(&mut scratch);
-                    let _ = s.write_all(body.as_bytes());
-                }
-            });
+            let (port, server) = serve_once(code);
             assert_eq!(
                 is_healthy(Ipv4Addr::LOCALHOST, port, "/health"),
                 expect,
                 "code {code}"
             );
-            let _ = h.join();
+            let _ = server.join();
         }
     }
 
@@ -186,16 +192,8 @@ mod tests {
     fn is_healthy_probes_loopback_when_bind_is_unspecified() {
         // 0.0.0.0 is not a connectable destination; the probe must fall back
         // to 127.0.0.1, where the guest's forward actually answers.
-        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let h = std::thread::spawn(move || {
-            if let Ok((mut s, _)) = listener.accept() {
-                let mut scratch = [0u8; 256];
-                let _ = s.read(&mut scratch);
-                let _ = s.write_all(b"HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n");
-            }
-        });
+        let (port, server) = serve_once("200 OK");
         assert!(is_healthy(Ipv4Addr::UNSPECIFIED, port, "/health"));
-        let _ = h.join();
+        let _ = server.join();
     }
 }

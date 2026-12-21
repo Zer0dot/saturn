@@ -5,7 +5,7 @@ use super::sections::{SectionGuardCommand, SectionSession, SectionsInput, Sectio
 use crate::net::{api, github_grant::GithubGrantStatus};
 use dioxus::prelude::*;
 use saturn_app_client::surfaces::settings::{
-    connections::{ConnectionIntent, ConnectionsView},
+    connections::{ConnectionIntent, ConnectionsView, PoolMode as ViewPoolMode},
     Category,
 };
 use state::{Snapshot, State};
@@ -92,24 +92,11 @@ impl Context {
             Discard(target) => {
                 self.discard(&target);
             }
-            SearchKey(id, value) => {
-                if !["tavily", "exa"].contains(&id.as_str()) {
-                    return;
-                }
-                let target = format!("search:{id}");
-                let mut state = self.state;
-                let mut state = state.write();
-                if state.guards.edit(&target, !value.is_empty()) {
-                    state.keys.insert(target, value);
-                }
+            SearchKey(id, value) if ["tavily", "exa"].contains(&id.as_str()) => {
+                self.stage_key(format!("search:{id}"), value)
             }
-            Pat(value) => {
-                let mut state = self.state;
-                let mut state = state.write();
-                if state.guards.edit("github:pat", !value.is_empty()) {
-                    state.keys.insert("github:pat".into(), value);
-                }
-            }
+            SearchKey(..) => {}
+            Pat(value) => self.stage_key("github:pat".into(), value),
             Organization(value) => self.state.write().organization = value,
             LoadRepositories => self.load_pool(),
             ToggleRepository(id, checked) => {
@@ -143,15 +130,9 @@ impl Context {
                     return;
                 }
                 let mode = match mode {
-                    saturn_app_client::surfaces::settings::connections::PoolMode::All => {
-                        api::GithubPoolMode::All
-                    }
-                    saturn_app_client::surfaces::settings::connections::PoolMode::Selected => {
-                        api::GithubPoolMode::Selected
-                    }
-                    saturn_app_client::surfaces::settings::connections::PoolMode::None => {
-                        api::GithubPoolMode::None
-                    }
+                    ViewPoolMode::All => api::GithubPoolMode::All,
+                    ViewPoolMode::Selected => api::GithubPoolMode::Selected,
+                    ViewPoolMode::None => api::GithubPoolMode::None,
                 };
                 // Leaving All for Selected starts from what All showed.
                 if mode == api::GithubPoolMode::Selected
@@ -170,6 +151,12 @@ impl Context {
                 state.guards.edit("github:pool", dirty);
             }
             action => self.action(action),
+        }
+    }
+    fn stage_key(mut self, target: String, value: String) {
+        let mut state = self.state.write();
+        if state.guards.edit(&target, !value.is_empty()) {
+            state.keys.insert(target, value);
         }
     }
     fn load_pool(mut self) {
@@ -268,7 +255,7 @@ pub fn use_connections(input: SectionsInput) -> SectionsOutput {
     } else {
         Vec::new()
     };
-    let data = if context.live() {
+    let data = if input.active == Some(Category::Connections) && context.live() {
         project::project(&state.read())
     } else {
         Default::default()

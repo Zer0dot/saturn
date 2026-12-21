@@ -10,9 +10,10 @@ use saturn_app_client::ui::EditorState;
 use super::draft::{AgentPatch, AgentValues, SavePart};
 use super::lifecycle::Target;
 use super::transport::{override_ref, Context};
-use crate::models::{AgentNode, AgentStatus, ModelEntry, ModelsState, TierModelsState, ToastKind};
+use crate::models::{ModelEntry, ModelsState, TierModelsState, ToastKind};
 use crate::net::api;
 use crate::production::conversation::model_pick::{self, Binding, Pick};
+use crate::production::navigation::projection::persistent;
 
 const ID: &str = "production-agent-model-picker";
 
@@ -151,10 +152,6 @@ fn same_binding(a: &AgentValues, b: &AgentValues) -> bool {
     a.model == b.model && a.model_tier == b.model_tier && a.effort == b.effort
 }
 
-fn writable(node: &AgentNode) -> bool {
-    !node.id.starts_with("local-") && !node.is_ephemeral() && node.status != AgentStatus::Terminated
-}
-
 pub(super) fn view(
     context: Context,
     models: Signal<ModelsState>,
@@ -166,7 +163,7 @@ pub(super) fn view(
     let Some(id) = selected else {
         return rsx! {};
     };
-    if !context.graph.read().nodes.get(&id).is_some_and(writable) {
+    if !context.graph.read().nodes.get(&id).is_some_and(persistent) {
         return rsx! {};
     }
     let state = context.state.read();
@@ -228,7 +225,7 @@ impl Picker {
                 .peek()
                 .nodes
                 .get(id)
-                .is_some_and(writable)
+                .is_some_and(persistent)
     }
 
     fn save(mut self, session: u64, id: String, baseline: &AgentValues, intent: ModelPickerIntent) {
@@ -350,7 +347,7 @@ fn rebase_draft(draft: &mut super::data::AgentDraft, canonical: AgentValues) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{TierModels, TierName};
+    use crate::models::{AgentNode, TierModels, TierName};
 
     fn models() -> ModelsState {
         let model = |id: &str, provider: &str, dispatchable, levels: &[&str]| ModelEntry {
@@ -406,30 +403,20 @@ mod tests {
         values
     }
 
+    fn pick(values: &AgentValues, intent: &ModelPickerIntent) -> Option<AgentPatch> {
+        patch(values, intent, &models(), &tiers())
+    }
+
     #[test]
     fn canvas_default_stays_distinct_from_an_explicit_tier() {
-        let models = models();
-        let tiers = tiers();
         let inherited = existing(None, None, None);
-        let view = display(&inherited, &models, &tiers, false);
+        let view = display(&inherited, &models(), &tiers(), false);
         assert_eq!(view.label, "Canvas default · fast-model");
         assert!(view.tiers[0].selected);
         assert!(view.efforts.is_empty());
-        assert!(patch(
-            &inherited,
-            &ModelPickerIntent::Tier("".into()),
-            &models,
-            &tiers
-        )
-        .is_none());
+        assert!(pick(&inherited, &ModelPickerIntent::Tier("".into())).is_none());
         let explicit = existing(None, Some("cheap"), None);
-        let change = patch(
-            &explicit,
-            &ModelPickerIntent::Tier("".into()),
-            &models,
-            &tiers,
-        )
-        .unwrap();
+        let change = pick(&explicit, &ModelPickerIntent::Tier("".into())).unwrap();
         assert_eq!(override_ref(&change.model), Some(None));
         assert_eq!(override_ref(&change.model_tier), Some(None));
         assert_eq!(override_ref(&change.effort), None);
@@ -439,37 +426,17 @@ mod tests {
 
     #[test]
     fn choices_patch_the_pair_and_only_reset_incompatible_effort() {
-        let models = models();
-        let tiers = tiers();
         let direct = existing(Some("other-model"), None, Some("high"));
-        let tier = patch(
-            &direct,
-            &ModelPickerIntent::Tier("normal".into()),
-            &models,
-            &tiers,
-        )
-        .unwrap();
+        let tier = pick(&direct, &ModelPickerIntent::Tier("normal".into())).unwrap();
         assert_eq!(override_ref(&tier.model), Some(None));
         assert_eq!(override_ref(&tier.model_tier), Some(Some("normal")));
         assert_eq!(override_ref(&tier.effort), None);
         let bound = existing(None, Some("normal"), Some("high"));
-        let model = patch(
-            &bound,
-            &ModelPickerIntent::Model("fast-model".into()),
-            &models,
-            &tiers,
-        )
-        .unwrap();
+        let model = pick(&bound, &ModelPickerIntent::Model("fast-model".into())).unwrap();
         assert_eq!(override_ref(&model.model), Some(Some("fast-model")));
         assert_eq!(override_ref(&model.model_tier), Some(None));
         assert_eq!(override_ref(&model.effort), Some(None));
-        let effort = patch(
-            &bound,
-            &ModelPickerIntent::Effort("".into()),
-            &models,
-            &tiers,
-        )
-        .unwrap();
+        let effort = pick(&bound, &ModelPickerIntent::Effort("".into())).unwrap();
         assert_eq!(override_ref(&effort.model), None);
         assert_eq!(override_ref(&effort.model_tier), None);
         assert_eq!(override_ref(&effort.effort), Some(None));
@@ -477,8 +444,6 @@ mod tests {
 
     #[test]
     fn stale_or_unsupported_options_do_not_turn_into_other_writes() {
-        let models = models();
-        let tiers = tiers();
         let bound = existing(Some("normal-model"), None, Some("high"));
         for intent in [
             ModelPickerIntent::Tier("powerful".into()),
@@ -489,13 +454,10 @@ mod tests {
             ModelPickerIntent::Model("normal-model".into()),
             ModelPickerIntent::Effort("high".into()),
         ] {
-            assert!(
-                patch(&bound, &intent, &models, &tiers).is_none(),
-                "{intent:?}"
-            );
+            assert!(pick(&bound, &intent).is_none(), "{intent:?}");
         }
         let unknown = existing(Some("old-operator-pin"), None, None);
-        let view = display(&unknown, &models, &tiers, false);
+        let view = display(&unknown, &models(), &tiers(), false);
         assert_eq!(view.label, "old-operator-pin");
         assert!(view.efforts.is_empty());
         assert!(view.tiers.iter().all(|row| !row.selected));
@@ -563,13 +525,8 @@ mod tests {
 
     #[test]
     fn picker_save_rebases_unrelated_loadout_edits_without_applying_them() {
-        let mut draft = super::super::data::AgentDraft::new(&AgentNode::new(
-            "a".into(),
-            "Agent".into(),
-            None,
-            None,
-            None,
-        ));
+        let node = AgentNode::new("a".into(), "Agent".into(), None, None, None);
+        let mut draft = super::super::data::AgentDraft::new(&node);
         draft.baseline = existing(None, None, None);
         draft.values = draft.baseline.clone();
         draft.values.name = "Draft name".into();

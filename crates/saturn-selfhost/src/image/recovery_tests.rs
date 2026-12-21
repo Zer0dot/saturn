@@ -1,3 +1,4 @@
+use super::tests::tar_with;
 use super::*;
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
@@ -141,16 +142,10 @@ fn blob_path(bytes: &[u8]) -> String {
     format!("/v2/fixture/tenant/blobs/{}", digest(bytes))
 }
 
-fn tar_with(entries: &[(&str, &[u8])]) -> Vec<u8> {
-    let mut builder = tar::Builder::new(Vec::new());
-    for (name, bytes) in entries {
-        let mut header = tar::Header::new_gnu();
-        header.set_mode(0o644);
-        header.set_size(bytes.len() as u64);
-        header.set_cksum();
-        builder.append_data(&mut header, name, *bytes).unwrap();
-    }
-    builder.into_inner().unwrap()
+fn refresh(client: &Client, image: &str, parent: &Path, root: &Path) -> Result<()> {
+    prepare_rootfs_with(image, root, &parent.join("image-version"), |r, d, v| {
+        pull_and_unpack_with_client(r, d, v, client)
+    })
 }
 
 fn legacy_cache(parent: &Path) -> PathBuf {
@@ -165,7 +160,7 @@ fn legacy_cache(parent: &Path) -> PathBuf {
 #[test]
 fn legacy_unsealed_cache_is_refetched_verified_and_prepared_for_boot() {
     for pinned_digest in [false, true] {
-        let parent = super::tests::scratch();
+        let parent = crate::fsutil::scratch();
         let root = legacy_cache(&parent);
         assert!(verify_rootfs(&root)
             .unwrap_err()
@@ -174,10 +169,7 @@ fn legacy_unsealed_cache_is_refetched_verified_and_prepared_for_boot() {
         let registry = Registry::new(None);
         let image = registry.image(pinned_digest);
         let client = registry.client();
-        prepare_rootfs_with(&image, &root, &parent.join("image-version"), |r, d, v| {
-            pull_and_unpack_with_client(r, d, v, &client)
-        })
-        .unwrap();
+        refresh(&client, &image, &parent, &root).unwrap();
         assert_eq!(fs::read(root.join("etc/hello")).unwrap(), b"verified");
         assert!(!root.join("unknown").exists());
         assert!(!root.join("obsolete").exists());
@@ -238,7 +230,7 @@ fn legacy_unsealed_cache_is_refetched_verified_and_prepared_for_boot() {
 #[test]
 fn changed_or_malformed_cache_is_refreshed_instead_of_resealed() {
     for change in ["bytes", "seal", "data"] {
-        let parent = super::tests::scratch();
+        let parent = crate::fsutil::scratch();
         let root = legacy_cache(&parent);
         stage_data_mountpoint(&root).unwrap();
         seal_rootfs(&root).unwrap();
@@ -250,13 +242,7 @@ fn changed_or_malformed_cache_is_refreshed_instead_of_resealed() {
         }
         let registry = Registry::new(None);
         let client = registry.client();
-        prepare_rootfs_with(
-            &registry.image(false),
-            &root,
-            &parent.join("image-version"),
-            |r, d, v| pull_and_unpack_with_client(r, d, v, &client),
-        )
-        .unwrap();
+        refresh(&client, &registry.image(false), &parent, &root).unwrap();
         assert_eq!(fs::read(root.join("etc/hello")).unwrap(), b"verified");
         verify_rootfs(&root).unwrap();
         fs::remove_dir_all(parent).unwrap();
@@ -272,7 +258,7 @@ fn failed_refresh_is_bounded_and_never_seals_or_boots_partial_bytes() {
         "truncated",
         "offline",
     ] {
-        let parent = super::tests::scratch();
+        let parent = crate::fsutil::scratch();
         let root = legacy_cache(&parent);
         seal_rootfs(&root).unwrap();
         fs::write(root.join("unknown"), b"changed").unwrap();
@@ -305,20 +291,14 @@ fn failed_refresh_is_bounded_and_never_seals_or_boots_partial_bytes() {
 #[test]
 fn first_boot_pulls_and_verifies_an_absent_or_empty_cache() {
     for empty in [false, true] {
-        let parent = super::tests::scratch();
+        let parent = crate::fsutil::scratch();
         let root = parent.join("rootfs");
         if empty {
             fs::create_dir(&root).unwrap();
         }
         let registry = Registry::new(None);
         let client = registry.client();
-        prepare_rootfs_with(
-            &registry.image(false),
-            &root,
-            &parent.join("image-version"),
-            |r, d, v| pull_and_unpack_with_client(r, d, v, &client),
-        )
-        .unwrap();
+        refresh(&client, &registry.image(false), &parent, &root).unwrap();
         verify_rootfs(&root).unwrap();
         assert_eq!(fs::read(root.join("etc/hello")).unwrap(), b"verified");
         fs::remove_dir_all(parent).unwrap();
@@ -327,7 +307,7 @@ fn first_boot_pulls_and_verifies_an_absent_or_empty_cache() {
 
 #[test]
 fn successful_pull_result_still_requires_a_valid_seal_before_boot() {
-    let parent = super::tests::scratch();
+    let parent = crate::fsutil::scratch();
     let root = legacy_cache(&parent);
     let mut attempts = 0;
     let error = prepare_rootfs_with(

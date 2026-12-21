@@ -29,7 +29,7 @@ class TenantUiFeatures(unittest.TestCase):
         self.assertEqual(shlex.split(build_arg('SATURN_CARGO_FLAGS')), ['--no-default-features'])
         self.assertEqual(shlex.split(build_arg('DX_FLAGS')),
                          ['--no-default-features', '--features', 'web,ui-production'])
-        # No hosted auth, gallery, or default-selection change is needed to ship
+        # No hosted auth or default-selection change is needed to ship
         # the production root. Both architecture legs use this shared step.
         self.assertIn('platforms: linux/${{ matrix.arch }}', WORKFLOW)
 

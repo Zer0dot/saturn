@@ -12,6 +12,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub const TIER_ORDER: [TierName; 3] = [TierName::Cheap, TierName::Normal, TierName::Powerful];
 
+pub fn tier(name: &str) -> Option<TierName> {
+    TIER_ORDER.into_iter().find(|tier| tier.as_str() == name)
+}
+
 /// Draft of the whole tier ladder; `State::ladder` is `Some` only while it
 /// differs from the snapshot baseline.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -90,6 +94,41 @@ impl Snapshot {
             can_add: false,
         })
     }
+
+    /// Effort levels for a catalog id; unknown ids get the older-server
+    /// default (`low, medium, high`).
+    pub fn levels(&self, model: &str) -> Vec<String> {
+        self.models
+            .iter()
+            .find(|entry| entry.id == model)
+            .map(ModelEntry::effort_levels)
+            .unwrap_or_else(|| ["low", "medium", "high"].map(String::from).to_vec())
+    }
+    /// Stored ladder. Older servers without per-tier efforts fall back to the
+    /// shared effort when the tier model supports it, else its middle level.
+    pub fn ladder(&self) -> LadderDraft {
+        let models = [
+            self.tiers.cheap.clone(),
+            self.tiers.normal.clone(),
+            self.tiers.powerful.clone(),
+        ];
+        let efforts = match &self.tiers.efforts {
+            Some(e) => [e.cheap.clone(), e.normal.clone(), e.powerful.clone()],
+            None => models.clone().map(|model| {
+                let levels = self.levels(&model);
+                if levels.contains(&self.effort) {
+                    Some(self.effort.clone())
+                } else {
+                    middle_effort(&levels)
+                }
+            }),
+        };
+        LadderDraft {
+            models,
+            efforts,
+            default_tier: self.default_tier,
+        }
+    }
 }
 
 /// A registry entry's native-input switches; `None` on older Saturn.
@@ -165,43 +204,6 @@ pub(super) fn custom_checklist(provider: &CustomProvider) -> ChecklistSource {
     }
 }
 
-impl Snapshot {
-    /// Effort levels for a catalog id; unknown ids get the older-server
-    /// default (`low, medium, high`).
-    pub fn levels(&self, model: &str) -> Vec<String> {
-        self.models
-            .iter()
-            .find(|entry| entry.id == model)
-            .map(ModelEntry::effort_levels)
-            .unwrap_or_else(|| ["low", "medium", "high"].map(String::from).to_vec())
-    }
-    /// Stored ladder. Older servers without per-tier efforts fall back to the
-    /// shared effort when the tier model supports it, else its middle level.
-    pub fn ladder(&self) -> LadderDraft {
-        let models = [
-            self.tiers.cheap.clone(),
-            self.tiers.normal.clone(),
-            self.tiers.powerful.clone(),
-        ];
-        let efforts = match &self.tiers.efforts {
-            Some(e) => [e.cheap.clone(), e.normal.clone(), e.powerful.clone()],
-            None => models.clone().map(|model| {
-                let levels = self.levels(&model);
-                if levels.contains(&self.effort) {
-                    Some(self.effort.clone())
-                } else {
-                    middle_effort(&levels)
-                }
-            }),
-        };
-        LadderDraft {
-            models,
-            efforts,
-            default_tier: self.default_tier,
-        }
-    }
-}
-
 #[derive(Clone, Default)]
 pub struct Snapshot {
     pub keys: ProviderKeysSummary,
@@ -225,35 +227,21 @@ pub struct ContextDraft {
 }
 impl ContextDraft {
     pub fn new(baseline: ModelContextOverride) -> Self {
+        fn text(value: Option<impl ToString>) -> String {
+            value.map(|value| value.to_string()).unwrap_or_default()
+        }
         Self {
-            max: baseline
-                .max_tokens
-                .map(|value| value.to_string())
-                .unwrap_or_default(),
-            threshold: baseline
-                .compact_threshold
-                .map(|value| value.to_string())
-                .unwrap_or_default(),
-            retain: baseline
-                .retain_percent
-                .map(|value| value.to_string())
-                .unwrap_or_default(),
-            output: baseline
-                .max_output_tokens
-                .map(|value| value.to_string())
-                .unwrap_or_default(),
+            max: text(baseline.max_tokens),
+            threshold: text(baseline.compact_threshold),
+            retain: text(baseline.retain_percent),
+            output: text(baseline.max_output_tokens),
             baseline,
         }
     }
     pub fn dirty(&self) -> bool {
-        let original = Self::new(self.baseline.clone());
+        let clean = Self::new(self.baseline.clone());
         (&self.max, &self.threshold, &self.retain, &self.output)
-            != (
-                &original.max,
-                &original.threshold,
-                &original.retain,
-                &original.output,
-            )
+            != (&clean.max, &clean.threshold, &clean.retain, &clean.output)
     }
 }
 #[derive(Clone, Default)]
@@ -400,21 +388,16 @@ impl State {
             })
             .collect()
     }
-    pub fn discard(&mut self, id: &str) -> bool {
-        if !self.guards.discard(id) {
-            return false;
-        }
+    /// Drops the staged input a settled or discarded target owned.
+    pub(super) fn clear_draft(&mut self, id: &str) {
         self.keys.remove(id);
         if id == "custom:new" {
-            self.testing = false;
-            self.test_generation += 1;
             self.custom = CustomProviderDraft::default();
             self.created_provider = None;
             self.selected.clear();
         }
         if id == "codex:login" {
             self.redirect.clear();
-            self.authorize_url = None;
         }
         if let Some(row) = id.strip_prefix("models:") {
             self.checklists.remove(row);
@@ -425,6 +408,19 @@ impl State {
         if id == "tier:ladder" {
             self.ladder = None;
         }
+    }
+    pub fn discard(&mut self, id: &str) -> bool {
+        if !self.guards.discard(id) {
+            return false;
+        }
+        self.clear_draft(id);
+        if id == "custom:new" {
+            self.testing = false;
+            self.test_generation += 1;
+        }
+        if id == "codex:login" {
+            self.authorize_url = None;
+        }
         true
     }
 }
@@ -432,24 +428,29 @@ pub fn same_session(current: &Option<SectionSession>, expected: &SectionSession)
     current.as_ref() == Some(expected)
 }
 
+/// Guard-target prefixes this section owns, with their close-prompt labels.
+const MODEL_TARGETS: [(&str, &str); 7] = [
+    ("context:", "Model context override"),
+    ("provider:", "Provider key"),
+    ("custom:", "Custom provider"),
+    ("models:", "Models"),
+    ("discover:", "Model discovery"),
+    ("tier:", "Tier model setting"),
+    ("codex:", "Codex sign-in"),
+];
+
+pub fn is_model_target(id: &str) -> bool {
+    MODEL_TARGETS
+        .iter()
+        .any(|(prefix, _)| id.starts_with(prefix))
+}
+
 pub fn label(id: &str) -> String {
-    if id.starts_with("context:") {
-        "Model context override".into()
-    } else if id.starts_with("provider:") {
-        "Provider key".into()
-    } else if id.starts_with("custom:") {
-        "Custom provider".into()
-    } else if id.starts_with("models:") {
-        "Models".into()
-    } else if id.starts_with("discover:") {
-        "Model discovery".into()
-    } else if id.starts_with("tier:") {
-        "Tier model setting".into()
-    } else if id.starts_with("codex:") {
-        "Codex sign-in".into()
-    } else {
-        "Model setting".into()
-    }
+    MODEL_TARGETS
+        .iter()
+        .find(|(prefix, _)| id.starts_with(prefix))
+        .map_or("Model setting", |(_, label)| label)
+        .into()
 }
 
 /// Guard target of one model's input-override save on a provider row.
@@ -562,5 +563,26 @@ mod tests {
         assert!(!format!("{:?}", state.targets()).contains("synthetic-secret"));
         assert!(state.discard("provider:openai"));
         assert!(state.keys.is_empty());
+    }
+    #[test]
+    fn model_targets_route_to_this_section_with_their_labels() {
+        for (id, owned, expected) in [
+            ("context:m", true, "Model context override"),
+            ("provider:openai", true, "Provider key"),
+            ("custom:new", true, "Custom provider"),
+            ("models:openai", true, "Models"),
+            ("discover:openai", true, "Model discovery"),
+            ("tier:cheap", true, "Tier model setting"),
+            ("codex:oauth", true, "Codex sign-in"),
+            ("github:pat", false, "Model setting"),
+            ("inputs:openai:m", false, "Model setting"),
+        ] {
+            assert_eq!(is_model_target(id), owned, "{id}");
+            assert_eq!(label(id), expected, "{id}");
+        }
+        for name in ["cheap", "normal", "powerful"] {
+            assert_eq!(tier(name).map(|tier| tier.as_str()), Some(name));
+        }
+        assert_eq!(tier("x"), None);
     }
 }

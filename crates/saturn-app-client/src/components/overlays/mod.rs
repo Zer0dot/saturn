@@ -1,9 +1,5 @@
-//! Glass HUD overlays over the canvas: layer root is `pointer-events: none`,
-//! each panel opts in with `auto` so empty regions don't block canvas clicks.
-//!
-//! Mounted by `main.rs` as a sibling of `Canvas`. Panels: NodesPanel +
-//! CreateButton (top-left), CameraHud (bottom-left), Thumbnail (bottom-right),
-//! HintPill (top-center).
+//! HUD overlays beside `Canvas`; the `pointer-events: none` root lets empty
+//! regions pass clicks through, and each panel opts back in.
 
 mod box_select_menu;
 mod camera_hud;

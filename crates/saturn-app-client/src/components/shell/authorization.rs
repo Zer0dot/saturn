@@ -314,15 +314,22 @@ mod tests {
         }
     }
 
+    fn render_editor(user: &'static str) -> String {
+        let mut dom = VirtualDom::new_with_props(
+            move |user: &'static str| {
+                use_context_provider(|| Signal::new(session(user)));
+                let locked = use_signal(|| false);
+                rsx! { Editor { initial: snapshot(), conversation: "agent".to_string(), locked, reload: |_| {} } }
+            },
+            user,
+        );
+        dom.rebuild_in_place();
+        dioxus_ssr::render(&dom)
+    }
+
     #[test]
     fn account_switch_hides_other_users_context_and_history() {
-        let mut dom = VirtualDom::new(|| {
-            use_context_provider(|| Signal::new(session("bob")));
-            let locked = use_signal(|| false);
-            rsx! { Editor { initial: snapshot(), conversation: "agent".to_string(), locked, reload: |_| {} } }
-        });
-        dom.rebuild_in_place();
-        let html = dioxus_ssr::render(&dom);
+        let html = render_editor("bob");
         assert!(html.contains(SESSION_CHANGED));
         assert!(!html.contains("message:7"));
         assert!(!html.contains("textarea"));
@@ -331,13 +338,7 @@ mod tests {
 
     #[test]
     fn conversation_editor_shows_active_rules_and_history_provenance() {
-        let mut dom = VirtualDom::new(|| {
-            use_context_provider(|| Signal::new(session("alice")));
-            let locked = use_signal(|| false);
-            rsx! { Editor { initial: snapshot(), conversation: "agent".to_string(), locked, reload: |_| {} } }
-        });
-        dom.rebuild_in_place();
-        let html = dioxus_ssr::render(&dom);
+        let html = render_editor("alice");
         assert!(html.contains("Active task Grant 1"));
         assert!(html.contains("Global Restriction 1"));
         assert!(html.contains("Source: message:7"));

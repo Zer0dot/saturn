@@ -28,7 +28,7 @@ pub fn ensure_ext4(path: &Path, size_gib: Option<u64>) -> Result<()> {
     let requested = requested_bytes(size_gib)?;
     if path.exists() {
         return match requested {
-            Some(bytes) => grow_to(path, bytes, &host_tools()),
+            Some(bytes) => resize(path, bytes, &host_tools(), None),
             None => Ok(()),
         };
     }
@@ -40,7 +40,7 @@ pub fn ensure_ext4(path: &Path, size_gib: Option<u64>) -> Result<()> {
     provision_image(
         path,
         requested.unwrap_or(DEFAULT_DATA_IMAGE_BYTES),
-        &host_tool("mkfs.ext4", "SATURN_MKFS_EXT4"),
+        &host_tool(&MKFS),
     )
 }
 
@@ -71,31 +71,82 @@ struct Tools {
 
 fn host_tools() -> Tools {
     Tools {
-        e2fsck: host_tool("e2fsck", "SATURN_E2FSCK"),
-        resize2fs: host_tool("resize2fs", "SATURN_RESIZE2FS"),
+        e2fsck: host_tool(&E2FSCK),
+        resize2fs: host_tool(&RESIZE2FS),
     }
 }
 
-/// Resolve an e2fsprogs binary from env / bundle / PATH for a live run.
-fn host_tool(bin: &str, env_key: &str) -> PathBuf {
-    resolve_tool(
+/// A helper binary's search order: `env_key` → `$APPDIR/<appdir>` → each
+/// `<launcher dir>/<beside_exe>` → `PATH` → each `system` dir → the bare name.
+pub(crate) struct Tool {
+    pub bin: &'static str,
+    pub env_key: &'static str,
+    pub appdir: Option<&'static str>,
+    pub beside_exe: &'static [&'static str],
+    pub system: &'static [&'static str],
+}
+
+/// e2fsprogs: AppImage `usr/sbin`, extracted-tarball `../sbin`, and the system
+/// sbin dirs that are often off user PATHs.
+const fn e2fs(bin: &'static str, env_key: &'static str) -> Tool {
+    Tool {
         bin,
         env_key,
+        appdir: Some("usr/sbin"),
+        beside_exe: &["../sbin"],
+        system: &["/usr/sbin", "/sbin"],
+    }
+}
+
+const MKFS: Tool = e2fs("mkfs.ext4", "SATURN_MKFS_EXT4");
+const E2FSCK: Tool = e2fs("e2fsck", "SATURN_E2FSCK");
+const RESIZE2FS: Tool = e2fs("resize2fs", "SATURN_RESIZE2FS");
+
+/// Resolve `tool` from the live env and the running launcher's directory.
+pub(crate) fn host_tool(tool: &Tool) -> PathBuf {
+    let exe = std::env::current_exe().ok();
+    locate(
+        tool,
         |k| std::env::var(k).ok(),
-        std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(Path::to_path_buf))
-            .as_deref(),
+        exe.as_deref().and_then(Path::parent),
         |p| p.is_file(),
     )
 }
 
-/// Grow image + filesystem to exactly `bytes`. Never shrinks and never deletes
-/// on failure: unlike first-run provisioning, the image holds user data.
-fn grow_to(path: &Path, bytes: u64, tools: &Tools) -> Result<()> {
-    resize(path, bytes, tools, None)
+/// An explicit override is returned verbatim, even when missing, so a broken
+/// one fails loudly; the bare name keeps a plain not-found failure.
+fn locate(
+    tool: &Tool,
+    get_env: impl Fn(&str) -> Option<String>,
+    exe_dir: Option<&Path>,
+    exists: impl Fn(&Path) -> bool,
+) -> PathBuf {
+    if let Some(explicit) = get_env(tool.env_key) {
+        return PathBuf::from(explicit);
+    }
+    let appdir = get_env("APPDIR").zip(tool.appdir);
+    let bundled = appdir.map(|(root, rel)| Path::new(&root).join(rel));
+    let beside = exe_dir
+        .into_iter()
+        .flat_map(|dir| tool.beside_exe.iter().map(move |rel| dir.join(rel)));
+    let path = get_env("PATH").unwrap_or_default();
+    let on_path = path
+        .split(':')
+        .filter(|entry| !entry.is_empty())
+        .map(PathBuf::from);
+    let system = tool.system.iter().map(PathBuf::from);
+    bundled
+        .into_iter()
+        .chain(beside)
+        .chain(on_path)
+        .chain(system)
+        .map(|dir| dir.join(tool.bin))
+        .find(|candidate| exists(candidate))
+        .unwrap_or_else(|| PathBuf::from(tool.bin))
 }
 
+/// Grow image + filesystem to exactly `bytes`. Never shrinks and never deletes
+/// on failure: unlike first-run provisioning, the image holds user data.
 fn resize(path: &Path, bytes: u64, tools: &Tools, guard: Option<&File>) -> Result<()> {
     let metadata = || match guard {
         Some(file) => file.metadata(),
@@ -141,8 +192,6 @@ fn set_image_len(path: &Path, bytes: u64) -> Result<()> {
         .with_context(|| format!("sizing {}", path.display()))
 }
 
-/// `e2fsck -f -p`: forced non-interactive check. Preen exits 0 (clean), 1
-/// (fixed), 2 (fixed, reboot advised — moot offline); higher left real damage.
 fn disk_tool(bin: &Path, guard: Option<&File>) -> Command {
     use std::os::{fd::AsRawFd, unix::process::CommandExt};
 
@@ -162,18 +211,13 @@ fn disk_tool(bin: &Path, guard: Option<&File>) -> Command {
     command
 }
 
+/// `e2fsck -f -p`: forced non-interactive check. Preen exits 0 (clean), 1
+/// (fixed), 2 (fixed, reboot advised — moot offline); higher left real damage.
 fn run_fsck(e2fsck: &Path, image: &Path, guard: Option<&File>) -> Result<()> {
-    let status = disk_tool(e2fsck, guard)
-        .args(["-f", "-p"])
-        .arg(image)
-        .status()
-        .with_context(|| {
-            format!(
-                "running {} — install e2fsprogs, or point SATURN_E2FSCK at a \
-                 working e2fsck",
-                e2fsck.display()
-            )
-        })?;
+    let status = run_e2fs(
+        disk_tool(e2fsck, guard).args(["-f", "-p"]).arg(image),
+        &E2FSCK,
+    )?;
     match status.code() {
         Some(0..=2) => Ok(()),
         _ => bail!(
@@ -186,20 +230,23 @@ fn run_fsck(e2fsck: &Path, image: &Path, guard: Option<&File>) -> Result<()> {
 
 /// `resize2fs` with no size argument grows the fs to the extended file length.
 fn run_resize(resize2fs: &Path, image: &Path, guard: Option<&File>) -> Result<()> {
-    let status = disk_tool(resize2fs, guard)
-        .arg(image)
-        .status()
-        .with_context(|| {
-            format!(
-                "running {} — install e2fsprogs, or point SATURN_RESIZE2FS at a \
-             working resize2fs",
-                resize2fs.display()
-            )
-        })?;
+    let status = run_e2fs(disk_tool(resize2fs, guard).arg(image), &RESIZE2FS)?;
     if !status.success() {
         bail!("{} failed on {}", resize2fs.display(), image.display());
     }
     Ok(())
+}
+
+/// Run an e2fsprogs `command`, naming `tool`'s override when it cannot start.
+fn run_e2fs(command: &mut Command, tool: &Tool) -> Result<std::process::ExitStatus> {
+    command.status().with_context(|| {
+        format!(
+            "running {} — install e2fsprogs, or point {} at a working {}",
+            Path::new(command.get_program()).display(),
+            tool.env_key,
+            tool.bin
+        )
+    })
 }
 
 /// Whole GiB where exact, raw bytes otherwise — for error messages.
@@ -218,136 +265,62 @@ fn fmt_size(bytes: u64) -> String {
 pub fn build_bootenv_image(src_dir: &Path, image: &Path) -> Result<()> {
     // Never reuse a prior boot's image: its secrets may be stale.
     let _ = std::fs::remove_file(image);
-    provision_bootenv(src_dir, image, &host_tool("mkfs.ext4", "SATURN_MKFS_EXT4"))
+    provision_bootenv(src_dir, image, &host_tool(&MKFS))
 }
 
-/// Build the image, removing it on ANY failure.
 fn provision_bootenv(src_dir: &Path, image: &Path, mkfs: &Path) -> Result<()> {
-    populate_bootenv_image(src_dir, image, mkfs).inspect_err(|_| {
-        let _ = std::fs::remove_file(image);
+    make_image(image, BOOTENV_IMAGE_BYTES, || {
+        // -d populates the filesystem from src_dir at format time.
+        let status = Command::new(mkfs)
+            .args(["-F", "-q", "-d"])
+            .arg(src_dir)
+            .arg(image)
+            .status()
+            .with_context(|| format!("running {}", mkfs.display()))?;
+        anyhow::ensure!(
+            status.success(),
+            "{} failed building bootenv image",
+            mkfs.display()
+        );
+        Ok(())
     })
 }
 
-fn populate_bootenv_image(src_dir: &Path, image: &Path, mkfs: &Path) -> Result<()> {
-    let f = crate::fsutil::create_private_file(image)
-        .with_context(|| format!("creating {}", image.display()))?;
-    f.set_len(BOOTENV_IMAGE_BYTES)
-        .with_context(|| format!("sizing {}", image.display()))?;
-    drop(f);
-    // -d populates the filesystem from src_dir at format time.
-    let status = Command::new(mkfs)
-        .args(["-F", "-q", "-d"])
-        .arg(src_dir)
-        .arg(image)
-        .status()
-        .with_context(|| format!("running {}", mkfs.display()))?;
-    if !status.success() {
-        bail!("{} failed building bootenv image", mkfs.display());
-    }
-    Ok(())
-}
-
-/// Create + format a fresh image, removing it on ANY failure once it exists: a
-/// leftover unformatted or half-formatted file satisfies the exists()
+/// A leftover unformatted or half-formatted file satisfies the exists()
 /// short-circuit in `ensure_ext4` on the next run and would boot as a corrupt
 /// /data instead of re-formatting.
 fn provision_image(path: &Path, bytes: u64, mkfs: &Path) -> Result<()> {
-    format_new_image(path, bytes, mkfs).inspect_err(|_| {
-        let _ = std::fs::remove_file(path);
+    make_image(path, bytes, || {
+        let status = run_e2fs(Command::new(mkfs).args(["-F", "-q"]).arg(path), &MKFS)?;
+        anyhow::ensure!(
+            status.success(),
+            "{} failed on {}",
+            mkfs.display(),
+            path.display()
+        );
+        Ok(())
     })
 }
 
-fn format_new_image(path: &Path, bytes: u64, mkfs: &Path) -> Result<()> {
-    // 0600 at creation, not chmod-after: the image is the guest's whole /data.
-    let f = crate::fsutil::create_private_file(path)
-        .with_context(|| format!("creating {}", path.display()))?;
-    f.set_len(bytes)
-        .with_context(|| format!("sizing {}", path.display()))?;
-    drop(f);
-
-    let status = Command::new(mkfs)
-        .args(["-F", "-q"])
-        .arg(path)
-        .status()
-        .with_context(|| {
-            format!(
-                "running {} — install e2fsprogs, or point SATURN_MKFS_EXT4 at a \
-                 working mkfs.ext4",
-                mkfs.display()
-            )
-        })?;
-    if !status.success() {
-        bail!("{} failed on {}", mkfs.display(), path.display());
-    }
-    Ok(())
-}
-
-/// Locate an e2fsprogs binary: `env_key` → `$APPDIR/usr/sbin` (AppImage) →
-/// `../sbin` beside the running binary (extracted tarball) → `PATH` →
-/// `/usr/sbin`, `/sbin` (often off user PATHs) → the bare name.
-fn resolve_tool(
-    bin: &str,
-    env_key: &str,
-    get_env: impl Fn(&str) -> Option<String>,
-    exe_dir: Option<&Path>,
-    exists: impl Fn(&Path) -> bool,
-) -> PathBuf {
-    if let Some(explicit) = get_env(env_key) {
-        return PathBuf::from(explicit);
-    }
-    if let Some(appdir) = get_env("APPDIR") {
-        let bundled = Path::new(&appdir).join("usr/sbin").join(bin);
-        if exists(&bundled) {
-            return bundled;
-        }
-    }
-    if let Some(dir) = exe_dir {
-        let sibling = dir.join("../sbin").join(bin);
-        if exists(&sibling) {
-            return sibling;
-        }
-    }
-    if let Some(found) = find_on_path(bin, &get_env, &exists) {
-        return found;
-    }
-    for sbin in ["/usr/sbin", "/sbin"] {
-        let candidate = Path::new(sbin).join(bin);
-        if exists(&candidate) {
-            return candidate;
-        }
-    }
-    PathBuf::from(bin)
-}
-
-/// The first `PATH` entry holding `bin`.
-pub(crate) fn find_on_path(
-    bin: &str,
-    get_env: impl Fn(&str) -> Option<String>,
-    exists: impl Fn(&Path) -> bool,
-) -> Option<PathBuf> {
-    get_env("PATH")
-        .unwrap_or_default()
-        .split(':')
-        .filter(|entry| !entry.is_empty())
-        .map(|entry| Path::new(entry).join(bin))
-        .find(|candidate| exists(candidate))
+/// Create a sparse `bytes`-long image and `format` it, removing the image on
+/// ANY failure. 0600 at creation, not chmod-after: it may carry secrets/data.
+fn make_image(image: &Path, bytes: u64, format: impl FnOnce() -> Result<()>) -> Result<()> {
+    let made = crate::fsutil::create_private_file(image)
+        .with_context(|| format!("creating {}", image.display()))
+        .and_then(|f| {
+            f.set_len(bytes)
+                .with_context(|| format!("sizing {}", image.display()))
+        })
+        .and_then(|()| format());
+    made.inspect_err(|_| {
+        let _ = std::fs::remove_file(image);
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn no_env(_: &str) -> Option<String> {
-        None
-    }
-
-    fn scratch() -> PathBuf {
-        let mut s = [0u8; 8];
-        getrandom::fill(&mut s).unwrap();
-        let dir = std::env::temp_dir().join(format!("saturn-disk-test-{}", hex::encode(s)));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
+    use crate::fsutil::scratch;
 
     /// Small apparent size for image tests — sparse, but keep temp dirs gentle.
     const TEST_BYTES: u64 = 16 * 1024 * 1024;
@@ -356,7 +329,6 @@ mod tests {
     /// real e2fsprogs install. Written by a child shell: writing from this
     /// process leaks the write fd into concurrently forked tests, whose
     /// fork-to-exec window makes our later exec fail ETXTBSY.
-    #[cfg(unix)]
     fn exit_stub(dir: &Path, code: u8) -> PathBuf {
         let path = dir.join(format!("exit{code}.sh"));
         let status = Command::new("sh")
@@ -372,7 +344,6 @@ mod tests {
         path
     }
 
-    #[cfg(unix)]
     #[test]
     fn image_is_created_owner_only() {
         use std::os::unix::fs::PermissionsExt;
@@ -401,46 +372,41 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     fn stub_tools(e2fsck: PathBuf, resize2fs: PathBuf) -> Tools {
         Tools { e2fsck, resize2fs }
     }
 
-    #[cfg(unix)]
     fn sized_image(dir: &Path, bytes: u64) -> PathBuf {
         let img = dir.join("data.img");
         provision_image(&img, bytes, Path::new("true")).unwrap();
         img
     }
 
-    #[cfg(unix)]
     #[test]
     fn grow_extends_the_image() {
         let dir = scratch();
         let img = sized_image(&dir, TEST_BYTES);
         let tools = stub_tools("true".into(), "true".into());
-        grow_to(&img, TEST_BYTES * 2, &tools).unwrap();
+        resize(&img, TEST_BYTES * 2, &tools, None).unwrap();
         assert_eq!(std::fs::metadata(&img).unwrap().len(), TEST_BYTES * 2);
     }
 
-    #[cfg(unix)]
     #[test]
     fn equal_size_is_a_noop() {
         // Broken tool paths prove neither e2fsck nor resize2fs is invoked.
         let dir = scratch();
         let img = sized_image(&dir, TEST_BYTES);
         let tools = stub_tools("/nonexistent/e2fsck".into(), "/nonexistent/r2fs".into());
-        grow_to(&img, TEST_BYTES, &tools).unwrap();
+        resize(&img, TEST_BYTES, &tools, None).unwrap();
         assert_eq!(std::fs::metadata(&img).unwrap().len(), TEST_BYTES);
     }
 
-    #[cfg(unix)]
     #[test]
     fn shrink_is_refused_and_names_the_current_size() {
         let dir = scratch();
         let img = sized_image(&dir, 2 * GIB);
         let tools = stub_tools("true".into(), "true".into());
-        let err = grow_to(&img, GIB, &tools).unwrap_err().to_string();
+        let err = resize(&img, GIB, &tools, None).unwrap_err().to_string();
         assert!(err.contains("shrinking is unsupported"), "{err}");
         assert!(err.contains("2 GiB"), "should name the current size: {err}");
         assert_eq!(
@@ -450,7 +416,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn fsck_corrected_exit_codes_still_grow() {
         // Preen exit 1/2 mean "fixed" — the resize must proceed.
@@ -458,19 +423,18 @@ mod tests {
         for code in [1u8, 2] {
             let img = sized_image(&dir, TEST_BYTES);
             let tools = stub_tools(exit_stub(&dir, code), "true".into());
-            grow_to(&img, TEST_BYTES * 2, &tools).unwrap();
+            resize(&img, TEST_BYTES * 2, &tools, None).unwrap();
             assert_eq!(std::fs::metadata(&img).unwrap().len(), TEST_BYTES * 2);
             std::fs::remove_file(&img).unwrap();
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn fsck_damage_aborts_without_touching_the_image() {
         let dir = scratch();
         let img = sized_image(&dir, TEST_BYTES);
         let tools = stub_tools(exit_stub(&dir, 4), "true".into());
-        let err = grow_to(&img, TEST_BYTES * 2, &tools)
+        let err = resize(&img, TEST_BYTES * 2, &tools, None)
             .unwrap_err()
             .to_string();
         assert!(err.contains("damaged"), "{err}");
@@ -481,7 +445,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn resize_failure_restores_the_old_length() {
         // File len must track fs size, or the next run's equal-size check would
@@ -489,12 +452,11 @@ mod tests {
         let dir = scratch();
         let img = sized_image(&dir, TEST_BYTES);
         let tools = stub_tools("true".into(), exit_stub(&dir, 1));
-        assert!(grow_to(&img, TEST_BYTES * 2, &tools).is_err());
+        assert!(resize(&img, TEST_BYTES * 2, &tools, None).is_err());
         assert_eq!(std::fs::metadata(&img).unwrap().len(), TEST_BYTES);
         assert!(img.exists(), "a failed grow must never delete user data");
     }
 
-    #[cfg(unix)]
     #[test]
     fn first_boot_honors_a_requested_size() {
         // ensure_ext4 resolves mkfs via env/PATH; `true` on PATH would not be
@@ -513,7 +475,6 @@ mod tests {
         assert!(!img.exists());
     }
 
-    #[cfg(unix)]
     #[test]
     fn bootenv_image_is_created_owner_only() {
         use std::os::unix::fs::PermissionsExt;
@@ -536,7 +497,6 @@ mod tests {
         assert!(!img.exists(), "a failed build must leave no image");
     }
 
-    #[cfg(unix)]
     #[test]
     fn build_bootenv_replaces_a_stale_looser_mode_image() {
         use std::os::unix::fs::PermissionsExt;
@@ -557,94 +517,164 @@ mod tests {
         );
     }
 
-    fn resolve_mkfs(
-        get_env: impl Fn(&str) -> Option<String>,
-        exe_dir: Option<&Path>,
-        exists: impl Fn(&Path) -> bool,
-    ) -> PathBuf {
-        resolve_tool("mkfs.ext4", "SATURN_MKFS_EXT4", get_env, exe_dir, exists)
-    }
-
     #[test]
-    fn env_override_wins_even_when_missing() {
-        // An explicit override is honored verbatim — if it's broken the run
-        // fails loudly rather than silently using a different binary.
-        let mkfs = resolve_mkfs(
-            |k| (k == "SATURN_MKFS_EXT4").then(|| "/opt/custom/mkfs".into()),
-            None,
-            |_| false,
+    fn locate_follows_each_tools_search_order() {
+        use crate::commands::{GVPROXY, PASST};
+        type Env = &'static [(&'static str, &'static str)];
+        type Case = (
+            &'static Tool,
+            Env,
+            Option<&'static str>,
+            &'static [&'static str],
+            &'static str,
         );
-        assert_eq!(mkfs, PathBuf::from("/opt/custom/mkfs"));
-    }
-
-    #[test]
-    fn per_tool_env_overrides_are_distinct() {
-        // SATURN_RESIZE2FS must never leak onto e2fsck (or vice versa).
-        let resize = resolve_tool(
-            "resize2fs",
-            "SATURN_RESIZE2FS",
-            |k| (k == "SATURN_RESIZE2FS").then(|| "/opt/custom/r2fs".into()),
-            None,
-            |_| false,
-        );
-        assert_eq!(resize, PathBuf::from("/opt/custom/r2fs"));
-        let fsck = resolve_tool(
-            "e2fsck",
-            "SATURN_E2FSCK",
-            |k| (k == "SATURN_RESIZE2FS").then(|| "/opt/custom/r2fs".into()),
-            None,
-            |_| false,
-        );
-        assert_eq!(fsck, PathBuf::from("e2fsck"));
-    }
-
-    #[test]
-    fn appdir_bundle_preferred_when_present() {
-        let mkfs = resolve_mkfs(
-            |k| (k == "APPDIR").then(|| "/tmp/mount".into()),
-            None,
-            |p| p == Path::new("/tmp/mount/usr/sbin/mkfs.ext4"),
-        );
-        assert_eq!(mkfs, PathBuf::from("/tmp/mount/usr/sbin/mkfs.ext4"));
-    }
-
-    #[test]
-    fn appdir_missing_falls_through_to_path() {
-        let mkfs = resolve_mkfs(
-            |k| match k {
-                "APPDIR" => Some("/tmp/mount".into()),
-                "PATH" => Some("/usr/bin:/bin".into()),
-                _ => None,
-            },
-            None,
-            |p| p == Path::new("/usr/bin/mkfs.ext4"),
-        );
-        assert_eq!(mkfs, PathBuf::from("/usr/bin/mkfs.ext4"));
-    }
-
-    #[test]
-    fn exe_relative_sbin_serves_extracted_tarball() {
-        let mkfs = resolve_mkfs(no_env, Some(Path::new("/opt/saturn/usr/bin")), |p| {
-            p == Path::new("/opt/saturn/usr/bin/../sbin/mkfs.ext4")
-        });
-        assert_eq!(mkfs, PathBuf::from("/opt/saturn/usr/bin/../sbin/mkfs.ext4"));
-    }
-
-    #[test]
-    fn sbin_fallback_when_off_path() {
-        // Distros commonly keep /usr/sbin off user PATHs; the fallback still
-        // finds the system binary there.
-        let mkfs = resolve_mkfs(
-            |k| (k == "PATH").then(|| "/usr/bin:/bin".into()),
-            None,
-            |p| p == Path::new("/usr/sbin/mkfs.ext4"),
-        );
-        assert_eq!(mkfs, PathBuf::from("/usr/sbin/mkfs.ext4"));
-    }
-
-    #[test]
-    fn bare_name_when_nothing_found() {
-        let mkfs = resolve_mkfs(no_env, None, |_| false);
-        assert_eq!(mkfs, PathBuf::from("mkfs.ext4"));
+        let cases: [Case; 21] = [
+            // An explicit override wins verbatim, even when missing.
+            (
+                &PASST,
+                &[("SATURN_PASST", "/opt/passt")],
+                None,
+                &[],
+                "/opt/passt",
+            ),
+            (
+                &PASST,
+                &[("APPDIR", "/mnt")],
+                None,
+                &["/mnt/usr/bin/passt"],
+                "/mnt/usr/bin/passt",
+            ),
+            (
+                &PASST,
+                &[("PATH", "/usr/bin:/bin")],
+                None,
+                &["/usr/bin/passt"],
+                "/usr/bin/passt",
+            ),
+            // An extracted tarball ships passt beside the launcher.
+            (
+                &PASST,
+                &[],
+                Some("/opt/x/bin"),
+                &["/opt/x/bin/passt"],
+                "/opt/x/bin/passt",
+            ),
+            // passt has no system-dir fallback.
+            (&PASST, &[], None, &["/usr/sbin/passt"], "passt"),
+            (&PASST, &[], None, &[], "passt"),
+            (
+                &GVPROXY,
+                &[("SATURN_GVPROXY", "/opt/gvproxy")],
+                None,
+                &[],
+                "/opt/gvproxy",
+            ),
+            // The tarball / brew keg `../libexec` beats a sibling copy.
+            (
+                &GVPROXY,
+                &[],
+                Some("/opt/saturn/bin"),
+                &[
+                    "/opt/saturn/bin/../libexec/gvproxy",
+                    "/opt/saturn/bin/gvproxy",
+                ],
+                "/opt/saturn/bin/../libexec/gvproxy",
+            ),
+            (
+                &GVPROXY,
+                &[("PATH", "/usr/local/bin:/bin")],
+                None,
+                &["/usr/local/bin/gvproxy"],
+                "/usr/local/bin/gvproxy",
+            ),
+            (
+                &GVPROXY,
+                &[],
+                Some("/opt/x/bin"),
+                &["/opt/x/bin/gvproxy"],
+                "/opt/x/bin/gvproxy",
+            ),
+            // gvproxy is never bundled in an AppImage.
+            (
+                &GVPROXY,
+                &[("APPDIR", "/mnt")],
+                None,
+                &["/mnt/usr/bin/gvproxy"],
+                "gvproxy",
+            ),
+            (&GVPROXY, &[], None, &[], "gvproxy"),
+            (
+                &MKFS,
+                &[("SATURN_MKFS_EXT4", "/opt/custom/mkfs")],
+                None,
+                &[],
+                "/opt/custom/mkfs",
+            ),
+            // Per-tool overrides never leak onto a sibling e2fsprogs binary.
+            (
+                &RESIZE2FS,
+                &[("SATURN_RESIZE2FS", "/opt/custom/r2fs")],
+                None,
+                &[],
+                "/opt/custom/r2fs",
+            ),
+            (
+                &E2FSCK,
+                &[("SATURN_RESIZE2FS", "/opt/custom/r2fs")],
+                None,
+                &[],
+                "e2fsck",
+            ),
+            (
+                &MKFS,
+                &[("APPDIR", "/tmp/mount")],
+                None,
+                &["/tmp/mount/usr/sbin/mkfs.ext4"],
+                "/tmp/mount/usr/sbin/mkfs.ext4",
+            ),
+            (
+                &MKFS,
+                &[("APPDIR", "/tmp/mount"), ("PATH", "/usr/bin:/bin")],
+                None,
+                &["/usr/bin/mkfs.ext4"],
+                "/usr/bin/mkfs.ext4",
+            ),
+            (
+                &MKFS,
+                &[],
+                Some("/opt/saturn/usr/bin"),
+                &["/opt/saturn/usr/bin/../sbin/mkfs.ext4"],
+                "/opt/saturn/usr/bin/../sbin/mkfs.ext4",
+            ),
+            (
+                &MKFS,
+                &[("PATH", "/usr/bin")],
+                None,
+                &["/usr/bin/mkfs.ext4", "/usr/sbin/mkfs.ext4"],
+                "/usr/bin/mkfs.ext4",
+            ),
+            // Distros commonly keep /usr/sbin off user PATHs.
+            (
+                &MKFS,
+                &[("PATH", "/usr/bin:/bin")],
+                None,
+                &["/usr/sbin/mkfs.ext4"],
+                "/usr/sbin/mkfs.ext4",
+            ),
+            (&MKFS, &[], None, &[], "mkfs.ext4"),
+        ];
+        for (tool, env, exe_dir, present, expected) in cases {
+            let got = locate(
+                tool,
+                |k| {
+                    env.iter()
+                        .find(|(key, _)| *key == k)
+                        .map(|(_, v)| v.to_string())
+                },
+                exe_dir.map(Path::new),
+                |p| present.iter().any(|q| Path::new(q) == p),
+            );
+            assert_eq!(got, PathBuf::from(expected), "{} {env:?}", tool.bin);
+        }
     }
 }

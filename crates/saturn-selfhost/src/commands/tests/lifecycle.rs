@@ -108,7 +108,7 @@ fn image_version_extracts_tag_not_port() {
 
 #[test]
 fn recorded_version_beats_the_tag_proxy_in_status() {
-    let dir = tmp_scratch();
+    let dir = scratch();
     let mut cfg = test_cfg();
     cfg.image_dir = dir.join("rootfs");
     cfg.image = "ghcr.io/zer0dot/saturn-tenant:latest".into();
@@ -150,7 +150,7 @@ fn selfupdate_summary_covers_every_outcome_and_stays_nonfatal() {
 
 #[test]
 fn update_bails_while_the_vm_is_running() {
-    let dir = tmp_scratch();
+    let dir = scratch();
     let mut cfg = test_cfg();
     cfg.run_dir = dir.clone();
     // This test's own pid is provably alive; 0 start-time skips the
@@ -200,7 +200,7 @@ fn skew_line_gates_on_release_install() {
 
 #[test]
 fn full_version_report_carries_launcher_and_image_lines() {
-    let dir = tmp_scratch();
+    let dir = scratch();
     let mut cfg = test_cfg();
     cfg.image_dir = dir.join("rootfs");
     let report = full_version_report(&cfg);
@@ -222,7 +222,7 @@ fn version_skew_warns_only_when_launcher_is_older() {
 
 #[test]
 fn image_version_report_distinguishes_recorded_unrecorded_and_missing() {
-    let dir = tmp_scratch();
+    let dir = scratch();
     let mut cfg = test_cfg();
     cfg.image_dir = dir.join("rootfs");
     // Nothing pulled yet.
@@ -250,13 +250,12 @@ fn nuke_refuses_root_relative_or_home() {
     assert!(!is_dangerous_data_dir(Path::new("/home/u/.saturn"), Some(home)).unwrap());
 }
 
-#[cfg(unix)]
 #[test]
-fn desloppify_i_home_aliases_fail_before_shutdown_or_secret_removal() {
+fn nuke_home_aliases_fail_before_shutdown_or_secret_removal() {
     use std::cell::Cell;
     use std::os::unix::fs::symlink;
 
-    let temporary = tmp_scratch();
+    let temporary = scratch();
     let home = temporary.join("home");
     fs::create_dir_all(home.join("child")).unwrap();
     fs::write(home.join("keep"), b"persistent home bytes").unwrap();
@@ -298,10 +297,9 @@ fn desloppify_i_home_aliases_fail_before_shutdown_or_secret_removal() {
     fs::remove_dir_all(temporary).unwrap();
 }
 
-#[cfg(unix)]
 #[test]
-fn desloppify_i_root_aliases_are_checked_without_deleting_them() {
-    let temporary = tmp_scratch();
+fn nuke_root_aliases_are_checked_without_deleting_them() {
+    let temporary = scratch();
     let alias = temporary.join("root");
     std::os::unix::fs::symlink("/", &alias).unwrap();
     assert!(is_dangerous_data_dir(&alias.join("."), None).unwrap());
@@ -311,12 +309,11 @@ fn desloppify_i_root_aliases_are_checked_without_deleting_them() {
     fs::remove_dir(temporary).unwrap();
 }
 
-#[cfg(unix)]
 #[test]
-fn desloppify_i_final_symlink_is_removed_without_deleting_its_target() {
+fn nuke_final_symlink_is_removed_without_deleting_its_target() {
     use std::cell::Cell;
 
-    let temporary = tmp_scratch();
+    let temporary = scratch();
     let home = temporary.join("home");
     fs::create_dir(&home).unwrap();
     fs::write(home.join("keep"), b"persistent home bytes").unwrap();
@@ -360,10 +357,9 @@ fn desloppify_i_final_symlink_is_removed_without_deleting_its_target() {
     fs::remove_dir_all(temporary).unwrap();
 }
 
-#[cfg(unix)]
 #[test]
-fn desloppify_i_unresolvable_traversal_fails_before_shutdown() {
-    let temporary = tmp_scratch();
+fn nuke_unresolvable_traversal_fails_before_shutdown() {
+    let temporary = scratch();
     let alias = temporary.join("loop");
     std::os::unix::fs::symlink(&alias, &alias).unwrap();
     let mut cfg = test_cfg();
@@ -381,32 +377,21 @@ fn desloppify_i_unresolvable_traversal_fails_before_shutdown() {
 }
 
 #[test]
-fn boot_env_is_cleaned_only_after_health_resolves() {
+fn boot_env_is_cleaned_only_after_health_resolves_even_on_timeout() {
     use std::cell::RefCell;
-    // Records the order of "health" vs "cleanup"; the guest sources env.sh
-    // during boot, so cleanup must never precede the health probe.
-    let events: RefCell<Vec<&str>> = RefCell::new(Vec::new());
-    let healthy = await_health_then_cleanup(
-        Path::new("/run/boot"),
-        || {
-            events.borrow_mut().push("health");
-            true
-        },
-        |_| events.borrow_mut().push("cleanup"),
-    );
-    assert!(healthy);
-    assert_eq!(*events.borrow(), ["health", "cleanup"]);
-}
-
-#[test]
-fn boot_env_is_cleaned_even_when_health_times_out() {
-    use std::cell::Cell;
-    let cleaned = Cell::new(false);
-    let healthy =
-        await_health_then_cleanup(Path::new("/run/boot"), || false, |_| cleaned.set(true));
-    assert!(!healthy, "timeout path must report unhealthy");
-    assert!(
-        cleaned.get(),
-        "secrets must be dropped on the timeout path too"
-    );
+    // The guest sources env.sh during boot, so cleanup must never precede the
+    // health probe, and must still run when the probe times out.
+    for outcome in [true, false] {
+        let events: RefCell<Vec<&str>> = RefCell::new(Vec::new());
+        let healthy = await_health_then_cleanup(
+            Path::new("/run/boot"),
+            || {
+                events.borrow_mut().push("health");
+                outcome
+            },
+            |_| events.borrow_mut().push("cleanup"),
+        );
+        assert_eq!(healthy, outcome);
+        assert_eq!(*events.borrow(), ["health", "cleanup"]);
+    }
 }

@@ -1,5 +1,7 @@
 use super::{
     bridge::Frames,
+    layout::storage,
+    listener::Listener,
     model::{Draft, Event as Input, Place, Proposal, Scene, SceneKey},
     preview::{Preview, Stamp, Still},
     window::random_id,
@@ -9,16 +11,18 @@ use dioxus::prelude::*;
 use gloo_net::http::Request;
 use gloo_timers::future::TimeoutFuture;
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
-use wasm_bindgen::{closure::Closure, JsCast};
+use wasm_bindgen::JsCast;
 use web_sys::{HtmlDialogElement, RequestCredentials};
 
 thread_local! {
     static UNSAVED: RefCell<HashMap<String,Draft>> = RefCell::default();
 }
 
-fn storage() -> Option<web_sys::Storage> {
-    web_sys::window()?.local_storage().ok()?
+enum Failure {
+    Offline,
+    Gone(&'static str),
 }
+
 fn load(owner: &SceneKey) -> Option<Draft> {
     let key = owner.storage();
     if let Some(draft) = UNSAVED.with(|cache| cache.borrow().get(&key).cloned()) {
@@ -43,10 +47,9 @@ fn save(owner: &SceneKey, draft: &Draft) -> bool {
     saved
 }
 
-async fn fetch(owner: &SceneKey, revision: i64) -> Result<Option<Scene>, &'static str> {
+async fn fetch(owner: &SceneKey, revision: i64) -> Result<Option<Scene>, Failure> {
     let mut url = owner.endpoint();
     if revision > 0 {
-        // Old runtimes ignore these names and return the full viewer-scoped scene.
         let viewer = js_sys::encode_uri_component(&owner.user_id);
         url.push_str(&format!("?known_revision={revision}&viewer={viewer}"));
     }
@@ -54,17 +57,21 @@ async fn fetch(owner: &SceneKey, revision: i64) -> Result<Option<Scene>, &'stati
         .credentials(RequestCredentials::Include)
         .send()
         .await
-        .map_err(|_| "Connection lost")?;
+        .map_err(|_| Failure::Offline)?;
+    let gone = Failure::Gone("Scene no longer available");
     match resp.status() {
         204 => Ok(None),
         200 => {
-            let scene: Scene = resp.json().await.map_err(|_| "Unable to load scene")?;
+            let scene: Scene = resp
+                .json()
+                .await
+                .map_err(|_| Failure::Gone("Unable to load scene"))?;
             if scene.key != *owner || scene.revision < 1 {
-                return Err("Scene no longer available");
+                return Err(gone);
             }
             Ok(Some(scene))
         }
-        _ => Err("Scene no longer available"),
+        _ => Err(gone),
     }
 }
 
@@ -98,20 +105,19 @@ fn use_visibility(initial: bool) -> (bool, Callback<bool>) {
 fn use_document_visible() -> bool {
     let document = web_sys::window().unwrap().document().unwrap();
     let (visible, on_visibility) = use_visibility(!document.hidden());
-    let listener = use_hook(|| {
+    use_hook(|| {
         let doc = document.clone();
-        let cb = Closure::<dyn FnMut()>::new(move || on_visibility.call(!doc.hidden()));
-        let _ = document
-            .add_event_listener_with_callback("visibilitychange", cb.as_ref().unchecked_ref());
-        Rc::new(cb)
-    });
-    use_drop(move || {
-        let _ = document.remove_event_listener_with_callback(
-            "visibilitychange",
-            listener.as_ref().as_ref().unchecked_ref(),
-        );
+        let changed = move |_: web_sys::Event| on_visibility.call(!doc.hidden());
+        Rc::new(Listener::new(&document, "visibilitychange", false, changed))
     });
     visible
+}
+
+fn drop_still(mut still: Signal<Option<Rc<Preview>>>, deck: Option<Deck>, owner: &SceneKey) {
+    still.set(None);
+    if let Some(mut deck) = deck {
+        deck.previews.write().forget(owner);
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -187,25 +193,10 @@ pub(super) fn Player(
                     .map(|s| s.revision)
                     .or_else(|| still.peek().as_ref().map(|p| p.stamp.revision))
                     .unwrap_or_default();
-                // Older servers send a full 200 on each poll. After viewer validation,
-                // treat identical programs like 204 so open reviews and errors survive.
-                let response = fetch(&key, previous).await.map(|body| {
-                    body.filter(|update| {
-                        let loaded = scene.peek();
-                        let cached = still.peek();
-                        loaded
-                            .as_ref()
-                            .or_else(|| cached.as_ref().map(|p| &p.program))
-                            != Some(update)
-                    })
-                });
-                match response {
+                match fetch(&key, previous).await {
                     Ok(Some(update)) => {
                         if still.peek().is_some() {
-                            still.set(None);
-                            if let Some(mut deck) = deck {
-                                deck.previews.write().forget(&key);
-                            }
+                            drop_still(still, deck, &key);
                         }
                         approved.set(consent.peek().refresh(&update));
                         scene.set(Some(update));
@@ -225,17 +216,18 @@ pub(super) fn Player(
                             issue.set(None);
                         }
                     }
-                    Err(msg) => {
-                        still.set(None);
-                        if let Some(mut deck) = deck {
-                            deck.previews.write().forget(&key);
-                        }
-                        if msg != "Connection lost" {
-                            consent.peek().revoke();
-                            approved.set(None);
-                            scene.set(None);
-                            review.set(None);
-                        }
+                    Err(failure) => {
+                        drop_still(still, deck, &key);
+                        let msg = match failure {
+                            Failure::Offline => "Connection lost",
+                            Failure::Gone(msg) => {
+                                consent.peek().revoke();
+                                approved.set(None);
+                                scene.set(None);
+                                review.set(None);
+                                msg
+                            }
+                        };
                         issue.set(Some(msg.into()));
                     }
                 }
@@ -292,10 +284,7 @@ pub(super) fn Player(
                 }
             }
             Input::Error { message } => {
-                if let Some(mut deck) = deck {
-                    deck.previews.write().forget(&key);
-                }
-                still.set(None);
+                drop_still(still, deck, &key);
                 error.set(Some(message));
             }
             Input::State { state } => {
@@ -374,9 +363,8 @@ pub(super) fn Player(
                 title: current.as_ref().map_or_else(|| "Scene".into(), |s| s.title.clone()),
                 online: access == Access::Online,
                 on_disable: move |_| {
-                    if let Some(mut deck)=deck { deck.previews.write().forget(&disable_key); }
                     if !validated { retry+=1; }
-                    still.set(None);
+                    drop_still(still, deck, &disable_key);
                     consent.peek().revoke();
                     approved.set(None);
                     review.set(None);
@@ -628,10 +616,7 @@ fn Toolbar(
             if matches!(place, Place::Immersive | Place::Wings) {
                 WindowButton { label: "Exit full screen (Esc)", path: "M3 7h4V3M13 3v4h4M3 13h4v4M13 17v-4h4", onclick: move |_| on_action.call(Action::Return) }
             } else if place != Place::Detached {
-                button { r#type: "button", title: "Full screen", aria_label: "Full screen",
-                    onclick: move |_| on_action.call(Action::Move(Place::Immersive)),
-                    svg { view_box: "0 0 20 20", path { d: "M3 8V3H8M12 3H17V8M17 12V17H12M8 17H3V12" } }
-                }
+                WindowButton { label: "Full screen", path: "M3 8V3H8M12 3H17V8M17 12V17H12M8 17H3V12", onclick: move |_| on_action.call(Action::Move(Place::Immersive)) }
             }
             if place != Place::Detached {
                 button { r#type: "button", title: "Scene options", aria_label: "Scene options",

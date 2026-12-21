@@ -43,21 +43,15 @@
 .saturn-ui .loadout-editor-footer { flex-shrink: 0; padding: 16px 24px; border-top: 1px solid var(--ui-divider); flex-wrap: wrap; }
 .saturn-ui .loadout-close-guard { width: 100%; display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
 .saturn-ui .loadout-credentials { border-top: 1px solid var(--ui-divider); margin-top: 22px; padding-top: 18px; }
-.saturn-ui .loadout-credentials p, .saturn-ui .loadout-active-note { color: var(--ui-muted); }
+.saturn-ui .loadout-credentials p { color: var(--ui-muted); }
 .saturn-ui .loadout-validation { color: var(--ui-danger); font-size: 12px; }
 .saturn-ui .loadout-validation ul { padding-left: 18px; }
-.saturn-ui .loadout-fixture { display: flex; flex-direction: column; flex: 1; height: 100%; min-height: 0; padding: 24px; background: var(--ui-bg); }
-.saturn-ui .loadout-fixture > :not(.loadout-fixture-panel) { flex-shrink: 0; }
-.saturn-ui .loadout-fixture-controls { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; padding: 12px 0 20px; }
-.saturn-ui .loadout-fixture-controls label { color: var(--ui-muted); font-size: 12px; }
-.saturn-ui .loadout-fixture-panel { flex: 1; min-height: 0; width: 410px; max-width: 100%; border: 1px solid var(--ui-border); border-radius: var(--ui-radius-panel); overflow: hidden; }
 @media (max-width: 600px) {
     .saturn-ui .loadout-panel { padding: 16px; }
     .saturn-ui .loadout-dialog { width: calc(100vw - 24px); max-height: calc(100dvh - 24px); }
     .saturn-ui .loadout-editor-body, .saturn-ui .loadout-editor-footer { padding: 16px; }
     .saturn-ui .loadout-editor-footer .ui-actions { flex-wrap: wrap; }
     .saturn-ui .loadout-close-guard .ui-actions { margin-left: 0; }
-    .saturn-ui .loadout-fixture { padding: 12px; }
 }
 
 .saturn-ui .loadout-panel.loadout-embedded { height: auto; overflow: visible; padding: 0; scrollbar-gutter: auto; }

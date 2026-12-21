@@ -10,6 +10,7 @@ pub struct SectionSession {
 #[derive(Clone, PartialEq)]
 pub struct SectionsInput {
     pub session: Option<SectionSession>,
+    /// Category shown in Settings; `None` while Settings is closed.
     pub active: Option<Category>,
     pub is_current: Callback<SectionSession, bool>,
 }
@@ -56,20 +57,6 @@ pub struct SectionsOutput {
     pub on_guard: Callback<SectionGuardCommand, bool>,
 }
 
-impl Default for SectionsOutput {
-    fn default() -> Self {
-        Self {
-            models: rsx! {},
-            models_actions: rsx! {},
-            connections: rsx! {},
-            overlays: rsx! {},
-            targets: Vec::new(),
-            read_targets: Callback::new(|_| Vec::new()),
-            on_guard: Callback::new(|_| false),
-        }
-    }
-}
-
 #[derive(Clone, Default)]
 pub struct SectionCoordinator {
     pub readers: Vec<Callback<(), Vec<SectionTarget>>>,
@@ -91,54 +78,50 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pending_untouched_target_cannot_close_or_discard() {
-        let target = SectionTarget {
-            pending: true,
-            ..Default::default()
-        };
-        assert!(target.blocks_close());
-        assert!(!target.can_discard());
+    fn close_and_discard_depend_only_on_the_target_itself() {
+        let base = SectionTarget::default;
+        let error = Some("failed".to_string());
+        for (case, target, blocks, discardable) in [
+            (
+                "pending untouched",
+                SectionTarget {
+                    pending: true,
+                    ..base()
+                },
+                true,
+                false,
+            ),
+            (
+                "failed unknown outcome",
+                SectionTarget {
+                    needs_guard: true,
+                    error: error.clone(),
+                    ..base()
+                },
+                true,
+                true,
+            ),
+            (
+                "load error alone",
+                SectionTarget { error, ..base() },
+                false,
+                true,
+            ),
+            (
+                "dirty",
+                SectionTarget {
+                    dirty: true,
+                    ..base()
+                },
+                true,
+                true,
+            ),
+        ] {
+            assert_eq!(target.blocks_close(), blocks, "{case}");
+            assert_eq!(target.can_discard(), discardable, "{case}");
+        }
     }
 
-    #[test]
-    fn failed_unknown_outcome_stays_guarded_without_dirty_input() {
-        let target = SectionTarget {
-            needs_guard: true,
-            error: Some("Canonical refresh failed".into()),
-            ..Default::default()
-        };
-        assert!(target.blocks_close());
-        assert!(target.can_discard());
-    }
-
-    #[test]
-    fn load_error_alone_does_not_invent_unapplied_changes() {
-        let target = SectionTarget {
-            error: Some("Could not load".into()),
-            ..Default::default()
-        };
-        assert!(!target.blocks_close());
-        assert!(target.can_discard());
-    }
-
-    #[test]
-    fn discardability_is_target_local_not_error_or_sibling_dependent() {
-        let targets = [
-            SectionTarget {
-                id: "provider:one".into(),
-                dirty: true,
-                ..Default::default()
-            },
-            SectionTarget {
-                id: "github:pat".into(),
-                pending: true,
-                ..Default::default()
-            },
-        ];
-        assert!(targets.iter().all(SectionTarget::blocks_close));
-        assert!(targets[0].can_discard());
-        assert!(!targets[1].can_discard());
-    }
     #[test]
     fn coordinator_rechecks_live_pending_and_requires_discard_acknowledgement() {
         fn root() -> Element {

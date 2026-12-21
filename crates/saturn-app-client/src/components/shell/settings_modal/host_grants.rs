@@ -25,12 +25,11 @@ pub fn HostGrantsSection() -> Element {
         api::fetch_host_grants().await
     });
 
-    let rows: Vec<HostGrantEntry> = match &*grants.read_unchecked() {
-        Some(Ok(v)) => v.clone(),
-        _ => Vec::new(),
+    let (loading, failed, rows) = match &*grants.read_unchecked() {
+        None => (true, false, Vec::new()),
+        Some(Err(_)) => (false, true, Vec::new()),
+        Some(Ok(v)) => (false, false, v.clone()),
     };
-    let loading = grants.read_unchecked().is_none();
-    let failed = matches!(&*grants.read_unchecked(), Some(Err(_)));
 
     // Group by host so the reader sees one entry per network resource, with
     // every agent that can reach it underneath.
@@ -131,7 +130,6 @@ fn HostGroup(
             for (agent_id, agent_title, granted_at) in agents {
                 GrantRow {
                     key: "{agent_id}",
-                    agent_id: agent_id.clone(),
                     agent_title: agent_title.clone(),
                     granted_at,
                     busy: busy
@@ -145,14 +143,7 @@ fn HostGroup(
 }
 
 #[component]
-fn GrantRow(
-    agent_id: String,
-    agent_title: String,
-    granted_at: i64,
-    busy: bool,
-    on_revoke: EventHandler,
-) -> Element {
-    let _ = agent_id;
+fn GrantRow(agent_title: String, granted_at: i64, busy: bool, on_revoke: EventHandler) -> Element {
     rsx! {
         div {
             class: "flex items-center justify-between gap-2 pl-3",

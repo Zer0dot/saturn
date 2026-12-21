@@ -41,11 +41,11 @@ pub(in super::super) fn entries_with_stream(
     rows: &[crate::models::HistoryEntry],
     asks: Vec<Timed<TranscriptEntry>>,
     agent: &str,
-    name: &str,
+    _name: &str,
     me: &str,
     stream: Option<&str>,
 ) -> Vec<TranscriptEntry> {
-    entries_with_stream_replacement(rows, asks, agent, name, me, (stream, None))
+    entries_with_stream_replacement(rows, asks, agent, me, (stream, None))
 }
 
 #[cfg(test)]
@@ -53,13 +53,12 @@ fn entries_with_stream_replacement(
     rows: &[crate::models::HistoryEntry],
     asks: Vec<Timed<TranscriptEntry>>,
     agent: &str,
-    name: &str,
     me: &str,
     preview: (Option<&str>, Option<i64>),
 ) -> Vec<TranscriptEntry> {
     let (stream, replacement) = preview;
     let stream = stream.filter(|text| !text.is_empty());
-    let canonical = project_history(rows, agent, name, me);
+    let canonical = project_history(rows, agent, me);
     let mut entries = entries_from_canonical(&canonical, asks, (stream.is_some(), replacement));
     if let Some(text) = stream {
         entries.push(stream_entry(agent, text.to_owned()));
@@ -70,14 +69,13 @@ fn entries_with_stream_replacement(
 pub(super) fn project_history(
     rows: &[crate::models::HistoryEntry],
     agent: &str,
-    name: &str,
     me: &str,
 ) -> Canonical {
     let names = projection::tool_names(rows);
     let rows_projected = rows
         .iter()
         .flat_map(|row| {
-            projection::history_entries_named(std::slice::from_ref(row), agent, name, me, &names)
+            projection::history_entries_named(std::slice::from_ref(row), agent, me, &names)
                 .into_iter()
                 .map(|entry| (row.created_at, row.seq, entry))
         })
@@ -133,19 +131,13 @@ pub(super) fn append_live_entries(
     if let Some(reasoning) = reasoning.filter(|text| !text.is_empty()) {
         // Live reasoning has the same chronology and grouping as its durable
         // activity, including when a stream exists but has not emitted text.
+        let id = format!("stream-reasoning-{agent}");
+        let event = projection::note(&id, "Thinking", "Reasoning", reasoning);
         append_transcript_entry(
             entries,
             TranscriptEntry::Activity(ActivityBlock {
-                id: format!("stream-reasoning-{agent}"),
-                events: vec![ActivityEvent {
-                    tool_call_id: None,
-                    id: format!("stream-reasoning-{agent}"),
-                    arrival_label: "Thinking".into(),
-                    detail: ActivityDetail::System {
-                        origin: "Reasoning".into(),
-                        detail: reasoning.to_owned(),
-                    },
-                }],
+                id,
+                events: vec![event],
             }),
         );
     }
@@ -215,7 +207,7 @@ fn coalesce_activities(entries: Vec<TranscriptEntry>) -> Vec<TranscriptEntry> {
 
 #[cfg(test)]
 mod timeline_projection_tests {
-    use super::super::{HistoryEpoch, View};
+    use super::super::{event_ids, HistoryEpoch, View};
     use super::*;
     use crate::models::{AskedQuestion, AskedQuestionStatus, Asker, HistoryEntry};
     use crate::production::conversation::asks::project_ask;
@@ -238,8 +230,17 @@ mod timeline_projection_tests {
         }
     }
 
-    fn question(status: AskedQuestionStatus) -> AskedQuestion {
-        AskedQuestion {
+    fn ask(answered: bool) -> Vec<Timed<TranscriptEntry>> {
+        let status = if answered {
+            AskedQuestionStatus::Resolved {
+                response: "answer".into(),
+                options: vec![],
+                at: 4_000.0,
+            }
+        } else {
+            AskedQuestionStatus::Pending
+        };
+        let question = AskedQuestion {
             skill_name: None,
             callback_id: "cb".into(),
             exchange_id: None,
@@ -249,20 +250,15 @@ mod timeline_projection_tests {
             options: vec![],
             asked_at: 2_000.0,
             status,
-        }
+        };
+        project_ask(question, "Person".into(), "Agent".into())
     }
     fn row(seq: i64, at: f64) -> HistoryEntry {
-        HistoryEntry {
-            integration_ids: Vec::new(),
-            origin: None,
-            msg_type: None,
-            message_id: None,
-            role: "user".into(),
-            content: serde_json::Value::String(format!("message-{seq}")),
-            from: Some("user:u:Person".into()),
-            seq: Some(seq),
-            created_at: at,
-        }
+        serde_json::from_value(
+            serde_json::json!({"role":"user", "content":format!("message-{seq}"),
+            "from":"user:u:Person", "seq":seq, "created_at":at}),
+        )
+        .unwrap()
     }
     fn id(entry: &TranscriptEntry) -> &str {
         match entry {
@@ -335,13 +331,14 @@ mod timeline_projection_tests {
 
     #[test]
     fn live_reasoning_never_crosses_a_message_or_an_unrelated_agent() {
-        let mut entries = entries_with_stream(&[row(1, 1.0)], vec![], "agent", "Agent", "u", None);
+        let mut entries = project(&[row(1, 1.0)], vec![], None);
         let first = entries[0].clone();
         append_live_entries(&mut entries, "agent", None, Some("New turn"), false);
         assert!(entries[0] == first);
-        assert!(
-            matches!(&entries[1], TranscriptEntry::Activity(block) if block.id == "stream-reasoning-agent")
-        );
+        assert!(matches!(&entries[1], TranscriptEntry::Activity(block)
+            if block.id == "stream-reasoning-agent"
+                && block.events[0].id == "stream-reasoning-agent"
+                && block.events[0].arrival_label == "Thinking"));
         let unchanged = entries.clone();
         append_live_entries(&mut entries, "other", Some(""), None, false);
         assert!(entries == unchanged);
@@ -355,46 +352,23 @@ mod timeline_projection_tests {
             ..row(seq, seq as f64)
         };
         let rows = [assistant(1), row(2, 2.0), assistant(3)];
-        let live = entries_with_stream_replacement(
-            &rows,
-            vec![],
-            "agent",
-            "Agent",
-            "u",
-            (Some("identical response"), Some(3)),
-        );
+        let live = replaced(&rows, (Some("identical response"), Some(3)));
         assert_eq!(
             live.iter().map(id).collect::<Vec<_>>(),
             ["history-1", "history-2", "agent-stream"]
         );
-        let settled =
-            entries_with_stream_replacement(&rows, vec![], "agent", "Agent", "u", (None, Some(3)));
+        let settled = replaced(&rows, (None, Some(3)));
         assert_eq!(
             settled.iter().map(id).collect::<Vec<_>>(),
             ["history-1", "history-2", "history-3"]
         );
-        assert_eq!(rows.len(), 3);
-        let empty = entries_with_stream_replacement(
-            &rows,
-            vec![],
-            "agent",
-            "Agent",
-            "u",
-            (Some(""), Some(3)),
-        );
+        let empty = replaced(&rows, (Some(""), Some(3)));
         assert_eq!(empty.len(), settled.len());
         let legacy = HistoryEntry {
             seq: None,
             ..assistant(1)
         };
-        let live = entries_with_stream_replacement(
-            &[legacy],
-            vec![],
-            "agent",
-            "Agent",
-            "u",
-            (Some("preview"), None),
-        );
+        let live = replaced(&[legacy], (Some("preview"), None));
         assert_eq!(
             live.len(),
             2,
@@ -404,13 +378,6 @@ mod timeline_projection_tests {
 
     #[test]
     fn paging_identity_is_snapshot_cursor_even_when_an_old_ask_stays_first() {
-        let asks = || {
-            project_ask(
-                question(AskedQuestionStatus::Pending),
-                "Person".into(),
-                "Agent".into(),
-            )
-        };
         let mut view = View {
             epoch: Some(HistoryEpoch {
                 session: 1,
@@ -423,8 +390,7 @@ mod timeline_projection_tests {
         for seq in [40, 30, 20] {
             view.snapshot.entries = vec![row(seq, seq as f64)];
             view.snapshot.offset += 10;
-            let entries =
-                entries_with_stream(&view.snapshot.entries, asks(), "agent", "Agent", "u", None);
+            let entries = project(&view.snapshot.entries, ask(false), None);
             assert_eq!(entries[0].id(), "ask-cb");
             let cursor = view.older_cursor().unwrap();
             assert_eq!(cursor.before_seq, Some(seq));
@@ -439,23 +405,8 @@ mod timeline_projection_tests {
     }
     #[test]
     fn actual_projectors_merge_history_ask_human_and_later_snapshot_answer() {
-        let asks = project_ask(
-            question(AskedQuestionStatus::Resolved {
-                response: "answer".into(),
-                options: vec![],
-                at: 4_000.0,
-            }),
-            "Person".into(),
-            "Agent".into(),
-        );
-        let entries = entries_with_stream(
-            &[row(1, 1.0), row(3, 3.0)],
-            asks,
-            "agent",
-            "Agent",
-            "u",
-            None,
-        );
+        let asks = ask(true);
+        let entries = project(&[row(1, 1.0), row(3, 3.0)], asks, None);
         assert_eq!(
             entries.iter().map(id).collect::<Vec<_>>(),
             ["history-1", "ask-cb", "history-3", "ask-cb-answer"]
@@ -480,34 +431,35 @@ mod timeline_projection_tests {
     }
     #[test]
     fn old_ask_does_not_append_after_current_history_or_stream() {
-        let asks = project_ask(
-            question(AskedQuestionStatus::Pending),
-            "Person".into(),
-            "Agent".into(),
-        );
-        let entries =
-            entries_with_stream(&[row(3, 3.0)], asks, "agent", "Agent", "u", Some("live"));
+        let asks = ask(false);
+        let entries = project(&[row(3, 3.0)], asks, Some("live"));
         assert_eq!(
             entries.iter().map(id).collect::<Vec<_>>(),
             ["ask-cb", "history-3", "agent-stream"]
         );
     }
     fn tool(seq: i64, at: f64, completed: bool) -> HistoryEntry {
-        HistoryEntry {
-            integration_ids: Vec::new(),
-            origin: None,
-            msg_type: None,
-            message_id: None,
-            role: if completed { "tool" } else { "assistant" }.into(),
-            content: if completed {
-                serde_json::json!({ "ToolResponse": { "fn_name": "read_file" } })
-            } else {
-                serde_json::json!({ "ToolCall": { "fn_name": "read_file" } })
-            },
-            from: None,
-            seq: Some(seq),
-            created_at: at,
-        }
+        let (role, part) = if completed {
+            ("tool", "ToolResponse")
+        } else {
+            ("assistant", "ToolCall")
+        };
+        serde_json::from_value(serde_json::json!({"role":role, "seq":seq, "created_at":at,
+            "content":{part: {"fn_name": "read_file"}}}))
+        .unwrap()
+    }
+    fn project(
+        rows: &[HistoryEntry],
+        asks: Vec<Timed<TranscriptEntry>>,
+        stream: Option<&str>,
+    ) -> Vec<TranscriptEntry> {
+        entries_with_stream(rows, asks, "agent", "Agent", "u", stream)
+    }
+    fn replaced(
+        rows: &[HistoryEntry],
+        preview: (Option<&str>, Option<i64>),
+    ) -> Vec<TranscriptEntry> {
+        entries_with_stream_replacement(rows, vec![], "agent", "u", preview)
     }
     fn activity(entry: &TranscriptEntry) -> &ActivityBlock {
         let TranscriptEntry::Activity(block) = entry else {
@@ -528,20 +480,10 @@ mod timeline_projection_tests {
     #[test]
     fn identified_tool_completion_updates_the_same_line_and_retains_both_details() {
         let call = identified_tool(1, "call-a", false, false);
-        let pending = entries_with_stream(
-            std::slice::from_ref(&call),
-            vec![],
-            "agent",
-            "Agent",
-            "u",
-            None,
-        );
-        let done = entries_with_stream(
+        let pending = project(std::slice::from_ref(&call), vec![], None);
+        let done = project(
             &[call, identified_tool(2, "call-a", true, false)],
             vec![],
-            "agent",
-            "Agent",
-            "u",
             None,
         );
         let before = activity(&pending[0]);
@@ -587,8 +529,7 @@ mod timeline_projection_tests {
                 ])).unwrap();
                 let canonical = serde_json::to_vec(&rows[0].content).unwrap();
                 for snapshot in [&rows[..1], &rows[..]] {
-                    let projected =
-                        entries_with_stream(snapshot, vec![], "agent", "Agent", "u", None);
+                    let projected = project(snapshot, vec![], None);
                     let block = activity(&projected[0]);
                     assert_eq!(block.events.len(), 1);
                     let event = &block.events[0];
@@ -630,7 +571,7 @@ mod timeline_projection_tests {
                 ]))
                 .unwrap();
                 let canonical = serde_json::to_vec(&rows[0].content).unwrap();
-                let projected = entries_with_stream(&rows, vec![], "agent", "Agent", "u", None);
+                let projected = project(&rows, vec![], None);
                 let ActivityDetail::Tool { detail, .. } = &activity(&projected[0]).events[0].detail
                 else {
                     panic!("tool activity")
@@ -652,16 +593,9 @@ mod timeline_projection_tests {
             identified_tool(3, "b", true, true),
             identified_tool(4, "a", true, false),
         ];
-        let projected = entries_with_stream(&rows, vec![], "agent", "Agent", "u", None);
+        let projected = project(&rows, vec![], None);
         let block = activity(&projected[0]);
-        assert_eq!(
-            block
-                .events
-                .iter()
-                .map(|e| e.id.as_str())
-                .collect::<Vec<_>>(),
-            ["history-1-tool-0", "history-2-tool-0"]
-        );
+        assert_eq!(event_ids(block), ["history-1-tool-0", "history-2-tool-0"]);
         assert_eq!(
             block
                 .events
@@ -681,7 +615,7 @@ mod timeline_projection_tests {
             identified_tool(4, "a", false, false),
             identified_tool(5, "a", true, false),
         ];
-        let projected = entries_with_stream(&rows, vec![], "agent", "Agent", "u", None);
+        let projected = project(&rows, vec![], None);
         let events = &activity(&projected[0]).events;
         assert_eq!(events.len(), 3);
         assert_eq!(
@@ -692,61 +626,31 @@ mod timeline_projection_tests {
 
     #[test]
     fn adjacent_tool_call_and_response_share_one_two_event_disclosure() {
-        let entries = entries_with_stream(
-            &[tool(1, 1.0, false), tool(2, 2.0, true)],
-            vec![],
-            "agent",
-            "Agent",
-            "u",
-            None,
-        );
+        let entries = project(&[tool(1, 1.0, false), tool(2, 2.0, true)], vec![], None);
         assert_eq!(entries.len(), 1);
         let block = activity(&entries[0]);
         assert_eq!(block.id, "activity-history-1-tool-0");
-        assert_eq!(
-            block
-                .events
-                .iter()
-                .map(|event| event.id.as_str())
-                .collect::<Vec<_>>(),
-            ["history-1-tool-0", "history-2-tool-0"]
-        );
+        assert_eq!(event_ids(block), ["history-1-tool-0", "history-2-tool-0"]);
         assert_eq!(activity_summary(&block.events), "Completed read_file…");
     }
     #[test]
     fn adjacent_tool_question_and_later_answer_share_one_chronological_block() {
-        let asks = project_ask(
-            question(AskedQuestionStatus::Resolved {
-                response: "answer".into(),
-                options: vec![],
-                at: 4_000.0,
-            }),
-            "Person".into(),
-            "Agent".into(),
-        );
-        let entries =
-            entries_with_stream(&[tool(1, 1.0, false)], asks, "agent", "Agent", "u", None);
+        let asks = ask(true);
+        let entries = project(&[tool(1, 1.0, false)], asks, None);
         assert_eq!(entries.len(), 1);
         let block = activity(&entries[0]);
         assert_eq!(block.id, "activity-history-1-tool-0");
         assert_eq!(
-            block
-                .events
-                .iter()
-                .map(|event| event.id.as_str())
-                .collect::<Vec<_>>(),
+            event_ids(block),
             ["history-1-tool-0", "ask-cb", "ask-cb-answer"]
         );
         assert_eq!(activity_summary(&block.events), "Agent answered Person…");
     }
     #[test]
     fn normal_content_breaks_adjacent_activity_groups() {
-        let entries = entries_with_stream(
+        let entries = project(
             &[tool(1, 1.0, false), row(2, 2.0), tool(3, 3.0, true)],
             vec![],
-            "agent",
-            "Agent",
-            "u",
             None,
         );
         assert_eq!(entries.len(), 3);
@@ -757,26 +661,10 @@ mod timeline_projection_tests {
     }
     #[test]
     fn arrival_promotion_retains_first_block_event_and_summary_prefix() {
-        let before =
-            entries_with_stream(&[tool(1, 1.0, false)], vec![], "agent", "Agent", "u", None);
+        let before = project(&[tool(1, 1.0, false)], vec![], None);
         let first = activity(&before[0]);
-        let asks = project_ask(
-            question(AskedQuestionStatus::Resolved {
-                response: "answer".into(),
-                options: vec![],
-                at: 4_000.0,
-            }),
-            "Person".into(),
-            "Agent".into(),
-        );
-        let after = entries_with_stream(
-            &[tool(1, 1.0, false), tool(3, 3.0, true)],
-            asks,
-            "agent",
-            "Agent",
-            "u",
-            None,
-        );
+        let asks = ask(true);
+        let after = project(&[tool(1, 1.0, false), tool(3, 3.0, true)], asks, None);
         assert_eq!(after.len(), 1);
         let promoted = activity(&after[0]);
         assert_eq!(first.id, promoted.id); // same keyed ActivityView / mounted outer summary
@@ -786,11 +674,7 @@ mod timeline_projection_tests {
             promoted.events[0].arrival_label
         );
         assert_eq!(
-            promoted
-                .events
-                .iter()
-                .map(|event| event.id.as_str())
-                .collect::<Vec<_>>(),
+            event_ids(promoted),
             [
                 "history-1-tool-0",
                 "ask-cb",

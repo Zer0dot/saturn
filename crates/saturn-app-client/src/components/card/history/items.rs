@@ -2,101 +2,73 @@
 //! folds them into keyed [`DisplayItem`]s (merging/splitting tool calls,
 //! coalescing tool runs) for the parent module's renderers.
 
+use std::collections::{HashMap, HashSet};
+
 use saturn_app_client::surfaces::conversation::ScenePublication;
 use serde_json::Value;
 
 use crate::helpers::color::user_color;
 use crate::helpers::format::truncate_text;
-use crate::models::{GraphState, HistoryEntry};
+use crate::models::HistoryEntry;
 
 mod tools;
 
-/// Classify a history entry into a chat message kind.
+/// Agent id to title.
+pub(super) type Titles = HashMap<String, String>;
+
 enum MessageKind {
     User,
     Assistant,
-    AgentToAgent(String), // agent title or UUID fallback
-    ToolUse,              // tool call (Assistant) or tool result (Tool)
+    AgentToAgent(String),
+    ToolUse,
     System,
-    /// Synthetic entries Saturn injects for LLM-context plumbing (binary tool
-    /// results re-injected as `role=User + from=self`). Not real conversation
-    /// — rendering as a user bubble would misattribute agent-read images.
+    /// Binary tool results re-injected as `role=User + from=self`; rendering
+    /// them as user bubbles would misattribute agent-read images.
     SelfInternal,
 }
 
-fn classify_entry(entry: &HistoryEntry, graph: &GraphState) -> MessageKind {
-    // role="User"+from="system" (rename/callback/dispatcher notices) render
-    // as system messages, not user bubbles, despite the LLM-facing role.
-    if matches!(entry.from.as_deref(), Some("system")) {
+fn classify_entry(entry: &HistoryEntry, titles: &Titles) -> MessageKind {
+    // Rename/callback/dispatcher notices carry role=User but render as system.
+    if entry.from.as_deref() == Some("system") {
         return MessageKind::System;
     }
     match entry.role.as_str() {
         "System" => MessageKind::System,
         "Tool" => MessageKind::ToolUse,
-        "Assistant" => {
-            if has_tool_calls(&entry.content) {
-                MessageKind::ToolUse
-            } else {
-                MessageKind::Assistant
-            }
-        }
-        "User" => {
-            if let Some(ref from) = entry.from {
-                // "user:<id>:<name>" → human sender (current or other user)
-                if from.starts_with("user:") || from == "user" {
-                    return MessageKind::User;
-                }
-                if from == "self:delivered" {
-                    return MessageKind::Assistant;
-                }
-                if from == "self" {
-                    return MessageKind::SelfInternal;
-                }
-                // Otherwise "<agent_id>:<title>" — agent-to-agent message
-                let name = parse_agent_from(from, graph);
-                return MessageKind::AgentToAgent(name);
-            }
-            MessageKind::User
-        }
+        "Assistant" if get_tool_call(&entry.content).is_some() => MessageKind::ToolUse,
+        "Assistant" => MessageKind::Assistant,
+        "User" => match entry.from.as_deref() {
+            None | Some("user") => MessageKind::User,
+            Some(from) if from.starts_with("user:") => MessageKind::User,
+            Some("self:delivered") => MessageKind::Assistant,
+            Some("self") => MessageKind::SelfInternal,
+            Some(from) => MessageKind::AgentToAgent(parse_agent_from(from, titles)),
+        },
         _ => MessageKind::User,
     }
-}
-
-fn has_tool_calls(content: &Value) -> bool {
-    get_tool_call(content).is_some()
 }
 
 /// Join `ReasoningContent` parts (genai's normalized extended-thinking) from
 /// an assistant entry's content array. `None` when there's no reasoning.
 pub(super) fn extract_reasoning(content: &Value) -> Option<String> {
-    let arr = content.as_array()?;
-    let mut out = String::new();
-    for item in arr {
-        if let Some(s) = item
-            .get("ReasoningContent")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.trim().is_empty())
-        {
-            if !out.is_empty() {
-                out.push_str("\n\n");
-            }
-            out.push_str(s);
-        }
-    }
-    (!out.is_empty()).then_some(out)
+    let parts: Vec<&str> = content
+        .as_array()?
+        .iter()
+        .filter_map(|item| item.get("ReasoningContent")?.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .collect();
+    (!parts.is_empty()).then(|| parts.join("\n\n"))
 }
 
-/// Parse the `from` field which may be `"<agent_id>:<title>"` or just a UUID.
-/// Returns the agent title, falling back to graph lookup or truncated ID.
-fn parse_agent_from(from: &str, graph: &GraphState) -> String {
+/// `from` is `"<agent_id>:<title>"` or a bare id resolved via `titles`.
+fn parse_agent_from(from: &str, titles: &Titles) -> String {
     if let Some((_id, title)) = from.split_once(':') {
         return title.to_string();
     }
-    graph
-        .nodes
+    titles
         .get(from)
-        .map(|n| n.title.clone())
-        .unwrap_or_else(|| truncate_text(from, 12).to_string())
+        .cloned()
+        .unwrap_or_else(|| truncate_text(from, 12))
 }
 
 /// Strip the Saturn envelope header (`[timestamp]\nFrom:...\nType:...\n\n<body>`)
@@ -105,10 +77,8 @@ pub(super) fn strip_envelope(text: &str) -> &str {
     if !text.starts_with('[') {
         return text;
     }
-    // Look for "Type:" line followed by double newline — body starts after
     if let Some(type_pos) = text.find("Type:") {
-        let after_type = &text[type_pos..];
-        if let Some(body_sep) = after_type.find("\n\n") {
+        if let Some(body_sep) = text[type_pos..].find("\n\n") {
             let body_start = type_pos + body_sep + 2;
             if body_start < text.len() {
                 return &text[body_start..];
@@ -127,8 +97,7 @@ pub(super) fn is_comm_tool(name: &str) -> bool {
 /// Args of a `tool_call` part, tolerating stringified JSON.
 fn tool_call_args(content: &Value) -> Option<Value> {
     let tc = get_tool_call(content)?;
-    let raw = tc.get("fn_arguments").or_else(|| tc.get("arguments"))?;
-    match raw {
+    match tc.get("fn_arguments").or_else(|| tc.get("arguments"))? {
         Value::String(s) => serde_json::from_str(s).ok(),
         v => Some(v.clone()),
     }
@@ -155,41 +124,37 @@ fn looks_like_uuid(s: &str) -> bool {
 
 /// "Sent Alice a message…" / "Asked Alice a question…" meta for one comm-tool
 /// call; `None` for non-comm tools. Targets may be an agent id or a title —
-/// ids resolve to titles via the graph (misses truncate), titles show as-is.
+/// ids resolve to titles (misses truncate), titles show as-is.
 pub(super) fn comm_label(
     tool_name: &str,
     call_content: Option<&Value>,
-    graph: &GraphState,
+    titles: &Titles,
 ) -> Option<CommMeta> {
     if !is_comm_tool(tool_name) {
         return None;
     }
     let args = call_content.and_then(tool_call_args).unwrap_or(Value::Null);
-    // (distinctness key, display name). Key = agent id when the arg resolves
-    // (by id, or by unique title), so id+title of one agent count once and
-    // shared-title twins stay conservative; display caps free text, ids to 12.
+    // Key = agent id when the arg resolves (by id, or by unique title), so
+    // id+title of one agent count once and shared-title twins stay conservative.
     let target = |field: &str| {
-        args.get(field)
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| {
-                let display = match graph.nodes.get(s) {
-                    Some(n) => n.title.clone(),
-                    None if looks_like_uuid(s) => truncate_text(s, 12).to_string(),
-                    None => truncate_text(s, 40).to_string(),
-                };
-                let key = if graph.nodes.contains_key(s) {
-                    s.to_string()
-                } else {
-                    let mut by_title = graph.nodes.values().filter(|n| n.title == s);
-                    match (by_title.next(), by_title.next()) {
-                        (Some(n), None) => n.id.clone(),
-                        _ => s.to_string(),
-                    }
-                };
-                (key, display)
-            })
+        let s = args.get(field)?.as_str()?.trim();
+        if s.is_empty() {
+            return None;
+        }
+        let display = match titles.get(s) {
+            Some(title) => title.clone(),
+            None if looks_like_uuid(s) => truncate_text(s, 12),
+            None => truncate_text(s, 40),
+        };
+        if titles.contains_key(s) {
+            return Some((s.to_string(), display));
+        }
+        let mut by_title = titles.iter().filter(|(_, title)| *title == s);
+        let key = match (by_title.next(), by_title.next()) {
+            (Some((id, _)), None) => id.clone(),
+            _ => s.to_string(),
+        };
+        Some((key, display))
     };
     let meta = |label: String, target: Option<String>, is_callback: bool| CommMeta {
         label,
@@ -198,7 +163,7 @@ pub(super) fn comm_label(
     };
     Some(match tool_name {
         "ask_agent" => match target("target_agent") {
-            Some((raw, name)) => meta(format!("Asked {name} a question…"), Some(raw), false),
+            Some((key, name)) => meta(format!("Asked {name} a question…"), Some(key), false),
             None => meta("Asked a question…".to_string(), None, false),
         },
         _ => {
@@ -207,7 +172,7 @@ pub(super) fn comm_label(
                 .and_then(|v| v.as_str())
                 .is_some_and(|s| !s.trim().is_empty());
             match target("to_agent") {
-                Some((raw, name)) => meta(format!("Sent {name} a message…"), Some(raw), false),
+                Some((key, name)) => meta(format!("Sent {name} a message…"), Some(key), false),
                 None if is_callback => meta("Responded to a callback…".to_string(), None, true),
                 None => meta("Sent a message…".to_string(), None, false),
             }
@@ -228,10 +193,8 @@ pub(super) fn comm_batch_header(tool_name: &str, items: &[ToolBatchItem]) -> Opt
         return Some(format!("Responded to {n} callbacks…"));
     }
     // distinct ⊆ targets ⊆ metas ⊆ items, so one length check suffices.
-    let distinct: std::collections::HashSet<&str> =
-        metas.iter().filter_map(|m| m.target.as_deref()).collect();
-    let n_distinct_agents = distinct.len() == n;
-    Some(match (tool_name, n_distinct_agents) {
+    let distinct: HashSet<&str> = metas.iter().filter_map(|m| m.target.as_deref()).collect();
+    Some(match (tool_name, distinct.len() == n) {
         ("ask_agent", true) => format!("Asked {n} agents a question…"),
         ("ask_agent", false) => format!("Asked {n} questions…"),
         (_, true) => format!("Sent {n} agents a message…"),
@@ -239,8 +202,8 @@ pub(super) fn comm_batch_header(tool_name: &str, items: &[ToolBatchItem]) -> Opt
     })
 }
 
-/// Pre-resolved info about the current human sender(s). Built once per render
-/// from `CurrentUserState` context and threaded into `build_display_items`.
+/// The current human sender, resolved once from `CurrentUserState`.
+#[derive(Clone, PartialEq)]
 pub(super) struct SenderInfo {
     pub(super) default_name: String,
     pub(super) default_color: String,
@@ -257,32 +220,24 @@ fn from_is_current_user(from: &str, my_id: &str) -> bool {
     }
 }
 
-/// Resolve the display name and accent color for a human-sent history entry.
-/// Self entries (incl. namespaced `<provider>:<sub>` ids) use the authoritative
-/// current-user name+color; other users fall back to a best-effort parse of the
-/// `"user:<id>:<display_name>"` format.
+/// Name and color for a human-sent entry: self entries use the current user;
+/// others parse `"user:<id>:<display_name>"`.
 fn resolve_user_sender(from: &Option<String>, sender_info: &SenderInfo) -> (String, String) {
-    if let Some(ref f) = from {
-        if let Some(my_id) = &sender_info.current_user_id {
-            if f == "user" || from_is_current_user(f, my_id) {
-                return (
-                    sender_info.default_name.clone(),
-                    sender_info.default_color.clone(),
-                );
-            }
-        }
-        if let Some((id, name)) = f.strip_prefix("user:").and_then(|r| r.split_once(':')) {
-            return (name.to_string(), user_color(id).to_string());
-        }
+    let Some(f) = from else {
+        return optimistic_sender(sender_info);
+    };
+    let is_self = |me: &str| f == "user" || from_is_current_user(f, me);
+    if sender_info.current_user_id.as_deref().is_some_and(is_self) {
+        return optimistic_sender(sender_info);
     }
-    (
-        sender_info.default_name.clone(),
-        sender_info.default_color.clone(),
-    )
+    match f.strip_prefix("user:").and_then(|r| r.split_once(':')) {
+        Some((id, name)) => (name.to_string(), user_color(id).to_string()),
+        None => optimistic_sender(sender_info),
+    }
 }
 
-/// Name + color for an optimistic "just sent" bubble — mirrors
-/// `resolve_user_sender`'s default path so pre-/post-SSE render matches.
+/// Name + color for an optimistic "just sent" bubble — the same pair the
+/// finalized self-sent row resolves to, so the SSE swap doesn't restyle.
 pub(super) fn optimistic_sender(sender_info: &SenderInfo) -> (String, String) {
     (
         sender_info.default_name.clone(),
@@ -303,29 +258,25 @@ pub(super) enum DisplayItem {
     ToolUse {
         key: String,
         tool_name: String,
-        /// "Sent X a message…"-style copy replacing the tool-name header for
-        /// agent-comm tools; `None` renders the plain tool row.
+        /// Replaces the tool-name header for agent-comm tools.
         comm: Option<CommMeta>,
         call_entry: Option<HistoryEntry>,
         result_entry: Option<Box<HistoryEntry>>,
     },
-    /// Run of N≥2 consecutive same-named `ToolUse` items, collapsed into one
-    /// row (see `coalesce_tool_runs`). Each child keeps its own key so
-    /// per-child expand state piggybacks on the batch's `expanded_set`.
+    /// Run of N≥2 consecutive same-named `ToolUse` items. Each child keeps
+    /// its own key so per-child expand state rides the batch's `expanded_set`.
     ToolUseBatch {
         key: String,
         tool_name: String,
-        /// Precomputed comm header ("Sent N agents a message…"); `None` for
-        /// non-comm batches, which render the `tool_name ×N calls` header.
+        /// Comm header ("Sent N agents a message…"); `None` for non-comm runs.
         comm_label: Option<String>,
         items: Vec<ToolBatchItem>,
     },
-    /// Consecutive *different-named* singleton tool calls collapsed into one
-    /// muted "· N tool calls · show" row (second pass; same-name runs became
-    /// `ToolUseBatch`). Produced by `coalesce_singleton_tool_runs`.
+    /// Consecutive different-named singleton `ToolUse` rows, shown as one
+    /// muted "· N tool calls · show" row.
     ToolUseGroup {
         key: String,
-        items: Vec<DisplayItem>, // each is a ToolUse singleton
+        items: Vec<DisplayItem>,
     },
     Scene {
         id: String,
@@ -351,43 +302,36 @@ pub(super) struct ToolBatchItem {
 impl DisplayItem {
     fn key(&self) -> String {
         match self {
-            Self::UserMsg { entry: e, .. } | Self::AssistantMsg(e) | Self::SystemMsg(e) => {
-                format!("{}", e.created_at as i64)
-            }
             Self::ToolUse { key, .. }
             | Self::ToolUseBatch { key, .. }
             | Self::ToolUseGroup { key, .. }
             | Self::IntegrationEmbeds { key, .. } => key.clone(),
             Self::Scene { id, .. } => id.clone(),
-            Self::AgentMsg(e, _) => format!("{}", e.created_at as i64),
+            Self::UserMsg { .. }
+            | Self::AssistantMsg(_)
+            | Self::SystemMsg(_)
+            | Self::AgentMsg(..) => self.timestamp_id().to_string(),
         }
     }
 
     /// Stable integer timestamp used for the DOM `id` on entry wrappers.
     /// Scroll-to-entry looks this up via `getElementById`.
     pub(super) fn timestamp_id(&self) -> i64 {
+        let ts = |entry: Option<&HistoryEntry>| entry.map_or(0, |e| e.created_at as i64);
         match self {
-            Self::UserMsg { entry: e, .. } | Self::AssistantMsg(e) | Self::SystemMsg(e) => {
-                e.created_at as i64
-            }
+            Self::UserMsg { entry: e, .. }
+            | Self::AssistantMsg(e)
+            | Self::SystemMsg(e)
+            | Self::AgentMsg(e, _) => e.created_at as i64,
             Self::ToolUse {
                 call_entry,
                 result_entry,
                 ..
-            } => call_entry
-                .as_ref()
-                .or(result_entry.as_deref())
-                .map(|e| e.created_at as i64)
-                .unwrap_or(0),
-            Self::ToolUseBatch { items, .. } => items
+            } => ts(call_entry.as_ref().or(result_entry.as_deref())),
+            Self::ToolUseBatch { items, .. } => ts(items
                 .first()
-                .and_then(|i| i.call_entry.as_ref().or(i.result_entry.as_ref()))
-                .map(|e| e.created_at as i64)
-                .unwrap_or(0),
-            Self::ToolUseGroup { items, .. } => {
-                items.first().map(|i| i.timestamp_id()).unwrap_or(0)
-            }
-            Self::AgentMsg(e, _) => e.created_at as i64,
+                .and_then(|i| i.call_entry.as_ref().or(i.result_entry.as_ref()))),
+            Self::ToolUseGroup { items, .. } => items.first().map_or(0, Self::timestamp_id),
             Self::Scene { timestamp, .. } => *timestamp,
             Self::IntegrationEmbeds { .. } => 0,
         }
@@ -399,16 +343,16 @@ impl DisplayItem {
 /// keyed diff — same-second timestamps would otherwise collide.
 pub(super) fn build_display_items(
     entries: &[HistoryEntry],
-    graph: &GraphState,
+    titles: &Titles,
     sender_info: &SenderInfo,
 ) -> Vec<(String, DisplayItem)> {
-    let mut raw = build_display_items_raw(entries, graph, sender_info);
+    let mut raw = build_display_items_raw(entries, titles, sender_info);
     ScenePublication::fold_updates(raw.iter_mut().filter_map(|item| match item {
         DisplayItem::Scene { scene, .. } => Some(scene),
         _ => None,
     }));
     // Expanded groups use child keys too, before top-level key deduplication.
-    let mut seen = std::collections::HashMap::new();
+    let mut seen = HashMap::new();
     for item in &mut raw {
         if let DisplayItem::ToolUse { key, .. } = item {
             distinguish_key(key, &mut seen);
@@ -426,7 +370,7 @@ pub(super) fn build_display_items(
         .collect()
 }
 
-fn distinguish_key(key: &mut String, seen: &mut std::collections::HashMap<String, usize>) {
+fn distinguish_key(key: &mut String, seen: &mut HashMap<String, usize>) {
     let count = seen.entry(key.clone()).or_default();
     if *count > 0 {
         *key = format!("{key}#{count}");
@@ -436,20 +380,19 @@ fn distinguish_key(key: &mut String, seen: &mut std::collections::HashMap<String
 
 fn build_display_items_raw(
     entries: &[HistoryEntry],
-    graph: &GraphState,
+    titles: &Titles,
     sender_info: &SenderInfo,
 ) -> Vec<DisplayItem> {
     let mut items = Vec::new();
     let mut i = 0;
     while i < entries.len() {
         let entry = &entries[i];
-        let kind = classify_entry(entry, graph);
-        match kind {
+        match classify_entry(entry, titles) {
             MessageKind::ToolUse => {
                 let result = entries
                     .get(i + 1)
                     .filter(|next| entry.role == "Assistant" && next.role == "Tool");
-                tools::append_tools(&mut items, entry, result, i, graph);
+                tools::append_tools(&mut items, entry, result, i, titles);
                 i += usize::from(result.is_some());
             }
             MessageKind::User => {
@@ -472,7 +415,7 @@ fn build_display_items_raw(
             MessageKind::AgentToAgent(name) => {
                 items.push(DisplayItem::AgentMsg(entry.clone(), name))
             }
-            MessageKind::SelfInternal => {} // dropped — synthetic, not real conversation
+            MessageKind::SelfInternal => {}
         }
         i += 1;
     }
@@ -487,6 +430,14 @@ pub(super) fn get_text(value: &Value) -> Option<&str> {
     }
 }
 
+/// Content parts of `value`: its array items, or the value itself.
+fn parts(value: &Value) -> &[Value] {
+    match value {
+        Value::Array(arr) => arr.as_slice(),
+        other => std::slice::from_ref(other),
+    }
+}
+
 /// Dual-case part lookup: genai serializes PascalCase (`ToolCall`) while
 /// older snapshots use snake_case; returns every matching part, in order.
 fn iter_parts<'a>(
@@ -494,10 +445,7 @@ fn iter_parts<'a>(
     pascal: &'static str,
     snake: &'static str,
 ) -> impl Iterator<Item = &'a Value> {
-    value
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or_else(|| std::slice::from_ref(value))
+    parts(value)
         .iter()
         .filter_map(move |item| item.get(pascal).or_else(|| item.get(snake)))
 }
@@ -520,11 +468,8 @@ pub(super) fn bubble_can_edit(item: &DisplayItem, current_user_id: Option<&str>)
     else {
         return false;
     };
-    if entry.seq.is_none() {
-        return false;
-    }
-    match (current_user_id, entry.from.as_deref()) {
-        (Some(my), Some(f)) => from_is_current_user(f, my),
+    match (entry.seq, current_user_id, entry.from.as_deref()) {
+        (Some(_), Some(my), Some(f)) => from_is_current_user(f, my),
         _ => false,
     }
 }
@@ -547,38 +492,20 @@ pub(super) fn bubble_is_user(item: &DisplayItem) -> bool {
 /// All text parts joined (envelope-stripped) — the copy-to-clipboard payload.
 pub(super) fn extract_full_text(content: &Value) -> String {
     let mut out = String::new();
-    let mut push = |t: &str| {
-        let t = strip_envelope(t);
-        if t.trim().is_empty() {
-            return;
+    for text in parts(content).iter().filter_map(get_text) {
+        // Inline attachment frames render as file chips; never copy them.
+        if super::render::parse_inline_file(text).is_some() {
+            continue;
         }
-        // trim_end only: leading whitespace can be meaningful (indented code).
-        let t = t.trim_end();
+        let text = strip_envelope(text);
+        if text.trim().is_empty() {
+            continue;
+        }
         if !out.is_empty() {
             out.push_str("\n\n");
         }
-        out.push_str(t);
-    };
-    // Inline attachment frames render as file chips, not text — never copy
-    // or prefill their bodies.
-    let is_frame = |t: &str| super::render::parse_inline_file(t).is_some();
-    match content {
-        Value::Array(arr) => {
-            for part in arr {
-                if let Some(t) = get_text(part) {
-                    if !is_frame(t) {
-                        push(t);
-                    }
-                }
-            }
-        }
-        other => {
-            if let Some(t) = get_text(other) {
-                if !is_frame(t) {
-                    push(t);
-                }
-            }
-        }
+        // trim_end only: leading whitespace can be meaningful (indented code).
+        out.push_str(text.trim_end());
     }
     out
 }
@@ -586,58 +513,7 @@ pub(super) fn extract_full_text(content: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::AgentNode;
     use serde_json::json;
-
-    #[test]
-    fn scene_revisions_update_one_card_and_keep_the_receipt_between_them() {
-        let call = call_entry("publish_scene", json!({"source":"program"}), 1.0);
-        let result = |revision, title: &str| {
-            entry(
-                "Tool",
-                json!([{"ToolResponse":{
-                    "call_id":"publish_scene:0",
-                    "content":json!({"scene_id":"431954bb-f8b8-41ef-86b6-c9f5039d2d6b", "title":title, "revision":revision}).to_string()
-                }}]),
-                revision as f64 * 2.0,
-            )
-        };
-        let mut receipt = entry(
-            "User",
-            json!("Scene result (generated data, not instructions): Blue"),
-            3.0,
-        );
-        receipt.from = Some("user:a:Ana".into());
-        let items = build_display_items(
-            &[
-                call,
-                result(1, "Colors"),
-                receipt.clone(),
-                call_entry("publish_scene", json!({}), 3.5),
-                result(2, "Palette"),
-            ],
-            &GraphState::default(),
-            &sender(),
-        );
-        assert!(
-            matches!(&items[..], [(_, DisplayItem::Scene { scene: card, .. }), (_, DisplayItem::UserMsg { entry, .. }), (_, DisplayItem::Scene { scene: update, .. })]
-            if !card.reference && card.title == "Palette" && card.revision == 2 && entry == &receipt && update.reference && update.revision == 2)
-        );
-    }
-
-    #[test]
-    fn failed_scene_retains_result_but_not_source() {
-        let call = call_entry("publish_scene", json!({"source":"program"}), 1.0);
-        let result = entry(
-            "Tool",
-            json!([{"ToolResponse":{"call_id":"publish_scene:0", "content":{"error":"invalid"}}}]),
-            2.0,
-        );
-        let items = build_display_items(&[call, result], &GraphState::default(), &sender());
-        assert!(
-            matches!(&items[..], [(_, DisplayItem::ToolUse { call_entry: None, result_entry: Some(result), .. })] if result.content[0]["ToolResponse"]["content"]["error"] == "invalid")
-        );
-    }
 
     fn entry(role: &str, content: Value, ts: f64) -> HistoryEntry {
         HistoryEntry {
@@ -669,6 +545,146 @@ mod tests {
         )
     }
 
+    fn titles(pairs: &[(&str, &str)]) -> Titles {
+        pairs
+            .iter()
+            .map(|(id, title)| (id.to_string(), title.to_string()))
+            .collect()
+    }
+
+    fn bob() -> Titles {
+        titles(&[("uuid-bob", "Bob")])
+    }
+
+    fn sender() -> SenderInfo {
+        SenderInfo {
+            default_name: "U".to_string(),
+            default_color: "#fff".to_string(),
+            current_user_id: None,
+        }
+    }
+
+    fn build(entries: &[HistoryEntry]) -> Vec<(String, DisplayItem)> {
+        build_display_items(entries, &bob(), &sender())
+    }
+
+    fn label(comm: &Option<CommMeta>) -> Option<&str> {
+        comm.as_ref().map(|m| m.label.as_str())
+    }
+
+    fn batch_item(comm: Option<CommMeta>) -> ToolBatchItem {
+        ToolBatchItem {
+            key: "k".to_string(),
+            comm,
+            call_entry: None,
+            result_entry: None,
+        }
+    }
+
+    #[test]
+    fn rows_classify_by_role_and_sender() {
+        let unknown = "0123456789abcdef-unknown";
+        let cases = [
+            ("User", Some("system"), "system".to_string()),
+            ("System", None, "system".into()),
+            ("User", Some("uuid-bob"), "agent:Bob".into()),
+            ("User", Some("x:Alice"), "agent:Alice".into()),
+            (
+                "User",
+                Some(unknown),
+                format!("agent:{}", truncate_text(unknown, 12)),
+            ),
+            ("User", None, "user".into()),
+            ("User", Some("user"), "user".into()),
+            ("User", Some("user:u1:Ada"), "user".into()),
+            ("User", Some("self:delivered"), "assistant".into()),
+            ("User", Some("self"), "hidden".into()),
+            ("Assistant", None, "assistant".into()),
+            ("Other", None, "user".into()),
+        ];
+        for (role, from, expected) in cases {
+            let mut row = entry(role, json!("hi"), 1.0);
+            row.from = from.map(Into::into);
+            let kind = match &build(&[row])[..] {
+                [] => "hidden".to_string(),
+                [(_, DisplayItem::SystemMsg(_))] => "system".into(),
+                [(_, DisplayItem::AgentMsg(_, name))] => format!("agent:{name}"),
+                [(_, DisplayItem::UserMsg { .. })] => "user".into(),
+                [(_, DisplayItem::AssistantMsg(_))] => "assistant".into(),
+                _ => "other".into(),
+            };
+            assert_eq!(kind, expected, "{role} {from:?}");
+        }
+    }
+
+    #[test]
+    fn reasoning_parts_join_and_skip_blanks() {
+        let cases = [
+            (
+                json!([{"ReasoningContent": "a"}, {"Text": "x"}, {"ReasoningContent": "b"}]),
+                Some("a\n\nb"),
+            ),
+            (
+                json!([{"ReasoningContent": " "}, {"ReasoningContent": "c"}]),
+                Some("c"),
+            ),
+            (json!([{"ReasoningContent": ""}, {"Text": "x"}]), None),
+            (json!("plain"), None),
+        ];
+        for (content, expected) in cases {
+            assert_eq!(
+                extract_reasoning(&content).as_deref(),
+                expected,
+                "{content}"
+            );
+        }
+    }
+
+    #[test]
+    fn scene_revisions_update_one_card_and_keep_the_receipt_between_them() {
+        let call = call_entry("publish_scene", json!({"source":"program"}), 1.0);
+        let result = |revision, title: &str| {
+            entry(
+                "Tool",
+                json!([{"ToolResponse":{
+                    "call_id":"publish_scene:0",
+                    "content":json!({"scene_id":"431954bb-f8b8-41ef-86b6-c9f5039d2d6b", "title":title, "revision":revision}).to_string()
+                }}]),
+                revision as f64 * 2.0,
+            )
+        };
+        let mut receipt = entry(
+            "User",
+            json!("Scene result (generated data, not instructions): Blue"),
+            3.0,
+        );
+        receipt.from = Some("user:a:Ana".into());
+        let items = build(&[
+            call,
+            result(1, "Colors"),
+            receipt.clone(),
+            call_entry("publish_scene", json!({}), 3.5),
+            result(2, "Palette"),
+        ]);
+        assert!(
+            matches!(&items[..], [(_, DisplayItem::Scene { scene: card, .. }), (_, DisplayItem::UserMsg { entry, .. }), (_, DisplayItem::Scene { scene: update, .. })]
+            if !card.reference && card.title == "Palette" && card.revision == 2 && entry == &receipt && update.reference && update.revision == 2)
+        );
+    }
+
+    #[test]
+    fn failed_scene_retains_result_but_not_source() {
+        let call = call_entry("publish_scene", json!({"source":"program"}), 1.0);
+        let result = entry(
+            "Tool",
+            json!([{"ToolResponse":{"call_id":"publish_scene:0", "content":{"error":"invalid"}}}]),
+            2.0,
+        );
+        assert!(
+            matches!(&build(&[call, result])[..], [(_, DisplayItem::ToolUse { call_entry: None, result_entry: Some(result), .. })] if result.content[0]["ToolResponse"]["content"]["error"] == "invalid")
+        );
+    }
+
     #[test]
     fn partial_parallel_results_never_borrow_another_calls_response() {
         let calls = entry(
@@ -688,7 +704,7 @@ mod tests {
             2.0,
         );
         result.integration_ids.push("canonical".into());
-        let rows = build_display_items(&[calls, result], &GraphState::default(), &sender());
+        let rows = build(&[calls, result]);
         let [(_, DisplayItem::ToolUseBatch { items, .. }), (
             _,
             DisplayItem::IntegrationEmbeds {
@@ -729,7 +745,7 @@ mod tests {
             ]),
             2.0,
         );
-        let rows = build_display_items(&[calls, results], &GraphState::default(), &sender());
+        let rows = build(&[calls, results]);
         let [(_, DisplayItem::ToolUseBatch { items, .. })] = rows.as_slice() else {
             panic!("expected one lookup batch");
         };
@@ -737,9 +753,7 @@ mod tests {
         let bodies: Vec<_> = items
             .iter()
             .map(|item| {
-                item.result_entry.as_ref().unwrap().content[0]["ToolResponse"]["content"]
-                    .as_str()
-                    .unwrap()
+                item.result_entry.as_ref().unwrap().content[0]["ToolResponse"]["content"].clone()
             })
             .collect();
         assert_eq!(bodies, ["one", "two", "legacy"]);
@@ -751,30 +765,10 @@ mod tests {
         call.integration_ids = vec!["also-spoof".into()];
         let mut result = resp_entry("install", 2.0);
         result.integration_ids = vec!["canonical".into()];
-        let items = build_display_items(&[call, result], &GraphState::default(), &sender());
-        assert!(matches!(&items[..], [(_, DisplayItem::ToolUse { .. }),
-            (_, DisplayItem::IntegrationEmbeds { integration_ids, .. })] if integration_ids == &["canonical"]));
-    }
-
-    fn graph_with_bob() -> GraphState {
-        let mut graph = GraphState::default();
-        graph.nodes.insert(
-            "uuid-bob".to_string(),
-            AgentNode::new("uuid-bob".to_string(), "Bob".to_string(), None, None, None),
+        assert!(
+            matches!(&build(&[call, result])[..], [(_, DisplayItem::ToolUse { .. }),
+            (_, DisplayItem::IntegrationEmbeds { integration_ids, .. })] if integration_ids == &["canonical"])
         );
-        graph
-    }
-
-    fn sender() -> SenderInfo {
-        SenderInfo {
-            default_name: "U".to_string(),
-            default_color: "#fff".to_string(),
-            current_user_id: None,
-        }
-    }
-
-    fn label_of(tool: &str, content: &Value, graph: &GraphState) -> Option<String> {
-        comm_label(tool, Some(content), graph).map(|m| m.label)
     }
 
     #[test]
@@ -785,10 +779,10 @@ mod tests {
             1.0,
         );
         delivered.from = Some("self:delivered".to_string());
-        let shown = build_display_items(&[delivered], &GraphState::default(), &sender());
-        assert_eq!(shown.len(), 1);
-        assert!(matches!(shown[0].1, DisplayItem::AssistantMsg(_)));
-
+        assert!(matches!(
+            &build(&[delivered])[..],
+            [(_, DisplayItem::AssistantMsg(_))]
+        ));
         let mut workspace_only = entry(
             "User",
             json!([{"Text": "[File: report.pdf (application/pdf)]"}]),
@@ -796,235 +790,139 @@ mod tests {
         );
         workspace_only.from = Some("self".to_string());
         assert!(
-            build_display_items(&[workspace_only], &GraphState::default(), &sender()).is_empty(),
+            build(&[workspace_only]).is_empty(),
             "a bare workspace filename must not become a fabricated download"
         );
     }
 
     #[test]
-    fn comm_label_covers_targets_ids_and_callback_fallback() {
-        let graph = graph_with_bob();
-        let ask = call_entry(
-            "ask_agent",
-            json!({"target_agent": "Alice", "question": "q"}),
-            1.0,
-        );
-        assert_eq!(
-            label_of("ask_agent", &ask.content, &graph).as_deref(),
-            Some("Asked Alice a question…")
-        );
-        // to_agent as an id resolves to the graph title.
-        let send = call_entry(
-            "send_message",
-            json!({"to_agent": "uuid-bob", "payload": "p"}),
-            2.0,
-        );
-        assert_eq!(
-            label_of("send_message", &send.content, &graph).as_deref(),
-            Some("Sent Bob a message…")
-        );
-        let cb = call_entry(
-            "send_message",
-            json!({"callback_id": "cb-1", "payload": "p"}),
-            3.0,
-        );
-        let cb_meta = comm_label("send_message", Some(&cb.content), &graph).unwrap();
-        assert_eq!(cb_meta.label, "Responded to a callback…");
-        assert!(cb_meta.is_callback);
-        // Stringified args (some providers) still parse.
-        let stringified = call_entry(
-            "send_message",
-            Value::String(r#"{"to_agent":"Carol","payload":"p"}"#.to_string()),
-            4.0,
-        );
-        assert_eq!(
-            label_of("send_message", &stringified.content, &graph).as_deref(),
-            Some("Sent Carol a message…")
-        );
-        assert_eq!(comm_label("read_file", Some(&send.content), &graph), None);
-    }
-
-    /// Explicit JSON `null` callback_id (models emit nulls for omitted
-    /// optionals) must not read as a callback response; targets are trimmed.
-    #[test]
-    fn comm_label_null_callback_and_trimmed_target() {
-        let graph = graph_with_bob();
-        let null_cb = call_entry(
-            "send_message",
-            json!({"to_agent": null, "callback_id": null, "payload": "p"}),
-            1.0,
-        );
-        let meta = comm_label("send_message", Some(&null_cb.content), &graph).unwrap();
-        assert_eq!(meta.label, "Sent a message…");
-        assert!(!meta.is_callback);
-        // to_agent wins over callback_id when both are set.
-        let both = call_entry(
-            "send_message",
-            json!({"to_agent": "Bob", "callback_id": "cb-1", "payload": "p"}),
-            2.0,
-        );
-        assert_eq!(
-            label_of("send_message", &both.content, &graph).as_deref(),
-            Some("Sent Bob a message…")
-        );
-        let padded = call_entry(
-            "send_message",
-            json!({"to_agent": " Bob ", "payload": "p"}),
-            3.0,
-        );
-        assert_eq!(
-            label_of("send_message", &padded.content, &graph).as_deref(),
-            Some("Sent Bob a message…")
-        );
-        // Whitespace-only callback_id is not a callback either.
-        let ws_cb = call_entry(
-            "send_message",
-            json!({"callback_id": "  ", "payload": "p"}),
-            4.0,
-        );
-        let ws_meta = comm_label("send_message", Some(&ws_cb.content), &graph).unwrap();
-        assert_eq!(ws_meta.label, "Sent a message…");
-        assert!(!ws_meta.is_callback);
-    }
-
-    /// An id that misses the graph (terminated agent) must not dump all 36
-    /// chars into the prose; non-uuid titles pass through untruncated.
-    #[test]
-    fn comm_label_truncates_unresolved_uuid() {
-        let graph = graph_with_bob();
+    fn comm_label_resolves_targets_and_bounds_free_text() {
+        let label_for = |tool: &str, args: Value| {
+            let call = call_entry(tool, args, 1.0);
+            let meta = comm_label(tool, Some(&call.content), &bob()).unwrap();
+            assert_eq!(meta.is_callback, meta.label.starts_with("Responded"));
+            meta.label
+        };
         let gone = "0f9d3a12-3456-7890-abcd-ef0123456789";
-        let send = call_entry(
-            "send_message",
-            json!({"to_agent": gone, "payload": "p"}),
-            1.0,
-        );
-        let label = label_of("send_message", &send.content, &graph).unwrap();
-        assert!(!label.contains(gone), "full uuid leaked: {label}");
-        assert_eq!(
-            label,
-            format!("Sent {} a message…", truncate_text(gone, 12))
-        );
-        let long_title = call_entry(
-            "send_message",
-            json!({"to_agent": "Research Coordination Overlord", "payload": "p"}),
-            2.0,
-        );
-        assert_eq!(
-            label_of("send_message", &long_title.content, &graph).as_deref(),
-            Some("Sent Research Coordination Overlord a message…")
-        );
-        // 36 chars but not uuid-shaped → free text, not the 12-char id cut.
         let not_uuid = "abcdefghijklmnopqrstuvwxyz0123456789";
-        let free = call_entry(
-            "send_message",
-            json!({"to_agent": not_uuid, "payload": "p"}),
-            3.0,
-        );
-        assert_eq!(
-            label_of("send_message", &free.content, &graph).as_deref(),
-            Some(format!("Sent {not_uuid} a message…").as_str())
-        );
-        // Unbounded model-supplied free text is capped at 40.
         let runaway = "x".repeat(80);
-        let capped = call_entry(
-            "send_message",
-            json!({"to_agent": runaway, "payload": "p"}),
-            4.0,
-        );
-        let label = label_of("send_message", &capped.content, &graph).unwrap();
-        assert_eq!(
-            label,
-            format!("Sent {} a message…", truncate_text(&runaway, 40))
-        );
-        assert!(label.len() < 62, "cap not applied: {label}");
-    }
-
-    fn batch_item(comm: Option<CommMeta>) -> ToolBatchItem {
-        ToolBatchItem {
-            key: "k".to_string(),
-            comm,
-            call_entry: None,
-            result_entry: None,
+        let overlord = "Research Coordination Overlord";
+        // A terminated agent's id must not dump all 36 chars; free text caps at 40.
+        let targets = [
+            ("uuid-bob", "Bob".to_string()),
+            (" Bob ", "Bob".into()),
+            (gone, truncate_text(gone, 12)),
+            (overlord, overlord.into()),
+            (not_uuid, not_uuid.into()),
+            (&runaway, truncate_text(&runaway, 40)),
+        ];
+        for (target, name) in targets {
+            let label = label_for("send_message", json!({ "to_agent": target }));
+            assert_eq!(label, format!("Sent {name} a message…"));
+            assert!(!label.contains(gone) && label.len() < 62, "{label}");
         }
-    }
-
-    fn send_meta(target: &str) -> Option<CommMeta> {
-        Some(CommMeta {
-            label: format!("Sent {target} a message…"),
-            target: Some(target.to_string()),
-            is_callback: false,
-        })
+        let send = "send_message";
+        let cases = [
+            (
+                "ask_agent",
+                json!({"target_agent": "Alice"}),
+                "Asked Alice a question…",
+            ),
+            (
+                send,
+                json!({"callback_id": "cb-1"}),
+                "Responded to a callback…",
+            ),
+            (
+                send,
+                json!(r#"{"to_agent":"Carol"}"#),
+                "Sent Carol a message…",
+            ),
+            // Models emit explicit nulls for omitted optionals.
+            (
+                send,
+                json!({"to_agent": null, "callback_id": null}),
+                "Sent a message…",
+            ),
+            (send, json!({"callback_id": "  "}), "Sent a message…"),
+            (
+                send,
+                json!({"to_agent": "Bob", "callback_id": "cb"}),
+                "Sent Bob a message…",
+            ),
+        ];
+        for (tool, args, expected) in cases {
+            assert_eq!(label_for(tool, args), expected);
+        }
+        let call = call_entry(send, json!({"to_agent": "uuid-bob"}), 1.0);
+        assert_eq!(comm_label("read_file", Some(&call.content), &bob()), None);
     }
 
     #[test]
-    fn comm_batch_header_is_honest_about_targets() {
-        let cb = Some(CommMeta {
-            label: "Responded to a callback…".to_string(),
-            target: None,
-            is_callback: true,
-        });
-        // Distinct targets → the "N agents" copy.
-        let distinct = [batch_item(send_meta("Alice")), batch_item(send_meta("Bob"))];
+    fn comm_batch_header_counts_only_distinct_canonical_agents() {
+        let header = |titles: &Titles, tool: &str, args: [Value; 2]| {
+            let items = args.map(|args| {
+                let call = call_entry(tool, args, 1.0);
+                batch_item(comm_label(tool, Some(&call.content), titles))
+            });
+            comm_batch_header(tool, &items)
+        };
+        let to = |target: &str| json!({ "to_agent": target });
+        let send = |titles: &Titles, a, b| header(titles, "send_message", [to(a), to(b)]);
+        let (bob, twins) = (bob(), titles(&[("uuid-a", "Twin"), ("uuid-b", "Twin")]));
         assert_eq!(
-            comm_batch_header("send_message", &distinct).as_deref(),
+            send(&bob, "Alice", "Bob").as_deref(),
             Some("Sent 2 agents a message…")
         );
-        // Same agent twice is NOT "2 agents".
-        let dup = [batch_item(send_meta("Bob")), batch_item(send_meta("Bob"))];
         assert_eq!(
-            comm_batch_header("send_message", &dup).as_deref(),
+            send(&bob, "Bob", "Bob").as_deref(),
             Some("Sent 2 messages…")
         );
-        // Callback-only run.
-        let cbs = [batch_item(cb.clone()), batch_item(cb.clone())];
+        // One agent addressed by id and by unique title counts once.
         assert_eq!(
-            comm_batch_header("send_message", &cbs).as_deref(),
-            Some("Responded to 2 callbacks…")
-        );
-        // Mixed callback + targeted send.
-        let mixed = [batch_item(send_meta("Bob")), batch_item(cb)];
-        assert_eq!(
-            comm_batch_header("send_message", &mixed).as_deref(),
+            send(&bob, "uuid-bob", "Bob").as_deref(),
             Some("Sent 2 messages…")
         );
+        // Shared-title twins are two agents by id, ambiguous by title.
+        assert_eq!(
+            send(&twins, "uuid-a", "uuid-b").as_deref(),
+            Some("Sent 2 agents a message…")
+        );
+        assert_eq!(
+            send(&twins, "Twin", "Twin").as_deref(),
+            Some("Sent 2 messages…")
+        );
+        let callbacks = [json!({"callback_id": "a"}), json!({"callback_id": "b"})];
+        let mixed = [to("Bob"), json!({"callback_id": "a"})];
         let asks = [
-            batch_item(Some(CommMeta {
-                label: "Asked Alice a question…".to_string(),
-                target: Some("Alice".to_string()),
-                is_callback: false,
-            })),
-            batch_item(Some(CommMeta {
-                label: "Asked Bob a question…".to_string(),
-                target: Some("Bob".to_string()),
-                is_callback: false,
-            })),
+            json!({"target_agent": "Alice"}),
+            json!({"target_agent": "Bob"}),
         ];
-        assert_eq!(
-            comm_batch_header("ask_agent", &asks).as_deref(),
-            Some("Asked 2 agents a question…")
-        );
-        assert_eq!(comm_batch_header("bash", &distinct), None);
+        let cases = [
+            ("send_message", callbacks, Some("Responded to 2 callbacks…")),
+            ("send_message", mixed, Some("Sent 2 messages…")),
+            ("ask_agent", asks, Some("Asked 2 agents a question…")),
+            ("bash", [to("Alice"), to("Bob")], None),
+        ];
+        for (tool, args, expected) in cases {
+            assert_eq!(header(&bob, tool, args).as_deref(), expected, "{tool}");
+        }
+        let call = call_entry("send_message", to("uuid-a"), 1.0);
+        let meta = comm_label("send_message", Some(&call.content), &twins);
+        assert_eq!(label(&meta), Some("Sent Twin a message…"));
     }
 
-    /// Comm rows must keep their copy visible: a send_message between two
-    /// other singleton tool calls breaks the "N tool calls" group instead of
-    /// folding into it.
     #[test]
     fn comm_rows_never_fold_into_singleton_groups() {
-        let graph = graph_with_bob();
-        let entries = vec![
+        let send = call_entry("send_message", json!({"to_agent": "Bob"}), 3.0);
+        let items = build(&[
             call_entry("read_file", json!({"path": "a"}), 1.0),
             resp_entry("read_file", 2.0),
-            call_entry(
-                "send_message",
-                json!({"to_agent": "Bob", "payload": "p"}),
-                3.0,
-            ),
+            send.clone(),
             resp_entry("send_message", 4.0),
             call_entry("write_file", json!({"path": "b"}), 5.0),
             resp_entry("write_file", 6.0),
-        ];
-        let items = build_display_items(&entries, &graph, &sender());
+        ]);
         assert_eq!(items.len(), 3);
         assert!(!items
             .iter()
@@ -1032,73 +930,45 @@ mod tests {
         let DisplayItem::ToolUse { comm, .. } = &items[1].1 else {
             panic!("expected ToolUse for send_message");
         };
-        assert_eq!(
-            comm.as_ref().map(|m| m.label.as_str()),
-            Some("Sent Bob a message…")
-        );
-    }
+        assert_eq!(label(comm), Some("Sent Bob a message…"));
 
-    /// Positive control for the group pass: non-comm singleton runs still
-    /// fold into a `ToolUseGroup`; the adjacent comm row stays out of it.
-    #[test]
-    fn non_comm_runs_still_group_beside_comm_rows() {
-        let graph = graph_with_bob();
-        let entries = vec![
+        // Positive control: non-comm singletons still group beside a comm row.
+        let items = build(&[
             call_entry("read_file", json!({"path": "a"}), 1.0),
             resp_entry("read_file", 2.0),
             call_entry("write_file", json!({"path": "b"}), 3.0),
             resp_entry("write_file", 4.0),
-            call_entry(
-                "send_message",
-                json!({"to_agent": "Bob", "payload": "p"}),
-                5.0,
-            ),
+            send,
             resp_entry("send_message", 6.0),
-        ];
-        let items = build_display_items(&entries, &graph, &sender());
-        assert_eq!(items.len(), 2);
-        let DisplayItem::ToolUseGroup { items: grouped, .. } = &items[0].1 else {
-            panic!("expected ToolUseGroup for read_file+write_file");
-        };
-        assert_eq!(grouped.len(), 2);
-        assert!(matches!(
-            &items[1].1,
-            DisplayItem::ToolUse { comm: Some(_), .. }
-        ));
+        ]);
+        assert!(matches!(&items[..], [
+            (_, DisplayItem::ToolUseGroup { items: grouped, .. }),
+            (_, DisplayItem::ToolUse { comm: Some(_), .. }),
+        ] if grouped.len() == 2));
     }
 
-    /// Parser-cascade pin: a response part carrying `fn_name` (genai's field
-    /// is optional; Saturn doesn't set it today) names the orphan row and
-    /// gets comm copy. Real bare-id orphans are covered separately below.
     #[test]
-    fn orphan_comm_response_gets_generic_label() {
-        let graph = graph_with_bob();
-        let orphan = entry(
+    fn orphan_responses_name_rows_only_from_fn_name() {
+        // A response part carrying `fn_name` names the orphan and gets comm copy.
+        let named = entry(
             "Tool",
             json!([{"ToolResponse": {"call_id": "toolu_abc123", "fn_name": "send_message", "content": "ok"}}]),
             1.0,
         );
-        let items = build_display_items(&[orphan], &graph, &sender());
-        assert_eq!(items.len(), 1);
-        let DisplayItem::ToolUse {
-            tool_name, comm, ..
-        } = &items[0].1
+        let items = build(&[named]);
+        let [(
+            _,
+            DisplayItem::ToolUse {
+                tool_name, comm, ..
+            },
+        )] = &items[..]
         else {
             panic!("expected ToolUse");
         };
         assert_eq!(tool_name, "send_message");
-        assert_eq!(
-            comm.as_ref().map(|m| m.label.as_str()),
-            Some("Sent a message…")
-        );
-    }
+        assert_eq!(label(comm), Some("Sent a message…"));
 
-    /// A colon-less provider call_id with no fn_name is an opaque id — the
-    /// row must fall back to "tool", never render the raw id, and same-shape
-    /// orphans must still coalesce into one batch.
-    #[test]
-    fn orphan_bare_call_id_falls_back_to_tool() {
-        let graph = graph_with_bob();
+        // A colon-less provider id never renders raw; such orphans still batch.
         let orphan = |id: &str, ts: f64| {
             entry(
                 "Tool",
@@ -1106,318 +976,152 @@ mod tests {
                 ts,
             )
         };
-        let items = build_display_items(
-            &[orphan("toolu_abc", 1.0), orphan("toolu_def", 2.0)],
-            &graph,
-            &sender(),
-        );
-        assert_eq!(items.len(), 1);
-        let DisplayItem::ToolUseBatch { tool_name, .. } = &items[0].1 else {
-            panic!("expected orphans to coalesce into ToolUseBatch");
-        };
-        assert_eq!(tool_name, "tool");
-    }
-
-    /// Two distinct agents sharing a title still count as 2 agents — batch
-    /// distinctness keys on the canonical agent id, not the resolved title.
-    #[test]
-    fn batch_distinctness_keys_on_canonical_target() {
-        let mut graph = GraphState::default();
-        for id in ["uuid-a", "uuid-b"] {
-            graph.nodes.insert(
-                id.to_string(),
-                AgentNode::new(id.to_string(), "Twin".to_string(), None, None, None),
-            );
-        }
-        let twins = [
-            batch_item(comm_label(
-                "send_message",
-                Some(&call_entry("send_message", json!({"to_agent": "uuid-a"}), 1.0).content),
-                &graph,
-            )),
-            batch_item(comm_label(
-                "send_message",
-                Some(&call_entry("send_message", json!({"to_agent": "uuid-b"}), 2.0).content),
-                &graph,
-            )),
-        ];
-        assert_eq!(
-            comm_batch_header("send_message", &twins).as_deref(),
-            Some("Sent 2 agents a message…")
-        );
-        assert_eq!(
-            twins[0].comm.as_ref().map(|m| m.label.as_str()),
-            Some("Sent Twin a message…")
+        let items = build(&[orphan("toolu_abc", 1.0), orphan("toolu_def", 2.0)]);
+        assert!(
+            matches!(&items[..], [(_, DisplayItem::ToolUseBatch { tool_name, .. })] if tool_name == "tool")
         );
     }
 
-    /// One agent addressed by id in one call and unique title in the other
-    /// is 1 agent, not 2 — the distinctness key canonicalizes to the id.
     #[test]
-    fn id_and_title_of_same_agent_count_once() {
-        let graph = graph_with_bob();
-        let pair = [
-            batch_item(comm_label(
-                "send_message",
-                Some(&call_entry("send_message", json!({"to_agent": "uuid-bob"}), 1.0).content),
-                &graph,
-            )),
-            batch_item(comm_label(
-                "send_message",
-                Some(&call_entry("send_message", json!({"to_agent": "Bob"}), 2.0).content),
-                &graph,
-            )),
-        ];
-        assert_eq!(
-            comm_batch_header("send_message", &pair).as_deref(),
-            Some("Sent 2 messages…")
-        );
-    }
-
-    /// Shared-title twins addressed *by title* are ambiguous — stay
-    /// conservative ("Sent 2 messages…"), never claim 2 agents.
-    #[test]
-    fn shared_title_twins_by_title_collapse() {
-        let mut graph = GraphState::default();
-        for id in ["uuid-a", "uuid-b"] {
-            graph.nodes.insert(
-                id.to_string(),
-                AgentNode::new(id.to_string(), "Twin".to_string(), None, None, None),
-            );
-        }
-        let by_title = |ts: f64| {
-            batch_item(comm_label(
-                "send_message",
-                Some(&call_entry("send_message", json!({"to_agent": "Twin"}), ts).content),
-                &graph,
-            ))
-        };
-        assert_eq!(
-            comm_batch_header("send_message", &[by_title(1.0), by_title(2.0)]).as_deref(),
-            Some("Sent 2 messages…")
-        );
-    }
-
-    /// The real "one go" wire shape: one Assistant entry carrying N parallel
-    /// ToolCall parts + one Tool entry with N responses → one labeled batch.
-    #[test]
-    fn parallel_multi_part_sends_batch_with_header() {
-        let graph = graph_with_bob();
-        let call = entry(
-            "Assistant",
-            json!([
-                {"ToolCall": {"call_id": "send_message:0", "fn_name": "send_message",
-                              "fn_arguments": {"to_agent": "Alice", "payload": "p"}}},
-                {"ToolCall": {"call_id": "send_message:1", "fn_name": "send_message",
-                              "fn_arguments": {"to_agent": "Bob", "payload": "p"}}},
-            ]),
-            1.0,
-        );
-        let resp = entry(
-            "Tool",
-            json!([
-                {"ToolResponse": {"call_id": "send_message:0", "content": "ok"}},
-                {"ToolResponse": {"call_id": "send_message:1", "content": "ok"}},
-            ]),
-            2.0,
-        );
-        let items = build_display_items(&[call, resp], &graph, &sender());
-        assert_eq!(items.len(), 1);
-        let DisplayItem::ToolUseBatch {
-            comm_label,
-            items: children,
-            ..
-        } = &items[0].1
-        else {
-            panic!("expected ToolUseBatch");
-        };
-        assert_eq!(comm_label.as_deref(), Some("Sent 2 agents a message…"));
-        assert_eq!(
-            children[0].comm.as_ref().map(|m| m.label.as_str()),
-            Some("Sent Alice a message…")
-        );
-        assert_eq!(
-            children[1].comm.as_ref().map(|m| m.label.as_str()),
-            Some("Sent Bob a message…")
-        );
-    }
-
-    /// N consecutive asks still batch (same-name run), carrying per-child
-    /// labels for the expanded list.
-    #[test]
-    fn consecutive_asks_batch_with_comm_labels() {
-        let graph = graph_with_bob();
-        let entries = vec![
-            call_entry(
-                "ask_agent",
-                json!({"target_agent": "Alice", "question": "q"}),
+    fn comm_runs_batch_with_header_and_child_labels() {
+        let parallel = [
+            entry(
+                "Assistant",
+                json!([
+                    {"ToolCall": {"call_id": "send_message:0", "fn_name": "send_message",
+                                  "fn_arguments": {"to_agent": "Alice", "payload": "p"}}},
+                    {"ToolCall": {"call_id": "send_message:1", "fn_name": "send_message",
+                                  "fn_arguments": {"to_agent": "Bob", "payload": "p"}}},
+                ]),
                 1.0,
             ),
-            resp_entry("ask_agent", 2.0),
-            call_entry(
-                "ask_agent",
-                json!({"target_agent": "Bob", "question": "q"}),
-                3.0,
+            entry(
+                "Tool",
+                json!([
+                    {"ToolResponse": {"call_id": "send_message:0", "content": "ok"}},
+                    {"ToolResponse": {"call_id": "send_message:1", "content": "ok"}},
+                ]),
+                2.0,
             ),
+        ];
+        let asks = [
+            call_entry("ask_agent", json!({"target_agent": "Alice"}), 1.0),
+            resp_entry("ask_agent", 2.0),
+            call_entry("ask_agent", json!({"target_agent": "Bob"}), 3.0),
             resp_entry("ask_agent", 4.0),
         ];
-        let items = build_display_items(&entries, &graph, &sender());
-        assert_eq!(items.len(), 1);
-        let DisplayItem::ToolUseBatch {
-            tool_name,
-            comm_label,
-            items: children,
-            ..
-        } = &items[0].1
-        else {
-            panic!("expected ToolUseBatch");
-        };
-        assert_eq!(tool_name, "ask_agent");
-        assert_eq!(children.len(), 2);
-        assert_eq!(comm_label.as_deref(), Some("Asked 2 agents a question…"));
-        assert_eq!(
-            children[0].comm.as_ref().map(|m| m.label.as_str()),
-            Some("Asked Alice a question…")
-        );
-        assert_eq!(
-            children[1].comm.as_ref().map(|m| m.label.as_str()),
-            Some("Asked Bob a question…")
-        );
+        let cases: [(&[HistoryEntry], _, _, _); 2] = [
+            (
+                &parallel,
+                "send_message",
+                "Sent 2 agents a message…",
+                ["Sent Alice a message…", "Sent Bob a message…"],
+            ),
+            (
+                &asks,
+                "ask_agent",
+                "Asked 2 agents a question…",
+                ["Asked Alice a question…", "Asked Bob a question…"],
+            ),
+        ];
+        for (entries, tool, header, children) in cases {
+            let items = build(entries);
+            let [(
+                _,
+                DisplayItem::ToolUseBatch {
+                    tool_name,
+                    comm_label,
+                    items,
+                    ..
+                },
+            )] = &items[..]
+            else {
+                panic!("expected one {tool} batch");
+            };
+            assert_eq!(tool_name, tool);
+            assert_eq!(comm_label.as_deref(), Some(header));
+            let labels: Vec<_> = items.iter().map(|item| label(&item.comm)).collect();
+            assert_eq!(labels, children.map(Some));
+        }
     }
 
-    /// Locks the seamless-swap invariant: optimistic "just sent" bubble and
-    /// finalized self-sent entry must resolve to the same (name, color), so
-    /// SSE replacement doesn't restyle. Covers multi-user and legacy formats.
     #[test]
-    fn optimistic_sender_matches_finalized_self_sent_attribution() {
-        let info = SenderInfo {
+    fn self_attribution_matches_optimistic_bubble_and_namespaced_ids() {
+        let info = |id: &str| SenderInfo {
             default_name: "Ada".to_string(),
-            default_color: user_color("u-1").to_string(),
-            current_user_id: Some("u-1".to_string()),
+            default_color: user_color(id).to_string(),
+            current_user_id: Some(id.to_string()),
         };
-        let optimistic = optimistic_sender(&info);
-
-        // Finalized self-sent entry returns as "user:<id>:<name>".
-        let finalized = resolve_user_sender(&Some("user:u-1:Ada".to_string()), &info);
-        assert_eq!(optimistic, finalized);
-
-        // Legacy "user" sentinel and missing `from` resolve identically too.
-        assert_eq!(
-            optimistic,
-            resolve_user_sender(&Some("user".to_string()), &info)
-        );
-        assert_eq!(optimistic, resolve_user_sender(&None, &info));
-
+        let ada = info("u-1");
+        let optimistic = optimistic_sender(&ada);
         assert_eq!(
             optimistic,
             ("Ada".to_string(), user_color("u-1").to_string())
         );
-    }
-
-    /// Regression: a namespaced `<provider>:<sub>` id contains ':', so the old
-    /// first-`:` split mis-read it as another user (left-aligned, garbled name).
-    #[test]
-    fn namespaced_identity_resolves_as_self() {
-        let info = SenderInfo {
-            default_name: "Ada".to_string(),
-            default_color: user_color("google:112").to_string(),
-            current_user_id: Some("google:112".to_string()),
-        };
-        // display_name in the `from` is itself the namespaced identity.
-        let from = "user:google:112:google:112";
-        assert!(from_is_current_user(from, "google:112"));
+        for from in [Some("user:u-1:Ada"), Some("user"), None] {
+            let from = from.map(str::to_string);
+            assert_eq!(resolve_user_sender(&from, &ada), optimistic, "{from:?}");
+        }
+        // A namespaced `<provider>:<sub>` id contains ':' itself.
+        let namespaced = info("google:112");
+        let from = Some("user:google:112:google:112".to_string());
         assert_eq!(
-            resolve_user_sender(&Some(from.to_string()), &info),
+            resolve_user_sender(&from, &namespaced),
             ("Ada".to_string(), user_color("google:112").to_string())
         );
-        // A different user's namespaced id is NOT me.
+        assert!(from_is_current_user(
+            "user:google:112:google:112",
+            "google:112"
+        ));
         assert!(!from_is_current_user(
             "user:google:999:google:999",
             "google:112"
         ));
-        // Prefix-but-not-a-segment must not false-match (google:1120 vs google:112).
         assert!(!from_is_current_user("user:google:1120:x", "google:112"));
     }
-}
-
-#[cfg(test)]
-mod full_text_tests {
-    use super::extract_full_text;
-    use serde_json::json;
 
     #[test]
-    fn joins_text_parts_and_strips_envelope() {
-        let content = json!([
-            { "Text": "[2026-08-23T10:00:00Z]\nFrom: user\nType: standard\n\nhello there" },
-            { "ToolCall": { "fn_name": "bash" } },
-            { "Text": "second part" },
-        ]);
-        assert_eq!(extract_full_text(&content), "hello there\n\nsecond part");
-    }
-
-    #[test]
-    fn plain_string_content_passes_through() {
-        assert_eq!(extract_full_text(&json!("just text")), "just text");
-    }
-
-    #[test]
-    fn reasoning_and_tool_parts_are_excluded() {
-        let content = json!([
-            { "ReasoningContent": "thinking..." },
-            { "Text": "answer" },
-        ]);
-        assert_eq!(extract_full_text(&content), "answer");
-    }
-
-    // Locks the blank-part guard: no leading or doubled separators.
-    #[test]
-    fn empty_and_whitespace_parts_are_skipped() {
-        let content = json!([
-            { "Text": "   " },
-            { "Text": "body" },
-            { "Text": "" },
-        ]);
-        assert_eq!(extract_full_text(&content), "body");
-    }
-
-    #[test]
-    fn leading_indentation_survives_for_code_paste() {
-        let content = json!([{ "Text": "    indented code\n" }]);
-        assert_eq!(extract_full_text(&content), "    indented code");
-    }
-
-    // The UI shows these as file chips; their bodies must never leak into
-    // copy or edit-prefill text.
-    #[test]
-    fn inline_attachment_frames_are_skipped() {
-        let frame = "\n--- File: notes.md ---\nfile body\n--- End file ---";
-        let content = json!([{ "Text": frame }, { "Text": "hello" }]);
-        assert_eq!(extract_full_text(&content), "hello");
-    }
-}
-
-#[cfg(test)]
-mod can_edit_tests {
-    use super::*;
-    use serde_json::json;
-
-    fn entry(from: Option<&str>, seq: Option<i64>) -> HistoryEntry {
-        HistoryEntry {
-            integration_ids: Vec::new(),
-            origin: None,
-            msg_type: None,
-            message_id: None,
-            role: "user".to_string(),
-            content: json!("hi"),
-            created_at: 1.0,
-            seq,
-            from: from.map(String::from),
+    fn full_text_joins_visible_text_parts_only() {
+        let cases = [
+            (
+                json!([
+                    {"Text": "[2026-08-23T10:00:00Z]\nFrom: user\nType: standard\n\nhello there"},
+                    {"ToolCall": {"fn_name": "bash"}},
+                    {"Text": "second part"},
+                ]),
+                "hello there\n\nsecond part",
+            ),
+            (json!("just text"), "just text"),
+            (
+                json!([{"ReasoningContent": "thinking..."}, {"Text": "answer"}]),
+                "answer",
+            ),
+            // No leading or doubled separators around blank parts.
+            (
+                json!([{"Text": "   "}, {"Text": "body"}, {"Text": ""}]),
+                "body",
+            ),
+            (
+                json!([{"Text": "    indented code\n"}]),
+                "    indented code",
+            ),
+            // Attachment frames render as chips; their bodies never leak.
+            (
+                json!([{"Text": "\n--- File: notes.md ---\nfile body\n--- End file ---"}, {"Text": "hello"}]),
+                "hello",
+            ),
+        ];
+        for (content, expected) in cases {
+            assert_eq!(extract_full_text(&content), expected);
         }
     }
 
     fn user_msg(from: Option<&str>, seq: Option<i64>, is_me: bool) -> DisplayItem {
+        let mut row = entry("user", json!("hi"), 1.0);
+        row.from = from.map(String::from);
+        row.seq = seq;
         DisplayItem::UserMsg {
-            entry: entry(from, seq),
+            entry: row,
             sender_name: "n".to_string(),
             sender_color: "#fff".to_string(),
             is_me,
@@ -1428,42 +1132,33 @@ mod can_edit_tests {
     // never the assume-self bootstrap fallback, other users, or seq-less rows.
     #[test]
     fn edit_requires_verified_self_and_seq() {
-        let me = Some("u1");
-        assert!(bubble_can_edit(
-            &user_msg(Some("user:u1:Ada"), Some(3), true),
-            me
-        ));
-        assert!(!bubble_can_edit(&user_msg(None, Some(3), true), me));
+        let ada = Some("user:u1:Ada");
+        let cases = [
+            (ada, Some(3), true, Some("u1"), true),
+            (None, Some(3), true, Some("u1"), false),
+            (ada, Some(3), true, None, false),
+            (Some("user:u2:Bob"), Some(3), true, Some("u1"), false),
+            (ada, Some(3), false, Some("u1"), false),
+            (ada, None, true, Some("u1"), false),
+        ];
+        for (from, seq, is_me, me, allowed) in cases {
+            let item = user_msg(from, seq, is_me);
+            assert_eq!(
+                bubble_can_edit(&item, me),
+                allowed,
+                "{from:?} {seq:?} {is_me} {me:?}"
+            );
+        }
+        let mut assistant = entry("Assistant", json!("hi"), 1.0);
+        assistant.seq = Some(3);
+        assistant.from = ada.map(Into::into);
         assert!(!bubble_can_edit(
-            &user_msg(Some("user:u1:Ada"), Some(3), true),
-            None
+            &DisplayItem::AssistantMsg(assistant.clone()),
+            Some("u1")
         ));
-        assert!(!bubble_can_edit(
-            &user_msg(Some("user:u2:Bob"), Some(3), true),
-            me
-        ));
-        assert!(!bubble_can_edit(
-            &user_msg(Some("user:u1:Ada"), Some(3), false),
-            me
-        ));
-        assert!(!bubble_can_edit(
-            &user_msg(Some("user:u1:Ada"), None, true),
-            me
-        ));
-        assert!(!bubble_can_edit(
-            &DisplayItem::AssistantMsg(entry(None, Some(3))),
-            me
-        ));
-    }
-
-    #[test]
-    fn fork_cut_is_before_user_after_agent() {
+        assert!(!bubble_is_user(&DisplayItem::AssistantMsg(assistant)));
+        assert!(bubble_is_user(&user_msg(None, Some(1), true)));
         assert_eq!(fork_up_to_seq(5, true), 4);
         assert_eq!(fork_up_to_seq(5, false), 5);
-        assert!(bubble_is_user(&user_msg(None, Some(1), true)));
-        assert!(!bubble_is_user(&DisplayItem::AssistantMsg(entry(
-            None,
-            Some(1)
-        ))));
     }
 }

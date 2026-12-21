@@ -35,16 +35,19 @@ pub fn ScheduleDetailModal(integration: Integration, on_close: EventHandler<()>)
         human_readable_cron(&cron_str, next_fire_at)
     };
 
+    let badge_text = if is_oneshot { "one-shot" } else { "recurring" };
+
     rsx! {
         DetailModal {
             title: integration.name.clone(),
-            badge_text: if is_oneshot { "one-shot".to_string() } else { "recurring".to_string() },
-            badge_class: "bg-purple-900/40 text-purple-300".to_string(),
+            badge_text,
+            badge_class: "bg-purple-900/40 text-purple-300",
             header_truncate: false,
             agent_id: integration.agent_id.clone(),
             integration_id: integration.id.clone(),
-            remove_noun: "schedule".to_string(),
-            removed_toast: "Schedule removed".to_string(),
+            noun: "schedule",
+            removed_toast: "Schedule removed",
+            hint: "To change this schedule, ask the agent — for example: \u{201C}Update this to fire daily at 10am instead.\u{201D} Direct edit isn't wired yet.",
             on_close: move |_| on_close.call(()),
 
             div {
@@ -56,7 +59,7 @@ pub fn ScheduleDetailModal(integration: Integration, on_close: EventHandler<()>)
                 }
 
                 if !is_oneshot {
-                    DetailField { label: "Schedule".to_string(),
+                    DetailField { label: "Schedule",
                         div {
                             class: "text-gray-100",
                             if let Some(human) = cron_human.clone() {
@@ -72,19 +75,19 @@ pub fn ScheduleDetailModal(integration: Integration, on_close: EventHandler<()>)
                 }
 
                 if let Some(fire_at) = next_fire_at {
-                    DetailField { label: "Next fire".to_string(),
+                    DetailField { label: "Next fire",
                         div { class: "text-gray-100", "{format_local_datetime(fire_at as f64)}" }
                         div { class: "text-[10px] text-gray-500", "{relative_future(fire_at as f64)}" }
                     }
                 }
 
                 if let Some(last) = last_fire_at {
-                    DetailField { label: "Last fire".to_string(),
+                    DetailField { label: "Last fire",
                         div { class: "text-gray-400", "{relative_time(last as f64)}" }
                     }
                 }
 
-                DetailField { label: "Message".to_string(),
+                DetailField { label: "Message",
                     div {
                         class: "px-2 py-1.5 bg-gray-950 border border-gray-800 rounded text-gray-200 whitespace-pre-wrap break-words font-mono text-[11px]",
                         "{cfg.message}"
@@ -92,21 +95,13 @@ pub fn ScheduleDetailModal(integration: Integration, on_close: EventHandler<()>)
                 }
 
                 if !is_oneshot {
-                    DetailField { label: "Status".to_string(),
+                    DetailField { label: "Status",
                         if cfg.enabled.unwrap_or(true) {
                             span { class: "text-emerald-400", "active" }
                         } else {
                             span { class: "text-gray-500", "paused" }
                         }
                     }
-                }
-            }
-
-            div {
-                class: "px-4 py-2 border-t border-gray-800 bg-gray-950/50",
-                div {
-                    class: "text-[10px] text-gray-500 leading-relaxed",
-                    "To change this schedule, ask the agent — for example: \u{201C}Update this to fire daily at 10am instead.\u{201D} Direct edit isn't wired yet."
                 }
             }
         }

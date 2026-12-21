@@ -11,8 +11,5 @@ pub use model::*;
 pub use panel::LoadoutView;
 pub use sections::*;
 
-#[cfg(feature = "ui-gallery")]
-pub mod preview;
-
 #[cfg(test)]
 mod tests;

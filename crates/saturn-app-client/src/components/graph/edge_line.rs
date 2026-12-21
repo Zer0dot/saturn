@@ -16,10 +16,9 @@ pub fn EdgeLine(
         None => (0.0, 0.0, 0.0, 0.0, "hidden"),
     };
 
-    // Log-scale weight: 0.8 at a fresh edge, ~1.15 at 10 msgs, ~1.5 at 100.
+    // Log-scale weight: 0.8 fresh, ~1.15 at 10 messages, ~1.5 at 100.
     let thickness = 0.8 + (1.0 + message_count as f64).ln() * 0.15;
 
-    // Pending-callback edges pop amber (unmissable); resolved ones stay whisper-gold.
     let (stroke, dash) = if pending_callback {
         ("rgba(232,154,60,0.85)", "8,4")
     } else {
@@ -43,8 +42,7 @@ pub fn EdgeLine(
     }
 }
 
-/// Dashed edge from an `ask_agent` asker to the target while a fork answers
-/// (the fork itself orbits the target, rendered elsewhere). Removed on resolve.
+/// Dashed asker-to-target edge while an `ask_agent` fork answers.
 #[component]
 pub fn AskedEdgeLine(
     callback_id: String,
@@ -63,7 +61,6 @@ pub fn AskedEdgeLine(
             x2: "{x2}",
             y2: "{y2}",
             visibility: "{visibility}",
-            // Higher opacity than resolved edges so the transient ask reads as live.
             stroke: "rgba(212,168,87,0.75)",
             stroke_width: "1.2",
             stroke_dasharray: "4,4",

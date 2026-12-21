@@ -1,4 +1,4 @@
-//! Existing graph → controlled Shell view. No fetching, graph mutation, or goal inference.
+//! Graph → controlled Shell view. No fetching or graph mutation.
 use crate::models::{AgentNode, AgentStatus as RuntimeStatus, GraphState};
 use saturn_app_client::surfaces::shell::{AgentCapabilities, AgentRow, AgentStatus, AvatarShape};
 use std::collections::{HashMap, HashSet};
@@ -7,7 +7,7 @@ pub fn visible(node: &AgentNode) -> bool {
     node.status != RuntimeStatus::Terminated && node.ephemeral_parent_id.is_none()
 }
 pub fn persistent(node: &AgentNode) -> bool {
-    visible(node) && !node.id.starts_with("local-") && node.ephemeral_parent_id.is_none()
+    visible(node) && !node.id.starts_with("local-")
 }
 pub fn capabilities(node: &AgentNode) -> AgentCapabilities {
     let persistent = persistent(node);
@@ -46,7 +46,6 @@ pub(super) struct NavigationNode {
     role: Option<String>,
     status: RuntimeStatus,
     parent_id: Option<String>,
-    ephemeral_parent_id: Option<String>,
     avatar_path: Option<String>,
 }
 
@@ -64,7 +63,6 @@ pub(super) fn nodes(graph: &GraphState) -> HashMap<String, NavigationNode> {
                     role: node.role.clone(),
                     status: node.status.clone(),
                     parent_id: node.parent_id.clone(),
-                    ephemeral_parent_id: node.ephemeral_parent_id.clone(),
                     avatar_path: node.avatar_path.clone(),
                 },
             )
@@ -88,99 +86,59 @@ pub(super) fn rows_from_nodes(
     let mut children: HashMap<&str, Vec<&NavigationNode>> = HashMap::new();
     let mut roots = Vec::new();
     for node in nodes.values() {
-        let parent = node
-            .ephemeral_parent_id
-            .as_deref()
-            .or(node.parent_id.as_deref());
-        if let Some(parent) = parent.filter(|p| *p != node.id && nodes.contains_key(*p)) {
-            children.entry(parent).or_default().push(node);
-        } else {
-            roots.push(node);
+        match node.parent_id.as_deref() {
+            Some(parent) if parent != node.id && nodes.contains_key(parent) => {
+                children.entry(parent).or_default().push(node);
+            }
+            _ => roots.push(node),
         }
     }
     sorted(&mut roots);
     for group in children.values_mut() {
         sorted(group);
     }
+    // Cycles and orphaned lineage still show, once each, after the true roots.
+    let mut all: Vec<_> = nodes.values().collect();
+    sorted(&mut all);
     let mut result = Vec::new();
-    let mut visited = HashSet::new();
-    fn walk(
-        node: &NavigationNode,
-        depth: u8,
-        children: &HashMap<&str, Vec<&NavigationNode>>,
-        seen: &mut HashSet<String>,
-        result: &mut Vec<AgentRow>,
-        favorites: &HashSet<String>,
-        connected: bool,
-    ) {
-        if !seen.insert(node.id.clone()) {
-            return;
-        }
-        result.push(AgentRow {
-            avatar_src: node
-                .avatar_path
-                .as_deref()
-                .map(crate::helpers::files::upload_url),
-            id: node.id.clone(),
-            name: node.title.clone(),
-            role: node.role.clone().unwrap_or_default(),
-            initial: node
-                .title
-                .chars()
-                .find(|c| !c.is_whitespace())
-                .map(|c| c.to_uppercase().collect())
-                .unwrap_or_else(|| "?".into()),
-            shape: AvatarShape::Circle,
-            depth,
-            status: status(&node.status),
-            stale: !connected,
-            favorite: favorites.contains(&node.id),
-        });
-        if let Some(group) = children.get(node.id.as_str()) {
-            for child in group {
-                walk(
-                    child,
-                    depth.saturating_add(1),
-                    children,
-                    seen,
-                    result,
-                    favorites,
-                    connected,
-                );
+    let mut seen = HashSet::new();
+    for start in roots.into_iter().chain(all) {
+        let mut stack = vec![(start, 0u8)];
+        while let Some((node, depth)) = stack.pop() {
+            if !seen.insert(node.id.as_str()) {
+                continue;
+            }
+            result.push(row(node, depth, favorites, connected));
+            if let Some(group) = children.get(node.id.as_str()) {
+                let next = depth.saturating_add(1);
+                stack.extend(group.iter().rev().map(|child| (*child, next)));
             }
         }
     }
-    for root in roots {
-        walk(
-            root,
-            0,
-            &children,
-            &mut visited,
-            &mut result,
-            favorites,
-            connected,
-        );
-    }
-    // Corrupt cycles/orphaned lineage are still discoverable, once each. Stable order.
-    let mut remaining: Vec<_> = nodes
-        .values()
-        .filter(|node| !visited.contains(&node.id))
-        .collect();
-    sorted(&mut remaining);
-    for node in remaining {
-        if !visited.contains(&node.id) {
-            walk(
-                node,
-                0,
-                &children,
-                &mut visited,
-                &mut result,
-                favorites,
-                connected,
-            );
-        }
-    }
     result
+}
+
+fn row(node: &NavigationNode, depth: u8, favorites: &HashSet<String>, connected: bool) -> AgentRow {
+    AgentRow {
+        avatar_src: node
+            .avatar_path
+            .as_deref()
+            .map(crate::helpers::files::upload_url),
+        id: node.id.clone(),
+        name: node.title.clone(),
+        role: node.role.clone().unwrap_or_default(),
+        initial: node
+            .title
+            .chars()
+            .find(|c| !c.is_whitespace())
+            .map(|c| c.to_uppercase().collect())
+            .unwrap_or_else(|| "?".into()),
+        shape: AvatarShape::Circle,
+        depth,
+        status: status(&node.status),
+        stale: !connected,
+        favorite: favorites.contains(&node.id),
+    }
 }
 
 #[cfg(test)]
@@ -202,19 +160,27 @@ mod tests {
             node("r", "Zeta", None),
             node("b", "Same", Some("r")),
             node("a", "Same", Some("r")),
+            node("c", "Child", Some("a")),
             node("o", "Orphan", Some("missing")),
             node("x", "Cycle", Some("y")),
             node("y", "Cycle", Some("x")),
         ] {
             g.nodes.insert(n.id.clone(), n);
         }
-        let got = rows(&g, &HashSet::new(), true);
-        assert_eq!(got.len(), 6);
-        assert_eq!(got.iter().filter(|n| n.id == "x").count(), 1);
-        let i = got.iter().position(|n| n.id == "r").unwrap();
-        assert_eq!(got[i + 1].id, "a");
-        assert_eq!(got[i + 2].id, "b");
-        assert_eq!(got[i + 1].depth, 1);
+        let got: Vec<_> = rows(&g, &HashSet::new(), true)
+            .into_iter()
+            .map(|row| (row.id, row.depth))
+            .collect();
+        let want = [
+            ("o", 0),
+            ("r", 0),
+            ("a", 1),
+            ("c", 2),
+            ("b", 1),
+            ("x", 0),
+            ("y", 1),
+        ];
+        assert_eq!(got, want.map(|(id, depth)| (id.to_owned(), depth)));
     }
     #[test]
     fn truthful_stale_status_and_terminated_are_not_idle_rows() {

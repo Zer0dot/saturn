@@ -1,6 +1,6 @@
-//! The microVM backend seam: one tenant OCI image, one `Runtime` impl per
-//! hypervisor (KVM on Linux, Hypervisor.framework on Apple Silicon), both
-//! through libkrun. [`host_runtime`] selects the platform impl.
+//! The microVM backend seam: one tenant OCI image booted through libkrun on
+//! KVM (Linux) or Hypervisor.framework (Apple Silicon). [`host_runtime`]
+//! builds the platform's runtime.
 
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
@@ -136,55 +136,43 @@ pub trait Runtime {
     fn is_running(&self) -> bool;
 }
 
-/// The platform's hypervisor backend: KVM on Linux, Hypervisor.framework on
-/// Apple Silicon.
-#[cfg(target_os = "linux")]
-pub type HostRuntime = KvmRuntime;
-#[cfg(target_os = "macos")]
-pub type HostRuntime = HvfRuntime;
+/// libkrun on KVM (Linux) or Hypervisor.framework (Apple Silicon) with a
+/// pidfile-backed lifecycle. `boot` needs the `libkrun` feature, so the default
+/// build links no libkrun.
+pub struct HostRuntime {
+    pid_file: PathBuf,
+    /// Guest console log destination.
+    #[cfg_attr(not(feature = "libkrun"), allow(dead_code))]
+    log_file: PathBuf,
+    /// passt (Linux) or gvproxy (macOS).
+    net_pid_file: PathBuf,
+}
 
 /// The single construction site selecting the platform runtime.
 pub fn host_runtime(cfg: &crate::config::Config) -> HostRuntime {
     #[cfg(target_os = "linux")]
-    {
-        KvmRuntime::new(cfg.pid_file(), cfg.log_file(), cfg.passt_pid_file())
-    }
+    let net_pid_file = cfg.passt_pid_file();
     #[cfg(target_os = "macos")]
-    {
-        HvfRuntime::new(cfg.pid_file(), cfg.log_file(), cfg.gvproxy_pid_file())
+    let net_pid_file = cfg.gvproxy_pid_file();
+    HostRuntime {
+        pid_file: cfg.pid_file(),
+        log_file: cfg.log_file(),
+        net_pid_file,
     }
 }
 
-/// Linux / KVM backend with a pidfile-backed lifecycle. `boot` needs the
-/// `libkrun` feature, so the default build links no `libkrun.so`.
-#[cfg(target_os = "linux")]
-pub struct KvmRuntime {
-    pid_file: PathBuf,
-    /// Guest console log destination.
-    #[cfg_attr(not(feature = "libkrun"), allow(dead_code))]
-    log_file: PathBuf,
-    passt_pid_file: PathBuf,
-}
-
-#[cfg(target_os = "linux")]
-impl KvmRuntime {
-    pub fn new(pid_file: PathBuf, log_file: PathBuf, passt_pid_file: PathBuf) -> Self {
-        Self {
-            pid_file,
-            log_file,
-            passt_pid_file,
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl Runtime for KvmRuntime {
+impl Runtime for HostRuntime {
     #[cfg(not(feature = "libkrun"))]
     fn boot(&self, _spec: &VmSpec) -> Result<()> {
+        let lib = if cfg!(target_os = "macos") {
+            "libkrun.dylib"
+        } else {
+            "libkrun.so"
+        };
         anyhow::bail!(
             "this build has no libkrun backend — install the packaged release \
              (https://github.com/Zer0dot/saturn-selfhost) or rebuild with \
-             `--features libkrun` with libkrun.so and its headers available"
+             `--features libkrun` with {lib} and its headers available"
         )
     }
 
@@ -194,72 +182,14 @@ impl Runtime for KvmRuntime {
     }
 
     fn shutdown(&self) -> Result<()> {
-        // running_pid checks the recorded start time: never a reused PID.
-        if let Some(pid) = crate::proc::running_pid(&self.pid_file) {
-            crate::proc::terminate(pid)?;
+        // running_pid checks the recorded start time: never a reused PID. The
+        // net backend outlives `up`; unstopped it leaks its listener/sockets.
+        for pid_file in [&self.pid_file, &self.net_pid_file] {
+            if let Some(pid) = crate::proc::running_pid(pid_file) {
+                crate::proc::terminate(pid)?;
+            }
+            crate::proc::clear(pid_file);
         }
-        crate::proc::clear(&self.pid_file);
-        // passt outlives `up`; unstopped it leaks a listener.
-        if let Some(pid) = crate::proc::running_pid(&self.passt_pid_file) {
-            crate::proc::terminate(pid)?;
-        }
-        crate::proc::clear(&self.passt_pid_file);
-        Ok(())
-    }
-
-    fn is_running(&self) -> bool {
-        crate::proc::running_pid(&self.pid_file).is_some()
-    }
-}
-
-/// macOS / Hypervisor.framework backend (Apple Silicon). Same pidfile-backed
-/// lifecycle as [`KvmRuntime`], with gvproxy as the network backend to reap.
-#[cfg(target_os = "macos")]
-pub struct HvfRuntime {
-    pid_file: PathBuf,
-    /// Guest console log destination.
-    #[cfg_attr(not(feature = "libkrun"), allow(dead_code))]
-    log_file: PathBuf,
-    gvproxy_pid_file: PathBuf,
-}
-
-#[cfg(target_os = "macos")]
-impl HvfRuntime {
-    pub fn new(pid_file: PathBuf, log_file: PathBuf, gvproxy_pid_file: PathBuf) -> Self {
-        Self {
-            pid_file,
-            log_file,
-            gvproxy_pid_file,
-        }
-    }
-}
-
-#[cfg(target_os = "macos")]
-impl Runtime for HvfRuntime {
-    #[cfg(not(feature = "libkrun"))]
-    fn boot(&self, _spec: &VmSpec) -> Result<()> {
-        anyhow::bail!(
-            "this build has no libkrun backend — install the packaged release \
-             (https://github.com/Zer0dot/saturn-selfhost) or rebuild with \
-             `--features libkrun` with libkrun.dylib and its headers available"
-        )
-    }
-
-    #[cfg(feature = "libkrun")]
-    fn boot(&self, spec: &VmSpec) -> Result<()> {
-        crate::libkrun::boot(spec, &self.pid_file, &self.log_file)
-    }
-
-    fn shutdown(&self) -> Result<()> {
-        if let Some(pid) = crate::proc::running_pid(&self.pid_file) {
-            crate::proc::terminate(pid)?;
-        }
-        crate::proc::clear(&self.pid_file);
-        // gvproxy outlives `up`; unstopped it leaks its sockets.
-        if let Some(pid) = crate::proc::running_pid(&self.gvproxy_pid_file) {
-            crate::proc::terminate(pid)?;
-        }
-        crate::proc::clear(&self.gvproxy_pid_file);
         Ok(())
     }
 
@@ -274,11 +204,11 @@ mod tests {
 
     #[test]
     fn featureless_boot_error_points_at_the_packaged_release() {
-        let rt = KvmRuntime::new(
-            PathBuf::from("/nonexistent/pid"),
-            PathBuf::from("/dev/null"),
-            PathBuf::from("/nonexistent/passt.pid"),
-        );
+        let rt = HostRuntime {
+            pid_file: PathBuf::from("/nonexistent/pid"),
+            log_file: PathBuf::from("/dev/null"),
+            net_pid_file: PathBuf::from("/nonexistent/passt.pid"),
+        };
         let err = rt
             .boot(&VmSpec {
                 rootfs: PathBuf::new(),
@@ -307,6 +237,16 @@ mod tests {
             })
             .unwrap_err();
         assert!(err.to_string().contains("packaged release"));
+        assert!(err.to_string().contains("libkrun.so"));
+    }
+
+    #[test]
+    fn linux_host_runtime_tracks_the_vm_and_passt_pidfiles() {
+        let p = std::path::Path::new("/nonexistent");
+        let cfg = crate::config::Config::resolve(p, p, p, Some(p), |_| None).unwrap();
+        let rt = host_runtime(&cfg);
+        assert_eq!(rt.pid_file, cfg.pid_file());
+        assert_eq!(rt.net_pid_file, cfg.passt_pid_file());
     }
 
     #[test]
@@ -318,9 +258,15 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let vm_pid = dir.join("vm.pid");
         let passt_pid = dir.join("passt.pid");
+        std::fs::write(&vm_pid, "2000000000 0").unwrap();
         std::fs::write(&passt_pid, "2000000000 0").unwrap();
-        let rt = KvmRuntime::new(vm_pid, PathBuf::from("/dev/null"), passt_pid.clone());
+        let rt = HostRuntime {
+            pid_file: vm_pid.clone(),
+            log_file: PathBuf::from("/dev/null"),
+            net_pid_file: passt_pid.clone(),
+        };
         rt.shutdown().unwrap();
+        assert!(!vm_pid.exists(), "vm pidfile must be cleared");
         assert!(!passt_pid.exists(), "passt pidfile must be cleared");
     }
 

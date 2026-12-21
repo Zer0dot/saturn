@@ -40,7 +40,7 @@ fn is_duplicate_file(
 /// One agent's chat-composer draft.
 #[derive(Clone, PartialEq)]
 pub struct ChatDraft {
-    #[cfg(feature = "ui-production")]
+    #[cfg_attr(not(feature = "ui-production"), allow(dead_code))]
     pub revision: u64,
     pub text: String,
     pub files: Vec<PendingFile>,
@@ -53,7 +53,6 @@ pub struct ChatDraft {
 impl Default for ChatDraft {
     fn default() -> Self {
         Self {
-            #[cfg(feature = "ui-production")]
             revision: 0,
             text: String::new(),
             files: Vec::new(),
@@ -77,7 +76,6 @@ pub enum FileAdd {
 /// caller's job — methods return removed files so state stays web_sys-free.
 #[derive(Clone, PartialEq, Default)]
 pub struct DraftsState {
-    #[cfg(feature = "ui-production")]
     next_chat_revision: u64,
     pub chat: HashMap<String, ChatDraft>,
     pub ask: HashMap<String, String>,
@@ -107,15 +105,11 @@ impl DraftsState {
 
     pub fn chat_mut(&mut self, id: &str) -> &mut ChatDraft {
         let draft = self.chat.entry(id.to_string()).or_default();
-        #[cfg(feature = "ui-production")]
-        {
-            self.next_chat_revision = self.next_chat_revision.wrapping_add(1);
-            draft.revision = self.next_chat_revision;
-        }
+        self.next_chat_revision = self.next_chat_revision.wrapping_add(1);
+        draft.revision = self.next_chat_revision;
         draft
     }
 
-    #[cfg(feature = "ui-production")]
     fn bump_existing_chat(&mut self, id: &str) {
         if self.chat.contains_key(id) {
             self.chat_mut(id);
@@ -210,7 +204,6 @@ impl DraftsState {
         };
         file.status = status;
         file.uploaded_path = path;
-        #[cfg(feature = "ui-production")]
         self.bump_existing_chat(id);
         true
     }
@@ -219,7 +212,6 @@ impl DraftsState {
         let draft = self.chat.get_mut(id)?;
         let idx = draft.files.iter().position(|f| f.local_id == local_id)?;
         let file = draft.files.remove(idx);
-        #[cfg(feature = "ui-production")]
         self.bump_existing_chat(id);
         self.prune_if_default(id);
         Some(file)
@@ -237,7 +229,6 @@ impl DraftsState {
             }
             None => Vec::new(),
         };
-        #[cfg(feature = "ui-production")]
         self.bump_existing_chat(id);
         self.prune_if_default(id);
         files
@@ -298,10 +289,9 @@ impl DraftsState {
             .collect();
         let ask = ask.into_iter().filter(|(_, t)| !t.is_empty()).collect();
         Self {
-            #[cfg(feature = "ui-production")]
-            next_chat_revision: 0,
             chat,
             ask,
+            ..Default::default()
         }
     }
 }
@@ -310,309 +300,151 @@ impl DraftsState {
 mod tests {
     use super::*;
 
-    fn pending(name: &str, size_bytes: u64, last_modified: f64) -> PendingFile {
-        PendingFile {
-            local_id: 0,
-            name: name.into(),
-            mime_type: "text/plain".into(),
-            size_bytes,
-            last_modified,
-            preview_url: None,
-            status: UploadStatus::Done,
-            uploaded_path: Some("/uploads/x".into()),
-        }
+    fn add(drafts: &mut DraftsState, id: &str, name: &str, n: u64) -> FileAdd {
+        drafts.add_file(id, name.into(), "image/png".into(), n, n as f64, None)
+    }
+
+    fn upload(drafts: &mut DraftsState, id: &str, local_id: usize, name: &str, n: u64) -> bool {
+        let path = Some(format!("/up/{name}"));
+        drafts.set_upload_result(id, local_id, name, n, n as f64, UploadStatus::Done, path)
     }
 
     #[test]
-    fn dedupes_only_when_last_modified_also_matches() {
-        // Same name+size; assert the match flips solely on last_modified.
-        let existing = pending("report.csv", 1024, 1_700_000_000_000.0);
-        assert!(is_duplicate_file(
-            &existing,
-            "report.csv",
-            1024,
-            1_700_000_000_000.0
-        ));
-        assert!(!is_duplicate_file(
-            &existing,
-            "report.csv",
-            1024,
-            1_700_000_000_001.0
-        ));
-    }
-
-    #[test]
-    fn not_duplicate_when_name_or_size_differ() {
-        let existing = pending("report.csv", 1024, 1_700_000_000_000.0);
-        assert!(!is_duplicate_file(
-            &existing,
-            "other.csv",
-            1024,
-            1_700_000_000_000.0
-        ));
-        assert!(!is_duplicate_file(
-            &existing,
-            "report.csv",
-            2048,
-            1_700_000_000_000.0
-        ));
-    }
-
-    #[test]
-    fn chat_text_empty_for_unknown_agent() {
-        let drafts = DraftsState::default();
-        assert_eq!(drafts.chat_text("nope"), "");
-        assert_eq!(drafts.ask_text("nope"), "");
-    }
-
-    #[test]
-    fn chat_drafts_keyed_per_agent_are_independent() {
+    fn text_drafts_are_per_agent_and_per_composer() {
         let mut drafts = DraftsState::default();
+        assert_eq!((drafts.chat_text("a"), drafts.ask_text("a")), ("", ""));
         drafts.set_chat_text("a", "draft for a".into());
         drafts.set_chat_text("b", "draft for b".into());
         drafts.set_chat_text("b", "edited b".into());
-        assert_eq!(drafts.chat_text("a"), "draft for a");
-        assert_eq!(drafts.chat_text("b"), "edited b");
-        assert_eq!(drafts.chat_text("c"), "");
-    }
-
-    #[test]
-    fn ask_and_chat_maps_are_independent() {
-        let mut drafts = DraftsState::default();
-        drafts.set_chat_text("a", "chat".into());
         drafts.set_ask_text("a", "ask".into());
         drafts.clear_ask("a");
-        assert_eq!(drafts.chat_text("a"), "chat");
+        assert_eq!(drafts.chat_text("a"), "draft for a");
+        assert_eq!(drafts.chat_text("b"), "edited b");
         assert_eq!(drafts.ask_text("a"), "");
     }
 
     #[test]
-    fn add_file_assigns_monotonic_local_ids() {
+    fn add_file_ids_are_per_agent_and_dedup_needs_name_size_and_mtime() {
         let mut drafts = DraftsState::default();
-        let a = drafts.add_file("a", "x.png".into(), "image/png".into(), 1, 1.0, None);
-        let b = drafts.add_file("a", "y.png".into(), "image/png".into(), 2, 2.0, None);
-        assert_eq!(a, FileAdd::Added(0));
-        assert_eq!(b, FileAdd::Added(1));
-        // Ids are per-agent, not global.
-        let other = drafts.add_file("b", "z.png".into(), "image/png".into(), 3, 3.0, None);
-        assert_eq!(other, FileAdd::Added(0));
+        assert_eq!(add(&mut drafts, "a", "x.png", 1), FileAdd::Added(0));
+        assert_eq!(add(&mut drafts, "a", "y.png", 2), FileAdd::Added(1));
+        assert_eq!(add(&mut drafts, "b", "z.png", 3), FileAdd::Added(0));
+        assert_eq!(add(&mut drafts, "a", "x.png", 1), FileAdd::Existing(0));
+        // An in-place edit (new mtime) re-uploads instead of reusing the path.
+        let edited = drafts.add_file("a", "x.png".into(), "image/png".into(), 1, 9.0, None);
+        assert_eq!(edited, FileAdd::Added(2));
+        let resized = drafts.add_file("a", "x.png".into(), "image/png".into(), 2, 1.0, None);
+        assert_eq!(resized, FileAdd::Added(3));
+        assert_eq!(add(&mut drafts, "a", "w.png", 1), FileAdd::Added(4));
     }
 
     #[test]
-    fn add_file_dedups_on_name_size_and_mtime() {
+    fn upload_results_match_file_identity_and_follow_rekey() {
         let mut drafts = DraftsState::default();
-        drafts.add_file("a", "x.png".into(), "image/png".into(), 1, 1.0, None);
-        let dup = drafts.add_file("a", "x.png".into(), "image/png".into(), 1, 1.0, None);
-        assert_eq!(dup, FileAdd::Existing(0));
-        assert_eq!(drafts.chat["a"].files.len(), 1);
-    }
-
-    #[test]
-    fn add_file_readds_when_last_modified_differs() {
-        let mut drafts = DraftsState::default();
-        drafts.add_file("a", "x.png".into(), "image/png".into(), 1, 1.0, None);
-        let readd = drafts.add_file("a", "x.png".into(), "image/png".into(), 1, 2.0, None);
-        assert_eq!(readd, FileAdd::Added(1));
-    }
-
-    #[test]
-    fn set_upload_result_updates_status_and_path() {
-        let mut drafts = DraftsState::default();
-        drafts.add_file("a", "x.png".into(), "image/png".into(), 1, 1.0, None);
-        assert!(drafts.set_upload_result(
-            "a",
-            0,
-            "x.png",
-            1,
-            1.0,
-            UploadStatus::Done,
-            Some("/up/x".into())
-        ));
+        assert!(!upload(&mut drafts, "a", 0, "x.png", 1), "no draft");
+        add(&mut drafts, "a", "x.png", 1);
+        assert!(!upload(&mut drafts, "a", 99, "x.png", 1), "no file");
+        assert!(upload(&mut drafts, "a", 0, "x.png", 1));
         let file = &drafts.chat["a"].files[0];
         assert_eq!(file.status, UploadStatus::Done);
-        assert_eq!(file.uploaded_path.as_deref(), Some("/up/x"));
-    }
+        assert_eq!(file.uploaded_path.as_deref(), Some("/up/x.png"));
 
-    #[test]
-    fn set_upload_result_false_when_agent_or_file_missing() {
-        let mut drafts = DraftsState::default();
-        assert!(!drafts.set_upload_result("a", 0, "x.png", 1, 1.0, UploadStatus::Done, None));
-        drafts.add_file("a", "x.png".into(), "image/png".into(), 1, 1.0, None);
-        assert!(!drafts.set_upload_result("a", 99, "x.png", 1, 1.0, UploadStatus::Done, None));
-    }
-
-    #[test]
-    fn stale_upload_result_after_id_reuse_is_rejected() {
-        let mut drafts = DraftsState::default();
-        // File A uploads, is removed, entry prunes, file B reuses local_id 0.
-        drafts.add_file("a", "a.png".into(), "image/png".into(), 1, 1.0, None);
+        // A removed file's stale future must not mislabel an id-reusing file.
         drafts.remove_file("a", 0);
-        drafts.add_file("a", "b.png".into(), "image/png".into(), 2, 2.0, None);
-        // A's stale future must not mislabel B; B's own result still lands.
-        assert!(!drafts.set_upload_result(
-            "a",
-            0,
-            "a.png",
-            1,
-            1.0,
-            UploadStatus::Done,
-            Some("/up/a".into())
-        ));
+        add(&mut drafts, "a", "b.png", 2);
+        assert!(!upload(&mut drafts, "a", 0, "x.png", 1));
         assert_eq!(drafts.chat["a"].files[0].uploaded_path, None);
-        assert!(drafts.set_upload_result(
-            "a",
-            0,
-            "b.png",
-            2,
-            2.0,
-            UploadStatus::Done,
-            Some("/up/b".into())
-        ));
+        assert!(upload(&mut drafts, "a", 0, "b.png", 2));
+
+        add(&mut drafts, "local-1", "x.png", 1);
+        drafts.rekey_node("local-1", "uuid-1");
+        assert!(upload(&mut drafts, "uuid-1", 0, "x.png", 1));
     }
 
     #[cfg(feature = "ui-production")]
     #[test]
     fn pasted_image_retry_keeps_the_original_upload_identity() {
         let mut drafts = DraftsState::default();
-        drafts.add_file("a", "image.png".into(), "image/png".into(), 12, 1.0, None);
-        let first = drafts.start_upload("a", 0).unwrap();
-        assert!(drafts.set_upload_result(
-            "a",
-            0,
-            &first.name,
-            first.size_bytes,
-            first.last_modified,
-            UploadStatus::Error("retry".into()),
-            None,
-        ));
-        let retry = drafts.start_upload("a", 0).unwrap();
-        assert_eq!(retry.status, UploadStatus::Uploading);
-        assert!(drafts.set_upload_result(
-            "a",
-            0,
-            &retry.name,
-            retry.size_bytes,
-            retry.last_modified,
-            UploadStatus::Done,
-            Some("/up/image.png".into()),
-        ));
+        add(&mut drafts, "a", "image.png", 12);
+        for status in [UploadStatus::Error("retry".into()), UploadStatus::Done] {
+            let file = drafts.start_upload("a", 0).unwrap();
+            assert_eq!(file.status, UploadStatus::Uploading);
+            assert!(drafts.set_upload_result(
+                "a",
+                0,
+                &file.name,
+                file.size_bytes,
+                file.last_modified,
+                status,
+                None,
+            ));
+        }
         assert_eq!(drafts.chat["a"].files[0].status, UploadStatus::Done);
     }
 
     #[test]
-    fn remove_file_returns_file_and_drops_it() {
+    fn remove_and_clear_return_files_and_keep_sticky_priority() {
         let mut drafts = DraftsState::default();
         drafts.set_chat_text("a", "keep me".into());
-        drafts.add_file("a", "x.png".into(), "image/png".into(), 1, 1.0, None);
+        add(&mut drafts, "a", "x.png", 1);
         let removed = drafts.remove_file("a", 0);
-        assert_eq!(removed.map(|f| f.name), Some("x.png".to_string()));
+        assert_eq!(removed.map(|f| f.name).as_deref(), Some("x.png"));
         assert!(drafts.chat["a"].files.is_empty());
         assert!(drafts.remove_file("a", 0).is_none());
-    }
 
-    #[test]
-    fn clear_chat_returns_files_and_keeps_priority() {
-        let mut drafts = DraftsState::default();
-        drafts.set_chat_text("a", "hello".into());
-        drafts.add_file("a", "x.png".into(), "image/png".into(), 1, 1.0, None);
+        add(&mut drafts, "a", "x.png", 1);
         drafts.chat_mut("a").is_priority = false;
         drafts.chat_mut("a").manual_height = Some(120.0);
-        let files = drafts.clear_chat("a");
-        assert_eq!(files.len(), 1);
+        assert_eq!(drafts.clear_chat("a").len(), 1);
         let draft = &drafts.chat["a"];
         assert_eq!(draft.text, "");
         assert!(draft.files.is_empty());
         assert_eq!(draft.manual_height, None);
         assert!(!draft.is_priority);
         assert!(drafts.clear_chat("missing").is_empty());
-    }
+        let (chat, ask) = drafts.persisted_texts();
+        assert!(chat.is_empty() && ask.is_empty());
 
-    #[test]
-    fn rekey_node_moves_chat_and_ask_entries() {
-        let mut drafts = DraftsState::default();
-        drafts.set_chat_text("local-1", "typed early".into());
-        drafts.set_ask_text("local-1", "ask early".into());
-        drafts.rekey_node("local-1", "uuid-1");
-        assert_eq!(drafts.chat_text("uuid-1"), "typed early");
-        assert_eq!(drafts.ask_text("uuid-1"), "ask early");
-        assert!(!drafts.chat.contains_key("local-1"));
-        assert!(!drafts.ask.contains_key("local-1"));
-    }
-
-    #[test]
-    fn rekey_node_noop_when_absent_and_leaves_others() {
-        let mut drafts = DraftsState::default();
-        drafts.set_chat_text("other", "keep".into());
-        drafts.rekey_node("local-9", "uuid-9");
-        assert_eq!(drafts.chat_text("other"), "keep");
-        assert!(!drafts.chat.contains_key("uuid-9"));
-    }
-
-    #[test]
-    fn upload_result_lands_under_new_id_after_rekey() {
-        let mut drafts = DraftsState::default();
-        drafts.add_file("local-1", "x.png".into(), "image/png".into(), 1, 1.0, None);
-        drafts.rekey_node("local-1", "uuid-1");
-        assert!(drafts.set_upload_result(
-            "uuid-1",
-            0,
-            "x.png",
-            1,
-            1.0,
-            UploadStatus::Done,
-            Some("/up/x".into())
-        ));
-    }
-
-    #[test]
-    fn remove_agent_drops_both_maps_and_returns_files() {
-        let mut drafts = DraftsState::default();
-        drafts.set_chat_text("a", "bye".into());
-        drafts.add_file("a", "x.png".into(), "image/png".into(), 1, 1.0, None);
+        add(&mut drafts, "a", "x.png", 1);
         drafts.set_ask_text("a", "ask".into());
-        let files = drafts.remove_agent("a");
-        assert_eq!(files.len(), 1);
+        assert_eq!(drafts.remove_agent("a").len(), 1);
         assert!(!drafts.chat.contains_key("a"));
         assert!(!drafts.ask.contains_key("a"));
     }
 
     #[test]
+    fn rekey_node_moves_chat_and_ask_entries_only_when_present() {
+        let mut drafts = DraftsState::default();
+        drafts.set_chat_text("local-1", "typed early".into());
+        drafts.set_ask_text("local-1", "ask early".into());
+        drafts.rekey_node("local-1", "uuid-1");
+        drafts.rekey_node("local-9", "uuid-9");
+        assert_eq!(drafts.chat_text("uuid-1"), "typed early");
+        assert_eq!(drafts.ask_text("uuid-1"), "ask early");
+        let mut chat_keys: Vec<&String> = drafts.chat.keys().collect();
+        chat_keys.extend(drafts.ask.keys());
+        assert_eq!(chat_keys, ["uuid-1", "uuid-1"]);
+    }
+
+    #[test]
     fn default_entries_are_pruned_not_accumulated() {
         let mut drafts = DraftsState::default();
-        // Type-then-erase must not leave a live empty entry behind.
         drafts.set_chat_text("a", "temp".into());
         drafts.set_chat_text("a", String::new());
-        assert!(!drafts.chat.contains_key("a"));
-        // clear_chat on a default-priority draft evicts the whole entry.
         drafts.set_chat_text("b", "sent".into());
         drafts.clear_chat("b");
-        assert!(!drafts.chat.contains_key("b"));
+        add(&mut drafts, "d", "x.png", 1);
+        drafts.remove_file("d", 0);
         // Non-default session fields keep the entry alive through text erase.
         drafts.set_chat_text("c", "temp".into());
         drafts.chat_mut("c").is_priority = false;
         drafts.set_chat_text("c", String::new());
-        assert!(!drafts.chat["c"].is_priority);
-        // Removing the last file of an otherwise-default draft evicts it.
-        drafts.add_file("d", "x.png".into(), "image/png".into(), 1, 1.0, None);
-        drafts.remove_file("d", 0);
-        assert!(!drafts.chat.contains_key("d"));
-        // A drag-resized height alone also keeps the entry alive.
         drafts.set_chat_text("e", "temp".into());
         drafts.chat_mut("e").manual_height = Some(120.0);
         drafts.set_chat_text("e", String::new());
-        assert_eq!(drafts.chat["e"].manual_height, Some(120.0));
-    }
-
-    #[test]
-    fn cleared_entry_skips_persistence_but_keeps_session_fields() {
-        let mut drafts = DraftsState::default();
-        drafts.set_chat_text("a", "hello".into());
-        drafts.chat_mut("a").is_priority = false;
-        drafts.clear_chat("a");
-        let (chat, ask) = drafts.persisted_texts();
-        assert!(chat.is_empty() && ask.is_empty());
-        // In-session re-open still sees the sticky priority.
-        assert!(!drafts.chat["a"].is_priority);
+        let mut kept: Vec<&String> = drafts.chat.keys().collect();
+        kept.sort();
+        assert_eq!(kept, ["c", "e"]);
     }
 
     #[test]
@@ -620,7 +452,7 @@ mod tests {
         let mut drafts = DraftsState::default();
         drafts.set_chat_text("a", "chat a".into());
         drafts.set_chat_text("empty", String::new());
-        drafts.add_file("a", "x.png".into(), "image/png".into(), 1, 1.0, None);
+        add(&mut drafts, "a", "x.png", 1);
         drafts.chat_mut("a").is_priority = false;
         drafts.set_ask_text("b", "ask b".into());
         drafts.set_ask_text("empty", String::new());
@@ -631,7 +463,6 @@ mod tests {
         assert_eq!(restored.ask_text("b"), "ask b");
         assert!(!restored.chat.contains_key("empty"));
         assert!(!restored.ask.contains_key("empty"));
-        // Session-only fields reset to defaults on restore.
         let a = &restored.chat["a"];
         assert!(a.files.is_empty());
         assert!(a.is_priority);

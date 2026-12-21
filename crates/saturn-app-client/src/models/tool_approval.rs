@@ -373,8 +373,10 @@ mod tests {
         }
     }
 
+    const UNREADABLE: &str = r#"{"mode":"auto","rules":null,"second_layer":null,"jev_allow_below":0,"rules_error":"bad rules","second_layer_error":"bad layer"}"#;
+
     #[test]
-    fn settings_parse() {
+    fn settings_parse_with_defaults_errors_and_warnings() {
         let s = loaded(READABLE);
         assert_eq!(s.mode, "auto");
         let r = s.rules.unwrap();
@@ -388,36 +390,18 @@ mod tests {
         );
         assert_eq!(s.second_layer.unwrap().model, "gpt-4o");
         assert_eq!(s.jev_allow_below, 0.35);
-        assert_eq!(
-            loaded(r#"{"mode":"auto"}"#).jev_allow_below,
-            DEFAULT_JEV_ALLOW_BELOW
-        );
-        assert_eq!(
-            loaded(r#"{"mode":"auto"}"#).jev_block_at,
-            DEFAULT_JEV_BLOCK_AT
-        );
-    }
-
-    #[test]
-    fn an_unroutable_pin_parses_with_its_warning() {
+        let bare = loaded(r#"{"mode":"off"}"#);
+        assert_eq!(bare.jev_allow_below, DEFAULT_JEV_ALLOW_BELOW);
+        assert_eq!(bare.jev_block_at, DEFAULT_JEV_BLOCK_AT);
+        assert_eq!((bare.rules, bare.second_layer_unroutable), (None, None));
         let s = loaded(
             r#"{"mode":"auto","second_layer":{"enabled":true,"model":"openai::gone"},"second_layer_unroutable":"gone"}"#,
         );
         assert_eq!(s.second_layer_unroutable.as_deref(), Some("gone"));
-        assert!(loaded(r#"{"mode":"auto"}"#)
-            .second_layer_unroutable
-            .is_none());
-    }
-
-    #[test]
-    fn unreadable_sections_parse_as_missing_with_their_errors() {
-        let s = loaded(
-            r#"{"mode":"auto","rules":null,"second_layer":null,"jev_allow_below":0,"rules_error":"bad rules","second_layer_error":"bad layer"}"#,
-        );
+        let s = loaded(UNREADABLE);
         assert_eq!((s.rules, s.second_layer), (None, None));
         assert_eq!(s.rules_error.as_deref(), Some("bad rules"));
         assert_eq!(s.second_layer_error.as_deref(), Some("bad layer"));
-        assert_eq!(loaded(r#"{"mode":"off"}"#).rules, None);
     }
 
     #[test]
@@ -454,9 +438,7 @@ mod tests {
 
     #[test]
     fn a_save_never_sends_ui_defaults_over_unreadable_sections() {
-        let s = loaded(
-            r#"{"mode":"auto","rules":null,"second_layer":null,"jev_allow_below":0,"rules_error":"x","second_layer_error":"y"}"#,
-        );
+        let s = loaded(UNREADABLE);
         let update = ToolApprovalUpdate::new(
             &s,
             "auto".into(),
@@ -471,23 +453,17 @@ mod tests {
     }
 
     #[test]
-    fn decisions_array_parses() {
-        let json = r#"[{"id":"d1","agent_id":"a1","tool":"bash","summary":"rm -rf /","decision":"block","reason":"denied by rule","source":"rule","created_at":1700000000}]"#;
-        let v: Vec<ToolApprovalDecision> = serde_json::from_str(json).unwrap();
-        assert_eq!(v.len(), 1);
-        assert_eq!(v[0].decision, "block");
-        assert_eq!(v[0].source, "rule");
-        assert_eq!(v[0].created_at, 1_700_000_000);
-    }
-
-    #[test]
-    fn decisions_show_stage_and_probability() {
-        let json = r#"[{"id":"d","agent_id":"a","tool":"bash","summary":"s","decision":"block","reason":"r","source":"classifier","stage":"jev","jev_p":0.834,"created_at":1}]"#;
+    fn decisions_parse_and_show_stage_and_probability() {
+        let json = r#"[
+            {"id":"d","agent_id":"a","tool":"bash","summary":"s","decision":"block","reason":"r","source":"classifier","stage":"jev","jev_p":0.834,"created_at":1},
+            {"id":"d1","agent_id":"a1","tool":"bash","summary":"rm -rf /","decision":"block","reason":"denied by rule","source":"rule","created_at":1700000000}
+        ]"#;
         let v: Vec<ToolApprovalDecision> = serde_json::from_str(json).unwrap();
         assert_eq!(v[0].provenance(), "jev · p=0.83");
-        let old = r#"[{"id":"d","agent_id":"a","tool":"bash","summary":"s","decision":"block","reason":"r","source":"rule","created_at":1}]"#;
-        let v: Vec<ToolApprovalDecision> = serde_json::from_str(old).unwrap();
-        assert_eq!(v[0].provenance(), "rule");
+        assert_eq!(v[1].provenance(), "rule");
+        assert_eq!((v[1].stage.as_deref(), v[1].jev_p), (None, None));
+        assert_eq!(v[1].decision, "block");
+        assert_eq!(v[1].created_at, 1_700_000_000);
     }
 
     #[test]

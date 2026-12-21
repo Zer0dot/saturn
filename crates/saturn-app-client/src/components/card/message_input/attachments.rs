@@ -138,29 +138,22 @@ mod tests {
     }
 
     #[test]
-    fn media_phrase_covers_images_audio_and_both() {
-        let p = |mime: &str| unviewable_media_phrase(&[file(mime)]);
-        assert_eq!(p("image/png"), Some("images"));
-        assert_eq!(p("audio/wav"), Some("audio"));
-        assert_eq!(
-            unviewable_media_phrase(&[file("image/png"), file("audio/wav")]),
-            Some("images and audio")
-        );
-    }
-
-    #[test]
-    fn media_phrase_is_none_for_documents() {
+    fn media_phrase_names_images_and_audio_only() {
         // A PDF degrades too, but with a shell-extraction path — no warning.
-        assert_eq!(unviewable_media_phrase(&[file("application/pdf")]), None);
-        assert_eq!(unviewable_media_phrase(&[]), None);
-    }
-
-    #[test]
-    fn media_phrase_covers_svg_and_other_images() {
-        let p = |mime: &str| unviewable_media_phrase(&[file(mime)]);
-        assert_eq!(p("image/svg+xml"), Some("images"));
-        assert_eq!(p("image/heic"), Some("images"));
-        assert_eq!(p("image/tiff"), Some("images"));
+        let cases: [(&[&str], _); 8] = [
+            (&["image/png"], Some("images")),
+            (&["audio/wav"], Some("audio")),
+            (&["image/png", "audio/wav"], Some("images and audio")),
+            (&["image/svg+xml"], Some("images")),
+            (&["image/heic"], Some("images")),
+            (&["image/tiff"], Some("images")),
+            (&["application/pdf"], None),
+            (&[], None),
+        ];
+        for (mimes, expected) in cases {
+            let files: Vec<PendingFile> = mimes.iter().map(|m| file(m)).collect();
+            assert_eq!(unviewable_media_phrase(&files), expected, "{mimes:?}");
+        }
     }
 
     fn registry() -> ModelsState {
@@ -169,7 +162,9 @@ mod tests {
              "provider":"deepseek","label":"DeepSeek V4 Flash","dispatchable":true,
              "supports_images":false},
             {"id":"claude-opus-4-8","genai_name":"claude-opus-4-8","provider":"anthropic",
-             "label":"Claude Opus 4.8","dispatchable":true,"supports_images":true}
+             "label":"Claude Opus 4.8","dispatchable":true,"supports_images":true},
+            {"id":"openai::glm-5.1","genai_name":"openai::glm-5.1","provider":"custom",
+             "label":"Gateway Model","dispatchable":true,"supports_images":false}
         ]}"#;
         ModelsState {
             models: serde_json::from_str::<crate::models::ModelsResponse>(json)
@@ -179,141 +174,97 @@ mod tests {
         }
     }
 
-    fn tiers(default_model: &str) -> TierModelsState {
-        TierModelsState {
-            tiers: crate::models::TierModels {
-                cheap: default_model.into(),
-                ..Default::default()
-            },
-            default_tier: crate::models::TierName::Cheap,
-            ..Default::default()
-        }
-    }
-
     #[test]
     fn model_probe_fires_once_per_agent_and_only_for_media() {
         let png = [file("image/png")];
+        let svg = [file("image/svg+xml")];
         assert!(needs_model_probe(&png, "agent-1", false, false));
+        assert!(needs_model_probe(&svg, "agent-1", false, false));
         // Known model, already probed, no media, or an unsaved draft: no fetch.
         assert!(!needs_model_probe(&png, "agent-1", true, false));
         assert!(!needs_model_probe(&png, "agent-1", false, true));
+        assert!(!needs_model_probe(&svg, "agent-1", false, true));
         assert!(!needs_model_probe(&[], "agent-1", false, false));
         assert!(!needs_model_probe(&png, "local-42", false, false));
         // A PDF degrades without a warning, so it never justifies the fetch.
-        assert!(!needs_model_probe(
-            &[file("application/pdf")],
-            "agent-1",
-            false,
-            false
-        ));
+        let pdf = [file("application/pdf")];
+        assert!(!needs_model_probe(&pdf, "agent-1", false, false));
     }
 
+    // The warning describes the file-path route, never an inability to see.
     #[test]
-    fn svg_reference_warning_and_model_probe_apply_to_image_capable_models() {
-        let svg = [file("image/svg+xml")];
-        assert!(needs_model_probe(&svg, "agent-1", false, false));
-        assert!(!needs_model_probe(&svg, "agent-1", false, true));
-        assert_eq!(
-            media_warning(&svg, Some("claude-opus-4-8"), &tiers("claude-opus-4-8"), &registry())
-                .as_deref(),
-            Some("For Claude Opus 4.8, Saturn sends attached SVG images as file paths instead of native media.")
-        );
-        assert_eq!(
-            media_warning(&svg, Some("my-alias"), &tiers("claude-opus-4-8"), &registry())
-                .as_deref(),
-            Some("For my-alias, Saturn sends attached SVG images as file paths instead of native media.")
-        );
-        assert_eq!(
-            media_warning(
-                &[file("image/png")],
-                Some("claude-opus-4-8"),
-                &tiers("claude-opus-4-8"),
-                &registry()
+    fn media_warning_names_the_effective_model_and_routed_media() {
+        const OPUS: &str = "claude-opus-4-8";
+        const BLIND: &str = "deepseek-v4-flash";
+        const GLM: &str = "openai::glm-5.1";
+        let (png, svg, wav) = ("image/png", "image/svg+xml", "audio/wav");
+        // (files, agent override, default-tier model, expected (label, media))
+        let cases: [(&[&str], _, _, _); 12] = [
+            (
+                &[svg],
+                Some(OPUS),
+                Some(OPUS),
+                Some(("Claude Opus 4.8", "SVG images")),
             ),
-            None
-        );
-    }
-
-    #[test]
-    fn media_warning_names_the_agents_own_image_blind_model() {
-        let warning = media_warning(
-            &[file("image/png")],
-            Some("deepseek-v4-flash"),
-            &tiers("claude-opus-4-8"),
-            &registry(),
-        );
-        assert_eq!(
-            warning.as_deref(),
-            Some("For DeepSeek V4 Flash, Saturn sends attached images as file paths instead of native media.")
-        );
-    }
-
-    #[test]
-    fn unverified_custom_model_warning_describes_route_not_inability() {
-        let json = r#"{"models":[{"id":"openai::glm-5.1",
-            "genai_name":"openai::glm-5.1","provider":"custom",
-            "label":"Gateway Model","dispatchable":true,"supports_images":false}]}"#;
-        let models = ModelsState {
-            models: serde_json::from_str::<crate::models::ModelsResponse>(json)
-                .unwrap()
-                .models,
-            loaded: true,
-        };
-        let warning = media_warning(
-            &[file("image/png")],
-            Some("openai::glm-5.1"),
-            &tiers("openai::glm-5.1"),
-            &models,
-        )
-        .unwrap();
-        assert_eq!(warning, "For Gateway Model, Saturn sends attached images as file paths instead of native media.");
-        assert!(!warning.contains("can't see"));
-    }
-
-    #[test]
-    fn media_warning_follows_the_default_tier_when_the_agent_has_no_override() {
-        let png = [file("image/png")];
-        let blind = tiers("deepseek-v4-flash");
-        assert_eq!(
-            media_warning(&png, None, &blind, &registry()).as_deref(),
-            Some("For DeepSeek V4 Flash, Saturn sends attached images as file paths instead of native media.")
-        );
-        // An override onto a capable model outranks an image-blind tier.
-        assert_eq!(
-            media_warning(&png, Some("claude-opus-4-8"), &blind, &registry()),
-            None
-        );
-    }
-
-    #[test]
-    fn media_warning_resolves_a_resolved_genai_name() {
-        // Agent-spawned agents store the tier's resolved genai name.
-        let warning = media_warning(
-            &[file("audio/wav")],
-            Some("deepseek::deepseek-v4-flash"),
-            &tiers("claude-opus-4-8"),
-            &registry(),
-        );
-        assert_eq!(
-            warning.as_deref(),
-            Some("For DeepSeek V4 Flash, Saturn sends attached audio as file paths instead of native media.")
-        );
-    }
-
-    #[test]
-    fn media_warning_stays_silent_without_media_or_a_loaded_tier() {
-        let png = [file("image/png")];
-        let blind = tiers("deepseek-v4-flash");
-        assert_eq!(media_warning(&[], None, &blind, &registry()), None);
-        // Tier fetch still in flight — no model id to judge.
-        assert_eq!(
-            media_warning(&png, None, &TierModelsState::default(), &registry()),
-            None
-        );
-        // Unknown model (operator alias) reads as capable.
-        assert_eq!(
-            media_warning(&png, Some("my-alias"), &blind, &registry()),
-            None
-        );
+            (
+                &[svg],
+                Some("my-alias"),
+                Some(OPUS),
+                Some(("my-alias", "SVG images")),
+            ),
+            (&[png], Some(OPUS), Some(OPUS), None),
+            (
+                &[png],
+                Some(BLIND),
+                Some(OPUS),
+                Some(("DeepSeek V4 Flash", "images")),
+            ),
+            (
+                &[png],
+                Some(GLM),
+                Some(GLM),
+                Some(("Gateway Model", "images")),
+            ),
+            // No override follows the default tier; an override outranks it.
+            (
+                &[png],
+                None,
+                Some(BLIND),
+                Some(("DeepSeek V4 Flash", "images")),
+            ),
+            (&[png], Some(OPUS), Some(BLIND), None),
+            // Agent-spawned agents store the tier's resolved genai name.
+            (
+                &[wav],
+                Some("deepseek::deepseek-v4-flash"),
+                Some(OPUS),
+                Some(("DeepSeek V4 Flash", "audio")),
+            ),
+            (&[], None, Some(BLIND), None),
+            // Tier fetch still in flight: no model id to judge.
+            (&[png], None, None, None),
+            // Unknown model (operator alias) reads as capable.
+            (&[png], Some("my-alias"), Some(BLIND), None),
+            (&["application/pdf"], None, Some(BLIND), None),
+        ];
+        for (mimes, model, tier, expected) in cases {
+            let files: Vec<PendingFile> = mimes.iter().map(|m| file(m)).collect();
+            let tiers = tier.map_or_else(TierModelsState::default, |cheap: &str| TierModelsState {
+                tiers: crate::models::TierModels {
+                    cheap: cheap.into(),
+                    ..Default::default()
+                },
+                default_tier: crate::models::TierName::Cheap,
+                ..Default::default()
+            });
+            let expected = expected.map(|(label, media): (&str, &str)| {
+                format!("For {label}, Saturn sends attached {media} as file paths instead of native media.")
+            });
+            assert_eq!(
+                media_warning(&files, model, &tiers, &registry()),
+                expected,
+                "{mimes:?} {model:?}"
+            );
+        }
     }
 }

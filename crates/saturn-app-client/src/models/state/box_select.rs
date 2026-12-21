@@ -112,17 +112,9 @@ pub fn menu_side(start_x: f64, end_x: f64) -> MenuSide {
 pub fn menu_action<'a>(
     statuses: impl IntoIterator<Item = &'a AgentStatus>,
 ) -> Option<BoxMenuAction> {
-    let mut any = false;
-    let mut all_terminated = true;
-    for status in statuses {
-        any = true;
-        if !matches!(status, AgentStatus::Terminated) {
-            all_terminated = false;
-        }
-    }
-    if !any {
-        None
-    } else if all_terminated {
+    let mut statuses = statuses.into_iter().peekable();
+    statuses.peek()?;
+    if statuses.all(|s| matches!(s, AgentStatus::Terminated)) {
         Some(BoxMenuAction::Restore)
     } else {
         Some(BoxMenuAction::Delete)
@@ -164,121 +156,58 @@ pub fn delete_partition(
 mod tests {
     use super::*;
     use crate::models::Camera;
+    use AgentStatus::*;
+
+    fn anchor(x: f64, y: f64, side: MenuSide) -> Option<BoxMenuAnchor> {
+        Some(BoxMenuAnchor { x, y, side })
+    }
+
+    fn selected(ids: &[&str]) -> HashSet<String> {
+        ids.iter().map(|id| id.to_string()).collect()
+    }
 
     #[test]
-    fn normalize_rect_orders_corners_for_all_four_drag_directions() {
+    fn geometry_helpers() {
         let expected = WorldRect {
             min_x: 1.0,
             min_y: 2.0,
             max_x: 3.0,
             max_y: 4.0,
         };
-        assert_eq!(normalize_rect((1.0, 2.0), (3.0, 4.0)), expected); // SE
-        assert_eq!(normalize_rect((3.0, 2.0), (1.0, 4.0)), expected); // SW
-        assert_eq!(normalize_rect((1.0, 4.0), (3.0, 2.0)), expected); // NE
-        assert_eq!(normalize_rect((3.0, 4.0), (1.0, 2.0)), expected); // NW
-    }
+        for (a, b) in [
+            ((1.0, 2.0), (3.0, 4.0)),
+            ((3.0, 2.0), (1.0, 4.0)),
+            ((1.0, 4.0), (3.0, 2.0)),
+            ((3.0, 4.0), (1.0, 2.0)),
+        ] {
+            assert_eq!(normalize_rect(a, b), expected);
+        }
 
-    #[test]
-    fn contains_center_is_inclusive_on_boundary() {
         let rect = normalize_rect((0.0, 0.0), (10.0, 10.0));
-        assert!(contains_center(&rect, 0.0, 0.0));
-        assert!(contains_center(&rect, 10.0, 10.0));
-        assert!(contains_center(&rect, 5.0, 5.0));
-        assert!(!contains_center(&rect, 10.1, 5.0));
-        assert!(!contains_center(&rect, 5.0, -0.1));
-    }
+        for (x, y, inside) in [
+            (0.0, 0.0, true),
+            (10.0, 10.0, true),
+            (5.0, 5.0, true),
+            (10.1, 5.0, false),
+            (5.0, -0.1, false),
+        ] {
+            assert_eq!(contains_center(&rect, x, y), inside, "({x}, {y})");
+        }
 
-    #[test]
-    fn drag_threshold_click_below_five_px_is_not_a_drag() {
-        assert!(!drag_exceeds_threshold((0.0, 0.0), (4.9, 0.0)));
-        assert!(drag_exceeds_threshold((0.0, 0.0), (5.0, 0.0)));
-        assert!(drag_exceeds_threshold((0.0, 0.0), (4.0, 3.0))); // diagonal, dist 5
-        assert!(!drag_exceeds_threshold((0.0, 0.0), (3.0, 3.0))); // dist ~4.24
-    }
+        for (end, drag) in [
+            ((4.9, 0.0), false),
+            ((5.0, 0.0), true),
+            ((4.0, 3.0), true),
+            ((3.0, 3.0), false),
+        ] {
+            assert_eq!(drag_exceeds_threshold((0.0, 0.0), end), drag, "{end:?}");
+        }
 
-    #[test]
-    fn menu_side_follows_drag_direction_tie_is_right() {
         assert_eq!(menu_side(0.0, 10.0), MenuSide::Right);
         assert_eq!(menu_side(10.0, 0.0), MenuSide::Left);
         assert_eq!(menu_side(5.0, 5.0), MenuSide::Right);
-    }
 
-    #[test]
-    fn menu_action_all_live_is_delete() {
-        let statuses = [
-            AgentStatus::Idle,
-            AgentStatus::Executing,
-            AgentStatus::Errored,
-            AgentStatus::Reconnecting,
-        ];
-        assert_eq!(menu_action(statuses.iter()), Some(BoxMenuAction::Delete));
-    }
-
-    #[test]
-    fn menu_action_all_terminated_is_restore() {
-        let statuses = [AgentStatus::Terminated, AgentStatus::Terminated];
-        assert_eq!(menu_action(statuses.iter()), Some(BoxMenuAction::Restore));
-    }
-
-    #[test]
-    fn menu_action_mixed_is_delete() {
-        let statuses = [AgentStatus::Terminated, AgentStatus::Idle];
-        assert_eq!(menu_action(statuses.iter()), Some(BoxMenuAction::Delete));
-    }
-
-    #[test]
-    fn menu_action_only_errored_is_delete() {
-        // Errored is live (restorable states are Terminated only).
-        let statuses = [AgentStatus::Errored];
-        assert_eq!(menu_action(statuses.iter()), Some(BoxMenuAction::Delete));
-    }
-
-    #[test]
-    fn menu_action_empty_is_none() {
-        assert_eq!(menu_action(std::iter::empty()), None);
-    }
-
-    #[test]
-    fn delete_partition_splits_live_from_lingering() {
-        // Reconnecting is live: mid-turn retry, not a terminated state.
-        let split = delete_partition([
-            ("a".to_string(), AgentStatus::Idle, false),
-            ("b".to_string(), AgentStatus::Terminated, false),
-            ("c".to_string(), AgentStatus::Executing, true),
-            ("d".to_string(), AgentStatus::Errored, false),
-            ("e".to_string(), AgentStatus::Reconnecting, false),
-        ]);
-        let live_ids: Vec<&str> = split.live.iter().map(|t| t.id.as_str()).collect();
-        assert_eq!(live_ids, vec!["a", "c", "d", "e"]);
-        assert_eq!(
-            split.lingering,
-            vec![DeleteTarget {
-                id: "b".to_string(),
-                ephemeral: false
-            }]
-        );
-        // Ephemeral flag rides along per target.
-        assert!(split.live[1].ephemeral);
-        assert!(!split.live[0].ephemeral);
-    }
-
-    #[test]
-    fn delete_partition_all_lingering_terminates_nothing() {
-        let split = delete_partition([
-            ("a".to_string(), AgentStatus::Terminated, false),
-            ("b".to_string(), AgentStatus::Terminated, true),
-        ]);
-        assert!(split.live.is_empty());
-        let lingering_ids: Vec<&str> = split.lingering.iter().map(|t| t.id.as_str()).collect();
-        assert_eq!(lingering_ids, vec!["a", "b"]);
-        assert!(split.lingering[1].ephemeral);
-    }
-
-    #[test]
-    fn screen_to_world_rect_selects_zoomed_center() {
-        // Drag (100,50)->(300,250) at zoom 2 with camera (100,50) covers world
-        // (0,0)-(100,100); a node centered at (50,50) is inside, (150,50) not.
+        // Drag (100,50)->(300,250) at zoom 2 covers world (0,0)-(100,100).
         let camera = Camera {
             x: 100.0,
             y: 50.0,
@@ -293,105 +222,106 @@ mod tests {
     }
 
     #[test]
+    fn menu_action_restores_only_all_terminated_selections() {
+        let delete = Some(BoxMenuAction::Delete);
+        let cases: [(&[AgentStatus], Option<BoxMenuAction>); 5] = [
+            (&[Idle, Executing, Errored, Reconnecting], delete),
+            (&[Terminated, Terminated], Some(BoxMenuAction::Restore)),
+            (&[Terminated, Idle], delete),
+            (&[Errored], delete),
+            (&[], None),
+        ];
+        for (statuses, want) in cases {
+            assert_eq!(menu_action(statuses), want, "{statuses:?}");
+        }
+    }
+
+    #[test]
+    fn delete_partition_splits_live_from_lingering() {
+        // Reconnecting is live: mid-turn retry, not a terminated state.
+        let split = delete_partition([
+            ("a".to_string(), Idle, false),
+            ("b".to_string(), Terminated, false),
+            ("c".to_string(), Executing, true),
+            ("d".to_string(), Errored, false),
+            ("e".to_string(), Reconnecting, false),
+            ("f".to_string(), Terminated, true),
+        ]);
+        let target = |id: &str, ephemeral| DeleteTarget {
+            id: id.into(),
+            ephemeral,
+        };
+        assert_eq!(
+            split,
+            DeletePartition {
+                live: vec![
+                    target("a", false),
+                    target("c", true),
+                    target("d", false),
+                    target("e", false),
+                ],
+                lingering: vec![target("b", false), target("f", true)],
+            }
+        );
+        assert!(delete_partition([("a".to_string(), Terminated, false)])
+            .live
+            .is_empty());
+    }
+
+    #[test]
     fn is_inactive_requires_every_field_clear() {
         // Post-drag state is drag=None + selected/menu set — still active, so
         // Escape/mousedown dismissal of an open menu keeps working.
         assert!(BoxSelectState::default().is_inactive());
-
-        let drag_only = BoxSelectState {
-            drag: Some(((0.0, 0.0), (1.0, 1.0))),
-            ..Default::default()
-        };
-        assert!(!drag_only.is_inactive());
-
-        let selected_only = BoxSelectState {
-            selected: HashSet::from(["a".to_string()]),
-            ..Default::default()
-        };
-        assert!(!selected_only.is_inactive());
-
-        let menu_only = BoxSelectState {
-            menu: Some(BoxMenuAnchor {
-                x: 0.0,
-                y: 0.0,
-                side: MenuSide::Left,
-            }),
-            ..Default::default()
-        };
-        assert!(!menu_only.is_inactive());
+        for state in [
+            BoxSelectState {
+                drag: Some(((0.0, 0.0), (1.0, 1.0))),
+                ..Default::default()
+            },
+            BoxSelectState {
+                selected: selected(&["a"]),
+                ..Default::default()
+            },
+            BoxSelectState {
+                menu: anchor(0.0, 0.0, MenuSide::Left),
+                ..Default::default()
+            },
+        ] {
+            assert!(!state.is_inactive(), "{state:?}");
+            let mut cleared = state.clone();
+            cleared.clear();
+            assert!(cleared.is_inactive());
+        }
     }
 
     #[test]
-    fn begin_node_drag_on_member_keeps_selection_and_menu() {
-        let mut state = BoxSelectState {
-            selected: HashSet::from(["a".to_string(), "b".to_string()]),
-            menu: Some(BoxMenuAnchor {
-                x: 10.0,
-                y: 20.0,
-                side: MenuSide::Right,
-            }),
+    fn begin_node_drag_keeps_selection_only_for_members() {
+        let open = BoxSelectState {
+            selected: selected(&["a", "b"]),
+            menu: anchor(10.0, 20.0, MenuSide::Right),
             ..Default::default()
         };
-        assert!(state.begin_node_drag("a"));
-        assert_eq!(state.selected.len(), 2);
-        assert!(state.menu.is_some());
-    }
-
-    #[test]
-    fn begin_node_drag_on_non_member_clears() {
-        let mut state = BoxSelectState {
-            selected: HashSet::from(["a".to_string()]),
-            menu: Some(BoxMenuAnchor {
-                x: 10.0,
-                y: 20.0,
-                side: MenuSide::Right,
-            }),
-            ..Default::default()
-        };
-        assert!(!state.begin_node_drag("z"));
-        assert!(state.is_inactive());
-    }
-
-    #[test]
-    fn begin_node_drag_on_inactive_state_is_solo() {
-        let mut state = BoxSelectState::default();
-        assert!(!state.begin_node_drag("a"));
-        assert!(state.is_inactive());
+        let mut member = open.clone();
+        assert!(member.begin_node_drag("a"));
+        assert_eq!(member, open);
+        let mut outsider = open;
+        assert!(!outsider.begin_node_drag("z"));
+        assert!(outsider.is_inactive());
+        let mut solo = BoxSelectState::default();
+        assert!(!solo.begin_node_drag("a"));
+        assert!(solo.is_inactive());
     }
 
     #[test]
     fn shift_menu_translates_open_anchor_only() {
         let mut state = BoxSelectState {
-            menu: Some(BoxMenuAnchor {
-                x: 10.0,
-                y: 20.0,
-                side: MenuSide::Left,
-            }),
+            menu: anchor(10.0, 20.0, MenuSide::Left),
             ..Default::default()
         };
         state.shift_menu(5.0, -3.0);
-        let anchor = state.menu.clone().unwrap();
-        assert_eq!((anchor.x, anchor.y), (15.0, 17.0));
-        assert_eq!(anchor.side, MenuSide::Left);
-
+        assert_eq!(state.menu, anchor(15.0, 17.0, MenuSide::Left));
         let mut closed = BoxSelectState::default();
         closed.shift_menu(5.0, -3.0);
         assert!(closed.menu.is_none());
-    }
-
-    #[test]
-    fn clear_resets_to_inactive() {
-        let mut state = BoxSelectState {
-            drag: Some(((0.0, 0.0), (10.0, 10.0))),
-            selected: HashSet::from(["a".to_string()]),
-            menu: Some(BoxMenuAnchor {
-                x: 10.0,
-                y: 10.0,
-                side: MenuSide::Right,
-            }),
-        };
-        assert!(!state.is_inactive());
-        state.clear();
-        assert!(state.is_inactive());
     }
 }

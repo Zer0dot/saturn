@@ -1,8 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-/// Human participant; mirrors Saturn's `User` schema. Persists across restarts,
-/// agent-visible (sender, `ask_user` target). No `color` — derived from id hash.
+/// Human participant; mirrors Saturn's `User` schema.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct User {
     pub id: String,
@@ -22,8 +21,7 @@ pub struct CurrentUserState {
     pub history_denied_at: Option<u64>,
     pub loading: bool,
     pub error: Option<String>,
-    /// True after the initial `/me` probe resolves (success or error); until
-    /// then both LoginScreen and app shell stay hidden (no sign-in flash).
+    /// The initial `/me` probe resolved; until then nothing renders.
     pub bootstrap_complete: bool,
 }
 

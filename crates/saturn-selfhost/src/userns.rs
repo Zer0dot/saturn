@@ -8,9 +8,9 @@
 //! `/etc/subuid`**.
 //!
 //! One uid is enough because `/data` (the only place the guest's non-root `agent`
-//! user writes) is a guest-owned block device, not a host virtiofs share — see
-//! the self-host-rootless-uid decision record. Done in-process before any thread
-//! exists (`unshare(CLONE_NEWUSER)` requires single-threaded).
+//! user writes) is a guest-owned block device, not a host virtiofs share. Done
+//! in-process before any thread exists (`unshare(CLONE_NEWUSER)` requires
+//! single-threaded).
 
 #[cfg(target_os = "linux")]
 pub use imp::reenter;
@@ -27,8 +27,7 @@ mod imp {
 
     use anyhow::{Context, Result};
 
-    /// Enter a user namespace with guest-root mapped to our host uid. Idempotent:
-    /// if already namespaced root, does nothing.
+    /// Enter a user namespace with guest-root mapped to our host uid.
     pub fn reenter() -> Result<()> {
         // Capture before unshare — afterwards getuid() reads the (still-unmapped)
         // overflow id until we install the map.

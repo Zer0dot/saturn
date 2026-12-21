@@ -1197,12 +1197,6 @@ fn ActivityEventBody(
 fn AgentAskBody(ask: AgentAsk, on_intent: Option<EventHandler<ConversationIntent>>) -> Element {
     let view_id = ask.open_id.as_ref().or(ask.continue_id.as_ref());
     match ask.presentation {
-        AskPresentation::ContextQuestion => rsx! {
-            div { class: "cv-ask-owned cv-ask-question", "{ask.question}" }
-        },
-        AskPresentation::ContextAnswer => rsx! {
-            div { class: "cv-ask-owned cv-ask-answer", "{ask.answer.as_deref().unwrap_or_default()}" }
-        },
         AskPresentation::SeparateQuestion { answer_follows } => rsx! {
             div { class: "cv-ask-body",
                 div { class: "cv-ask-route", "{ask.asker} → {ask.respondent} · Separate question" }

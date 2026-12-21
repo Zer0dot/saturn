@@ -1,16 +1,15 @@
 use super::{
     engine::SRCDOC,
+    listener::Listener,
     model::{Event as Input, Place, Scene},
+    resources,
     window::random_id,
 };
 use dioxus::prelude::*;
 use serde_json::{json, Value};
 use std::{cell::Cell, rc::Rc};
-use wasm_bindgen::{closure::Closure, JsCast};
+use wasm_bindgen::JsCast;
 use web_sys::{HtmlIFrameElement, MessageChannel, MessageEvent, Window};
-
-#[path = "resources.rs"]
-mod resources;
 
 fn frame(id: &str) -> Option<HtmlIFrameElement> {
     web_sys::window()?
@@ -60,16 +59,6 @@ fn start(id: &str, scene: &Scene, state: &Value, place: Place) -> Option<()> {
     }
 }
 
-struct Bridge(Closure<dyn FnMut(MessageEvent)>);
-impl Drop for Bridge {
-    fn drop(&mut self) {
-        if let Some(w) = web_sys::window() {
-            let _ =
-                w.remove_event_listener_with_callback("message", self.0.as_ref().unchecked_ref());
-        }
-    }
-}
-
 #[component]
 pub(super) fn Frames(
     scene: ReadSignal<Scene>,
@@ -88,72 +77,75 @@ pub(super) fn Frames(
         let expected = if place == Place::Wings { 3 } else { 1 };
         let program = scene.peek().clone();
         let reads = network.then(resources::Reads::new).flatten();
-        let listener = Closure::<dyn FnMut(MessageEvent)>::new(move |msg: MessageEvent| {
-            if msg.origin() != "null" {
-                return;
-            }
-            let Some(source) = msg.source() else {
-                return;
-            };
-            let matches = |id: &str| {
-                frame(id)
-                    .and_then(|el| el.content_window())
-                    .is_some_and(|w| wasm_bindgen::JsValue::from(w) == *source)
-            };
-            let bit = if matches(&main) {
-                1
-            } else if place == Place::Wings && matches(&side) {
-                2
-            } else {
-                return;
-            };
-            if let Ok(image) = msg.data().dyn_into::<web_sys::ImageBitmap>() {
-                if bit == 1
-                    && ready.get() == expected
-                    && (1..=1024).contains(&image.width())
-                    && (1..=1024).contains(&image.height())
-                {
-                    on_preview.call(image);
-                } else {
-                    image.close();
-                }
-                return;
-            }
-            let Some(raw) = msg.data().as_string() else {
-                return;
-            };
-            if let Ok(reply) = msg.ports().get(0).dyn_into::<web_sys::MessagePort>() {
-                if bit == 1 && ready.get() == expected {
-                    resources::respond(reads.as_ref(), &program, &raw, reply);
-                }
-                return;
-            }
-            let Some(event) = Input::parse(&raw) else {
-                return;
-            };
-            if let Input::Wheel { mode, delta } = event {
-                if let Some(frame) = frame(&main) {
-                    super::wheel::from_frame(&frame, mode, delta);
-                }
-            } else if event == Input::Ready {
-                if ready.get() == expected {
+        let window = web_sys::window().unwrap();
+        Rc::new(Listener::new(
+            &window,
+            "message",
+            false,
+            move |msg: MessageEvent| {
+                if msg.origin() != "null" {
                     return;
                 }
-                ready.set(ready.get() | bit);
-                if ready.get() == expected && start(&main, &program, &state.peek(), place).is_none()
-                {
-                    on_event.call(Input::Error {
-                        message: "Could not connect to studio".into(),
-                    });
+                let Some(source) = msg.source() else {
+                    return;
+                };
+                let matches = |id: &str| {
+                    frame(id)
+                        .and_then(|el| el.content_window())
+                        .is_some_and(|w| wasm_bindgen::JsValue::from(w) == *source)
+                };
+                let bit = if matches(&main) {
+                    1
+                } else if place == Place::Wings && matches(&side) {
+                    2
+                } else {
+                    return;
+                };
+                if let Ok(image) = msg.data().dyn_into::<web_sys::ImageBitmap>() {
+                    if bit == 1
+                        && ready.get() == expected
+                        && (1..=1024).contains(&image.width())
+                        && (1..=1024).contains(&image.height())
+                    {
+                        on_preview.call(image);
+                    } else {
+                        image.close();
+                    }
+                    return;
                 }
-            } else if bit == 1 || matches!(event, Input::Error { .. } | Input::Escape) {
-                on_event.call(event);
-            }
-        });
-        let _ = web_sys::window()
-            .unwrap()
-            .add_event_listener_with_callback("message", listener.as_ref().unchecked_ref());
-        Rc::new(Bridge(listener))
+                let Some(raw) = msg.data().as_string() else {
+                    return;
+                };
+                if let Ok(reply) = msg.ports().get(0).dyn_into::<web_sys::MessagePort>() {
+                    if bit == 1 && ready.get() == expected {
+                        resources::respond(reads.as_ref(), &program, &raw, reply);
+                    }
+                    return;
+                }
+                let Some(event) = Input::parse(&raw) else {
+                    return;
+                };
+                if let Input::Wheel { mode, delta } = event {
+                    if let Some(frame) = frame(&main) {
+                        super::wheel::from_frame(&frame, mode, delta);
+                    }
+                } else if event == Input::Ready {
+                    if ready.get() == expected {
+                        return;
+                    }
+                    ready.set(ready.get() | bit);
+                    if ready.get() == expected
+                        && start(&main, &program, &state.peek(), place).is_none()
+                    {
+                        on_event.call(Input::Error {
+                            message: "Could not connect to studio".into(),
+                        });
+                    }
+                } else if bit == 1 || matches!(event, Input::Error { .. } | Input::Escape) {
+                    on_event.call(event);
+                }
+            },
+        ))
     });
     use_future(move || {
         let connected = connected.clone();

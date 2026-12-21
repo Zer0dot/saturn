@@ -376,6 +376,15 @@ mod tests {
         }
     }
 
+    fn create_private(path: &Path) -> File {
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .unwrap()
+    }
+
     #[test]
     fn fresh_image_is_formatted_then_reopened_under_custody() {
         let path = Scratch::new();
@@ -394,12 +403,7 @@ mod tests {
     fn offline_snapshot_rejects_legacy_writer_and_preserves_the_original() {
         let path = Scratch::new();
         let original = path.0.join(LEGACY);
-        let mut writer = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&original)
-            .unwrap();
+        let mut writer = create_private(&original);
         writer.set_len(32 * 1024 * 1024).unwrap();
         writer.seek(SeekFrom::Start(4 * 1024 * 1024)).unwrap();
         writer.write_all(b"original").unwrap();
@@ -430,28 +434,17 @@ mod tests {
     fn retry_reclaims_only_the_unpublished_image_after_an_interrupted_copy() {
         let path = Scratch::new();
         let original = path.0.join(LEGACY);
-        let mut source = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&original)
+        create_private(&original)
+            .write_all(b"original bytes")
             .unwrap();
-        source.write_all(b"original bytes").unwrap();
-        drop(source);
         let abandoned = path.0.join(STAGE);
         fs::DirBuilder::new()
             .mode(0o700)
             .create(&abandoned)
             .unwrap();
-        let partial = abandoned.join(IMAGE);
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&partial)
+        create_private(&abandoned.join(IMAGE))
+            .write_all(b"abandoned bytes")
             .unwrap();
-        file.write_all(b"abandoned bytes").unwrap();
-        drop(file);
         adopt(&path.0).unwrap();
         assert!(!abandoned.exists());
         assert_eq!(fs::read(&original).unwrap(), b"original bytes");
@@ -462,15 +455,7 @@ mod tests {
     #[test]
     fn nuke_stage_cleanup_uses_only_the_locked_volumes_identity() {
         let path = Scratch::new();
-        let original = path.0.join(LEGACY);
-        drop(
-            OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&original)
-                .unwrap(),
-        );
+        create_private(&path.0.join(LEGACY));
         adopt(&path.0).unwrap();
         let image = boot(&path.0, None).unwrap();
         let run = path.0.join("run");
@@ -490,15 +475,7 @@ mod tests {
     #[test]
     fn guest_attach_path_stays_on_the_locked_inode() {
         let path = Scratch::new();
-        let original = path.0.join(LEGACY);
-        drop(
-            OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&original)
-                .unwrap(),
-        );
+        create_private(&path.0.join(LEGACY));
         adopt(&path.0).unwrap();
         let image = boot(&path.0, None).unwrap();
         image.file.set_len(1 << 30).unwrap();

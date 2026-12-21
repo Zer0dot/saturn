@@ -1,9 +1,7 @@
-//! Compaction keeps the agent's recent tool rows for the model as plain text
-//! records (`tool#N name {args}`, `result#N name {metadata}`, omission
-//! placeholders and one boundary excerpt; see
-//! `saturn/src/context/working_history.rs`). The rows stay `from: self`
-//! with the User role, but they are not prose, so the transcript renders them
-//! as ordinary tool activity instead of "Agent message" cards.
+//! Compaction keeps the agent's recent tool rows as plain text records
+//! (`tool#N name {args}`, `result#N name {metadata}`, omission placeholders and
+//! one boundary excerpt). The rows stay `from: self` with the User role, but
+//! they render as tool activity instead of "Agent message" cards.
 
 use std::borrow::Cow;
 
@@ -253,6 +251,14 @@ mod tests {
             .collect()
     }
 
+    fn call(ordinal: &str, name: &str, arguments: &str) -> Item {
+        Item::Call {
+            key: format!("compacted:{ordinal}:{name}"),
+            name: name.into(),
+            arguments: arguments.into(),
+        }
+    }
+
     fn project(rows: &[HistoryEntry]) -> Vec<TranscriptEntry> {
         super::super::history::entries_with_stream(rows, vec![], "agent", "Agent", "u", None)
     }
@@ -322,11 +328,7 @@ mod tests {
             items(&row).unwrap(),
             [
                 Item::Prose("Plan:".into()),
-                Item::Call {
-                    key: "compacted:4:bash".into(),
-                    name: "bash".into(),
-                    arguments: r#"{"command":"ls"}"#.into()
-                },
+                call("4", "bash", r#"{"command":"ls"}"#),
                 Item::Result {
                     key: Some("compacted:4:bash".into()),
                     name: "bash".into(),
@@ -349,11 +351,7 @@ mod tests {
             items(&cut_prose).unwrap(),
             [
                 Item::Prose("Plan:".into()),
-                Item::Call {
-                    key: "compacted:4:bash".into(),
-                    name: "bash".into(),
-                    arguments: r#"{"command":"ls"}"#.into()
-                },
+                call("4", "bash", r#"{"command":"ls"}"#),
                 Item::Prose("Then I will rea…".into()),
             ]
         );
@@ -408,11 +406,6 @@ mod tests {
 
     #[test]
     fn calls_accept_any_json_arguments() {
-        let call = |ordinal: &str, name: &str, arguments: &str| Item::Call {
-            key: format!("compacted:{ordinal}:{name}"),
-            name: name.into(),
-            arguments: arguments.into(),
-        };
         let stringified = r#"tool#2 bash "{\"command\":\"ls\"}""#;
         assert_eq!(
             items(&entry(

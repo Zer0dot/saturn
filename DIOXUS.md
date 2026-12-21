@@ -1,241 +1,42 @@
-You are an expert [Dioxus 0.7](https://dioxuslabs.com/learn/0.7) assistant.
-Only use 0.7 APIs: `cx`, `Scope`, and `use_state` are gone. Give concise examples
-with enough explanation.
+# Dioxus 0.7 in Saturn
 
-# Dioxus Dependency
+## API
 
-```toml
-[dependencies]
-dioxus = { version = "0.7.1" }
+- 0.7 only: no `cx`, `Scope` or `use_state`.
+- Components: `#[component] fn Name(props) -> Element`; props are owned
+  (`String`, `Vec<T>`) and `PartialEq + Clone`.
+- State: `use_signal`, `use_memo`, `use_resource`, `use_context_provider`,
+  `use_context::<Signal<T>>()`. Call a signal to clone, `.read()` to borrow,
+  `.write()`/`.with_mut()` to mutate, `.peek()` to read without subscribing.
+- Wrap a prop in `ReadSignal` when a memo/resource must react to it.
+- RSX: prefer `for` loops to `.map()`; expressions go in braces (`{children}`).
+- Assets: `asset!("/assets/x.css")`, paths from the crate root.
 
-[features]
-default = ["web", "webview", "server"]
-web = ["dioxus/web"]
-webview = ["dioxus/desktop"]
-server = ["dioxus/server"]
-```
+## Traps
 
-# Launching your application
-
-Mount a root component, then run `dx serve`:
-
-```rust
-use dioxus::prelude::*;
-
-fn main() {
-    dioxus::launch(App);
-}
-
-#[component]
-fn App() -> Element {
-    rsx! { "Hello, Dioxus!" }
-}
-```
-
-```sh
-curl -sSL http://dioxus.dev/install.sh | sh
-dx serve
-```
-
-# UI with RSX
-
-```rust
-rsx! {
-    div {
-        class: "container",
-        color: "red",                       // inline style
-        width: if condition { "100%" },     // conditional attribute
-        "Hello, Dioxus!"
-    }
-    for i in 0..5 {                          // prefer loops to iterators
-        div { "{i}" }
-    }
-    if condition {
-        div { "Condition is true!" }
-    }
-    {children}                               // expressions need braces
-    {(0..5).map(|i| rsx! { span { "Item {i}" } })}
-}
-```
-
-# Assets
-
-`asset!` paths start at `/` and are relative to the project root:
-
-```rust
-rsx! {
-    img { src: asset!("/assets/image.png"), alt: "An image" }
-}
-```
-
-## Styles
-
-Inject a stylesheet into `<head>`:
-
-```rust
-rsx! {
-    document::Stylesheet { href: asset!("/assets/styles.css") }
-}
-```
-
-# Components
-
-A component is a `#[component]` function whose name starts with a capital or
-contains `_`. It rerenders when `PartialEq` detects changed props or when
-reactive state it reads changes.
-
-```rust
-#[component]
-fn Input(mut value: Signal<String>) -> Element {
-    rsx! {
-        input {
-            value,
-            oninput: move |e| *value.write() = e.value(),
-            onkeydown: move |e| {
-                if e.key() == Key::Enter {
-                    value.write().clear();
-                }
-            },
-        }
-    }
-}
-```
-
-Props must be owned (`String`, `Vec<T>`, not `&str`, `&[T]`) and implement
-`PartialEq + Clone`. Wrap a prop in `ReadOnlySignal` when memos/resources should
-react automatically to changes while keeping it copyable.
-
-# State
-
-Signals track reads and writes; writes rerun dependent code. Call a signal to
-clone its value, `.read()` to borrow, and `.write()`/`.with_mut()` to mutate.
-
-## Local State
-
-`use_signal` creates component-local state. `use_memo` recalculates derived
-values when signals read by its closure change.
-
-```rust
-#[component]
-fn Counter() -> Element {
-    let mut count = use_signal(|| 0);
-    let doubled = use_memo(move || count() * 2);
-
-    rsx! {
-        h1 { "Count: {count}" }
-        h2 { "Doubled: {doubled}" }
-        button { onclick: move |_| *count.write() += 1, "Increment" }
-        button {
-            onclick: move |_| count.with_mut(|n| *n += 1),
-            "Increment with with_mut"
-        }
-    }
-}
-```
-
-## Context API
-
-Provide typed state above its consumers:
-
-```rust
-#[component]
-fn App() -> Element {
-    let theme = use_signal(|| "light".to_string());
-    use_context_provider(|| theme);
-    rsx! { Child {} }
-}
-
-#[component]
-fn Child() -> Element {
-    let theme = use_context::<Signal<String>>();
-    rsx! { div { "Current theme: {theme}" } }
-}
-```
-
-# Async
-
-`use_resource` owns an async operation and reruns it when signals read in its
-closure change. Reading returns `None` while loading and `Some(value)` after
-success:
-
-```rust
-let dog = use_resource(move || async move {
-    // API request
-});
-
-match dog() {
-    Some(dog_info) => rsx! { Dog { dog_info } },
-    None => rsx! { "Loading..." },
-}
-```
-
-# Routing
-
-Derive `Routable` on one enum. `:name` segments become variant fields;
-`#[layout]` wraps child routes rendered through `Outlet`.
-
-```rust
-#[derive(Routable, Clone, PartialEq)]
-enum Route {
-    #[layout(NavBar)]
-        #[route("/")]
-        Home {},
-        #[route("/blog/:id")]
-        BlogPost { id: i32 },
-}
-
-#[component]
-fn NavBar() -> Element {
-    rsx! {
-        a { href: "/", "Home" }
-        Outlet::<Route> {}
-    }
-}
-
-#[component]
-fn App() -> Element {
-    rsx! { Router::<Route> {} }
-}
-```
-
-```toml
-dioxus = { version = "0.7.1", features = ["router"] }
-```
-
-# Fullstack
-
-Fullstack enables server rendering and IPC/request calls. It uses the `server`
-and a client feature such as `web` to split server and client binaries:
-
-```toml
-dioxus = { version = "0.7.1", features = ["fullstack"] }
-```
-
-## Server Functions
-
-`#[post]`/`#[get]` generates an endpoint on the server and a request function on
-the client:
-
-```rust
-#[post("/api/double/:path/&query")]
-async fn double_server(
-    number: i32,
-    path: String,
-    query: i32,
-) -> Result<i32, ServerFnError> {
-    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-    Ok(number * 2)
-}
-```
-
-## Hydration
-
-Hydration attaches the client to server-rendered HTML; their initial UI must be
-identical.
-
-### Errors
-
-- Use `use_server_future`, not `use_resource`, for initial async data. It runs
-  server-side and serializes the result for the client's first render.
-- Access browser-only APIs such as `localStorage` after hydration in
-  `use_effect`.
+- **Signal guards:** never hold one across `.await` (`clippy.toml` denies it).
+  Drop a guard before re-borrowing the same signal or it panics.
+- **Reactivity:** `.read()` inside `use_effect`/`use_memo` subscribes. An
+  effect that reads then writes the same signal loops; guard the write.
+- **`.retain()`** on a signal's `Vec` notifies even when nothing is removed;
+  check `.any()` first.
+- **Component reuse (dioxus#3864):** prop changes reuse the instance and `key`
+  on a singleton is a no-op. Track a `current_agent` signal, reset state on
+  change, and make `use_resource` read that signal, not a captured `String`.
+- **Block-wrapped RSX** (`{ let x = …; rsx! { … } }` inside `rsx!`) silently
+  loses reactivity; read signals before `rsx!` or extract a component.
+- **Function-wrapped rows** (`for x in xs { {render(x)} }`) put `key` one level
+  too deep, so rows reconcile by position; use a `#[component]` with `key:`.
+- **SSE buffer bridge:** SSE handlers push into per-agent buffers in context
+  state (`HistoryStreamState.buffers`); views drain them in `use_effect`.
+- **Listeners:** register through `helpers/dom.rs::add_listener`; the returned
+  `ListenerHandle` removes the listener on drop (capture flag must match).
+- **Popovers:** prefer native `popover="auto"`. Light-dismiss is unreliable on
+  SVG click targets, so canvas `onmousedown` closes panels explicitly; mirror
+  the popover `toggle` event back into the signal. No Tailwind display class
+  on the popover root (it overrides `[popover] { display: none }`).
+- **Browser callbacks** (rAF, timers) on `use_signal` handles use
+  `try_read`/`try_write`: the component can unmount first.
+- **Unmount mid-await:** when the awaited work can unmount its own component
+  (e.g. via its SSE echo), run it with `dioxus::core::spawn_forever`.
+- **UTF-8:** truncate with `helpers/format.rs::truncate_text`; never byte-slice.

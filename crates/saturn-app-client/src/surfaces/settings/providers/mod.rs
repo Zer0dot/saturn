@@ -4,8 +4,6 @@ use dioxus::prelude::*;
 use std::collections::BTreeMap;
 pub mod checklist;
 pub mod ladder;
-#[cfg(feature = "ui-gallery")]
-pub mod preview;
 pub use checklist::{ChecklistView, ModelChecklist};
 pub use ladder::{LadderData, LadderModel, LadderRow, TierLadder};
 

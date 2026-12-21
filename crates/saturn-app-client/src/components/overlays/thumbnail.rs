@@ -1,16 +1,14 @@
-//! Bottom-right minimap: every node as a 2px status-colored dot in
-//! world-space normalized to the thumbnail's bbox, with a 1px gold rect
-//! marking the viewport. Click inside to pan the main camera there.
-//!
-//! Empty graph renders the chrome only — no dots or viewport rect.
+//! Bottom-right minimap: status-colored node dots plus a gold viewport rect,
+//! fitted to their joint bbox. Clicking pans the main camera there.
 
 use dioxus::prelude::*;
 
 use crate::components::agent_panel::{drawer_inset, viewport_width};
+use crate::components::canvas::{camera_centered_on, canvas_size};
 use crate::helpers::camera_anim::animate_camera_to;
 use crate::helpers::color::node_fill;
 use crate::models::{
-    AgentPanelWidth, AgentStatus, Camera, CameraState, GraphState, NodePositions, UiState,
+    AgentPanelWidth, AgentStatus, CameraState, GraphState, NodePositions, UiState,
 };
 
 const THUMB_W: f64 = 160.0;
@@ -26,7 +24,6 @@ pub fn Thumbnail() -> Element {
     let positions = use_context::<Signal<NodePositions>>();
     let panel_width = use_context::<Signal<AgentPanelWidth>>();
 
-    // Opt-in via Settings; guard sits after hooks so hook order stays stable.
     if !ui.read().show_minimap {
         return rsx! {};
     }
@@ -34,7 +31,6 @@ pub fn Thumbnail() -> Element {
     let ui_r = ui.read();
     let cam = cam_state.read().camera.clone();
     let g = graph.read();
-    // Slides left by drawer width while showing; `right` transition matches it.
     let right_px = THUMB_MARGIN + drawer_inset(&ui_r, &g, panel_width.read().0, viewport_width());
     drop(ui_r);
     let pos_r = positions.read();
@@ -50,21 +46,13 @@ pub fn Thumbnail() -> Element {
     drop(pos_r);
     drop(g);
 
-    // Viewport in world coords; canvas size from DOM (resize-safe), else 1000x700.
-    let (canvas_w, canvas_h) = web_sys::window()
-        .and_then(|w| w.document())
-        .and_then(|d| d.get_element_by_id("canvas"))
-        .map(|el| {
-            let rect = el.get_bounding_client_rect();
-            (rect.width(), rect.height())
-        })
-        .unwrap_or((1000.0, 700.0));
+    let (canvas_w, canvas_h) = canvas_size();
     let vw0 = -cam.x / cam.zoom;
     let vh0 = -cam.y / cam.zoom;
     let vw1 = vw0 + canvas_w / cam.zoom;
     let vh1 = vh0 + canvas_h / cam.zoom;
 
-    // Include viewport in bbox so panning far away doesn't hide the gold rect.
+    // The viewport joins the bbox so its rect never leaves the frame.
     let mut min_x = vw0;
     let mut min_y = vh0;
     let mut max_x = vw1;
@@ -75,7 +63,6 @@ pub fn Thumbnail() -> Element {
         max_x = max_x.max(*x);
         max_y = max_y.max(*y);
     }
-    // Inflate bbox so points sit comfortably inside the frame.
     let bbox_w = (max_x - min_x).max(1.0);
     let bbox_h = (max_y - min_y).max(1.0);
     let inflate_x = bbox_w * 0.1;
@@ -87,7 +74,7 @@ pub fn Thumbnail() -> Element {
     let bbox_w = max_x - min_x;
     let bbox_h = max_y - min_y;
 
-    // Uniform scale preserves aspect; centers content in the padded inner box.
+    // Uniform scale, centered in the padded inner box.
     let inner_w = THUMB_W - PADDING * 2.0;
     let inner_h = THUMB_H - PADDING * 2.0;
     let scale = (inner_w / bbox_w).min(inner_h / bbox_h);
@@ -101,12 +88,6 @@ pub fn Thumbnail() -> Element {
         let ty = offset_y + (wy - min_y) * scale;
         (tx, ty)
     };
-    // Inverse of world_to_thumb, used by click-to-pan.
-    let thumb_to_world = move |tx: f64, ty: f64| -> (f64, f64) {
-        let wx = (tx - offset_x) / scale + min_x;
-        let wy = (ty - offset_y) / scale + min_y;
-        (wx, wy)
-    };
 
     let (rx, ry) = world_to_thumb(vw0, vh0);
     let (rx1, ry1) = world_to_thumb(vw1, vh1);
@@ -115,20 +96,16 @@ pub fn Thumbnail() -> Element {
 
     let on_pan_click = move |evt: Event<MouseData>| {
         let coords = evt.element_coordinates();
-        let (wx, wy) = thumb_to_world(coords.x, coords.y);
-        let zoom = cam_state.peek().camera.zoom;
-        let target = Camera {
-            x: canvas_w / 2.0 - wx * zoom,
-            y: canvas_h / 2.0 - wy * zoom,
-            zoom,
-        };
+        let wx = (coords.x - offset_x) / scale + min_x;
+        let wy = (coords.y - offset_y) / scale + min_y;
+        let target =
+            camera_centered_on((canvas_w, canvas_h), (wx, wy), cam_state.peek().camera.zoom);
         animate_camera_to(cam_state, target, 300.0);
     };
 
     rsx! {
         div {
-            // role="img" not "button": no keyboard handler wired (honest affordance).
-            // Keyboard users pan via the agent launcher/nodes panel.
+            // role="img": no keyboard handler; the launcher covers keyboard panning.
             class: "absolute pointer-events-auto",
             role: "img",
             aria_label: "Minimap of agents and current viewport",
@@ -148,7 +125,6 @@ pub fn Thumbnail() -> Element {
                 style: "cursor: crosshair;",
                 onclick: on_pan_click,
 
-                // Viewport rect — drawn first so dots overlay it.
                 rect {
                     x: "{rx}",
                     y: "{ry}",

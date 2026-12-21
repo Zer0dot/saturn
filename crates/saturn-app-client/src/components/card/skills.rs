@@ -24,12 +24,12 @@ pub fn LoadoutView(agent_id: String) -> Element {
     }
 }
 
-/// Provenance chip: who pinned the skill (scout / self / user).
-fn attached_by_class(by: &str) -> &'static str {
+/// Provenance chip colour: who pinned the skill (scout / self / user).
+fn attached_by_color(by: &str) -> &'static str {
     match by {
-        "scout" => "text-[9px] font-mono uppercase tracking-wider text-amber/80",
-        "user" => "text-[9px] font-mono uppercase tracking-wider text-gold/80",
-        _ => "text-[9px] font-mono uppercase tracking-wider text-mute",
+        "scout" => "text-amber/80",
+        "user" => "text-gold/80",
+        _ => "text-mute",
     }
 }
 
@@ -94,7 +94,10 @@ fn AttachedSkillsSection(agent_id: String) -> Element {
                             }
                             div {
                                 class: "shrink-0 flex flex-col items-end gap-0.5",
-                                span { class: attached_by_class(&s.attached_by), "{s.attached_by}" }
+                                span {
+                                    class: "text-[9px] font-mono uppercase tracking-wider {attached_by_color(&s.attached_by)}",
+                                    "{s.attached_by}"
+                                }
                                 span { class: "text-[10px] text-gray-500", {usage_line(s)} }
                             }
                         }

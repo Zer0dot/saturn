@@ -386,52 +386,34 @@ mod tests {
     }
 
     #[test]
-    fn a_dialog_stack_keeps_the_root_offset_unless_it_would_cover_the_header() {
+    fn a_dialog_stack_moves_only_to_clear_the_header() {
         let one = area(72., 118., 1074., 1424.);
         let three = area(72., 226., 1074., 1424.);
-        // Headerless (the launcher) or not yet laid out.
-        assert_eq!(dialog_stack_top(72., three, None), 72.);
-        assert_eq!(
-            dialog_stack_top(72., three, Some(area(0., 0., 0., 0.))),
-            72.
-        );
-        // A short centred confirm whose header lies below the stack.
-        let confirm = area(418., 484., 301., 1139.);
-        assert_eq!(dialog_stack_top(72., three, Some(confirm)), 72.);
-        // A header beside the stack.
-        assert_eq!(
-            dialog_stack_top(72., three, Some(area(209., 275., 509., 931.))),
-            72.
-        );
-        // A header that starts below the root offset's band.
-        assert_eq!(
-            dialog_stack_top(72., one, Some(area(13., 71., 17., 373.))),
-            72.
-        );
-    }
-
-    #[test]
-    fn a_stack_reaching_a_short_dialogs_header_moves_above_it_else_under_it() {
-        // Three notices reach a centred header with room above: outside the dialog.
         let narrow = area(72., 226., 24., 374.);
-        assert_eq!(
-            dialog_stack_top(72., narrow, Some(area(170., 228., 17., 373.))),
-            8.
-        );
-        assert_eq!(
-            dialog_stack_top(72., narrow, Some(area(164., 230., 17., 373.))),
-            2.
-        );
-        // No room above a tall dialog's header: just under it.
-        let settings = area(51., 117., 241., 1199.);
-        assert_eq!(
-            dialog_stack_top(72., area(72., 118., 1074., 1424.), Some(settings)),
-            125.
-        );
-        assert_eq!(
-            dialog_stack_top(72., narrow, Some(area(135., 193., 13., 377.))),
-            201.
-        );
+        let cases = [
+            // Headerless (the launcher) or not yet laid out.
+            (three, None, 72.),
+            (three, Some(area(0., 0., 0., 0.)), 72.),
+            // A short centred confirm whose header lies below the stack.
+            (three, Some(area(418., 484., 301., 1139.)), 72.),
+            // A header beside the stack.
+            (three, Some(area(209., 275., 509., 931.)), 72.),
+            // A header that starts below the root offset's band.
+            (one, Some(area(13., 71., 17., 373.)), 72.),
+            // Reaching a centred header with room above: outside the dialog.
+            (narrow, Some(area(170., 228., 17., 373.)), 8.),
+            (narrow, Some(area(164., 230., 17., 373.)), 2.),
+            // No room above a tall dialog's header: just under it.
+            (one, Some(area(51., 117., 241., 1199.)), 125.),
+            (narrow, Some(area(135., 193., 13., 377.)), 201.),
+        ];
+        for (stack, header, top) in cases {
+            assert_eq!(
+                dialog_stack_top(72., stack, header),
+                top,
+                "{stack:?} {header:?}"
+            );
+        }
     }
 
     #[test]

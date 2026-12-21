@@ -1,6 +1,6 @@
 use serde::Deserialize;
 
-use super::{api_call, get, BASE_URL};
+use super::get;
 use crate::models::AttachedSkillEntry;
 
 #[derive(Debug, Deserialize)]
@@ -10,18 +10,17 @@ struct AgentSkillsResponse {
 
 /// The agent's loadout: attached skills + per-attachment usage metadata.
 pub async fn fetch_agent_skills(agent_id: &str) -> Result<Vec<AttachedSkillEntry>, String> {
-    let resp: AgentSkillsResponse = api_call(
-        get(&format!("{BASE_URL}/agents/{agent_id}/skills")),
-        None,
-        "fetch_agent_skills",
-        false,
-    )
-    .await?;
-    Ok(resp.skills)
+    get(format!("agents/{agent_id}/skills"))
+        .json("fetch_agent_skills")
+        .await
+        .map(|resp: AgentSkillsResponse| resp.skills)
 }
 
 #[cfg(feature = "ui-production")]
 mod shared {
+    use saturn_app_client::canvas::encode_path_segment;
+
+    use super::super::{delete, post, put, ApiError};
     use super::*;
 
     /// Shared canvas skill metadata; unknown server fields remain server-owned.
@@ -63,20 +62,6 @@ mod shared {
         pub files: Vec<SupportingFileEntry>,
     }
 
-    // A pure encoder also makes path-boundary behavior testable outside WASM.
-    fn skill_segment(value: &str) -> String {
-        let mut out = String::new();
-        for byte in value.bytes() {
-            if byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte) {
-                out.push(char::from(byte));
-            } else {
-                use std::fmt::Write;
-                let _ = write!(out, "%{byte:02X}");
-            }
-        }
-        out
-    }
-
     fn checked_skill_name(name: &str) -> Result<&str, String> {
         let valid = name.len() <= 64
             && name.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
@@ -88,25 +73,19 @@ mod shared {
             .ok_or_else(|| "Invalid skill name".into())
     }
 
-    fn skill_url(name: &str) -> Result<String, String> {
+    fn skill_path(name: &str) -> Result<String, String> {
         Ok(format!(
-            "{BASE_URL}/skills/{}",
-            skill_segment(checked_skill_name(name)?)
+            "skills/{}",
+            encode_path_segment(checked_skill_name(name)?)
         ))
     }
 
     pub async fn fetch_skills() -> Result<Vec<SkillSummary>, String> {
-        api_call(
-            get(&format!("{BASE_URL}/skills")),
-            None,
-            "fetch_skills",
-            false,
-        )
-        .await
+        get("skills").json("fetch_skills").await
     }
 
     pub async fn fetch_skill(name: &str) -> Result<SkillDetail, String> {
-        api_call(get(&skill_url(name)?), None, "fetch_skill", false).await
+        get(skill_path(name)?).json("fetch_skill").await
     }
 
     pub async fn fetch_skill_file(name: &str, file_path: &str) -> Result<String, String> {
@@ -115,31 +94,23 @@ mod shared {
         }
         let path = file_path
             .split('/')
-            .map(skill_segment)
+            .map(encode_path_segment)
             .collect::<Vec<_>>()
             .join("/");
-        super::super::api_send(
-            get(&format!("{}/files/{path}", skill_url(name)?)),
-            None,
-            "skill_file",
-            false,
-        )
-        .await?
-        .text()
-        .await
-        .map_err(|_| "Could not read supporting text".into())
+        get(format!("{}/files/{path}", skill_path(name)?))
+            .send("skill_file")
+            .await?
+            .text()
+            .await
+            .map_err(|_| "Could not read supporting text".into())
     }
 
     /// One shared-body write only; does not rename the skill or rewrite files or metadata.
     pub async fn update_skill_body(name: &str, body: &str) -> Result<(), String> {
-        super::super::api_send(
-            super::super::put(&skill_url(name)?),
-            Some(&serde_json::json!({"body":body})),
-            "update_skill_body",
-            false,
-        )
-        .await
-        .map(|_| ())
+        put(skill_path(name)?)
+            .body(serde_json::json!({"body":body}))
+            .unit("update_skill_body")
+            .await
     }
 
     /// Why a fork was refused.
@@ -151,22 +122,17 @@ mod shared {
 
     /// Copy `source` as `name`; the copy is operator-owned and unattached.
     pub async fn fork_skill(source: &str, name: &str) -> Result<SkillSummary, ForkSkillError> {
-        let url = format!(
-            "{}/fork",
-            skill_url(source).map_err(|_| ForkSkillError::Failed)?
-        );
+        let source = skill_path(source).map_err(|_| ForkSkillError::Failed)?;
         checked_skill_name(name).map_err(|_| ForkSkillError::Failed)?;
-        let response = super::super::post(&url)
-            .json(&serde_json::json!({ "name": name }))
-            .map_err(|_| ForkSkillError::Failed)?
-            .send()
-            .await
-            .map_err(|_| ForkSkillError::Failed)?;
-        match response.status() {
-            201 => response.json().await.map_err(|_| ForkSkillError::Failed),
-            409 => Err(ForkSkillError::NameTaken),
-            _ => Err(ForkSkillError::Failed),
-        }
+        let forked = post(format!("{source}/fork"))
+            .body(serde_json::json!({ "name": name }))
+            .accept(201..=201)
+            .json::<_, ApiError>("fork_skill")
+            .await;
+        forked.map_err(|e| match e.status() {
+            Some(409) => ForkSkillError::NameTaken,
+            _ => ForkSkillError::Failed,
+        })
     }
 
     /// A name the runtime accepts for a skill.
@@ -174,31 +140,21 @@ mod shared {
         checked_skill_name(name).is_ok()
     }
 
+    fn agent_skill_path(agent_id: &str, name: &str) -> Result<String, String> {
+        let agent = encode_path_segment(agent_id);
+        Ok(format!("agents/{agent}/{}", skill_path(name)?))
+    }
+
     pub async fn attach_agent_skill(agent_id: &str, name: &str) -> Result<(), String> {
-        let url = format!(
-            "{BASE_URL}/agents/{}/skills/{}",
-            skill_segment(agent_id),
-            skill_segment(checked_skill_name(name)?)
-        );
-        super::super::api_send(super::super::post(&url), None, "attach_agent_skill", false)
+        post(agent_skill_path(agent_id, name)?)
+            .unit("attach_agent_skill")
             .await
-            .map(|_| ())
     }
 
     pub async fn detach_agent_skill(agent_id: &str, name: &str) -> Result<(), String> {
-        let url = format!(
-            "{BASE_URL}/agents/{}/skills/{}",
-            skill_segment(agent_id),
-            skill_segment(checked_skill_name(name)?)
-        );
-        super::super::api_send(
-            super::super::delete(&url),
-            None,
-            "detach_agent_skill",
-            false,
-        )
-        .await
-        .map(|_| ())
+        delete(agent_skill_path(agent_id, name)?)
+            .unit("detach_agent_skill")
+            .await
     }
 
     #[cfg(test)]
@@ -207,13 +163,14 @@ mod shared {
 
         #[test]
         fn skill_routes_encode_segments_and_reject_invalid_names() {
-            assert_eq!(skill_segment("résumé /?#"), "r%C3%A9sum%C3%A9%20%2F%3F%23");
             for name in ["", ".", "..", "a/b", "Upper", "résumé"] {
-                assert!(skill_url(name).is_err());
+                assert!(skill_path(name).is_err());
             }
+            let skill = skill_path("review-brief").unwrap();
+            assert_eq!(crate::net::api::url(skill), "/api/v1/skills/review-brief");
             assert_eq!(
-                skill_url("review-brief").unwrap(),
-                "/api/v1/skills/review-brief"
+                agent_skill_path("a/b", "review-brief").unwrap(),
+                "agents/a%2Fb/skills/review-brief"
             );
         }
 

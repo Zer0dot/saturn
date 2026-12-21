@@ -118,8 +118,6 @@ pub enum FormId {
     Tier,
     Model,
     Provider,
-    Search,
-    Github,
 }
 
 #[derive(Clone, PartialEq)]
@@ -413,39 +411,12 @@ pub enum SettingsIntent {
     Edit(FormId, String, String),
     Apply(FormId),
     Reset(FormId),
-    ResetContextOverrides,
     Reload(FormId),
-    ReduceMotion(bool),
-    DesktopAlerts(bool),
-    Shortcut(String, String),
-    ReassignShortcut,
-    CancelShortcut,
-    ResetShortcut(String),
-    UserRole(String, Role),
-    RevokeUser(String),
-    Invite,
-    ResetPassword(String),
-    ProtectedRequest(String),
     DismissProtectedRequest,
-    SignOut,
-    AddProvider,
-    CheckProvider(String),
-    RefreshModels(String),
-    SelectProvider(String),
-    SelectTier(String),
-    AddTier,
     InventorySearch(String),
     InventoryFilter(String, String),
     InventorySelect(Option<String>),
-    RevokeHost(String, String),
-    RevokeRepository(String),
-    Pause(bool),
-    Concurrency(String),
-    Cleanup(bool),
-    CleanupDays(String),
     Export,
-    Recover(String),
-    Danger(DangerKind),
     Acknowledge(bool),
     Replacement(String),
     ChooseArchive,
@@ -453,7 +424,6 @@ pub enum SettingsIntent {
     ConfirmDanger,
     CancelDanger,
     RetryLoad,
-    ToolApproval(super::tool_approval::ToolApprovalIntent),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -478,34 +448,10 @@ pub const CONTROLS: &[ControlDestination] = &[
         keywords: "agents terminate restore avatar bulk stop pending inboxes",
     },
     ControlDestination {
-        category: Category::General,
-        id: "appearance",
-        label: "Appearance",
-        keywords: "dark theme",
-    },
-    ControlDestination {
-        category: Category::General,
-        id: "motion",
-        label: "Reduce motion",
-        keywords: "animation system",
-    },
-    ControlDestination {
-        category: Category::General,
-        id: "alerts",
-        label: "Needs you desktop alerts",
-        keywords: "notification permission",
-    },
-    ControlDestination {
         category: Category::Account,
         id: "display-name",
         label: "Display name",
         keywords: "rename",
-    },
-    ControlDestination {
-        category: Category::Account,
-        id: "sign-in",
-        label: "Sign-in methods",
-        keywords: "password email reauthentication",
     },
     ControlDestination {
         category: Category::Account,
@@ -518,12 +464,6 @@ pub const CONTROLS: &[ControlDestination] = &[
         id: "bindings",
         label: "Shortcut bindings",
         keywords: "keyboard reset reassign",
-    },
-    ControlDestination {
-        category: Category::Users,
-        id: "access",
-        label: "Canvas access",
-        keywords: "invite admin member revoke recovery",
     },
     ControlDestination {
         category: Category::Models,
@@ -588,18 +528,6 @@ pub const CONTROLS: &[ControlDestination] = &[
     },
     ControlDestination {
         category: Category::Runtime,
-        id: "cleanup",
-        label: "Workspace cleanup",
-        keywords: "idle keep retention",
-    },
-    ControlDestination {
-        category: Category::Runtime,
-        id: "deleted",
-        label: "Recently deleted",
-        keywords: "recover agents 90 days",
-    },
-    ControlDestination {
-        category: Category::Runtime,
         id: "diagnostics",
         label: "Live updates",
         keywords: "browser connection rtk estimate",
@@ -627,20 +555,7 @@ pub fn search_controls(query: &str) -> Vec<ControlDestination> {
         .collect()
 }
 
-pub fn protected_shortcut(binding: &str) -> bool {
-    [
-        "ctrl/⌘+t",
-        "ctrl/⌘+w",
-        "ctrl/⌘+l",
-        "ctrl/⌘+r",
-        "ctrl/⌘+n",
-        "ctrl/⌘+p",
-        "ctrl/⌘+q",
-    ]
-    .contains(&binding.to_lowercase().as_str())
-}
-
-/// Caller-verified backend support. Defaults preserve the complete design fixture;
+/// Caller-verified backend support. Defaults allow every control;
 /// production adapters explicitly restrict unavailable controls and search routes.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SettingsCapabilities {

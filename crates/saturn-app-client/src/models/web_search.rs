@@ -52,7 +52,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn deserializes_full_response() {
+    fn deserializes_status_and_defaults_missing_or_unknown_providers() {
         let json = r#"{
             "providers": {
                 "tavily": { "set": true, "removable": true },
@@ -61,27 +61,13 @@ mod tests {
             "selected": "tavily"
         }"#;
         let s: WebSearchStatus = serde_json::from_str(json).unwrap();
-        assert!(s.provider("tavily").set);
-        assert!(s.provider("tavily").removable);
-        assert!(s.provider("exa").set);
-        assert!(!s.provider("exa").removable);
+        let status = |set, removable| WebSearchProviderStatus { set, removable };
+        assert_eq!(s.provider("tavily"), status(true, true));
+        assert_eq!(s.provider("exa"), status(true, false));
+        assert_eq!(s.provider("bing"), status(false, false));
         assert_eq!(s.selected.as_deref(), Some("tavily"));
-    }
-
-    #[test]
-    fn deserializes_null_selected_and_missing_fields() {
-        // Forward-compat: absent providers default to unset, not a parse failure.
-        let json = r#"{ "providers": {}, "selected": null }"#;
-        let s: WebSearchStatus = serde_json::from_str(json).unwrap();
-        assert!(!s.provider("tavily").set);
-        assert!(!s.provider("exa").set);
-        assert_eq!(s.selected, None);
-    }
-
-    #[test]
-    fn unknown_provider_reads_unset() {
-        let s = WebSearchStatus::default();
-        assert!(!s.provider("bing").set);
-        assert!(!s.provider("bing").removable);
+        let empty: WebSearchStatus =
+            serde_json::from_str(r#"{ "providers": {}, "selected": null }"#).unwrap();
+        assert_eq!(empty, WebSearchStatus::default());
     }
 }

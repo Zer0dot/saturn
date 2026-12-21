@@ -8,22 +8,25 @@ pub mod watcher_form;
 
 use dioxus::prelude::*;
 
+use crate::components::shell::settings_modal::save_flow::confirm;
 use crate::components::shell::ModalBackdrop;
 use crate::helpers::hooks::{call_if_mounted, use_mounted};
 use crate::models::{IntegrationsState, ToastKind, ToastState};
 use crate::net::api;
 
-// Shared shell for read-only integration detail modals (schedule, MCP).
+/// Shared shell for the read-only integration detail modals. `noun` names
+/// the integration in the remove confirm; `hint` is the footer.
 #[component]
 pub fn DetailModal(
     title: String,
-    badge_text: String,
-    badge_class: String,
+    badge_text: &'static str,
+    badge_class: &'static str,
     header_truncate: bool,
     agent_id: String,
     integration_id: String,
-    remove_noun: String,
-    removed_toast: String,
+    noun: &'static str,
+    removed_toast: &'static str,
+    hint: &'static str,
     on_close: EventHandler<()>,
     children: Element,
 ) -> Element {
@@ -33,21 +36,13 @@ pub fn DetailModal(
 
     let title_remove = title.clone();
     let on_remove = move |_| {
-        let confirmed = web_sys::window()
-            .and_then(|w| {
-                w.confirm_with_message(&format!(
-                    "Remove {remove_noun} \u{201C}{title_remove}\u{201D}? This cannot be undone."
-                ))
-                .ok()
-            })
-            .unwrap_or(false);
-        if !confirmed {
+        if !confirm(&format!(
+            "Remove {noun} \u{201C}{title_remove}\u{201D}? This cannot be undone."
+        )) {
             return;
         }
         let aid = agent_id.clone();
         let id = integration_id.clone();
-        let close = on_close;
-        let removed_toast = removed_toast.clone();
         let mounted = mounted.clone();
         wasm_bindgen_futures::spawn_local(async move {
             match api::delete_integration(&aid, &id).await {
@@ -57,7 +52,7 @@ pub fn DetailModal(
                     s.invalidate_agent(&aid);
                     drop(s);
                     toasts.write().push(ToastKind::Success, removed_toast);
-                    call_if_mounted(&mounted, close, ());
+                    call_if_mounted(&mounted, on_close, ());
                 }
                 Err(e) => {
                     toasts
@@ -68,25 +63,20 @@ pub fn DetailModal(
         });
     };
 
-    let header_row_class = if header_truncate {
-        "flex items-center gap-2 min-w-0"
+    let (header_row_class, badge_base, title_class, close_class) = if header_truncate {
+        (
+            "flex items-center gap-2 min-w-0",
+            "shrink-0 px-1.5 py-0.5 rounded text-[10px] uppercase",
+            "text-sm font-medium text-gray-100 truncate",
+            "shrink-0 text-gray-500 hover:text-gray-300 text-lg leading-none ml-2",
+        )
     } else {
-        "flex items-center gap-2"
-    };
-    let badge_full_class = if header_truncate {
-        format!("shrink-0 px-1.5 py-0.5 rounded text-[10px] uppercase {badge_class}")
-    } else {
-        format!("px-1.5 py-0.5 rounded text-[10px] uppercase {badge_class}")
-    };
-    let title_class = if header_truncate {
-        "text-sm font-medium text-gray-100 truncate"
-    } else {
-        "text-sm font-medium text-gray-100"
-    };
-    let close_class = if header_truncate {
-        "shrink-0 text-gray-500 hover:text-gray-300 text-lg leading-none ml-2"
-    } else {
-        "text-gray-500 hover:text-gray-300 text-lg leading-none"
+        (
+            "flex items-center gap-2",
+            "px-1.5 py-0.5 rounded text-[10px] uppercase",
+            "text-sm font-medium text-gray-100",
+            "text-gray-500 hover:text-gray-300 text-lg leading-none",
+        )
     };
 
     rsx! {
@@ -107,7 +97,7 @@ pub fn DetailModal(
                     div {
                         class: "{header_row_class}",
                         span {
-                            class: "{badge_full_class}",
+                            class: "{badge_base} {badge_class}",
                             "{badge_text}"
                         }
                         div { class: "{title_class}", "{title}" }
@@ -120,6 +110,11 @@ pub fn DetailModal(
                 }
 
                 {children}
+
+                div {
+                    class: "px-4 py-2 border-t border-gray-800 bg-gray-950/50",
+                    div { class: "text-[10px] text-gray-500 leading-relaxed", "{hint}" }
+                }
 
                 div {
                     class: "flex items-center justify-end gap-2 px-4 py-3 border-t border-gray-800",
@@ -140,7 +135,7 @@ pub fn DetailModal(
 }
 
 #[component]
-pub fn DetailField(label: String, children: Element) -> Element {
+pub fn DetailField(#[props(into)] label: String, children: Element) -> Element {
     rsx! {
         div {
             div {

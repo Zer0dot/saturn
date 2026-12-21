@@ -7,7 +7,6 @@ use super::super::{
     accepted,
     echo::{self, Echo, Echoes},
     queue::{QueueLedger, Receipt},
-    reconciliation,
 };
 use super::{History, View};
 use crate::models::{HistoryEntry, InboxMessage, MessageType, ReceiptStatus};
@@ -46,10 +45,7 @@ pub(super) fn use_receipts(mut history: History) {
                 if source.recorded(&view, user) {
                     recorded.push((id.to_owned(), Receipt::Recorded));
                 } else if source.poll_id().is_some() {
-                    let state = view
-                        .queue_ledgers
-                        .get(&view.id)
-                        .and_then(|ledger| ledger.receipt(id));
+                    let state = view.ledger().and_then(|ledger| ledger.receipt(id));
                     if state == Some(Receipt::Recheck)
                         || (!matches!(source, Source::Inbox(_)) && state != Some(Receipt::Unknown))
                     {
@@ -60,12 +56,8 @@ pub(super) fn use_receipts(mut history: History) {
             (new, recorded)
         };
         if !recorded.is_empty() {
-            let mut view = history.view.write();
-            let id = view.id.clone();
-            view.queue_ledgers
-                .entry(id)
-                .or_default()
-                .apply(recorded, crate::models::history_now_ms());
+            let now = crate::models::history_now_ms();
+            history.view.write().ledger_mut().apply(recorded, now);
         }
         if !new.is_subset(&previous.peek()) {
             history.sync.trigger();
@@ -107,12 +99,11 @@ impl History {
             return ids;
         }
         let mut view = self.view;
-        let agent = view.peek().id.clone();
-        if !view.peek().queue_ledgers.contains_key(&agent) {
-            view.write().queue_ledgers.entry(agent.clone()).or_default();
+        if let Some(ledger) = view.peek().ledger() {
+            return ledger.batch(ids, now_ms as u64);
         }
-        let current = view.peek();
-        current.queue_ledgers[&agent].batch(ids, now_ms as u64)
+        let batch = view.write().ledger_mut().batch(ids, now_ms as u64);
+        batch
     }
 
     pub(super) fn apply_receipts(
@@ -127,21 +118,17 @@ impl History {
         let mut view = self.view;
         let changes = {
             let view = view.peek();
-            view.queue_ledgers
-                .get(&view.id)
-                .unwrap_or(&QueueLedger::default())
-                .changes(receipts, dispatched_ms as u64, now)
+            view.ledger().unwrap_or(&QueueLedger::default()).changes(
+                receipts,
+                dispatched_ms as u64,
+                now,
+            )
         };
         if !changes.is_empty() {
-            let mut view = view.write();
-            let id = view.id.clone();
-            view.queue_ledgers
-                .entry(id)
-                .or_default()
-                .apply(changes, now);
+            view.write().ledger_mut().apply(changes, now);
         }
         let view = view.peek();
-        let ledger = view.queue_ledgers.get(&view.id)?;
+        let ledger = view.ledger()?;
         self.outstanding_ids()
             .iter()
             .filter_map(|id| match ledger.receipt(id) {
@@ -271,7 +258,7 @@ fn sources<'a>(
     accepted: &'a [InboxMessage],
     echoes: &'a Echoes,
 ) -> Vec<Source<'a>> {
-    let ledger = view.queue_ledgers.get(&view.id);
+    let ledger = view.ledger();
     let mut deliveries = Vec::new();
     let mut seen = HashSet::new();
     let mut admit = |source: Source<'a>| {
@@ -302,7 +289,7 @@ fn sources<'a>(
         if row.processed && ledger.is_none_or(|ledger| ledger.receipt(&row.id).is_none()) {
             continue;
         }
-        if reconciliation::legacy_inbox_sender(&view.snapshot.entries, row.sender.as_ref()) {
+        if super::inbox::legacy_inbox_sender(&view.snapshot.entries, row.sender.as_ref()) {
             continue;
         }
         admit(Source::Inbox(row));
@@ -332,7 +319,7 @@ pub(super) fn project(
     let accepted = history.actions.accepted.read();
     let echoes = history.actions.echoes.read();
     let fallback = QueueLedger::default();
-    let ledger = view.queue_ledgers.get(&view.id).unwrap_or(&fallback);
+    let ledger = view.ledger().unwrap_or(&fallback);
     queue.extend(
         outstanding(
             view,
@@ -347,6 +334,7 @@ pub(super) fn project(
 #[cfg(test)]
 mod tests {
     use super::super::super::flow::Session;
+    use super::super::{echo_evidence, Evidence};
     use super::*;
     use serde_json::json;
 
@@ -368,12 +356,8 @@ mod tests {
         }
     }
 
-    fn ledger(view: &mut View) -> &mut QueueLedger {
-        view.queue_ledgers.entry(view.id.clone()).or_default()
-    }
-
     fn apply(view: &mut View, status: ReceiptStatus, dispatched: u64, now: u64) {
-        let ledger = ledger(view);
+        let ledger = view.ledger_mut();
         ledger.batch(vec!["send".into()], dispatched);
         let changes = ledger.changes(&HashMap::from([("send".into(), status)]), dispatched, now);
         ledger.apply(changes, now);
@@ -381,7 +365,7 @@ mod tests {
 
     fn queue(view: &View, accepted: &[InboxMessage], echoes: &Echoes) -> Vec<QueuedMessage> {
         let fallback = QueueLedger::default();
-        let ledger = view.queue_ledgers.get(&view.id).unwrap_or(&fallback);
+        let ledger = view.ledger().unwrap_or(&fallback);
         outstanding(view, "u", 0, accepted, echoes)
             .map(|source| source.queued("u", ledger))
             .collect()
@@ -409,7 +393,7 @@ mod tests {
         view.inbox.push(wrong);
         apply(&mut view, ReceiptStatus::Pending, 1, 2);
         let echo = echoes.get(1).unwrap();
-        assert!(super::super::echo_evidence(&view, echo, 0).is_none());
+        assert!(echo_evidence(&view, echo, 0).is_none());
         view.inbox.clear();
         view.snapshot.entries.push(
             serde_json::from_value(json!({
@@ -418,11 +402,11 @@ mod tests {
             }))
             .unwrap(),
         );
-        assert!(super::super::echo_evidence(&view, echo, 0).is_none());
+        assert!(echo_evidence(&view, echo, 0).is_none());
         view.snapshot.entries[0].from = Some("user:u:Viewer".into());
         assert!(matches!(
-            super::super::echo_evidence(&view, echo, 0),
-            Some(super::super::Evidence::History)
+            echo_evidence(&view, echo, 0),
+            Some(Evidence::History)
         ));
     }
 
@@ -453,11 +437,11 @@ mod tests {
         );
         assert!(pending.iter().all(|row| row.state == QueueState::Pending));
         apply(&mut view, ReceiptStatus::Recorded, 1, 3);
-        ledger(&mut view).delivered("send");
+        view.ledger_mut().delivered("send");
         let remaining = queue(&view, &accepted, &echoes);
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].message.id, "equal");
-        ledger(&mut view).remove("equal".into());
+        view.ledger_mut().remove("equal".into());
         assert!(queue(&view, &accepted, &echoes).is_empty());
     }
 
@@ -474,13 +458,13 @@ mod tests {
         assert!(queue(&view, &accepted, &echoes)[0].state == QueueState::Checking);
         apply(&mut view, ReceiptStatus::Processed, 6999, 9000);
         assert_eq!(
-            ledger(&mut view).receipt("send"),
+            view.ledger_mut().receipt("send"),
             Some(Receipt::Checking(7000))
         );
         apply(&mut view, ReceiptStatus::Processed, 9001, 9002);
         assert!(queue(&view, &accepted, &echoes).is_empty());
         assert_eq!(
-            ledger(&mut view).receipt("send"),
+            view.ledger_mut().receipt("send"),
             Some(Receipt::ProcessedOnly)
         );
     }
@@ -510,15 +494,15 @@ mod tests {
         assert_eq!(poll(&view, &echoes), 1);
         apply(&mut view, ReceiptStatus::Unknown, 1, 2);
         assert!(queue(&view, &[], &echoes)[0].state == QueueState::Unconfirmed);
-        assert!(ledger(&mut view).batch(vec!["send".into()], 3).is_empty());
-        assert!(super::super::echo_evidence(&view, echoes.get(1).unwrap(), 0).is_none());
+        assert!(view.ledger_mut().batch(vec!["send".into()], 3).is_empty());
+        assert!(echo_evidence(&view, echoes.get(1).unwrap(), 0).is_none());
         view.inbox.push(send("send", "u"));
-        ledger(&mut view).delivered("send");
-        let evidence = super::super::echo_evidence(&view, echoes.get(1).unwrap(), 0).unwrap();
+        view.ledger_mut().delivered("send");
+        let evidence = echo_evidence(&view, echoes.get(1).unwrap(), 0).unwrap();
         assert_eq!(echoes.observe(1, evidence), Some(12));
         assert!(queue(&view, &[], &echoes)[0].state == QueueState::Pending);
         apply(&mut view, ReceiptStatus::Recorded, 3, 5);
-        let evidence = super::super::echo_evidence(&view, echoes.get(1).unwrap(), 0).unwrap();
+        let evidence = echo_evidence(&view, echoes.get(1).unwrap(), 0).unwrap();
         assert_eq!(echoes.observe(1, evidence), None);
         assert!(echoes.get(1).is_none());
     }
@@ -528,9 +512,9 @@ mod tests {
         let mut view = view();
         view.inbox.push(send("send", "u"));
         apply(&mut view, ReceiptStatus::Unknown, 1, 2);
-        ledger(&mut view).dismiss("send");
-        ledger(&mut view).delivered("send");
+        view.ledger_mut().dismiss("send");
+        view.ledger_mut().delivered("send");
         assert!(queue(&view, &[], &Echoes::default()).is_empty());
-        assert_eq!(ledger(&mut view).receipt("send"), Some(Receipt::Dismissed));
+        assert_eq!(view.ledger_mut().receipt("send"), Some(Receipt::Dismissed));
     }
 }

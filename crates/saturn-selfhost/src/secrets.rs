@@ -134,7 +134,7 @@ mod tests {
     }
 
     #[test]
-    fn generate_yields_two_distinct_64char_hex() {
+    fn generate_yields_three_distinct_64char_hex() {
         let s = Secrets::generate().unwrap();
         assert_eq!(s.session_secret.len(), 64);
         assert_eq!(s.credentials_key.len(), 64);
@@ -148,31 +148,15 @@ mod tests {
     }
 
     #[test]
-    fn ensure_persists_then_reloads_identically() {
+    fn ensure_persists_owner_only_then_reloads_identically() {
         let path = scratch().join("secrets.env");
         let first = Secrets::ensure(&path).unwrap();
-        let second = Secrets::ensure(&path).unwrap();
-        // Persistence is the invariant: a fresh generate on the second call would
-        // invalidate every existing session cookie and stored credential.
-        assert_eq!(first, second);
-    }
-
-    #[test]
-    fn round_trips_through_file() {
-        let path = scratch().join("secrets.env");
-        let written = Secrets::generate().unwrap();
-        written.persist(&path).unwrap();
-        assert_eq!(Secrets::load(&path).unwrap(), written);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn persisted_file_is_0600() {
-        use std::os::unix::fs::PermissionsExt;
-        let path = scratch().join("secrets.env");
-        Secrets::ensure(&path).unwrap();
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "secrets file must be owner-only");
+        // Persistence is the invariant: a fresh generate on the second call would
+        // invalidate every existing session cookie and stored credential.
+        assert_eq!(Secrets::ensure(&path).unwrap(), first);
+        assert_eq!(Secrets::load(&path).unwrap(), first);
     }
 
     #[test]

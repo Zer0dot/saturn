@@ -1,8 +1,7 @@
 use serde::Deserialize;
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
 #[serde(rename_all = "snake_case")]
-#[derive(Default)]
 pub enum AgentStatus {
     #[default]
     Idle,
@@ -25,7 +24,7 @@ impl AgentStatus {
 }
 
 /// Topology only; physical state lives in `NodePositions` (models/position.rs).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct AgentNode {
     pub id: String,
     pub title: String,
@@ -92,25 +91,9 @@ impl AgentNode {
             id,
             title,
             role,
-            status: AgentStatus::default(),
-            workstream: None,
             parent_id,
             ephemeral_parent_id,
-            prompt_addendum: None,
-            model: None,
-            model_tier: None,
-            model_binding_edited: false,
-            reasoning_effort: None,
-            skill_scout_model: None,
-            skill_scout_reasoning_effort: None,
-            inbox_count: 0,
-            compacting: false,
-            compaction_tokens: None,
-            interrupted: false,
-            error_message: None,
-            avatar_path: None,
-            config_loaded: false,
-            removal_deadline: None,
+            ..Default::default()
         }
     }
 

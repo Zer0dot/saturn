@@ -1,6 +1,6 @@
 use dioxus::prelude::*;
-use wasm_bindgen::JsCast;
 
+use super::history::element;
 use crate::helpers::errors::report_api_error;
 use crate::models::{
     AgentStatus, DraftsState, GraphState, NodePositions, ToastKind, ToastState, UiState,
@@ -95,11 +95,11 @@ pub fn CardHeader(
     let is_terminated = matches!(status, AgentStatus::Terminated);
     // Hide Stop on errored (Retry recovers) or ephemeral (would fail its spawn callback).
     let stop_visible = !is_terminated && !is_ephemeral && !matches!(status, AgentStatus::Errored);
-    let dup_busy = duplicate_busy(&duplicating.read(), &agent_id);
+    let dup_busy = duplicating.read().contains(&agent_id);
 
     let delete_id = agent_id.clone();
     let restore_id = agent_id.clone();
-    let is_local = is_local_draft(&agent_id);
+    let is_local = agent_id.starts_with("local-");
     // Memo: GraphState churns on every message (edge counters); only an
     // avatar change should re-render the header. Reads the agent id through
     // `current_header_agent` (not a captured String) so instance reuse on
@@ -121,11 +121,11 @@ pub fn CardHeader(
     let stop_id = agent_id.clone();
     let ask_id = agent_id.clone();
     let dup_id = agent_id.clone();
-    let name_field_id = agent_id.clone();
-    let name_enter_id = agent_id.clone();
-    let name_blur_id = agent_id.clone();
-    let name_save_id = agent_id.clone();
     let pencil_id = agent_id.clone();
+    let commit = move || {
+        let id = current_header_agent.peek().clone();
+        commit_name(editing_name, draft_name, save_signals, toasts, id);
+    };
     let title_for_pencil = title.clone();
 
     rsx! {
@@ -162,7 +162,7 @@ pub fn CardHeader(
                     }
                     if editing_name() {
                         input {
-                            id: "header-name-{name_field_id}",
+                            id: "header-name-{agent_id}",
                             class: "min-w-0 flex-1 bg-gray-800 border border-gold/60 rounded px-2 py-0.5 text-[15px] text-cream font-semibold focus:outline-none",
                             style: "letter-spacing: 0.01em;",
                             r#type: "text",
@@ -173,7 +173,7 @@ pub fn CardHeader(
                                 match evt.key() {
                                     Key::Enter => {
                                         evt.prevent_default();
-                                        commit_name(editing_name, draft_name, save_signals, toasts, name_enter_id.clone());
+                                        commit();
                                     }
                                     Key::Escape => {
                                         evt.prevent_default();
@@ -182,9 +182,7 @@ pub fn CardHeader(
                                     _ => {}
                                 }
                             },
-                            onblur: move |_| {
-                                commit_name(editing_name, draft_name, save_signals, toasts, name_blur_id.clone());
-                            },
+                            onblur: move |_| commit(),
                         }
                         // preventDefault on mousedown keeps focus so onblur can't fire
                         // first and remove this button mid-click.
@@ -193,9 +191,7 @@ pub fn CardHeader(
                             style: "letter-spacing: 0.18em; border-radius: 2px;",
                             title: "Save name",
                             onmousedown: move |evt| evt.prevent_default(),
-                            onclick: move |_| {
-                                commit_name(editing_name, draft_name, save_signals, toasts, name_save_id.clone());
-                            },
+                            onclick: move |_| commit(),
                             "SAVE"
                         }
                     } else {
@@ -287,7 +283,7 @@ pub fn CardHeader(
                             title: if dup_busy { "Duplicating…" } else { "Clone this agent — config, conversation, and attachments; fresh workspace" },
                             onclick: move |_| {
                                 let id = dup_id.clone();
-                                if duplicate_busy(&duplicating.read(), &id) { return; }
+                                if duplicating.read().contains(&id) { return; }
                                 duplicating.write().insert(id.clone());
                                 wasm_bindgen_futures::spawn_local(async move {
                                     let result = api::duplicate_agent(&id, None, None).await;
@@ -516,22 +512,10 @@ pub(crate) fn restore_agent_in_place(
     });
 }
 
-/// Client-only draft: a `local-N` placeholder id, never a server UUID —
-/// deletion is a pure client-side drop, no server call.
-fn is_local_draft(agent_id: &str) -> bool {
-    agent_id.starts_with("local-")
-}
-
 /// Drafts have no server row; terminated agents get RESTORE; ephemeral forks
 /// already have CONTINUE (and `/duplicate` rejects them).
 fn duplicate_visible(is_local: bool, is_terminated: bool, is_ephemeral: bool) -> bool {
     !is_local && !is_terminated && !is_ephemeral
-}
-
-/// In-flight is keyed by agent id: a reused header instance must not show
-/// another agent's spinner, nor re-arm any agent mid-flight.
-fn duplicate_busy(in_flight: &std::collections::HashSet<String>, agent_id: &str) -> bool {
-    in_flight.contains(agent_id)
 }
 
 /// rAF-deferred focus+select of an `<input>` by id (render precedes paint;
@@ -539,16 +523,11 @@ fn duplicate_busy(in_flight: &std::collections::HashSet<String>, agent_id: &str)
 /// the drawer is mid-slide.
 fn focus_and_select(input_id: String) {
     crate::helpers::dom::next_frame(move || {
-        if let Some(el) = web_sys::window()
-            .and_then(|w| w.document())
-            .and_then(|d| d.get_element_by_id(&input_id))
-        {
-            if let Ok(input) = el.dyn_into::<web_sys::HtmlInputElement>() {
-                let opts = web_sys::FocusOptions::new();
-                opts.set_prevent_scroll(true);
-                let _ = input.focus_with_options(&opts);
-                input.select();
-            }
+        if let Some(input) = element::<web_sys::HtmlInputElement>(&input_id) {
+            let opts = web_sys::FocusOptions::new();
+            opts.set_prevent_scroll(true);
+            let _ = input.focus_with_options(&opts);
+            input.select();
         }
     });
 }
@@ -558,41 +537,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn local_draft_id_routes_to_client_drop() {
-        // local-N ids are unsaved drafts; DELETE drops them client-side only.
-        assert!(is_local_draft("local-0"));
-        assert!(is_local_draft("local-42"));
-    }
-
-    #[test]
-    fn persisted_uuid_routes_to_server_terminate() {
-        // A real UUID → DELETE hits POST /agents/{id}/terminate.
-        assert!(!is_local_draft("abc-123-uuid"));
-        assert!(!is_local_draft(""));
-    }
-
-    #[test]
     fn duplicate_only_offered_on_live_persistent_agents() {
         assert!(duplicate_visible(false, false, false));
         // Draft (no server row), terminated (RESTORE instead), fork (CONTINUE).
         assert!(!duplicate_visible(true, false, false));
         assert!(!duplicate_visible(false, true, false));
         assert!(!duplicate_visible(false, false, true));
-    }
-
-    #[test]
-    fn duplicate_in_flight_is_scoped_per_agent() {
-        // A stays disabled across switch-away-and-back (no double POST), B is
-        // free while A flies, and duplicating B never re-arms in-flight A.
-        let mut in_flight = std::collections::HashSet::new();
-        in_flight.insert("agent-a".to_string());
-        assert!(duplicate_busy(&in_flight, "agent-a"));
-        assert!(!duplicate_busy(&in_flight, "agent-b"));
-        in_flight.insert("agent-b".to_string());
-        assert!(duplicate_busy(&in_flight, "agent-a"));
-        in_flight.remove("agent-b");
-        assert!(duplicate_busy(&in_flight, "agent-a"));
-        in_flight.remove("agent-a");
-        assert!(!duplicate_busy(&in_flight, "agent-a"));
     }
 }

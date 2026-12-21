@@ -229,7 +229,7 @@ PATH_MAP = {
     'README.md': PLAN_ONLY,
     'AGENTS.md': PLAN_ONLY,
     'selfhost/README.md': PLAN_ONLY,
-    'claude-memory/SUMMARY.md': PLAN_ONLY,
+    'docs/runtime/bash-rtk.md': PLAN_ONLY,
     'selfhost/package/verify-stack.py': SELFHOST,
     'selfhost/package/homebrew/Formula/saturn.rb': SELFHOST,
     'dev.sh': SELFHOST,

@@ -1,6 +1,6 @@
 use serde::Deserialize;
 
-use super::{api_call, get, BASE_URL};
+use super::get;
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct CanvasRtkSavings {
@@ -12,13 +12,9 @@ pub struct CanvasRtkSavings {
 }
 
 pub async fn fetch_canvas_rtk_savings() -> Result<CanvasRtkSavings, String> {
-    api_call(
-        get(&format!("{BASE_URL}/canvas/rtk-savings")),
-        None,
-        "fetch_canvas_rtk_savings",
-        false,
-    )
-    .await
+    get("canvas/rtk-savings")
+        .json("fetch_canvas_rtk_savings")
+        .await
 }
 
 #[cfg(test)]

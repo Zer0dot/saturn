@@ -1,7 +1,7 @@
 use serde::Deserialize;
 use std::collections::HashMap;
 
-use super::{api_call, get, BASE_URL};
+use super::get;
 use crate::models::{AgentNode, AgentStatus, GraphEdgeData, WorkstreamData};
 
 #[derive(Debug, Deserialize)]
@@ -18,16 +18,12 @@ pub struct GraphNodeData {
     pub status: String,
     pub workstream: Option<String>,
     pub parent_id: Option<String>,
-    #[serde(default)]
     pub ephemeral_parent_id: Option<String>,
     /// Populated when `status == "errored"`; persisted so late-arriving clients
     /// see the banner without the live `agent.errored` SSE event.
-    #[serde(default)]
     pub error_message: Option<String>,
-    #[serde(default)]
     pub avatar_path: Option<String>,
     /// Per-agent model override; absent means the default tier applies.
-    #[serde(default)]
     pub model: Option<String>,
 }
 
@@ -89,124 +85,63 @@ pub fn initial_position_for(id: &str) -> (f64, f64) {
 
 pub async fn fetch_graph(nodes_only: bool) -> Result<GraphResponse, String> {
     let query = if nodes_only { "?nodes_only=true" } else { "" };
-    api_call(
-        get(&format!("{BASE_URL}/graph{query}")),
-        None,
-        "fetch_graph",
-        false,
-    )
-    .await
+    get(format!("graph{query}")).json("fetch_graph").await
 }
 
 pub async fn fetch_workstreams() -> Result<Vec<WorkstreamData>, String> {
-    api_call(
-        get(&format!("{BASE_URL}/workstreams")),
-        None,
-        "fetch_workstreams",
-        false,
-    )
-    .await
+    get("workstreams").json("fetch_workstreams").await
 }
 
 /// Fetch a single agent's full details (includes system_prompt).
 pub async fn fetch_agent(id: &str) -> Result<super::AgentResponse, String> {
-    api_call(
-        get(&format!("{BASE_URL}/agents/{id}")),
-        None,
-        "fetch_agent",
-        false,
-    )
-    .await
+    get(format!("agents/{id}")).json("fetch_agent").await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
-    fn nodes_for(entries: &[(&str, Option<&str>)]) -> HashMap<String, AgentNode> {
-        entries
-            .iter()
-            .map(|(id, ephemeral_parent)| {
-                (
-                    id.to_string(),
-                    AgentNode::new(
-                        id.to_string(),
-                        id.to_string(),
-                        None,
-                        None,
-                        ephemeral_parent.map(str::to_string),
-                    ),
-                )
+    #[test]
+    fn bootstrap_keeps_only_edges_between_present_persistent_nodes() {
+        let nodes: HashMap<String, AgentNode> = [("a", None), ("b", None), ("fork", Some("b"))]
+            .into_iter()
+            .map(|(id, parent): (&str, Option<&str>)| {
+                let node = AgentNode::new(id.into(), id.into(), None, None, parent.map(Into::into));
+                (id.to_string(), node)
             })
-            .collect()
+            .collect();
+        // A → fork(of B): the live path skips these; bootstrap must match.
+        for (from, to, kept) in [
+            ("a", "b", true),
+            ("a", "fork", false),
+            ("fork", "a", false),
+            ("a", "ghost", false),
+            ("ghost", "a", false),
+        ] {
+            assert_eq!(
+                keep_bootstrap_edge(&nodes, from, to),
+                kept,
+                "{from} -> {to}"
+            );
+        }
     }
 
     #[test]
-    fn node_carries_the_model_override_into_state() {
-        // The composer's image-capability warning reads this field; an older
+    fn node_carries_model_and_avatar_and_older_payloads_omit_them() {
+        // The composer's image-capability warning reads `model`; an older
         // Saturn omits it, which must read as "inherits the default tier".
-        let with_model: GraphNodeData = serde_json::from_str(
-            r#"{"id":"a","title":"A","role":null,"status":"idle","workstream":null,
-                "parent_id":null,"model":"deepseek::deepseek-v4-flash"}"#,
-        )
-        .unwrap();
-        assert_eq!(
-            AgentNode::from(with_model).model.as_deref(),
-            Some("deepseek::deepseek-v4-flash")
-        );
-        let legacy: GraphNodeData = serde_json::from_str(
-            r#"{"id":"a","title":"A","role":null,"status":"idle","workstream":null,
-                "parent_id":null}"#,
-        )
-        .unwrap();
-        assert_eq!(AgentNode::from(legacy).model, None);
-    }
-
-    #[test]
-    fn keeps_edge_between_two_persistent_nodes() {
-        let nodes = nodes_for(&[("a", None), ("b", None)]);
-        assert!(keep_bootstrap_edge(&nodes, "a", "b"));
-    }
-
-    #[test]
-    fn drops_edge_to_ephemeral_fork() {
-        // A → fork(of B): live path skips this; bootstrap must match.
-        let nodes = nodes_for(&[("a", None), ("fork", Some("b"))]);
-        assert!(!keep_bootstrap_edge(&nodes, "a", "fork"));
-    }
-
-    #[test]
-    fn drops_edge_from_ephemeral_fork() {
-        let nodes = nodes_for(&[("fork", Some("b")), ("a", None)]);
-        assert!(!keep_bootstrap_edge(&nodes, "fork", "a"));
-    }
-
-    #[test]
-    fn drops_edge_with_missing_endpoint() {
-        let nodes = nodes_for(&[("a", None)]);
-        assert!(!keep_bootstrap_edge(&nodes, "a", "ghost"));
-        assert!(!keep_bootstrap_edge(&nodes, "ghost", "a"));
-    }
-
-    #[test]
-    fn graph_node_avatar_path_propagates_and_defaults() {
-        let with: GraphNodeData = serde_json::from_value(serde_json::json!({
+        let legacy = json!({
             "id": "a", "title": "A", "role": null, "status": "idle",
             "workstream": null, "parent_id": null,
-            "avatar_path": "data/uploads/face.png",
-        }))
-        .unwrap();
-        assert_eq!(
-            AgentNode::from(with).avatar_path.as_deref(),
-            Some("data/uploads/face.png")
-        );
-
-        // Old-server payload without the field must still deserialize.
-        let without: GraphNodeData = serde_json::from_value(serde_json::json!({
-            "id": "a", "title": "A", "role": null, "status": "idle",
-            "workstream": null, "parent_id": null,
-        }))
-        .unwrap();
-        assert_eq!(AgentNode::from(without).avatar_path, None);
+        });
+        let mut current = legacy.clone();
+        current["model"] = json!("deepseek::deepseek-v4-flash");
+        current["avatar_path"] = json!("data/uploads/face.png");
+        let node = |wire| AgentNode::from(serde_json::from_value::<GraphNodeData>(wire).unwrap());
+        let (old, new) = (node(legacy), node(current));
+        assert_eq!((old.model, old.avatar_path), (None, None));
+        assert_eq!(new.model.as_deref(), Some("deepseek::deepseek-v4-flash"));
+        assert_eq!(new.avatar_path.as_deref(), Some("data/uploads/face.png"));
     }
 }

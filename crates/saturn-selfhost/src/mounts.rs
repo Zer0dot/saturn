@@ -3,7 +3,7 @@
 //! Parsing is manual (not clap's `value_delimiter`) because the `:ro` suffix
 //! collides with the `HOST:GUEST` separator. Guest paths are
 //! single-quote-escaped in the guest init line; here we reject only what can't
-//! be made safe (non-UTF-8, reserved targets).
+//! be made safe (non-UTF-8, targets outside the workspace).
 
 use std::path::{Component, Path, PathBuf};
 
@@ -14,37 +14,12 @@ use crate::runtime::Mount;
 /// Where a mount lands when GUEST is omitted: alongside the bash tool's cwd.
 const DEFAULT_GUEST_ROOT: &str = "/data/workspace";
 
-/// Guest paths a share must never target: mounting there would hide the `/data`
-/// block disk, the root-only state dir, or a kernel/pseudo filesystem. `/data`
-/// itself is allowed as an *ancestor* (that's where `/data/workspace` lives), so
-/// its interior is not blanket-forbidden — only the sensitive subtrees below are.
-const RESERVED_GUEST: &[&str] = &["/", "/data", "/data/workspace"];
-
-const RESERVED_GUEST_TREES: &[&str] = &[
-    "/data/state",
-    "/data/agentroot",
-    "/data/skills",
-    "/app",
-    "/etc",
-    "/run",
-    "/root",
-    "/usr",
-    "/bin",
-    "/sbin",
-    "/lib",
-    "/lib64",
-    "/dev",
-    "/proc",
-    "/sys",
-    "/tmp",
-];
-
 /// Parse one `HOST[:GUEST][:ro]` spec into a validated [`Mount`].
 ///
 /// HOST must exist and be a directory (canonicalized). GUEST, if given, must be
-/// absolute; otherwise it defaults to `/data/workspace/<basename-of-HOST>`. A
-/// trailing `:ro` segment marks the share read-only. Paths containing `:` are
-/// unsupported (like `docker -v`).
+/// absolute and strictly inside `/data/workspace`; otherwise it defaults to
+/// `/data/workspace/<basename-of-HOST>`. A trailing `:ro` segment marks the
+/// share read-only. Paths containing `:` are unsupported (like `docker -v`).
 pub fn parse_spec(spec: &str) -> Result<Mount> {
     let mut parts: Vec<&str> = spec.split(':').collect();
     let writable = if parts.len() >= 2 && *parts.last().unwrap() == "ro" {
@@ -103,21 +78,18 @@ pub fn parse_spec(spec: &str) -> Result<Mount> {
         );
     }
     // The guest path is not host-canonicalizable (it doesn't exist yet), and a `..`
-    // component would slip past the lexical reserved-path guard below only for the
-    // guest kernel to resolve it at mount time — e.g. `/data/x/../state` shadowing
-    // the root-only DB dir. Reject it so the guard holds and duplicate detection
-    // compares already-normal paths. (`.` is normalized away by `components()`.)
+    // component would slip past the lexical workspace guard below only for the
+    // guest kernel to resolve it at mount time — e.g. `/data/workspace/../state`
+    // shadowing the root-only DB dir. Reject it so the guard holds and duplicate
+    // detection compares already-normal paths. (`.` is normalized away.)
     if guest.components().any(|c| c == Component::ParentDir) {
         bail!(
             "--mount guest path {} must not contain '..' components",
             guest.display()
         );
     }
-    if let Some(reason) = reserved_guest_reason(&guest) {
-        bail!("--mount guest path {}: {reason}", guest.display());
-    }
-
-    if !guest.starts_with(DEFAULT_GUEST_ROOT) {
+    // Elsewhere a share could hide /data, the root-only state dir or a pseudo-fs.
+    if guest == Path::new(DEFAULT_GUEST_ROOT) || !guest.starts_with(DEFAULT_GUEST_ROOT) {
         bail!("--mount guest must be inside {DEFAULT_GUEST_ROOT}");
     }
     Ok(Mount {
@@ -268,26 +240,6 @@ pub fn sh_quote(s: &str) -> String {
     out
 }
 
-/// Why `guest` may not be a share target, or `None` if it's fine.
-fn reserved_guest_reason(guest: &Path) -> Option<String> {
-    for f in RESERVED_GUEST {
-        let fp = Path::new(f);
-        if guest == fp {
-            return Some(format!("{f} is a reserved guest path"));
-        }
-        // GUEST is an ancestor of a reserved path → mounting there would hide it.
-        if fp.starts_with(guest) {
-            return Some(format!("would shadow the reserved guest path {f}"));
-        }
-    }
-    for f in RESERVED_GUEST_TREES {
-        if guest.starts_with(f) {
-            return Some(format!("is inside the reserved guest tree {f}"));
-        }
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -324,176 +276,98 @@ mod tests {
     }
 
     #[test]
-    fn shares_cannot_target_trusted_core_or_overlap() {
+    fn guests_outside_the_workspace_are_rejected() {
         let host = scratch();
-        for guest in [
-            "/app/code",
-            "/etc/x",
-            "/run/x",
-            "/usr/local/x",
-            "/root/x",
-            "/data/agentroot/x",
-            "/data/uploads/x",
+        let trees = [
+            "/data/state",
+            "/data/agentroot",
+            "/data/skills",
+            "/data/uploads",
+            "/app",
+            "/etc",
+            "/run",
+            "/root",
+            "/usr",
+            "/bin",
+            "/sbin",
+            "/lib",
+            "/lib64",
+            "/dev",
+            "/proc",
+            "/sys",
+            "/tmp",
+        ];
+        let exact = [
+            "/",
+            "/data",
             "/data/workspace",
-        ] {
-            assert!(parse_spec(&format!("{}:{guest}", host.display())).is_err());
+            "/data/workspace/",
+            "/data/workspace/.",
+            "/data/workspacex/a",
+            "/app/code",
+            "/usr/local/x",
+            "/data/state/leak",
+        ];
+        let children = trees.iter().map(|t| format!("{t}/x"));
+        let guests = trees.iter().map(|t| t.to_string()).chain(children);
+        for guest in guests.chain(exact.iter().map(|g| g.to_string())) {
+            let err = parse_spec(&format!("{}:{guest}", host.display())).unwrap_err();
+            assert!(
+                err.to_string().contains("must be inside /data/workspace"),
+                "{guest}: {err}"
+            );
         }
+    }
+
+    #[test]
+    fn nested_guests_overlap() {
+        let host = scratch();
         let a = parse_spec(&format!("{}:/data/workspace/a", host.display())).unwrap();
         let b = parse_spec(&format!("{}:/data/workspace/a/nested", host.display())).unwrap();
         assert!(check_no_duplicate_guests(&[a, b]).is_err());
     }
 
     #[test]
-    fn host_only_defaults_guest_to_workspace_basename() {
-        let root = scratch();
-        let host = root.join("myproj");
+    fn valid_specs_set_guest_and_writability() {
+        let host = scratch().join("proj");
         std::fs::create_dir_all(&host).unwrap();
-        let m = parse_spec(host.to_str().unwrap()).unwrap();
-        assert_eq!(m.host, host.canonicalize().unwrap());
-        assert_eq!(m.guest, PathBuf::from("/data/workspace/myproj"));
-        assert!(m.writable);
-    }
-
-    #[test]
-    fn host_and_guest_form() {
-        let host = scratch();
-        let spec = format!("{}:/data/workspace/code", host.to_str().unwrap());
-        let m = parse_spec(&spec).unwrap();
-        assert_eq!(m.guest, PathBuf::from("/data/workspace/code"));
-        assert!(m.writable);
-    }
-
-    #[test]
-    fn ro_suffix_on_host_only() {
-        let root = scratch();
-        let host = root.join("docs");
-        std::fs::create_dir_all(&host).unwrap();
-        let spec = format!("{}:ro", host.to_str().unwrap());
-        let m = parse_spec(&spec).unwrap();
-        assert_eq!(m.guest, PathBuf::from("/data/workspace/docs"));
-        assert!(!m.writable, ":ro must mark the share read-only");
-    }
-
-    #[test]
-    fn ro_suffix_on_host_and_guest() {
-        let host = scratch();
-        let spec = format!("{}:/data/workspace/code:ro", host.to_str().unwrap());
-        let m = parse_spec(&spec).unwrap();
-        assert_eq!(m.guest, PathBuf::from("/data/workspace/code"));
-        assert!(!m.writable);
-    }
-
-    #[test]
-    fn missing_host_is_an_error() {
-        let err = parse_spec("/no/such/dir/anywhere-xyz").unwrap_err();
-        assert!(err.to_string().contains("does not exist"));
-    }
-
-    #[test]
-    fn host_must_be_a_directory() {
-        let root = scratch();
-        let file = root.join("f");
-        std::fs::write(&file, b"x").unwrap();
-        let err = parse_spec(file.to_str().unwrap()).unwrap_err();
-        assert!(err.to_string().contains("not a directory"));
-    }
-
-    #[test]
-    fn guest_must_be_absolute() {
-        let host = scratch();
-        let spec = format!("{}:relative/guest", host.to_str().unwrap());
-        let err = parse_spec(&spec).unwrap_err();
-        assert!(err.to_string().contains("must be absolute"));
-    }
-
-    #[test]
-    fn three_or_more_colon_segments_rejected() {
-        let host = scratch();
-        // A path containing ':' produces > 2 segments and is unsupported.
-        let spec = format!("{}:/data/workspace/a:b", host.to_str().unwrap());
-        let err = parse_spec(&spec).unwrap_err();
-        assert!(err.to_string().contains("HOST[:GUEST][:ro]"));
-    }
-
-    #[test]
-    fn reserved_guest_paths_rejected() {
-        let host = scratch();
-        for g in ["/", "/data", "/data/state", "/dev", "/proc", "/sys", "/tmp"] {
-            let spec = format!("{}:{g}", host.to_str().unwrap());
-            assert!(
-                parse_spec(&spec).is_err(),
-                "guest {g} must be rejected as reserved"
-            );
-        }
-    }
-
-    #[test]
-    fn guest_shadowing_reserved_ancestor_rejected() {
-        let host = scratch();
-        // /data is an ancestor of the reserved /data/state → shadowing.
-        let spec = format!("{}:/data", host.to_str().unwrap());
-        let err = parse_spec(&spec).unwrap_err().to_string();
-        assert!(err.to_lowercase().contains("shadow") || err.contains("reserved"));
-    }
-
-    #[test]
-    fn guest_inside_reserved_tree_rejected() {
-        let host = scratch();
-        let spec = format!("{}:/data/state/leak", host.to_str().unwrap());
-        let err = parse_spec(&spec).unwrap_err();
-        assert!(err.to_string().contains("reserved guest tree"));
-    }
-
-    #[test]
-    fn guest_with_parent_dir_component_rejected() {
-        let host = scratch();
-        // A `..` component resolves past the lexical reserved guard at mount time —
-        // /data/workspace/../state would land the share on the root-only /data/state.
-        for g in [
-            "/data/workspace/../state",
-            "/data/workspace/../../data/state",
-            "/data/x/..",
+        for (suffix, guest, writable) in [
+            ("", "/data/workspace/proj", true),
+            (":ro", "/data/workspace/proj", false),
+            (":/data/workspace/code", "/data/workspace/code", true),
+            (":/data/workspace/code:ro", "/data/workspace/code", false),
+            // `components()` drops mid-path `.`, so dedup compares the normal form.
+            (":/data/workspace/./x", "/data/workspace/x", true),
         ] {
-            let spec = format!("{}:{g}", host.to_str().unwrap());
-            let err = parse_spec(&spec).unwrap_err().to_string();
-            assert!(err.contains("'..'"), "guest {g} must be rejected");
+            let m = parse_spec(&format!("{}{suffix}", host.display())).unwrap();
+            assert_eq!(m.host, host.canonicalize().unwrap());
+            assert_eq!(m.guest, PathBuf::from(guest), "{suffix}");
+            assert_eq!(m.writable, writable, "{suffix}");
         }
     }
 
     #[test]
-    fn guest_path_with_double_quote_rejected() {
-        // A literal '"' would be re-split by the guest kernel cmdline parser,
-        // truncating the init script — must be rejected at parse time.
+    fn invalid_specs_are_rejected_with_a_reason() {
         let host = scratch();
-        let spec = format!("{}:/data/workspace/we\"ird", host.to_str().unwrap());
-        let err = parse_spec(&spec).unwrap_err();
-        assert!(err.to_string().contains('"'));
-    }
-
-    #[test]
-    fn guest_with_cur_dir_component_is_normalized_and_allowed() {
-        let host = scratch();
-        // `components()` drops mid-path `.`, so `/data/workspace/./x` is just
-        // `/data/workspace/x` — safe, and dedup compares the normal form.
-        let spec = format!("{}:/data/workspace/./x", host.to_str().unwrap());
-        let m = parse_spec(&spec).unwrap();
-        assert_eq!(m.guest, PathBuf::from("/data/workspace/x"));
-    }
-
-    #[test]
-    fn parent_dir_cannot_shadow_reserved_state_dir() {
-        let host = scratch();
-        // Regression: this normalizes to /data/state (the DB dir) but is not an
-        // exact/ancestor match, so it once slipped past reserved_guest_reason.
-        let spec = format!("{}:/data/workspace/../state", host.to_str().unwrap());
-        assert!(parse_spec(&spec).is_err());
-    }
-
-    #[test]
-    fn workspace_subdir_is_allowed() {
-        let host = scratch();
-        let spec = format!("{}:/data/workspace/ok", host.to_str().unwrap());
-        assert!(parse_spec(&spec).is_ok());
+        let file = host.join("f");
+        std::fs::write(&file, b"x").unwrap();
+        let h = host.display();
+        for (spec, reason) in [
+            ("/no/such/dir/anywhere-xyz".to_string(), "does not exist"),
+            (file.display().to_string(), "not a directory"),
+            (format!("{h}:relative/guest"), "must be absolute"),
+            // A path containing ':' produces > 2 segments and is unsupported.
+            (format!("{h}:/data/workspace/a:b"), "HOST[:GUEST][:ro]"),
+            // `..` resolves past the lexical workspace guard at mount time.
+            (format!("{h}:/data/workspace/../state"), "'..'"),
+            (format!("{h}:/data/workspace/../../data/state"), "'..'"),
+            (format!("{h}:/data/x/.."), "'..'"),
+            // A '"' would be re-split by the guest kernel cmdline parser.
+            (format!("{h}:/data/workspace/we\"ird"), "'\"'"),
+        ] {
+            let err = parse_spec(&spec).unwrap_err().to_string();
+            assert!(err.contains(reason), "{spec}: {err}");
+        }
     }
 
     #[test]
@@ -543,10 +417,9 @@ mod tests {
 
     #[test]
     fn hostile_guest_path_parses_but_is_inert_after_quoting() {
-        // A path can legally contain shell metacharacters; parsing accepts it and
-        // relies on sh_quote at emit time to keep it inert.
+        // parse_spec accepts shell metacharacters; sh_quote at emit keeps them inert.
         let host = scratch();
-        let spec = format!("{}:/data/workspace/x;touch /pwned", host.to_str().unwrap());
+        let spec = format!("{}:/data/workspace/x;touch /pwned", host.display());
         let m = parse_spec(&spec).unwrap();
         let quoted = sh_quote(m.guest.to_str().unwrap());
         assert_eq!(quoted, "'/data/workspace/x;touch /pwned'");

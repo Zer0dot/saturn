@@ -1,9 +1,9 @@
-//! Real send/create/upload actions. No bootstrap, connection, or fixture state.
 use std::collections::HashMap;
 
 use dioxus::prelude::*;
 use saturn_app_client::surfaces::conversation::*;
 
+use super::accepted;
 use super::flow::{Flow, Session, Ticket};
 use crate::helpers::files::upload_url;
 use crate::models::{
@@ -38,7 +38,7 @@ pub(super) type UploadFiles = HashMap<(String, usize), UploadJob>;
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct Actions {
     pub flow: Signal<Flow>,
-    pub accepted: Signal<super::accepted::Accepted>,
+    pub accepted: Signal<accepted::Accepted>,
     pub echoes: Signal<super::echo::Echoes>,
     pub history: Signal<crate::models::HistoryStreamState>,
     pub inbox: Signal<InboxStreamState>,
@@ -66,26 +66,13 @@ impl Actions {
                 .is_ok_and(|user| user.user.as_ref().map(|user| &user.id) == session.user.as_ref())
     }
 
+    pub fn flow_session_current(&self) -> bool {
+        self.session_current(&self.flow.peek().session)
+    }
+
     pub fn ticket_current(&self, ticket: &Ticket) -> bool {
         self.session_current(&ticket.session)
             && self.flow.try_peek().is_ok_and(|flow| flow.current(ticket))
-    }
-
-    pub fn accept(
-        mut self,
-        session: &Session,
-        agent: &str,
-        callback: Option<&str>,
-        rewind: u64,
-        receipt: Option<api::AcceptedMessage>,
-    ) {
-        if rewind == self.rewind_revision(agent) {
-            if let (Some(user), Some(receipt)) = (&session.user, receipt) {
-                self.accepted
-                    .write()
-                    .record(user, agent, callback, rewind, receipt);
-            }
-        }
     }
 
     pub fn begin_echo(
@@ -161,9 +148,8 @@ impl Actions {
             }
             _ => false,
         };
-        // SSE may have arrived before the selected conversation's effects run
-        // (or while another conversation is selected). Sample its owned buffers
-        // synchronously before deciding that a lost response is unconfirmed.
+        // SSE may already hold the row, even for an unselected agent; sample its
+        // owned buffers before calling a lost response unconfirmed.
         let rewound = self.rewind_revision(agent) != rewind;
         if !rewound {
             let evidence = {
@@ -208,9 +194,11 @@ impl Actions {
             .get(serial)
             .is_some_and(|echo| echo.confirmed());
         let uncertain = !receipt && !observed;
-        if receipt {
-            if let api::ReservedResult::Accepted(message) = result {
-                self.accept(session, agent, callback, rewind, Some(*message));
+        if receipt && !rewound {
+            if let (Some(user), api::ReservedResult::Accepted(message)) = (&session.user, result) {
+                self.accepted
+                    .write()
+                    .record(user, agent, callback, rewind, *message);
             }
         }
         let mut echoes = self.echoes.write();
@@ -330,10 +318,7 @@ impl Actions {
     }
 
     fn submit_kind(mut self, key: String, only_create: bool) {
-        if !self.session_current(&self.flow.peek().session) {
-            return;
-        }
-        if self.flow.peek().busy(&key) {
+        if !self.flow_session_current() || self.flow.peek().busy(&key) {
             return;
         }
         let draft = self
@@ -385,11 +370,7 @@ impl Actions {
             );
             return;
         }
-        if !create
-            && !self.graph.peek().nodes.get(&key).is_some_and(|node| {
-                !matches!(node.status, AgentStatus::Terminated) && !node.id.starts_with("local-")
-            })
-        {
+        if !create && !self.send_capable(&key) {
             return;
         }
         if only_create && !create {
@@ -425,7 +406,7 @@ impl Actions {
                 &ticket.key,
                 None,
                 payload.clone(),
-                echo_attachments(&paths),
+                accepted::attachments(&paths),
             );
         }
         spawn(async move {
@@ -484,16 +465,12 @@ impl Actions {
                     self.ui.peek().selected_node.is_none() && self.flow.peek().new_key == key;
                 // Persist the real identity BEFORE first send. A send failure never creates again.
                 self.drafts.write().rekey_node(&key, &id);
-                let retained: Vec<_> = self
-                    .uploads
-                    .peek()
-                    .iter()
-                    .filter(|((owner, _), _)| owner == &key)
-                    .map(|((_, local), file)| (*local, file.clone()))
-                    .collect();
-                self.uploads.write().retain(|(owner, _), _| owner != &key);
-                for (local, file) in retained {
-                    self.uploads.write().insert((id.clone(), local), file);
+                {
+                    let mut uploads = self.uploads.write();
+                    let moved: Vec<_> = uploads.extract_if(|(owner, _), _| *owner == key).collect();
+                    for ((_, local), job) in moved {
+                        uploads.insert((id.clone(), local), job);
+                    }
                 }
                 let mut node = AgentNode::new(
                     id.clone(),
@@ -539,7 +516,7 @@ impl Actions {
                     &ticket.key,
                     None,
                     payload.clone(),
-                    echo_attachments(&paths),
+                    accepted::attachments(&paths),
                 );
             }
             let current =
@@ -611,16 +588,13 @@ impl Actions {
             .is_some_and(|draft| draft.revision == revision);
         if owned {
             let removed = self.drafts.write().clear_chat(agent);
-            revoke(&removed);
+            crate::helpers::dom::revoke_object_urls(&removed);
             self.uploads.write().retain(|(owner, _), _| owner != agent);
         }
     }
 
     pub fn upload(mut self, key: String, file: web_sys::File) {
-        if !self.session_current(&self.flow.peek().session) {
-            return;
-        }
-        if self.flow.peek().busy(&key) {
+        if !self.flow_session_current() || self.flow.peek().busy(&key) {
             return;
         }
         let name = file.name();
@@ -634,7 +608,7 @@ impl Actions {
             return;
         }
         let mime = file.type_();
-        let preview = (mime.starts_with("image/") && !mime.starts_with("image/svg+xml"))
+        let preview = previewable(&mime)
             .then(|| web_sys::Url::create_object_url_with_blob(&file).ok())
             .flatten();
         let added = self
@@ -657,10 +631,7 @@ impl Actions {
     }
 
     pub fn retry_upload(mut self, key: String, local: usize) {
-        if !self.session_current(&self.flow.peek().session) {
-            return;
-        }
-        if self.flow.peek().busy(&key) {
+        if !self.flow_session_current() || self.flow.peek().busy(&key) {
             return;
         }
         let Some(job) = self.uploads.peek().get(&(key.clone(), local)).cloned() else {
@@ -724,12 +695,11 @@ impl Actions {
     }
 }
 
-pub(super) fn revoke(files: &[crate::models::PendingFile]) {
-    for file in files {
-        if let Some(url) = &file.preview_url {
-            let _ = web_sys::Url::revoke_object_url(url);
-        }
-    }
+pub(super) use crate::helpers::dom::revoke_object_urls as revoke;
+
+/// SVG never gets an image preview URL.
+fn previewable(mime: &str) -> bool {
+    mime.starts_with("image/") && !mime.starts_with("image/svg+xml")
 }
 
 pub(super) fn draft_attachment(file: &crate::models::PendingFile) -> AttachmentDisplay {
@@ -745,18 +715,8 @@ pub(super) fn draft_attachment(file: &crate::models::PendingFile) -> AttachmentD
         image_src: file.preview_url.clone().or_else(|| {
             file.uploaded_path
                 .as_ref()
-                .filter(|_| {
-                    file.mime_type.starts_with("image/")
-                        && !file.mime_type.starts_with("image/svg+xml")
-                })
+                .filter(|_| previewable(&file.mime_type))
                 .map(|path| upload_url(path))
         }),
     }
-}
-
-fn echo_attachments(paths: &[String]) -> Vec<AttachmentDisplay> {
-    paths
-        .iter()
-        .map(|path| super::projection::uploaded_attachment(path, ""))
-        .collect()
 }

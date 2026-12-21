@@ -3,12 +3,34 @@ use dioxus::prelude::*;
 use crate::components::graph::{
     BackdropDefs, GraphLayer, ViewportBackdrop, ViewportRingBand, ViewportStarfield,
 };
+use crate::helpers::dom::client_to_canvas;
 use crate::models::{
     contains_center, drag_exceeds_threshold, menu_side, normalize_rect, AgentNode, AgentStatus,
-    BoxMenuAnchor, BoxSelectState, CameraState, GraphState, NodePositions, PointerState, Position,
-    RestoreDraft, SimState, ToastKind, ToastState, UiState,
+    BoxMenuAnchor, BoxSelectState, Camera, CameraState, GraphState, NodePositions, PointerState,
+    Position, RestoreDraft, SimState, ToastKind, ToastState, UiState,
 };
 use crate::net::ws;
+
+/// Rendered `#canvas` size; 1000×700 before first paint.
+pub(crate) fn canvas_size() -> (f64, f64) {
+    web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.get_element_by_id("canvas"))
+        .map(|el| {
+            let rect = el.get_bounding_client_rect();
+            (rect.width(), rect.height())
+        })
+        .unwrap_or((1000.0, 700.0))
+}
+
+/// Camera at `zoom` that puts world point `(x, y)` mid-`(w, h)`.
+pub(crate) fn camera_centered_on((w, h): (f64, f64), (x, y): (f64, f64), zoom: f64) -> Camera {
+    Camera {
+        x: w / 2.0 - x * zoom,
+        y: h / 2.0 - y * zoom,
+        zoom,
+    }
+}
 
 /// SVG canvas with pan/zoom. Fills the viewport below the toolbar.
 #[component]
@@ -47,11 +69,8 @@ pub fn Canvas() -> Element {
             class: "flex-1 w-full bg-gray-950",
             style: "min-height: 0; cursor: {cur};",
 
-            // Pan on empty space; also closes floating panels here since native
-            // popover light-dismiss is unreliable for SVG click targets.
+            // Popover light-dismiss is unreliable on SVG, so panels close here.
             onmousedown: move |evt| {
-                // Any canvas mousedown (placement modes included) dismisses a
-                // prior selection/menu.
                 if !box_select.peek().is_inactive() {
                     box_select.write().clear();
                 }
@@ -63,16 +82,13 @@ pub fn Canvas() -> Element {
                     let close_questions = ui_read.questions_panel_open;
                     let close_files = ui_read.files_panel_open;
                     drop(ui_read);
-                    // Page coords seed the click-vs-drag threshold (node click
-                    // handler compares page coords); ghost uses element coords.
+                    // Page coords seed the node click-vs-drag threshold.
                     let coords = evt.page_coordinates();
                     let el = evt.element_coordinates();
-                    // Shift+drag draws the selection marquee; plain drag pans.
-                    // Canvas-frame seed: same frame as the move/up gesture points.
+                    // Shift+drag draws the marquee in the canvas frame; plain drag pans.
                     if evt.modifiers().shift() {
                         let client = evt.client_coordinates();
-                        let seed = crate::helpers::dom::client_to_canvas(client.x, client.y)
-                            .unwrap_or((el.x, el.y));
+                        let seed = client_to_canvas(client.x, client.y).unwrap_or((el.x, el.y));
                         box_select.write().drag = Some((seed, seed));
                     }
                     {
@@ -91,21 +107,16 @@ pub fn Canvas() -> Element {
                 }
             },
 
-            // Pan/drag/creation preview use element-relative coords (SVG doesn't
-            // move under pan/zoom) so deltas stay correct and match the ghost's frame.
+            // Element coords: the SVG never moves under pan/zoom.
             onmousemove: move |evt| {
                 let el = evt.element_coordinates();
                 let mx = el.x;
                 let my = el.y;
 
-                // Marquee tracks the cursor; skips pan/drag + cursor broadcast.
-                // Canvas-frame coords: element_coordinates is target-relative,
-                // so sweeping over a node's hit circle would corrupt the rect.
+                // Canvas frame: element coords turn target-relative over a node.
                 if box_select.peek().drag.is_some() {
                     let client = evt.client_coordinates();
-                    if let Some((cx, cy)) =
-                        crate::helpers::dom::client_to_canvas(client.x, client.y)
-                    {
+                    if let Some((cx, cy)) = client_to_canvas(client.x, client.y) {
                         if let Some(drag) = box_select.write().drag.as_mut() {
                             drag.1 = (cx, cy);
                         }
@@ -119,7 +130,6 @@ pub fn Canvas() -> Element {
                     (c.panning, c.camera.zoom)
                 };
                 let dragging = ui_read.dragging_node.clone();
-                // Both placement modes (new-agent + restore) drive the ghost preview.
                 let creating = ui_read.creating_node.is_some() || ui_read.restoring_agent.is_some();
                 drop(ui_read);
                 let (last_x, last_y) = {
@@ -137,7 +147,6 @@ pub fn Canvas() -> Element {
                     let mut cam_w = cam.write();
                     cam_w.camera.x += dx;
                     cam_w.camera.y += dy;
-                    // Mirror pan onto parallax tracker so backdrop follows; zoom doesn't.
                     cam_w.parallax_pan.0 += dx;
                     cam_w.parallax_pan.1 += dy;
                     cam_w.camera_anim_id = None;
@@ -146,7 +155,7 @@ pub fn Canvas() -> Element {
                     p.last_mouse_x = mx;
                     p.last_mouse_y = my;
                 } else if let Some(node_id) = dragging {
-                    // Snapshot once; broadcast_settle_diff needs neighbor positions too.
+                    // Settle-diff baseline; neighbours move too, so snapshot all.
                     if ui.peek().drag_snapshot.is_none() {
                         let snap: std::collections::HashMap<String, (f64, f64)> = positions
                             .read()
@@ -165,10 +174,8 @@ pub fn Canvas() -> Element {
                     // its guard into the body, panicking on the menu write.
                     let group = drag_group(&box_select.peek(), &node_id);
                     if let Some(group_ids) = group {
-                        // Rigid group move: same delta each node keeps offsets.
                         let moved =
                             positions.write().translate_group(&group_ids, world_dx, world_dy);
-                        // Menu rides along in screen space.
                         box_select.write().shift_menu(dx, dy);
                         let now = js_sys::Date::now();
                         if now - last_position_send() >= 33.0 {
@@ -205,7 +212,7 @@ pub fn Canvas() -> Element {
                     }
                 }
 
-                // Broadcast cursor at ~30Hz; convert to world space so it's graph-relative.
+                // ~30Hz cursor broadcast in world coordinates.
                 if !panning && !creating {
                     let now = js_sys::Date::now();
                     if now - last_cursor_send() >= 33.0 {
@@ -221,15 +228,11 @@ pub fn Canvas() -> Element {
             },
 
             onmouseup: move |evt| {
-                // Marquee finalize: select centers inside the rect, park the
-                // menu at the drag-end corner. Sub-threshold or empty → clear.
+                // Selects node centers inside the marquee; an empty pick clears.
                 let marquee_drag = box_select.peek().drag;
                 if let Some((start, current)) = marquee_drag {
-                    // Canvas-frame coords: mouseup often lands on a node's hit
-                    // circle, making element_coordinates target-relative.
                     let client = evt.client_coordinates();
-                    let end = crate::helpers::dom::client_to_canvas(client.x, client.y)
-                        .unwrap_or(current);
+                    let end = client_to_canvas(client.x, client.y).unwrap_or(current);
                     let mut ids = std::collections::HashSet::new();
                     if drag_exceeds_threshold(start, end) {
                         let camera = cam.peek().camera.clone();
@@ -269,8 +272,7 @@ pub fn Canvas() -> Element {
 
                 let mut ui_w = ui.write();
 
-                // Optimistic restore-placement; rolls back on failure (e.g. name
-                // reclaimed). `agent.restored` SSE echo is idempotent against this node.
+                // Optimistic restore; the `agent.restored` echo is idempotent here.
                 if let Some(draft) = ui_w.restoring_agent.take() {
                     let el = evt.element_coordinates();
                     let (wx, wy) = cam.peek().camera.screen_to_world(el.x, el.y);
@@ -279,8 +281,7 @@ pub fn Canvas() -> Element {
                     let RestoreDraft { id, title, role } = draft;
                     let mut node = AgentNode::new(id.clone(), title, role, None, None);
                     node.status = AgentStatus::Idle;
-                    // A greyed node may still be on canvas — carry its avatar
-                    // over; off-canvas nodes get it from the restored payload.
+                    // Keep a greyed node's avatar; others get it from the payload.
                     node.avatar_path = graph
                         .peek()
                         .nodes
@@ -300,8 +301,7 @@ pub fn Canvas() -> Element {
                     return;
                 }
 
-                // Node creation from sidebar drag (agents only).
-                if let Some(_node_type_id) = ui_w.creating_node.take() {
+                if ui_w.creating_node.take().is_some() {
                     let el = evt.element_coordinates();
                     let (wx, wy) = cam.peek().camera.screen_to_world(el.x, el.y);
                     let num = ui_w.next_node_number;
@@ -313,18 +313,15 @@ pub fn Canvas() -> Element {
                     // Empty title: agent isn't created in Saturn until named.
                     let node = AgentNode::new(local_id, String::new(), None, None, None);
                     place_and_open(graph, positions, sim, ui, node, wx, wy, true);
-                } else if ui_w.dragging_node.is_some() {
-                    let node_id = ui_w.dragging_node.take().unwrap();
-                    // SimLoop broadcasts settle-diff once the sim reaches equilibrium.
+                } else if let Some(node_id) = ui_w.dragging_node.take() {
+                    // SimLoop broadcasts the settle-diff at equilibrium.
                     let moved = ui_w.drag_snapshot.is_some();
                     ui_w.pending_settle_broadcast = moved;
                     drop(ui_w);
-                    // Unpin so physics resumes after release. Group release keeps
-                    // the selection + menu so delete-after-move still works.
+                    // Group release keeps the selection so delete-after-move works.
                     let group = drag_group(&box_select.peek(), &node_id);
                     let released = match group {
-                        // Unmoved press = click: stripping the group's pins and
-                        // spamming N unpin broadcasts would undo placements.
+                        // An unmoved press is a click: unpinning would undo placements.
                         Some(_) if !moved => Vec::new(),
                         Some(group_ids) => positions.write().release_group(&group_ids),
                         None => {
@@ -337,11 +334,9 @@ pub fn Canvas() -> Element {
                         }
                     };
                     ws::send_positions(&ws_socket, released, false);
-                    // Wake the sim so forces settle after the drag.
                     sim.write().running = true;
 
-                    // Safety net: force settle broadcast after 3s if sim never
-                    // settles; no-op if SimLoop already ran it.
+                    // Settle broadcast fallback; a no-op once SimLoop has sent it.
                     wasm_bindgen_futures::spawn_local(async move {
                         gloo_timers::future::TimeoutFuture::new(3000).await;
                         crate::helpers::drag_settle::broadcast_settle_diff(
@@ -354,10 +349,8 @@ pub fn Canvas() -> Element {
                 }
             },
 
-            // Stops pan/drag but NOT `creating_node` — armed placement must
-            // survive a cursor sweep off-canvas; Esc/toggle-off cancel it.
+            // Armed placement and the box selection survive leaving the canvas.
             onmouseleave: move |_| {
-                // Cancel an in-flight marquee only; selection/menu survive.
                 if box_select.peek().drag.is_some() {
                     box_select.write().drag = None;
                 }
@@ -373,10 +366,8 @@ pub fn Canvas() -> Element {
                 }
                 drop(ui_w);
                 if let Some(id) = drag_id {
-                    // Group cancel unpins everything: `pinned_node` tracks one
-                    // id, so a stale multi-pin would never be released. Remotes
-                    // mirrored pinned:true mid-drag — tell them too. An unmoved
-                    // press pinned nothing, so there is nothing to release.
+                    // `pinned_node` tracks one id, so a group must unpin here and
+                    // tell remotes; an unmoved press pinned nothing.
                     let group = drag_group(&box_select.peek(), &id);
                     if let Some(group_ids) = group {
                         if moved {
@@ -411,13 +402,11 @@ pub fn Canvas() -> Element {
                 cam_w.camera_anim_id = None;
             },
 
-            // Backdrop layers: starfield parallaxes slower than ring band for depth.
             BackdropDefs {}
             ViewportBackdrop {}
             ViewportStarfield {}
             ViewportRingBand {}
 
-            // Only the network zooms/pans at full rate; backdrop parallaxes.
             g {
                 transform: "{transform}",
                 GraphLayer {}
@@ -450,8 +439,6 @@ fn cursor(ui: &UiState, panning: bool, box_dragging: bool) -> &'static str {
     }
 }
 
-/// Clamps camera zoom: 0.5× floor keeps the graph readable, 5× ceiling is
-/// the in-canvas cap replacing native page-zoom.
 fn clamp_zoom(z: f64) -> f64 {
     z.clamp(0.5, 5.0)
 }
@@ -501,18 +488,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn clamp_zoom_saturates_at_ceiling() {
-        assert_eq!(clamp_zoom(4.9 * 2.0), 5.0);
-    }
-
-    #[test]
-    fn clamp_zoom_saturates_at_floor() {
-        assert_eq!(clamp_zoom(0.6 * 0.5), 0.5);
-    }
-
-    #[test]
-    fn clamp_zoom_passes_mid_range_through() {
-        assert_eq!(clamp_zoom(2.0), 2.0);
+    fn clamp_zoom_saturates_at_both_ends() {
+        for (z, expected) in [(9.8, 5.0), (0.3, 0.5), (2.0, 2.0)] {
+            assert_eq!(clamp_zoom(z), expected, "{z}");
+        }
     }
 
     #[test]
@@ -526,5 +505,12 @@ mod tests {
         assert_eq!(group, vec!["a".to_string(), "b".to_string()]);
         assert!(drag_group(&bs, "z").is_none());
         assert!(drag_group(&BoxSelectState::default(), "a").is_none());
+    }
+
+    #[test]
+    fn centered_camera_puts_the_point_mid_canvas() {
+        let cam = camera_centered_on((1000.0, 700.0), (100.0, 50.0), 2.0);
+        assert_eq!((cam.x, cam.y, cam.zoom), (300.0, 250.0, 2.0));
+        assert_eq!(cam.screen_to_world(500.0, 350.0), (100.0, 50.0));
     }
 }

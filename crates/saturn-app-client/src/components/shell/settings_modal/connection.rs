@@ -5,8 +5,7 @@ use super::SettingsSection;
 use crate::helpers::format::{connection_dot_color, connection_status_label, last_event_label};
 use crate::models::{Action, ConnectionState, GraphState, Keymap, UiState};
 
-// Connection status display plus the agents-panel toggle (mirrors N hotkey).
-
+/// Connection status plus the agents-panel toggle (mirrors the N hotkey).
 #[component]
 pub fn ConnectionSection() -> Element {
     let conn = use_context::<Signal<ConnectionState>>();
@@ -23,7 +22,7 @@ pub fn ConnectionSection() -> Element {
 
     let graph = use_context::<Signal<GraphState>>();
     let mut ui = use_context::<Signal<UiState>>();
-    let agent_count = graph.read().agent_count();
+    let agent_count = use_memo(move || graph.read().agent_count())();
 
     let keymap = use_context::<Signal<Keymap>>();
     let nodes_hint = keymap.read().binding(Action::ToggleNodesSidebar).display();
@@ -38,8 +37,8 @@ pub fn ConnectionSection() -> Element {
                 class: "flex items-center justify-between text-xs font-mono w-full hover:opacity-80 transition-opacity",
                 title: "Toggle nodes panel ({nodes_hint})",
                 onclick: move |_| {
-                    let current = ui.read().sidebar_open;
-                    ui.write().sidebar_open = !current;
+                    let mut ui = ui.write();
+                    ui.sidebar_open = !ui.sidebar_open;
                 },
                 div {
                     class: "flex items-center gap-2",

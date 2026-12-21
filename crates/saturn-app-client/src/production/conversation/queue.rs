@@ -148,6 +148,8 @@ impl QueueLedger {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+
     #[test]
     fn only_the_current_authenticated_human_owns_visible_queue_rows() {
         let rows = [
@@ -172,52 +174,24 @@ mod tests {
         assert!(visible(Some(""), true).is_empty());
         assert!(visible(Some("alice"), false).is_empty());
         assert!(visible(Some("bob"), false).is_empty());
-        assert_eq!(rows.len(), 8);
     }
 
     #[test]
-    fn ack_order_pagination_and_equal_text_cannot_resurrect_or_remove_other_ids() {
+    fn tombstones_are_per_id_per_session_and_never_resurrect_or_regress() {
         let mut ledger = QueueLedger::default();
-        // There is no production pending-send row: ACK creates no projection.
-        // Terminal identity remains even when the inbox/history row is paged out.
-        ledger.remove("removed-before-ack".into());
-        ledger.process("history-before-ack".into());
-        assert!(!ledger.accepts("removed-before-ack"));
-        assert!(ledger.processed("history-before-ack"));
+        assert!(ledger.remove("removed".into()));
+        assert!(!ledger.remove("removed".into()));
+        for _ in 0..2 {
+            ledger.process("processed".into());
+            assert!(ledger.accepts("processed") && ledger.processed("processed"));
+        }
+        assert!(!ledger.accepts("removed"));
         assert!(ledger.accepts("equal-text-distinct-id"));
         assert!(!ledger.processed("equal-text-distinct-id"));
         let other_session = QueueLedger::default();
-        assert!(other_session.accepts("removed-before-ack"));
-        assert!(!other_session.processed("history-before-ack"));
+        assert!(other_session.accepts("removed"));
+        assert!(!other_session.processed("processed"));
     }
-    #[test]
-    fn late_new_event_cannot_resurrect_a_removed_message() {
-        let mut ledger = QueueLedger::default();
-        ledger.remove("message-id".into());
-        assert!(!ledger.accepts("message-id"));
-        assert!(ledger.accepts("another-message-with-same-payload"));
-    }
-    #[test]
-    fn repeated_removal_is_not_new_confirmation() {
-        let mut ledger = QueueLedger::default();
-        assert!(ledger.remove("message-id".into()));
-        assert!(!ledger.remove("message-id".into()));
-        assert!(!ledger.accepts("message-id"));
-    }
-    #[test]
-    fn processed_state_does_not_regress_on_duplicate_delivery() {
-        let mut ledger = QueueLedger::default();
-        ledger.process("message-id".into());
-        assert!(ledger.processed("message-id"));
-        assert!(ledger.accepts("message-id"));
-        assert!(!ledger.processed("another-id"));
-    }
-}
-
-#[cfg(test)]
-mod receipt_tests {
-    use super::*;
-    use proptest::prelude::*;
 
     proptest! {
         #[test]

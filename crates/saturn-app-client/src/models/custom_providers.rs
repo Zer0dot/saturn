@@ -1,8 +1,7 @@
 use serde::Deserialize;
 
-/// A user-registered OpenAI-compatible provider (OpenRouter, cloud Ollama, …).
-/// Mirrors `GET /custom-providers`; key is never returned, `has_key` is the
-/// only signal one is stored.
+/// A user-registered OpenAI-compatible provider from `GET /custom-providers`.
+/// The key is never returned; `has_key` is the only signal one is stored.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct CustomProvider {
     pub id: String,
@@ -10,8 +9,6 @@ pub struct CustomProvider {
     pub base_url: String,
     pub wire_protocol: String,
     pub has_key: bool,
-    #[allow(dead_code)]
-    pub created_at: i64,
     /// Set when an OAuth sign-in owns the row. Its own section manages it and
     /// the provider routes 409 on edits, so the generic list skips it.
     #[serde(default)]
@@ -68,22 +65,14 @@ pub struct CatalogModel {
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct CustomModel {
     pub id: String,
-    #[allow(dead_code)]
-    pub provider_id: String,
     pub model_id: String,
     pub display_label: String,
-    #[allow(dead_code)]
-    pub created_at: i64,
 }
 
-/// Result of `POST /custom-providers/test` (connection check + model
-/// discovery). Failure is non-fatal: `ok = false` with `error` set still
-/// permits manual model entry.
+/// `POST /custom-providers/test`; a failure still permits manual model entry.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct TestResult {
     pub ok: bool,
-    #[allow(dead_code)]
-    pub status: Option<u16>,
     #[serde(default)]
     pub models: Vec<String>,
     pub error: Option<String>,

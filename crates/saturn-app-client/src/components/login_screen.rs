@@ -63,14 +63,11 @@ pub fn LoginScreen(visible: bool) -> Element {
                     cu.loading = false;
                 }
                 Err(AuthError::NameExists(taken)) => pending_existing.set(Some(taken)),
-                Err(AuthError::InvalidDisplayName(msg)) => {
+                Err(AuthError::InvalidDisplayName(msg) | AuthError::Network(msg)) => {
                     current_user.write().error = Some(msg);
                 }
                 Err(AuthError::Unauthorized) => {
                     current_user.write().error = Some("login rejected by server".to_string());
-                }
-                Err(AuthError::Network(msg)) => {
-                    current_user.write().error = Some(msg);
                 }
             }
             submitting.set(false);
@@ -240,17 +237,11 @@ fn hosted_login_url(path: &str, search: &str) -> String {
     }
 }
 
-/// True when served from `localhost` or a loopback IP; picks the login mode
-/// (loopback = display-name form, anything else = Google-only).
 #[cfg(feature = "hosted")]
 fn is_loopback_host() -> bool {
-    let Some(window) = web_sys::window() else {
-        return false;
-    };
-    let Ok(hostname) = window.location().hostname() else {
-        return false;
-    };
-    is_loopback_hostname(&hostname)
+    web_sys::window()
+        .and_then(|w| w.location().hostname().ok())
+        .is_some_and(|hostname| is_loopback_hostname(&hostname))
 }
 
 /// Loopback names as `location.hostname` reports them (IPv6 keeps brackets).
@@ -268,9 +259,12 @@ mod tests {
     use super::{hosted_login_url, is_loopback_hostname};
 
     #[test]
-    fn loopback_hostnames_pick_the_name_form() {
+    fn only_loopback_hostnames_pick_the_name_form() {
         for h in ["localhost", "127.0.0.1", "127.1.2.3", "0.0.0.0", "[::1]"] {
             assert!(is_loopback_hostname(h), "{h}");
+        }
+        for h in ["saturn.example.com", "example.com", "192.168.1.10"] {
+            assert!(!is_loopback_hostname(h), "{h}");
         }
     }
 
@@ -299,13 +293,6 @@ mod tests {
             ("//evil.example/c/child/", "", "/auth/google/start"),
         ] {
             assert_eq!(hosted_login_url(path, search), expected, "{path}{search}");
-        }
-    }
-
-    #[test]
-    fn public_hostnames_stay_google_only() {
-        for h in ["saturn.example.com", "example.com", "192.168.1.10"] {
-            assert!(!is_loopback_hostname(h), "{h}");
         }
     }
 }

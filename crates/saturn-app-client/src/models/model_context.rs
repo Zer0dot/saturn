@@ -83,13 +83,8 @@ pub struct ModelContextState {
     pub pending: u32,
 }
 
-/// Effective blank-field defaults for one model's editor row. The max
-/// placeholder is the blank-max default (the server's entry, else global).
-/// Current Saturn computes the threshold and tail against the saved override,
-/// so they are used as sent; otherwise the threshold mirrors the server —
-/// the sent value without a saved max, else seeded off the saved max with
-/// [`discovered_threshold`], clamped below the effective max — and the tail
-/// is the global one, capped at 90% of that threshold like dispatch.
+/// Effective blank-field defaults for one model's editor row; mirrors the
+/// server's threshold seeding and clamp when it sent no computed tail.
 pub fn placeholder_defaults_for(
     global: &GlobalContextConfig,
     discovered: Option<&DiscoveredContextDefaults>,
@@ -216,11 +211,8 @@ impl ModelContextRow {
     }
 }
 
-/// Search view for one provider's model rows: `None` hides the group (a
-/// non-empty query matched nothing here); `Some((rows, force_open))` gives the
-/// rows to show and whether the group must auto-expand. Empty query keeps every
-/// row and leaves expansion to the group's own toggle. A hit on the provider
-/// label keeps the whole group so "anthropic" surfaces the Anthropic models.
+/// Rows to show and whether to force-expand; `None` hides the group. A hit on
+/// the provider label keeps the whole group.
 pub fn provider_search_view(
     rows: &[ModelContextRow],
     provider_label: &str,
@@ -245,10 +237,7 @@ pub fn provider_search_view(
     }
 }
 
-/// Whether a built-in BYOK provider's row should render. Rows show only for
-/// configured providers: a saved key, or an ephemeral pending entry (a built-in
-/// just added from the catalog, awaiting its first key save). Keyless built-ins
-/// are hidden — reachable again via "+ Add provider".
+/// Built-in provider rows show only with a saved key or a pending catalog add.
 pub fn builtin_row_visible(has_key: bool, pending: bool) -> bool {
     has_key || pending
 }
@@ -338,32 +327,13 @@ fn parse_field(s: &str, name: &str) -> Result<Option<u64>, String> {
 mod tests {
     use super::*;
 
-    fn row() -> ModelContextRow {
-        ModelContextRow {
-            key: "openai::kimi-k2.6".into(),
-            concrete_id: "kimi-k2.6".into(),
-            label: "Kimi K2.6 (Moonshot)".into(),
-        }
-    }
-
-    #[test]
-    fn matches_query_hits_id_label_and_key() {
-        assert!(row().matches_query("k2.6"));
-        assert!(row().matches_query("MOONSHOT"));
-        assert!(row().matches_query("openai::"));
-        assert!(row().matches_query("kimi"));
-        assert!(!row().matches_query("sonnet"));
-    }
-
-    #[test]
-    fn matches_query_empty_matches_everything() {
-        assert!(row().matches_query(""));
-        assert!(row().matches_query("   "));
-    }
-
     fn rows() -> Vec<ModelContextRow> {
         vec![
-            row(),
+            ModelContextRow {
+                key: "openai::kimi-k2.6".into(),
+                concrete_id: "kimi-k2.6".into(),
+                label: "Kimi K2.6 (Moonshot)".into(),
+            },
             ModelContextRow {
                 key: "claude-opus-4-8".into(),
                 concrete_id: "claude-opus-4-8".into(),
@@ -372,49 +342,13 @@ mod tests {
         ]
     }
 
-    #[test]
-    fn provider_search_view_empty_query_keeps_all_collapsed() {
-        let (shown, force) = provider_search_view(&rows(), "Anthropic", "  ").unwrap();
-        assert_eq!(shown.len(), 2);
-        assert!(!force);
-    }
-
-    #[test]
-    fn provider_search_view_filters_and_force_expands() {
-        let (shown, force) = provider_search_view(&rows(), "Anthropic", "opus").unwrap();
-        assert_eq!(shown.len(), 1);
-        assert_eq!(shown[0].key, "claude-opus-4-8");
-        assert!(force);
-    }
-
-    #[test]
-    fn provider_search_view_hides_group_on_no_match() {
-        assert!(provider_search_view(&rows(), "Anthropic", "gemini").is_none());
-    }
-
-    #[test]
-    fn provider_search_view_provider_label_hit_keeps_all_rows() {
-        let (shown, force) = provider_search_view(&rows(), "Anthropic", "anthropic").unwrap();
-        assert_eq!(shown.len(), 2);
-        assert!(force);
-    }
-
-    #[test]
-    fn provider_search_view_modelless_group_stays_visible_when_idle() {
-        // A visible group with no dispatchable models yet (e.g. keyed built-in
-        // awaiting its first model) still renders under an empty query.
-        assert_eq!(
-            provider_search_view(&[], "Anthropic", ""),
-            Some((Vec::new(), false))
-        );
-    }
-
-    #[test]
-    fn builtin_row_visible_only_for_configured() {
-        assert!(builtin_row_visible(true, false));
-        assert!(builtin_row_visible(false, true));
-        assert!(builtin_row_visible(true, true));
-        assert!(!builtin_row_visible(false, false));
+    fn discovered(max: u64, threshold: u64, tail: Option<u64>) -> DiscoveredContextDefaults {
+        DiscoveredContextDefaults {
+            max_tokens: max,
+            compact_threshold: threshold,
+            compact_tail_tokens: tail,
+            max_output_tokens: None,
+        }
     }
 
     fn global_of(max_tokens: u64) -> GlobalContextConfig {
@@ -426,275 +360,269 @@ mod tests {
     }
 
     #[test]
-    fn parse_override_inputs_bounds_max_output_by_threshold_headroom() {
-        let parse = |max, threshold, out| {
-            parse_override_inputs("m", max, threshold, "", out, &global_of(200_000), None)
-        };
-        let ovr = parse("", "", "32000").unwrap();
-        assert_eq!(ovr.max_output_tokens, Some(32_000));
-        assert!(!ovr.is_unset());
-        assert!(parse("", "", "0").is_err());
-        assert!(parse("", "", "40000").is_ok());
-        assert!(
-            parse("", "", "40001").is_err(),
-            "200K window, 160K threshold"
+    fn row_search_matches_id_label_key_and_provider_label() {
+        let kimi = &rows()[0];
+        for (query, hit) in [
+            ("k2.6", true),
+            ("MOONSHOT", true),
+            ("openai::", true),
+            ("kimi", true),
+            ("", true),
+            ("   ", true),
+            ("sonnet", false),
+        ] {
+            assert_eq!(kimi.matches_query(query), hit, "{query:?}");
+        }
+        // (query, shown keys, force-expand); `None` hides the group.
+        type View<'a> = Option<(&'a [&'a str], bool)>;
+        let cases: [(&str, View); 4] = [
+            (
+                "  ",
+                Some((&["openai::kimi-k2.6", "claude-opus-4-8"], false)),
+            ),
+            ("opus", Some((&["claude-opus-4-8"], true))),
+            ("gemini", None),
+            (
+                "anthropic",
+                Some((&["openai::kimi-k2.6", "claude-opus-4-8"], true)),
+            ),
+        ];
+        for (query, want) in cases {
+            let got: Option<(Vec<String>, bool)> =
+                provider_search_view(&rows(), "Anthropic", query)
+                    .map(|(shown, force)| (shown.into_iter().map(|r| r.key).collect(), force));
+            let want =
+                want.map(|(keys, force)| (keys.iter().map(|k| k.to_string()).collect(), force));
+            assert_eq!(got, want, "{query:?}");
+        }
+        // A keyed provider without dispatchable models still renders idle.
+        assert_eq!(
+            provider_search_view(&[], "Anthropic", ""),
+            Some((Vec::new(), false))
         );
-        assert!(parse("", "100000", "100000").is_ok());
-        assert!(parse("", "100000", "100001").is_err());
-        assert!(parse("", "", "lots").is_err());
-        let discovered = DiscoveredContextDefaults {
-            max_tokens: 200_000,
-            compact_threshold: 136_000,
-            compact_tail_tokens: Some(30_000),
-            max_output_tokens: Some(64_000),
-        };
+    }
+
+    #[test]
+    fn builtin_row_visible_needs_key_or_pending_add() {
+        for (has_key, pending, want) in [
+            (true, false, true),
+            (false, true, true),
+            (true, true, true),
+            (false, false, false),
+        ] {
+            assert_eq!(builtin_row_visible(has_key, pending), want);
+        }
+    }
+
+    #[test]
+    fn parse_override_inputs_values_and_blank_fields() {
         let global = global_of(200_000);
-        let opus = |out| {
-            parse_override_inputs(
-                "claude-opus-4-8",
-                "",
-                "",
-                "",
-                out,
-                &global,
-                Some(&discovered),
-            )
-        };
-        assert!(opus("64000").is_ok());
-        assert!(opus("100000").is_err());
-        let typed = |max, out| {
-            parse_override_inputs(
-                "claude-opus-4-8",
-                max,
-                "",
-                "",
-                out,
-                &global,
-                Some(&discovered),
-            )
-        };
-        assert!(typed("1000000", "600000").is_ok());
-        assert!(
-            typed("1000000", "600001").is_err(),
-            "reseeded at Claude's 400K"
-        );
-        assert!(typed("150000", "64000").is_ok());
-        assert!(typed("150000", "64001").is_err(), "reseeded at 86K");
-        let thin = |out| parse_override_inputs("m", "10000", "9500", "", out, &global, None);
-        assert!(thin("1024").is_ok(), "dispatch sends the floor");
-        assert!(thin("1025").is_err());
-    }
-
-    #[test]
-    fn deserializes_output_limit_fields() {
-        let json = r#"{
-            "overrides": { "gemini::g": { "max_output_tokens": 16000 } },
-            "discovered": { "gemini::g": { "max_tokens": 1000000, "compact_threshold": 800000,
-                "max_output_tokens": 65536 } }
-        }"#;
-        let resp: ModelContextResponse = serde_json::from_str(json).unwrap();
-        assert_eq!(resp.overrides["gemini::g"].max_output_tokens, Some(16_000));
-        assert_eq!(resp.discovered["gemini::g"].max_output_tokens, Some(65_536));
-    }
-
-    #[test]
-    fn parse_override_inputs_empty_fields_are_unset() {
-        let ovr = parse_override_inputs("m", "", "  ", "", "", &global_of(200_000), None).unwrap();
-        assert!(ovr.max_tokens.is_none());
-        assert!(ovr.compact_threshold.is_none());
-        assert!(ovr.retain_percent.is_none());
-    }
-
-    #[test]
-    fn parse_override_inputs_parses_and_validates() {
-        let ovr =
-            parse_override_inputs("m", "131072", "100000", "20", "", &global_of(200_000), None)
-                .unwrap();
+        let ovr = parse_override_inputs("m", "131072", "100000", "20", "30000", &global, None);
+        let ovr = ovr.unwrap();
         assert_eq!(ovr.max_tokens, Some(131_072));
         assert_eq!(ovr.compact_threshold, Some(100_000));
         assert_eq!(ovr.retain_percent, Some(20));
-
-        assert!(parse_override_inputs("m", "abc", "", "", "", &global_of(200_000), None).is_err());
-        assert!(parse_override_inputs("m", "0", "", "", "", &global_of(200_000), None).is_err());
-        assert!(parse_override_inputs("m", "", "0", "", "", &global_of(200_000), None).is_err());
-        // Server floor is 1000; 1–999 must fail locally, not as a server 400.
-        assert!(parse_override_inputs("m", "999", "", "", "", &global_of(200_000), None).is_err());
-        assert!(parse_override_inputs("m", "", "999", "", "", &global_of(200_000), None).is_err());
-        assert!(parse_override_inputs("m", "1000", "", "", "", &global_of(200_000), None).is_ok());
-        assert!(
-            parse_override_inputs("m", "2000", "1000", "", "", &global_of(200_000), None).is_ok()
-        );
-        assert!(parse_override_inputs("m", "", "", "0", "", &global_of(200_000), None).is_err());
-        assert!(parse_override_inputs("m", "", "", "91", "", &global_of(200_000), None).is_err());
-        assert!(parse_override_inputs("m", "", "", "300", "", &global_of(200_000), None).is_err());
-        assert!(
-            parse_override_inputs("m", "100000", "100000", "", "", &global_of(200_000), None)
-                .is_err()
-        );
-        assert!(parse_override_inputs("m", "", "", "90", "", &global_of(200_000), None).is_ok());
+        assert_eq!(ovr.max_output_tokens, Some(30_000));
+        assert!(!ovr.is_unset());
+        let blank = parse_override_inputs("m", "", "  ", "", "", &global, None).unwrap();
+        assert!(blank.is_unset());
     }
 
     #[test]
-    fn parse_override_inputs_threshold_only_checks_fallback_max() {
-        // Threshold-only replaces the override, so it pairs with the caller's
-        // fallback max (discovered window, else global); an explicit max in
-        // the same save wins over the fallback.
-        assert!(
-            parse_override_inputs("m", "", "250000", "", "", &global_of(200_000), None).is_err()
+    fn parse_override_inputs_mirrors_server_validation() {
+        let opus = DiscoveredContextDefaults {
+            max_output_tokens: Some(64_000),
+            ..discovered(200_000, 136_000, Some(30_000))
+        };
+        let claude = "claude-opus-4-8";
+        // (model, [max, threshold, retain %, max output], global max, discovered, ok)
+        type Case<'a> = (
+            &'a str,
+            [&'a str; 4],
+            u64,
+            Option<&'a DiscoveredContextDefaults>,
+            bool,
         );
-        assert!(
-            parse_override_inputs("m", "", "150000", "", "", &global_of(200_000), None).is_ok()
-        );
-        assert!(
-            parse_override_inputs("m", "300000", "250000", "", "", &global_of(200_000), None)
-                .is_ok()
-        );
-        // Discovered window as fallback admits thresholds past the global.
-        assert!(
-            parse_override_inputs("m", "", "250000", "", "", &global_of(400_000), None).is_ok()
-        );
+        let cases: &[Case] = &[
+            ("m", ["abc", "", "", ""], 200_000, None, false),
+            ("m", ["0", "", "", ""], 200_000, None, false),
+            ("m", ["", "0", "", ""], 200_000, None, false),
+            // Server floor is 1000: 1–999 must fail locally, not as a 400.
+            ("m", ["999", "", "", ""], 200_000, None, false),
+            ("m", ["", "999", "", ""], 200_000, None, false),
+            ("m", ["1000", "", "", ""], 200_000, None, true),
+            ("m", ["2000", "1000", "", ""], 200_000, None, true),
+            ("m", ["", "", "0", ""], 200_000, None, false),
+            ("m", ["", "", "91", ""], 200_000, None, false),
+            ("m", ["", "", "300", ""], 200_000, None, false),
+            ("m", ["", "", "90", ""], 200_000, None, true),
+            ("m", ["100000", "100000", "", ""], 200_000, None, false),
+            // Threshold-only pairs with the fallback max; a typed max wins.
+            ("m", ["", "250000", "", ""], 200_000, None, false),
+            ("m", ["", "150000", "", ""], 200_000, None, true),
+            ("m", ["300000", "250000", "", ""], 200_000, None, true),
+            ("m", ["", "250000", "", ""], 400_000, None, true),
+            // Output must fit the window above the threshold (200K, 160K).
+            ("m", ["", "", "", "0"], 200_000, None, false),
+            ("m", ["", "", "", "lots"], 200_000, None, false),
+            ("m", ["", "", "", "40000"], 200_000, None, true),
+            ("m", ["", "", "", "40001"], 200_000, None, false),
+            ("m", ["", "100000", "", "100000"], 200_000, None, true),
+            ("m", ["", "100000", "", "100001"], 200_000, None, false),
+            (claude, ["", "", "", "64000"], 200_000, Some(&opus), true),
+            (claude, ["", "", "", "100000"], 200_000, Some(&opus), false),
+            // A typed max reseeds the threshold: Claude caps at 400K.
+            (
+                claude,
+                ["1000000", "", "", "600000"],
+                200_000,
+                Some(&opus),
+                true,
+            ),
+            (
+                claude,
+                ["1000000", "", "", "600001"],
+                200_000,
+                Some(&opus),
+                false,
+            ),
+            (
+                claude,
+                ["150000", "", "", "64000"],
+                200_000,
+                Some(&opus),
+                true,
+            ),
+            (
+                claude,
+                ["150000", "", "", "64001"],
+                200_000,
+                Some(&opus),
+                false,
+            ),
+            // Dispatch always sends the output floor.
+            ("m", ["10000", "9500", "", "1024"], 200_000, None, true),
+            ("m", ["10000", "9500", "", "1025"], 200_000, None, false),
+        ];
+        for &(model, [max, threshold, retain, out], global_max, d, ok) in cases {
+            let got = parse_override_inputs(
+                model,
+                max,
+                threshold,
+                retain,
+                out,
+                &global_of(global_max),
+                d,
+            );
+            assert_eq!(
+                got.is_ok(),
+                ok,
+                "{model} {max:?} {threshold:?} {retain:?} {out:?}"
+            );
+        }
     }
 
     #[test]
     fn deserializes_model_context_response() {
-        // No `discovered` key (older Saturn) — must default to empty.
         let json = r#"{
-            "overrides": { "claude-sonnet-4-6": { "max_tokens": 300000, "retain_percent": 20 } },
-            "global": { "max_tokens": 200000, "compact_threshold": 160000, "compact_tail_tokens": 30000 }
+            "overrides": {
+                "claude-sonnet-4-6": { "max_tokens": 300000, "retain_percent": 20 },
+                "gemini::g": { "max_output_tokens": 16000 }
+            },
+            "global": { "max_tokens": 200000, "compact_threshold": 160000, "compact_tail_tokens": 30000 },
+            "discovered": { "gemini::g": { "max_tokens": 1000000, "compact_threshold": 800000,
+                "max_output_tokens": 65536 } }
         }"#;
         let resp: ModelContextResponse = serde_json::from_str(json).unwrap();
         let ovr = &resp.overrides["claude-sonnet-4-6"];
         assert_eq!(ovr.max_tokens, Some(300_000));
         assert_eq!(ovr.compact_threshold, None);
         assert_eq!(ovr.retain_percent, Some(20));
+        assert_eq!(resp.overrides["gemini::g"].max_output_tokens, Some(16_000));
         assert_eq!(resp.global.compact_tail_tokens, 30_000);
-        assert!(resp.discovered.is_empty());
+        let d = &resp.discovered["gemini::g"];
+        assert_eq!((d.max_tokens, d.compact_threshold), (1_000_000, 800_000));
+        assert_eq!(d.max_output_tokens, Some(65_536));
+        // An older Saturn sends no `discovered` key.
+        let old: ModelContextResponse = serde_json::from_str(r#"{ "overrides": {} }"#).unwrap();
+        assert!(old.discovered.is_empty());
     }
 
     #[test]
-    fn deserializes_discovered_defaults() {
-        let json = r#"{
-            "overrides": {},
-            "global": { "max_tokens": 200000, "compact_threshold": 160000, "compact_tail_tokens": 30000 },
-            "discovered": { "claude-nova-1": { "max_tokens": 500000, "compact_threshold": 400000 } }
-        }"#;
-        let resp: ModelContextResponse = serde_json::from_str(json).unwrap();
-        let d = &resp.discovered["claude-nova-1"];
-        assert_eq!(d.max_tokens, 500_000);
-        assert_eq!(d.compact_threshold, 400_000);
-    }
-
-    #[test]
-    fn placeholder_defaults_prefer_discovered_and_keep_global_tail() {
+    fn placeholder_defaults_mirror_the_server() {
         let global = GlobalContextConfig::default();
-        let d = DiscoveredContextDefaults {
-            max_tokens: 500_000,
-            compact_threshold: 400_000,
-            compact_tail_tokens: None,
-            max_output_tokens: None,
-        };
-        let seeded = placeholder_defaults_for(&global, Some(&d), None);
-        assert_eq!(seeded.max_tokens, 500_000);
-        assert_eq!(seeded.compact_threshold, 400_000);
-        assert_eq!(seeded.compact_tail_tokens, global.compact_tail_tokens);
-        // No discovered entry falls back to the global placeholders wholesale.
-        assert_eq!(placeholder_defaults_for(&global, None, None), global);
-    }
-
-    #[test]
-    fn placeholder_uses_the_servers_seeded_threshold_not_four_fifths() {
-        // A seeded 200k window: dispatch widens to leave the 64k reservation.
-        let global = GlobalContextConfig::default();
-        let d = DiscoveredContextDefaults {
-            max_tokens: 200_000,
-            compact_threshold: 136_000,
-            compact_tail_tokens: Some(30_000),
-            max_output_tokens: None,
-        };
-        let shown = placeholder_defaults_for(&global, Some(&d), None);
-        assert_eq!(shown.max_tokens, 200_000);
-        assert_eq!(shown.compact_threshold, 136_000);
-        assert_eq!(shown.compact_tail_tokens, 30_000);
-        // Current Saturn already applied any saved max to the threshold and
-        // any inherited retain to the tail.
-        let d = DiscoveredContextDefaults {
-            compact_threshold: 236_000,
-            compact_tail_tokens: Some(47_200),
-            ..d
-        };
-        let shown = placeholder_defaults_for(&global, Some(&d), Some(300_000));
-        assert_eq!(shown.compact_threshold, 236_000);
-        assert_eq!(shown.compact_tail_tokens, 47_200);
-        // Older Saturn (no tail): the sent threshold applies only to a blank
-        // max; a saved max reseeds it like dispatch.
-        let old = DiscoveredContextDefaults {
-            max_tokens: 200_000,
-            compact_threshold: 136_000,
-            compact_tail_tokens: None,
-            max_output_tokens: None,
-        };
-        let shown = placeholder_defaults_for(&global, Some(&old), None);
-        assert_eq!(shown.compact_threshold, 136_000);
-        let shown = placeholder_defaults_for(&global, Some(&old), Some(300_000));
-        assert_eq!(shown.compact_threshold, 236_000);
-    }
-
-    #[test]
-    fn discovered_threshold_matches_the_server() {
-        assert_eq!(discovered_threshold(200_000), 136_000);
-        assert_eq!(discovered_threshold(128_000), 102_400);
-        assert_eq!(discovered_threshold(1_000_000), 800_000);
-        assert_eq!(discovered_threshold(300_000), 236_000);
-    }
-
-    #[test]
-    fn placeholder_threshold_tracks_saved_max_override() {
-        let global = GlobalContextConfig::default();
-        let d = DiscoveredContextDefaults {
-            max_tokens: 500_000,
-            compact_threshold: 400_000,
-            compact_tail_tokens: None,
-            max_output_tokens: None,
-        };
-        // Older Saturn: seed the threshold off the *effective* max (the
-        // override) the way the server does.
-        let seeded = placeholder_defaults_for(&global, Some(&d), Some(300_000));
-        assert_eq!(seeded.max_tokens, 500_000, "blank-max default unchanged");
-        assert_eq!(seeded.compact_threshold, 236_000);
-
-        // No discovery: an override max below the global threshold clamps the
-        // effective threshold to 80% of it, matching the server.
-        let seeded = placeholder_defaults_for(&global, None, Some(128_000));
-        assert_eq!(seeded.compact_threshold, 102_400);
-    }
-
-    #[test]
-    fn placeholder_clamp_floors_at_min_context_tokens() {
-        // Mirrors the server clamp floor: 80% of a tiny effective max is
-        // raised to MIN_CONTEXT_TOKENS (capped just below the max).
-        let global = GlobalContextConfig::default();
-        let seeded = placeholder_defaults_for(&global, None, Some(1000));
-        assert_eq!(seeded.compact_threshold, 999);
-        let seeded = placeholder_defaults_for(&global, None, Some(1200));
-        assert_eq!(seeded.compact_threshold, 1000);
+        // (discovered, saved max, expected [max, threshold, tail])
+        let cases = [
+            // A server-computed tail means every field is used as sent.
+            (
+                Some(discovered(200_000, 136_000, Some(30_000))),
+                None,
+                [200_000, 136_000, 30_000],
+            ),
+            (
+                Some(discovered(200_000, 236_000, Some(47_200))),
+                Some(300_000),
+                [200_000, 236_000, 47_200],
+            ),
+            // Older Saturn: the sent threshold applies only to a blank max.
+            (
+                Some(discovered(500_000, 400_000, None)),
+                None,
+                [500_000, 400_000, 30_000],
+            ),
+            (
+                Some(discovered(200_000, 136_000, None)),
+                None,
+                [200_000, 136_000, 30_000],
+            ),
+            (
+                Some(discovered(200_000, 136_000, None)),
+                Some(300_000),
+                [200_000, 236_000, 30_000],
+            ),
+            (
+                Some(discovered(500_000, 400_000, None)),
+                Some(300_000),
+                [500_000, 236_000, 30_000],
+            ),
+            (None, None, [200_000, 160_000, 30_000]),
+            // A saved max below the global threshold clamps to 80% of it,
+            // floored at MIN_CONTEXT_TOKENS just below the max.
+            (None, Some(128_000), [200_000, 102_400, 30_000]),
+            (None, Some(1200), [200_000, 1000, 900]),
+            (None, Some(1000), [200_000, 999, 899]),
+        ];
+        for (d, saved_max, [max, threshold, tail]) in cases {
+            let want = GlobalContextConfig {
+                max_tokens: max,
+                compact_threshold: threshold,
+                compact_tail_tokens: tail,
+            };
+            assert_eq!(
+                placeholder_defaults_for(&global, d.as_ref(), saved_max),
+                want,
+                "{d:?} {saved_max:?}"
+            );
+        }
+        for (max, threshold) in [
+            (200_000, 136_000),
+            (128_000, 102_400),
+            (1_000_000, 800_000),
+            (300_000, 236_000),
+        ] {
+            assert_eq!(discovered_threshold(max), threshold);
+        }
     }
 
     #[test]
     fn refetch_applies_only_when_no_local_write_pending() {
         let fresh = ModelContextResponse {
-            overrides: HashMap::new(),
-            global: GlobalContextConfig::default(),
             discovered: HashMap::from([(
                 "claude-nova-1".to_string(),
-                DiscoveredContextDefaults {
-                    max_tokens: 500_000,
-                    compact_threshold: 400_000,
-                    compact_tail_tokens: None,
-                    max_output_tokens: None,
-                },
+                discovered(500_000, 400_000, None),
             )]),
+            ..Default::default()
         };
-
         let mut st = ModelContextState {
             pending: 1,
             ..Default::default()
@@ -702,7 +630,6 @@ mod tests {
         assert!(!apply_model_context_refetch(&mut st, fresh.clone()));
         assert!(st.discovered.is_empty());
         assert!(!st.loaded);
-
         st.pending = 0;
         assert!(apply_model_context_refetch(&mut st, fresh));
         assert_eq!(st.discovered["claude-nova-1"].max_tokens, 500_000);

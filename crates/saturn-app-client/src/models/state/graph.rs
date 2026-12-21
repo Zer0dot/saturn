@@ -199,245 +199,181 @@ impl SimCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use AgentStatus::*;
 
     fn node(id: &str, status: AgentStatus) -> AgentNode {
-        let mut n = AgentNode::new(id.to_string(), id.to_string(), None, None, None);
-        n.status = status;
-        n
+        AgentNode {
+            status,
+            ..AgentNode::new(id.into(), id.into(), None, None, None)
+        }
     }
 
     fn fork(id: &str, parent: &str, status: AgentStatus) -> AgentNode {
-        let mut n = AgentNode::new(
-            id.to_string(),
-            id.to_string(),
-            None,
-            None,
-            Some(parent.to_string()),
-        );
-        n.status = status;
-        n
+        AgentNode {
+            ephemeral_parent_id: Some(parent.into()),
+            ..node(id, status)
+        }
+    }
+
+    fn spawned(id: &str, parent: &str) -> AgentNode {
+        AgentNode {
+            parent_id: Some(parent.into()),
+            ..node(id, Idle)
+        }
+    }
+
+    fn graph(nodes: impl IntoIterator<Item = AgentNode>) -> GraphState {
+        GraphState {
+            nodes: nodes.into_iter().map(|n| (n.id.clone(), n)).collect(),
+            ..Default::default()
+        }
     }
 
     #[test]
     fn sync_agent_ids_splits_forks_and_tracks_membership() {
-        let mut nodes = HashMap::new();
-        for n in [
-            node("a", AgentStatus::Idle),
-            fork("f", "a", AgentStatus::Idle),
-        ] {
-            nodes.insert(n.id.clone(), n);
-        }
+        let mut g = graph([node("a", Idle), fork("f", "a", Idle)]);
         let mut cache = SimCache::default();
-        cache.sync_agent_ids(&nodes);
-        assert_eq!(cache.agent_ids, vec!["a".to_string()]);
-        assert_eq!(cache.ephemeral_ids, vec!["f".to_string()]);
-        nodes.remove("f");
-        cache.sync_agent_ids(&nodes);
+        cache.sync_agent_ids(&g.nodes);
+        assert_eq!(cache.agent_ids, ["a"]);
+        assert_eq!(cache.ephemeral_ids, ["f"]);
+        g.nodes.remove("f");
+        cache.sync_agent_ids(&g.nodes);
         assert!(cache.ephemeral_ids.is_empty());
     }
 
     #[test]
-    fn live_executing_counts_excludes_terminated_and_counts_executing() {
-        let mut g = GraphState::default();
-        for n in [
-            node("a", AgentStatus::Idle),
-            node("b", AgentStatus::Executing),
-            node("c", AgentStatus::Executing),
-            node("d", AgentStatus::Errored),
-            node("e", AgentStatus::Terminated),
-        ] {
-            g.nodes.insert(n.id.clone(), n);
+    fn live_executing_counts_skip_terminated_and_count_reconnecting() {
+        // Forks count toward live (Stop/Clear-all act on them); reconnecting
+        // is mid-turn and still occupies a dispatch slot.
+        let cases = [
+            (vec![], (0, 0)),
+            (vec![node("a", Terminated), node("b", Terminated)], (0, 0)),
+            (
+                vec![
+                    node("a", Idle),
+                    node("b", Executing),
+                    node("c", Executing),
+                    node("d", Errored),
+                    node("e", Terminated),
+                ],
+                (4, 2),
+            ),
+            (
+                vec![
+                    node("a", Idle),
+                    node("b", Executing),
+                    node("c", Reconnecting),
+                ],
+                (3, 2),
+            ),
+            (
+                vec![
+                    node("parent", Idle),
+                    fork("fork", "parent", Executing),
+                    fork("dead-fork", "parent", Terminated),
+                ],
+                (2, 1),
+            ),
+        ];
+        for (nodes, counts) in cases {
+            assert_eq!(graph(nodes).live_executing_counts(), counts);
         }
-        // a, b, c, d are live (e is terminated); b, c are executing.
-        assert_eq!(g.live_executing_counts(), (4, 2));
-    }
-
-    #[test]
-    fn live_executing_counts_treats_reconnecting_as_executing() {
-        // Reconnecting is mid-turn: still occupies a dispatch slot.
-        let mut g = GraphState::default();
-        for n in [
-            node("a", AgentStatus::Idle),
-            node("b", AgentStatus::Executing),
-            node("c", AgentStatus::Reconnecting),
-        ] {
-            g.nodes.insert(n.id.clone(), n);
-        }
-        assert_eq!(g.live_executing_counts(), (3, 2));
-    }
-
-    #[test]
-    fn live_executing_counts_empty_graph_is_zero() {
-        assert_eq!(GraphState::default().live_executing_counts(), (0, 0));
-    }
-
-    #[test]
-    fn live_executing_counts_all_terminated_is_zero() {
-        let mut g = GraphState::default();
-        for n in [
-            node("a", AgentStatus::Terminated),
-            node("b", AgentStatus::Terminated),
-        ] {
-            g.nodes.insert(n.id.clone(), n);
-        }
-        assert_eq!(g.live_executing_counts(), (0, 0));
-    }
-
-    #[test]
-    fn live_executing_counts_includes_ephemeral_forks() {
-        // Forks are agents too — Stop/Clear-all act on them, counting toward
-        // the live total (unlike the force sim); executing forks bump both.
-        let mut g = GraphState::default();
-        for n in [
-            node("parent", AgentStatus::Idle),
-            fork("fork", "parent", AgentStatus::Executing),
-            fork("dead-fork", "parent", AgentStatus::Terminated),
-        ] {
-            g.nodes.insert(n.id.clone(), n);
-        }
-        assert_eq!(g.live_executing_counts(), (2, 1));
     }
 
     #[test]
     fn restore_node_flips_terminated_to_idle_and_clears_residue() {
-        let mut g = GraphState::default();
-        let mut n = node("a", AgentStatus::Terminated);
-        n.error_message = Some("boom".to_string());
-        n.interrupted = true;
-        // A ring left lit by the terminated turn: no compaction event for it
-        // will ever arrive, so restore is the last chance to clear it.
-        n.compacting = true;
-        n.compaction_tokens = Some(7);
-        // Restore must disarm the linger sweep or the revived node vanishes.
-        n.removal_deadline = Some(1.0);
-        g.nodes.insert(n.id.clone(), n);
-
+        // No compaction event arrives for the terminated turn, and a live
+        // linger deadline would sweep the revived node.
+        let mut g = graph([AgentNode {
+            error_message: Some("boom".into()),
+            interrupted: true,
+            compacting: true,
+            compaction_tokens: Some(7),
+            removal_deadline: Some(1.0),
+            ..node("a", Terminated)
+        }]);
         g.restore_node("a");
-
-        let restored = &g.nodes["a"];
-        assert_eq!(restored.status, AgentStatus::Idle);
-        assert_eq!(restored.error_message, None);
-        assert!(!restored.interrupted);
-        assert!(!restored.compacting);
-        assert_eq!(restored.compaction_tokens, None);
-        assert_eq!(restored.removal_deadline, None);
-    }
-
-    #[test]
-    fn restore_node_unknown_id_is_noop() {
-        let mut g = GraphState::default();
-        // No node added; restoring a missing id must not panic or insert one.
         g.restore_node("ghost");
-        assert!(!g.nodes.contains_key("ghost"));
+        assert_eq!(g.nodes.len(), 1, "a missing id is not inserted");
+        assert_eq!(g.nodes["a"], node("a", Idle));
     }
 
     #[test]
     fn remove_node_prunes_its_edges_and_returns_workstream() {
-        let mut g = GraphState::default();
-        let mut n = node("a", AgentStatus::Terminated);
-        n.workstream = Some("ws".into());
-        g.nodes.insert(n.id.clone(), n);
-        g.nodes.insert("b".into(), node("b", AgentStatus::Idle));
+        let mut g = graph([
+            AgentNode {
+                workstream: Some("ws".into()),
+                ..node("a", Terminated)
+            },
+            node("b", Idle),
+        ]);
         g.ensure_edge("a".into(), "b".into());
         g.ensure_edge("b".into(), "a".into());
         g.ensure_edge("b".into(), "b".into());
-
+        assert_eq!(g.remove_node("ghost"), None);
+        assert_eq!(g.edges.len(), 3);
         assert_eq!(g.remove_node("a"), Some("ws".into()));
-
         // Both directions pruned — leaked entries resurrect on restore.
         assert!(!g.nodes.contains_key("a"));
-        assert_eq!(g.edges.len(), 1);
-        assert!(g.edges.contains_key(&("b".into(), "b".into())));
-    }
-
-    #[test]
-    fn remove_node_missing_id_is_noop() {
-        let mut g = GraphState::default();
-        g.ensure_edge("x".into(), "y".into());
-        assert_eq!(g.remove_node("ghost"), None);
-        assert_eq!(g.edges.len(), 1);
+        assert_eq!(
+            g.edges.keys().collect::<Vec<_>>(),
+            [&("b".into(), "b".into())]
+        );
     }
 
     #[test]
     fn mark_terminated_arms_the_sweep_and_takes_the_workstream() {
-        let mut g = GraphState::default();
-        let mut n = node("a", AgentStatus::Idle);
-        n.workstream = Some("ws".into());
-        n.compacting = true;
-        n.compaction_tokens = Some(7);
-        g.nodes.insert(n.id.clone(), n);
-
-        assert_eq!(g.mark_terminated("a", 99.0), Some("ws".into()));
-        let marked = &g.nodes["a"];
-        assert_eq!(marked.status, AgentStatus::Terminated);
-        assert!(!marked.compacting);
-        assert_eq!(marked.compaction_tokens, None);
-        assert_eq!(marked.removal_deadline, Some(99.0));
-        assert_eq!(marked.workstream, None);
-    }
-
-    #[test]
-    fn mark_terminated_rearm_overwrites_the_deadline() {
+        let mut g = graph([AgentNode {
+            workstream: Some("ws".into()),
+            compacting: true,
+            compaction_tokens: Some(7),
+            ..node("a", Idle)
+        }]);
+        assert_eq!(g.mark_terminated("a", 100.0), Some("ws".into()));
         // A re-termination must push the sweep out, not keep the stale time.
-        let mut g = GraphState::default();
-        g.nodes.insert("a".into(), node("a", AgentStatus::Idle));
-        g.mark_terminated("a", 100.0);
-        g.mark_terminated("a", 500.0);
-        assert_eq!(g.nodes["a"].removal_deadline, Some(500.0));
+        assert_eq!(g.mark_terminated("a", 500.0), None);
+        let want = AgentNode {
+            removal_deadline: Some(500.0),
+            ..node("a", Terminated)
+        };
+        assert_eq!(g.nodes["a"], want);
         assert_eq!(g.mark_terminated("ghost", 1.0), None);
     }
 
-    fn spawned(id: &str, parent: &str) -> AgentNode {
-        AgentNode::new(
-            id.to_string(),
-            id.to_string(),
-            None,
-            Some(parent.to_string()),
-            None,
-        )
-    }
-
     #[test]
-    fn avatar_for_own_is_not_inherited_fork_and_children_are() {
-        let mut g = GraphState::default();
-        let mut parent = node("parent", AgentStatus::Idle);
-        parent.avatar_path = Some("data/uploads/face.png".to_string());
-        g.nodes.insert(parent.id.clone(), parent);
-        g.nodes
-            .insert("fork".into(), fork("fork", "parent", AgentStatus::Idle));
-        g.nodes.insert("child".into(), spawned("child", "parent"));
-        // Grandchild inherits through an avatar-less intermediate.
-        g.nodes
-            .insert("grandchild".into(), spawned("grandchild", "child"));
-        let mut own = spawned("own", "parent");
-        own.avatar_path = Some("data/uploads/own.png".to_string());
-        g.nodes.insert(own.id.clone(), own);
-
+    fn avatar_for_walks_fork_then_spawn_lineage() {
         let face = "data/uploads/face.png".to_string();
-        assert_eq!(
-            g.avatar_for("own"),
-            Some(("data/uploads/own.png".to_string(), false)),
-            "own picture wins over lineage and is untinted"
-        );
-        assert_eq!(g.avatar_for("parent"), Some((face.clone(), false)));
-        assert_eq!(g.avatar_for("fork"), Some((face.clone(), true)));
-        assert_eq!(g.avatar_for("child"), Some((face.clone(), true)));
-        assert_eq!(g.avatar_for("grandchild"), Some((face, true)));
-    }
-
-    #[test]
-    fn avatar_for_none_when_unset_missing_or_cyclic() {
-        let mut g = GraphState::default();
-        g.nodes
-            .insert("bare".into(), node("bare", AgentStatus::Idle));
-        g.nodes
-            .insert("orphan".into(), fork("orphan", "gone", AgentStatus::Idle));
-        // parent_id cycle must terminate via the hop cap, not hang.
-        g.nodes.insert("a".into(), spawned("a", "b"));
-        g.nodes.insert("b".into(), spawned("b", "a"));
-        assert_eq!(g.avatar_for("bare"), None);
-        assert_eq!(g.avatar_for("orphan"), None, "missing fork target is None");
-        assert_eq!(g.avatar_for("ghost"), None);
-        assert_eq!(g.avatar_for("a"), None);
+        let g = graph([
+            AgentNode {
+                avatar_path: Some(face.clone()),
+                ..node("parent", Idle)
+            },
+            fork("fork", "parent", Idle),
+            spawned("child", "parent"),
+            spawned("grandchild", "child"),
+            AgentNode {
+                avatar_path: Some("own.png".into()),
+                ..spawned("own", "parent")
+            },
+            node("bare", Idle),
+            fork("orphan", "gone", Idle),
+            // A parent_id cycle must end at the hop cap, not hang.
+            spawned("x", "y"),
+            spawned("y", "x"),
+        ]);
+        let inherited = Some((face.clone(), true));
+        for (id, want) in [
+            ("own", Some(("own.png".to_string(), false))),
+            ("parent", Some((face, false))),
+            ("fork", inherited.clone()),
+            ("child", inherited.clone()),
+            ("grandchild", inherited),
+            ("bare", None),
+            ("orphan", None),
+            ("ghost", None),
+            ("x", None),
+        ] {
+            assert_eq!(g.avatar_for(id), want, "{id}");
+        }
     }
 }

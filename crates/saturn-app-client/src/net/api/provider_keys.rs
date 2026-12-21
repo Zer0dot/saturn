@@ -1,39 +1,27 @@
 use serde::Deserialize;
+use serde_json::json;
 
-use super::{api_call, api_call_unit, delete, get, post, put, BASE_URL};
+use super::{delete, get, post, put};
 #[cfg(feature = "ui-production")]
 use crate::models::ProviderCatalog;
 use crate::models::{CustomProvider, ListProvidersResponse, ProviderKeysSummary, TestResult};
 
 pub async fn fetch_provider_keys() -> Result<ProviderKeysSummary, String> {
-    api_call(
-        get(&format!("{BASE_URL}/provider-keys")),
-        None,
-        "fetch_provider_keys",
-        false,
-    )
-    .await
+    get("provider-keys").json("fetch_provider_keys").await
 }
 
 pub async fn set_provider_key(provider: &str, value: &str) -> Result<(), String> {
-    let body = serde_json::json!({ "provider": provider, "value": value });
-    api_call_unit(
-        post(&format!("{BASE_URL}/provider-keys")),
-        Some(&body),
-        "set_provider_key",
-        true,
-    )
-    .await
+    post("provider-keys")
+        .body(json!({ "provider": provider, "value": value }))
+        .verbose()
+        .unit("set_provider_key")
+        .await
 }
 
 pub async fn delete_provider_key(provider: &str) -> Result<(), String> {
-    api_call_unit(
-        delete(&format!("{BASE_URL}/provider-keys/{provider}")),
-        None,
-        "delete_provider_key",
-        false,
-    )
-    .await
+    delete(format!("provider-keys/{provider}"))
+        .unit("delete_provider_key")
+        .await
 }
 
 #[derive(Deserialize)]
@@ -44,17 +32,14 @@ struct DiscoverResponse {
 /// Synchronous discovery rerun; `Ok(true)` when the model set changed (a
 /// `models.updated` SSE refresh follows), `Ok(false)` when already current.
 pub async fn discover_provider_models(provider: &str) -> Result<bool, String> {
-    let resp: DiscoverResponse = api_call(
-        post(&format!("{BASE_URL}/provider-keys/{provider}/discover")),
-        None,
-        "discover_provider_models",
-        true,
-    )
-    .await?;
-    Ok(resp.changed)
+    post(format!("provider-keys/{provider}/discover"))
+        .verbose()
+        .json("discover_provider_models")
+        .await
+        .map(|resp: DiscoverResponse| resp.changed)
 }
 
-// Separate key store from provider-keys; verbose_error surfaces 400/409 detail.
+// Separate key store from provider-keys; verbose errors surface 400/409 detail.
 
 #[derive(Deserialize)]
 struct IdResponse {
@@ -62,14 +47,24 @@ struct IdResponse {
 }
 
 pub async fn fetch_custom_providers() -> Result<Vec<CustomProvider>, String> {
-    let resp: ListProvidersResponse = api_call(
-        get(&format!("{BASE_URL}/custom-providers")),
-        None,
-        "fetch_custom_providers",
-        false,
-    )
-    .await?;
-    Ok(resp.providers)
+    get("custom-providers")
+        .json("fetch_custom_providers")
+        .await
+        .map(|resp: ListProvidersResponse| resp.providers)
+}
+
+fn custom_provider_body(
+    display_name: &str,
+    base_url: &str,
+    wire_protocol: &str,
+    api_key: &str,
+) -> serde_json::Value {
+    json!({
+        "display_name": display_name,
+        "base_url": base_url,
+        "wire_protocol": wire_protocol,
+        "api_key": api_key,
+    })
 }
 
 pub async fn create_custom_provider(
@@ -78,20 +73,17 @@ pub async fn create_custom_provider(
     wire_protocol: &str,
     api_key: &str,
 ) -> Result<String, String> {
-    let body = serde_json::json!({
-        "display_name": display_name,
-        "base_url": base_url,
-        "wire_protocol": wire_protocol,
-        "api_key": api_key,
-    });
-    let resp: IdResponse = api_call(
-        post(&format!("{BASE_URL}/custom-providers")),
-        Some(&body),
-        "create_custom_provider",
-        true,
-    )
-    .await?;
-    Ok(resp.id)
+    post("custom-providers")
+        .body(custom_provider_body(
+            display_name,
+            base_url,
+            wire_protocol,
+            api_key,
+        ))
+        .verbose()
+        .json("create_custom_provider")
+        .await
+        .map(|resp: IdResponse| resp.id)
 }
 
 /// Rotate a custom provider's key in place (PUT re-encrypts `api_key` when
@@ -104,29 +96,22 @@ pub async fn update_custom_provider_key(
     wire_protocol: &str,
     api_key: &str,
 ) -> Result<(), String> {
-    let body = serde_json::json!({
-        "display_name": display_name,
-        "base_url": base_url,
-        "wire_protocol": wire_protocol,
-        "api_key": api_key,
-    });
-    api_call_unit(
-        put(&format!("{BASE_URL}/custom-providers/{id}")),
-        Some(&body),
-        "update_custom_provider_key",
-        true,
-    )
-    .await
+    put(format!("custom-providers/{id}"))
+        .body(custom_provider_body(
+            display_name,
+            base_url,
+            wire_protocol,
+            api_key,
+        ))
+        .verbose()
+        .unit("update_custom_provider_key")
+        .await
 }
 
 pub async fn delete_custom_provider(id: &str) -> Result<(), String> {
-    api_call_unit(
-        delete(&format!("{BASE_URL}/custom-providers/{id}")),
-        None,
-        "delete_custom_provider",
-        false,
-    )
-    .await
+    delete(format!("custom-providers/{id}"))
+        .unit("delete_custom_provider")
+        .await
 }
 
 pub async fn add_custom_model(
@@ -134,51 +119,36 @@ pub async fn add_custom_model(
     model_id: &str,
     display_label: &str,
 ) -> Result<String, String> {
-    let body = serde_json::json!({
-        "model_id": model_id,
-        "display_label": display_label,
-    });
-    let resp: IdResponse = api_call(
-        post(&format!("{BASE_URL}/custom-providers/{provider_id}/models")),
-        Some(&body),
-        "add_custom_model",
-        true,
-    )
-    .await?;
-    Ok(resp.id)
+    post(format!("custom-providers/{provider_id}/models"))
+        .body(json!({ "model_id": model_id, "display_label": display_label }))
+        .verbose()
+        .json("add_custom_model")
+        .await
+        .map(|resp: IdResponse| resp.id)
 }
 
 pub async fn delete_custom_model(model_id: &str) -> Result<(), String> {
-    api_call_unit(
-        delete(&format!("{BASE_URL}/custom-models/{model_id}")),
-        None,
-        "delete_custom_model",
-        false,
-    )
-    .await
+    delete(format!("custom-models/{model_id}"))
+        .unit("delete_custom_model")
+        .await
 }
 
 /// Validate base_url + key and discover models (Saturn proxies `GET {base}models`).
 /// Bad `/models` response is non-fatal: `ok=false` still lets manual model add.
 pub async fn test_custom_provider(base_url: &str, api_key: &str) -> Result<TestResult, String> {
-    let body = serde_json::json!({ "base_url": base_url, "api_key": api_key });
-    api_call(
-        post(&format!("{BASE_URL}/custom-providers/test")),
-        Some(&body),
-        "test_custom_provider",
-        true,
-    )
-    .await
+    post("custom-providers/test")
+        .body(json!({ "base_url": base_url, "api_key": api_key }))
+        .verbose()
+        .json("test_custom_provider")
+        .await
 }
 
 /// A built-in provider's checklist; 404 (older Saturn) reads as `None`.
 #[cfg(feature = "ui-production")]
 pub async fn fetch_provider_catalog(provider: &str) -> Result<Option<ProviderCatalog>, String> {
-    super::api_get_optional(
-        &format!("{BASE_URL}/provider-keys/{provider}/models"),
-        "fetch_provider_catalog",
-    )
-    .await
+    get(format!("provider-keys/{provider}/models"))
+        .optional("fetch_provider_catalog")
+        .await
 }
 
 #[cfg(feature = "ui-production")]
@@ -187,29 +157,21 @@ pub async fn update_provider_catalog(
     hide: &[String],
     show: &[String],
 ) -> Result<(), String> {
-    let body = serde_json::json!({ "hide": hide, "show": show });
-    api_call_unit(
-        put(&format!("{BASE_URL}/provider-keys/{provider}/models")),
-        Some(&body),
-        "update_provider_catalog",
-        true,
-    )
-    .await
+    put(format!("provider-keys/{provider}/models"))
+        .body(json!({ "hide": hide, "show": show }))
+        .verbose()
+        .unit("update_provider_catalog")
+        .await
 }
 
 /// Rerun a custom provider's discovery with its stored key; `Ok(changed)`.
 #[cfg(feature = "ui-production")]
 pub async fn discover_custom_provider(provider_id: &str) -> Result<bool, String> {
-    let resp: DiscoverResponse = api_call(
-        post(&format!(
-            "{BASE_URL}/custom-providers/{provider_id}/discover"
-        )),
-        None,
-        "discover_custom_provider",
-        true,
-    )
-    .await?;
-    Ok(resp.changed)
+    post(format!("custom-providers/{provider_id}/discover"))
+        .verbose()
+        .json("discover_custom_provider")
+        .await
+        .map(|resp: DiscoverResponse| resp.changed)
 }
 
 #[cfg(feature = "ui-production")]
@@ -218,35 +180,28 @@ pub async fn batch_custom_models(
     add: &[String],
     remove: &[String],
 ) -> Result<(), String> {
-    let body = serde_json::json!({ "add": add, "remove": remove });
-    api_call_unit(
-        post(&format!(
-            "{BASE_URL}/custom-providers/{provider_id}/models/batch"
-        )),
-        Some(&body),
-        "batch_custom_models",
-        true,
-    )
-    .await
+    post(format!("custom-providers/{provider_id}/models/batch"))
+        .body(json!({ "add": add, "remove": remove }))
+        .verbose()
+        .unit("batch_custom_models")
+        .await
 }
 
-#[cfg(feature = "ui-production")]
 /// `PUT /models/input-modalities` body; `None` serializes as `null` (auto).
-pub fn model_modalities_body(model: &str, value: [Option<bool>; 3]) -> serde_json::Value {
+#[cfg(feature = "ui-production")]
+fn model_modalities_body(model: &str, value: [Option<bool>; 3]) -> serde_json::Value {
     let [image, pdf, audio] = value;
-    serde_json::json!({ "model": model, "image": image, "pdf": pdf, "audio": audio })
+    json!({ "model": model, "image": image, "pdf": pdf, "audio": audio })
 }
 
 /// Replace one model's input overrides; `None` = automatic.
 #[cfg(feature = "ui-production")]
 pub async fn put_model_modalities(model: &str, value: [Option<bool>; 3]) -> Result<(), String> {
-    api_call_unit(
-        put(&format!("{BASE_URL}/models/input-modalities")),
-        Some(&model_modalities_body(model, value)),
-        "put_model_modalities",
-        true,
-    )
-    .await
+    put("models/input-modalities")
+        .body(model_modalities_body(model, value))
+        .verbose()
+        .unit("put_model_modalities")
+        .await
 }
 
 #[cfg(all(test, feature = "ui-production"))]
@@ -257,7 +212,7 @@ mod modality_tests {
     fn modality_body_sends_every_switch_with_null_for_automatic() {
         assert_eq!(
             model_modalities_body("openai::subq-savant-1.4", [Some(true), None, Some(false)]),
-            serde_json::json!({
+            json!({
                 "model": "openai::subq-savant-1.4",
                 "image": true, "pdf": null, "audio": false
             })

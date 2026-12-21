@@ -4,7 +4,7 @@ use std::future::Future;
 
 use serde::Deserialize;
 
-use super::{delete, get, post, put, BASE_URL};
+use super::{delete, get, post, put, ApiError, Call};
 
 /// One canvas as `GET /canvases` lists it.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -48,24 +48,20 @@ struct Retirement {
 }
 
 pub async fn delete_canvas() -> Result<(), DeleteCanvasError> {
-    let response = delete(&format!("{BASE_URL}/canvas"))
-        .send()
-        .await
-        .map_err(|_| DeleteCanvasError::Unconfirmed)?;
-    let status = response.status();
-    if status == 410 {
-        let code = response.json::<ApiError>().await.ok().map(|body| body.code);
-        return Err(retirement_error(status, code.as_deref()));
+    match delete("canvas").send("delete_canvas").await {
+        Ok(response) => {
+            let body = response
+                .json::<Retirement>()
+                .await
+                .map_err(|_| DeleteCanvasError::Unconfirmed)?;
+            confirmed_retirement(response.status(), &body.status)
+        }
+        Err(e) => Err(retirement_error(e.status().unwrap_or(0), &e.code())),
     }
-    let body = response
-        .json::<Retirement>()
-        .await
-        .map_err(|_| DeleteCanvasError::Unconfirmed)?;
-    confirmed_retirement(status, &body.status)
 }
 
-fn retirement_error(status: u16, code: Option<&str>) -> DeleteCanvasError {
-    if status == 410 && code == Some("canvas_retired") {
+fn retirement_error(status: u16, code: &str) -> DeleteCanvasError {
+    if status == 410 && code == "canvas_retired" {
         DeleteCanvasError::AlreadyRetired
     } else {
         DeleteCanvasError::Unconfirmed
@@ -80,45 +76,20 @@ fn confirmed_retirement(status: u16, state: &str) -> Result<(), DeleteCanvasErro
     }
 }
 
-#[derive(Deserialize)]
-struct ApiError {
-    #[serde(default)]
-    code: String,
-}
-
 /// Probe spacing and count: a new canvas gets about a minute to boot.
 const READY_PAUSE_MS: u32 = 500;
 const READY_PROBES: u32 = 120;
 
 pub async fn list_canvases() -> Result<Vec<Canvas>, String> {
-    super::api_call(
-        get(&format!("{BASE_URL}/canvases")),
-        None,
-        "list_canvases",
-        false,
-    )
-    .await
+    get("canvases").json("list_canvases").await
 }
 
 pub async fn create_canvas(name: &str) -> Result<Canvas, CreateCanvasError> {
-    let response = post(&format!("{BASE_URL}/canvases"))
-        .json(&serde_json::json!({ "name": name }))
-        .map_err(|_| CreateCanvasError::Failed)?
-        .send()
-        .await
-        .map_err(|_| CreateCanvasError::Failed)?;
-    if response.ok() {
-        return response
-            .json::<Canvas>()
-            .await
-            .map_err(|_| CreateCanvasError::Failed);
-    }
-    let code = response
-        .json::<ApiError>()
-        .await
-        .map(|body| body.code)
-        .unwrap_or_default();
-    Err(create_error(response.status(), &code))
+    let created = post("canvases")
+        .body(serde_json::json!({ "name": name }))
+        .json::<Canvas, ApiError>("create_canvas")
+        .await;
+    created.map_err(|e| create_error(e.status().unwrap_or(0), &e.code()))
 }
 
 fn create_error(status: u16, code: &str) -> CreateCanvasError {
@@ -130,27 +101,17 @@ fn create_error(status: u16, code: &str) -> CreateCanvasError {
 }
 
 pub async fn rename_canvas(name: &str) -> Result<Canvas, RenameCanvasError> {
-    let response = put(&format!("{BASE_URL}/canvas/name"))
-        .json(&serde_json::json!({ "name": name }))
-        .map_err(|_| RenameCanvasError::Failed)?
-        .send()
-        .await
-        .map_err(|_| RenameCanvasError::Failed)?;
-    if response.status() == 200 {
-        return response.json().await.map_err(|_| RenameCanvasError::Failed);
-    }
-    let status = response.status();
-    let code = if status == 400 {
-        response.json::<ApiError>().await.ok().map(|body| body.code)
-    } else {
-        None
-    };
-    Err(rename_error(status, code.as_deref()))
+    let renamed = put("canvas/name")
+        .body(serde_json::json!({ "name": name }))
+        .accept(200..=200)
+        .json::<Canvas, ApiError>("rename_canvas")
+        .await;
+    renamed.map_err(|e| rename_error(e.status().unwrap_or(0), &e.code()))
 }
 
-fn rename_error(status: u16, code: Option<&str>) -> RenameCanvasError {
+fn rename_error(status: u16, code: &str) -> RenameCanvasError {
     match (status, code) {
-        (400, Some("invalid_name")) => RenameCanvasError::InvalidName,
+        (400, "invalid_name") => RenameCanvasError::InvalidName,
         (403 | 404, _) => RenameCanvasError::Unavailable,
         _ => RenameCanvasError::Failed,
     }
@@ -159,10 +120,8 @@ fn rename_error(status: u16, code: Option<&str>) -> RenameCanvasError {
 /// Whether the canvas at `path` answers `{path}/health` with 200. Until its
 /// runtime is up the router answers 503, or 404 before it has registered it.
 async fn canvas_answers(path: &str) -> bool {
-    match get(&format!("{path}/health")).send().await {
-        Ok(response) => response.status() == 200,
-        Err(_) => false,
-    }
+    let health = Call::new(gloo_net::http::Request::get(&format!("{path}/health")));
+    health.status().await == Some(200)
 }
 
 /// Waits, bounded, for a new canvas at `path` to answer. `false` on timeout.
@@ -217,40 +176,21 @@ mod tests {
 
     #[test]
     fn readiness_wait_stops_at_the_first_answer_or_after_its_bound() {
-        let probes = Cell::new(0);
-        let pauses = Cell::new(0);
-        let ready_on_third = probe_until(
-            || {
+        let wait = |ready_on: u32| {
+            let (probes, pauses) = (Cell::new(0), Cell::new(0));
+            let probe = || {
                 probes.set(probes.get() + 1);
-                std::future::ready(probes.get() == 3)
-            },
-            || {
+                std::future::ready(probes.get() == ready_on)
+            };
+            let pause = || {
                 pauses.set(pauses.get() + 1);
                 std::future::ready(())
-            },
-            READY_PROBES,
-        );
-        assert_eq!(ready_on_third.now_or_never(), Some(true));
-        assert_eq!((probes.get(), pauses.get()), (3, 2));
-
-        probes.set(0);
-        pauses.set(0);
-        let never = probe_until(
-            || {
-                probes.set(probes.get() + 1);
-                std::future::ready(false)
-            },
-            || {
-                pauses.set(pauses.get() + 1);
-                std::future::ready(())
-            },
-            READY_PROBES,
-        );
-        assert_eq!(never.now_or_never(), Some(false));
-        assert_eq!(
-            (probes.get(), pauses.get()),
-            (READY_PROBES, READY_PROBES - 1)
-        );
+            };
+            let ready = probe_until(probe, pause, READY_PROBES).now_or_never();
+            (ready, probes.get(), pauses.get())
+        };
+        assert_eq!(wait(3), (Some(true), 3, 2));
+        assert_eq!(wait(0), (Some(false), READY_PROBES, READY_PROBES - 1));
     }
 
     #[test]
@@ -281,14 +221,14 @@ mod tests {
         }
         assert_eq!(confirmed_retirement(202, "retiring"), Ok(()));
         assert_eq!(
-            retirement_error(410, Some("canvas_retired")),
+            retirement_error(410, "canvas_retired"),
             DeleteCanvasError::AlreadyRetired
         );
         for (status, code) in [
-            (410, None),
-            (410, Some("other")),
-            (403, Some("canvas_retired")),
-            (404, None),
+            (410, ""),
+            (410, "other"),
+            (403, "canvas_retired"),
+            (404, ""),
         ] {
             assert_eq!(
                 retirement_error(status, code),
@@ -323,16 +263,13 @@ mod tests {
     #[test]
     fn rename_distinguishes_invalid_names_and_unavailable_authority() {
         assert_eq!(
-            rename_error(400, Some("invalid_name")),
+            rename_error(400, "invalid_name"),
             RenameCanvasError::InvalidName
         );
         for status in [403, 404] {
-            assert_eq!(rename_error(status, None), RenameCanvasError::Unavailable);
+            assert_eq!(rename_error(status, ""), RenameCanvasError::Unavailable);
         }
-        assert_eq!(rename_error(400, None), RenameCanvasError::Failed);
-        assert_eq!(
-            rename_error(500, Some("invalid_name")),
-            RenameCanvasError::Failed
-        );
+        assert_eq!(rename_error(400, ""), RenameCanvasError::Failed);
+        assert_eq!(rename_error(500, "invalid_name"), RenameCanvasError::Failed);
     }
 }

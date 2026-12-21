@@ -1,5 +1,6 @@
 use dioxus::prelude::*;
 
+use super::save_flow::spawn_busy;
 use super::SettingsSection;
 
 use crate::helpers::errors::report_api_error;
@@ -13,8 +14,8 @@ use crate::net::api;
 #[component]
 pub fn CanvasControlsSection() -> Element {
     let graph = use_context::<Signal<GraphState>>();
-    // Single read shared by both fan-out buttons for gating + tooltips.
-    let (live_count, _) = graph.read().live_executing_counts();
+    // Memoized so graph writes re-render only when the live count moves.
+    let live_count = use_memo(move || graph.read().live_executing_counts().0)();
 
     rsx! {
         SettingsSection {
@@ -23,8 +24,8 @@ pub fn CanvasControlsSection() -> Element {
             ConcurrencyRow {}
             div {
                 class: "flex gap-2",
-                StopAllButton { live_count }
-                ClearAllButton { live_count }
+                FanOutButton { live_count, kind: FanOut::Stop }
+                FanOutButton { live_count, kind: FanOut::Clear }
             }
         }
     }
@@ -53,8 +54,8 @@ fn ConcurrencyRow() -> Element {
     let mut toasts = use_context::<Signal<ToastState>>();
     let cap = use_signal(|| None::<api::DispatcherCapResponse>);
     let cap_input = use_signal(String::new);
-    let mut saving = use_signal(|| false);
-    let mut resetting = use_signal(|| false);
+    let saving = use_signal(|| false);
+    let resetting = use_signal(|| false);
 
     // Fetch on modal open; no reactive reads — runs once per mount.
     use_effect(move || {
@@ -80,8 +81,7 @@ fn ConcurrencyRow() -> Element {
             );
             return;
         };
-        saving.set(true);
-        wasm_bindgen_futures::spawn_local(async move {
+        spawn_busy(saving, async move {
             match api::set_dispatcher_cap(value).await {
                 Ok(()) => toasts.write().push(
                     ToastKind::Success,
@@ -90,18 +90,11 @@ fn ConcurrencyRow() -> Element {
                 Err(e) => report_api_error(&mut toasts, "Set concurrency cap", e),
             }
             refetch_cap(cap, cap_input).await;
-            if let Ok(mut s) = saving.try_write() {
-                *s = false;
-            }
         });
     };
 
     let on_reset = move |_| {
-        if resetting() {
-            return;
-        }
-        resetting.set(true);
-        wasm_bindgen_futures::spawn_local(async move {
+        spawn_busy(resetting, async move {
             match api::clear_dispatcher_cap().await {
                 Ok(()) => toasts.write().push(
                     ToastKind::Success,
@@ -110,9 +103,6 @@ fn ConcurrencyRow() -> Element {
                 Err(e) => report_api_error(&mut toasts, "Reset concurrency cap", e),
             }
             refetch_cap(cap, cap_input).await;
-            if let Ok(mut r) = resetting.try_write() {
-                *r = false;
-            }
         });
     };
 
@@ -191,33 +181,24 @@ fn PauseRow() -> Element {
                 busy.set(true);
                 let was_paused = dispatcher.read().paused;
                 wasm_bindgen_futures::spawn_local(async move {
-                    if was_paused {
-                        let result = api::resume_dispatcher().await;
-                        if let Ok(mut b) = busy.try_write() {
-                            *b = false;
-                        }
-                        match result {
-                            Ok(()) => {
-                                if let Ok(mut d) = dispatcher.try_write() {
-                                    d.paused = false;
-                                    d.paused_since = None;
-                                }
-                            }
-                            Err(e) => report_api_error(&mut toasts, "Resume dispatcher", e),
-                        }
+                    let result = if was_paused {
+                        api::resume_dispatcher().await.map(|()| (false, None))
                     } else {
-                        let result = api::pause_dispatcher().await;
-                        if let Ok(mut b) = busy.try_write() {
-                            *b = false;
-                        }
-                        match result {
-                            Ok(status) => {
-                                if let Ok(mut d) = dispatcher.try_write() {
-                                    d.paused = status.paused;
-                                    d.paused_since = status.paused_since;
-                                }
+                        api::pause_dispatcher().await.map(|s| (s.paused, s.paused_since))
+                    };
+                    if let Ok(mut b) = busy.try_write() {
+                        *b = false;
+                    }
+                    match result {
+                        Ok((paused, since)) => {
+                            if let Ok(mut d) = dispatcher.try_write() {
+                                d.paused = paused;
+                                d.paused_since = since;
                             }
-                            Err(e) => report_api_error(&mut toasts, "Pause dispatcher", e),
+                        }
+                        Err(e) => {
+                            let ctx = if was_paused { "Resume dispatcher" } else { "Pause dispatcher" };
+                            report_api_error(&mut toasts, ctx, e);
                         }
                     }
                 });
@@ -246,39 +227,28 @@ fn PauseRow() -> Element {
     }
 }
 
-#[component]
-fn StopAllButton(live_count: u32) -> Element {
-    let mut ui = use_context::<Signal<UiState>>();
-
-    rsx! {
-        button {
-            class: "flex-1 text-xs px-3 py-1.5 rounded border transition-colors disabled:opacity-50",
-            class: if live_count > 0 {
-                "border-rose-900 text-rose-300 hover:text-rose-200 hover:bg-rose-900/40"
-            } else {
-                "border-gray-800 text-gray-600 cursor-not-allowed"
-            },
-            disabled: live_count == 0,
-            title: if live_count > 0 {
-                format!("Stop all {live_count} active agents")
-            } else {
-                "No active agents to stop".to_string()
-            },
-            onclick: move |_| {
-                if live_count > 0 {
-                    let mut w = ui.write();
-                    w.settings_modal_open = false;
-                    w.confirm_stop_all = true;
-                }
-            },
-            "Stop all agents"
-        }
-    }
+#[derive(Clone, Copy, PartialEq)]
+enum FanOut {
+    Stop,
+    Clear,
 }
 
+/// Canvas-wide Stop-all or Clear-all behind a confirm modal.
 #[component]
-fn ClearAllButton(live_count: u32) -> Element {
+fn FanOutButton(live_count: u32, kind: FanOut) -> Element {
     let mut ui = use_context::<Signal<UiState>>();
+    let (label, title, idle_title) = match kind {
+        FanOut::Stop => (
+            "Stop all agents",
+            format!("Stop all {live_count} active agents"),
+            "No active agents to stop",
+        ),
+        FanOut::Clear => (
+            "Clear all inboxes",
+            format!("Clear every inbox on the canvas ({live_count} agents)"),
+            "No live agents to clear",
+        ),
+    };
 
     rsx! {
         button {
@@ -289,19 +259,18 @@ fn ClearAllButton(live_count: u32) -> Element {
                 "border-gray-800 text-gray-600 cursor-not-allowed"
             },
             disabled: live_count == 0,
-            title: if live_count > 0 {
-                format!("Clear every inbox on the canvas ({live_count} agents)")
-            } else {
-                "No live agents to clear".to_string()
-            },
+            title: if live_count > 0 { title } else { idle_title.to_string() },
             onclick: move |_| {
                 if live_count > 0 {
                     let mut w = ui.write();
                     w.settings_modal_open = false;
-                    w.confirm_clear_all = true;
+                    match kind {
+                        FanOut::Stop => w.confirm_stop_all = true,
+                        FanOut::Clear => w.confirm_clear_all = true,
+                    }
                 }
             },
-            "Clear all inboxes"
+            "{label}"
         }
     }
 }

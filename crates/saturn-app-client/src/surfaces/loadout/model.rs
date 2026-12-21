@@ -252,53 +252,9 @@ pub struct HttpDraft {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct McpDraft {
-    pub name: String,
-    pub command: String,
-    pub arguments: String,
-    pub credential_names: String,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ScheduleTiming {
-    Once,
-    Repeat,
-    UtcCron,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ScheduleDraft {
-    pub name: String,
-    pub message: String,
-    pub target: String,
-    pub ephemeral: bool,
-    pub timing: ScheduleTiming,
-    pub local_datetime: String,
-    pub local_time: String,
-    pub repeat: String,
-    pub timezone: String,
-    pub utc_cron: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WatcherDraft {
-    pub name: String,
-    pub poll_command: String,
-    pub interval_seconds: String,
-    pub timeout_seconds: String,
-    pub on_fire_message: String,
-    pub ephemeral: bool,
-    pub credential_names: String,
-    pub http_poll: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EditorDraft {
     Skill(SkillDraft),
     Http(HttpDraft),
-    Mcp(McpDraft),
-    Schedule(ScheduleDraft),
-    Watcher(WatcherDraft),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -314,19 +270,6 @@ pub enum EditorField {
     AuthKind,
     ResponseMode,
     MaxResponseBytes,
-    Command,
-    Arguments,
-    CredentialNames,
-    Message,
-    Target,
-    LocalDateTime,
-    LocalTime,
-    Repeat,
-    Timezone,
-    UtcCron,
-    Interval,
-    Timeout,
-    OnFireMessage,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -340,9 +283,6 @@ impl EditorDraft {
         match self {
             Self::Skill(_) => EditorKind::Skill,
             Self::Http(_) => EditorKind::Http,
-            Self::Mcp(_) => EditorKind::Mcp,
-            Self::Schedule(_) => EditorKind::Schedule,
-            Self::Watcher(_) => EditorKind::Watcher,
         }
     }
 
@@ -360,24 +300,6 @@ impl EditorDraft {
             (Self::Http(d), AuthKind) => &mut d.auth_kind,
             (Self::Http(d), ResponseMode) => &mut d.response_mode,
             (Self::Http(d), MaxResponseBytes) => &mut d.max_response_bytes,
-            (Self::Mcp(d), Name) => &mut d.name,
-            (Self::Mcp(d), Command) => &mut d.command,
-            (Self::Mcp(d), Arguments) => &mut d.arguments,
-            (Self::Mcp(d), CredentialNames) => &mut d.credential_names,
-            (Self::Schedule(d), Name) => &mut d.name,
-            (Self::Schedule(d), Message) => &mut d.message,
-            (Self::Schedule(d), Target) => &mut d.target,
-            (Self::Schedule(d), LocalDateTime) => &mut d.local_datetime,
-            (Self::Schedule(d), LocalTime) => &mut d.local_time,
-            (Self::Schedule(d), Repeat) => &mut d.repeat,
-            (Self::Schedule(d), Timezone) => &mut d.timezone,
-            (Self::Schedule(d), UtcCron) => &mut d.utc_cron,
-            (Self::Watcher(d), Name) => &mut d.name,
-            (Self::Watcher(d), Command) => &mut d.poll_command,
-            (Self::Watcher(d), Interval) => &mut d.interval_seconds,
-            (Self::Watcher(d), Timeout) => &mut d.timeout_seconds,
-            (Self::Watcher(d), OnFireMessage) => &mut d.on_fire_message,
-            (Self::Watcher(d), CredentialNames) => &mut d.credential_names,
             _ => return,
         };
         *slot = value;
@@ -442,7 +364,10 @@ impl EditorDraft {
                     "Use a JSON object.",
                 );
                 check(
-                    valid_identifier(&d.tool_name, 64, true),
+                    (1..=64).contains(&d.tool_name.len())
+                        && d.tool_name
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'),
                     "Tool name",
                     "Use 1–64 letters, digits, underscores or hyphens.",
                 );
@@ -465,103 +390,6 @@ impl EditorDraft {
                     "Use 1–2097152 bytes.",
                 );
             }
-            Self::Mcp(d) => {
-                check(
-                    valid_identifier(&d.name, 32, true),
-                    "Name",
-                    "Use 1–32 letters, digits, underscores or hyphens.",
-                );
-                check(
-                    !d.command.trim().is_empty(),
-                    "Command",
-                    "Enter the stdio executable.",
-                );
-                check(
-                    serde_json::from_str::<Vec<String>>(&d.arguments).is_ok(),
-                    "Arguments",
-                    "Use a JSON array of strings.",
-                );
-                check(
-                    valid_credential_names(&d.credential_names),
-                    "Credential names",
-                    "Use environment-variable names, one per line.",
-                );
-            }
-            Self::Schedule(d) => {
-                check(!d.name.trim().is_empty(), "Name", "Enter a name.");
-                check(
-                    !d.message.trim().is_empty(),
-                    "Message",
-                    "Enter the complete prompt delivered on fire.",
-                );
-                check(
-                    !d.target.trim().is_empty(),
-                    "Target",
-                    "Choose a target agent.",
-                );
-                match d.timing {
-                    ScheduleTiming::Once => check(
-                        valid_local_datetime(&d.local_datetime),
-                        "Date and time",
-                        "Enter a local date and time.",
-                    ),
-                    ScheduleTiming::Repeat => {
-                        check(
-                            valid_time(&d.local_time),
-                            "Local time",
-                            "Enter a time in HH:MM format.",
-                        );
-                        check(
-                            ["daily", "weekdays", "weekly-monday", "monthly-first"]
-                                .contains(&d.repeat.as_str()),
-                            "Repeat",
-                            "Choose a repeat pattern.",
-                        );
-                    }
-                    ScheduleTiming::UtcCron => check(
-                        d.utc_cron.split_whitespace().count() == 6,
-                        "UTC cron",
-                        "Use six fields: second minute hour day month weekday.",
-                    ),
-                }
-                if d.timing != ScheduleTiming::UtcCron {
-                    check(
-                        !d.timezone.trim().is_empty(),
-                        "Timezone",
-                        "Enter an IANA timezone, such as Europe/London.",
-                    );
-                }
-            }
-            Self::Watcher(d) => {
-                check(!d.name.trim().is_empty(), "Name", "Enter a name.");
-                check(
-                    d.http_poll || !d.poll_command.trim().is_empty(),
-                    "Poll command",
-                    "Enter a poll command.",
-                );
-                check(
-                    d.interval_seconds.parse::<u32>().is_ok(),
-                    "Interval",
-                    "Use zero for continuous polling or a positive number of seconds.",
-                );
-                check(
-                    d.timeout_seconds
-                        .parse::<u32>()
-                        .is_ok_and(|v| (1..=600).contains(&v)),
-                    "Timeout",
-                    "Use 1–600 seconds.",
-                );
-                check(
-                    !d.on_fire_message.trim().is_empty(),
-                    "On-fire message",
-                    "Enter the prompt delivered on fire.",
-                );
-                check(
-                    valid_credential_names(&d.credential_names),
-                    "Credential names",
-                    "Use environment-variable names, one per line.",
-                );
-            }
         }
         issues
     }
@@ -571,22 +399,6 @@ fn json_object(value: &str, text_values: bool) -> bool {
     serde_json::from_str::<serde_json::Value>(value).is_ok_and(|v| {
         v.as_object()
             .is_some_and(|object| !text_values || object.values().all(|v| v.is_string()))
-    })
-}
-
-fn valid_identifier(value: &str, max: usize, hyphen: bool) -> bool {
-    !value.is_empty()
-        && value.len() <= max
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || (hyphen && b == b'-'))
-}
-
-fn valid_credential_names(value: &str) -> bool {
-    value.lines().all(|line| {
-        let line = line.trim();
-        line.is_empty()
-            || (valid_identifier(line, 128, false) && !line.as_bytes()[0].is_ascii_digit())
     })
 }
 
@@ -614,29 +426,6 @@ pub fn valid_support_path(path: &str) -> bool {
         && !path.contains(['\\', ':', '\0'])
         && !path.chars().any(char::is_control)
         && ["md", "txt", "json", "yaml", "yml"].contains(&extension.as_str())
-}
-
-fn valid_time(time: &str) -> bool {
-    let Some((hour, minute)) = time.split_once(':') else {
-        return false;
-    };
-    hour.len() == 2
-        && minute.len() == 2
-        && hour.parse::<u8>().is_ok_and(|v| v < 24)
-        && minute.parse::<u8>().is_ok_and(|v| v < 60)
-}
-
-fn valid_local_datetime(value: &str) -> bool {
-    let Some((date, time)) = value.split_once('T') else {
-        return false;
-    };
-    let parts: Vec<_> = date.split('-').collect();
-    parts.len() == 3
-        && parts[0].len() == 4
-        && parts[0].parse::<u16>().is_ok_and(|y| y > 0)
-        && parts[1].parse::<u8>().is_ok_and(|m| (1..=12).contains(&m))
-        && parts[2].parse::<u8>().is_ok_and(|d| (1..=31).contains(&d))
-        && valid_time(time)
 }
 
 #[derive(Clone, PartialEq)]
@@ -694,8 +483,6 @@ impl SharedEditorModel {
 pub enum EditorIntent {
     Field(EditorField, String),
     Scope(EditScope),
-    Timing(ScheduleTiming),
-    Ephemeral(bool),
     FilePath(usize, String),
     FileContent(usize, String),
     AddFile,

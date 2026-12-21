@@ -104,9 +104,8 @@ impl Lifecycle {
         }
     }
 
-    /// A settled, clean target no longer needs an unapplied-changes dialog.
-    /// This only consumes the guard; the controller must drop the deferred
-    /// destination rather than navigating after an asynchronous save/revert.
+    /// Consumes a settled, clean guard; the caller drops the deferred
+    /// destination instead of navigating.
     pub fn reconcile_guard(&mut self, target_has_error: bool) -> bool {
         let Some(target) = self.guard.as_ref() else {
             return false;
@@ -176,7 +175,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn selected_agent_refreshes_for_skill_integration_and_configuration_changes() {
+    fn agent_refresh_follows_unseen_revisions_once_writes_and_reads_settle() {
         for revision in [(0, 0, 1), (0, 1, 0), (1, 0, 0)] {
             assert!(needs_agent_refresh(revision, None, false, false));
             assert!(!needs_agent_refresh(
@@ -187,12 +186,7 @@ mod tests {
             ));
         }
         assert!(!needs_agent_refresh((0, 0, 0), None, false, false));
-    }
-
-    #[test]
-    fn deferred_refresh_replays_after_write_and_initial_read_settle() {
-        let previous = (0, 0, 1);
-        let latest = (0, 0, 3);
+        let (previous, latest) = ((0, 0, 1), (0, 0, 3));
         assert!(!needs_agent_refresh(latest, Some(&previous), true, false));
         assert!(!needs_agent_refresh(latest, Some(&previous), false, true));
         assert!(needs_agent_refresh(latest, Some(&previous), false, false));
@@ -202,51 +196,19 @@ mod tests {
         Target::Agent(id.into())
     }
 
-    // Pure paused-task simulation. The production boundary calls this exact
-    // predicate after waking; real App transport/browser proof is separate.
-    fn dispatch_mock_post(
-        life: &Lifecycle,
-        ticket: &Ticket,
-        live: bool,
-        capable: bool,
-        posts: &mut usize,
-    ) {
-        if life.can_dispatch_write(ticket, live, capable) {
-            *posts += 1;
-        }
-    }
-
     #[test]
-    fn paused_before_first_dispatch_session_change_sends_zero_posts() {
+    fn queued_write_dispatches_only_while_live_capable_and_current() {
         let mut life = Lifecycle::default();
         let queued = life.begin_write(agent("a")).unwrap();
-        life.change_session();
-        let mut posts = 0;
-        dispatch_mock_post(&life, &queued, true, true, &mut posts);
-        assert_eq!(posts, 0);
-    }
-
-    #[test]
-    fn paused_before_first_dispatch_unmount_or_revoked_capability_sends_zero_posts() {
-        let mut life = Lifecycle::default();
-        let queued = life.begin_write(agent("a")).unwrap();
-        let mut posts = 0;
-        dispatch_mock_post(&life, &queued, false, true, &mut posts);
-        dispatch_mock_post(&life, &queued, true, false, &mut posts);
-        assert_eq!(posts, 0);
+        assert!(life.can_dispatch_write(&queued, true, true));
+        assert!(!life.can_dispatch_write(&queued, false, true));
+        assert!(!life.can_dispatch_write(&queued, true, false));
         assert!(life.finish_write(&queued, false));
         assert!(!life.any_pending());
-    }
-
-    #[test]
-    fn paused_between_preflight_and_mutation_rechecks_dispatch_ticket() {
-        let mut life = Lifecycle::default();
         let queued = life.begin_write(Target::Settings).unwrap();
         assert!(life.can_dispatch_write(&queued, true, true));
         life.change_session();
-        let mut posts = 0;
-        dispatch_mock_post(&life, &queued, true, true, &mut posts);
-        assert_eq!(posts, 0);
+        assert!(!life.can_dispatch_write(&queued, true, true));
     }
 
     #[test]
@@ -356,8 +318,7 @@ mod tests {
         life.set_dirty(target.clone(), true);
         let write = life.begin_write(target.clone()).unwrap();
         assert!(!life.request_close(target.clone()));
-        let mock_transport: Result<(), &str> = Err("offline");
-        life.finish_write(&write, mock_transport.is_ok());
+        life.finish_write(&write, false);
         assert_eq!(life.guard, Some(target.clone()));
         assert!(!life.request_close(target));
         life.cancel_close();

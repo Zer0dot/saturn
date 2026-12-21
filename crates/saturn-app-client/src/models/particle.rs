@@ -33,10 +33,8 @@ pub struct BurstSpawn {
     pub dust: Vec<DustSpec>,
 }
 
-/// Producer-side high watermark: drain message-particle queue when this is
-/// exceeded by an SSE flurry.
+/// Message-particle queue watermarks: past HIGH, drain down to LOW.
 pub const PARTICLE_CAP_HIGH: usize = 200;
-/// Producer-side low watermark: drain down to this many.
 pub const PARTICLE_CAP_LOW: usize = 100;
 
 /// CSS animation duration for message particles.
@@ -96,25 +94,20 @@ impl ParticleState {
                 .is_some_and(|b| now_ms - b.spawn_at >= BURST_LIFETIME_MS)
     }
 
-    /// Drain expired entries; spawn order is monotonic so everything before
-    /// the first non-expired entry drains.
+    /// Spawn order is monotonic, so everything before the first live entry drains.
     pub fn sweep_expired(&mut self, now_ms: f64) {
-        let cutoff_p = self
+        let live = self
             .particles
             .iter()
             .position(|p| now_ms - p.spawn_at < MSG_LIFETIME_MS)
             .unwrap_or(self.particles.len());
-        if cutoff_p > 0 {
-            self.particles.drain(0..cutoff_p);
-        }
-        let cutoff_b = self
+        self.particles.drain(..live);
+        let live = self
             .bursts
             .iter()
             .position(|b| now_ms - b.spawn_at < BURST_LIFETIME_MS)
             .unwrap_or(self.bursts.len());
-        if cutoff_b > 0 {
-            self.bursts.drain(0..cutoff_b);
-        }
+        self.bursts.drain(..live);
     }
 }
 

@@ -38,7 +38,3 @@ fn kind(value: &str) -> Option<EditorKind> {
         _ => return None,
     })
 }
-
-pub(super) fn editor_target(request: &EditorRequest) -> super::lifecycle::Target {
-    super::data::editor_target(request)
-}

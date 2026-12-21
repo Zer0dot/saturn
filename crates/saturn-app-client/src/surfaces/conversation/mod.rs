@@ -25,9 +25,6 @@ pub use views::{
     RequestView,
 };
 
-#[cfg(feature = "ui-gallery")]
-pub mod preview;
-
 #[cfg(test)]
 mod tests;
 

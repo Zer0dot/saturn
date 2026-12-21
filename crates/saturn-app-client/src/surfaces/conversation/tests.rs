@@ -290,14 +290,14 @@ fn only_sender_gets_processed_edit_and_never_processed_remove() {
 }
 
 #[test]
-fn claimed_queue_and_other_sender_have_no_queue_actions() {
+fn pending_queue_and_other_sender_have_no_queue_actions() {
     let html = render(|| {
         let mut display = conversation();
         display.queue = vec![
             QueuedMessage {
                 can_delete: false,
                 message: message("viewer"),
-                state: QueueState::Claimed,
+                state: QueueState::Pending,
                 can_send_now: true,
             },
             QueuedMessage {
@@ -315,7 +315,7 @@ fn claimed_queue_and_other_sender_have_no_queue_actions() {
     for action in [">Edit<", ">Remove<", ">Send now<"] {
         assert!(!html.contains(action), "{action}");
     }
-    assert!(html.contains("Processing"));
+    assert!(html.contains("role=\"status\">Pending</p>"));
 }
 
 #[test]
@@ -882,11 +882,9 @@ fn request_outcome_has_a_persistent_atomic_polite_status_region() {
 }
 
 #[test]
-fn ask_context_and_arrival_are_supplied_not_inferred_from_answer_presence() {
+fn ask_presentation_and_arrival_are_supplied_not_inferred_from_answer_presence() {
     let html = render(|| {
         let presentations = [
-            AskPresentation::ContextQuestion,
-            AskPresentation::ContextAnswer,
             AskPresentation::SeparateQuestion {
                 answer_follows: false,
             },
@@ -917,13 +915,12 @@ fn ask_context_and_arrival_are_supplied_not_inferred_from_answer_presence() {
             .collect();
         rsx! { ActivityView { block: ActivityBlock { id: "trace".into(), events } } }
     });
-    assert_eq!(html.matches("class=\"cv-ask-owned").count(), 2);
     assert_eq!(html.matches("class=\"cv-ask-body\"").count(), 3);
     assert_eq!(html.matches("class=\"cv-ask-slot\"").count(), 2);
     assert!(html.contains("Its later answer appears at the point it arrived."));
     assert!(!html.contains("Awaiting answer"));
     assert!(html.contains("Separate answer"));
-    for index in 0..5 {
+    for index in 0..3 {
         assert!(html.contains(&format!("Arrival {index}")));
     }
 }

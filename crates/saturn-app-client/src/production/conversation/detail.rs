@@ -1,7 +1,7 @@
 //! Bounded display text, not a guarantee that arbitrary shell/file output is secret-free.
 use regex::Regex;
 use serde_json::{Map, Value};
-use std::sync::LazyLock;
+use std::{borrow::Cow, sync::LazyLock};
 
 const LIMIT: usize = 32_768;
 const REDACTED: &str = "[REDACTED]";
@@ -60,7 +60,7 @@ fn scrub_text(text: &str) -> String {
     let value = BEARER.replace_all(&value, "${1} [REDACTED]");
     URL_AUTH.replace_all(&value, "${1}[REDACTED]@").into_owned()
 }
-// Share credential/private-payload detection with the bounded detail traversal.
+// Also the withheld detector for task labels; keep a single traversal.
 fn scrub(value: &Value, depth: usize, private_body: bool, withheld: &mut bool) -> Value {
     if depth > 12 {
         *withheld = true;
@@ -134,16 +134,24 @@ fn bounded(text: &str) -> String {
     value
 }
 
-pub(super) fn display(value: &Value) -> String {
-    let parsed = value
+/// Payloads may arrive as stringified JSON.
+fn decoded(value: &Value) -> Cow<'_, Value> {
+    match value
         .as_str()
-        .and_then(|text| serde_json::from_str::<Value>(text).ok());
-    let value = parsed.as_ref().unwrap_or(value);
-    if protected(value) {
+        .and_then(|text| serde_json::from_str(text).ok())
+    {
+        Some(parsed) => Cow::Owned(parsed),
+        None => Cow::Borrowed(value),
+    }
+}
+
+pub(super) fn display(value: &Value) -> String {
+    let value = decoded(value);
+    if protected(&value) {
         return "Protected credential request payload withheld.".into();
     }
     let mut withheld = false;
-    let value = scrub(value, 0, false, &mut withheld);
+    let value = scrub(&value, 0, false, &mut withheld);
     let text = match value {
         Value::String(text) => text,
         value => serde_json::to_string_pretty(&value).unwrap_or_default(),
@@ -155,13 +163,9 @@ pub(super) fn display(value: &Value) -> String {
 /// Protected/private calls deliberately retain the generic tool-name fallback.
 pub(super) fn task_description(value: &Value, payload: &Value) -> Option<String> {
     use unicode_segmentation::UnicodeSegmentation;
-    let parsed = payload
-        .as_str()
-        .and_then(|text| serde_json::from_str::<Value>(text).ok());
-    let payload = parsed.as_ref().unwrap_or(payload);
     let text = value.as_str()?;
     let mut withheld = false;
-    let _ = scrub(payload, 0, false, &mut withheld);
+    let _ = scrub(&decoded(payload), 0, false, &mut withheld);
     if withheld {
         return None;
     }
@@ -172,10 +176,7 @@ pub(super) fn task_description(value: &Value, payload: &Value) -> Option<String>
 }
 
 pub(super) fn failed(value: &Value) -> bool {
-    let parsed = value
-        .as_str()
-        .and_then(|text| serde_json::from_str::<Value>(text).ok());
-    let value = parsed.as_ref().unwrap_or(value);
+    let value = decoded(value);
     value.get("error").is_some_and(|error| !error.is_null())
         || value.get("is_error").and_then(Value::as_bool) == Some(true)
 }
@@ -184,6 +185,7 @@ pub(super) fn failed(value: &Value) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+    use unicode_segmentation::UnicodeSegmentation;
     #[test]
     fn ordinary_commands_files_dynamic_results_and_errors_remain_inspectable() {
         let value = json!({"command":"cargo test", "result":{"stdout":"25 tests passed", "stderr":"warning", "exit_code":0}, "file":"src/main.rs"});
@@ -265,13 +267,6 @@ mod tests {
         assert!(text.len() < LIMIT * 4);
         assert!(text.contains("omitted"));
     }
-}
-
-#[cfg(test)]
-mod task_tests {
-    use super::*;
-    use serde_json::json;
-    use unicode_segmentation::UnicodeSegmentation;
 
     #[test]
     fn task_labels_normalize_whitespace_and_bound_complete_graphemes() {

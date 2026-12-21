@@ -1,6 +1,4 @@
-//! Top-center pill with the basic pan/zoom/fit gestures. Dismissed
-//! automatically after the user first pans, zooms, or fits — and remembered
-//! across sessions via localStorage so returning users aren't re-greeted.
+//! Top-center gesture hint, dismissed for good once the camera first moves.
 
 use dioxus::prelude::*;
 
@@ -13,20 +11,16 @@ const STORAGE_KEY: &str = "saturn_hint_dismissed";
 pub fn HintPill() -> Element {
     let camera_state = use_context::<Signal<CameraState>>();
 
-    // `dismissed`: prior choice (localStorage) + this-session interaction;
-    // setting it writes through to storage so the dismissal stays sticky.
     let mut dismissed = use_signal(|| storage::get_json::<bool>(STORAGE_KEY).unwrap_or(false));
 
-    // Seed from `peek()` (not `.read()`) so capturing the initial camera
-    // doesn't itself register reactivity; a later camera mutation (seen via
-    // the effect's own `.read()`) means the user engaged the canvas — dismiss.
     let initial_camera = use_hook(|| camera_state.peek().camera.clone());
 
+    // Checks `dismissed` first so the effect drops its camera subscription.
     use_effect(move || {
-        let cam = camera_state.read().camera.clone();
         if dismissed() {
             return;
         }
+        let cam = camera_state.read().camera.clone();
         if (cam.x - initial_camera.x).abs() > 0.5
             || (cam.y - initial_camera.y).abs() > 0.5
             || (cam.zoom - initial_camera.zoom).abs() > 0.001
@@ -42,11 +36,6 @@ pub fn HintPill() -> Element {
 
     rsx! {
         div {
-            // max-width keeps translateX(-50%) off narrow viewports;
-            // nowrap ellipsizes instead of wrapping.
-            //
-            // role=status + aria-live=polite: audible pre-dismiss without
-            // interrupting in-progress speech (polite, not assertive).
             class: "absolute pointer-events-none flex items-center gap-2 px-3 py-1.5 overflow-hidden",
             role: "status",
             aria_live: "polite",

@@ -1,9 +1,5 @@
-//! Floating + button that initiates agent placement: sets
-//! `UiState.creating_node = Some("agent")`, putting the canvas into
-//! ghost-preview mode (next mousedown on the SVG places the agent). Anchored
-//! top-left, slides in lockstep with the NodesPanel via `left` — not
-//! `transform`, which renders a bright 1px edge fringe on this
-//! backdrop-blurred button.
+//! Create button: arms agent placement for the next canvas click and slides
+//! with the NodesPanel via `left`.
 
 use dioxus::prelude::*;
 
@@ -14,7 +10,6 @@ use crate::models::{
 };
 
 const BTN_SIZE_PX: i32 = 32;
-// Gap between panel and button; matches the inset to keep them in lockstep.
 const GAP_PX: i32 = 16;
 
 #[component]
@@ -29,11 +24,8 @@ pub fn CreateButton() -> Element {
     let placing = ui_r.creating_node.is_some();
     drop(ui_r);
 
-    // Open: right of the panel; closed: at the inset. Shares the panel's
-    // `slide_left_px` so both travel the same distance as one unit.
     let left_px = slide_left_px(PANEL_INSET_PX + PANEL_WIDTH_PX + GAP_PX, panel_open);
 
-    // Gold highlight signals placement mode armed; idle is a muted ghost button.
     let (border_color, text_color) = if placing {
         ("var(--border-hot)", "var(--gold)")
     } else {
@@ -53,7 +45,7 @@ pub fn CreateButton() -> Element {
 
     rsx! {
         button {
-            // Anchor target for the onboarding tutorial's "this + is yours" step.
+            // Tutorial anchor.
             id: "tutorial-create-button",
             r#type: "button",
             class: "absolute pointer-events-auto cursor-pointer flex items-center justify-center gap-1.5 px-2.5 saturn-row-hover",
@@ -74,8 +66,7 @@ pub fn CreateButton() -> Element {
                 match resolve_create_agent(has_keys, modal_already_open, placing) {
                     CreateAgentOutcome::OpenByokGate { toast } => {
                         let mut ui_w = ui.write();
-                        // Cancel armed placement — until BYOK, a lingering
-                        // `creating_node = Some` keeps ghost-preview mode behind the modal.
+                        // No ghost-preview placement behind the BYOK modal.
                         ui_w.creating_node = None;
                         ui_w.settings_modal_open = true;
                         drop(ui_w);
@@ -94,14 +85,11 @@ pub fn CreateButton() -> Element {
                     }
                 }
             },
-            // Inline plus glyph — keeps a single tight visual unit, no SVG icon weight.
             span {
                 class: "text-[18px] leading-none",
                 style: "font-weight: 300;",
                 "+"
             }
-            // Mono-caps label reads as an action, not a bare icon; inherits the
-            // button's color (cream idle, gold armed) — no per-state text swap.
             span {
                 class: "font-mono text-[12px] font-bold leading-none",
                 style: "letter-spacing: 0.18em;",

@@ -212,13 +212,26 @@ mod mac {
 mod tests {
     use super::*;
 
+    /// Assert one issue per `(what, fix)` pair, each field holding its substring.
+    fn assert_issues(issues: &[Issue], want: &[(&str, &str)]) {
+        let whats: Vec<&str> = issues.iter().map(|i| i.what.as_str()).collect();
+        assert_eq!(whats.len(), want.len(), "{whats:?}");
+        for (i, (what, fix)) in issues.iter().zip(want) {
+            assert!(i.what.contains(what), "{:?} lacks {what:?}", i.what);
+            assert!(i.fix.contains(fix), "{:?} lacks {fix:?}", i.fix);
+        }
+    }
+
     #[cfg(target_os = "linux")]
     mod linux {
         use super::super::*;
+        use super::assert_issues;
         use std::fs;
 
-        /// Unique scratch dir per test, no external crate. getrandom gives the
-        /// suffix so parallel tests never collide.
+        const CLONE: &str = "sys/kernel/unprivileged_userns_clone";
+        const MAX: &str = "sys/user/max_user_namespaces";
+        const APPARMOR: &str = "sys/kernel/apparmor_restrict_unprivileged_userns";
+
         fn scratch() -> std::path::PathBuf {
             let mut s = [0u8; 8];
             getrandom::fill(&mut s).unwrap();
@@ -247,20 +260,32 @@ mod tests {
         }
 
         #[test]
-        fn healthy_host_yields_no_issues() {
-            let proc_root = fake_proc(&[
-                ("sys/kernel/unprivileged_userns_clone", "1\n"),
-                ("sys/user/max_user_namespaces", "63963\n"),
-            ]);
-            assert!(check_at(&proc_root, &fake_kvm()).is_empty());
-        }
-
-        #[test]
-        fn missing_kvm_names_the_module_fix() {
-            let issues = check_at(&fake_proc(&[]), Path::new("/nonexistent/kvm"));
-            assert_eq!(issues.len(), 1);
-            assert!(issues[0].what.contains("KVM is unavailable"));
-            assert!(issues[0].fix.contains("modprobe"));
+        fn each_failed_probe_yields_its_own_fix() {
+            let kvm = fake_kvm();
+            let missing = Path::new("/nonexistent/kvm");
+            // (sysctl files under /proc, KVM node, expected fixes)
+            type Case<'a> = (&'a [(&'a str, &'a str)], &'a Path, &'a [(&'a str, &'a str)]);
+            let cases: &[Case] = &[
+                (&[(CLONE, "1\n"), (MAX, "63963\n")], &kvm, &[]),
+                // Non-Debian kernels lack the clone sysctl: not a failure.
+                (&[], &kvm, &[]),
+                (&[(APPARMOR, "0\n")], &kvm, &[]),
+                (&[], missing, &[("KVM is unavailable", "modprobe")]),
+                (
+                    &[(CLONE, "0\n")],
+                    &kvm,
+                    &[("", "unprivileged_userns_clone=1")],
+                ),
+                (&[(MAX, "0\n")], &kvm, &[("", "max_user_namespaces=15000")]),
+                (
+                    &[(APPARMOR, "1\n")],
+                    &kvm,
+                    &[("", "apparmor_restrict_unprivileged_userns=0")],
+                ),
+            ];
+            for (entries, kvm, want) in cases {
+                assert_issues(&check_at(&fake_proc(entries), kvm), want);
+            }
         }
 
         #[test]
@@ -272,60 +297,22 @@ mod tests {
             }
             let kvm = fake_kvm();
             fs::set_permissions(&kvm, fs::Permissions::from_mode(0o000)).unwrap();
-            let issues = check_at(&fake_proc(&[]), &kvm);
-            assert_eq!(issues.len(), 1);
-            assert!(issues[0].fix.contains("usermod -aG kvm"));
-        }
-
-        #[test]
-        fn userns_clone_zero_flagged_absent_skipped() {
-            let disabled = fake_proc(&[("sys/kernel/unprivileged_userns_clone", "0\n")]);
-            let issues = check_at(&disabled, &fake_kvm());
-            assert_eq!(issues.len(), 1);
-            assert!(issues[0].fix.contains("unprivileged_userns_clone=1"));
-
-            // Non-Debian kernels don't have the file at all — not a failure.
-            assert!(check_at(&fake_proc(&[]), &fake_kvm()).is_empty());
-        }
-
-        #[test]
-        fn max_user_namespaces_zero_flagged_whitespace_tolerated() {
-            let capped = fake_proc(&[("sys/user/max_user_namespaces", "0\n")]);
-            let issues = check_at(&capped, &fake_kvm());
-            assert_eq!(issues.len(), 1);
-            assert!(issues[0].fix.contains("max_user_namespaces=15000"));
-        }
-
-        #[test]
-        fn apparmor_restriction_flagged_only_when_one() {
-            let restricted =
-                fake_proc(&[("sys/kernel/apparmor_restrict_unprivileged_userns", "1\n")]);
-            let issues = check_at(&restricted, &fake_kvm());
-            assert_eq!(issues.len(), 1);
-            assert!(issues[0]
-                .fix
-                .contains("apparmor_restrict_unprivileged_userns=0"));
-
-            let relaxed = fake_proc(&[("sys/kernel/apparmor_restrict_unprivileged_userns", "0\n")]);
-            assert!(check_at(&relaxed, &fake_kvm()).is_empty());
+            assert_issues(&check_at(&fake_proc(&[]), &kvm), &[("", "usermod -aG kvm")]);
         }
 
         #[test]
         fn reports_every_issue_at_once() {
-            // A fully broken host must list all problems in one shot, not fail
-            // piecemeal across repeated runs.
-            let proc_root = fake_proc(&[
-                ("sys/kernel/unprivileged_userns_clone", "0"),
-                ("sys/user/max_user_namespaces", "0"),
-                ("sys/kernel/apparmor_restrict_unprivileged_userns", "1"),
-            ]);
-            let issues = check_at(&proc_root, Path::new("/nonexistent/kvm"));
-            assert_eq!(issues.len(), 4);
             // Stable order: KVM first (hardest requirement), then the userns trio.
-            assert!(issues[0].what.contains("KVM"));
-            assert!(issues[1].what.contains("unprivileged_userns_clone"));
-            assert!(issues[2].what.contains("max_user_namespaces"));
-            assert!(issues[3].what.contains("AppArmor"));
+            let proc_root = fake_proc(&[(CLONE, "0"), (MAX, "0"), (APPARMOR, "1")]);
+            assert_issues(
+                &check_at(&proc_root, Path::new("/nonexistent/kvm")),
+                &[
+                    ("KVM is unavailable", "enable VT-x/AMD-V"),
+                    ("unprivileged_userns_clone", ""),
+                    ("max_user_namespaces", ""),
+                    ("AppArmor", ""),
+                ],
+            );
         }
     }
 
@@ -335,44 +322,52 @@ mod tests {
         </dict></plist>";
 
     #[test]
-    fn healthy_mac_yields_no_issues() {
-        let issues = check_mac_at("aarch64", Some("1"), Some(SIGNED_WITH_ENTITLEMENT));
-        assert!(issues.is_empty());
-    }
-
-    #[test]
-    fn intel_arch_is_flagged() {
-        let issues = check_mac_at("x86_64", Some("1"), Some(SIGNED_WITH_ENTITLEMENT));
-        assert_eq!(issues.len(), 1);
-        assert!(issues[0].what.contains("x86_64"));
-        assert!(issues[0].fix.contains("Apple Silicon"));
-    }
-
-    #[test]
-    fn missing_hv_support_is_flagged_probe_failure_skipped() {
-        let issues = check_mac_at("aarch64", Some("0"), Some(SIGNED_WITH_ENTITLEMENT));
-        assert_eq!(issues.len(), 1);
-        assert!(issues[0].what.contains("kern.hv_support"));
-
-        // A failed sysctl probe must not fabricate an issue.
-        assert!(check_mac_at("aarch64", None, Some(SIGNED_WITH_ENTITLEMENT)).is_empty());
-    }
-
-    #[test]
-    fn missing_entitlement_and_unsigned_binary_are_flagged() {
+    fn mac_checks_flag_each_missing_requirement_and_skip_failed_probes() {
+        let signed = Some(SIGNED_WITH_ENTITLEMENT);
         // Signed, but without the hypervisor entitlement.
-        let unentitled = "<plist version=\"1.0\"><dict>\
-            <key>com.apple.security.network.client</key><true/></dict></plist>";
-        let issues = check_mac_at("aarch64", Some("1"), Some(unentitled));
-        assert_eq!(issues.len(), 1);
-        assert!(issues[0].what.contains("com.apple.security.hypervisor"));
-
+        let unentitled = Some(
+            "<plist version=\"1.0\"><dict>\
+            <key>com.apple.security.network.client</key><true/></dict></plist>",
+        );
         // Unsigned: codesign dumps only a diagnostic, no plist.
-        let unsigned = "/opt/saturn/bin/saturn-selfhost: code object is not signed at all";
-        assert_eq!(check_mac_at("aarch64", Some("1"), Some(unsigned)).len(), 1);
-
-        // codesign itself unavailable: skipped, not failed.
-        assert!(check_mac_at("aarch64", Some("1"), None).is_empty());
+        let unsigned = Some("/opt/saturn/bin/saturn-selfhost: code object is not signed at all");
+        let entitlement = "com.apple.security.hypervisor entitlement";
+        // (arch, kern.hv_support, entitlements dump, expected issues)
+        type Case<'a> = (
+            &'a str,
+            Option<&'a str>,
+            Option<&'a str>,
+            &'a [(&'a str, &'a str)],
+        );
+        let cases: &[Case] = &[
+            ("aarch64", Some("1"), signed, &[]),
+            // A `None` probe means the tool was unavailable: skipped, not failed.
+            ("aarch64", None, signed, &[]),
+            ("aarch64", Some("1"), None, &[]),
+            (
+                "x86_64",
+                Some("1"),
+                signed,
+                &[("x86_64", "Saturn self-host on macOS requires Apple Silicon")],
+            ),
+            ("aarch64", Some("0"), signed, &[("kern.hv_support", "")]),
+            ("aarch64", Some("1"), unentitled, &[(entitlement, "")]),
+            ("aarch64", Some("1"), unsigned, &[(entitlement, "")]),
+            // Stable order: architecture, then the hypervisor, then the entitlement.
+            (
+                "x86_64",
+                Some("0"),
+                Some("not signed at all"),
+                &[
+                    ("x86_64", ""),
+                    ("Hypervisor.framework", ""),
+                    (entitlement, ""),
+                ],
+            ),
+        ];
+        for (arch, hv, ents, want) in cases {
+            assert_issues(&check_mac_at(arch, *hv, *ents), want);
+        }
     }
 
     #[test]
@@ -390,30 +385,14 @@ mod tests {
     }
 
     #[test]
-    fn broken_mac_reports_every_issue_at_once() {
-        let issues = check_mac_at("x86_64", Some("0"), Some("not signed at all"));
-        assert_eq!(issues.len(), 3);
-        // Stable order: architecture first (hardest requirement), then the
-        // hypervisor, then the entitlement.
-        assert!(issues[0].what.contains("x86_64"));
-        assert!(issues[1].what.contains("Hypervisor.framework"));
-        assert!(issues[2].what.contains("entitlement"));
-    }
-
-    #[test]
     fn report_lists_all_issues_with_fixes() {
-        let err = report(vec![
-            Issue {
-                what: "a".into(),
-                fix: "fix-a".into(),
-            },
-            Issue {
-                what: "b".into(),
-                fix: "fix-b".into(),
-            },
-        ])
-        .unwrap_err()
-        .to_string();
+        let issue = |what: &str, fix: &str| Issue {
+            what: what.into(),
+            fix: fix.into(),
+        };
+        let err = report(vec![issue("a", "fix-a"), issue("b", "fix-b")])
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("can't boot the microVM yet"));
         assert!(err.contains("a — fix: fix-a"));
         assert!(err.contains("b — fix: fix-b"));

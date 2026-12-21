@@ -41,8 +41,6 @@ impl MessageType {
             "callback_failed" => Self::CallbackFailed,
             "workstream_invite" => Self::WorkstreamInvite,
             "system" => Self::System,
-            // Pre-urgency runtimes typed urgent messages 'priority'.
-            "priority" => Self::Standard,
             _ => Self::Standard,
         }
     }
@@ -74,10 +72,9 @@ pub struct InboxMessageSender {
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct InboxMessage {
     pub id: String,
-    /// REST API returns `sender: { kind, id }`. SSE path sets `from_agent` directly.
+    /// REST rows carry `sender`; the SSE path sets `from_agent` instead.
     #[serde(default)]
     pub sender: Option<InboxMessageSender>,
-    /// Set by SSE handler; None for REST-fetched messages (use `sender` instead).
     #[serde(default)]
     pub from_agent: Option<String>,
     pub msg_type: MessageType,
@@ -92,7 +89,6 @@ pub struct InboxMessage {
 }
 
 impl InboxMessage {
-    /// Resolve the sender ID from either `sender.id` (REST) or `from_agent` (SSE).
     pub fn sender_id(&self) -> Option<&str> {
         self.from_agent
             .as_deref()
@@ -155,7 +151,8 @@ pub struct HistoryEntry {
     #[serde(default)]
     pub integration_ids: Vec<String>,
     pub created_at: f64,
-    /// Monotonic per-agent insertion order (SQLite rowid, AUTOINCREMENT); authoritative ordering/dedup key. Not dense (gaps are normal); values are never reused, even after deletes or backup/restore. Compaction *replaces* history — old rows vanish and the surviving tail is re-issued under new, higher seqs — so refetch on the invalidation bump rather than diffing seqs across it. Absent on older Saturn (fall back to full-equality dedup).
+    /// Authoritative per-agent order and dedup key; sparse, never reused.
+    /// Compaction reissues the tail under new seqs, so refetch on invalidation.
     #[serde(default)]
     pub seq: Option<i64>,
     /// "user", "system", or an agent UUID; optional on older Saturn versions.
@@ -169,6 +166,21 @@ impl HistoryEntry {
             &self.integration_ids
         } else {
             &[]
+        }
+    }
+
+    #[cfg(test)]
+    pub fn test_row(seq: i64, role: &str, from: &str) -> Self {
+        Self {
+            origin: None,
+            msg_type: None,
+            message_id: None,
+            role: role.into(),
+            content: Value::from(seq),
+            integration_ids: Vec::new(),
+            created_at: 1.0,
+            seq: Some(seq),
+            from: Some(from.into()),
         }
     }
 }

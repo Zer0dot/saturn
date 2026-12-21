@@ -40,9 +40,7 @@ struct State {
     loading: bool,
     terminated: Vec<api::TerminatedAgent>,
     selected: BTreeSet<String>,
-    confirmation: Option<Plan>,
     pending: Option<u64>,
-    results: Vec<(String, Result<String, String>)>,
     error: Option<String>,
     avatar_identity: u64,
     avatar_pending: bool,
@@ -84,14 +82,12 @@ impl Controller {
                 .try_peek()
                 .is_ok_and(|state| state.pending == Some(ticket))
     }
+    fn session(self) -> Option<SectionSession> {
+        let session = self.state.peek().session.clone()?;
+        self.live(&session).then_some(session)
+    }
     fn load(mut self) {
-        let Some(session) = self
-            .state
-            .peek()
-            .session
-            .clone()
-            .filter(|session| self.live(session))
-        else {
+        let Some(session) = self.session() else {
             return;
         };
         if self.state.peek().loading {
@@ -116,12 +112,7 @@ impl Controller {
             match result {
                 Ok(mut rows) => {
                     rows.retain(|row| row.ephemeral_parent_id.is_none());
-                    rows.sort_by(|a, b| {
-                        a.title
-                            .to_lowercase()
-                            .cmp(&b.title.to_lowercase())
-                            .then(a.id.cmp(&b.id))
-                    });
+                    rows.sort_by_cached_key(|row| (row.title.to_lowercase(), row.id.clone()));
                     state.terminated = rows;
                     state.error = None;
                 }
@@ -131,74 +122,55 @@ impl Controller {
             }
         });
     }
-    fn request(mut self, intent: ManagementIntent) {
-        let Some(session) = self
-            .state
-            .peek()
-            .session
-            .clone()
-            .filter(|session| self.live(session))
-        else {
+    // Destructive UI entry points confirm on their own buttons before this.
+    fn request(self, intent: ManagementIntent) {
+        let Some(session) = self.session() else {
             return;
         };
         match intent {
-            ManagementIntent::Open => {
-                self.load();
-            }
+            ManagementIntent::Open => self.load(),
             ManagementIntent::EditAvatar(id) => self.edit_avatar(session, id),
-            other => {
-                if self.state.peek().pending.is_some() || self.state.peek().confirmation.is_some() {
-                    return;
+            operation => {
+                if let Some(plan) = self.plan(operation) {
+                    self.execute(session, plan);
                 }
-                let (action, mut targets) = match other {
-                    ManagementIntent::Terminate(ids) => (Action::Terminate, ids),
-                    ManagementIntent::Restore(ids) => (Action::Restore, ids),
-                    ManagementIntent::RetryFailed => (
-                        Action::RetryFailed,
-                        self.graph
-                            .peek()
-                            .nodes
-                            .values()
-                            .filter(|node| {
-                                !node.is_ephemeral()
-                                    && node.status == crate::models::AgentStatus::Errored
-                            })
-                            .map(|node| node.id.clone())
-                            .collect(),
-                    ),
-                    ManagementIntent::StopAll => (Action::StopAll, vec![]),
-                    ManagementIntent::ClearPending => (Action::ClearPending, vec![]),
-                    _ => return,
-                };
-                targets.sort();
-                targets.dedup();
-                targets.retain(|id| self.capable(action, id));
-                if matches!(
-                    action,
-                    Action::Terminate | Action::Restore | Action::RetryFailed
-                ) && targets.is_empty()
-                {
-                    return;
-                }
-                self.state.write().confirmation = Some(Plan {
-                    action,
-                    targets,
-                    selected: self.ui.peek().selected_node.clone(),
-                });
             }
         }
     }
-    // Every destructive UI entry point confirms on its original button. Retry
-    // remains a direct action. Keep preparation separate for admission tests.
-    fn request_confirmed(self, intent: ManagementIntent) {
-        let operation = !matches!(
-            intent,
-            ManagementIntent::Open | ManagementIntent::EditAvatar(_)
-        );
-        self.request(intent);
-        if operation {
-            self.execute();
+    fn plan(self, intent: ManagementIntent) -> Option<Plan> {
+        if self.state.peek().pending.is_some() {
+            return None;
         }
+        let (action, mut targets) = match intent {
+            ManagementIntent::Terminate(ids) => (Action::Terminate, ids),
+            ManagementIntent::Restore(ids) => (Action::Restore, ids),
+            ManagementIntent::RetryFailed => {
+                let graph = self.graph.peek();
+                let failed = graph
+                    .nodes
+                    .keys()
+                    .filter(|id| self.capable(Action::RetryFailed, id));
+                (Action::RetryFailed, failed.cloned().collect())
+            }
+            ManagementIntent::StopAll => (Action::StopAll, vec![]),
+            ManagementIntent::ClearPending => (Action::ClearPending, vec![]),
+            ManagementIntent::Open | ManagementIntent::EditAvatar(_) => return None,
+        };
+        targets.sort();
+        targets.dedup();
+        targets.retain(|id| self.capable(action, id));
+        let per_agent = matches!(
+            action,
+            Action::Terminate | Action::Restore | Action::RetryFailed
+        );
+        if per_agent && targets.is_empty() {
+            return None;
+        }
+        Some(Plan {
+            action,
+            targets,
+            selected: self.ui.peek().selected_node.clone(),
+        })
     }
     fn capable(self, action: Action, id: &str) -> bool {
         if id.starts_with("local-") {
@@ -313,17 +285,13 @@ pub(super) fn use_management(
             controller.request(ManagementIntent::Open);
         }
     }));
-    let on_intent = use_callback(move |intent| controller.request_confirmed(intent));
+    let on_intent = use_callback(move |intent| controller.request(intent));
     let targets = vec![operation_target(&state.read())];
     let read_targets = use_callback(move |_| vec![operation_target(&state.peek())]);
     let on_guard = use_callback(move |command| {
         let SectionGuardCommand::Discard(id) = command;
         id == "management:operation"
-            && state
-                .peek()
-                .session
-                .as_ref()
-                .is_some_and(|session| controller.live(session))
+            && controller.session().is_some()
             && !operation_target(&state.peek()).pending
     });
     ManagementOutput {

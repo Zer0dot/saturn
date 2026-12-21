@@ -2,40 +2,58 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use dioxus::prelude::*;
-use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
 
 use super::question_answer::{
-    is_credential_purpose, submit_user_answer, BatchedQuestionForm, QuestionAnswerControls,
-    QuestionText, UserAnswer,
+    focus_element, is_credential_purpose, submit_user_answer, BatchedQuestionForm,
+    QuestionAnswerControls, QuestionText, UserAnswer,
 };
 use super::{tool_approval::ToolApprovalControls, QUESTIONS_PANEL_ANCHOR_ID};
-use crate::helpers::dom::{add_listener, ListenerHandle};
+use crate::helpers::dom::{add_listener, next_frame, ListenerHandle};
 use crate::models::{
     AskUserState, CurrentUserState, PendingSendsState, ToastState, UiState, TOOL_APPROVAL_PURPOSE,
 };
 
 const PANEL_ID: &str = "questions-panel";
 
+/// Focus the first card's answer control: a batch's live highlight first
+/// (reopening must not reset it to slot 0), else the reply box or first
+/// option. Scoped to one card so a later batch can't outrank it;
+/// `.answer-option` excludes header chrome (Dismiss).
+fn focus_first_answer() {
+    let Some(panel) = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.get_element_by_id(PANEL_ID))
+    else {
+        return;
+    };
+    let scope = panel
+        .query_selector("[data-question-card]")
+        .ok()
+        .flatten()
+        .unwrap_or(panel);
+    let target = [
+        "[data-batch-current=\"true\"]:not(:disabled)",
+        "textarea:not(:disabled), input:not(:disabled), .answer-option:not(:disabled)",
+    ]
+    .into_iter()
+    .find_map(|selector| scope.query_selector(selector).ok().flatten());
+    focus_element(target);
+}
+
 /// Dropdown panel below the toolbar badge with pending `ask_user` reply UI.
 ///
-/// Native `popover="auto"` (browser handles outside-click/Esc/top-layer);
-/// `ui.questions_panel_open` syncs both ways: effect writes show/hidePopover,
-/// `toggle` listener writes the Signal back.
+/// Native `popover="auto"` (browser handles outside-click/Esc/top-layer):
+/// `popovertarget` opens it, `ui.questions_panel_open` can only hide it, and
+/// the `toggle` listener writes the signal back.
 #[component]
 pub fn QuestionsPanel() -> Element {
     let mut ui = use_context::<Signal<UiState>>();
+    let listener = use_hook(|| Rc::new(RefCell::new(None::<ListenerHandle>)));
 
-    // Uses the popover's toggle event, not window mousedown (handles light-dismiss/Esc).
-    let listeners: Rc<RefCell<Vec<ListenerHandle>>> =
-        use_hook(|| Rc::new(RefCell::new(Vec::new())));
-    let listeners_for_drop = listeners.clone();
-
-    // Hide-only: Signal can force hidePopover() but never show (popovertarget owns open).
     // A show branch would race light-dismiss (mousedown may desync signal from popover).
     use_effect(move || {
-        let signal_open = ui.read().questions_panel_open;
-        if signal_open {
+        if ui.read().questions_panel_open {
             return;
         }
         let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
@@ -44,109 +62,55 @@ pub fn QuestionsPanel() -> Element {
         let Some(elem) = doc.get_element_by_id(PANEL_ID) else {
             return;
         };
-        let Ok(html) = elem.clone().dyn_into::<web_sys::HtmlElement>() else {
-            return;
-        };
         if !elem.matches(":popover-open").unwrap_or(false) {
             return;
         }
-        let _ = js_sys::Reflect::get(&html, &"hidePopover".into())
+        let _ = js_sys::Reflect::get(&elem, &"hidePopover".into())
             .and_then(|f| f.dyn_into::<js_sys::Function>())
-            .and_then(|f| f.call0(&html));
+            .and_then(|f| f.call0(&elem));
         // Restores focus to the anchor only on programmatic close; clicks already moved it.
-        if let Some(active) = doc.active_element() {
-            if matches!(active.closest(&format!("#{PANEL_ID}")), Ok(Some(_))) {
-                if let Some(anchor) = doc.get_element_by_id(QUESTIONS_PANEL_ANCHOR_ID) {
-                    if let Ok(anchor_html) = anchor.dyn_into::<web_sys::HtmlElement>() {
-                        let _ = anchor_html.focus();
-                    }
-                }
-            }
+        let focus_in_panel = doc
+            .active_element()
+            .is_some_and(|active| matches!(active.closest(&format!("#{PANEL_ID}")), Ok(Some(_))));
+        if focus_in_panel {
+            focus_element(doc.get_element_by_id(QUESTIONS_PANEL_ANCHOR_ID));
         }
     });
 
-    // Attach the toggle listener once, deferred to rAF so the popover element exists.
-    let listeners_for_init = listeners.clone();
-    use_hook(move || {
-        let Some(window) = web_sys::window() else {
-            return;
-        };
-        let cb = Closure::wrap(Box::new(move || {
-            let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
-                return;
-            };
-            let Some(elem) = doc.get_element_by_id(PANEL_ID) else {
-                return;
-            };
-            let target: web_sys::EventTarget = elem.into();
-            let handle = add_listener(&target, "toggle", move |evt| {
-                // ToggleEvent.newState is "open"/"closed"; syncs Signal outward too.
-                let new_state = js_sys::Reflect::get(&evt, &"newState".into())
-                    .ok()
-                    .and_then(|v| v.as_string())
-                    .unwrap_or_default();
-                if new_state == "open" {
-                    let mut u = ui.write();
-                    if !u.questions_panel_open {
-                        u.questions_panel_open = true;
+    // Deferred a frame so the popover element exists.
+    use_hook({
+        let listener = listener.clone();
+        move || {
+            next_frame(move || {
+                let Some(elem) = web_sys::window()
+                    .and_then(|w| w.document())
+                    .and_then(|d| d.get_element_by_id(PANEL_ID))
+                else {
+                    return;
+                };
+                let handle = add_listener(&elem.into(), "toggle", move |evt| {
+                    let new_state = js_sys::Reflect::get(&evt, &"newState".into())
+                        .ok()
+                        .and_then(|v| v.as_string())
+                        .unwrap_or_default();
+                    let open = new_state == "open";
+                    if !open && new_state != "closed" {
+                        return;
                     }
-                    drop(u);
-                    // Auto-focuses the first answer control (reply box, or first
-                    // option button when the free-text box is collapsed behind
-                    // "Other"); rAF-deferred until the popover paints.
-                    if let Some(window) = web_sys::window() {
-                        let cb = Closure::wrap(Box::new(move || {
-                            let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
-                                return;
-                            };
-                            let Some(panel) = doc.get_element_by_id(PANEL_ID) else {
-                                return;
-                            };
-                            // Scoped to the first card so a later batch can't
-                            // outrank it; `.answer-option` excludes header
-                            // chrome (Dismiss). Within the card a batch's live
-                            // highlight wins ("true" is the rendered bool), else
-                            // reopening would refocus slot 0 and reset it.
-                            let scope = panel
-                                .query_selector("[data-question-card]")
-                                .ok()
-                                .flatten()
-                                .unwrap_or(panel);
-                            let target = scope
-                                .query_selector("[data-batch-current=\"true\"]:not(:disabled)")
-                                .ok()
-                                .flatten()
-                                .or_else(|| {
-                                    scope
-                                        .query_selector("textarea:not(:disabled), input:not(:disabled), .answer-option:not(:disabled)")
-                                        .ok()
-                                        .flatten()
-                                });
-                            let Some(textarea) = target else {
-                                return;
-                            };
-                            let Ok(ta_html) = textarea.dyn_into::<web_sys::HtmlElement>() else {
-                                return;
-                            };
-                            let _ = ta_html.focus();
-                        }) as Box<dyn FnMut()>);
-                        let _ = window.request_animation_frame(cb.as_ref().unchecked_ref());
-                        cb.forget();
+                    if ui.peek().questions_panel_open != open {
+                        ui.write().questions_panel_open = open;
                     }
-                } else if new_state == "closed" {
-                    let mut u = ui.write();
-                    if u.questions_panel_open {
-                        u.questions_panel_open = false;
+                    if open {
+                        // After the popover paints, focus the first answer control.
+                        next_frame(focus_first_answer);
                     }
-                }
+                });
+                *listener.borrow_mut() = Some(handle);
             });
-            listeners_for_init.borrow_mut().push(handle);
-        }) as Box<dyn FnMut()>);
-        let _ = window.request_animation_frame(cb.as_ref().unchecked_ref());
-        cb.forget();
+        }
     });
     use_drop(move || {
-        listeners_for_drop.borrow_mut().clear();
+        listener.borrow_mut().take();
     });
 
     // Same agent_panel_font_scale knob as AgentPanel; applied to an inner wrapper so
@@ -341,65 +305,13 @@ fn QuestionCard(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{PendingSendsState, ToastState, User};
+    use crate::models::{PendingQuestion, User};
 
-    #[component]
-    fn QuestionCardRoot() -> Element {
-        use_context_provider(|| Signal::new(AskUserState::default()));
-        use_context_provider(|| Signal::new(PendingSendsState::default()));
-        use_context_provider(|| Signal::new(ToastState::default()));
-        use_context_provider(|| Signal::new(UiState::default()));
-        use_context_provider(|| {
-            Signal::new(CurrentUserState {
-                user: Some(User {
-                    id: "alice".into(),
-                    display_name: "Alice".into(),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            })
-        });
-        rsx! {
-            QuestionCard {
-                agent_id: "agent-1".to_string(),
-                agent_title: "Atlas".to_string(),
-                callback_id: "callback-1".to_string(),
-                question: "Which color?".to_string(),
-                options: vec!["Gold".to_string(), "Blue".to_string()],
-                sub_questions: vec![],
-                purpose: None,
-            }
-        }
-    }
-
-    #[component]
-    fn QuestionsPanelForAlice() -> Element {
+    /// The contexts `App` provides, signed in as `user`.
+    fn provide(user: &str, pending: Vec<PendingQuestion>) {
         use_context_provider(|| {
             let mut state = AskUserState::default();
-            state.pending = vec![
-                crate::models::PendingQuestion {
-                    agent_id: "agent-alice".into(),
-                    agent_title: "Alice Agent".into(),
-                    callback_id: "alice-callback".into(),
-                    question: "Alice secret question".into(),
-                    options: vec!["Alice only".into()],
-                    sub_questions: vec![],
-                    target_user: Some("alice".into()),
-                    purpose: None,
-                    created_at: 1.0,
-                },
-                crate::models::PendingQuestion {
-                    agent_id: "agent-alice".into(),
-                    agent_title: "Alice Agent".into(),
-                    callback_id: "alice-callback".into(),
-                    question: "Alice question".into(),
-                    options: vec!["Alice option".into()],
-                    sub_questions: vec![],
-                    target_user: Some("alice".into()),
-                    purpose: None,
-                    created_at: 2.0,
-                },
-            ];
+            state.pending = pending;
             Signal::new(state)
         });
         use_context_provider(|| Signal::new(PendingSendsState::default()));
@@ -408,22 +320,47 @@ mod tests {
         use_context_provider(|| {
             Signal::new(CurrentUserState {
                 user: Some(User {
-                    id: "alice".into(),
-                    display_name: "Alice".into(),
+                    id: user.into(),
+                    display_name: user.into(),
                     ..Default::default()
                 }),
                 ..Default::default()
             })
         });
-        rsx! { QuestionsContent { font_scale: 1.0 } }
+    }
+
+    fn ask(user: &str, question: &str, option: &str) -> PendingQuestion {
+        PendingQuestion {
+            agent_id: format!("agent-{user}"),
+            agent_title: format!("{user} Agent"),
+            callback_id: format!("{user}-callback"),
+            question: question.into(),
+            options: vec![option.into()],
+            sub_questions: vec![],
+            target_user: Some(user.into()),
+            purpose: None,
+            created_at: 1.0,
+        }
+    }
+
+    fn render(root: fn() -> Element) -> String {
+        let mut dom = VirtualDom::new(root);
+        dom.rebuild_in_place();
+        dioxus_ssr::render(&dom)
     }
 
     #[test]
     fn session_switch_panel_hides_old_users_ask_and_renders_new_users_ask() {
-        let mut dom = VirtualDom::new(QuestionsPanelForAlice);
-        dom.rebuild_in_place();
-        let html = dioxus_ssr::render(&dom);
-
+        let html = render(|| {
+            provide(
+                "alice",
+                vec![
+                    ask("alice", "Alice secret question", "Alice only"),
+                    ask("alice", "Alice question", "Alice option"),
+                ],
+            );
+            rsx! { QuestionsContent { font_scale: 1.0 } }
+        });
         assert!(!html.contains("Alice secret question"), "{html}");
         assert!(!html.contains("Alice only"), "{html}");
         assert!(html.contains("PENDING · 1"), "{html}");
@@ -433,10 +370,20 @@ mod tests {
 
     #[test]
     fn targeted_notification_renders_question_and_selectable_options_once() {
-        let mut dom = VirtualDom::new(QuestionCardRoot);
-        dom.rebuild_in_place();
-        let html = dioxus_ssr::render(&dom);
-
+        let html = render(|| {
+            provide("alice", vec![]);
+            rsx! {
+                QuestionCard {
+                    agent_id: "agent-1".to_string(),
+                    agent_title: "Atlas".to_string(),
+                    callback_id: "callback-1".to_string(),
+                    question: "Which color?".to_string(),
+                    options: vec!["Gold".to_string(), "Blue".to_string()],
+                    sub_questions: vec![],
+                    purpose: None,
+                }
+            }
+        });
         assert_eq!(html.matches("Which color?").count(), 1, "{html}");
         assert_eq!(html.matches("Gold").count(), 1, "{html}");
         assert_eq!(html.matches("Blue").count(), 1, "{html}");

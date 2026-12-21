@@ -1,5 +1,6 @@
 use super::*;
 use crate::models::AgentStatus;
+use crate::production::navigation::projection::persistent;
 use saturn_app_client::surfaces::settings::split::{effective_selection, ListInspector, ListRow};
 use saturn_app_client::surfaces::shell::DelayedConfirmButton;
 use saturn_app_client::ui::ActionButton;
@@ -46,11 +47,7 @@ pub(super) fn ManagementBody(mut controller: Controller) -> Element {
         let mut rows: Vec<_> = graph
             .nodes
             .values()
-            .filter(|node| {
-                !node.is_ephemeral()
-                    && node.status != AgentStatus::Terminated
-                    && !node.id.starts_with("local-")
-            })
+            .filter(|node| persistent(node))
             .map(|node| (node.id.clone(), node.title.clone(), false))
             .collect();
         rows.extend(
@@ -65,11 +62,7 @@ pub(super) fn ManagementBody(mut controller: Controller) -> Element {
                 })
                 .map(|row| (row.id.clone(), row.title.clone(), true)),
         );
-        rows.sort_by(|a, b| {
-            a.1.to_lowercase()
-                .cmp(&b.1.to_lowercase())
-                .then(a.0.cmp(&b.0))
-        });
+        rows.sort_by_cached_key(|(id, title, _)| (title.to_lowercase(), id.clone()));
         rows
     };
     let confirmation_scope = state
@@ -81,16 +74,13 @@ pub(super) fn ManagementBody(mut controller: Controller) -> Element {
     let loading = state.loading;
     let error = state.error.clone();
     drop(state);
-    let selected_live: Vec<_> = rows
-        .iter()
-        .filter(|(id, _, terminated)| !terminated && selected.contains(id))
-        .map(|(id, _, _)| id.clone())
-        .collect();
-    let selected_dead: Vec<_> = rows
-        .iter()
-        .filter(|(id, _, terminated)| *terminated && selected.contains(id))
-        .map(|(id, _, _)| id.clone())
-        .collect();
+    let selected_ids = |dead: bool| -> Vec<String> {
+        rows.iter()
+            .filter(|(id, _, terminated)| *terminated == dead && selected.contains(id))
+            .map(|(id, _, _)| id.clone())
+            .collect()
+    };
+    let (selected_live, selected_dead) = (selected_ids(false), selected_ids(true));
     let needle = query().trim().to_lowercase();
     let rows: Vec<_> = rows
         .into_iter()
@@ -123,18 +113,17 @@ pub(super) fn ManagementBody(mut controller: Controller) -> Element {
                 ListInspector {id:"settings-agents",label:"Agents",rows:list,selected:focused(),empty:"No matching agents",check_disabled:pending,
                     on_select:move |id|focused.set(Some(id)),
                     on_check:move |(id,checked):(String,bool)|{
-                        let session=controller.state.peek().session.clone();
-                        if session.as_ref().is_none_or(|session|!controller.live(session)) || controller.state.peek().pending.is_some(){return;}
+                        if controller.session().is_none() || controller.state.peek().pending.is_some(){return;}
                         if checked{controller.state.write().selected.insert(id);}else{controller.state.write().selected.remove(&id);}
                     },
                     toolbar:rsx!{
                         input {class:"settings-input",r#type:"search",aria_label:"Search agents",placeholder:"Search",value:query(),oninput:move |event|query.set(event.value())}
                         ActionButton {label:"Refresh agents",disabled:pending || loading,onclick:move |_|controller.load()}
-                        ActionButton {label:"Retry failed agents",disabled:pending || !controller.graph.read().nodes.values().any(|node|controller.capable(Action::RetryFailed,&node.id)),onclick:move |_|controller.request_confirmed(ManagementIntent::RetryFailed)}
-                        DelayedConfirmButton {identity:format!("{confirmation_scope}:stop-all"),label:"Stop all agents",disabled:pending,on_confirm:move |_|controller.request_confirmed(ManagementIntent::StopAll),description:"Stop current work and fail outbound callbacks. Queued inboxes remain."}
-                        DelayedConfirmButton {identity:format!("{confirmation_scope}:clear-pending"),label:"Clear all pending inboxes",disabled:pending,on_confirm:move |_|controller.request_confirmed(ManagementIntent::ClearPending),description:"Drain pending messages and fail related callbacks; history is retained."}
-                        DelayedConfirmButton {identity:format!("{confirmation_scope}:terminate:{selected_live:?}"),label:"Terminate selected",disabled:pending || selected_live.is_empty(),on_confirm:move |_|controller.request_confirmed(ManagementIntent::Terminate(selected_live.clone())),description:"Stop work, drain callbacks and remove workspaces. History is retained."}
-                        DelayedConfirmButton {identity:format!("{confirmation_scope}:restore:{selected_dead:?}"),label:"Restore selected",disabled:pending || selected_dead.is_empty(),on_confirm:move |_|controller.request_confirmed(ManagementIntent::Restore(selected_dead.clone())),description:"Restore retained identities and history with empty workspaces."}
+                        ActionButton {label:"Retry failed agents",disabled:pending || !controller.graph.read().nodes.values().any(|node|controller.capable(Action::RetryFailed,&node.id)),onclick:move |_|controller.request(ManagementIntent::RetryFailed)}
+                        DelayedConfirmButton {identity:format!("{confirmation_scope}:stop-all"),label:"Stop all agents",disabled:pending,on_confirm:move |_|controller.request(ManagementIntent::StopAll),description:"Stop current work and fail outbound callbacks. Queued inboxes remain."}
+                        DelayedConfirmButton {identity:format!("{confirmation_scope}:clear-pending"),label:"Clear all pending inboxes",disabled:pending,on_confirm:move |_|controller.request(ManagementIntent::ClearPending),description:"Drain pending messages and fail related callbacks; history is retained."}
+                        DelayedConfirmButton {identity:format!("{confirmation_scope}:terminate:{selected_live:?}"),label:"Terminate selected",disabled:pending || selected_live.is_empty(),on_confirm:move |_|controller.request(ManagementIntent::Terminate(selected_live.clone())),description:"Stop work, drain callbacks and remove workspaces. History is retained."}
+                        DelayedConfirmButton {identity:format!("{confirmation_scope}:restore:{selected_dead:?}"),label:"Restore selected",disabled:pending || selected_dead.is_empty(),on_confirm:move |_|controller.request(ManagementIntent::Restore(selected_dead.clone())),description:"Restore retained identities and history with empty workspaces."}
                     },
                     inspector:rsx!{
                         if let Some((id,title,terminated))=shown {
@@ -143,10 +132,10 @@ pub(super) fn ManagementBody(mut controller: Controller) -> Element {
                                 p {class:"ui-secondary settings-mono","{id}"}
                                 div {class:"ui-actions",
                                     if terminated {
-                                        DelayedConfirmButton {identity:format!("{confirmation_scope}:restore:{id}"),label:"Restore",disabled:pending,on_confirm:{let id=id.clone();move |_|controller.request_confirmed(ManagementIntent::Restore(vec![id.clone()]))},description:"Restore history with an empty workspace."}
+                                        DelayedConfirmButton {identity:format!("{confirmation_scope}:restore:{id}"),label:"Restore",disabled:pending,on_confirm:{let id=id.clone();move |_|controller.request(ManagementIntent::Restore(vec![id.clone()]))},description:"Restore history with an empty workspace."}
                                     }else{
                                         ActionButton {label:"Edit avatar",disabled:pending,onclick:{let id=id.clone();move |_|controller.request(ManagementIntent::EditAvatar(id.clone()))}}
-                                        DelayedConfirmButton {identity:format!("{confirmation_scope}:terminate:{id}"),label:"Terminate",disabled:pending,on_confirm:{let id=id.clone();move |_|controller.request_confirmed(ManagementIntent::Terminate(vec![id.clone()]))},description:"Stop work, drain callbacks and remove workspace. History is retained."}
+                                        DelayedConfirmButton {identity:format!("{confirmation_scope}:terminate:{id}"),label:"Terminate",disabled:pending,on_confirm:{let id=id.clone();move |_|controller.request(ManagementIntent::Terminate(vec![id.clone()]))},description:"Stop work, drain callbacks and remove workspace. History is retained."}
                                     }
                                 }
                             }
@@ -183,11 +172,7 @@ fn defer_avatar_focus(controller: Controller, target: AvatarReturn) {
         };
         let callback = Closure::once(move || {
             if !controller.live(&target.session)
-                || !controller.graph.try_peek().is_ok_and(|graph| {
-                    graph.nodes.get(&target.id).is_some_and(|node| {
-                        !node.is_ephemeral() && node.status != AgentStatus::Terminated
-                    })
-                })
+                || !controller.avatar_capable(&target.id)
                 || !controller.state.try_peek().is_ok_and(|state| {
                     controller
                         .avatar
@@ -221,34 +206,24 @@ fn defer_avatar_focus(controller: Controller, target: AvatarReturn) {
             {
                 return;
             }
-            let Some(root) = document.get_element_by_id("settings-agent-management") else {
+            // The inspector renders one agent; focus its enabled Edit avatar button.
+            let Some(button) = document
+                .get_element_by_id("settings-agent-management")
+                .and_then(|root| {
+                    root.query_selector("[data-management-agent]")
+                        .ok()
+                        .flatten()
+                })
+                .filter(|row| {
+                    row.get_attribute("data-management-agent").as_deref() == Some(&target.id)
+                })
+                .and_then(|row| row.query_selector("button:not(:disabled)").ok().flatten())
+                .filter(|button| button.text_content().as_deref() == Some("Edit avatar"))
+                .and_then(|button| button.dyn_into::<web_sys::HtmlElement>().ok())
+            else {
                 return;
             };
-            let Ok(rows) = root.query_selector_all("[data-management-agent]") else {
-                return;
-            };
-            for index in 0..rows.length() {
-                let Some(row) = rows
-                    .item(index)
-                    .and_then(|row| row.dyn_into::<web_sys::Element>().ok())
-                else {
-                    continue;
-                };
-                if row.get_attribute("data-management-agent").as_deref() != Some(&target.id) {
-                    continue;
-                }
-                let Some(button) = row
-                    .query_selector("button:not(:disabled)")
-                    .ok()
-                    .flatten()
-                    .filter(|button| button.text_content().as_deref() == Some("Edit avatar"))
-                    .and_then(|button| button.dyn_into::<web_sys::HtmlElement>().ok())
-                else {
-                    return;
-                };
-                let _ = button.focus();
-                break;
-            }
+            let _ = button.focus();
         });
         if window
             .request_animation_frame(callback.as_ref().unchecked_ref())

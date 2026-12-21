@@ -1,4 +1,4 @@
-//! Production graph/header/navigation adapter. Existing App contexts and transport only.
+//! Production graph/header/navigation adapter over the existing App contexts.
 #[cfg(any(target_arch = "wasm32", test))]
 mod browser_history;
 mod canvases;
@@ -101,7 +101,6 @@ pub(super) fn use_navigation(
     let drop_alive = alive.clone();
     use_drop(move || drop_alive.set(false));
 
-    // Observe existing session/selection, never create a second selected-agent store.
     // Peek the local bookkeeper to avoid subscribing the effect to its own writes.
     use_effect(use_reactive!(|selected, has_left_widgets, chat_width| {
         let user = authenticated_user(&current_user.read());
@@ -226,15 +225,13 @@ pub(super) fn use_navigation(
                 let Ok(mut local) = requests.try_write() else {
                     return None;
                 };
-                // A stale task must not even resynchronize a new session's state.
-                // finish only releases this exact still-current ticket, never a
-                // replacement job; feedback additionally requires unchanged selection.
+                // A stale task never resynchronizes a newer session's state:
+                // finish releases only this exact still-current ticket, never a
+                // replacement job; feedback also requires an unchanged selection.
                 if !local.finish(&ticket, now_user.as_deref()) {
                     return None;
                 }
-                // None: this still-current job was withdrawn before dispatch;
-                // release its lock without sending or claiming server-side
-                // cancellation.
+                // None: withdrawn before dispatch; nothing was sent.
                 let result = result?;
                 if !local.may_navigate(&ticket, now_user.as_deref(), now_selected.as_deref()) {
                     return None;
@@ -275,27 +272,14 @@ pub(super) fn use_navigation(
                     ..sidebar
                 }
             }
-            ShellIntent::ToggleNeeds => {
-                let open = presentation.peek().needs_open;
-                presentation.write().needs_open = !open;
-            }
-            ShellIntent::ToggleFavorites => {
-                let open = presentation.peek().favorites_open;
-                presentation.write().favorites_open = !open;
-            }
-            ShellIntent::ToggleRecent => {
-                let open = presentation.peek().recent_open;
-                presentation.write().recent_open = !open;
-            }
-            ShellIntent::ToggleSwarm => {
-                let open = presentation.peek().agents_open;
-                presentation.write().agents_open = !open;
-            }
+            ShellIntent::ToggleNeeds => presentation.write().needs_open ^= true,
+            ShellIntent::ToggleFavorites => presentation.write().favorites_open ^= true,
+            ShellIntent::ToggleRecent => presentation.write().recent_open ^= true,
+            ShellIntent::ToggleSwarm => presentation.write().agents_open ^= true,
             ShellIntent::ToggleLauncher => {
                 launcher_epoch += 1;
-                let open = presentation.peek().launcher_open;
                 let mut p = presentation.write();
-                p.launcher_open = !open;
+                p.launcher_open ^= true;
                 p.query.clear();
                 p.menu_open = false;
             }
@@ -304,8 +288,7 @@ pub(super) fn use_navigation(
                 presentation.write().query = query;
             }
             ShellIntent::SelectAgent(id) => {
-                // Activation closes even when selection is unchanged. The root
-                // conversation controller remains the sole selection owner.
+                // Activation closes even when selection is unchanged.
                 if graph.peek().nodes.get(&id).is_some_and(projection::visible) {
                     let mut p = presentation.write();
                     p.launcher_open = false;
@@ -327,10 +310,7 @@ pub(super) fn use_navigation(
                 }
             }
             ShellIntent::CloseAgentMenu => presentation.write().agent_menu = None,
-            ShellIntent::ToggleAgentMenu => {
-                let open = presentation.peek().menu_open;
-                presentation.write().menu_open = !open;
-            }
+            ShellIntent::ToggleAgentMenu => presentation.write().menu_open ^= true,
             ShellIntent::AgentAction { agent_id, action } => {
                 let user = authenticated_user(&current_user.peek());
                 let selected = ui.peek().selected_node.clone();
@@ -411,13 +391,12 @@ pub(super) fn use_navigation(
             }
         })
         .unwrap_or_default();
-    let header = selected.as_deref().and_then(|id| {
-        let agent = agents.iter().find(|a| a.id == id)?.clone();
-        let node = graph_snapshot.nodes.get(id)?;
+    let header_for = |id: &str, menu_open: bool| {
+        let agent = agents.iter().find(|agent| agent.id == id)?.clone();
         Some(HeaderModel {
             agent,
-            capabilities: projection::capabilities(node),
-            menu_open: p.menu_open,
+            capabilities: projection::capabilities(graph_snapshot.nodes.get(id)?),
+            menu_open,
             busy: local.pending.contains_key(id) || !connected,
             error: local
                 .error
@@ -425,22 +404,13 @@ pub(super) fn use_navigation(
                 .filter(|(source, _)| source == id)
                 .map(|(_, message)| message.clone()),
         })
-    });
+    };
+    let header = selected
+        .as_deref()
+        .and_then(|id| header_for(id, p.menu_open));
     let agent_menu = p.agent_menu.as_ref().and_then(|(id, x, y)| {
-        let agent = agents.iter().find(|agent| &agent.id == id)?.clone();
-        let node = graph_snapshot.nodes.get(id)?;
         Some(AgentMenuModel {
-            header: HeaderModel {
-                agent,
-                capabilities: projection::capabilities(node),
-                menu_open: false,
-                busy: local.pending.contains_key(id) || !connected,
-                error: local
-                    .error
-                    .as_ref()
-                    .filter(|(owner, _)| owner == id)
-                    .map(|(_, error)| error.clone()),
-            },
+            header: header_for(id, false)?,
             x: *x,
             y: *y,
         })
@@ -474,16 +444,16 @@ pub(super) fn use_navigation(
             if let Some(title) = canvases.title {
                 document::Title { "{title}" }
             }
+            // Only Stop asks for confirmation.
             if let Some(confirm)=confirmation_value {
-                DialogFrame { id:"production-agent-action", title:if confirm.action==Action::Stop {"Stop current turn?"} else {"Retry agent?"},
+                DialogFrame { id:"production-agent-action", title:"Stop current turn?",
                     on_close:move |_| confirmation.set(None),
                     p { class:"px-5 py-3 text-sm",
-                        if confirm.action==Action::Stop { "Stop {confirm.title}'s current turn. This does not pause the agent; queued work may run. Pending callbacks can fail." }
-                        else { "Retry {confirm.title}'s failed queued message. This does not undo earlier tool effects." }
+                        "Stop {confirm.title}'s current turn. This does not pause the agent; queued work may run. Pending callbacks can fail."
                     }
                     div { class:"flex justify-end gap-2 px-5 pb-5",
                         ActionButton { label:"Cancel", onclick:move |_| confirmation.set(None) }
-                        ActionButton { label:if confirm.action==Action::Stop {"Stop current turn"} else {"Retry"}, tone:ButtonTone::Primary,
+                        ActionButton { label:"Stop current turn", tone:ButtonTone::Primary,
                             onclick:move |_| execute.call(confirm.clone()) }
                     }
                 }
@@ -520,7 +490,7 @@ fn use_row_inputs(
     })
 }
 
-fn authenticated_user(auth: &CurrentUserState) -> Option<String> {
+pub(super) fn authenticated_user(auth: &CurrentUserState) -> Option<String> {
     (auth.bootstrap_complete && !auth.loading)
         .then(|| auth.user.as_ref().map(|user| user.id.clone()))
         .flatten()
@@ -534,10 +504,8 @@ fn action_supported(node: &crate::models::AgentNode, action: Action) -> bool {
         Action::Duplicate => cap.duplicate,
     }
 }
-/// Settles an agent action's progress notice. The notice only describes an
-/// in-flight job, so it is retired on every exit (stale, withdrawn, failed or
-/// succeeded); only a current success leaves a result notice. Removal is by id,
-/// so a newer job's identical progress notice (fresh id) is never touched.
+/// Retires an action's progress notice by id on every exit; only a current
+/// success leaves a result notice.
 fn settle_progress(toasts: &mut ToastState, progress: u64, success: Option<String>) {
     toasts.remove(progress);
     if let Some(message) = success {
@@ -566,8 +534,7 @@ async fn perform(ticket: &Ticket) -> Result<String, String> {
             .await
             .map(|()| "Retry accepted. Waiting for live agent state.".into())
             .map_err(|_| "Could not retry this agent. Try again when connected.".into()),
-        // The single existing wrapper owns the duplicate transaction. SSE owns the
-        // resulting node; do not create another local draft or steal selection.
+        // SSE owns the new node; never add a local draft or steal selection.
         Action::Duplicate => api::duplicate_agent(&ticket.agent_id, None, None)
             .await
             .map(|_| "Agent duplicated. The new agent appears through live updates.".into())
@@ -761,8 +728,7 @@ mod progress_tests {
 
     #[test]
     fn withdrawn_stale_or_failed_action_retires_its_progress_notice() {
-        // None covers withdrawn-before-dispatch, stale/unmounted tasks and Err
-        // (whose failure is shown in the header, not as a contradicting notice).
+        // None: withdrawn, stale, unmounted, or Err (shown in the header instead).
         let mut toasts = ToastState::default();
         toasts.push(ToastKind::Info, "unrelated");
         let progress = toasts.push_with_id(ToastKind::Info, "Stopping current turn…");

@@ -1,5 +1,6 @@
 use dioxus::prelude::*;
 
+use super::save_flow::{spawn_busy, use_key_draft, KeyForm};
 use super::SettingsSection;
 
 use crate::helpers::errors::report_api_error;
@@ -90,7 +91,7 @@ fn SearchProviderButton(
 ) -> Element {
     let mut web_search = use_context::<Signal<WebSearchState>>();
     let mut toasts = use_context::<Signal<ToastState>>();
-    let mut saving = use_signal(|| false);
+    let saving = use_signal(|| false);
 
     rsx! {
         button {
@@ -100,17 +101,12 @@ fn SearchProviderButton(
             title: if keyed { "" } else { "Add a key first" },
             onclick: move |_| {
                 if saving() { return; }
-                saving.set(true);
                 web_search.write().pending += 1;
-                wasm_bindgen_futures::spawn_local(async move {
+                spawn_busy(saving, async move {
                     if let Err(e) = api::select_web_search_provider(provider_id).await {
                         report_api_error(&mut toasts, "Select search provider", &e);
                     }
                     refetch_and_release(web_search).await;
-                    // Local signal dies if the modal unmounts mid-save.
-                    if let Ok(mut s) = saving.try_write() {
-                        *s = false;
-                    }
                 });
             },
             "{label}"
@@ -130,47 +126,28 @@ fn SearchKeyRow(
 ) -> Element {
     let mut web_search = use_context::<Signal<WebSearchState>>();
     let mut toasts = use_context::<Signal<ToastState>>();
-    let mut key_input = use_signal(String::new);
-    let mut saving = use_signal(|| false);
-    let mut removing = use_signal(|| false);
+    let draft = use_key_draft();
+    let removing = use_signal(|| false);
     let mut confirm_remove = use_signal(|| false);
-    let mut error_msg = use_signal(|| None::<String>);
 
-    let mut do_save = move || {
-        if saving() {
-            return;
-        }
-        let value = key_input.read().trim().to_string();
-        if value.is_empty() {
-            error_msg.set(Some("Paste a key first.".into()));
-            return;
-        }
-        saving.set(true);
-        error_msg.set(None);
+    let on_submit = move |value: String| {
         let verb = if keyed { "updated" } else { "saved" };
         web_search.write().pending += 1;
         wasm_bindgen_futures::spawn_local(async move {
             match api::set_web_search_key(provider_id, &value).await {
                 Ok(()) => {
-                    // Local signals die if the modal unmounts mid-save; try_write.
-                    if let Ok(mut k) = key_input.try_write() {
-                        *k = String::new();
-                    }
+                    draft.clear_value();
                     toasts
                         .write()
                         .push(ToastKind::Success, format!("{label} search key {verb}"));
                 }
                 Err(e) => {
                     web_sys::console::warn_1(&format!("set_web_search_key failed: {e}").into());
-                    if let Ok(mut em) = error_msg.try_write() {
-                        *em = Some("Couldn't save — try again.".into());
-                    }
+                    draft.show_error("Couldn't save — try again.".into());
                 }
             }
             refetch_and_release(web_search).await;
-            if let Ok(mut s) = saving.try_write() {
-                *s = false;
-            }
+            draft.done();
         });
     };
 
@@ -183,9 +160,8 @@ fn SearchKeyRow(
             return;
         }
         confirm_remove.set(false);
-        removing.set(true);
         web_search.write().pending += 1;
-        wasm_bindgen_futures::spawn_local(async move {
+        spawn_busy(removing, async move {
             match api::delete_web_search_key(provider_id).await {
                 Ok(()) => toasts
                     .write()
@@ -193,9 +169,6 @@ fn SearchKeyRow(
                 Err(e) => report_api_error(&mut toasts, "Remove search key", &e),
             }
             refetch_and_release(web_search).await;
-            if let Ok(mut r) = removing.try_write() {
-                *r = false;
-            }
         });
     };
 
@@ -223,34 +196,7 @@ fn SearchKeyRow(
                     }
                 }
             }
-            div {
-                class: "flex gap-2",
-                input {
-                    r#type: "password",
-                    autocomplete: "off",
-                    spellcheck: "false",
-                    placeholder: "Paste {label} API key…",
-                    class: "flex-1 min-w-0 bg-gray-800 border border-gray-700 text-cream text-xs rounded px-2 py-1.5 font-mono focus:outline-none focus:border-gold",
-                    value: "{key_input.read()}",
-                    oninput: move |evt| key_input.set(evt.value()),
-                    onkeydown: move |evt: KeyboardEvent| {
-                        if evt.key() == Key::Enter {
-                            evt.prevent_default();
-                            do_save();
-                        }
-                    },
-                }
-                button {
-                    class: "text-xs px-3 py-1.5 rounded font-medium disabled:opacity-50 flex-shrink-0",
-                    class: if saving() { "text-mute/60 border border-gray-700 bg-transparent" } else { "text-bg bg-gold hover:bg-amber" },
-                    disabled: saving(),
-                    onclick: move |_| do_save(),
-                    if saving() { "Saving…" } else { "Save" }
-                }
-            }
-            if let Some(ref err) = *error_msg.read() {
-                p { class: "text-xs text-red-400", "{err}" }
-            }
+            KeyForm { draft, placeholder: "Paste {label} API key…", on_submit }
         }
     }
 }

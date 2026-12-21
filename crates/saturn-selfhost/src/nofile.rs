@@ -81,29 +81,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn wanted_raises_to_the_smallest_bound() {
-        // macOS shape: tiny soft, unlimited hard, sysctl-capped.
-        assert_eq!(wanted(256, libc::RLIM_INFINITY, 61440), Some(61440));
-        // Hard limit below target wins.
-        assert_eq!(wanted(256, 10240, libc::RLIM_INFINITY), Some(10240));
-        // Nothing constrains: the target itself.
-        assert_eq!(
-            wanted(1024, libc::RLIM_INFINITY, libc::RLIM_INFINITY),
-            Some(TARGET)
-        );
-    }
-
-    #[test]
-    fn wanted_never_lowers_or_rerequests() {
-        assert_eq!(
-            wanted(TARGET, libc::RLIM_INFINITY, libc::RLIM_INFINITY),
-            None
-        );
-        assert_eq!(
-            wanted(TARGET * 2, libc::RLIM_INFINITY, libc::RLIM_INFINITY),
-            None
-        );
-        assert_eq!(wanted(61440, libc::RLIM_INFINITY, 61440), None);
+    fn wanted_raises_to_the_smallest_bound_and_never_lowers() {
+        let inf = libc::RLIM_INFINITY;
+        for (cur, max, cap, want) in [
+            // macOS shape: tiny soft, unlimited hard, sysctl-capped.
+            (256, inf, 61440, Some(61440)),
+            // Hard limit below target wins.
+            (256, 10240, inf, Some(10240)),
+            // Nothing constrains: the target itself.
+            (1024, inf, inf, Some(TARGET)),
+            (TARGET, inf, inf, None),
+            (TARGET * 2, inf, inf, None),
+            (61440, inf, 61440, None),
+        ] {
+            assert_eq!(wanted(cur, max, cap), want, "{cur} {max} {cap}");
+        }
     }
 
     #[test]

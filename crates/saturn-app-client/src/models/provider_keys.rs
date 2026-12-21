@@ -1,8 +1,7 @@
 use serde::Deserialize;
 
-/// `GET /provider-keys` response — booleans only, never the captured bytes.
-/// Fields named to match Saturn's `ProviderName` enum: eight LLM providers
-/// plus `jev`, the auto-mode tool-approval scorer.
+/// `GET /provider-keys` booleans, named after Saturn's `ProviderName`; `jev`
+/// is the tool-approval scorer, not an LLM.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 pub struct ProviderKeysSummary {
     #[serde(default)]
@@ -80,9 +79,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn get_set_round_trip_for_all_eight() {
+    fn get_set_round_trip_and_only_llm_keys_count() {
         let mut s = ProviderKeysSummary::default();
-        let providers = [
+        for p in [
             "anthropic",
             "openai",
             "groq",
@@ -91,61 +90,28 @@ mod tests {
             "xai",
             "deepseek",
             "moonshot",
-        ];
-        for p in providers {
+        ] {
             assert!(!s.get(p), "fresh summary should have {p} unset");
             s.set(p, true);
-            assert!(s.get(p), "after set({p}, true), get({p}) should be true");
-            assert!(s.any_set(), "any_set should be true after setting {p}");
+            assert!(s.get(p) && s.any_set(), "{p}");
             s.set(p, false);
-            assert!(!s.get(p), "after set({p}, false), get({p}) should be false");
+            assert!(!s.get(p), "{p}");
         }
-    }
-
-    #[test]
-    fn jev_key_does_not_count_as_an_llm_key() {
-        let mut s = ProviderKeysSummary::default();
+        s.set("not-a-provider", true);
+        assert!(!s.get("not-a-provider"));
         s.set("jev", true);
         assert!(s.get("jev"));
-        assert!(!s.any_set());
-        let parsed: ProviderKeysSummary = serde_json::from_str(r#"{"jev": true}"#).unwrap();
-        assert!(parsed.jev && !parsed.any_set());
+        assert!(!s.any_set(), "jev and unknown providers are not LLM keys");
     }
 
     #[test]
-    fn unknown_provider_is_inert() {
-        let mut s = ProviderKeysSummary::default();
-        assert!(!s.get("not-a-provider"));
-        s.set("not-a-provider", true); // silently ignored, no panic
-        assert!(!s.any_set());
-    }
-
-    #[test]
-    fn deserializes_8_field_response() {
-        // Locks the wire shape — Saturn returns exactly these 8 fields.
-        let json = r#"{
-            "anthropic": true,
-            "openai": false,
-            "groq": false,
-            "gemini": false,
-            "cohere": false,
-            "xai": false,
-            "deepseek": false,
-            "moonshot": true
-        }"#;
-        let s: ProviderKeysSummary = serde_json::from_str(json).unwrap();
-        assert!(s.anthropic);
-        assert!(s.moonshot);
-        assert!(!s.openai);
+    fn deserializes_with_absent_fields_defaulting_false() {
+        let s: ProviderKeysSummary =
+            serde_json::from_str(r#"{"anthropic": true, "openai": false, "moonshot": true}"#)
+                .unwrap();
+        assert!(s.anthropic && s.moonshot && !s.openai && !s.groq);
         assert!(s.any_set());
-    }
-
-    #[test]
-    fn deserializes_missing_fields_via_default() {
-        // Forward-compat: absent fields default to false, not a parse failure.
-        let json = r#"{"anthropic": true}"#;
-        let s: ProviderKeysSummary = serde_json::from_str(json).unwrap();
-        assert!(s.anthropic);
-        assert!(!s.moonshot);
+        let jev: ProviderKeysSummary = serde_json::from_str(r#"{"jev": true}"#).unwrap();
+        assert!(jev.jev && !jev.any_set());
     }
 }

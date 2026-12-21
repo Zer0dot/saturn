@@ -6,7 +6,8 @@ use dioxus::prelude::*;
 
 use crate::helpers::hooks::{use_mounted, Mounted};
 use crate::models::{
-    DraftsState, GraphState, ModelsState, NodePositions, TierModelsState, ToastState, UiState,
+    AgentNode, DraftsState, GraphState, ModelsState, NodePositions, TierModelsState, ToastState,
+    UiState,
 };
 use crate::net::{api, ws};
 use saturn_app_client::surfaces::settings::providers::ladder::EFFORTS;
@@ -19,12 +20,6 @@ const JUST_SAVED_FLASH_MS: u32 = 2000;
 type ModelOption = (String, String, bool);
 /// One `<optgroup>`: `(group heading, its options)`.
 type ModelGroup = (String, Vec<ModelOption>);
-
-/// Scout overrides are PUT-only server-side — a local draft's POST create
-/// would silently drop them, so those selects stay locked until re-keyed.
-fn scout_inputs_locked(is_local: bool, base_locked: bool) -> bool {
-    is_local || base_locked
-}
 
 /// Only deliberate picker intent can write a binding. Rename, unmount and
 /// unrelated saves must not echo even a hydrated direct/default snapshot:
@@ -44,13 +39,27 @@ fn legacy_model_value(model: Option<&str>, tier: Option<&str>) -> String {
     }
 }
 
-/// Initial `save_status` for a (re-)seeded ConfigView: `"Saved"` when the
-/// agent carries a fresh `just_saved` marker (local-N → UUID re-key), else `""`.
-fn initial_save_status(agent_id: &str, just_saved: bool) -> &'static str {
+/// `(inputs, scout selects)` locked. Inputs wait for the config fetch, whose
+/// hydration would clobber earlier edits; scout overrides are PUT-only, so a
+/// local draft's POST create would silently drop them.
+fn input_locks(is_local: bool, prompt_loaded: bool) -> (bool, bool) {
+    let inputs = !is_local && !prompt_loaded;
+    (inputs, is_local || inputs)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SaveStatus {
+    Idle,
+    Saving,
+    Saved,
+}
+
+/// A re-keyed draft (local-N → UUID) carries `just_saved` to flash "Saved".
+fn initial_save_status(agent_id: &str, just_saved: bool) -> SaveStatus {
     if just_saved && !agent_id.starts_with("local-") {
-        "Saved"
+        SaveStatus::Saved
     } else {
-        ""
+        SaveStatus::Idle
     }
 }
 
@@ -88,28 +97,25 @@ pub fn ConfigView(agent_id: String) -> Element {
         drafts,
     };
 
-    // Ticket bumped per edit (Debounced) or Enter/Save (Immediate); the save
-    // effect sleeps if Debounced then rechecks the ticket for supersession.
+    // Bumped per edit (Debounced) or Enter/Save (Immediate); newest ticket wins.
     let mut save_request = use_signal(|| (SaveMode::Debounced, 0u32));
-    // Highest ticket persisted/in-flight; lets flush-on-hide detect a pending
-    // edit and lets the debounce timer skip an already-flushed save.
+    // Highest ticket persisted or in flight: stops hide/timer double saves.
     let mut last_save_ticket = use_signal(|| 0u32);
-    let mut save_status = use_signal(|| "");
+    let mut save_status = use_signal(|| SaveStatus::Idle);
     let mut mark_dirty = move || {
         let next = save_request().1 + 1;
         save_request.set((SaveMode::Debounced, next));
-        save_status.set("");
+        save_status.set(SaveStatus::Idle);
     };
     let mut error_msg = use_signal(|| None::<String>);
     let mut prompt_loaded = use_signal(|| false);
     let mut current_config_agent = use_signal(String::new);
-    let mut confirming_delete = use_signal(|| false);
     // One-shot guard: seed the first-save flash once, not every render.
     let mut did_seed = use_signal(|| false);
     let mut toasts = use_context::<Signal<ToastState>>();
 
-    // Checked after every `.await` — save can re-key local-N→UUID, unmounting
-    // this view; without the guard, a stale timer panics (ValueDroppedError).
+    // Checked after every `.await`: a save can re-key local-N → UUID and
+    // unmount this view, and a stale timer would panic (ValueDroppedError).
     let mounted = use_mounted();
 
     // Set at most once so only one in-flight unmount timer POSTs the pending edit.
@@ -117,15 +123,13 @@ pub fn ConfigView(agent_id: String) -> Element {
 
     let is_local = agent_id.starts_with("local-");
 
-    // Reset on agent switch (component reuse); a re-keyed local draft routes
-    // back here — seed "Saved" if it stashed `just_saved`, flashing like normal.
+    // Reset on component reuse; a re-keyed draft seeds its "Saved" flash.
     if *current_config_agent.read() != agent_id {
         current_config_agent.set(agent_id.clone());
         prompt_loaded.set(false);
         save_request.set((SaveMode::Debounced, 0));
         last_save_ticket.set(0);
         error_msg.set(None);
-        confirming_delete.set(false);
         did_seed.set(false);
 
         let marked = ui.read().cards.get(&agent_id).is_some_and(|c| c.just_saved);
@@ -133,7 +137,7 @@ pub fn ConfigView(agent_id: String) -> Element {
     }
 
     // Consume just-saved marker once; timer then reverts "Saved!" → "Save".
-    if !did_seed() && save_status() == "Saved" {
+    if !did_seed() && save_status() == SaveStatus::Saved {
         did_seed.set(true);
         if let Ok(mut ui_w) = ui.try_write() {
             if let Some(card) = ui_w.cards.get_mut(&agent_id) {
@@ -149,8 +153,8 @@ pub fn ConfigView(agent_id: String) -> Element {
             }
             // Only revert if still "Saved" (don't clobber a fresher status).
             if let Ok(mut s) = save_status.try_write() {
-                if *s == "Saved" {
-                    *s = "";
+                if *s == SaveStatus::Saved {
+                    *s = SaveStatus::Idle;
                 }
             }
         });
@@ -176,10 +180,8 @@ pub fn ConfigView(agent_id: String) -> Element {
                         node.skill_scout_reasoning_effort = resp.skill_scout_reasoning_effort;
                         node.config_loaded = true;
                     }
-                    // Stale continuation (view switched agents mid-fetch, or
-                    // unmounted): the node write above is still valid, but
-                    // unlocking would open the pre-hydration window for the
-                    // wrong agent. try_peek: the signal may be dropped by now.
+                    // Unlocking a view that moved on would open the
+                    // pre-hydration window for the wrong agent.
                     if !matches!(current_config_agent.try_peek(), Ok(c) if *c == id) {
                         return;
                     }
@@ -198,8 +200,8 @@ pub fn ConfigView(agent_id: String) -> Element {
         });
     });
 
-    // Debounced waits DEBOUNCE_MS then rechecks ticket for supersession (Immediate
-    // skips the wait); local-* agents skip Debounced, saving only on Enter/Create.
+    // Debounced saves wait, then recheck their ticket; local drafts save only
+    // on Enter/Create.
     {
         let mounted = mounted.clone();
         let aid = agent_id.clone();
@@ -219,8 +221,7 @@ pub fn ConfigView(agent_id: String) -> Element {
                 if mode == SaveMode::Debounced {
                     gloo_timers::future::TimeoutFuture::new(DEBOUNCE_MS).await;
                     if !mounted.get() {
-                        // Unmounted mid-debounce: call save_agent directly
-                        // (unmount-safe); claim_unmount_flush dedups timers.
+                        // save_agent is unmount-safe; one timer claims the flush.
                         if crate::helpers::hooks::claim_unmount_flush(&flushed_on_unmount) {
                             let _ = save_agent(save_signals, aid_for_save).await;
                         }
@@ -260,7 +261,7 @@ pub fn ConfigView(agent_id: String) -> Element {
                 Ok(p) => *p,
                 Err(_) => return,
             };
-            // Read live from the signal (not a captured bool) — correct even on reuse.
+            // Live read, not a captured bool: correct across component reuse.
             let is_local_now = match current_config_agent.try_read() {
                 Ok(a) => a.starts_with("local-"),
                 Err(_) => return,
@@ -375,18 +376,22 @@ pub fn ConfigView(agent_id: String) -> Element {
             .iter()
             .any(|(_, v)| v.iter().any(|(id, _, _)| id == &scout_model));
 
-    let agent_for_addendum = agent_id.clone();
     let agent_for_model = agent_id.clone();
-    let agent_for_effort = agent_id.clone();
-    let agent_for_scout = agent_id.clone();
-    let agent_for_scout_effort = agent_id.clone();
+    // One optional text field edit: empty clears it; the save then debounces.
+    let set_field = |apply: fn(&mut AgentNode, Option<String>)| {
+        let id = agent_id.clone();
+        move |value: String| {
+            if let Some(node) = graph.write().nodes.get_mut(&id) {
+                apply(node, (!value.is_empty()).then_some(value));
+            }
+            mark_dirty();
+        }
+    };
+    let mut set_addendum = set_field(|node, value| node.prompt_addendum = value);
 
     let status = save_status();
 
-    // Lock inputs until the config fetch lands: pre-hydration edits would be
-    // clobbered by the fetch, and their saves omit the un-hydrated fields.
-    let inputs_locked = !is_local && !prompt_loaded();
-    let scout_locked = scout_inputs_locked(is_local, inputs_locked);
+    let (inputs_locked, scout_locked) = input_locks(is_local, prompt_loaded());
 
     rsx! {
         div {
@@ -421,13 +426,7 @@ pub fn ConfigView(agent_id: String) -> Element {
                     placeholder: "Personality, role, constraints...",
                     disabled: inputs_locked,
                     value: "{addendum}",
-                    oninput: move |evt| {
-                        if let Some(node) = graph.write().nodes.get_mut(&agent_for_addendum) {
-                            let val = evt.value();
-                            node.prompt_addendum = if val.is_empty() { None } else { Some(val) };
-                        }
-                        mark_dirty();
-                    },
+                    oninput: move |evt| set_addendum(evt.value()),
                 }
             }
 
@@ -493,12 +492,7 @@ pub fn ConfigView(agent_id: String) -> Element {
                     hint: "Override the global default",
                     disabled: inputs_locked,
                     value: reasoning_effort.clone(),
-                    on_value: move |val: String| {
-                        if let Some(node) = graph.write().nodes.get_mut(&agent_for_effort) {
-                            node.reasoning_effort = if val.is_empty() { None } else { Some(val) };
-                        }
-                        mark_dirty();
-                    },
+                    on_value: set_field(|node, value| node.reasoning_effort = value),
                     EffortOptions { current: reasoning_effort.clone(), default_label: "Default" }
                 }
             }
@@ -515,12 +509,7 @@ pub fn ConfigView(agent_id: String) -> Element {
                     },
                     disabled: scout_locked,
                     value: scout_model.clone(),
-                    on_value: move |val: String| {
-                        if let Some(node) = graph.write().nodes.get_mut(&agent_for_scout) {
-                            node.skill_scout_model = if val.is_empty() { None } else { Some(val) };
-                        }
-                        mark_dirty();
-                    },
+                    on_value: set_field(|node, value| node.skill_scout_model = value),
                     option { value: "", selected: scout_model.is_empty(), "Global – inherited" }
                     option { value: "@chat", selected: scout_model == "@chat", "Identical to chat" }
                     if !scout_stored_known {
@@ -561,13 +550,7 @@ pub fn ConfigView(agent_id: String) -> Element {
                     },
                     disabled: scout_locked,
                     value: scout_effort.clone(),
-                    on_value: move |val: String| {
-                        if let Some(node) = graph.write().nodes.get_mut(&agent_for_scout_effort) {
-                            node.skill_scout_reasoning_effort =
-                                if val.is_empty() { None } else { Some(val) };
-                        }
-                        mark_dirty();
-                    },
+                    on_value: set_field(|node, value| node.skill_scout_reasoning_effort = value),
                     // Empty: the scout inherits this agent's effort.
                     EffortOptions { current: scout_effort.clone(), default_label: "Default (agent's)" }
                 }
@@ -585,14 +568,12 @@ pub fn ConfigView(agent_id: String) -> Element {
 
                 {
                     // Saturn voice: gold for primary action, --good token for "Saved".
-                    let (label, btn_class) = if status == "Saving..." {
-                        ("Saving...", "text-xs px-3 py-1 bg-gray-700 text-mute rounded cursor-wait")
-                    } else if status == "Saved" {
-                        ("Saved!", "text-xs px-3 py-1 bg-good text-bg font-semibold rounded")
-                    } else {
-                        ("Save", "text-xs px-3 py-1 bg-gold hover:bg-amber text-bg font-semibold rounded transition-colors cursor-pointer")
+                    let (label, btn_class) = match status {
+                        SaveStatus::Saving => ("Saving...", "text-xs px-3 py-1 bg-gray-700 text-mute rounded cursor-wait"),
+                        SaveStatus::Saved => ("Saved!", "text-xs px-3 py-1 bg-good text-bg font-semibold rounded"),
+                        SaveStatus::Idle => ("Save", "text-xs px-3 py-1 bg-gold hover:bg-amber text-bg font-semibold rounded transition-colors cursor-pointer"),
                     };
-                    let is_saving = status == "Saving...";
+                    let is_saving = status == SaveStatus::Saving;
                     rsx! {
                         button {
                             class: "{btn_class}",
@@ -616,47 +597,24 @@ pub fn ConfigView(agent_id: String) -> Element {
 /// UUID, stashes `just_saved`) else update; no-op on empty title. Context-only,
 /// safe post-unmount. `Ok(Some(new_id))` on create, `Ok(None)` no-op/update.
 pub(crate) async fn save_agent(sig: SaveSignals, id: String) -> Result<Option<String>, String> {
-    let SaveSignals { graph, mut ui, .. } = sig;
-    let (
-        title,
-        addendum,
-        model,
-        model_tier,
-        model_binding_edited,
-        reasoning_effort,
-        scout_model,
-        scout_effort,
-        config_loaded,
-    ) = {
-        let g = graph.read();
-        match g.nodes.get(&id) {
-            Some(n) => (
-                n.title.clone(),
-                n.prompt_addendum.clone(),
-                n.model.clone(),
-                n.model_tier.clone(),
-                n.model_binding_edited,
-                n.reasoning_effort.clone(),
-                n.skill_scout_model.clone(),
-                n.skill_scout_reasoning_effort.clone(),
-                n.config_loaded,
-            ),
-            None => return Ok(None),
-        }
+    let SaveSignals {
+        mut graph, mut ui, ..
+    } = sig;
+    let Some(node) = graph.read().nodes.get(&id).cloned() else {
+        return Ok(None);
     };
-
     // Empty title = unsaved local draft waiting on the user; nothing to persist.
-    if title.trim().is_empty() {
+    if node.title.trim().is_empty() {
         return Ok(None);
     }
-
+    let loaded = node.config_loaded;
     let is_local = id.starts_with("local-");
     let result = if is_local {
         api::create_agent(
-            &title,
-            addendum.as_deref(),
-            model.as_deref(),
-            reasoning_effort.as_deref(),
+            &node.title,
+            node.prompt_addendum.as_deref(),
+            node.model.as_deref(),
+            node.reasoning_effort.as_deref(),
         )
         .await
     } else {
@@ -664,67 +622,58 @@ pub(crate) async fn save_agent(sig: SaveSignals, id: String) -> Result<Option<St
         // a rename would clear overrides /graph and SSE payloads don't carry.
         api::update_agent(
             &id,
-            Some(&title),
-            addendum.as_deref(),
-            legacy_model_write(config_loaded, model_binding_edited, model.as_deref()),
+            Some(&node.title),
+            node.prompt_addendum.as_deref(),
+            legacy_model_write(loaded, node.model_binding_edited, node.model.as_deref()),
             None,
-            config_loaded.then_some(reasoning_effort.as_deref()),
+            loaded.then_some(node.reasoning_effort.as_deref()),
             Scouts {
                 skill: ScoutConfig {
-                    model: config_loaded.then_some(scout_model.as_deref()),
-                    effort: config_loaded.then_some(scout_effort.as_deref()),
+                    model: loaded.then_some(node.skill_scout_model.as_deref()),
+                    effort: loaded.then_some(node.skill_scout_reasoning_effort.as_deref()),
                 },
                 ..Default::default()
             },
         )
         .await
     };
-
-    match result {
-        Ok(resp) => {
-            if is_local {
-                replace_node_id(sig, &id, &resp.id);
-                // We just POSTed this node's full config — it is the server state.
-                let mut graph_w = graph;
-                if let Some(node) = graph_w.write().nodes.get_mut(&resp.id) {
-                    node.config_loaded = true;
-                    node.model_binding_edited = false;
-                }
-                // Stash a transient marker on the new UUID's card: replace_node_id
-                // unmounts this view; the re-seeded ConfigView reads it to flash once.
-                if let Ok(mut ui_w) = ui.try_write() {
-                    ui_w.card_mut(&resp.id).just_saved = true;
-                }
-                Ok(Some(resp.id))
-            } else {
-                let mut graph_w = graph;
-                if let Some(node) = graph_w.write().nodes.get_mut(&id) {
-                    if model_binding_edited && node.model == model && node.model_tier == model_tier
-                    {
-                        node.model_binding_edited = false;
-                    }
-                }
-                Ok(None)
+    // Saturn 409s duplicates with `code: name_collision`.
+    let resp = result.map_err(|e| {
+        if e.contains("name_collision") {
+            "This name already exists — rename that agent or pick a different name.".to_string()
+        } else {
+            e
+        }
+    })?;
+    if !is_local {
+        if let Some(live) = graph.write().nodes.get_mut(&id) {
+            if node.model_binding_edited
+                && live.model == node.model
+                && live.model_tier == node.model_tier
+            {
+                live.model_binding_edited = false;
             }
         }
-        Err(e) => {
-            // Saturn 409s duplicates with `code: name_collision`; surface a
-            // human message instead of the raw wire error.
-            let msg = if e.contains("name_collision") {
-                "This name already exists — rename that agent or pick a different name.".to_string()
-            } else {
-                e
-            };
-            Err(msg)
-        }
+        return Ok(None);
     }
+    replace_node_id(sig, &id, &resp.id);
+    // The POST carried this node's full config: it is the server state.
+    if let Some(live) = graph.write().nodes.get_mut(&resp.id) {
+        live.config_loaded = true;
+        live.model_binding_edited = false;
+    }
+    // replace_node_id unmounts this view; the re-seeded one flashes once.
+    if let Ok(mut ui_w) = ui.try_write() {
+        ui_w.card_mut(&resp.id).just_saved = true;
+    }
+    Ok(Some(resp.id))
 }
 
 /// Drives the Save button's status label around [`save_agent`]; called from
 /// both the debounced and immediate (Enter/Save click) save paths.
 async fn perform_save(
     sig: SaveSignals,
-    mut save_status: Signal<&'static str>,
+    mut save_status: Signal<SaveStatus>,
     mut error_msg: Signal<Option<String>>,
     current_config_agent: Signal<String>,
     mounted: Mounted,
@@ -742,7 +691,7 @@ async fn perform_save(
         return;
     }
 
-    save_status.set("Saving...");
+    save_status.set(SaveStatus::Saving);
     error_msg.set(None);
 
     let result = save_agent(sig, id).await;
@@ -752,10 +701,10 @@ async fn perform_save(
         return;
     }
     match result {
-        Ok(_) => save_status.set("Saved"),
+        Ok(_) => save_status.set(SaveStatus::Saved),
         Err(msg) => {
             error_msg.set(Some(msg));
-            save_status.set("");
+            save_status.set(SaveStatus::Idle);
         }
     }
 }
@@ -871,29 +820,18 @@ mod tests {
     }
 
     #[test]
-    fn marker_seeds_saved_for_server_agent() {
-        // First-spawn path: re-keyed UUID card carries the marker → flashes "Saved".
-        assert_eq!(initial_save_status("abc-123-uuid", true), "Saved");
+    fn scout_selects_lock_on_local_drafts_and_inputs_until_hydrated() {
+        assert_eq!(input_locks(true, false), (false, true));
+        assert_eq!(input_locks(true, true), (false, true));
+        assert_eq!(input_locks(false, false), (true, true));
+        assert_eq!(input_locks(false, true), (false, false));
     }
 
     #[test]
-    fn no_marker_means_blank() {
-        // No marker (normal open of an existing agent) → plain "Save" state.
-        assert_eq!(initial_save_status("abc-123-uuid", false), "");
-    }
-
-    #[test]
-    fn local_draft_never_seeds_saved() {
-        // A still-local id was never re-keyed; a stray marker must not flash "Saved".
-        assert_eq!(initial_save_status("local-3", true), "");
-    }
-
-    #[test]
-    fn scout_selects_lock_on_local_drafts() {
-        // POST create has no scout fields — an editable draft select would
-        // silently drop the choice on save.
-        assert!(scout_inputs_locked(true, false));
-        assert!(scout_inputs_locked(false, true));
-        assert!(!scout_inputs_locked(false, false));
+    fn only_a_rekeyed_server_agent_seeds_the_saved_flash() {
+        assert_eq!(initial_save_status("abc-123-uuid", true), SaveStatus::Saved);
+        assert_eq!(initial_save_status("abc-123-uuid", false), SaveStatus::Idle);
+        // A still-local id was never re-keyed; a stray marker must not flash.
+        assert_eq!(initial_save_status("local-3", true), SaveStatus::Idle);
     }
 }

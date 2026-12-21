@@ -2,14 +2,15 @@
 
 use serde::Deserialize;
 
-use super::{api_call, delete, get, post, settings::encode_path_segment, BASE_URL};
+use saturn_app_client::canvas::encode_path_segment;
+
+use super::{delete, get, post};
 
 /// One row of `GET /canvas/members`: owners first, then in join order.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct CanvasMember {
     pub user_id: String,
     /// `None` when the user row is gone.
-    #[serde(default)]
     pub display_name: Option<String>,
     pub role: String,
 }
@@ -27,27 +28,15 @@ pub struct CreatedInvite {
 }
 
 pub async fn fetch_canvas_members() -> Result<Vec<CanvasMember>, String> {
-    api_call(
-        get(&format!("{BASE_URL}/canvas/members")),
-        None,
-        "fetch_canvas_members",
-        false,
-    )
-    .await
+    get("canvas/members").json("fetch_canvas_members").await
 }
 
 pub async fn create_canvas_invite() -> Result<CreatedInvite, String> {
-    api_call(
-        post(&format!("{BASE_URL}/canvas/invites")),
-        None,
-        "create_canvas_invite",
-        false,
-    )
-    .await
+    post("canvas/invites").json("create_canvas_invite").await
 }
 
-fn member_url(user_id: &str) -> String {
-    format!("{BASE_URL}/canvas/members/{}", encode_path_segment(user_id))
+fn member_path(user_id: &str) -> String {
+    format!("canvas/members/{}", encode_path_segment(user_id))
 }
 
 fn remove_outcome(status: u16) -> Result<(), &'static str> {
@@ -62,11 +51,8 @@ fn remove_outcome(status: u16) -> Result<(), &'static str> {
 
 /// `DELETE /canvas/members/{user_id}` (owners only).
 pub async fn remove_canvas_member(user_id: &str) -> Result<(), &'static str> {
-    let status = delete(&member_url(user_id))
-        .send()
-        .await
-        .map_or(0, |response| response.status());
-    remove_outcome(status)
+    let status = delete(member_path(user_id)).status().await;
+    remove_outcome(status.unwrap_or(0))
 }
 
 #[cfg(test)]
@@ -87,9 +73,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(invite.token, "tok");
-        assert_eq!(member_url("a/b"), "/api/v1/canvas/members/a%2Fb");
+        use crate::net::api::url;
+        assert_eq!(url(member_path("a/b")), "/api/v1/canvas/members/a%2Fb");
         saturn_app_client::canvas::with_prefix("/c/x", || {
-            assert_eq!(member_url("u2"), "/c/x/api/v1/canvas/members/u2");
+            assert_eq!(url(member_path("u2")), "/c/x/api/v1/canvas/members/u2");
         });
     }
 

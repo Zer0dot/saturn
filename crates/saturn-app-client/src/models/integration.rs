@@ -1,9 +1,6 @@
-//! Integration types (HTTP/MCP/Schedule/Webhook/Watcher).
-//! - HTTP integrations are always Saturn-substituted; the secret never
-//!   enters the agent's bash (no `credential_handling` field).
-//! - MCP config field is `server_target`, not `server_url` — stdio servers
-//!   carry a command path, not a URL.
-//! - `McpStatus::Connecting` avoids UI flicker during child-process spawns.
+//! Integration wire types (HTTP/MCP/Schedule/Webhook/Watcher).
+//! HTTP secrets are Saturn-substituted and never reach the agent's bash.
+//! MCP uses `server_target`, not a URL: stdio servers carry a command path.
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -43,9 +40,7 @@ pub enum HttpAuthKind {
     Bot,
     ApiKey,
     Basic,
-    /// Credential substituted into the URL via `{{$credential}}` (e.g. a
-    /// Telegram bot token in the path); no `Authorization` header. Not yet
-    /// exposed in the create form.
+    /// Credential substituted into the URL via `{{$credential}}`.
     UrlInline,
 }
 
@@ -90,9 +85,7 @@ pub struct HttpIntegrationConfig {
     pub credential_status: CredentialStatus,
     pub tool_name: String,
     pub tool_description: String,
-    /// When set, Saturn resolves the credential by name against the
-    /// `credentials` table instead of the FK column — used when an HTTP
-    /// integration shares a credential collected by a sibling integration.
+    /// Resolve a credential shared by a sibling integration by name.
     #[serde(default)]
     pub credential_lookup_name: Option<String>,
 }
@@ -140,9 +133,7 @@ pub struct CommonInstall {
     pub slug: String,
 }
 
-/// Saturn runs `poll_command` in the sandbox on a cadence; exit 0 +
-/// non-empty stdout fires a system message (empty stdout = no fire, no LLM
-/// cost). Read-only here — `update_watcher`/`delete_watcher` own the lifecycle.
+/// Sandbox `poll_command` run on a cadence; non-empty stdout fires a message.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WatcherConfig {
     #[serde(default)]
@@ -207,9 +198,7 @@ pub struct Integration {
     pub last_fire_at: Option<i64>,
 }
 
-/// Summary form (`GET /agents/{id}/integrations`); no `config`, instead a
-/// flat `status` string whose meaning depends on `kind` (HTTP →
-/// credential_status, MCP → connection status, schedule/webhook → summary).
+/// Summary form (`GET /agents/{id}/integrations`); `status` depends on `kind`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IntegrationSummary {
     pub id: String,

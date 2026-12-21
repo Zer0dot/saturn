@@ -6,8 +6,6 @@ mod bindings;
 mod bootstrap;
 mod components;
 mod debug_transcript;
-#[cfg(feature = "ui-gallery")]
-mod gallery;
 mod helpers;
 mod models;
 mod net;
@@ -67,11 +65,6 @@ fn main() {
     // Read-only stored-transcript debug root; the server's auth layer gates every row.
     if debug_transcript::requested().is_some() {
         dioxus::launch(debug_transcript::TranscriptViewer);
-        return;
-    }
-    #[cfg(feature = "ui-gallery")]
-    if gallery::requested() {
-        dioxus::launch(gallery::Gallery);
         return;
     }
     #[cfg(target_arch = "wasm32")]
@@ -876,14 +869,6 @@ fn App() -> Element {
     let show_login = bootstrap_complete && !logged_in;
     let show_app = bootstrap_complete && logged_in;
 
-    #[cfg(feature = "ui-gallery")]
-    let spotlight_demo = if use_hook(components::shell::demo_enabled) && !production_ui_on {
-        rsx! { components::shell::SpotlightDemo {} }
-    } else {
-        rsx! {}
-    };
-    #[cfg(not(feature = "ui-gallery"))]
-    let spotlight_demo = rsx! {};
     #[cfg(feature = "ui-production")]
     let production_layer = if production_ui_on && show_app {
         rsx! { production::ProductionRoot {} }
@@ -913,7 +898,6 @@ fn App() -> Element {
             components::tutorial::TutorialOverlay {}
             components::integrations::mcp_form::DesktopHandoff {}
         }
-        {spotlight_demo}
     }
 }
 

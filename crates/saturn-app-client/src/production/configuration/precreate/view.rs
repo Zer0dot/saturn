@@ -19,12 +19,9 @@ fn edit(mut draft: Signal<Draft>, current: Signal<Current>, apply: impl FnOnce(&
 }
 
 #[component]
-pub(super) fn PrecreateView(
-    draft: Signal<Draft>,
-    current: Signal<Current>,
-    models: ModelsState,
-    tiers: TierModelsState,
-) -> Element {
+pub(super) fn PrecreateView(draft: Signal<Draft>, current: Signal<Current>) -> Element {
+    let models = use_context::<Signal<ModelsState>>();
+    let tiers = use_context::<Signal<TierModelsState>>();
     let close = use_callback(move |_: ()| {
         if !current.peek().controls.pending {
             let mut draft = draft;
@@ -44,6 +41,7 @@ pub(super) fn PrecreateView(
     let draft_valid = value.valid();
     let model = value.model.clone().unwrap_or_default();
     let effort = value.effort.clone().unwrap_or_default();
+    let (models, tiers) = (models.read(), tiers.read());
     let choices = super::choices::model_choices(
         tiers.effective_model(None),
         &[

@@ -25,7 +25,7 @@ pub struct Config {
     /// Host address the app port binds on (from `--bind` / `SATURN_BIND`).
     /// Non-loopback exposes an unauthenticated Saturn to that network.
     pub bind: Ipv4Addr,
-    /// Host directory bind-mounted at the guest's `/data` — persists across boots.
+    /// Host directory holding the `/data` block image — persists across boots.
     pub data_dir: PathBuf,
     /// Persisted boot secrets, kept OUTSIDE `data_dir` so they never live on the
     /// guest-visible volume.
@@ -65,6 +65,23 @@ pub struct Config {
     /// client registration pins and turns the runtime routes on. Cleared at
     /// boot when that port is already taken, since the forward would fail.
     pub codex_oauth: bool,
+}
+
+/// CLI flag overrides; `None`/empty/false leaves the env or default in place.
+#[derive(Debug, Default)]
+pub struct Overrides {
+    pub port: Option<u16>,
+    pub bind: Option<Ipv4Addr>,
+    pub image: Option<String>,
+    pub cpus: Option<u32>,
+    pub mem_mib: Option<u32>,
+    pub data_dir: Option<PathBuf>,
+    pub mounts: Vec<String>,
+    pub cap: Option<u32>,
+    pub tool_rounds: Option<u32>,
+    pub max_concurrent: Option<u32>,
+    pub data_size_gib: Option<u64>,
+    pub no_codex_oauth: bool,
 }
 
 impl Config {
@@ -125,30 +142,10 @@ impl Config {
             external_base_url: get("SATURN_API__EXTERNAL_BASE_URL")
                 .map(|raw| canonical_external_base_url(&raw))
                 .transpose()?,
-            cap: match get("SATURN_CAP") {
-                None => None,
-                Some(raw) => Some(raw.parse().map_err(|e| {
-                    anyhow::anyhow!("SATURN_CAP={raw:?} is not a valid value: {e}")
-                })?),
-            },
-            tool_rounds: match get("SATURN_TOOL_ROUNDS") {
-                None => None,
-                Some(raw) => Some(raw.parse().map_err(|e| {
-                    anyhow::anyhow!("SATURN_TOOL_ROUNDS={raw:?} is not a valid value: {e}")
-                })?),
-            },
-            max_concurrent: match get("SATURN_MAX_CONCURRENT") {
-                None => None,
-                Some(raw) => Some(raw.parse().map_err(|e| {
-                    anyhow::anyhow!("SATURN_MAX_CONCURRENT={raw:?} is not a valid value: {e}")
-                })?),
-            },
-            data_size_gib: match get("SATURN_DATA_SIZE_GIB") {
-                None => None,
-                Some(raw) => Some(raw.parse().map_err(|e| {
-                    anyhow::anyhow!("SATURN_DATA_SIZE_GIB={raw:?} is not a valid value: {e}")
-                })?),
-            },
+            cap: parse_opt("SATURN_CAP", &get)?,
+            tool_rounds: parse_opt("SATURN_TOOL_ROUNDS", &get)?,
+            max_concurrent: parse_opt("SATURN_MAX_CONCURRENT", &get)?,
+            data_size_gib: parse_opt("SATURN_DATA_SIZE_GIB", &get)?,
             // On unless explicitly disabled; the boot-time port probe is the
             // other gate.
             codex_oauth: !matches!(get("SATURN_CODEX_OAUTH").as_deref(), Some("0" | "false")),
@@ -157,8 +154,7 @@ impl Config {
         Ok(cfg)
     }
 
-    /// Apply CLI flag overrides (each wins over the env/default it replaces),
-    /// then re-validate — a `--port 0` is as invalid as `SATURN_PORT=0`.
+    /// Positional form of [`Self::apply`] for the CLI entry point.
     #[allow(clippy::too_many_arguments)]
     pub fn apply_overrides(
         &mut self,
@@ -175,43 +171,47 @@ impl Config {
         no_codex_oauth: bool,
         bind: Option<Ipv4Addr>,
     ) -> Result<()> {
+        self.apply(Overrides {
+            port,
+            bind,
+            image,
+            cpus,
+            mem_mib,
+            data_dir,
+            mounts,
+            cap,
+            tool_rounds,
+            max_concurrent,
+            data_size_gib,
+            no_codex_oauth,
+        })
+    }
+
+    /// Apply CLI flag overrides (each wins over the env/default it replaces),
+    /// then re-validate — a `--port 0` is as invalid as `SATURN_PORT=0`.
+    pub fn apply(&mut self, o: Overrides) -> Result<()> {
         // Flag-only opt-out: absent means "leave the env/default alone".
-        if no_codex_oauth {
+        if o.no_codex_oauth {
             self.codex_oauth = false;
         }
-        if let Some(p) = port {
-            self.port = p;
-        }
-        if let Some(b) = bind {
-            self.bind = b;
-        }
-        if cap.is_some() {
-            self.cap = cap;
-        }
-        if tool_rounds.is_some() {
-            self.tool_rounds = tool_rounds;
-        }
-        if max_concurrent.is_some() {
-            self.max_concurrent = max_concurrent;
-        }
-        if data_size_gib.is_some() {
-            self.data_size_gib = data_size_gib;
-        }
-        if let Some(i) = image {
+        self.port = o.port.unwrap_or(self.port);
+        self.bind = o.bind.unwrap_or(self.bind);
+        self.cpus = o.cpus.unwrap_or(self.cpus);
+        self.mem_mib = o.mem_mib.unwrap_or(self.mem_mib);
+        self.cap = o.cap.or(self.cap);
+        self.tool_rounds = o.tool_rounds.or(self.tool_rounds);
+        self.max_concurrent = o.max_concurrent.or(self.max_concurrent);
+        self.data_size_gib = o.data_size_gib.or(self.data_size_gib);
+        if let Some(i) = o.image {
             self.image = i;
         }
-        if let Some(c) = cpus {
-            self.cpus = c;
-        }
-        if let Some(m) = mem_mib {
-            self.mem_mib = m;
-        }
-        if let Some(d) = data_dir {
+        if let Some(d) = o.data_dir {
             self.data_dir = d;
         }
         // Flag wins over env: any `--mount` replaces the SATURN_MOUNTS list whole.
-        if !mounts.is_empty() {
-            self.mounts = mounts
+        if !o.mounts.is_empty() {
+            self.mounts = o
+                .mounts
                 .iter()
                 .map(|s| crate::mounts::parse_spec(s))
                 .collect::<Result<Vec<_>>>()?;
@@ -285,16 +285,18 @@ impl Config {
         self.run_dir.join("passt.log")
     }
 
-    /// passt control-socket path. A unix socket path has a hard `sun_path` cap;
-    /// the XDG run dir is normally short (`/run/user/<uid>/…`), but a deep
-    /// `XDG_RUNTIME_DIR` would overflow it, so fall back to a short per-user
-    /// path under the temp dir when the run-dir path would be too long.
     pub fn passt_sock(&self) -> PathBuf {
-        sock_within_cap(
-            self.run_dir.join("passt.sock"),
-            std::env::temp_dir(),
-            &format!("saturn-selfhost-{}.sock", sock_uid()),
-        )
+        self.capped_sock("passt.sock", "")
+    }
+
+    /// A unix socket path has a hard `sun_path` cap; a deep `XDG_RUNTIME_DIR`
+    /// would overflow it, so fall back to a short per-user temp-dir path.
+    fn capped_sock(&self, name: &str, suffix: &str) -> PathBuf {
+        let preferred = self.run_dir.join(name);
+        if preferred.as_os_str().len() <= SOCK_PATH_MAX {
+            return preferred;
+        }
+        std::env::temp_dir().join(format!("saturn-selfhost-{}{suffix}.sock", sock_uid()))
     }
 
     /// gvproxy pidfile path — same lifecycle role as [`Self::passt_pid_file`],
@@ -304,23 +306,14 @@ impl Config {
     }
 
     /// gvproxy's unixgram vfkit socket — the net device endpoint libkrun sends
-    /// guest frames to. Capped like [`Self::passt_sock`].
+    /// guest frames to.
     pub fn gvproxy_vfkit_sock(&self) -> PathBuf {
-        sock_within_cap(
-            self.run_dir.join("gvproxy-net.sock"),
-            std::env::temp_dir(),
-            &format!("saturn-selfhost-{}-net.sock", sock_uid()),
-        )
+        self.capped_sock("gvproxy-net.sock", "-net")
     }
 
-    /// gvproxy's control API socket — carries the host->guest port-forward
-    /// expose request. Capped like [`Self::passt_sock`].
+    /// gvproxy's control API socket — carries the port-forward expose requests.
     pub fn gvproxy_api_sock(&self) -> PathBuf {
-        sock_within_cap(
-            self.run_dir.join("gvproxy-api.sock"),
-            std::env::temp_dir(),
-            &format!("saturn-selfhost-{}-api.sock", sock_uid()),
-        )
+        self.capped_sock("gvproxy-api.sock", "-api")
     }
 
     /// Generated gvproxy stack config (suppresses its guest->host conveniences).
@@ -334,9 +327,9 @@ impl Config {
         self.run_dir.join("gvproxy.log")
     }
 
-    /// The `0700` boot-share dir under the tmpfs run dir. Holds only the `0600`
-    /// guest env file, delivered over a dedicated virtio-fs share so the secrets
-    /// never ride the guest kernel cmdline. Rewritten each `up`.
+    /// The `0700` boot-share dir under the tmpfs run dir. Holds the `0600` guest
+    /// env file and boot helpers, delivered over a dedicated virtio-fs share so
+    /// the secrets never ride the guest kernel cmdline. Rewritten each `up`.
     pub fn boot_dir(&self) -> PathBuf {
         self.run_dir.join("boot")
     }
@@ -363,27 +356,10 @@ const SOCK_PATH_MAX: usize = 107;
 #[cfg(target_os = "macos")]
 const SOCK_PATH_MAX: usize = 103;
 
-/// The current uid for a per-user temp-fallback socket name; `0` where unavailable
-/// (the socket is still unique per boot via the fixed `saturn-selfhost` basename).
+/// The current uid for a per-user temp-fallback socket name.
 fn sock_uid() -> u32 {
     // SAFETY: getuid has no failure mode and no memory effects.
-    #[cfg(unix)]
-    {
-        unsafe { libc::getuid() }
-    }
-    #[cfg(not(unix))]
-    {
-        0
-    }
-}
-
-/// Keep a backend socket under the unix-socket path cap: use `preferred` when it
-/// fits, else the short `<tmp>/<fallback_name>`. Pure for testing.
-fn sock_within_cap(preferred: PathBuf, tmp: PathBuf, fallback_name: &str) -> PathBuf {
-    if preferred.as_os_str().len() <= SOCK_PATH_MAX {
-        return preferred;
-    }
-    tmp.join(fallback_name)
+    unsafe { libc::getuid() }
 }
 
 /// Trusted runtime configuration is normalized separately from strict browser
@@ -427,17 +403,26 @@ where
     T: std::str::FromStr,
     T::Err: std::fmt::Display,
 {
-    match get(key) {
-        None => Ok(default),
-        Some(raw) => raw
-            .parse()
-            .map_err(|e| anyhow::anyhow!("{key}={raw:?} is not a valid value: {e}")),
-    }
+    Ok(parse_opt(key, get)?.unwrap_or(default))
+}
+
+fn parse_opt<T>(key: &str, get: &impl Fn(&str) -> Option<String>) -> Result<Option<T>>
+where
+    T: std::str::FromStr,
+    T::Err: std::fmt::Display,
+{
+    get(key)
+        .map(|raw| {
+            raw.parse()
+                .map_err(|e| anyhow::anyhow!("{key}={raw:?} is not a valid value: {e}"))
+        })
+        .transpose()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fsutil::scratch;
     use std::collections::HashMap;
 
     fn cfg(env: &[(&str, &str)]) -> Result<Config> {
@@ -510,22 +495,29 @@ mod tests {
             PathBuf::from("/home/u/.config/saturn-selfhost/secrets.env")
         );
         assert_eq!(
-            c.log_file(),
-            PathBuf::from("/run/user/1000/saturn-selfhost/vm.log")
-        );
-        assert_eq!(
             c.image_dir,
             PathBuf::from("/home/u/.cache/saturn-selfhost/rootfs")
         );
-        // passt lifecycle files live in the (short) run dir alongside vm.pid.
-        assert_eq!(
-            c.passt_pid_file(),
-            PathBuf::from("/run/user/1000/saturn-selfhost/passt.pid")
-        );
-        assert_eq!(
-            c.passt_sock(),
-            PathBuf::from("/run/user/1000/saturn-selfhost/passt.sock")
-        );
+    }
+
+    #[test]
+    fn run_state_lives_in_the_short_run_dir() {
+        let c = cfg(&[]).unwrap();
+        let run = Path::new("/run/user/1000/saturn-selfhost");
+        for (path, name) in [
+            (c.log_file(), "vm.log"),
+            (c.passt_pid_file(), "passt.pid"),
+            (c.passt_sock(), "passt.sock"),
+            // Backend logs stay off vm.log, which libkrun truncates at VM start.
+            (c.passt_log_file(), "passt.log"),
+            (c.gvproxy_log_file(), "gvproxy.log"),
+            (c.gvproxy_pid_file(), "gvproxy.pid"),
+            (c.gvproxy_vfkit_sock(), "gvproxy-net.sock"),
+            (c.gvproxy_api_sock(), "gvproxy-api.sock"),
+            (c.gvproxy_config_file(), "gvproxy.yaml"),
+        ] {
+            assert_eq!(path, run.join(name));
+        }
     }
 
     #[test]
@@ -568,28 +560,51 @@ mod tests {
     }
 
     #[test]
-    fn cap_parses_from_env_and_flag_wins() {
-        assert_eq!(cfg(&[]).unwrap().cap, None);
-        assert_eq!(cfg(&[("SATURN_CAP", "30")]).unwrap().cap, Some(30));
-        assert!(cfg(&[("SATURN_CAP", "lots")]).is_err());
-
-        let mut c = cfg(&[("SATURN_CAP", "30")]).unwrap();
-        c.apply_overrides(
-            None,
-            None,
-            None,
-            None,
-            None,
-            vec![],
-            Some(20),
-            None,
-            None,
-            None,
-            false,
-            None,
-        )
-        .unwrap();
-        assert_eq!(c.cap, Some(20));
+    fn optional_knobs_parse_from_env_and_flag_wins() {
+        type Knob = fn(&Config) -> Option<u64>;
+        let cases: [(&str, Overrides, Knob); 4] = [
+            (
+                "SATURN_CAP",
+                Overrides {
+                    cap: Some(20),
+                    ..Default::default()
+                },
+                |c| c.cap.map(u64::from),
+            ),
+            (
+                "SATURN_TOOL_ROUNDS",
+                Overrides {
+                    tool_rounds: Some(20),
+                    ..Default::default()
+                },
+                |c| c.tool_rounds.map(u64::from),
+            ),
+            (
+                "SATURN_MAX_CONCURRENT",
+                Overrides {
+                    max_concurrent: Some(20),
+                    ..Default::default()
+                },
+                |c| c.max_concurrent.map(u64::from),
+            ),
+            (
+                "SATURN_DATA_SIZE_GIB",
+                Overrides {
+                    data_size_gib: Some(20),
+                    ..Default::default()
+                },
+                |c| c.data_size_gib,
+            ),
+        ];
+        for (key, flag, knob) in cases {
+            assert_eq!(knob(&cfg(&[]).unwrap()), None, "{key}");
+            assert!(cfg(&[(key, "lots")]).is_err(), "{key}");
+            let mut c = cfg(&[(key, "30")]).unwrap();
+            assert_eq!(knob(&c), Some(30), "{key}");
+            c.apply(flag).unwrap();
+            // Only this knob moves: every sibling keeps its env/default value.
+            assert_eq!(c, cfg(&[(key, "20")]).unwrap(), "{key}");
+        }
     }
 
     #[test]
@@ -602,174 +617,26 @@ mod tests {
         assert!(cfg(&[("SATURN_BIND", "not-an-ip")]).is_err());
 
         let mut c = cfg(&[("SATURN_BIND", "0.0.0.0")]).unwrap();
-        c.apply_overrides(
-            None,
-            None,
-            None,
-            None,
-            None,
-            vec![],
-            None,
-            None,
-            None,
-            None,
-            false,
-            Some(Ipv4Addr::new(100, 64, 0, 5)),
-        )
+        c.apply(Overrides {
+            bind: Some(Ipv4Addr::new(100, 64, 0, 5)),
+            ..Default::default()
+        })
         .unwrap();
         assert_eq!(c.bind, Ipv4Addr::new(100, 64, 0, 5));
     }
 
     #[test]
-    fn app_url_uses_localhost_for_loopback_and_unspecified_bind() {
+    fn app_url_stays_localhost_for_every_bind() {
         let mut c = cfg(&[]).unwrap();
         c.port = 9000;
-        assert_eq!(c.app_url(), "http://localhost:9000");
-        c.bind = Ipv4Addr::UNSPECIFIED;
-        assert_eq!(c.app_url(), "http://localhost:9000");
-    }
-
-    #[test]
-    fn app_url_stays_localhost_for_a_non_loopback_bind() {
-        let mut c = cfg(&[]).unwrap();
-        c.port = 9000;
-        c.bind = Ipv4Addr::new(100, 64, 0, 5);
-        assert_eq!(c.app_url(), "http://localhost:9000");
-    }
-
-    #[test]
-    fn tool_rounds_parses_from_env_and_flag_wins() {
-        assert_eq!(cfg(&[]).unwrap().tool_rounds, None);
-        assert_eq!(
-            cfg(&[("SATURN_TOOL_ROUNDS", "250")]).unwrap().tool_rounds,
-            Some(250)
-        );
-        assert!(cfg(&[("SATURN_TOOL_ROUNDS", "lots")]).is_err());
-
-        let mut c = cfg(&[("SATURN_TOOL_ROUNDS", "250")]).unwrap();
-        c.apply_overrides(
-            None,
-            None,
-            None,
-            None,
-            None,
-            vec![],
-            None,
-            Some(500),
-            None,
-            None,
-            false,
-            None,
-        )
-        .unwrap();
-        assert_eq!(c.tool_rounds, Some(500));
-    }
-
-    #[test]
-    fn zero_tool_rounds_flag_is_rejected() {
-        let mut c = cfg(&[]).unwrap();
-        assert!(c
-            .apply_overrides(
-                None,
-                None,
-                None,
-                None,
-                None,
-                vec![],
-                None,
-                Some(0),
-                None,
-                None,
-                false,
-                None
-            )
-            .is_err());
-    }
-
-    #[test]
-    fn max_concurrent_parses_from_env_and_flag_wins() {
-        assert_eq!(cfg(&[]).unwrap().max_concurrent, None);
-        assert_eq!(
-            cfg(&[("SATURN_MAX_CONCURRENT", "10")])
-                .unwrap()
-                .max_concurrent,
-            Some(10)
-        );
-        assert!(cfg(&[("SATURN_MAX_CONCURRENT", "lots")]).is_err());
-
-        let mut c = cfg(&[("SATURN_MAX_CONCURRENT", "10")]).unwrap();
-        c.apply_overrides(
-            None,
-            None,
-            None,
-            None,
-            None,
-            vec![],
-            None,
-            None,
-            Some(25),
-            None,
-            false,
-            None,
-        )
-        .unwrap();
-        assert_eq!(c.max_concurrent, Some(25));
-        // Positional-arg transposition guard: sibling knobs must stay untouched.
-        assert_eq!(c.cap, None);
-        assert_eq!(c.tool_rounds, None);
-        assert_eq!(c.data_size_gib, None);
-        assert_eq!(c.bind, Ipv4Addr::LOCALHOST);
-    }
-
-    #[test]
-    fn zero_max_concurrent_flag_is_rejected() {
-        let mut c = cfg(&[]).unwrap();
-        assert!(c
-            .apply_overrides(
-                None,
-                None,
-                None,
-                None,
-                None,
-                vec![],
-                None,
-                None,
-                Some(0),
-                None,
-                false,
-                None
-            )
-            .is_err());
-    }
-
-    #[test]
-    fn data_size_parses_from_env_and_flag_wins() {
-        assert_eq!(cfg(&[]).unwrap().data_size_gib, None);
-        assert_eq!(
-            cfg(&[("SATURN_DATA_SIZE_GIB", "32")])
-                .unwrap()
-                .data_size_gib,
-            Some(32)
-        );
-        assert!(cfg(&[("SATURN_DATA_SIZE_GIB", "lots")]).is_err());
-
-        let mut c = cfg(&[("SATURN_DATA_SIZE_GIB", "32")]).unwrap();
-        c.apply_overrides(
-            None,
-            None,
-            None,
-            None,
-            None,
-            vec![],
-            None,
-            None,
-            None,
-            Some(64),
-            false,
-            None,
-        )
-        .unwrap();
-        assert_eq!(c.data_size_gib, Some(64));
+        for bind in [
+            Ipv4Addr::LOCALHOST,
+            Ipv4Addr::UNSPECIFIED,
+            Ipv4Addr::new(100, 64, 0, 5),
+        ] {
+            c.bind = bind;
+            assert_eq!(c.app_url(), "http://localhost:9000");
+        }
     }
 
     /// The flag frees host :1455 for the `codex` CLI; absent must not force it
@@ -777,39 +644,15 @@ mod tests {
     #[test]
     fn no_codex_oauth_flag_overrides_the_default_and_absence_preserves_env() {
         let mut c = cfg(&[]).unwrap();
-        c.apply_overrides(
-            None,
-            None,
-            None,
-            None,
-            None,
-            vec![],
-            None,
-            None,
-            None,
-            None,
-            true,
-            None,
-        )
+        c.apply(Overrides {
+            no_codex_oauth: true,
+            ..Default::default()
+        })
         .unwrap();
         assert!(!c.codex_oauth);
 
         let mut off = cfg(&[("SATURN_CODEX_OAUTH", "0")]).unwrap();
-        off.apply_overrides(
-            None,
-            None,
-            None,
-            None,
-            None,
-            vec![],
-            None,
-            None,
-            None,
-            None,
-            false,
-            None,
-        )
-        .unwrap();
+        off.apply(Overrides::default()).unwrap();
         assert!(!off.codex_oauth, "no flag must not re-enable it");
     }
 
@@ -825,99 +668,25 @@ mod tests {
     }
 
     #[test]
-    fn zero_data_size_flag_is_rejected() {
+    fn sock_falls_back_to_distinct_capped_tmp_paths_when_run_dir_is_too_long() {
         let mut c = cfg(&[]).unwrap();
-        assert!(c
-            .apply_overrides(
-                None,
-                None,
-                None,
-                None,
-                None,
-                vec![],
-                None,
-                None,
-                None,
-                Some(0),
-                false,
-                None
-            )
-            .is_err());
-    }
-
-    #[test]
-    fn sock_falls_back_to_tmp_when_run_dir_is_too_long() {
-        // A short run dir keeps the socket beside the pidfile.
-        let short = PathBuf::from("/run/user/1000/saturn-selfhost/passt.sock");
-        assert_eq!(
-            sock_within_cap(
-                short.clone(),
-                PathBuf::from("/tmp"),
-                "saturn-selfhost-1000.sock"
-            ),
-            short
-        );
-        // A run dir that would overflow sun_path falls back to a short per-user
-        // temp path — the backend rejects an over-long socket path outright.
-        let long_dir = PathBuf::from(format!("/{}/saturn-selfhost", "x".repeat(120)));
-        let got = sock_within_cap(
-            long_dir.join("passt.sock"),
-            PathBuf::from("/tmp"),
-            "saturn-selfhost-1000.sock",
-        );
-        assert_eq!(got, PathBuf::from("/tmp/saturn-selfhost-1000.sock"));
-        assert!(got.as_os_str().len() <= SOCK_PATH_MAX);
-    }
-
-    #[test]
-    fn gvproxy_paths_live_in_the_run_dir() {
-        let c = cfg(&[]).unwrap();
-        assert_eq!(
-            c.gvproxy_pid_file(),
-            PathBuf::from("/run/user/1000/saturn-selfhost/gvproxy.pid")
-        );
-        assert_eq!(
-            c.gvproxy_vfkit_sock(),
-            PathBuf::from("/run/user/1000/saturn-selfhost/gvproxy-net.sock")
-        );
-        assert_eq!(
-            c.gvproxy_api_sock(),
-            PathBuf::from("/run/user/1000/saturn-selfhost/gvproxy-api.sock")
-        );
-        assert_eq!(
-            c.gvproxy_config_file(),
-            PathBuf::from("/run/user/1000/saturn-selfhost/gvproxy.yaml")
-        );
-    }
-
-    #[test]
-    fn gvproxy_sock_fallbacks_are_distinct_and_capped() {
-        // The two gvproxy sockets must never collide with each other (or passt's)
-        // in the temp-dir fallback, and both must respect the sun_path cap.
-        let long_dir = PathBuf::from(format!("/{}/saturn-selfhost", "x".repeat(120)));
-        let net = sock_within_cap(
-            long_dir.join("gvproxy-net.sock"),
-            PathBuf::from("/tmp"),
-            "saturn-selfhost-1000-net.sock",
-        );
-        let api = sock_within_cap(
-            long_dir.join("gvproxy-api.sock"),
-            PathBuf::from("/tmp"),
-            "saturn-selfhost-1000-api.sock",
-        );
-        assert_ne!(net, api);
-        assert!(net.as_os_str().len() <= SOCK_PATH_MAX);
-        assert!(api.as_os_str().len() <= SOCK_PATH_MAX);
-    }
-
-    #[test]
-    fn backend_logs_are_distinct_from_the_truncated_console_log() {
-        // libkrun truncates the console log at VM start; a backend sharing it
-        // would lose its pre-boot startup lines.
-        let c = cfg(&[]).unwrap();
-        assert_ne!(c.passt_log_file(), c.log_file());
-        assert_ne!(c.gvproxy_log_file(), c.log_file());
-        assert_ne!(c.passt_log_file(), c.gvproxy_log_file());
+        // The backend rejects an over-long socket path outright.
+        c.run_dir = PathBuf::from(format!("/{}/saturn-selfhost", "x".repeat(120)));
+        let uid = sock_uid();
+        let mut fallbacks = Vec::new();
+        for (got, suffix) in [
+            (c.passt_sock(), ""),
+            (c.gvproxy_vfkit_sock(), "-net"),
+            (c.gvproxy_api_sock(), "-api"),
+        ] {
+            let name = format!("saturn-selfhost-{uid}{suffix}.sock");
+            assert_eq!(got, std::env::temp_dir().join(name));
+            assert!(got.as_os_str().len() <= SOCK_PATH_MAX);
+            fallbacks.push(got);
+        }
+        fallbacks.sort();
+        fallbacks.dedup();
+        assert_eq!(fallbacks.len(), 3, "fallback sockets must never collide");
     }
 
     #[test]
@@ -955,53 +724,70 @@ mod tests {
     #[test]
     fn flags_win_over_env() {
         let mut c = cfg(&[("SATURN_PORT", "9000"), ("SATURN_CPUS", "8")]).unwrap();
-        c.apply_overrides(
-            Some(7000),
-            None,
-            None,
-            None,
-            None,
-            vec![],
-            None,
-            None,
-            None,
-            None,
-            false,
-            None,
-        )
+        c.apply(Overrides {
+            port: Some(7000),
+            ..Default::default()
+        })
         .unwrap();
         assert_eq!(c.port, 7000, "flag must override env");
         assert_eq!(c.cpus, 8, "untouched knob keeps its env value");
     }
 
     #[test]
-    fn zero_flag_override_is_rejected() {
+    fn positional_overrides_land_on_their_own_fields() {
+        let host = scratch();
         let mut c = cfg(&[]).unwrap();
-        assert!(c
-            .apply_overrides(
-                Some(0),
-                None,
-                None,
-                None,
-                None,
-                vec![],
-                None,
-                None,
-                None,
-                None,
-                false,
-                None
-            )
-            .is_err());
+        c.apply_overrides(
+            Some(7001),
+            Some("img".into()),
+            Some(3),
+            Some(1025),
+            Some("/d".into()),
+            vec![host.to_str().unwrap().to_string()],
+            Some(11),
+            Some(12),
+            Some(13),
+            Some(14),
+            true,
+            Some(Ipv4Addr::new(100, 64, 0, 5)),
+        )
+        .unwrap();
+        assert_eq!(
+            (c.port, c.image.as_str(), c.cpus, c.mem_mib),
+            (7001, "img", 3, 1025)
+        );
+        assert_eq!(c.data_dir, PathBuf::from("/d"));
+        assert_eq!(c.mounts[0].host, host);
+        assert_eq!(
+            (c.cap, c.tool_rounds, c.max_concurrent, c.data_size_gib),
+            (Some(11), Some(12), Some(13), Some(14))
+        );
+        assert!(!c.codex_oauth);
+        assert_eq!(c.bind, Ipv4Addr::new(100, 64, 0, 5));
     }
 
-    fn scratch() -> PathBuf {
-        use std::sync::atomic::{AtomicU32, Ordering};
-        static N: AtomicU32 = AtomicU32::new(0);
-        let n = N.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("saturn-cfg-test-{}-{n}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir.canonicalize().unwrap()
+    #[test]
+    fn zero_flag_overrides_are_rejected() {
+        for flag in [
+            Overrides {
+                port: Some(0),
+                ..Default::default()
+            },
+            Overrides {
+                tool_rounds: Some(0),
+                ..Default::default()
+            },
+            Overrides {
+                max_concurrent: Some(0),
+                ..Default::default()
+            },
+            Overrides {
+                data_size_gib: Some(0),
+                ..Default::default()
+            },
+        ] {
+            assert!(cfg(&[]).unwrap().apply(flag).is_err());
+        }
     }
 
     #[test]
@@ -1017,20 +803,10 @@ mod tests {
         let env_host = scratch();
         let flag_host = scratch();
         let mut c = cfg(&[("SATURN_MOUNTS", env_host.to_str().unwrap())]).unwrap();
-        c.apply_overrides(
-            None,
-            None,
-            None,
-            None,
-            None,
-            vec![flag_host.to_str().unwrap().to_string()],
-            None,
-            None,
-            None,
-            None,
-            false,
-            None,
-        )
+        c.apply(Overrides {
+            mounts: vec![flag_host.to_str().unwrap().to_string()],
+            ..Default::default()
+        })
         .unwrap();
         assert_eq!(c.mounts.len(), 1);
         assert_eq!(
@@ -1043,21 +819,7 @@ mod tests {
     fn no_flag_mounts_keeps_env_mounts() {
         let env_host = scratch();
         let mut c = cfg(&[("SATURN_MOUNTS", env_host.to_str().unwrap())]).unwrap();
-        c.apply_overrides(
-            None,
-            None,
-            None,
-            None,
-            None,
-            vec![],
-            None,
-            None,
-            None,
-            None,
-            false,
-            None,
-        )
-        .unwrap();
+        c.apply(Overrides::default()).unwrap();
         assert_eq!(c.mounts.len(), 1);
         assert_eq!(c.mounts[0].host, env_host);
     }

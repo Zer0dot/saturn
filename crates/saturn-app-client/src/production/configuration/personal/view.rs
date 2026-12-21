@@ -159,7 +159,7 @@ pub(super) fn runtime(mut controller: Controller) -> Element {
                     let Some(input) = backup_input() else { return; };
                     let file = input.files().and_then(|files| files.get(0)); input.set_value("");
                     if !import_confirm.live() { return; }
-                    let confirmed = web_sys::window().and_then(|window| window.confirm_with_message("Import this canvas? This REPLACES all current agents, messages, integrations and history, then restarts Saturn. This cannot be undone.").ok()).unwrap_or(false);
+                    let confirmed = super::super::providers::actions::confirm("Import this canvas? This REPLACES all current agents, messages, integrations and history, then restarts Saturn. This cannot be undone.");
                     if confirmed { if let Some(file) = file { import_confirm.clone().import(file); } }
                 }
             }

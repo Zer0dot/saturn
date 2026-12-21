@@ -63,7 +63,7 @@ fn rows(container: &web_sys::Element) -> impl Iterator<Item = (web_sys::Element,
 
 impl Anchor {
     pub(super) fn capture(sid: &str) -> Option<Self> {
-        let container = web_sys::window()?.document()?.get_element_by_id(sid)?;
+        let container = super::element::<web_sys::Element>(sid)?;
         let bounds = container.get_bounding_client_rect();
         rows(&container).find_map(|(row, ids)| {
             let rect = row.get_bounding_client_rect();

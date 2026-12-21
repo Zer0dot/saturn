@@ -60,6 +60,17 @@ fn launch(name: &'static str, script: &Path) -> Launch {
     }
 }
 
+/// A plan running each named script from `dir`, with an empty log.
+fn plan_in(dir: &Path, children: &[(&'static str, &Path)]) -> Plan {
+    let plan = Plan {
+        cwd: dir.to_path_buf(),
+        log: dir.join("native.log"),
+        children: children.iter().map(|&(n, s)| launch(n, s)).collect(),
+    };
+    fs::write(&plan.log, "").unwrap();
+    plan
+}
+
 fn wait_for(path: &Path, want: usize) -> String {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -74,34 +85,20 @@ fn wait_for(path: &Path, want: usize) -> String {
 #[test]
 fn mode_prefers_flag_then_env_then_persisted_then_install_shape() {
     use Mode::*;
-    let pick = |flag, env, persisted, vm_data| {
+    for (flag, env, persisted, vm_data, want) in [
+        (None, None, None, false, (Native, Source::Default)),
+        (None, None, None, true, (Vm, Source::Default)),
+        (None, None, Some(Native), true, (Native, Source::Persisted)),
+        (None, None, Some(Vm), false, (Vm, Source::Persisted)),
+        (None, Some("native"), Some(Vm), true, (Native, Source::Env)),
+        (None, Some("vm"), Some(Native), false, (Vm, Source::Env)),
+        (Some(Vm), Some("native"), None, false, (Vm, Source::Flag)),
+        (Some(Native), Some("vm"), None, true, (Native, Source::Flag)),
+        (None, Some(""), None, false, (Native, Source::Default)),
+    ] {
         let c = resolve_mode(flag, env, persisted, vm_data).unwrap();
-        (c.mode, c.source)
-    };
-    assert_eq!(pick(None, None, None, false), (Native, Source::Default));
-    assert_eq!(pick(None, None, None, true), (Vm, Source::Default));
-    assert_eq!(
-        pick(None, None, Some(Native), true),
-        (Native, Source::Persisted)
-    );
-    assert_eq!(pick(None, None, Some(Vm), false), (Vm, Source::Persisted));
-    assert_eq!(
-        pick(None, Some("native"), Some(Vm), true),
-        (Native, Source::Env)
-    );
-    assert_eq!(
-        pick(None, Some("vm"), Some(Native), false),
-        (Vm, Source::Env)
-    );
-    assert_eq!(
-        pick(Some(Vm), Some("native"), None, false),
-        (Vm, Source::Flag)
-    );
-    assert_eq!(
-        pick(Some(Native), Some("vm"), None, true),
-        (Native, Source::Flag)
-    );
-    assert_eq!(pick(None, Some(""), None, false), (Native, Source::Default));
+        assert_eq!((c.mode, c.source), want, "{flag:?} {env:?} {persisted:?}");
+    }
     let err = resolve_mode(None, Some("docker"), None, false).unwrap_err();
     assert!(err.to_string().contains("SATURN_MODE"), "{err}");
 }
@@ -212,6 +209,7 @@ fn layout_lives_under_the_data_dir_with_private_state() {
     let dir = scratch();
     let layout = Layout::new(&dir.join("home-data"));
     assert_eq!(layout.root, dir.join("home-data/native"));
+    assert_eq!(layout.bundles(), dir.join("home-data/native/bundle"));
     layout.create().unwrap();
     for sub in [
         "state",
@@ -489,12 +487,7 @@ fn supervise_restarts_only_saturn_on_import_exit_then_stops_the_rest() {
         &viz,
         &format!("echo $$ >> {}\nexec sleep 600", viz_pid.display()),
     );
-    let plan = Plan {
-        cwd: dir.clone(),
-        log: dir.join("native.log"),
-        children: vec![launch("saturn-app-server", &viz), launch("saturn", &saturn)],
-    };
-    fs::write(&plan.log, "").unwrap();
+    let plan = plan_in(&dir, &[("saturn-app-server", &viz), ("saturn", &saturn)]);
     assert_eq!(supervise(&plan).unwrap(), 3);
     assert_eq!(fs::read_to_string(&runs).unwrap().lines().count(), 2);
     let viz_runs = wait_for(&viz_pid, 1);
@@ -520,12 +513,7 @@ fn supervise_stops_the_stack_when_another_child_exits_75() {
             saturn_pid.display()
         ),
     );
-    let plan = Plan {
-        cwd: dir.clone(),
-        log: dir.join("native.log"),
-        children: vec![launch("caddy", &caddy), launch("saturn", &saturn)],
-    };
-    fs::write(&plan.log, "").unwrap();
+    let plan = plan_in(&dir, &[("caddy", &caddy), ("saturn", &saturn)]);
     assert_eq!(supervise(&plan).unwrap(), 75);
     let pid: i32 = wait_for(&saturn_pid, 1).trim().parse().unwrap();
     assert!(!crate::proc::is_alive(pid));
@@ -540,12 +528,7 @@ fn children_get_only_launcher_chosen_saturn_env_and_run_in_the_root() {
         &program,
         &format!("env > {o}\npwd >> {o}", o = out.display()),
     );
-    let plan = Plan {
-        cwd: dir.clone(),
-        log: dir.join("native.log"),
-        children: vec![],
-    };
-    fs::write(&plan.log, "").unwrap();
+    let plan = plan_in(&dir, &[]);
     let mut child = launch("saturn", &program);
     child.env = vec![("SATURN_SELFHOST__NATIVE".into(), "true".into())];
     let inherited: Vec<(std::ffi::OsString, std::ffi::OsString)> = vec![
@@ -617,6 +600,7 @@ fn protected_paths_cover_secrets_state_and_generated_config() {
         layout.config(),
         layout.logs(),
         layout.root.join("caddy"),
+        layout.bundles(),
         cfg.data_dir.join("data.img"),
         cfg.data_dir.join("data-locked.img"),
         cfg.run_dir.clone(),
@@ -643,12 +627,7 @@ fn spawn_hands_saturn_its_secrets_in_a_private_file() {
     let mut child = launch("saturn", &program);
     child.args.push(file.to_str().unwrap().into());
     child.secrets = Some((file.clone(), secrets_body(&secrets())));
-    let plan = Plan {
-        cwd: dir.clone(),
-        log: dir.join("native.log"),
-        children: vec![],
-    };
-    fs::write(&plan.log, "").unwrap();
+    let plan = plan_in(&dir, &[]);
     assert!(spawn(&plan, &child).unwrap().wait().unwrap().success());
     let seen = fs::read_to_string(&out).unwrap();
     assert!(seen.contains(&format!(
@@ -676,12 +655,7 @@ fn supervise_stops_everything_when_saturn_crashes() {
             viz_pid.display()
         ),
     );
-    let plan = Plan {
-        cwd: dir.clone(),
-        log: dir.join("native.log"),
-        children: vec![launch("saturn-app-server", &viz), launch("saturn", &saturn)],
-    };
-    fs::write(&plan.log, "").unwrap();
+    let plan = plan_in(&dir, &[("saturn-app-server", &viz), ("saturn", &saturn)]);
     assert_eq!(supervise(&plan).unwrap(), 1);
     let pid: i32 = wait_for(&viz_pid, 1).trim().parse().unwrap();
     assert!(
@@ -815,20 +789,6 @@ fn update_fetches_the_bundle_for_the_version_self_update_installed() {
         update_target(&Err(anyhow::anyhow!("offline")), "0.2.0"),
         None
     );
-}
-
-#[test]
-fn layout_installs_bundles_under_the_native_root() {
-    let layout = Layout::new(Path::new("/d"));
-    assert_eq!(layout.bundles(), PathBuf::from("/d/native/bundle"));
-}
-
-#[test]
-fn installed_bundles_are_protected_from_agent_file_tools() {
-    let dir = scratch();
-    let cfg = cfg_at(&dir);
-    let layout = Layout::new(&cfg.data_dir);
-    assert!(protected_paths(&cfg, &layout).contains(&layout.bundles()));
 }
 
 #[test]
@@ -978,6 +938,8 @@ print(job.pid)
     std::io::Read::read_to_string(&mut leader.stdout.take().unwrap(), &mut line).unwrap();
     let job: i32 = line.trim().parse().unwrap();
     assert!(crate::proc::session_members(leader.id() as i32, 0).contains(&job));
+    let started = crate::proc::start_time(job).unwrap();
+    assert!(!crate::proc::session_members(leader.id() as i32, started + 1).contains(&job));
     session::drain(&leader, &record);
     leader.wait().unwrap();
     assert!(!record.exists());

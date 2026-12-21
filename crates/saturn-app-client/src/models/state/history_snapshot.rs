@@ -269,15 +269,10 @@ mod merge_history_tests {
 
     fn entry(seq: Option<i64>, content: &str, ts: f64) -> HistoryEntry {
         HistoryEntry {
-            integration_ids: Vec::new(),
-            origin: None,
-            msg_type: None,
-            message_id: None,
-            role: "user".to_string(),
-            content: serde_json::Value::String(content.to_string()),
+            content: content.into(),
             created_at: ts,
             seq,
-            from: Some("user:u1:User".to_string()),
+            ..HistoryEntry::test_row(0, "user", "user:u1:User")
         }
     }
 
@@ -285,90 +280,76 @@ mod merge_history_tests {
         v.iter().map(|e| e.content.as_str().unwrap()).collect()
     }
 
-    #[test]
-    fn duplicate_seq_is_dropped_regardless_of_content() {
-        let mut cur = vec![entry(Some(5), "hello", 100.0)];
-        let inserted = merge_history_entries(&mut cur, vec![entry(Some(5), "hello", 100.0)]);
-        assert!(inserted.is_empty(), "same seq re-delivered → duplicate");
-        assert_eq!(cur.len(), 1);
+    fn rows(spec: &[(Option<i64>, &str)]) -> Vec<HistoryEntry> {
+        spec.iter()
+            .map(|&(seq, content)| entry(seq, content, 100.0))
+            .collect()
     }
 
     #[test]
-    fn identical_content_same_second_distinct_seq_both_kept() {
-        // Full-struct equality would collapse byte-identical same-second rows.
-        let mut cur = vec![entry(Some(5), "same", 100.0)];
-        let inserted = merge_history_entries(&mut cur, vec![entry(Some(6), "same", 100.0)]);
-        assert_eq!(inserted.len(), 1);
-        assert_eq!(cur.len(), 2);
-        assert_eq!(cur[1].seq, Some(6));
-    }
-
-    #[test]
-    fn out_of_order_arrival_ends_sorted() {
-        // seq 7 arrives before seq 6 (e.g. SSE outran a REST backfill row).
-        let mut cur = vec![entry(Some(5), "a", 100.0)];
-        let inserted = merge_history_entries(
-            &mut cur,
-            vec![entry(Some(7), "c", 100.0), entry(Some(6), "b", 100.0)],
-        );
-        assert_eq!(inserted.len(), 2);
-        assert_eq!(
-            cur.iter().map(|e| e.seq).collect::<Vec<_>>(),
-            vec![Some(5), Some(6), Some(7)]
-        );
-        assert_eq!(contents(&cur), vec!["a", "b", "c"]);
-    }
-
-    #[test]
-    fn duplicate_seq_within_one_batch_kept_once() {
-        let mut cur = Vec::new();
-        let inserted = merge_history_entries(
-            &mut cur,
-            vec![entry(Some(3), "x", 100.0), entry(Some(3), "x", 100.0)],
-        );
-        assert_eq!(inserted.len(), 1, "earlier incoming item wins");
-        assert_eq!(cur.len(), 1);
-    }
-
-    #[test]
-    fn none_seq_falls_back_to_struct_equality_and_appends() {
-        // Old-runtime compat: no seq → exact-duplicate rows collapse, and a
-        // fresh row appends at the end even below a higher-seq entry.
-        let legacy = entry(None, "legacy", 100.0);
-        let mut cur = vec![legacy.clone(), entry(Some(9), "new", 101.0)];
-        let inserted =
-            merge_history_entries(&mut cur, vec![legacy.clone(), entry(None, "fresh", 102.0)]);
-        assert_eq!(inserted.len(), 1);
-        assert_eq!(contents(&cur), vec!["legacy", "new", "fresh"]);
-    }
-
-    #[test]
-    fn mixed_legacy_and_seq_current_stays_stable() {
-        // Existing entries never reorder: a new seq >= the last lands at the end; interleaved None-seq rows keep their positions.
-        let mut cur = vec![
-            entry(Some(1), "a", 100.0),
-            entry(None, "b", 100.0),
-            entry(Some(4), "c", 101.0),
+    fn merge_dedups_by_seq_and_orders_without_crossing_legacy_rows() {
+        type Rows<'a> = &'a [(Option<i64>, &'a str)];
+        // (case, current, incoming, inserted, merged)
+        let cases: &[(&str, Rows, Rows, Rows, Rows)] = &[
+            (
+                "a re-delivered seq is a duplicate",
+                &[(Some(5), "hello")],
+                &[(Some(5), "hello")],
+                &[],
+                &[(Some(5), "hello")],
+            ),
+            (
+                "identical same-second rows with distinct seqs both stay",
+                &[(Some(5), "same")],
+                &[(Some(6), "same")],
+                &[(Some(6), "same")],
+                &[(Some(5), "same"), (Some(6), "same")],
+            ),
+            (
+                "out-of-order arrivals end sorted",
+                &[(Some(5), "a")],
+                &[(Some(7), "c"), (Some(6), "b")],
+                &[(Some(7), "c"), (Some(6), "b")],
+                &[(Some(5), "a"), (Some(6), "b"), (Some(7), "c")],
+            ),
+            (
+                "the earlier duplicate in one batch wins",
+                &[],
+                &[(Some(3), "x"), (Some(3), "x")],
+                &[(Some(3), "x")],
+                &[(Some(3), "x")],
+            ),
+            (
+                "seq-less rows dedup by equality and append",
+                &[(None, "legacy"), (Some(9), "new")],
+                &[(None, "legacy"), (None, "fresh")],
+                &[(None, "fresh")],
+                &[(None, "legacy"), (Some(9), "new"), (None, "fresh")],
+            ),
+            (
+                "existing legacy rows never reorder",
+                &[(Some(1), "a"), (None, "b"), (Some(4), "c")],
+                &[(Some(8), "d"), (Some(1), "a")],
+                &[(Some(8), "d")],
+                &[(Some(1), "a"), (None, "b"), (Some(4), "c"), (Some(8), "d")],
+            ),
+            (
+                "a low straggler lands after a trailing legacy row",
+                &[(Some(1), "a"), (None, "legacy")],
+                &[(Some(0), "straggler")],
+                &[(Some(0), "straggler")],
+                &[(Some(1), "a"), (None, "legacy"), (Some(0), "straggler")],
+            ),
         ];
-        let before = cur.clone();
-        let inserted = merge_history_entries(&mut cur, vec![entry(Some(8), "d", 102.0)]);
-        assert_eq!(inserted.len(), 1);
-        assert_eq!(cur[..3], before[..]);
-        assert_eq!(cur[3].seq, Some(8));
-    }
-
-    #[test]
-    fn returns_only_actually_inserted_entries() {
-        let mut cur = vec![entry(Some(1), "a", 100.0)];
-        let inserted = merge_history_entries(
-            &mut cur,
-            vec![
-                entry(Some(1), "a", 100.0), // dup → skipped
-                entry(Some(2), "b", 100.0), // inserted
-            ],
-        );
-        assert_eq!(inserted.len(), 1);
-        assert_eq!(inserted[0].seq, Some(2));
+        for &(case, current, incoming, inserted, merged) in cases {
+            let mut cur = rows(current);
+            assert_eq!(
+                merge_history_entries(&mut cur, rows(incoming)),
+                rows(inserted),
+                "{case}"
+            );
+            assert_eq!(cur, rows(merged), "{case}");
+        }
     }
 
     #[test]

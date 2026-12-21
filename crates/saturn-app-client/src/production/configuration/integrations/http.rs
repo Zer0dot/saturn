@@ -1,6 +1,6 @@
-use super::super::lifecycle::Target;
+use super::super::{data::editor_target, lifecycle::Target};
 use super::*;
-use crate::{models::AgentStatus, net::api};
+use crate::{net::api, production::navigation::projection::visible};
 use dioxus::prelude::*;
 use saturn_app_client::{surfaces::loadout::*, ui::EditorState};
 
@@ -57,13 +57,10 @@ fn body(draft: &HttpDraft) -> Option<serde_json::Value> {
 }
 impl Context {
     fn http_target_live(self, request: &EditorRequest) -> bool {
-        request.agent_id.as_ref().is_some_and(|id| {
-            self.graph
-                .peek()
-                .nodes
-                .get(id)
-                .is_some_and(|node| node.status != AgentStatus::Terminated && !node.is_ephemeral())
-        })
+        request
+            .agent_id
+            .as_deref()
+            .is_some_and(|id| self.graph.peek().nodes.get(id).is_some_and(visible))
     }
     pub(in crate::production::configuration) fn open_http_editor(
         mut self,
@@ -79,14 +76,11 @@ impl Context {
                 .iter()
                 .find(|r| r.id == request.item_id)
             {
+                let graph = self.graph.peek();
                 request.agent_id = row
                     .agents
                     .iter()
-                    .find(|id| {
-                        self.graph.peek().nodes.get(*id).is_some_and(|node| {
-                            node.status != AgentStatus::Terminated && !node.is_ephemeral()
-                        })
-                    })
+                    .find(|id| graph.nodes.get(*id).is_some_and(visible))
                     .cloned();
             }
         }

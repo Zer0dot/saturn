@@ -9,6 +9,7 @@ use dioxus::prelude::*;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 
+use super::history::element;
 use crate::components::shell::ModalBackdrop;
 use crate::helpers::avatar_crop::{
     clamp_offset, crop_rect, default_offset, offset_from_transform, scale, zoom_offset, BAKE_SIZE,
@@ -44,8 +45,11 @@ pub fn AvatarModalHost() -> Element {
             key: "{identity}", agent_id, guard,
             on_close: move |_| {
                 if guard_check(&close_guard).is_ok() {
-                    let mut value=state.write();
-                    if value.write_guard==close_guard { value.agent_id=None;value.write_guard=None; }
+                    let mut value = state.write();
+                    if value.write_guard == close_guard {
+                        value.agent_id = None;
+                        value.write_guard = None;
+                    }
                 }
             },
         }
@@ -175,22 +179,14 @@ pub fn AvatarModal(
 
     let pick_id = file_input_id.clone();
     let open_picker = move |_| {
-        if let Some(input) = web_sys::window()
-            .and_then(|w| w.document())
-            .and_then(|d| d.get_element_by_id(&pick_id))
-            .and_then(|el| el.dyn_into::<web_sys::HtmlInputElement>().ok())
-        {
+        if let Some(input) = element::<web_sys::HtmlInputElement>(&pick_id) {
             input.click();
         }
     };
 
     let onchange_pick_id = file_input_id.clone();
     let on_file_picked = move |_| {
-        let Some(input) = web_sys::window()
-            .and_then(|w| w.document())
-            .and_then(|d| d.get_element_by_id(&onchange_pick_id))
-            .and_then(|el| el.dyn_into::<web_sys::HtmlInputElement>().ok())
-        else {
+        let Some(input) = element::<web_sys::HtmlInputElement>(&onchange_pick_id) else {
             return;
         };
         let Some(file) = input.files().and_then(|fl| fl.get(0)) else {
@@ -215,11 +211,7 @@ pub fn AvatarModal(
 
     let onload_img_id = img_id.clone();
     let on_img_load = move |_| {
-        let Some(img) = web_sys::window()
-            .and_then(|w| w.document())
-            .and_then(|d| d.get_element_by_id(&onload_img_id))
-            .and_then(|el| el.dyn_into::<web_sys::HtmlImageElement>().ok())
-        else {
+        let Some(img) = element::<web_sys::HtmlImageElement>(&onload_img_id) else {
             return;
         };
         let (w, h) = (img.natural_width() as f64, img.natural_height() as f64);
@@ -267,11 +259,7 @@ pub fn AvatarModal(
             return;
         }
         saving.set(true);
-        if let Some(guard) = &save_guard {
-            if guard.mounted.get() {
-                guard.pending.call(true);
-            }
-        }
+        set_pending(&save_guard, true);
         let guard = save_guard.clone();
 
         let id = save_agent_id.clone();
@@ -281,11 +269,7 @@ pub fn AvatarModal(
         wasm_bindgen_futures::spawn_local(async move {
             let result =
                 bake_and_save(&id, &img_id, &canvas_id, src, (cx, cy, side), z, &guard).await;
-            if let Some(guard) = &guard {
-                if guard.mounted.get() {
-                    guard.pending.call(false);
-                }
-            }
+            set_pending(&guard, false);
             if guard_check(&guard).is_err() {
                 return;
             }
@@ -317,30 +301,14 @@ pub fn AvatarModal(
             return;
         }
         saving.set(true);
-        if let Some(guard) = &remove_guard {
-            if guard.mounted.get() {
-                guard.pending.call(true);
-            }
-        }
+        set_pending(&remove_guard, true);
         let guard = remove_guard.clone();
         let id = remove_agent_id.clone();
         let mounted = mounted_remove.clone();
         wasm_bindgen_futures::spawn_local(async move {
-            if guard_check(&guard).is_err() {
-                if let Some(guard) = &guard {
-                    if guard.mounted.get() {
-                        guard.pending.call(false);
-                    }
-                }
-                return;
-            }
             let result =
                 guarded_request(&guard, || api::update_agent_avatar(&id, None, None, None)).await;
-            if let Some(guard) = &guard {
-                if guard.mounted.get() {
-                    guard.pending.call(false);
-                }
-            }
+            set_pending(&guard, false);
             if guard_check(&guard).is_err() {
                 return;
             }
@@ -585,17 +553,8 @@ async fn bake_and_save(
     guard: &Option<AvatarWriteGuard>,
 ) -> Result<String, String> {
     guard_check(guard)?;
-    let document = web_sys::window()
-        .and_then(|w| w.document())
-        .ok_or("no document")?;
-    let img: web_sys::HtmlImageElement = document
-        .get_element_by_id(img_id)
-        .and_then(|el| el.dyn_into().ok())
-        .ok_or("crop image not mounted")?;
-    let canvas: web_sys::HtmlCanvasElement = document
-        .get_element_by_id(canvas_id)
-        .and_then(|el| el.dyn_into().ok())
-        .ok_or("bake canvas not mounted")?;
+    let img: web_sys::HtmlImageElement = element(img_id).ok_or("crop image not mounted")?;
+    let canvas: web_sys::HtmlCanvasElement = element(canvas_id).ok_or("bake canvas not mounted")?;
     let ctx: web_sys::CanvasRenderingContext2d = canvas
         .get_context("2d")
         .ok()
@@ -626,7 +585,6 @@ async fn bake_and_save(
         .and_then(|v| v.dyn_into().ok())
         .ok_or("avatar encode failed")?;
 
-    guard_check(guard)?;
     let cropped_path = guarded_request(guard, || api::upload_blob(&blob, "avatar.png"))
         .await?
         .path;
@@ -635,14 +593,12 @@ async fn bake_and_save(
         // Content-addressed server side: re-uploading an unchanged file is a
         // no-write that returns the same path.
         AvatarSource::Local(file) => {
-            guard_check(guard)?;
             guarded_request(guard, || api::upload_file(&file))
                 .await?
                 .path
         }
     };
     let transform = api::AvatarTransform { x: cx, y: cy, zoom };
-    guard_check(guard)?;
     guarded_request(guard, || {
         api::update_agent_avatar(
             agent_id,
@@ -653,6 +609,13 @@ async fn bake_and_save(
     })
     .await?;
     Ok(cropped_path)
+}
+
+/// Reports in-flight writes to a still-mounted guarded owner.
+fn set_pending(guard: &Option<AvatarWriteGuard>, pending: bool) {
+    if let Some(guard) = guard.as_ref().filter(|guard| guard.mounted.get()) {
+        guard.pending.call(pending);
+    }
 }
 
 fn guard_check(guard: &Option<AvatarWriteGuard>) -> Result<(), String> {
@@ -704,21 +667,20 @@ mod tests {
             current.set(2);
             assert!(request.now_or_never().unwrap().is_err());
             assert_eq!(calls.get(), 0);
+            let attempt = || {
+                let dispatched = calls.clone();
+                guarded_request(&guard, move || {
+                    dispatched.set(dispatched.get() + 1);
+                    async { Ok(()) }
+                })
+                .now_or_never()
+                .unwrap()
+            };
             current.set(1);
-            let dispatched = calls.clone();
-            let request = guarded_request(&guard, move || {
-                dispatched.set(dispatched.get() + 1);
-                async { Ok(()) }
-            });
-            assert!(request.now_or_never().unwrap().is_ok());
+            assert!(attempt().is_ok());
             assert_eq!(calls.get(), 1);
             current.set(2);
-            let dispatched = calls.clone();
-            let request = guarded_request(&guard, move || {
-                dispatched.set(dispatched.get() + 1);
-                async { Ok(()) }
-            });
-            assert!(request.now_or_never().unwrap().is_err());
+            assert!(attempt().is_err());
             assert_eq!(calls.get(), 1);
             assert!(guard_check(&guard).is_err());
             assert!(guard_check(&None).is_ok());

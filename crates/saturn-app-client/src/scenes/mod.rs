@@ -1,12 +1,14 @@
-//! The conversation owns placement. Detached windows outlive selection changes.
+//! Detached windows outlive selection changes.
 mod bridge;
 mod engine;
 mod geometry;
 mod layout;
+mod listener;
 mod model;
 mod player;
 mod preview;
 mod rails;
+mod resources;
 mod wheel;
 pub use wheel::column_wheel;
 mod window;
@@ -45,6 +47,16 @@ pub struct Deck {
 impl Deck {
     pub fn show_lane(mut self, place: Place) {
         self.drawer.set((place != Place::Inline).then_some(place));
+    }
+
+    fn dock_where(mut self, mut dock: impl FnMut(&SceneKey, &Popup) -> bool) {
+        self.windows.write().retain(|(key, popup)| {
+            let docked = dock(key, popup);
+            if docked {
+                popup.dock();
+            }
+            !docked
+        });
     }
 
     fn consent(mut self, owner: &SceneKey) -> Consent {
@@ -96,14 +108,7 @@ impl Deck {
                 self.overlay.set(Some((id.clone(), to)))
             }
             Action::Return => {
-                self.windows.write().retain(|(k, p)| {
-                    if k == owner {
-                        p.dock();
-                        false
-                    } else {
-                        true
-                    }
-                });
+                self.dock_where(|key, _| key == owner);
                 self.overlay.set(None);
             }
             _ => {
@@ -203,16 +208,9 @@ pub fn use_deck(viewer: Option<String>, selected: Option<String>) -> Deck {
             .set(next.as_ref().map(Preferences::load).unwrap_or_default());
         deck.room.set(next);
     }
-    let same_user = |(key, _): &(SceneKey, Popup)| viewer.as_ref() == Some(&key.user_id);
-    if !deck.windows.peek().iter().all(same_user) {
-        deck.windows.write().retain(|pair| {
-            if same_user(pair) {
-                true
-            } else {
-                pair.1.dock();
-                false
-            }
-        });
+    let stranger = |key: &SceneKey| viewer.as_ref() != Some(&key.user_id);
+    if deck.windows.peek().iter().any(|(key, _)| stranger(key)) {
+        deck.dock_where(|key, _| stranger(key));
     }
     deck
 }
@@ -264,14 +262,7 @@ pub fn Studio(mut deck: Deck) -> Element {
                         deck.consents
                             .write()
                             .retain(|k, _| !current.owns(k) || exists(&k.scene_id));
-                        deck.windows.write().retain(|(k, p)| {
-                            if current.owns(k) && !exists(&k.scene_id) {
-                                p.dock();
-                                false
-                            } else {
-                                true
-                            }
-                        });
+                        deck.dock_where(|k, _| current.owns(k) && !exists(&k.scene_id));
                         deck.previews.write().reconcile(&current, &items);
                         deck.items.set(items.clone());
                     }
@@ -296,14 +287,7 @@ pub fn Studio(mut deck: Deck) -> Element {
             loop {
                 TimeoutFuture::new(400).await;
                 if deck.windows.peek().iter().any(|(_, p)| p.closed()) {
-                    deck.windows.write().retain(|(_, p)| {
-                        if p.closed() {
-                            p.dock();
-                            false
-                        } else {
-                            true
-                        }
-                    });
+                    deck.dock_where(|_, p| p.closed());
                 }
             }
         }

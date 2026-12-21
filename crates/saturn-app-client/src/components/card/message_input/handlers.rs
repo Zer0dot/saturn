@@ -8,23 +8,6 @@ use crate::net::api;
 
 const MAX_FILE_SIZE: u64 = 10 * 1024 * 1024;
 
-/// Returns local_ids to insert markers for; duplicates reuse the existing local_id.
-fn process_file_list(
-    files: &web_sys::FileList,
-    drafts: Signal<DraftsState>,
-    aid: &str,
-) -> Vec<usize> {
-    let mut ids = Vec::new();
-    for i in 0..files.length() {
-        if let Some(file) = files.get(i) {
-            if let Some(id) = process_file(file, drafts, aid) {
-                ids.push(id);
-            }
-        }
-    }
-    ids
-}
-
 /// Returns the local_id for the marker; duplicates reuse the existing file's id.
 fn process_file(file: web_sys::File, mut drafts: Signal<DraftsState>, aid: &str) -> Option<usize> {
     let name = file.name();
@@ -84,27 +67,24 @@ fn process_file(file: web_sys::File, mut drafts: Signal<DraftsState>, aid: &str)
     Some(id)
 }
 
-pub(super) fn get_file_input(aid: &str) -> Option<web_sys::HtmlInputElement> {
-    let document = web_sys::window()?.document()?;
-    document
-        .get_element_by_id(&format!("file-picker-{aid}"))
-        .and_then(|el| el.dyn_into().ok())
-}
-
-fn get_textarea(aid: &str) -> Option<web_sys::HtmlTextAreaElement> {
-    let document = web_sys::window()?.document()?;
-    document
-        .get_element_by_id(&format!("textarea-{aid}"))
-        .and_then(|el| el.dyn_into().ok())
+/// The mounted DOM element `id` as `T`, if present and of that type.
+pub(super) fn element_by_id<T: JsCast>(id: &str) -> Option<T> {
+    web_sys::window()?
+        .document()?
+        .get_element_by_id(id)?
+        .dyn_into()
+        .ok()
 }
 
 /// Builds markers for accepted files and inserts at the cursor; shared by
-/// paste, drop, and file-picker handlers.
+/// paste, drop, and file-picker handlers. Duplicates reuse their local_id.
 pub(super) fn ingest_files(files: &web_sys::FileList, drafts: Signal<DraftsState>, aid: &str) {
-    let ids = process_file_list(files, drafts, aid);
+    let ids: Vec<usize> = (0..files.length())
+        .filter_map(|i| files.get(i))
+        .filter_map(|file| process_file(file, drafts, aid))
+        .collect();
     if !ids.is_empty() {
-        let markers = build_markers_text(&ids);
-        insert_text_at_cursor(drafts, aid, &markers);
+        insert_text_at_cursor(drafts, aid, &build_markers_text(&ids));
     }
 }
 
@@ -126,7 +106,8 @@ fn insert_at_char_offset(current: &str, cursor: Option<usize>, insert: &str) -> 
 
 /// Inserts text at the cursor (falls back to appending if position unknown).
 fn insert_text_at_cursor(mut drafts: Signal<DraftsState>, aid: &str, text_to_insert: &str) {
-    let cursor_char_offset = get_textarea(aid)
+    let ta_id = format!("textarea-{aid}");
+    let cursor_char_offset = element_by_id::<web_sys::HtmlTextAreaElement>(&ta_id)
         .and_then(|ta| ta.selection_start().ok().flatten())
         .map(|p| p as usize);
 
@@ -135,15 +116,10 @@ fn insert_text_at_cursor(mut drafts: Signal<DraftsState>, aid: &str, text_to_ins
         insert_at_char_offset(&current, cursor_char_offset, text_to_insert);
     drafts.write().set_chat_text(aid, new_text);
 
-    // Restore cursor position after Dioxus re-renders the textarea
-    let ta_id = format!("textarea-{aid}");
+    // Restore the cursor after Dioxus re-renders the textarea.
     let new_pos = new_cursor_chars as u32;
     crate::helpers::dom::next_frame(move || {
-        if let Some(ta) = web_sys::window()
-            .and_then(|w| w.document())
-            .and_then(|d| d.get_element_by_id(&ta_id))
-            .and_then(|el| el.dyn_into::<web_sys::HtmlTextAreaElement>().ok())
-        {
+        if let Some(ta) = element_by_id::<web_sys::HtmlTextAreaElement>(&ta_id) {
             let _ = ta.set_selection_range(new_pos, new_pos);
             let _ = ta.focus();
         }
@@ -155,31 +131,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn inserts_at_char_offset_and_returns_new_cursor() {
-        let (text, cursor) = insert_at_char_offset("hello world", Some(5), " brave");
-        assert_eq!(text, "hello brave world");
-        assert_eq!(cursor, 11);
-    }
-
-    #[test]
-    fn none_offset_appends_at_end() {
-        let (text, cursor) = insert_at_char_offset("abc", None, "[attachment:1]");
-        assert_eq!(text, "abc[attachment:1]");
-        assert_eq!(cursor, 17);
-    }
-
-    #[test]
-    fn char_offset_is_utf8_safe_with_multibyte_prefix() {
-        // "héllo" — insertion at char 2 must not split the 2-byte 'é'.
-        let (text, cursor) = insert_at_char_offset("héllo", Some(2), "X");
-        assert_eq!(text, "héXllo");
-        assert_eq!(cursor, 3);
-    }
-
-    #[test]
-    fn out_of_range_offset_clamps_to_end() {
-        let (text, cursor) = insert_at_char_offset("ab", Some(99), "c");
-        assert_eq!(text, "abc");
-        assert_eq!(cursor, 3);
+    fn insert_at_char_offset_returns_text_and_new_cursor() {
+        let cases = [
+            ("hello world", Some(5), " brave", "hello brave world", 11),
+            ("abc", None, "[attachment:1]", "abc[attachment:1]", 17),
+            // Insertion at char 2 must not split the 2-byte 'é'.
+            ("héllo", Some(2), "X", "héXllo", 3),
+            ("ab", Some(99), "c", "abc", 3),
+        ];
+        for (current, cursor, insert, text, new_cursor) in cases {
+            assert_eq!(
+                insert_at_char_offset(current, cursor, insert),
+                (text.to_string(), new_cursor),
+                "{current:?} @ {cursor:?}"
+            );
+        }
     }
 }

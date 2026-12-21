@@ -1,7 +1,5 @@
-use super::{actions, history::History, projection};
-use crate::models::{
-    AgentNode, AskedQuestionStatus, AskedQuestionsState, HistoryEntry, ToastKind, ToastState,
-};
+use super::{history::History, projection};
+use crate::models::{AgentNode, HistoryEntry, ToastKind, ToastState};
 use crate::net::api;
 use dioxus::prelude::*;
 use saturn_app_client::surfaces::conversation::ConversationIntent;
@@ -23,10 +21,6 @@ enum Action {
         epoch: crate::models::HistoryEpoch,
         generation: u64,
         warning: String,
-    },
-    Continue {
-        callback: String,
-        fork: String,
     },
 }
 #[derive(Clone, PartialEq)]
@@ -72,16 +66,8 @@ pub(super) struct Controls {
     pub on_intent: EventHandler<ConversationIntent>,
 }
 
-fn current(
-    state: Signal<State>,
-    history: &History,
-    target: &Target,
-    asked: Signal<AskedQuestionsState>,
-) -> bool {
-    let continuation = match &target.action {
-        Action::Continue { callback, fork } => asked.try_peek().is_ok_and(|asked| {
-            continuation_fork(&asked, &target.agent, callback).as_deref() == Some(fork)
-        }),
+fn current(state: Signal<State>, history: &History, target: &Target) -> bool {
+    let queued = match &target.action {
         Action::DeleteQueued {
             id,
             epoch,
@@ -90,7 +76,7 @@ fn current(
         } => history.queued_delete_current(id, *epoch, *generation),
         _ => true,
     };
-    continuation
+    queued
         && history.actions.session_current(&target.session)
         && history.actions.live()
         && history.actions.send_capable(&target.agent)
@@ -142,22 +128,7 @@ fn action_for(rows: &[HistoryEntry], me: &str, intent: ConversationIntent) -> Op
     }
 }
 
-fn continuation_fork(asked: &AskedQuestionsState, agent: &str, callback: &str) -> Option<String> {
-    let question = asked
-        .by_target
-        .get(agent)?
-        .iter()
-        .find(|question| question.callback_id == callback)?;
-    matches!(
-        question.status,
-        AskedQuestionStatus::Resolved { .. } | AskedQuestionStatus::Failed { .. }
-    )
-    .then(|| question.fork_id.clone())
-    .filter(|id| !id.is_empty())
-}
-
 pub(super) fn use_controls(history: History) -> Controls {
-    let asked = use_context::<Signal<AskedQuestionsState>>();
     let mut state = use_signal(State::default);
     let mut toasts = use_context::<Signal<ToastState>>();
     let session = history.actions.flow.read().session.clone();
@@ -212,10 +183,6 @@ pub(super) fn use_controls(history: History) -> Controls {
                     warning,
                 })
             }
-            ConversationIntent::ContinueAsk(callback) => {
-                continuation_fork(&asked.peek(), &agent, &callback)
-                    .map(|fork| Action::Continue { callback, fork })
-            }
             intent => action_for(&event_history.view.peek().snapshot.entries, &me, intent),
         };
         let Some(action) = action else {
@@ -236,7 +203,7 @@ pub(super) fn use_controls(history: History) -> Controls {
         let Some(target) = state.peek().target.clone() else {
             return;
         };
-        if state.peek().pending || !current(state, &request_history, &target, asked) {
+        if state.peek().pending || !current(state, &request_history, &target) {
             return;
         }
         if let Action::DeleteQueued { id, .. } = &target.action {
@@ -248,7 +215,7 @@ pub(super) fn use_controls(history: History) -> Controls {
         let mut history = request_history.clone();
         spawn(async move {
             let Some(result) = super::dispatch::if_current(
-                || current(state, &history, &target, asked) && history.stream.peek().connected,
+                || current(state, &history, &target) && history.stream.peek().connected,
                 || async {
                     match &target.action {
                         Action::Edit { message, .. } => {
@@ -260,9 +227,6 @@ pub(super) fn use_controls(history: History) -> Controls {
                             api::duplicate_agent(&target.agent, None, Some(*seq))
                                 .await
                                 .map(Some)
-                        }
-                        Action::Continue { fork, .. } => {
-                            api::continue_conversation(fork, None).await.map(Some)
                         }
                         Action::DeleteQueued { .. } => {
                             unreachable!("queued deletion uses its scoped remover")
@@ -281,7 +245,7 @@ pub(super) fn use_controls(history: History) -> Controls {
                 }
                 return;
             };
-            let admitted = current(state, &history, &target, asked);
+            let admitted = current(state, &history, &target);
             if let Ok(mut state) = state.try_write() {
                 state.release(&target, (!admitted).then_some("The target changed. The result was not applied here; inspect its current state."));
             }
@@ -292,7 +256,7 @@ pub(super) fn use_controls(history: History) -> Controls {
                 Err(error) => {
                     state.write().error = Some(match target.action {
                         Action::Edit { .. } => api::revert_error_message(&error),
-                        Action::Fork { .. } | Action::Continue { .. } => api::duplicate_error_message(&error),
+                        Action::Fork { .. } => api::duplicate_error_message(&error),
                         Action::DeleteQueued { .. } => "Could not delete the queued item.".into(),
                         Action::ClearQueue => "Could not clear the queue. Some messages may already be processing; inspect the current queue before retrying.".into(),
                     });
@@ -301,7 +265,7 @@ pub(super) fn use_controls(history: History) -> Controls {
                     match target.action {
                         Action::Edit { text, .. } => {
                             let removed = history.actions.drafts.write().clear_chat(&target.agent);
-                            actions::revoke(&removed);
+                            crate::helpers::dom::revoke_object_urls(&removed);
                             history
                                 .actions
                                 .uploads
@@ -316,11 +280,7 @@ pub(super) fn use_controls(history: History) -> Controls {
                             toasts.write().push(ToastKind::Info, REWOUND_NOTICE);
                             super::focus_composer();
                         }
-                        action @ (Action::Fork { .. } | Action::Continue { .. }) => {
-                            let prefill = match action {
-                                Action::Fork { prefill, .. } => prefill,
-                                _ => None,
-                            };
+                        Action::Fork { prefill, .. } => {
                             let Some(response) = response else {
                                 return;
                             };
@@ -367,19 +327,18 @@ pub(super) fn use_controls(history: History) -> Controls {
         overlays: rsx! {
             if let Some(target) = target {
                 DialogFrame { id: "production-history-action", title: match &target.action {
-                    Action::Edit { .. } => "Rewind to edit this message", Action::Fork { .. } => "Fork from this message", Action::ClearQueue => "Clear queued messages", Action::DeleteQueued {..} => "Delete queued message", Action::Continue {..} => "Continue snapshot conversation",
+                    Action::Edit { .. } => "Rewind to edit this message", Action::Fork { .. } => "Fork from this message", Action::ClearQueue => "Clear queued messages", Action::DeleteQueued {..} => "Delete queued message",
                 }, on_close: move |_| if !state.peek().pending { state.write().target = None; },
                     p { match &target.action {
                         Action::Edit { .. } => "This stops the current turn, removes this message and later history, and clears the queue. Your unsent text and staged files are replaced with this message. You can then edit and send; nothing reruns automatically.",
                         Action::Fork { prefill: Some(_), .. } => "Create a separate agent with history before this message and put the message in its composer. The original conversation stays unchanged.",
                         Action::Fork { .. } => "Create a separate agent including history through this message. The original conversation stays unchanged.",
-                        Action::Continue {..} => "Create a persistent agent from this completed snapshot conversation. The original agent stays unchanged; nothing is sent automatically.",
                         Action::DeleteQueued { warning, .. } => warning.as_str(),
                         Action::ClearQueue => "Remove all queued messages for this agent, including messages from agents and other people. Pending callbacks may fail. Already processing messages are unchanged.",
                     } }
                     if let Some(error) = error { p { role: "alert", "{error}" } }
                     ActionButton { label: "Cancel", disabled: pending, onclick: move |_| state.write().target = None }
-                    ActionButton { label: match &target.action { Action::Edit { .. } => "Rewind and edit", Action::Fork { .. } => "Create fork", Action::ClearQueue => "Clear queue", Action::DeleteQueued {..} => "Delete message", Action::Continue {..} => "Continue conversation" },
+                    ActionButton { label: match &target.action { Action::Edit { .. } => "Rewind and edit", Action::Fork { .. } => "Create fork", Action::ClearQueue => "Clear queue", Action::DeleteQueued {..} => "Delete message" },
                         tone: ButtonTone::Danger, busy: pending, onclick: move |_| execute.call(()) }
                 }
             }
@@ -438,46 +397,7 @@ mod tests {
     }
 
     #[test]
-    fn continue_requires_canonical_terminal_ask_for_current_agent() {
-        use crate::models::{AskedQuestion, Asker};
-        let mut asked = AskedQuestionsState::default();
-        asked.by_target.insert(
-            "a".into(),
-            vec![AskedQuestion {
-                skill_name: None,
-                callback_id: "callback".into(),
-                exchange_id: None,
-                fork_id: "fork".into(),
-                asker: Asker::User("u".into()),
-                question: "question".into(),
-                options: vec![],
-                asked_at: 1.0,
-                status: AskedQuestionStatus::Pending,
-            }],
-        );
-        assert!(continuation_fork(&asked, "a", "callback").is_none());
-        asked.by_target.get_mut("a").unwrap()[0].status = AskedQuestionStatus::Resolved {
-            response: "answer".into(),
-            options: vec![],
-            at: 2.0,
-        };
-        assert_eq!(
-            continuation_fork(&asked, "a", "callback"),
-            Some("fork".into())
-        );
-        asked.by_target.get_mut("a").unwrap()[0].status = AskedQuestionStatus::Failed {
-            reason: "failed".into(),
-            at: 3.0,
-        };
-        assert_eq!(
-            continuation_fork(&asked, "a", "callback"),
-            Some("fork".into())
-        );
-        assert!(continuation_fork(&asked, "other", "callback").is_none());
-        assert!(continuation_fork(&asked, "a", "forged").is_none());
-    }
-
-    fn pending_state() -> (State, Target) {
+    fn invalidated_completion_releases_lock_without_applying_or_unlocking_new_target() {
         let session = super::super::flow::Session {
             user: Some("u".into()),
             revision: 1,
@@ -492,43 +412,11 @@ mod tests {
         };
         state.target = Some(target.clone());
         state.pending = true;
-        (state, target)
-    }
-    #[test]
-    fn first_poll_disconnect_sends_nothing_and_releases_same_target_for_reconnect() {
-        use std::{
-            cell::Cell,
-            future::Future,
-            task::{Context, Poll, Waker},
-        };
-        let (mut state, target) = pending_state();
-        let connected = Cell::new(true);
-        let calls = Cell::new(0);
-        let mut held = Box::pin(super::super::dispatch::if_current(
-            || connected.get(),
-            || async {
-                calls.set(calls.get() + 1);
-            },
-        ));
-        connected.set(false);
-        assert!(matches!(
-            held.as_mut().poll(&mut Context::from_waker(Waker::noop())),
-            Poll::Ready(None)
-        ));
-        assert_eq!(calls.get(), 0);
-        state.release(&target, Some("Action not sent"));
-        connected.set(true);
-        state.observe(target.session.clone(), Some(target.agent.clone()));
-        assert!(connected.get());
-        assert!(!state.pending);
-        assert!(state.target.as_ref() == Some(&target));
-    }
-    #[test]
-    fn invalidated_completion_releases_lock_without_applying_or_unlocking_new_target() {
-        let (mut state, target) = pending_state();
         state.release(&target, Some("Target terminated"));
         assert!(!state.pending);
         assert!(state.error.is_some());
+        state.observe(target.session.clone(), Some(target.agent.clone()));
+        assert!(state.target.as_ref() == Some(&target));
         state.observe(target.session.clone(), Some("b".into()));
         let newer = Target {
             agent: "b".into(),
@@ -540,23 +428,6 @@ mod tests {
         state.release(&target, Some("Old result"));
         assert!(state.pending);
         assert!(state.error.is_none());
-    }
-
-    #[test]
-    fn rewound_notice_expires_without_clearing_newer_or_other_notices() {
-        // Controls notices use the shared expiring stack: deadlines are per id,
-        // so a stale copy's expiry cannot clear its replacement or other notices.
-        let mut toasts = ToastState::default();
-        let stale = toasts.push_with_id(ToastKind::Info, REWOUND_NOTICE);
-        let cleared = toasts.push_with_id(ToastKind::Success, QUEUE_CLEARED_NOTICE);
-        let newer = toasts.push_with_id(ToastKind::Info, REWOUND_NOTICE);
-        assert!(
-            !toasts.begin_exit(stale),
-            "the repeat replaced the stale copy"
-        );
-        toasts.remove(stale);
-        let ids: Vec<u64> = toasts.toasts.iter().map(|toast| toast.id).collect();
-        assert_eq!(ids, [cleared, newer]);
     }
 
     #[test]

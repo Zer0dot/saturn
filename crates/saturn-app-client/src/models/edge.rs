@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use serde::Deserialize;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Edge {
     pub from: String,
     pub to: String,
@@ -22,12 +22,7 @@ impl Edge {
         Self {
             from,
             to,
-            message_count: 0,
-            last_message_at: None,
-            pending_callbacks: HashSet::new(),
-            is_spawn: false,
-            unprocessed_count: 0,
-            pending_callback_count: 0,
+            ..Default::default()
         }
     }
 
@@ -82,10 +77,9 @@ impl From<GraphEdgeData> for Edge {
             to: data.to,
             message_count: data.message_count,
             last_message_at: data.last_message_at,
-            pending_callbacks: HashSet::new(),
-            is_spawn: false,
             unprocessed_count: data.unprocessed_count,
             pending_callback_count: data.pending_callback_count,
+            ..Default::default()
         }
     }
 }

@@ -1,35 +1,22 @@
-use serde::Deserialize;
+use serde_json::json;
 
-use super::{get, post, put, AuthError, BASE_URL};
+use super::{get, post, put, ApiError, AuthError, Call, ErrorBody, Stage};
 use crate::models::User;
 
-#[derive(Debug, Deserialize)]
-struct ApiErrorBody {
-    #[serde(default)]
-    error: String,
-    #[serde(default)]
-    code: String,
-    #[serde(default)]
-    name: Option<String>,
+pub async fn authorize_operator(token: &str) -> Result<(), AuthError> {
+    let result = post("operator/session")
+        .body(json!({ "token": token }))
+        .accept(204..=204)
+        .unit::<ApiError>("authorize_operator")
+        .await;
+    result.map_err(|e| AuthError::Network(operator_failure(e.stage).into()))
 }
 
-pub async fn authorize_operator(token: &str) -> Result<(), AuthError> {
-    let response = post(&format!("{BASE_URL}/operator/session"))
-        .json(&serde_json::json!({ "token": token }))
-        .map_err(|_| AuthError::Network("Browser authorization failed".into()))?
-        .send()
-        .await
-        .map_err(|_| {
-            AuthError::Network(
-                "Browser authorization failed; reopen Saturn from the launcher".into(),
-            )
-        })?;
-    if response.status() == 204 {
-        Ok(())
-    } else {
-        Err(AuthError::Network(
-            "Browser authorization rejected; reopen Saturn from the launcher".into(),
-        ))
+fn operator_failure(stage: Stage) -> &'static str {
+    match stage {
+        Stage::Build => "Browser authorization failed",
+        Stage::Send => "Browser authorization failed; reopen Saturn from the launcher",
+        _ => "Browser authorization rejected; reopen Saturn from the launcher",
     }
 }
 
@@ -42,36 +29,30 @@ pub async fn login(
     timezone: Option<&str>,
     existing: bool,
 ) -> Result<(User, bool), AuthError> {
-    let body = login_body(display_name, timezone, existing);
-    let resp = post(&format!("{BASE_URL}/login"))
-        .json(&body)
-        .map_err(|e| AuthError::Network(format!("login serialize failed: {e}")))?
-        .send()
-        .await
-        .map_err(|e| AuthError::Network(format!("login request failed: {e}")))?;
-
-    let status = resp.status();
-    if status == 200 {
-        resp.json::<User>()
-            .await
-            .map_err(|e| AuthError::Network(format!("login parse failed: {e}")))?;
-        // An invite opened while signed out is redeemed before the member-gated `/me`.
-        let _ = super::accept_pending_invite().await;
-        return fetch_me().await;
+    let result = post("login")
+        .body(login_body(display_name, timezone, existing))
+        .accept(200..=200)
+        .json::<User, ApiError>("login")
+        .await;
+    match result {
+        Ok(_) => {
+            // An invite opened while signed out is redeemed before the member-gated `/me`.
+            let _ = super::accept_pending_invite().await;
+            fetch_me().await
+        }
+        Err(e) => match e.status() {
+            Some(status @ (400 | 409)) => {
+                Err(classify_login_rejection(status, e.body(), display_name))
+            }
+            _ => Err(AuthError::Network(e.into())),
+        },
     }
-    if status == 400 || status == 409 {
-        let body = resp.json::<ApiErrorBody>().await.ok();
-        return Err(classify_login_rejection(status, body, display_name));
-    }
-    Err(AuthError::Network(format!(
-        "login returned status {status}"
-    )))
 }
 
 /// `existing` is sent explicitly: a first submit must say `false`, or the
 /// server would silently log into a taken name instead of asking.
 fn login_body(display_name: &str, timezone: Option<&str>, existing: bool) -> serde_json::Value {
-    let mut body = serde_json::json!({ "display_name": display_name, "existing": existing });
+    let mut body = json!({ "display_name": display_name, "existing": existing });
     if let Some(tz) = timezone {
         body["timezone"] = serde_json::Value::String(tz.to_string());
     }
@@ -81,106 +62,57 @@ fn login_body(display_name: &str, timezone: Option<&str>, existing: bool) -> ser
 /// 409 `name_exists` carries the stored name (body `name`, else the typed
 /// one); any other 400/409 is a user-readable reason (`invalid_display_name`,
 /// agent-title `name_collision`).
-fn classify_login_rejection(
-    status: u16,
-    body: Option<ApiErrorBody>,
-    display_name: &str,
-) -> AuthError {
+fn classify_login_rejection(status: u16, body: Option<ErrorBody>, display_name: &str) -> AuthError {
     match body {
         Some(b) if status == 409 && b.code == "name_exists" => {
             AuthError::NameExists(b.name.unwrap_or_else(|| display_name.trim().to_string()))
         }
-        Some(b) => AuthError::InvalidDisplayName(b.error),
-        None if status == 409 => AuthError::InvalidDisplayName("that name is taken".to_string()),
-        None => AuthError::InvalidDisplayName("invalid display name".to_string()),
+        body => display_name_rejection(status, body),
     }
+}
+
+/// A 400/409 display-name rejection: the server's reason, else a generic one.
+fn display_name_rejection(status: u16, body: Option<ErrorBody>) -> AuthError {
+    AuthError::InvalidDisplayName(match body {
+        Some(b) => b.error,
+        None if status == 409 => "that name is taken".to_string(),
+        None => "invalid display name".to_string(),
+    })
 }
 
 /// `PUT /me/display-name {display_name}` — rename current user (e.g. an OAuth
 /// fallback `user-<8hex>`). Rejects >64 chars, `"system"`, name collisions (409).
 pub async fn set_display_name(display_name: &str) -> Result<User, AuthError> {
-    let body = serde_json::json!({ "display_name": display_name });
-    let resp = put(&format!("{BASE_URL}/me/display-name"))
-        .json(&body)
-        .map_err(|e| AuthError::Network(format!("set_display_name serialize failed: {e}")))?
-        .send()
-        .await
-        .map_err(|e| AuthError::Network(format!("set_display_name request failed: {e}")))?;
-
-    let status = resp.status();
-    if status == 200 {
-        return resp
-            .json::<User>()
-            .await
-            .map_err(|e| AuthError::Network(format!("set_display_name parse failed: {e}")));
-    }
-    if status == 401 {
-        return Err(AuthError::Unauthorized);
-    }
-    if status == 400 || status == 409 {
-        let msg = resp
-            .json::<ApiErrorBody>()
-            .await
-            .map(|b| b.error)
-            .unwrap_or_else(|_| match status {
-                400 => "invalid display name".to_string(),
-                409 => "that name is taken".to_string(),
-                _ => "rename failed".to_string(),
-            });
-        return Err(AuthError::InvalidDisplayName(msg));
-    }
-    Err(AuthError::Network(format!(
-        "set_display_name returned status {status}"
-    )))
+    let result = put("me/display-name")
+        .body(json!({ "display_name": display_name }))
+        .accept(200..=200)
+        .json::<User, ApiError>("set_display_name")
+        .await;
+    result.map_err(|e| match e.status() {
+        Some(status @ (400 | 409)) => display_name_rejection(status, e.body()),
+        _ => e.into(),
+    })
 }
 
 /// `PUT /me/timezone {timezone}` — `Some(tz)` writes, `None` clears (JSON null).
 pub async fn set_timezone(timezone: Option<&str>) -> Result<(), AuthError> {
-    let body = serde_json::json!({
-        "timezone": timezone.map_or(serde_json::Value::Null, |s| s.into()),
-    });
-    let resp = put(&format!("{BASE_URL}/me/timezone"))
-        .json(&body)
-        .map_err(|e| AuthError::Network(format!("set_timezone serialize failed: {e}")))?
-        .send()
+    put("me/timezone")
+        .body(json!({ "timezone": timezone }))
+        .accept(204..=204)
+        .unit("set_timezone")
         .await
-        .map_err(|e| AuthError::Network(format!("set_timezone request failed: {e}")))?;
-
-    let status = resp.status();
-    if status == 204 {
-        return Ok(());
-    }
-    if status == 401 {
-        return Err(AuthError::Unauthorized);
-    }
-    Err(AuthError::Network(format!(
-        "set_timezone returned status {status}"
-    )))
 }
 
 /// `POST /logout` — clears cookie; best-effort, caller clears state regardless.
 pub async fn logout() -> Result<(), AuthError> {
-    let resp = post(&format!("{BASE_URL}/logout"))
-        .send()
-        .await
-        .map_err(|e| AuthError::Network(format!("logout request failed: {e}")))?;
-    if resp.ok() {
-        Ok(())
-    } else if resp.status() == 401 {
-        Err(AuthError::Unauthorized)
-    } else {
-        Err(AuthError::Network(format!(
-            "logout returned status {}",
-            resp.status()
-        )))
-    }
+    post("logout").unit("logout").await
 }
 
 /// Shared by `fetch_me`'s unexpected-status error and the retry classifier —
 /// a one-sided edit would silently stop `fetch_me_bootstrap` from retrying.
 const FETCH_ME_STATUS_PREFIX: &str = "fetch_me returned status ";
 
-fn forbidden_me_message(body: Option<ApiErrorBody>) -> &'static str {
+fn forbidden_me_message(body: Option<ErrorBody>) -> &'static str {
     if body.is_some_and(|body| body.error == "not_canvas_member") {
         "You are not a member of this canvas; ask a member for an invite link"
     } else {
@@ -204,28 +136,16 @@ pub(super) async fn local_canvas_session(invite: Option<&str>) -> Option<u16> {
     {
         return None;
     }
-    let mut body = serde_json::json!({ "canvas_id": canvas_id });
+    let mut body = json!({ "canvas_id": canvas_id });
     if let Some(invite) = invite {
         body["invite"] = serde_json::Value::String(invite.to_string());
     }
-    post("/api/v1/operator/canvas-session")
-        .json(&body)
-        .ok()?
-        .send()
-        .await
-        .ok()
-        .map(|response| response.status())
+    let session = gloo_net::http::Request::post("/api/v1/operator/canvas-session");
+    Call::new(session).body(body).status().await
 }
 
-pub(super) async fn missing_operator_authority(response: &gloo_net::http::Response) -> bool {
-    response.status() == 403
-        && response
-            .json::<ApiErrorBody>()
-            .await
-            .is_ok_and(|body| authority_required(&body))
-}
-
-fn authority_required(body: &ApiErrorBody) -> bool {
+/// A 403 `human_authority_required`: the launcher may grant canvas authority.
+pub(super) fn authority_required(body: &ErrorBody) -> bool {
     body.code == "human_authority_required"
 }
 
@@ -241,12 +161,8 @@ fn history_capability(header: Option<&str>) -> Result<bool, AuthError> {
 pub async fn fetch_me() -> Result<(User, bool), AuthError> {
     let mut allow_handoff = true;
     loop {
-        let resp = get(&format!("{BASE_URL}/me"))
-            .send()
-            .await
-            .map_err(|e| AuthError::Network(format!("fetch_me request failed: {e}")))?;
-        match resp.status() {
-            200 => {
+        let e = match get("me").accept(200..=200).send("fetch_me").await {
+            Ok(resp) => {
                 let history_sync =
                     history_capability(resp.headers().get("Saturn-History-Sync").as_deref())?;
                 let user = resp
@@ -255,32 +171,29 @@ pub async fn fetch_me() -> Result<(User, bool), AuthError> {
                     .map_err(|e| AuthError::Network(format!("fetch_me parse failed: {e}")))?;
                 return Ok((user, history_sync));
             }
-            401 => return Err(AuthError::Unauthorized),
-            403 => {
-                let body = resp.json::<ApiErrorBody>().await.ok();
-                if allow_handoff && body.as_ref().is_some_and(authority_required) {
-                    match local_canvas_session(None).await {
-                        Some(204) => {
-                            allow_handoff = false;
-                            continue;
-                        }
-                        Some(401) => return Err(AuthError::Unauthorized),
-                        _ => {}
-                    }
+            Err(e) => e,
+        };
+        let body = e.body();
+        let handoff = allow_handoff && body.as_ref().is_some_and(authority_required);
+        if e.status() == Some(403) && handoff {
+            match local_canvas_session(None).await {
+                Some(204) => {
+                    allow_handoff = false;
+                    continue;
                 }
-                return Err(AuthError::Network(forbidden_me_message(body).into()));
-            }
-            410 => {
-                return Err(AuthError::Network(
-                    "This canvas was retired. Open Saturn's home to continue.".into(),
-                ))
-            }
-            status => {
-                return Err(AuthError::Network(format!(
-                    "{FETCH_ME_STATUS_PREFIX}{status}"
-                )))
+                Some(401) => return Err(AuthError::Unauthorized),
+                _ => {}
             }
         }
+        return Err(match e.status() {
+            None => AuthError::Network(e.into()),
+            Some(401) => AuthError::Unauthorized,
+            Some(403) => AuthError::Network(forbidden_me_message(body).into()),
+            Some(410) => AuthError::Network(
+                "This canvas was retired. Open Saturn's home to continue.".into(),
+            ),
+            Some(status) => AuthError::Network(format!("{FETCH_ME_STATUS_PREFIX}{status}")),
+        });
     }
 }
 
@@ -308,122 +221,95 @@ fn is_transient_gateway(msg: &str) -> bool {
 
 /// `GET /users` — all users ever logged in; resolves sender names for attribution.
 pub async fn fetch_users() -> Result<Vec<User>, AuthError> {
-    let resp = get(&format!("{BASE_URL}/users"))
-        .send()
-        .await
-        .map_err(|e| AuthError::Network(format!("fetch_users request failed: {e}")))?;
-    let status = resp.status();
-    if status == 200 {
-        return resp
-            .json::<Vec<User>>()
-            .await
-            .map_err(|e| AuthError::Network(format!("fetch_users parse failed: {e}")));
-    }
-    if status == 401 {
-        return Err(AuthError::Unauthorized);
-    }
-    Err(AuthError::Network(format!(
-        "fetch_users returned status {status}"
-    )))
+    get("users").accept(200..=200).json("fetch_users").await
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn only_missing_capability_selects_legacy_history() {
-        assert!(super::history_capability(Some("1")).unwrap());
-        assert!(!super::history_capability(None).unwrap());
-        assert!(super::history_capability(Some("1, 0")).is_err());
-    }
-
-    use super::FETCH_ME_STATUS_PREFIX;
-    use super::{
-        classify_login_rejection, is_transient_gateway, login_body, ApiErrorBody, AuthError,
-    };
-
-    #[test]
-    fn first_submit_sends_existing_false_and_omits_a_missing_timezone() {
-        let body = login_body("ada", None, false);
-        assert_eq!(body["display_name"], "ada");
-        assert_eq!(body["existing"], false);
-        assert!(body.get("timezone").is_none());
+        assert!(history_capability(Some("1")).unwrap());
+        assert!(!history_capability(None).unwrap());
+        assert!(history_capability(Some("1, 0")).is_err());
     }
 
     #[test]
-    fn confirmed_submit_sends_existing_true_and_the_timezone() {
-        let body = login_body("ada", Some("Europe/Berlin"), true);
-        assert_eq!(body["existing"], true);
-        assert_eq!(body["timezone"], "Europe/Berlin");
+    fn login_body_always_says_existing_and_omits_a_missing_timezone() {
+        let first = login_body("ada", None, false);
+        assert_eq!(first["display_name"], "ada");
+        assert_eq!(first["existing"], false);
+        assert!(first.get("timezone").is_none());
+        let confirmed = login_body("ada", Some("Europe/Berlin"), true);
+        assert_eq!(confirmed["existing"], true);
+        assert_eq!(confirmed["timezone"], "Europe/Berlin");
     }
 
-    fn body(code: &str, error: &str) -> Option<ApiErrorBody> {
-        Some(ApiErrorBody {
+    fn body(code: &str, error: &str, name: Option<&str>) -> Option<ErrorBody> {
+        Some(ErrorBody {
             error: error.to_string(),
             code: code.to_string(),
-            name: None,
+            name: name.map(str::to_string),
         })
     }
 
     #[test]
-    fn name_exists_409_carries_the_taken_name() {
-        match classify_login_rejection(
-            409,
-            body("name_exists", "a user named 'ada' exists"),
-            " ada ",
-        ) {
-            AuthError::NameExists(name) => assert_eq!(name, "ada"),
-            other => panic!("expected NameExists, got {other:?}"),
+    fn name_exists_409_carries_the_stored_name_else_the_typed_one() {
+        for (stored, expected) in [(None, "ada"), (Some("Ada"), "Ada")] {
+            match classify_login_rejection(409, body("name_exists", "exists", stored), " ada ") {
+                AuthError::NameExists(name) => assert_eq!(name, expected),
+                other => panic!("expected NameExists, got {other:?}"),
+            }
         }
     }
 
     #[test]
-    fn name_exists_409_prefers_the_stored_name_from_the_body() {
-        let mut rejection = body("name_exists", "a user named 'Zer0dot' already exists");
-        if let Some(b) = rejection.as_mut() {
-            b.name = Some("Zer0dot".to_string());
-        }
-        match classify_login_rejection(409, rejection, "zer0dot") {
-            AuthError::NameExists(name) => assert_eq!(name, "Zer0dot"),
-            other => panic!("expected NameExists, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn other_rejections_surface_the_server_reason() {
-        for (status, code) in [(409, "name_collision"), (400, "invalid_display_name")] {
-            match classify_login_rejection(status, body(code, "reason"), "x") {
-                AuthError::InvalidDisplayName(msg) => assert_eq!(msg, "reason"),
+    fn other_rejections_surface_the_server_reason_or_a_generic_one() {
+        for (status, rejection, expected) in [
+            (409, body("name_collision", "reason", None), "reason"),
+            (400, body("invalid_display_name", "reason", None), "reason"),
+            (409, None, "that name is taken"),
+            (400, None, "invalid display name"),
+        ] {
+            match classify_login_rejection(status, rejection, "x") {
+                AuthError::InvalidDisplayName(msg) => assert_eq!(msg, expected),
                 other => panic!("expected InvalidDisplayName, got {other:?}"),
             }
         }
     }
 
     #[test]
-    fn unparseable_rejection_bodies_get_a_generic_reason() {
-        assert!(matches!(
-            classify_login_rejection(409, None, "x"),
-            AuthError::InvalidDisplayName(m) if m == "that name is taken"
-        ));
-        assert!(matches!(
-            classify_login_rejection(400, None, "x"),
-            AuthError::InvalidDisplayName(m) if m == "invalid display name"
-        ));
+    fn operator_authorization_failures_name_the_failed_step() {
+        let rejected = "Browser authorization rejected; reopen Saturn from the launcher";
+        for (stage, expected) in [
+            (Stage::Build, "Browser authorization failed"),
+            (
+                Stage::Send,
+                "Browser authorization failed; reopen Saturn from the launcher",
+            ),
+            (Stage::Status(401), rejected),
+            (Stage::Status(200), rejected),
+            (Stage::Decode, rejected),
+        ] {
+            assert_eq!(operator_failure(stage), expected);
+        }
     }
 
     #[test]
-    fn gateway_statuses_are_transient() {
+    fn only_fetch_me_gateway_statuses_are_transient() {
         for s in ["502", "503", "504"] {
             assert!(is_transient_gateway(&format!(
                 "{FETCH_ME_STATUS_PREFIX}{s}"
             )));
         }
-    }
-
-    #[test]
-    fn other_errors_are_not_transient() {
-        assert!(!is_transient_gateway("fetch_me returned status 500"));
-        assert!(!is_transient_gateway("fetch_me returned status 401"));
-        assert!(!is_transient_gateway("fetch_me request failed: err 502"));
-        assert!(!is_transient_gateway("fetch_me parse failed: eof"));
+        for msg in [
+            "fetch_me returned status 500",
+            "fetch_me returned status 401",
+            "fetch_me request failed: err 502",
+            "fetch_me parse failed: eof",
+        ] {
+            assert!(!is_transient_gateway(msg));
+        }
     }
 }

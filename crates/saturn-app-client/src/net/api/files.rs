@@ -1,24 +1,23 @@
 use serde::Deserialize;
+use web_sys::FormData;
 
-use super::{post, BASE_URL};
+use super::post;
 
 #[derive(Debug, Deserialize)]
 pub struct UploadFileResponse {
     pub path: String,
-    #[allow(dead_code)]
-    pub size_bytes: u64,
-    #[allow(dead_code)]
-    pub mime_type: String,
+}
+
+/// Upload a canvas export archive; runtime stages it and restarts to apply.
+/// Caller should surface a "reconnecting" state and reload once back.
+pub async fn import_canvas(file: &web_sys::File) -> Result<(), String> {
+    let fill = |form: &FormData| form.append_with_blob("file", file);
+    send_form("canvas/import", "import_canvas", "import", fill).await?;
+    Ok(())
 }
 
 pub async fn upload_file(file: &web_sys::File) -> Result<UploadFileResponse, String> {
-    let form_data = web_sys::FormData::new().map_err(|e| format!("FormData::new failed: {e:?}"))?;
-
-    form_data
-        .append_with_blob("file", file)
-        .map_err(|e| format!("FormData append failed: {e:?}"))?;
-
-    send_upload(form_data, "upload_file").await
+    upload("upload_file", |form| form.append_with_blob("file", file)).await
 }
 
 /// Upload a raw blob (e.g. a canvas export); the server derives extension +
@@ -27,33 +26,42 @@ pub async fn upload_blob(
     blob: &web_sys::Blob,
     filename: &str,
 ) -> Result<UploadFileResponse, String> {
-    let form_data = web_sys::FormData::new().map_err(|e| format!("FormData::new failed: {e:?}"))?;
-
-    form_data
-        .append_with_blob_and_filename("file", blob, filename)
-        .map_err(|e| format!("FormData append failed: {e:?}"))?;
-
-    send_upload(form_data, "upload_blob").await
+    let fill = |form: &FormData| form.append_with_blob_and_filename("file", blob, filename);
+    upload("upload_blob", fill).await
 }
 
-async fn send_upload(
-    form_data: web_sys::FormData,
-    ctx: &str,
+async fn upload(
+    name: &str,
+    fill: impl FnOnce(&FormData) -> Result<(), wasm_bindgen::JsValue>,
 ) -> Result<UploadFileResponse, String> {
-    let resp = post(&format!("{BASE_URL}/files"))
-        .body(form_data)
-        .map_err(|e| format!("{ctx} body failed: {e}"))?
+    send_form("files", name, name, fill)
+        .await?
+        .json()
+        .await
+        .map_err(|e| format!("{name} parse failed: {e}"))
+}
+
+/// POSTs a multipart form filled by `fill`; a rejection reads
+/// `{rejected} returned status {status}: {body}`.
+async fn send_form(
+    path: &str,
+    name: &str,
+    rejected: &str,
+    fill: impl FnOnce(&FormData) -> Result<(), wasm_bindgen::JsValue>,
+) -> Result<gloo_net::http::Response, String> {
+    let form = FormData::new().map_err(|e| format!("FormData::new failed: {e:?}"))?;
+    fill(&form).map_err(|e| format!("FormData append failed: {e:?}"))?;
+    let resp = post(path)
+        .req
+        .body(form)
+        .map_err(|e| format!("{name} body failed: {e}"))?
         .send()
         .await
-        .map_err(|e| format!("{ctx} request failed: {e}"))?;
-
+        .map_err(|e| format!("{name} request failed: {e}"))?;
     if !resp.ok() {
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
-        return Err(format!("{ctx} returned status {status}: {text}"));
+        return Err(format!("{rejected} returned status {status}: {text}"));
     }
-
-    resp.json::<UploadFileResponse>()
-        .await
-        .map_err(|e| format!("{ctx} parse failed: {e}"))
+    Ok(resp)
 }

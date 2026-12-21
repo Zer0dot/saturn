@@ -12,10 +12,6 @@
 .saturn-ui.settings-lane .settings-content { padding-bottom: 32px; }
 .saturn-ui.settings-lane .settings-field { display: flex; flex-direction: column; gap: 8px; margin: 16px 0; }
 .saturn-ui.settings-lane .settings-field > label { font-weight: 550; }
-.saturn-ui.settings-lane .settings-choice { flex-direction: row; align-items: center; justify-content: space-between; gap: 16px; }
-.saturn-ui.settings-lane .settings-choice .ui-select { max-width: 62%; }
-.saturn-ui.settings-lane .settings-number { width: 95px; }
-.saturn-ui.settings-lane .settings-caption { display: block; color: var(--ui-muted); font-size: 11px; margin: 8px 0; }
 .saturn-ui.settings-lane .settings-scope { color: var(--ui-muted); margin: -12px 0 24px; }
 .saturn-ui.settings-lane .settings-action-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 16px 0; }
 .saturn-ui.settings-lane .settings-card { padding: 16px; background: var(--ui-surface); border: 1px solid var(--ui-divider); border-radius: var(--ui-radius-control); margin: 12px 0; overflow-wrap: anywhere; }
@@ -27,11 +23,7 @@
 .saturn-ui.settings-lane .settings-facts { display: grid; grid-template-columns: minmax(90px, .8fr) minmax(0, 1.2fr); gap: 8px 16px; margin: 16px 0; font-size: 12px; }
 .saturn-ui.settings-lane .settings-facts dt { color: var(--ui-muted); }
 .saturn-ui.settings-lane .settings-facts dd { margin: 0; overflow-wrap: anywhere; }
-.saturn-ui.settings-lane .settings-avatar { width: 46px; height: 46px; display: grid; place-items: center; border-radius: 50%; background: var(--ui-selected); color: var(--ui-accent); font-size: 18px; }
 .saturn-ui.settings-lane .settings-mono { font-family: var(--ui-mono); font-size: 11px; }
-.saturn-ui.settings-lane .settings-shortcut-row { display: grid; grid-template-columns: minmax(80px, 1fr) 110px auto auto; gap: 8px; align-items: center; padding: 14px 0; border-bottom: 1px solid var(--ui-divider); }
-.saturn-ui.settings-lane .settings-chord { text-align: center; }
-.saturn-ui.settings-lane .settings-inline-confirm { border: 1px solid var(--ui-accent); padding: 12px; margin: 16px 0; border-radius: var(--ui-radius-control); }
 .saturn-ui.settings-lane .settings-search-result { display: flex; justify-content: space-between; width: 100%; text-align: left; gap: 16px; padding: 14px 10px; border: 0; border-bottom: 1px solid var(--ui-divider); color: var(--ui-text); background: transparent; }
 .saturn-ui.settings-lane .settings-search-result:hover { background: var(--ui-surface); }
 .saturn-ui.settings-lane .settings-status { min-height: 28px; padding: 4px 20px; border-top: 1px solid var(--ui-divider); flex-shrink: 0; }
@@ -43,8 +35,6 @@
 .saturn-ui.settings-lane .settings-dialog-body { padding: 20px; overflow: auto; }
 .saturn-ui.settings-lane.settings-small-dialog { width: min(560px, calc(100vw - 24px)); }
 .saturn-ui.settings-lane .settings-sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0; }
-.saturn-ui .settings-preview-controls { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; padding: 16px; border: 1px solid var(--ui-border); border-radius: var(--ui-radius-control); }
-.saturn-ui .settings-preview-handoff { margin-top: 20px; padding: 20px; border: 2px solid var(--ui-accent); border-radius: var(--ui-radius-control); background: var(--ui-panel); }
 /* Narrow: the category rail becomes a horizontally scrollable strip whose
    edges fade while more categories are off-screen (data-fade-*). */
 @media (max-width: 820px) {
@@ -61,9 +51,6 @@
 }
 @media (max-width: 640px) {
     .saturn-ui.settings-lane .settings-searchbar { padding: 10px 16px; }
-    .saturn-ui.settings-lane .settings-choice { align-items: flex-start; flex-direction: column; gap: 8px; }
-    .saturn-ui.settings-lane .settings-choice .ui-select { max-width: 100%; width: 100%; }
-    .saturn-ui.settings-lane .settings-shortcut-row { grid-template-columns: minmax(80px, 1fr) 110px; }
     .saturn-ui.settings-lane .settings-facts { grid-template-columns: 1fr; gap: 4px; }
     .saturn-ui.settings-lane .settings-facts dd { margin-bottom: 10px; }
     .saturn-ui.settings-lane .settings-search-result { flex-direction: column; gap: 4px; }
@@ -126,8 +113,8 @@
 .saturn-ui.settings-lane .settings-category-page > :is(p, .settings-action-row, .ui-actions) { margin: 0; }
 .saturn-ui.settings-lane .settings-section { display: grid; gap: 10px; align-content: start; min-width: 0; max-width: 760px; margin: 0; padding: 16px 18px; border: 1px solid var(--ui-divider); border-radius: 10px; background: var(--ui-surface); scroll-margin: 16px; }
 .saturn-ui.settings-lane .settings-section > * { min-width: 0; }
-.saturn-ui.settings-lane .settings-section > :is(p, .settings-field, .settings-action-row, .settings-caption, .settings-card) { margin: 0; }
-.saturn-ui.settings-lane .settings-section > :is(.ui-button, .settings-badge, .settings-avatar) { justify-self: start; }
+.saturn-ui.settings-lane .settings-section > :is(p, .settings-field, .settings-action-row, .settings-card) { margin: 0; }
+.saturn-ui.settings-lane .settings-section > :is(.ui-button, .settings-badge) { justify-self: start; }
 .saturn-ui.settings-lane .settings-section > .ui-actions { margin-left: 0; justify-content: flex-end; flex-wrap: wrap; }
 .saturn-ui.settings-lane .settings-section > label { color: var(--ui-muted); font-size: 12px; }
 .saturn-ui.settings-lane .settings-section > .ui-setting-row { padding: 10px 0; }
@@ -144,7 +131,6 @@
 .saturn-ui.settings-lane .settings-highlight { outline-offset: 2px; }
 .saturn-ui.settings-lane .settings-card { border-radius: 8px; background: var(--ui-panel); }
 .saturn-ui.settings-lane .settings-badge { padding: 2px 9px; border-radius: 99px; font-size: 11.5px; white-space: nowrap; }
-.saturn-ui.settings-lane .settings-caption { margin: 0; font-size: 12px; }
 .saturn-ui.settings-lane .settings-step { display: inline-grid; place-items: center; flex: none; width: 20px; height: 20px; border: 1px solid var(--ui-border); border-radius: 50%; color: var(--ui-text); font-size: 11px; font-weight: 600; font-style: normal; }
 .saturn-ui.settings-lane .ui-base { margin-top: 2px; font-size: 12px; }
 .saturn-ui.settings-lane .ui-base > summary { color: var(--ui-muted); }

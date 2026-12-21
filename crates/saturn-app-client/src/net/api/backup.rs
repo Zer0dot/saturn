@@ -1,29 +1,7 @@
-use super::{post, BASE_URL};
+//! Import a canvas export archive as a new canvas.
 
-/// Upload a canvas export archive; runtime stages it and restarts to apply.
-/// Caller should surface a "reconnecting" state and reload once back.
-pub async fn import_canvas(file: &web_sys::File) -> Result<(), String> {
-    let form_data = web_sys::FormData::new().map_err(|e| format!("FormData::new failed: {e:?}"))?;
-    form_data
-        .append_with_blob("file", file)
-        .map_err(|e| format!("FormData append failed: {e:?}"))?;
+use super::{post, wire_code};
 
-    let resp = post(&format!("{BASE_URL}/canvas/import"))
-        .body(form_data)
-        .map_err(|e| format!("import_canvas body failed: {e}"))?
-        .send()
-        .await
-        .map_err(|e| format!("import_canvas request failed: {e}"))?;
-
-    if !resp.ok() {
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        return Err(format!("import returned status {status}: {text}"));
-    }
-    Ok(())
-}
-
-#[cfg(feature = "ui-production")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImportNewCanvasError {
     Denied,
@@ -43,7 +21,6 @@ pub enum ImportNewCanvasError {
     Unconfirmed,
 }
 
-#[cfg(feature = "ui-production")]
 impl ImportNewCanvasError {
     pub fn message(self) -> &'static str {
         match self {
@@ -67,7 +44,6 @@ impl ImportNewCanvasError {
 }
 
 /// Keep this key for the same name and File object, including uncertain outcomes.
-#[cfg(feature = "ui-production")]
 pub fn new_canvas_import_key() -> Result<String, ImportNewCanvasError> {
     use wasm_bindgen::JsCast;
     let crypto = js_sys::Reflect::get(&js_sys::global(), &"crypto".into())
@@ -85,7 +61,6 @@ pub fn new_canvas_import_key() -> Result<String, ImportNewCanvasError> {
     Ok(import_key_from_entropy(bytes))
 }
 
-#[cfg(feature = "ui-production")]
 fn import_key_from_entropy(mut bytes: [u8; 16]) -> String {
     // UUIDv4 from cryptographic bytes, including on HTTP selfhost where
     // randomUUID is unavailable. Never fall back to Math.random.
@@ -105,7 +80,6 @@ fn import_key_from_entropy(mut bytes: [u8; 16]) -> String {
     )
 }
 
-#[cfg(feature = "ui-production")]
 fn valid_import_key(key: &str) -> bool {
     key.len() == 36
         && key.bytes().enumerate().all(|(i, byte)| {
@@ -117,7 +91,6 @@ fn valid_import_key(key: &str) -> bool {
         })
 }
 
-#[cfg(feature = "ui-production")]
 fn validated_import_canvas(row: super::Canvas) -> Result<super::Canvas, ImportNewCanvasError> {
     let safe_id = !row.id.is_empty()
         && row.id != "default"
@@ -132,7 +105,6 @@ fn validated_import_canvas(row: super::Canvas) -> Result<super::Canvas, ImportNe
     }
 }
 
-#[cfg(feature = "ui-production")]
 fn import_new_error(status: u16, code: &str) -> ImportNewCanvasError {
     use ImportNewCanvasError::*;
     match (status, code) {
@@ -158,7 +130,6 @@ fn import_new_error(status: u16, code: &str) -> ImportNewCanvasError {
     }
 }
 
-#[cfg(feature = "ui-production")]
 pub async fn import_as_new_canvas(
     name: &str,
     file: &web_sys::File,
@@ -173,7 +144,8 @@ pub async fn import_as_new_canvas(
         .map_err(|_| Unconfirmed)?;
     form.append_with_blob("file", file)
         .map_err(|_| Unconfirmed)?;
-    let response = post(&format!("{BASE_URL}/canvases/import"))
+    let response = post("canvases/import")
+        .req
         .header("Idempotency-Key", idempotency_key)
         .body(form)
         .map_err(|_| Unconfirmed)?
@@ -184,21 +156,11 @@ pub async fn import_as_new_canvas(
     if matches!(status, 200 | 201) {
         return validated_import_canvas(response.json().await.map_err(|_| Unconfirmed)?);
     }
-    #[derive(serde::Deserialize)]
-    struct ErrorBody {
-        #[serde(default)]
-        code: String,
-    }
-    let code = response
-        .json::<ErrorBody>()
-        .await
-        .ok()
-        .map(|body| body.code)
-        .unwrap_or_default();
-    Err(import_new_error(status, &code))
+    let text = response.text().await.unwrap_or_default();
+    Err(import_new_error(status, &wire_code(&text)))
 }
 
-#[cfg(all(test, feature = "ui-production"))]
+#[cfg(test)]
 mod new_canvas_tests {
     use super::*;
 
@@ -286,7 +248,7 @@ mod new_canvas_tests {
     }
 
     #[test]
-    fn canvas_import_distinguishes_upload_expansion_history_and_storage_limits() {
+    fn import_errors_never_turn_uncertain_results_into_success() {
         use ImportNewCanvasError::*;
         for (status, code, expected) in [
             (413, "archive_too_large", TooLarge),
@@ -294,13 +256,24 @@ mod new_canvas_tests {
             (413, "multipart_too_large", MultipartTooLarge),
             (413, "projection_too_large", ProjectionTooLarge),
             (507, "insufficient_storage", InsufficientStorage),
+            (403, "", Denied),
+            (400, "invalid_import_key", InvalidKey),
+            (404, "canvases_unavailable", Unavailable),
+            (408, "import_upload_timeout", UploadTimeout),
+            (409, "canvas_limit", Limit),
+            (409, "import_busy", Busy),
+            (409, "import_conflict", Conflict),
+            (400, "invalid_archive", BadArchive),
+            (202, "", Unconfirmed),
+            (404, "", Unconfirmed),
+            (500, "", Unconfirmed),
         ] {
-            assert_eq!(import_new_error(status, code), expected);
+            assert_eq!(import_new_error(status, code), expected, "{status} {code}");
         }
     }
 
     #[test]
-    fn import_errors_and_keys_do_not_turn_uncertain_results_into_success() {
+    fn import_keys_are_uuid_v4_shaped() {
         assert!(valid_import_key("19e6c219-80cd-4810-b1c0-87f87d78df08"));
         assert_eq!(
             import_key_from_entropy([0; 16]),
@@ -312,41 +285,6 @@ mod new_canvas_tests {
         );
         for key in ["", "../../../", "19e6c219-80cd-4810-b1c0-87f87d78df0g"] {
             assert!(!valid_import_key(key));
-        }
-        assert_eq!(import_new_error(403, ""), ImportNewCanvasError::Denied);
-        assert_eq!(
-            import_new_error(400, "invalid_import_key"),
-            ImportNewCanvasError::InvalidKey
-        );
-        assert_eq!(
-            import_new_error(404, "canvases_unavailable"),
-            ImportNewCanvasError::Unavailable
-        );
-        assert_eq!(
-            import_new_error(408, "import_upload_timeout"),
-            ImportNewCanvasError::UploadTimeout
-        );
-        assert_eq!(
-            import_new_error(409, "canvas_limit"),
-            ImportNewCanvasError::Limit
-        );
-        assert_eq!(
-            import_new_error(409, "import_busy"),
-            ImportNewCanvasError::Busy
-        );
-        assert_eq!(
-            import_new_error(409, "import_conflict"),
-            ImportNewCanvasError::Conflict
-        );
-        assert_eq!(
-            import_new_error(400, "invalid_archive"),
-            ImportNewCanvasError::BadArchive
-        );
-        for status in [202, 404, 500] {
-            assert_eq!(
-                import_new_error(status, ""),
-                ImportNewCanvasError::Unconfirmed
-            );
         }
     }
 }

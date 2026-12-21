@@ -1,16 +1,20 @@
-//! Ctrl+E command palette for quick agent selection.
-//! Fuzzy-filters agents by name, centers camera on selection.
+//! Ctrl+E palette: filters agents by name and centers the camera on a pick.
 
 use dioxus::prelude::*;
 use wasm_bindgen::JsCast;
 
+use crate::components::canvas::{camera_centered_on, canvas_size};
 use crate::components::shell::ModalBackdrop;
-use crate::models::{Camera, CameraState, GraphState, NodePositions, UiState};
+use crate::models::{CameraState, GraphState, NodePositions, UiState};
 
 const LAUNCHER_INPUT_ID: &str = "agent-launcher-input";
 
-/// Renders `LauncherInner` only when open, as a separate component so its
-/// hooks reset fresh on each open.
+/// First 8 bytes of an id (ids are ASCII UUIDs).
+pub(crate) fn short_id(id: &str) -> &str {
+    &id[..8.min(id.len())]
+}
+
+/// Mounts `LauncherInner` only while open so its hooks reset on each open.
 #[component]
 pub fn AgentLauncher() -> Element {
     let ui = use_context::<Signal<UiState>>();
@@ -34,7 +38,7 @@ fn LauncherInner() -> Element {
     let mut selected_idx = use_signal(|| 0usize);
 
     use_hook(|| {
-        let cb = wasm_bindgen::closure::Closure::once(move || {
+        crate::helpers::dom::next_frame(|| {
             if let Some(el) = web_sys::window()
                 .and_then(|w| w.document())
                 .and_then(|d| d.get_element_by_id(LAUNCHER_INPUT_ID))
@@ -44,10 +48,6 @@ fn LauncherInner() -> Element {
                 }
             }
         });
-        if let Some(win) = web_sys::window() {
-            let _ = win.request_animation_frame(cb.as_ref().unchecked_ref());
-        }
-        cb.forget();
     });
 
     let q = query.read().to_lowercase();
@@ -68,39 +68,16 @@ fn LauncherInner() -> Element {
     };
 
     let mut select_agent = move |id: String| {
-        let g = graph.read();
-        if g.nodes.contains_key(&id) {
-            drop(g);
-            let (nx, ny) = positions.read().xy(&id).unwrap_or((0.0, 0.0));
-            let (canvas_w, canvas_h) = web_sys::window()
-                .and_then(|w| w.document())
-                .and_then(|d| d.get_element_by_id("canvas"))
-                .map(|el| {
-                    let rect = el.get_bounding_client_rect();
-                    (rect.width(), rect.height())
-                })
-                .unwrap_or((1000.0, 700.0));
-            {
-                let mut cam_w = cam.write();
-                let zoom = cam_w.camera.zoom;
-                let target = Camera {
-                    x: canvas_w / 2.0 - nx * zoom,
-                    y: canvas_h / 2.0 - ny * zoom,
-                    zoom,
-                };
-                cam_w.jump_to(target);
-            }
-            let mut ui_w = ui.write();
-            ui_w.selected_node = Some(id);
-            ui_w.agent_panel_open = true;
-            ui_w.agent_launcher_open = false;
-        } else {
-            drop(g);
-            let mut ui_w = ui.write();
-            ui_w.selected_node = Some(id);
-            ui_w.agent_panel_open = true;
-            ui_w.agent_launcher_open = false;
+        if graph.read().nodes.contains_key(&id) {
+            let node = positions.read().xy(&id).unwrap_or((0.0, 0.0));
+            let mut cam_w = cam.write();
+            let target = camera_centered_on(canvas_size(), node, cam_w.camera.zoom);
+            cam_w.jump_to(target);
         }
+        let mut ui_w = ui.write();
+        ui_w.selected_node = Some(id);
+        ui_w.agent_panel_open = true;
+        ui_w.agent_launcher_open = false;
     };
 
     rsx! {
@@ -157,14 +134,13 @@ fn LauncherInner() -> Element {
                     for (i, (id, title)) in matches.iter().enumerate() {
                         {
                             let is_selected = i == idx;
-                            // Selected row gets a faint gold wash; hover stays neutral.
                             let row_class = if is_selected {
                                 "px-4 py-2 flex items-center gap-3 cursor-pointer bg-gold/10 border-l-2 border-gold"
                             } else {
                                 "px-4 py-2 flex items-center gap-3 cursor-pointer hover:bg-gray-800 border-l-2 border-transparent"
                             };
                             let id_clone = id.clone();
-                            let short_id = &id[..8.min(id.len())];
+                            let short_id = short_id(id);
                             rsx! {
                                 div {
                                     key: "{id}",

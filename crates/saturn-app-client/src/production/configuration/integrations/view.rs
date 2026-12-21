@@ -1,6 +1,7 @@
 use super::*;
 use crate::components::integrations::{mcp_form::McpAuthorize, slack::SlackPairing};
-use crate::models::{AgentStatus, McpStatus};
+use crate::models::McpStatus;
+use crate::production::navigation::projection::persistent;
 use dioxus::prelude::*;
 use saturn_app_client::{
     surfaces::settings::{InventoryView, SettingsData, SettingsIntent},
@@ -21,9 +22,7 @@ pub(crate) fn InventoryActions(
         .read()
         .nodes
         .values()
-        .filter(|n| {
-            n.status != AgentStatus::Terminated && !n.is_ephemeral() && !n.id.starts_with("local-")
-        })
+        .filter(|n| persistent(n))
         .map(|n| (n.id.clone(), n.title.clone()))
         .collect::<Vec<_>>();
     let id = target.read().clone();

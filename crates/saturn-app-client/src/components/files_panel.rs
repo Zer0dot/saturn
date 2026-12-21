@@ -5,11 +5,13 @@ use dioxus::prelude::*;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
 
+use crate::components::agent_panel::{effective_panel_width, viewport_height, viewport_width};
+use crate::components::canvas::camera_centered_on;
 use crate::helpers::camera_anim::animate_camera_to;
 use crate::helpers::dom::{add_listener, ListenerHandle};
 use crate::helpers::format::{relative_time, truncate_text};
 use crate::models::{
-    AgentPanelWidth, Camera, CameraState, FileRef, FilesState, GraphState, NodePositions, UiState,
+    AgentPanelWidth, CameraState, FileRef, FilesState, GraphState, NodePositions, UiState,
 };
 use crate::net::api::BASE_URL;
 
@@ -22,8 +24,7 @@ pub fn FilesPanel() -> Element {
     let mut ui = use_context::<Signal<UiState>>();
     let files_state = use_context::<Signal<FilesState>>();
 
-    // Imperative show/hide (panel mounts conditionally, no popovertarget);
-    // hide-only-when-closed avoids the SVG canvas-click light-dismiss race.
+    // Hiding only an open popover avoids the SVG canvas-click dismiss race.
     use_effect(move || {
         let open = ui.read().files_panel_open;
         let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
@@ -86,7 +87,7 @@ pub fn FilesPanel() -> Element {
         listeners_for_drop.borrow_mut().clear();
     });
 
-    // Clone to avoid holding the guard across the rsx! block; newest first.
+    // Newest first.
     let mut files: Vec<FileRef> = files_state.read().files.clone();
     files.sort_by(|a, b| {
         b.created_at
@@ -98,11 +99,9 @@ pub fn FilesPanel() -> Element {
         div {
             id: PANEL_ID,
             popover: "auto",
-            // No `flex` here: it beats UA `[popover]{display:none}`, pinning
-            // this permanently. Flex lives on the inner wrapper instead.
+            // No `flex` here: it would beat UA `[popover]{display:none}`.
             class: "fixed top-14 right-4 shadow-2xl m-0 overflow-hidden",
-            // `bottom/left:auto` clears popover UA `inset:0` (else pins
-            // top-left); inner body owns the overflow-y-auto scroll.
+            // `bottom/left:auto` clears the popover UA `inset:0`.
             style: "width: 400px; max-width: calc(100vw - 2rem); max-height: calc(100vh - 6rem); z-index: 50; bottom: auto; left: auto; background-color: rgba(20,26,36,0.85); backdrop-filter: blur(8px); border: 1px solid rgba(212,168,87,0.55); border-radius: 2px;",
 
             span { class: "brk tl" }
@@ -179,27 +178,17 @@ fn FileRow(file: FileRef) -> Element {
     let jump_agent_id = file.agent_id.clone();
     let jump_created_at = file.created_at;
     let on_jump = move |_| {
-        let Some((nx, ny)) = positions.read().xy(&jump_agent_id) else {
+        let Some(node) = positions.read().xy(&jump_agent_id) else {
             return;
         };
-        let vw = crate::components::agent_panel::viewport_width();
-        let vh = web_sys::window()
-            .and_then(|w| w.inner_height().ok())
-            .and_then(|v| v.as_f64())
-            .unwrap_or(700.0);
-        // Center camera once panel opens; effective = viewport-clamped width.
-        let panel_w =
-            crate::components::agent_panel::effective_panel_width(panel_width.read().0, vw);
+        let vw = viewport_width();
+        // Center in the strip the opening drawer leaves uncovered.
+        let panel_w = effective_panel_width(panel_width.read().0, vw);
         let target = {
             let mut ui_w = ui.write();
-            // Never zoom out below 1× for the jump.
             let zoom = cam.peek().camera.zoom.max(1.0);
-            let target = Camera {
-                x: (vw - panel_w) / 2.0 - nx * zoom,
-                y: vh / 2.0 - ny * zoom,
-                zoom,
-            };
-            // Opens panel + selects agent; scroll effect needs tab="chat".
+            let target = camera_centered_on((vw - panel_w, viewport_height()), node, zoom);
+            // The scroll-to-message effect needs tab="chat".
             ui_w.agent_panel_open = true;
             ui_w.selected_node = Some(jump_agent_id.clone());
             ui_w.card_mut(&jump_agent_id).tab = Some("chat".to_string());
@@ -207,7 +196,6 @@ fn FileRow(file: FileRef) -> Element {
             ui_w.files_panel_open = false;
             target
         };
-        // `ui` guard dropped above so the helper can take its own write guard.
         animate_camera_to(cam, target, 250.0);
     };
 

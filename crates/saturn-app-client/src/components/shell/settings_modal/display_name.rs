@@ -4,22 +4,14 @@ use super::SettingsSection;
 
 use crate::models::{CurrentUserState, ToastKind, ToastState, UsersState};
 
-// Lets users with a collision fallback name (`user-<8hex>`) pick a real one.
-
+/// Lets users with a collision fallback name (`user-<8hex>`) pick a real one.
 #[component]
 pub fn DisplayNameSection() -> Element {
     let mut current_user = use_context::<Signal<CurrentUserState>>();
     let mut users = use_context::<Signal<UsersState>>();
     let mut toasts = use_context::<Signal<ToastState>>();
 
-    let mut input = use_signal(|| {
-        current_user
-            .read()
-            .user
-            .as_ref()
-            .map(|u| u.display_name.clone())
-            .unwrap_or_default()
-    });
+    let mut input = use_signal(String::new);
     let mut saving = use_signal(|| false);
     let mut error_msg = use_signal(|| None::<String>);
 
@@ -128,10 +120,8 @@ fn friendly_rename_error(err: &crate::net::api::AuthError) -> String {
     use crate::net::api::AuthError;
     match err {
         AuthError::Unauthorized => "Session expired — refresh the page and sign in again.".into(),
-        AuthError::InvalidDisplayName(msg) => {
-            // Server error body is already user-readable; surface verbatim.
-            msg.clone()
-        }
+        // The server's message is already user-readable.
+        AuthError::InvalidDisplayName(msg) => msg.clone(),
         AuthError::NameExists(_) => "That name is taken.".into(),
         AuthError::Network(_) => "Couldn't save — try again.".into(),
     }

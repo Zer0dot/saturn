@@ -6,49 +6,30 @@ argument-hint: "[focus-area]"
 
 # Documentation review
 
-Audit correctness, concision, and completeness. Focus on `$ARGUMENTS` when
-provided; otherwise review the codebase.
+Audit correctness and concision. Focus on `$ARGUMENTS` when given; otherwise the codebase. Comments follow the root `CLAUDE.md` Code Comments section: default none.
 
-## Phase 1: Explore (parallel agents)
+## 1. Explore (up to three parallel Explore agents)
 
-Use up to three parallel Explore agents, scaled to scope:
+1. **Recent code:** `git log --oneline -20 --name-only`; stale or misleading comments, narration, questionable `#[allow(...)]`.
+2. **Runtime core:** executor, dispatcher, tools, context; module `//!` docs, invariants, TODO/FIXME/HACK, system-prompt text in `message_builder`.
+3. **External contract:** `docs/api/http.md` vs `src/api/`, `models.md` vs `src/db/models.rs`, `sse.md` vs `src/events.rs`; `CLAUDE.md` map, abstractions and invariants vs the tree.
 
-1. **Recent code:** inspect `git log --oneline -20 --name-only`; check changed
-   public items for missing docs, stale patterns, undocumented inputs/outputs,
-   and questionable `#[allow(...)]` suppressions.
-2. **Runtime core:** executor, dispatcher, tools, context, module docs, complex
-   invariants, TODO/FIXME/HACK, and system-prompt text in `message_builder.rs`.
-3. **External contract:** verify `docs/api/http.md` against `src/api/`,
-   `models.md` against `src/db/models.rs`, `sse.md` against `src/events.rs`, and
-   `CLAUDE.md` structure, abstractions, counts, and dependencies.
+Every finding needs `path:line`, the wrong text and a replacement verified in source.
 
-Every finding needs a path/line, stale or missing text, and a specific verified
-replacement. Cover missing public-item docs, misleading comments, unexplained
-complex logic, and external factual errors.
-
-## Phase 2: Plan
-
-Prioritize findings:
+## 2. Plan
 
 - **HIGH:** external documentation is factually wrong.
-- **MEDIUM:** critical public types/functions lack useful docs.
-- **LOW:** minor comment or cosmetic improvements.
+- **MEDIUM:** a comment is misleading or stale, or a public item hides a non-obvious invariant.
+- **LOW:** narration or restatement to delete.
 
-Enter plan mode and write a plan listing every finding by priority with
-path/line and exact change, verification (`cargo check`, `cargo test`, manual
-review), and file count. Present it through ExitPlanMode for approval.
+Enter plan mode; list every finding by priority with path/line, exact change and verification (`cargo check`, `cargo test`). Present via ExitPlanMode.
 
-## Phase 3: Execute
+## 3. Execute
 
-After approval, fix HIGH, then MEDIUM, then LOW. Run `cargo check` and
-`cargo test`; doc-comment placement can break compilation. Report changes and
-verification.
+After approval fix HIGH → MEDIUM → LOW. Run `cargo check` and `cargo test` (doc-comment placement can break compilation). Report changes and verification.
 
 ## Guidelines
 
-- Do not create docs unless explicitly requested; improve existing files.
-- Skip docstrings on self-explanatory private helpers.
-- Keep simple docs to one sentence; use short paragraphs only for complexity.
-- Comments explain *why*, not code already visible.
-- Verify replacements in source before changing stale references.
-- Optimize for what a new contributor must know or commonly trips over.
+- Improve existing docs; create new ones only on request.
+- Prefer deleting a stale comment to rewriting it; add one only for a non-obvious invariant, constraint or failure mode.
+- Verify every replacement in source.

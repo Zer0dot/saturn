@@ -2,11 +2,9 @@ use dioxus::prelude::*;
 
 use crate::models::{DustSpec, ParticleState, MSG_LIFETIME_MS};
 
-/// Renders active message particles + dissolution bursts.
-///
-/// Particles: `sim_loop.rs` writes cx/cy per frame via raw DOM writes
-/// (bypasses Dioxus; CSS only fades opacity). Bursts are pure CSS keyframes.
-/// Both use `#[component]` children, not function-wrapped, to keep `key:`.
+/// Message particles and dissolution bursts. Children are `#[component]`s,
+/// not function-wrapped, so `key:` survives. Particle cx/cy are raw DOM
+/// writes from `sim_loop`; Dioxus never diffs them.
 #[component]
 pub fn ParticleLayer() -> Element {
     let particles = use_context::<Signal<ParticleState>>();

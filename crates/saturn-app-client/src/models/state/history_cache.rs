@@ -253,17 +253,7 @@ mod tests {
     use super::*;
 
     fn row(seq: i64) -> HistoryEntry {
-        HistoryEntry {
-            integration_ids: Vec::new(),
-            origin: None,
-            msg_type: None,
-            message_id: None,
-            role: "assistant".into(),
-            content: Value::String(seq.to_string()),
-            created_at: 1.0,
-            seq: Some(seq),
-            from: Some("self".into()),
-        }
+        HistoryEntry::test_row(seq, "assistant", "self")
     }
 
     fn snapshot() -> HistorySnapshot {

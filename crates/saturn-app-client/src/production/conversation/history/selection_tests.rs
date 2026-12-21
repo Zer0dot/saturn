@@ -94,17 +94,12 @@ fn open(i: &mut Inputs, id: &str) {
         ..Default::default()
     };
     if !id.is_empty() {
-        view.snapshot.entries.push(crate::models::HistoryEntry {
-            integration_ids: vec![],
-            origin: None,
-            msg_type: None,
-            message_id: None,
-            seq: Some(1),
-            role: "assistant".into(),
-            content: serde_json::json!(id),
-            created_at: 2.0,
-            from: None,
-        });
+        view.snapshot.entries.push(
+            serde_json::from_value(
+                serde_json::json!({"seq":1, "role":"assistant", "content":id, "created_at":2.0}),
+            )
+            .unwrap(),
+        );
     }
     i.view.set(view);
     i.visible.set(i.raw.peek().streams.get(id).cloned());

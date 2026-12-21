@@ -35,10 +35,9 @@ pub(super) fn ForkDialog(context: Context, session: u64) -> Element {
     let Some(fork) = state.skill_fork.clone() else {
         return rsx! {};
     };
-    let busy = state.life.busy(&super::lifecycle::Target::Skill(format!(
-        "fork:{}",
-        fork.source
-    )));
+    let busy = state
+        .life
+        .busy(&super::transport::fork_target(&fork.source));
     drop(state);
     let valid = api::valid_skill_name(&fork.name);
     let taken = fork.error == Some(api::ForkSkillError::NameTaken);

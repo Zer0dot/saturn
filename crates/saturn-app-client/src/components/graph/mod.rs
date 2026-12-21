@@ -17,12 +17,13 @@ use std::collections::{HashMap, HashSet};
 
 use dioxus::prelude::*;
 
-use crate::helpers::color::user_color;
+use crate::components::agent_panel::{viewport_height, viewport_width};
 use crate::models::{
-    AskUserState, AskedEdgesState, BoxSelectState, CameraState, CurrentUserState, GraphState,
-    NodePositions, PointerState, PresenceState, SimState, UiState,
+    AskUserState, AskedEdgesState, BoxSelectState, CameraState, GraphState, NodePositions,
+    PointerState, PresenceState, SimState, UiState,
 };
 use node::NODE_RADIUS;
+use position_dom::edge_position;
 
 /// Renders all graph elements: hulls, edges, particles, then nodes.
 #[component]
@@ -36,7 +37,6 @@ pub fn GraphLayer() -> Element {
     let ask_user = use_context::<Signal<AskUserState>>();
     let asked_edges = use_context::<Signal<AskedEdgesState>>();
     let presence = use_context::<Signal<PresenceState>>();
-    let current_user = use_context::<Signal<CurrentUserState>>();
     let box_select = use_context::<Signal<BoxSelectState>>();
 
     use_effect(move || {
@@ -53,16 +53,19 @@ pub fn GraphLayer() -> Element {
         }
     });
 
-    // Memoed so 60Hz position writes don't re-render GraphLayer, only the flip.
+    // Memos keep 60Hz position, 30Hz cursor and marquee writes from
+    // re-rendering every node; only a changed projection does.
     let display_ready = use_memo(move || positions.read().display_ready);
     let edge_fade = use_memo(move || {
         let params = &sim.read().params;
         (params.edge_fade_duration_secs, params.edge_min_opacity)
     });
+    let pending_questions = use_memo(move || pending_agents(&ask_user.read()));
+    let remote_focus_by_agent = use_memo(move || remote_focus_map(&presence.read()));
+    let box_selected = use_memo(move || box_select.read().selected.clone());
 
-    // Gate render until display_ready (positions + auto-fit both settled) to
-    // avoid a seeded-layout flash. Empty canvas never sets display_ready, so
-    // placement still falls through — nothing to flash yet.
+    // Wait for positions + auto-fit to avoid a seeded-layout flash; an empty
+    // canvas never gets there, so placement mode bypasses the gate.
     if !display_ready() && ui.read().creating_node.is_none() && ui.read().restoring_agent.is_none()
     {
         return rsx! {};
@@ -72,42 +75,20 @@ pub fn GraphLayer() -> Element {
     let positions_read = positions.peek();
     let ui_read = ui.read();
     let selected = ui_read.selected_node.clone();
-    // creating_node or restoring_agent arms click-to-place → ghost shows for both.
     let placing = ui_read.creating_node.is_some() || ui_read.restoring_agent.is_some();
     let dragging_node = ui_read.dragging_node.clone();
     drop(ui_read);
 
-    // Hoisted out of the loop so per-signal writes don't re-render every node.
-    let pending_questions: HashSet<String> = ask_user
-        .read()
-        .pending
-        .iter()
-        .map(|q| q.agent_id.clone())
-        .collect();
-    let remote_focus_by_agent: HashMap<String, String> = presence
-        .read()
-        .cursors
-        .values()
-        .filter_map(|c| {
-            c.focused_agent
-                .as_ref()
-                .map(|a| (a.clone(), c.color.clone()))
-        })
-        .collect();
-    let current_user_color: Option<String> = current_user
-        .read()
-        .user
-        .as_ref()
-        .map(|u| user_color(&u.id).to_string());
-    let box_selected: HashSet<String> = box_select.read().selected.clone();
+    let pending_questions = pending_questions.read();
+    let remote_focus_by_agent = remote_focus_by_agent.read();
+    let box_selected = box_selected.read();
     // Read `pointer` only while placing, else it re-renders on every mouse move.
     let (ghost_gx, ghost_gy) = if placing {
         let (lx, ly) = {
             let p = pointer.read();
             (p.last_mouse_x, p.last_mouse_y)
         };
-        let (vw, vh) = viewport_size();
-        let (ax, ay) = ghost_screen_anchor(lx, ly, vw, vh);
+        let (ax, ay) = ghost_screen_anchor(lx, ly, viewport_width(), viewport_height());
         cam.read().camera.screen_to_world(ax, ay)
     } else {
         (0.0, 0.0)
@@ -149,7 +130,6 @@ pub fn GraphLayer() -> Element {
             }
         }
 
-        // Asked edges: agent-asker -> target while a fork answers.
         for (cb_id, ask) in asked_edges.read().by_callback.iter() {
             AskedEdgeLine {
                 key: "{cb_id}",
@@ -182,14 +162,12 @@ pub fn GraphLayer() -> Element {
                             id: node.id.clone(),
                             title: node.title.clone(),
                             status: node.status.clone(),
-                            workstream: node.workstream.clone(),
                             inbox_count: node.inbox_count,
                             selected: selected.as_deref() == Some(node.id.as_str()),
                             compacting: node.compacting,
                             interrupted: node.interrupted,
                             has_pending_question: pending_questions.contains(&node.id),
                             remote_focus: remote_focus_by_agent.get(&node.id).cloned(),
-                            current_user_color: current_user_color.clone(),
                             is_ephemeral: node.is_ephemeral(),
                             box_selected: box_selected.contains(&node.id),
                             avatar: graph_read.avatar_for(&node.id),
@@ -206,7 +184,6 @@ pub fn GraphLayer() -> Element {
         {
             let ghost_opacity = if placing { "0.6" } else { "0" };
             let (gx, gy) = (ghost_gx, ghost_gy);
-            // Ring sized bigger than NODE_RADIUS so it reads as an affordance.
             let label_y = gy + 18.0;
             rsx! {
                 circle {
@@ -246,22 +223,30 @@ pub fn GraphLayer() -> Element {
     }
 }
 
-fn edge_position(positions: &NodePositions, from: &str, to: &str) -> Option<(f64, f64, f64, f64)> {
-    let (x1, y1) = positions.xy(from)?;
-    let (x2, y2) = positions.xy(to)?;
-    Some((x1, y1, x2, y2))
+fn pending_agents(ask_user: &AskUserState) -> HashSet<String> {
+    ask_user
+        .pending
+        .iter()
+        .map(|q| q.agent_id.clone())
+        .collect()
 }
 
-/// True when `node_id` rides the active group drag: the drag handle and the
-/// node are both selection members. Passed to `NodeCircle` as a prop — a
-/// `box_select` read there would subscribe every node to per-mousemove
-/// `shift_menu` writes.
+/// Focused agent id to the focusing remote user's cursor color.
+fn remote_focus_map(presence: &PresenceState) -> HashMap<String, String> {
+    presence
+        .cursors
+        .values()
+        .filter_map(|c| Some((c.focused_agent.clone()?, c.color.clone())))
+        .collect()
+}
+
+/// Handle and node both selected. Computed here, not in `NodeCircle`, so nodes
+/// never subscribe to per-mousemove `box_select` writes.
 fn in_drag_group(dragging: Option<&str>, selected: &HashSet<String>, node_id: &str) -> bool {
     dragging.is_some_and(|handle| selected.contains(handle)) && selected.contains(node_id)
 }
 
-/// Placement ghost anchor: live pointer position, or viewport center if the
-/// pointer has never moved (origin `(0, 0)`) — avoids pinning to the corner.
+/// Live pointer, or the viewport center while the pointer is still at origin.
 fn ghost_screen_anchor(last_x: f64, last_y: f64, viewport_w: f64, viewport_h: f64) -> (f64, f64) {
     if last_x == 0.0 && last_y == 0.0 {
         (viewport_w / 2.0, viewport_h / 2.0)
@@ -270,76 +255,58 @@ fn ghost_screen_anchor(last_x: f64, last_y: f64, viewport_w: f64, viewport_h: f6
     }
 }
 
-/// Inner viewport size, used only as the never-moved fallback for the ghost.
-fn viewport_size() -> (f64, f64) {
-    web_sys::window()
-        .map(|w| {
-            let vw = w
-                .inner_width()
-                .ok()
-                .and_then(|v| v.as_f64())
-                .unwrap_or(1000.0);
-            let vh = w
-                .inner_height()
-                .ok()
-                .and_then(|v| v.as_f64())
-                .unwrap_or(700.0);
-            (vw, vh)
-        })
-        .unwrap_or((1000.0, 700.0))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::Camera;
+    use crate::models::{Camera, RemoteCursor};
 
-    fn selection(ids: &[&str]) -> HashSet<String> {
-        ids.iter().map(|s| s.to_string()).collect()
+    #[test]
+    fn remote_focus_keys_by_focused_agent_with_the_cursor_color() {
+        let cursor = |user: &str, color: &str, focus: Option<&str>| RemoteCursor {
+            user_id: user.into(),
+            display_name: user.into(),
+            color: color.into(),
+            world_x: 0.0,
+            world_y: 0.0,
+            focused_agent: focus.map(String::from),
+            last_update: 0.0,
+        };
+        let mut presence = PresenceState::default();
+        for c in [cursor("u1", "#f00", Some("a1")), cursor("u2", "#0f0", None)] {
+            presence.cursors.insert(c.user_id.clone(), c);
+        }
+        let expected = HashMap::from([("a1".to_string(), "#f00".to_string())]);
+        assert_eq!(remote_focus_map(&presence), expected);
     }
 
     #[test]
-    fn drag_group_covers_every_member_when_handle_is_selected() {
-        let sel = selection(&["a", "b"]);
-        assert!(in_drag_group(Some("a"), &sel, "a"));
-        assert!(in_drag_group(Some("a"), &sel, "b"));
-        assert!(!in_drag_group(Some("a"), &sel, "c"));
+    fn drag_group_needs_a_selected_handle_and_a_selected_node() {
+        let sel: HashSet<String> = ["a", "b"].into_iter().map(String::from).collect();
+        let empty = HashSet::new();
+        for (handle, selected, node, expected) in [
+            (Some("a"), &sel, "a", true),
+            (Some("a"), &sel, "b", true),
+            (Some("a"), &sel, "c", false),
+            (Some("z"), &sel, "a", false),
+            (Some("z"), &sel, "z", false),
+            (None, &sel, "a", false),
+            (Some("a"), &empty, "a", false),
+        ] {
+            assert_eq!(
+                in_drag_group(handle, selected, node),
+                expected,
+                "{handle:?} {node}"
+            );
+        }
     }
 
     #[test]
-    fn solo_drag_of_unselected_handle_is_not_a_group_drag() {
-        let sel = selection(&["a", "b"]);
-        assert!(!in_drag_group(Some("z"), &sel, "a"));
-        assert!(!in_drag_group(Some("z"), &sel, "z"));
-    }
-
-    #[test]
-    fn selection_at_rest_has_no_drag_group() {
-        let sel = selection(&["a", "b"]);
-        assert!(!in_drag_group(None, &sel, "a"));
-    }
-
-    #[test]
-    fn empty_selection_never_forms_a_drag_group() {
-        let sel = HashSet::new();
-        assert!(!in_drag_group(Some("a"), &sel, "a"));
-    }
-
-    #[test]
-    fn ghost_anchor_uses_live_pointer_position() {
+    fn ghost_anchor_tracks_the_pointer_or_centers_before_first_move() {
         assert_eq!(
             ghost_screen_anchor(120.0, 80.0, 1000.0, 700.0),
             (120.0, 80.0)
         );
-    }
-
-    #[test]
-    fn ghost_anchor_falls_back_to_viewport_center_before_first_move() {
         assert_eq!(ghost_screen_anchor(0.0, 0.0, 1000.0, 700.0), (500.0, 350.0));
-    }
-
-    #[test]
-    fn ghost_world_position_derives_from_anchor_through_camera() {
         let camera = Camera {
             x: 100.0,
             y: 50.0,

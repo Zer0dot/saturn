@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn data_is_a_block_disk_not_virtiofs() {
-    let spec = build_vm_spec_for(&test_cfg(), &fixed_secrets(), Path::new("/rootfs"), "linux");
+    let spec = linux_spec(&test_cfg());
     // /data must be a guest-owned block device (so the agent user can own
     // files rootless), not a virtiofs mount — no virtiofs mounts by default.
     assert!(spec.mounts.is_empty());
@@ -15,8 +15,7 @@ fn data_is_a_block_disk_not_virtiofs() {
 
 #[test]
 fn init_script_mounts_data_disk_tmpfs_then_seeds_hosts_and_execs() {
-    let spec = build_vm_spec_for(&test_cfg(), &fixed_secrets(), Path::new("/rootfs"), "linux");
-    let script = spec.entrypoint.last().unwrap();
+    let script = init_script(vec![]);
     // First disk is /dev/vda mounted at /data; /tmp is a tmpfs; both before
     // the hosts seed and the final exec, in that order.
     let mount_data = script.find("mount -t ext4 /dev/vda /data").unwrap();
@@ -31,25 +30,23 @@ fn init_script_mounts_data_disk_tmpfs_then_seeds_hosts_and_execs() {
     let exec = script.find("exec /usr/local/bin/entrypoint.sh").unwrap();
     assert!(mount_data < exec && tmpfs < exec && v4 < exec && v6 < exec && resolv < exec);
     assert!(mount_data < v4, "mounts come before the hosts seed");
-}
-
-fn workspace_mount(guest: &str, writable: bool) -> Mount {
-    Mount {
-        host: PathBuf::from("/home/u/project"),
-        guest: PathBuf::from(guest),
-        writable,
-    }
+    assert!(script.contains(
+        "mount -t tmpfs tmpfs /run || exit 1; mount -t tmpfs tmpfs /tmp || exit 1; \
+         chmod 0755 /run; chmod 1777 /tmp; cp -a /etc /run/etc-seed; \
+         mount -t tmpfs tmpfs /etc || exit 1; "
+    ));
+    assert!(script.contains(
+        "(umask 077; cat /run/saturn-boot/canvas-custody > /run/saturn-canvas-custody) || exit 1; "
+    ));
 }
 
 #[test]
 fn spec_populates_mounts_from_config() {
     let m = workspace_mount("/data/workspace/project", true);
-    let spec = build_vm_spec_for(
-        &cfg_with_mounts(vec![m.clone()]),
-        &fixed_secrets(),
-        Path::new("/rootfs"),
-        "linux",
-    );
+    let spec = linux_spec(&Config {
+        mounts: vec![m.clone()],
+        ..test_cfg()
+    });
     assert_eq!(spec.mounts, vec![m]);
     // /data stays a block disk regardless of extra virtio-fs shares.
     assert_eq!(spec.disks[0].guest, PathBuf::from("/data"));
@@ -57,45 +54,33 @@ fn spec_populates_mounts_from_config() {
 
 #[test]
 fn no_mounts_omits_the_mounts_note_key() {
-    let spec = build_vm_spec_for(&test_cfg(), &fixed_secrets(), Path::new("/rootfs"), "linux");
     assert!(
-        !spec
-            .env
-            .iter()
-            .any(|(k, _)| k == "SATURN_WORKSPACE__MOUNTS_NOTE"),
+        !env_of(&linux_spec(&test_cfg())).contains_key("SATURN_WORKSPACE__MOUNTS_NOTE"),
         "no mounts => no note key => byte-identical prompt"
     );
 }
 
 #[test]
 fn mounts_note_lists_guest_paths_with_rw_ro_wording() {
-    let spec = build_vm_spec_for(
-        &cfg_with_mounts(vec![
+    let spec = linux_spec(&Config {
+        mounts: vec![
             workspace_mount("/data/workspace/pr80-share", true),
             workspace_mount("/data/workspace/docs", false),
-        ]),
-        &fixed_secrets(),
-        Path::new("/rootfs"),
-        "linux",
-    );
-    let env: std::collections::HashMap<_, _> = spec.env.iter().cloned().collect();
-    let note = &env["SATURN_WORKSPACE__MOUNTS_NOTE"];
+        ],
+        ..test_cfg()
+    });
+    let note = &env_of(&spec)["SATURN_WORKSPACE__MOUNTS_NOTE"];
     assert!(note.contains("/data/workspace/pr80-share (read-write)"));
     assert!(note.contains("/data/workspace/docs (read-only)"));
     assert!(note.contains("absolute paths"));
-    // The composed note must survive the boot-env renderer's quoting rules.
+    // Every spec env value, the composed note included, must survive the
+    // boot-env renderer's quoting rules.
     assert!(crate::bootenv::render_env_file(&spec.env).is_ok());
 }
 
 #[test]
 fn init_script_mounts_share_plain_then_idmapped_bind_before_exec() {
-    let spec = build_vm_spec_for(
-        &cfg_with_mounts(vec![workspace_mount("/data/workspace/project", true)]),
-        &fixed_secrets(),
-        Path::new("/rootfs"),
-        "linux",
-    );
-    let script = spec.entrypoint.last().unwrap();
+    let script = init_script(vec![workspace_mount("/data/workspace/project", true)]);
     let data = script.find("mount -t ext4 /dev/vda /data").unwrap();
     let proc = script.find("mount -t proc proc /proc").unwrap();
     let share = script
@@ -125,16 +110,10 @@ fn init_script_mounts_share_plain_then_idmapped_bind_before_exec() {
 
 #[test]
 fn init_script_share_falls_back_to_read_only_when_idmap_fails() {
-    let spec = build_vm_spec_for(
-        &cfg_with_mounts(vec![workspace_mount("/data/workspace/project", true)]),
-        &fixed_secrets(),
-        Path::new("/rootfs"),
-        "linux",
-    );
-    let script = spec.entrypoint.last().unwrap();
-    // A failed bind or a root uid that doesn't remap falls back to a visible
-    // read-only share; the double umount clears the possibly-stacked pair.
-    // Only a wholly-unmountable share aborts init.
+    let script = init_script(vec![workspace_mount("/data/workspace/project", true)]);
+    // A failed bind or a root uid that doesn't remap (an attach that silently
+    // didn't take) falls back to a visible read-only share; the double umount
+    // clears the possibly-stacked pair. Only an unmountable share aborts init.
     assert!(script.contains(
         "mount -t virtiofs mnt0 '/data/workspace/project' 2>/dev/null \
          && mount --bind '/data/workspace/project' '/data/workspace/project' \
@@ -147,28 +126,8 @@ fn init_script_share_falls_back_to_read_only_when_idmap_fails() {
 }
 
 #[test]
-fn init_script_writable_share_verifies_idmap_root_uid() {
-    let spec = build_vm_spec_for(
-        &cfg_with_mounts(vec![workspace_mount("/data/workspace/project", true)]),
-        &fixed_secrets(),
-        Path::new("/rootfs"),
-        "linux",
-    );
-    let script = spec.entrypoint.last().unwrap();
-    // An attach that silently doesn't take leaves a mounted-but-unwritable rw
-    // share; the root-uid check turns that into a visible read-only fallback.
-    assert!(script.contains("[ x$(stat -c %u '/data/workspace/project' 2>/dev/null) = x1001 ]"));
-}
-
-#[test]
 fn init_script_ro_share_mounts_ro_then_best_effort_idmap_bind() {
-    let spec = build_vm_spec_for(
-        &cfg_with_mounts(vec![workspace_mount("/data/workspace/docs", false)]),
-        &fixed_secrets(),
-        Path::new("/rootfs"),
-        "linux",
-    );
-    let script = spec.entrypoint.last().unwrap();
+    let script = init_script(vec![workspace_mount("/data/workspace/docs", false)]);
     assert!(script.contains(
         "mount -t virtiofs mnt0 '/data/workspace/docs' -o ro || exit 1; \
          mount --bind '/data/workspace/docs' '/data/workspace/docs' \
@@ -180,29 +139,16 @@ fn init_script_ro_share_mounts_ro_then_best_effort_idmap_bind() {
 fn init_script_contains_no_double_quotes() {
     // libkrun ships argv via the kernel cmdline wrapped in unescaped quotes;
     // an embedded `"` re-splits argv and truncates the init script.
-    let spec = build_vm_spec_for(
-        &cfg_with_mounts(vec![
-            workspace_mount("/data/workspace/project", true),
-            workspace_mount("/data/workspace/docs", false),
-        ]),
-        &fixed_secrets(),
-        Path::new("/rootfs"),
-        "linux",
-    );
-    assert!(!spec.entrypoint.last().unwrap().contains('"'));
-}
-
-#[test]
-fn every_spec_env_value_renders_shell_safe() {
-    // The real env (ROLE, hex secrets, /data/state paths) must all pass the
-    // boot-file renderer — no value needs quoting, so the sourced file is safe.
-    let spec = build_vm_spec_for(&test_cfg(), &fixed_secrets(), Path::new("/rootfs"), "linux");
-    assert!(crate::bootenv::render_env_file(&spec.env).is_ok());
+    let script = init_script(vec![
+        workspace_mount("/data/workspace/project", true),
+        workspace_mount("/data/workspace/docs", false),
+    ]);
+    assert!(!script.contains('"'));
 }
 
 #[test]
 fn linux_carries_a_readonly_boot_share_at_the_boot_dir() {
-    let spec = build_vm_spec_for(&test_cfg(), &fixed_secrets(), Path::new("/rootfs"), "linux");
+    let spec = linux_spec(&test_cfg());
     let BootEnv::Share(share) = &spec.boot_env else {
         panic!("linux must deliver the boot env over a virtio-fs share");
     };
@@ -222,7 +168,7 @@ fn linux_carries_a_readonly_boot_share_at_the_boot_dir() {
 #[test]
 fn scrub_boot_secrets_removes_env_and_block_image() {
     // Both plaintext carriers must be gone after scrub, on every up() exit.
-    let dir = tmp_scratch();
+    let dir = scratch();
     let boot = dir.join("boot");
     crate::bootenv::stage(&boot, &[("SATURN_SESSION__SECRET".into(), "a".repeat(64))]).unwrap();
     let image = dir.join("bootenv.img");
@@ -239,7 +185,7 @@ fn scrub_boot_secrets_removes_env_and_block_image() {
 fn macos_carries_the_boot_env_as_a_readonly_block_image() {
     // HVF attaches only the root virtio-fs tag, so macOS delivers the env over
     // a virtio-block image the guest mounts by device node.
-    let spec = build_vm_spec_for(&test_cfg(), &fixed_secrets(), Path::new("/rootfs"), "macos");
+    let spec = fixed_spec(&test_cfg(), "macos");
     let BootEnv::Block(disk) = &spec.boot_env else {
         panic!("macos must deliver the boot env over a block image");
     };
@@ -262,6 +208,12 @@ fn macos_carries_the_boot_env_as_a_readonly_block_image() {
         script.contains("m /dev/vda /data ext4 0"),
         "data via the helper"
     );
+    assert!(script.contains(
+        "m tmpfs /run tmpfs 0 || exit 1; m tmpfs /tmp tmpfs 0 || exit 1; \
+         chmod 0755 /run; chmod 1777 /tmp; cp -a /etc /run/etc-seed; \
+         m tmpfs /etc tmpfs 0 || exit 1; "
+    ));
+    assert!(!script.contains("canvas-custody"), "custody is Linux-only");
     assert!(
         !script.contains("mount -t virtiofs bootenv"),
         "macos must not use a virtio-fs boot share"
@@ -282,13 +234,7 @@ fn macos_rejects_mounts_but_linux_and_empty_are_allowed() {
 
 #[test]
 fn init_script_sources_then_umounts_boot_env_before_any_work() {
-    let spec = build_vm_spec_for(
-        &cfg_with_mounts(vec![workspace_mount("/data/workspace/project", true)]),
-        &fixed_secrets(),
-        Path::new("/rootfs"),
-        "linux",
-    );
-    let script = spec.entrypoint.last().unwrap();
+    let script = init_script(vec![workspace_mount("/data/workspace/project", true)]);
     let mount_boot = script
         .find("mount -t virtiofs bootenv /run/saturn-boot -o ro || exit 1")
         .unwrap();
@@ -304,72 +250,46 @@ fn init_script_sources_then_umounts_boot_env_before_any_work() {
 }
 
 #[test]
-fn init_script_has_no_secret_material() {
-    // The init script IS the sole cmdline argv; no secret value may appear in
-    // it (they ride the sourced boot file, never the world-readable cmdline).
-    let spec = build_vm_spec_for(&test_cfg(), &fixed_secrets(), Path::new("/rootfs"), "linux");
-    let script = spec.entrypoint.last().unwrap();
-    assert!(!script.contains(&"aa".repeat(32)), "session secret leaked");
-    assert!(!script.contains(&"bb".repeat(32)), "credentials key leaked");
-    assert!(!script.contains("SATURN_SESSION__SECRET"));
-    assert!(!script.contains("SATURN_CREDENTIALS__KEY"));
-}
-
-#[test]
 fn no_argv_entry_carries_secret_material() {
-    // Belt-and-suspenders over the whole argv (what libkrun serializes onto
-    // the guest kernel cmdline): grep every entry for the secret values.
-    let spec = build_vm_spec_for(&test_cfg(), &fixed_secrets(), Path::new("/rootfs"), "linux");
-    for arg in &spec.entrypoint {
-        assert!(!arg.contains(&"aa".repeat(32)));
-        assert!(!arg.contains(&"bb".repeat(32)));
+    // The argv (init script included) is what libkrun serializes onto the
+    // world-readable guest kernel cmdline; secrets ride the sourced boot file.
+    for arg in &linux_spec(&test_cfg()).entrypoint {
+        assert!(!arg.contains(&"aa".repeat(32)), "session secret leaked");
+        assert!(!arg.contains(&"bb".repeat(32)), "credentials key leaked");
+        assert!(!arg.contains("SATURN_SESSION__SECRET"));
+        assert!(!arg.contains("SATURN_CREDENTIALS__KEY"));
     }
 }
 
 #[test]
-fn cmdline_budget_accepts_a_two_mount_spec() {
-    let spec = build_vm_spec_for(
-        &cfg_with_mounts(vec![
+fn cmdline_budget_accepts_two_mounts_and_rejects_an_oversized_set() {
+    let two = linux_spec(&Config {
+        mounts: vec![
             workspace_mount("/data/workspace/project", true),
             workspace_mount("/data/workspace/docs", false),
-        ]),
-        &fixed_secrets(),
-        Path::new("/rootfs"),
-        "linux",
-    );
-    check_cmdline_budget(&spec).unwrap();
-}
-
-#[test]
-fn cmdline_budget_rejects_an_oversized_mount_set() {
+        ],
+        ..test_cfg()
+    });
+    check_cmdline_budget(&two).unwrap();
     // The kernel silently truncates an overlong cmdline and the guest init
     // never runs — the guard must fail loud before boot instead.
     let long = "x".repeat(48);
-    let mounts = (0..6)
-        .map(|n| workspace_mount(&format!("/data/workspace/{long}-{n}"), true))
-        .collect();
-    let spec = build_vm_spec_for(
-        &cfg_with_mounts(mounts),
-        &fixed_secrets(),
-        Path::new("/rootfs"),
-        "linux",
-    );
-    let err = check_cmdline_budget(&spec).unwrap_err();
+    let oversized = linux_spec(&Config {
+        mounts: (0..6)
+            .map(|n| workspace_mount(&format!("/data/workspace/{long}-{n}"), true))
+            .collect(),
+        ..test_cfg()
+    });
+    let err = check_cmdline_budget(&oversized).unwrap_err();
     assert!(err.to_string().contains("--mount"));
 }
 
 #[test]
 fn init_script_tags_shares_in_add_order() {
-    let spec = build_vm_spec_for(
-        &cfg_with_mounts(vec![
-            workspace_mount("/data/workspace/a", true),
-            workspace_mount("/data/workspace/b", true),
-        ]),
-        &fixed_secrets(),
-        Path::new("/rootfs"),
-        "linux",
-    );
-    let script = spec.entrypoint.last().unwrap();
+    let script = init_script(vec![
+        workspace_mount("/data/workspace/a", true),
+        workspace_mount("/data/workspace/b", true),
+    ]);
     let m0 = script.find("mnt0 '/data/workspace/a'").unwrap();
     let m1 = script.find("mnt1 '/data/workspace/b'").unwrap();
     assert!(m0 < m1, "tag order must match libkrun add order");
@@ -377,8 +297,7 @@ fn init_script_tags_shares_in_add_order() {
 
 #[test]
 fn init_script_has_no_user_share_lines_without_mounts() {
-    let spec = build_vm_spec_for(&test_cfg(), &fixed_secrets(), Path::new("/rootfs"), "linux");
-    let script = spec.entrypoint.last().unwrap();
+    let script = init_script(vec![]);
     // The bootenv share is always present; only user shares (mnt*/proc) are
     // absent with no --mount.
     assert!(!script.contains("mnt0"));
@@ -387,16 +306,10 @@ fn init_script_has_no_user_share_lines_without_mounts() {
 
 #[test]
 fn hostile_guest_path_is_quoted_not_executed() {
-    let spec = build_vm_spec_for(
-        &cfg_with_mounts(vec![workspace_mount(
-            "/data/workspace/x;touch /pwned",
-            true,
-        )]),
-        &fixed_secrets(),
-        Path::new("/rootfs"),
-        "linux",
-    );
-    let script = spec.entrypoint.last().unwrap();
+    let script = init_script(vec![workspace_mount(
+        "/data/workspace/x;touch /pwned",
+        true,
+    )]);
     // The metacharacters survive only inside single quotes — never as a command.
     assert!(script.contains("'/data/workspace/x;touch /pwned'"));
     assert!(!script.contains("; touch /pwned"));

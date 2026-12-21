@@ -1,6 +1,6 @@
 use super::super::lifecycle::Target;
 use super::*;
-use crate::{models::AgentStatus, net::api};
+use crate::{net::api, production::navigation::projection::visible};
 use dioxus::prelude::*;
 use saturn_app_client::{
     surfaces::{
@@ -45,7 +45,7 @@ impl Context {
                     inventory.items = rows.into_iter().map(|row| {
                         let graph = self.graph.peek();
                         let agents = row.agents.iter().map(|id| (id.clone(), graph.nodes.get(id).map(|a| a.title.clone()).unwrap_or_else(|| id.clone()))).collect::<Vec<_>>();
-                        let editable_agent = row.agents.iter().any(|id| graph.nodes.get(id).is_some_and(|node| node.status != AgentStatus::Terminated && !node.is_ephemeral()));
+                        let editable_agent = row.agents.iter().any(|id| graph.nodes.get(id).is_some_and(visible));
                         let mut details = row.diagnostics;
                         details.extend([("Scope".into(), row.scope), ("Created".into(), row.created_at.to_string())]);
                         if let Some(owner) = row.artifact_owner_id { details.push(("Private-artifact owner".into(), owner)); }

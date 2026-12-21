@@ -20,11 +20,7 @@ pub(crate) fn temp_path(path: &Path) -> PathBuf {
 pub(crate) fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let tmp = temp_path(path);
     // A crashed earlier write may have left the temp; unlinking never follows.
-    match fs::remove_file(&tmp) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e).with_context(|| format!("clearing {}", tmp.display())),
-    }
+    remove_if_exists(&tmp).with_context(|| format!("clearing {}", tmp.display()))?;
     let result = (|| -> Result<()> {
         let mut f = OpenOptions::new()
             .write(true)
@@ -120,18 +116,28 @@ fn is_owner_dir(meta: &fs::Metadata) -> bool {
     meta.file_type().is_dir() && meta.uid() == unsafe { libc::geteuid() }
 }
 
+/// `remove_file` that treats an already-absent path as success.
+pub(crate) fn remove_if_exists(path: &Path) -> std::io::Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
+}
+
+/// A fresh, uniquely named directory under the system temp dir.
+#[cfg(test)]
+pub(crate) fn scratch() -> PathBuf {
+    let mut s = [0u8; 8];
+    getrandom::fill(&mut s).unwrap();
+    let dir = std::env::temp_dir().join(format!("saturn-selfhost-test-{}", hex::encode(s)));
+    fs::create_dir_all(&dir).unwrap();
+    dir.canonicalize().unwrap()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
-
-    fn scratch() -> PathBuf {
-        let mut s = [0u8; 8];
-        getrandom::fill(&mut s).unwrap();
-        let dir = std::env::temp_dir().join(format!("saturn-fsutil-{}", hex::encode(s)));
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
 
     fn mode(path: &Path) -> u32 {
         fs::symlink_metadata(path).unwrap().mode() & 0o777

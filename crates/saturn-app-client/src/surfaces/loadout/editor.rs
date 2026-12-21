@@ -1,8 +1,6 @@
 use super::fields::{choices, SelectField, TextField};
 use super::*;
-use crate::ui::{
-    ActionButton, ButtonTone, DialogFrame, EditorState, Feedback, FeedbackState, ToggleField,
-};
+use crate::ui::{ActionButton, ButtonTone, DialogFrame, EditorState, Feedback, FeedbackState};
 use dioxus::prelude::*;
 
 #[component]
@@ -69,9 +67,6 @@ pub fn SharedEditor(
                         match model.draft.clone() {
                             EditorDraft::Skill(draft) => rsx! { SkillForm { prefix: prefix.clone(), draft, disabled: blocked, allow_supporting_file_edit, on_intent } },
                             EditorDraft::Http(draft) => rsx! { HttpForm { prefix: prefix.clone(), draft, disabled: blocked, editing: model.mode == CommitMode::Edit, allow_response_settings, http_auth_kinds: http_auth_kinds.clone(), on_intent } },
-                            EditorDraft::Mcp(draft) => rsx! { McpForm { prefix: prefix.clone(), draft, disabled: blocked, on_intent } },
-                            EditorDraft::Schedule(draft) => rsx! { ScheduleForm { prefix: prefix.clone(), draft, disabled: blocked, on_intent } },
-                            EditorDraft::Watcher(draft) => rsx! { WatcherForm { prefix: prefix.clone(), draft, disabled: blocked, on_intent } },
                         }
                     }
                     if !is_skill {
@@ -86,9 +81,6 @@ pub fn SharedEditor(
                     }
                     if let Some(status) = &model.connection_status { p { class: "ui-secondary", "{status}" } }
                     if let Some(next) = &model.next_fire { p { class: "ui-secondary", "Next fire: {next}" } }
-                    if model.mode == CommitMode::Create && matches!(model.draft, EditorDraft::Schedule(_) | EditorDraft::Watcher(_)) {
-                        p { class: "loadout-active-note", "Starts active after creation." }
-                    }
                     if !issues.is_empty() {
                         section { class: "loadout-validation", aria_label: "Validation", aria_live: "polite",
                             ul { for issue in issues { li { "{issue.field}: {issue.message}" } } }
@@ -230,77 +222,5 @@ fn HttpForm(
                 options: choices(&[("inline", "Inline"), ("private_artifact", "Private artifact · owner-bound")]), disabled, on_intent }
             EditField { prefix, field: EditorField::MaxResponseBytes, label: "Response limit (bytes)", value: draft.max_response_bytes, disabled, input_type: "number", on_intent }
         } }
-    }
-}
-
-#[component]
-fn McpForm(
-    prefix: String,
-    draft: McpDraft,
-    disabled: bool,
-    on_intent: EventHandler<EditorIntent>,
-) -> Element {
-    rsx! {
-        p { class: "loadout-badge", "MCP · stdio" }
-        EditField { prefix: prefix.clone(), field: EditorField::Name, label: "Name", value: draft.name, disabled, on_intent }
-        EditField { prefix: prefix.clone(), field: EditorField::Command, label: "Executable", value: draft.command, disabled, on_intent }
-        EditField { prefix: prefix.clone(), field: EditorField::Arguments, label: "Arguments (JSON array)", value: draft.arguments, disabled, multiline: true, on_intent }
-        EditField { prefix, field: EditorField::CredentialNames, label: "Credential environment names · one per line", value: draft.credential_names, disabled, multiline: true, on_intent }
-    }
-}
-
-#[component]
-fn ScheduleForm(
-    prefix: String,
-    draft: ScheduleDraft,
-    disabled: bool,
-    on_intent: EventHandler<EditorIntent>,
-) -> Element {
-    let timing = match draft.timing {
-        ScheduleTiming::Once => "once",
-        ScheduleTiming::Repeat => "repeat",
-        ScheduleTiming::UtcCron => "cron",
-    };
-    rsx! {
-        EditField { prefix: prefix.clone(), field: EditorField::Name, label: "Name", value: draft.name, disabled, on_intent }
-        EditField { prefix: prefix.clone(), field: EditorField::Message, label: "Message on fire", value: draft.message, disabled, multiline: true, on_intent }
-        EditField { prefix: prefix.clone(), field: EditorField::Target, label: "Target agent ID", value: draft.target, disabled, on_intent }
-        ToggleField { id: format!("{prefix}-ephemeral"), label: "Run in a fresh fork", checked: draft.ephemeral, disabled,
-            onchange: move |v| on_intent.call(EditorIntent::Ephemeral(v)), }
-        SelectField { id: format!("{prefix}-timing"), label: "Timing", value: timing, disabled,
-            options: choices(&[("once", "Once · local time"), ("repeat", "Repeat · local time"), ("cron", "Advanced · UTC cron")]),
-            onchange: move |v: String| on_intent.call(EditorIntent::Timing(match v.as_str() { "repeat" => ScheduleTiming::Repeat, "cron" => ScheduleTiming::UtcCron, _ => ScheduleTiming::Once })), }
-        if draft.timing == ScheduleTiming::UtcCron {
-            EditField { prefix: prefix.clone(), field: EditorField::UtcCron, label: "UTC cron · six fields", value: draft.utc_cron, disabled, on_intent }
-        } else {
-            if draft.timing == ScheduleTiming::Once {
-                EditField { prefix: prefix.clone(), field: EditorField::LocalDateTime, label: "Local date and time", value: draft.local_datetime, disabled, input_type: "datetime-local", on_intent }
-            } else {
-                EditSelect { prefix: prefix.clone(), field: EditorField::Repeat, label: "Repeat", value: draft.repeat,
-                    options: choices(&[("daily", "Every day"), ("weekdays", "Weekdays"), ("weekly-monday", "Every Monday"), ("monthly-first", "First day of each month")]), disabled, on_intent }
-                EditField { prefix: prefix.clone(), field: EditorField::LocalTime, label: "Local time", value: draft.local_time, disabled, input_type: "time", on_intent }
-            }
-            EditField { prefix, field: EditorField::Timezone, label: "Timezone (IANA)", value: draft.timezone, disabled, on_intent }
-        }
-    }
-}
-
-#[component]
-fn WatcherForm(
-    prefix: String,
-    draft: WatcherDraft,
-    disabled: bool,
-    on_intent: EventHandler<EditorIntent>,
-) -> Element {
-    rsx! {
-        EditField { prefix: prefix.clone(), field: EditorField::Name, label: "Name", value: draft.name, disabled, on_intent }
-        if draft.http_poll { p { class: "ui-secondary", "Catalog HTTP polling · no shell command" } }
-        else { EditField { prefix: prefix.clone(), field: EditorField::Command, label: "Poll command", value: draft.poll_command, disabled, multiline: true, on_intent } }
-        EditField { prefix: prefix.clone(), field: EditorField::Interval, label: "Interval seconds · 0 is continuous", value: draft.interval_seconds, disabled, input_type: "number", on_intent }
-        EditField { prefix: prefix.clone(), field: EditorField::Timeout, label: "Poll timeout seconds", value: draft.timeout_seconds, disabled, input_type: "number", on_intent }
-        EditField { prefix: prefix.clone(), field: EditorField::OnFireMessage, label: "On-fire message", value: draft.on_fire_message, disabled, multiline: true, on_intent }
-        ToggleField { id: format!("{prefix}-ephemeral"), label: "Fire in a fresh fork", checked: draft.ephemeral, disabled,
-            onchange: move |v| on_intent.call(EditorIntent::Ephemeral(v)), }
-        EditField { prefix, field: EditorField::CredentialNames, label: "Credential environment names · one per line", value: draft.credential_names, disabled, multiline: true, on_intent }
     }
 }

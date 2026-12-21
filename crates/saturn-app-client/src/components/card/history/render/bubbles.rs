@@ -1,39 +1,32 @@
 use dioxus::prelude::*;
 
 use super::text::{extract_text_preview, render_content, render_text_with_files};
-use super::tool::click_during_text_selection;
+use super::tool::toggle_unless_selecting;
 use crate::components::card::history::items::extract_reasoning;
 use crate::helpers::format::relative_time;
 use crate::models::HistoryEntry;
 
-#[derive(Clone, Copy, PartialEq)]
-pub(in crate::components::card::history) enum BubbleAlign {
-    Start,
-    End,
-}
-
-#[derive(Clone, Copy, PartialEq)]
-pub(in crate::components::card::history) enum BubbleTone {
-    Mine,
-    Other,
-}
-
-/// Aligned chat bubble chrome; `accent` is an inline style, `dim` fades it.
+/// Chat bubble chrome: `mine` right-aligns it in the self-sent tone; `accent`
+/// is an inline style, `dim` fades it.
 #[component]
 pub(in crate::components::card::history) fn BubbleShell(
-    align: BubbleAlign,
-    tone: BubbleTone,
+    mine: bool,
     #[props(default)] accent: Option<String>,
     #[props(default)] dim: bool,
     children: Element,
 ) -> Element {
-    let justify = match align {
-        BubbleAlign::Start => "flex justify-start",
-        BubbleAlign::End => "flex justify-end",
-    };
-    let (rounded, bg) = match tone {
-        BubbleTone::Mine => ("rounded-tr-sm", "bg-blue-900/40 border border-blue-800/50"),
-        BubbleTone::Other => ("rounded-tl-sm", "bg-gray-800/50 border border-gray-700/50"),
+    let (justify, rounded, bg) = if mine {
+        (
+            "flex justify-end",
+            "rounded-tr-sm",
+            "bg-blue-900/40 border border-blue-800/50",
+        )
+    } else {
+        (
+            "flex justify-start",
+            "rounded-tl-sm",
+            "bg-gray-800/50 border border-gray-700/50",
+        )
     };
     let dim = if dim { " opacity-60" } else { "" };
     rsx! {
@@ -78,7 +71,7 @@ pub(in crate::components::card::history) fn StreamingPreview(
     let reasoning = reasoning.filter(|r| !r.trim().is_empty());
     rsx! {
         div {
-            BubbleShell { align: BubbleAlign::Start, tone: BubbleTone::Other,
+            BubbleShell { mine: false,
                 div {
                     class: "flex items-center gap-2 mb-1",
                     span { class: "text-good animate-pulse text-xs", "●" }
@@ -89,13 +82,12 @@ pub(in crate::components::card::history) fn StreamingPreview(
                 if has_text {
                     div {
                         class: "text-gray-300 break-words",
-                        {render_text_with_files(&text, "Assistant", None)}
+                        {render_text_with_files(&text, None)}
                     }
                 }
             }
-        // Matches the finalized row's reserved action-row height so the
-        // streaming→finalized swap doesn't shift the list.
-        div { class: "h-4" }
+            // Matches the finalized row's action-row height so the swap doesn't shift.
+            div { class: "h-4" }
         }
     }
 }
@@ -111,26 +103,14 @@ pub(in crate::components::card::history) fn ChatBubbleHuman(
     let _ = tick; // prop change forces re-render so relative_time recomputes
     let time_str = relative_time(entry.created_at);
 
-    let (align, tone, border_side, time_align) = if is_me {
-        (
-            BubbleAlign::End,
-            BubbleTone::Mine,
-            "border-right",
-            "text-right",
-        )
+    let (border_side, time_align) = if is_me {
+        ("border-right", "text-right")
     } else {
-        (
-            BubbleAlign::Start,
-            BubbleTone::Other,
-            "border-left",
-            "text-left",
-        )
+        ("border-left", "text-left")
     };
-
     rsx! {
         BubbleShell {
-            align,
-            tone,
+            mine: is_me,
             accent: format!("{border_side}: 3px solid {sender_color};"),
             div {
                 class: "text-[10px] font-medium mb-0.5",
@@ -139,7 +119,7 @@ pub(in crate::components::card::history) fn ChatBubbleHuman(
             }
             div {
                 class: "text-gray-200 break-words",
-                {render_content(&entry.content, "User", entry.seq)}
+                {render_content(&entry.content, entry.seq)}
             }
             div {
                 class: "{time_align} mt-1",
@@ -158,7 +138,7 @@ pub(in crate::components::card::history) fn ChatBubbleAssistant(
     let _ = tick; // prop change forces re-render so relative_time recomputes
     let time_str = relative_time(entry.created_at);
     rsx! {
-        BubbleShell { align: BubbleAlign::Start, tone: BubbleTone::Other,
+        BubbleShell { mine: false,
             if !agent_title.is_empty() {
                 div {
                     class: "text-[10px] font-semibold text-sky mb-0.5",
@@ -170,7 +150,7 @@ pub(in crate::components::card::history) fn ChatBubbleAssistant(
             }
             div {
                 class: "text-gray-300 break-words",
-                {render_content(&entry.content, "Assistant", entry.seq)}
+                {render_content(&entry.content, entry.seq)}
             }
             div {
                 class: "mt-1",
@@ -201,8 +181,7 @@ pub(in crate::components::card::history) fn SystemDivider(entry: HistoryEntry) -
 }
 
 /// Agent-to-agent incoming line ("Received a message from X…"), chat voice
-/// matching the sent-comm rows; click expands the body. Conditional
-/// rendering is safe — expand is a discrete click, not a re-render cascade.
+/// matching the sent-comm rows; click expands the body.
 #[component]
 pub(in crate::components::card::history) fn AgentMessageChip(
     entry: HistoryEntry,
@@ -218,10 +197,7 @@ pub(in crate::components::card::history) fn AgentMessageChip(
             class: "flex justify-start",
             div {
                 class: "max-w-[90%] px-1.5 py-1 rounded text-[12px] cursor-pointer hover:bg-white/5 transition-colors",
-                onclick: move |_| {
-                    if click_during_text_selection() { return; }
-                    on_toggle.call(());
-                },
+                onclick: move |_| toggle_unless_selecting(on_toggle),
                 div {
                     class: "flex items-center gap-2",
                     span {
@@ -234,7 +210,7 @@ pub(in crate::components::card::history) fn AgentMessageChip(
                 if expanded {
                     div {
                         class: "mt-1 border-t border-gray-700/40 pt-2 text-gray-300 text-xs break-words",
-                        {render_content(&entry.content, "User", entry.seq)}
+                        {render_content(&entry.content, entry.seq)}
                     }
                 }
             }

@@ -72,7 +72,7 @@ impl Room {
             .into_owned()
     }
 }
-fn storage() -> Option<web_sys::Storage> {
+pub(super) fn storage() -> Option<web_sys::Storage> {
     web_sys::window()?.local_storage().ok()?
 }
 impl Preferences {
@@ -242,12 +242,15 @@ mod tests {
             status: "active".into(),
         }
     }
-    #[test]
-    fn a_warm_switch_restores_only_the_viewers_room_and_keeps_the_poll_deadline() {
-        let room = Room {
+    fn room() -> Room {
+        Room {
             user: "u".into(),
             agent: "a".into(),
-        };
+        }
+    }
+    #[test]
+    fn a_warm_switch_restores_only_the_viewers_room_and_keeps_the_poll_deadline() {
+        let room = room();
         let other = Room {
             agent: "b".into(),
             ..room.clone()
@@ -272,10 +275,7 @@ mod tests {
     }
     #[test]
     fn viewer_can_restore_a_dismissed_widget_after_the_agent_moves_it() {
-        let room = Room {
-            agent: "a".into(),
-            user: "u".into(),
-        };
+        let room = room();
         let mut items = vec![item(1), item(2)];
         let mut prefs = Preferences::default();
         let id = items[0].scene_id.clone();
@@ -294,10 +294,7 @@ mod tests {
 
     #[test]
     fn viewer_slots_and_sizes_survive_revisions_without_freezing_neighbors() {
-        let room = Room {
-            agent: "a".into(),
-            user: "u".into(),
-        };
+        let room = room();
         let mut items = vec![item(1), item(2), item(3)];
         let mut prefs = Preferences::default();
         let id = &items[1].scene_id.clone();

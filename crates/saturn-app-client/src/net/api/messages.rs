@@ -1,18 +1,15 @@
 use serde::Deserialize;
+use serde_json::json;
 
-use super::{api_call, api_call_unit, delete, get, post, BASE_URL};
+use super::{delete, get, post};
+#[cfg(feature = "ui-production")]
+use super::{ApiError, Stage};
 use crate::models::InboxMessage;
 
 pub async fn fetch_inbox(agent_id: &str) -> Result<Vec<InboxMessage>, String> {
-    api_call(
-        get(&format!(
-            "{BASE_URL}/agents/{agent_id}/inbox?include_processed=true"
-        )),
-        None,
-        "fetch_inbox",
-        false,
-    )
-    .await
+    get(format!("agents/{agent_id}/inbox?include_processed=true"))
+        .json("fetch_inbox")
+        .await
 }
 
 pub async fn send_message(
@@ -20,18 +17,10 @@ pub async fn send_message(
     payload: &str,
     attachments: &[String],
 ) -> Result<(), String> {
-    let body = if attachments.is_empty() {
-        serde_json::json!({ "payload": payload })
-    } else {
-        serde_json::json!({ "payload": payload, "attachments": attachments })
-    };
-    api_call_unit(
-        post(&format!("{BASE_URL}/agents/{agent_id}/inbox")),
-        Some(&body),
-        "send_message",
-        false,
-    )
-    .await
+    post(format!("agents/{agent_id}/inbox"))
+        .body(message_body(payload, attachments, None))
+        .unit("send_message")
+        .await
 }
 
 pub async fn send_priority_message(
@@ -40,14 +29,10 @@ pub async fn send_priority_message(
     attachments: &[String],
     callback_id: Option<&str>,
 ) -> Result<(), String> {
-    let body = priority_body(payload, attachments, callback_id);
-    api_call_unit(
-        post(&format!("{BASE_URL}/agents/{agent_id}/priority")),
-        Some(&body),
-        "send_priority",
-        false,
-    )
-    .await
+    post(format!("agents/{agent_id}/priority"))
+        .body(message_body(payload, attachments, callback_id))
+        .unit("send_priority")
+        .await
 }
 
 #[cfg(feature = "ui-production")]
@@ -66,17 +51,11 @@ struct Reservation {
 
 #[cfg(feature = "ui-production")]
 pub async fn reserve_priority(agent: &str, callback: Option<&str>) -> Result<String, String> {
-    let body = callback.map_or_else(
-        || serde_json::json!({}),
-        |id| serde_json::json!({"callback_id": id}),
-    );
-    let Reservation { message_id } = api_call(
-        post(&format!("{BASE_URL}/agents/{agent}/priority/reservations")),
-        Some(&body),
-        "reserve_priority",
-        false,
-    )
-    .await?;
+    let body = callback.map_or_else(|| json!({}), |id| json!({"callback_id": id}));
+    let Reservation { message_id } = post(format!("agents/{agent}/priority/reservations"))
+        .body(body)
+        .json::<_, String>("reserve_priority")
+        .await?;
     if !valid_reservation_id(&message_id) {
         return Err("Invalid message reservation".into());
     }
@@ -114,51 +93,51 @@ pub async fn send_reserved_priority(
     callback: Option<&str>,
     reservation: &str,
 ) -> ReservedResult {
-    let mut body = priority_body(payload, attachments, callback);
-    body["reservation_id"] = serde_json::json!(reservation);
-    let Ok(request) = post(&format!("{BASE_URL}/agents/{agent}/priority")).json(&body) else {
-        return ReservedResult::Rejected;
-    };
-    let Ok(response) = request.send().await else {
-        return ReservedResult::Unconfirmed;
-    };
-    match response.status() {
-        201 => response
-            .json()
-            .await
-            .map_or(ReservedResult::Unconfirmed, |receipt| {
-                ReservedResult::Accepted(Box::new(receipt))
-            }),
+    let mut body = message_body(payload, attachments, callback);
+    body["reservation_id"] = json!(reservation);
+    let sent = post(format!("agents/{agent}/priority"))
+        .body(body)
+        .accept(201..=201)
+        .json::<_, ApiError>("send_priority")
+        .await;
+    match sent {
+        Ok(receipt) => ReservedResult::Accepted(Box::new(receipt)),
+        Err(e) => unsent(e.stage),
+    }
+}
+
+#[cfg(feature = "ui-production")]
+fn unsent(stage: Stage) -> ReservedResult {
+    match stage {
+        Stage::Build => ReservedResult::Rejected,
         // HTTP timeout and gateway/server failures cannot prove non-delivery.
-        status if (400..500).contains(&status) && status != 408 => ReservedResult::Rejected,
+        Stage::Status(status) if (400..500).contains(&status) && status != 408 => {
+            ReservedResult::Rejected
+        }
         _ => ReservedResult::Unconfirmed,
     }
 }
 
-fn priority_body(
+fn message_body(
     payload: &str,
     attachments: &[String],
     callback_id: Option<&str>,
 ) -> serde_json::Value {
-    let mut body = serde_json::json!({ "payload": payload });
+    let mut body = json!({ "payload": payload });
     if !attachments.is_empty() {
-        body["attachments"] = serde_json::json!(attachments);
+        body["attachments"] = json!(attachments);
     }
     if let Some(cid) = callback_id {
-        body["callback_id"] = serde_json::json!(cid);
+        body["callback_id"] = json!(cid);
     }
     body
 }
 
 pub async fn decline_credential(agent_id: &str, callback_id: &str) -> Result<(), String> {
-    api_call_unit(
-        post(&format!(
-            "{BASE_URL}/agents/{agent_id}/callbacks/{callback_id}/decline-credential"
-        )),
-        None,
-        "decline_credential",
-        false,
-    )
+    post(format!(
+        "agents/{agent_id}/callbacks/{callback_id}/decline-credential"
+    ))
+    .unit("decline_credential")
     .await
 }
 
@@ -176,21 +155,38 @@ pub struct ClearInboxResponse {
 /// that finish processing mid-drain are silently skipped — partial completion
 /// under concurrent load is normal and does NOT 409.
 pub async fn clear_inbox(agent_id: &str) -> Result<ClearInboxResponse, String> {
-    api_call(
-        post(&format!("{BASE_URL}/agents/{agent_id}/inbox/clear")),
-        None,
-        "clear_inbox",
-        false,
-    )
-    .await
+    post(format!("agents/{agent_id}/inbox/clear"))
+        .json("clear_inbox")
+        .await
 }
 
 pub async fn delete_message(agent_id: &str, msg_id: &str) -> Result<(), String> {
-    api_call_unit(
-        delete(&format!("{BASE_URL}/agents/{agent_id}/inbox/{msg_id}")),
-        None,
-        "delete_message",
-        false,
-    )
-    .await
+    delete(format!("agents/{agent_id}/inbox/{msg_id}"))
+        .unit("delete_message")
+        .await
+}
+
+#[cfg(all(test, feature = "ui-production"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_provably_refused_reserved_send_is_rejected() {
+        for (stage, rejected) in [
+            (Stage::Build, true),
+            (Stage::Status(400), true),
+            (Stage::Status(409), true),
+            (Stage::Status(499), true),
+            (Stage::Status(408), false),
+            (Stage::Status(500), false),
+            (Stage::Status(502), false),
+            (Stage::Status(200), false),
+            (Stage::Send, false),
+            (Stage::Decode, false),
+        ] {
+            let outcome = unsent(stage);
+            assert_eq!(matches!(outcome, ReservedResult::Rejected), rejected);
+            assert_eq!(matches!(outcome, ReservedResult::Unconfirmed), !rejected);
+        }
+    }
 }

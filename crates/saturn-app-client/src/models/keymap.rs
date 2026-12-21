@@ -22,14 +22,15 @@ pub enum Action {
 }
 
 impl Action {
-    pub const ALL: [Action; 7] = [
-        Action::ToggleDevPanel,
-        Action::ToggleNodesSidebar,
-        Action::ToggleAgentPanel,
-        Action::FitToViewport,
-        Action::ToggleAgentLauncher,
-        Action::CreateAgent,
-        Action::EscapeOrSettings,
+    /// Every-platform actions with their default `(key, ctrl)` chords.
+    const DEFAULTS: [(Action, &'static str, bool); 7] = [
+        (Action::ToggleDevPanel, "d", false),
+        (Action::ToggleNodesSidebar, "n", false),
+        (Action::ToggleAgentPanel, "m", false),
+        (Action::FitToViewport, "f", false),
+        (Action::ToggleAgentLauncher, "e", true),
+        (Action::CreateAgent, "c", false),
+        (Action::EscapeOrSettings, "Escape", false),
     ];
 
     const DESKTOP: [(Action, &'static str); 5] = [
@@ -120,12 +121,15 @@ pub struct Keymap {
 impl Keymap {
     pub fn actions(&self) -> impl Iterator<Item = Action> {
         let desktop = self.bindings.contains_key(&Action::NewWindow);
-        Action::ALL.into_iter().chain(
-            Action::DESKTOP
-                .into_iter()
-                .map(|(action, _)| action)
-                .filter(move |_| desktop),
-        )
+        Action::DEFAULTS
+            .into_iter()
+            .map(|(action, ..)| action)
+            .chain(
+                Action::DESKTOP
+                    .into_iter()
+                    .map(|(action, _)| action)
+                    .filter(move |_| desktop),
+            )
     }
 
     pub fn restore(mut stored: HashMap<Action, KeyBinding>, desktop: bool) -> Self {
@@ -163,36 +167,12 @@ impl Keymap {
         }
         map
     }
+
     pub fn defaults() -> Self {
-        let mut bindings = HashMap::new();
-        bindings.insert(
-            Action::ToggleDevPanel,
-            KeyBinding::new("d", false, false, false),
-        );
-        bindings.insert(
-            Action::ToggleNodesSidebar,
-            KeyBinding::new("n", false, false, false),
-        );
-        bindings.insert(
-            Action::ToggleAgentPanel,
-            KeyBinding::new("m", false, false, false),
-        );
-        bindings.insert(
-            Action::FitToViewport,
-            KeyBinding::new("f", false, false, false),
-        );
-        bindings.insert(
-            Action::ToggleAgentLauncher,
-            KeyBinding::new("e", true, false, false),
-        );
-        bindings.insert(
-            Action::CreateAgent,
-            KeyBinding::new("c", false, false, false),
-        );
-        bindings.insert(
-            Action::EscapeOrSettings,
-            KeyBinding::new("Escape", false, false, false),
-        );
+        let bindings = Action::DEFAULTS
+            .into_iter()
+            .map(|(action, key, ctrl)| (action, KeyBinding::new(key, ctrl, false, false)))
+            .collect();
         Self { bindings }
     }
 
@@ -272,6 +252,7 @@ pub enum EscapeOutcome {
 }
 
 /// Snapshot of overlay state the Escape cascade reads.
+#[derive(Default)]
 pub struct OverlayFlags {
     pub settings_open: bool,
     pub lightbox_open: bool,
@@ -324,11 +305,17 @@ pub fn resolve_escape(f: &OverlayFlags) -> EscapeOutcome {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    fn chord(key: &str, ctrl: bool) -> KeyBinding {
+        KeyBinding::new(key, ctrl, false, false)
+    }
+
     #[test]
     fn window_chords_share_conflicts_and_reset_only_in_desktop_maps() {
         let mut map = Keymap::restore(HashMap::new(), true);
-        let new = KeyBinding::new("T", true, false, false);
-        let close = KeyBinding::new("W", true, false, false);
+        let new = chord("T", true);
+        let close = chord("W", true);
         assert_eq!(map.lookup(&new), Some(Action::NewWindow));
         assert_eq!(map.lookup(&close), Some(Action::CloseWindow));
         assert_eq!(
@@ -348,7 +335,7 @@ mod tests {
         assert_eq!(browser, Keymap::defaults());
         browser.rebind(Action::CreateAgent, new).unwrap();
         browser.reset();
-        assert_eq!(browser.actions().count(), Action::ALL.len());
+        assert_eq!(browser.actions().count(), Action::DEFAULTS.len());
         map.reset();
         assert_eq!(map.lookup(&close), Some(Action::CloseWindow));
         assert_eq!(map.lookup(&changed), None);
@@ -357,9 +344,9 @@ mod tests {
     #[test]
     fn desktop_zoom_aliases_follow_rebind_and_preserve_legacy_shortcuts() {
         let mut map = Keymap::restore(HashMap::new(), true);
-        let plus = KeyBinding::new("+", true, false, false);
+        let plus = chord("+", true);
         let shifted = KeyBinding::new("+", true, true, false);
-        let equal = KeyBinding::new("=", true, false, false);
+        let equal = chord("=", true);
         for key in [&plus, &shifted, &equal] {
             assert_eq!(map.lookup(key), Some(Action::ZoomIn));
             assert_eq!(
@@ -367,8 +354,7 @@ mod tests {
                 Err(Action::ZoomIn)
             );
         }
-        map.rebind(Action::ZoomIn, KeyBinding::new("i", true, false, false))
-            .unwrap();
+        map.rebind(Action::ZoomIn, chord("i", true)).unwrap();
         map.rebind(Action::CreateAgent, equal.clone()).unwrap();
         assert_eq!(map.rebind(Action::ZoomIn, plus), Err(Action::CreateAgent));
         assert_eq!(map.lookup(&shifted), None);
@@ -384,146 +370,73 @@ mod tests {
     #[test]
     fn upgrading_preserves_preexisting_window_chord_overrides_without_duplicates() {
         let mut old = Keymap::defaults();
-        let chord = KeyBinding::new("t", true, false, false);
-        old.rebind(Action::CreateAgent, chord.clone()).unwrap();
+        let t = chord("t", true);
+        old.rebind(Action::CreateAgent, t.clone()).unwrap();
         let map = Keymap::restore(old.bindings, true);
-        assert_eq!(map.lookup(&chord), Some(Action::CreateAgent));
+        assert_eq!(map.lookup(&t), Some(Action::CreateAgent));
         for action in map.actions() {
             assert_eq!(map.lookup(&map.binding(action)), Some(action));
         }
     }
-    use super::*;
-
-    fn no_overlays() -> OverlayFlags {
-        OverlayFlags {
-            settings_open: false,
-            lightbox_open: false,
-            tutorial_launched: false,
-            box_select_active: false,
-            dragging_node: false,
-            agent_launcher_open: false,
-            creating_node: false,
-            restoring_agent: false,
-            questions_panel_open: false,
-            files_panel_open: false,
-            dev_panel_open: false,
-            agent_panel_open: false,
-            sidebar_open: false,
-        }
-    }
 
     #[test]
-    fn defaults_has_all_actions_with_expected_bindings() {
+    fn defaults_bind_expected_chords_and_round_trip() {
         let km = Keymap::defaults();
-        assert_eq!(km.bindings.len(), Action::ALL.len());
-        for action in Action::ALL {
-            assert!(km.bindings.contains_key(&action));
+        assert_eq!(km.actions().count(), km.bindings.len());
+        for (action, key, ctrl) in [
+            (Action::ToggleDevPanel, "d", false),
+            (Action::ToggleNodesSidebar, "n", false),
+            (Action::ToggleAgentPanel, "m", false),
+            (Action::FitToViewport, "f", false),
+            (Action::ToggleAgentLauncher, "e", true),
+            (Action::CreateAgent, "c", false),
+            (Action::EscapeOrSettings, "Escape", false),
+        ] {
+            assert_eq!(km.binding(action), chord(key, ctrl));
+            assert_eq!(km.lookup(&chord(key, ctrl)), Some(action));
         }
-        assert_eq!(
-            km.binding(Action::ToggleDevPanel),
-            KeyBinding::new("d", false, false, false)
-        );
-        assert_eq!(
-            km.binding(Action::ToggleNodesSidebar),
-            KeyBinding::new("n", false, false, false)
-        );
-        assert_eq!(
-            km.binding(Action::ToggleAgentPanel),
-            KeyBinding::new("m", false, false, false)
-        );
-        assert_eq!(
-            km.binding(Action::FitToViewport),
-            KeyBinding::new("f", false, false, false)
-        );
-        assert_eq!(
-            km.binding(Action::ToggleAgentLauncher),
-            KeyBinding::new("e", true, false, false)
-        );
-        assert_eq!(
-            km.binding(Action::CreateAgent),
-            KeyBinding::new("c", false, false, false)
-        );
-        assert_eq!(
-            km.binding(Action::EscapeOrSettings),
-            KeyBinding::new("Escape", false, false, false)
-        );
+        let json = serde_json::to_string(&km.bindings).unwrap();
+        let back: HashMap<Action, KeyBinding> = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, km.bindings);
     }
 
     #[test]
-    fn create_agent_default_chord_is_plain_c() {
-        let km = Keymap::defaults();
-        let kb = km.binding(Action::CreateAgent);
-        assert_eq!(kb, KeyBinding::new("c", false, false, false));
-        assert!(!kb.ctrl && !kb.shift && !kb.alt);
-        // A bare 'c' keypress resolves back to CreateAgent.
-        assert_eq!(
-            km.lookup(&KeyBinding::new("c", false, false, false)),
-            Some(Action::CreateAgent)
-        );
-    }
-
-    #[test]
-    fn all_includes_create_agent_for_settings_render() {
-        assert!(Action::ALL.contains(&Action::CreateAgent));
-    }
-
-    #[test]
-    fn new_normalizes_alpha_but_keeps_named_keys() {
-        assert_eq!(KeyBinding::new("D", false, false, false).key, "d");
-        assert_eq!(KeyBinding::new("Escape", false, false, false).key, "Escape");
-        assert_eq!(KeyBinding::new("Enter", false, false, false).key, "Enter");
-        // single non-alpha char untouched
-        assert_eq!(KeyBinding::new("/", false, false, false).key, "/");
-    }
-
-    #[test]
-    fn lookup_round_trips_every_default() {
-        let km = Keymap::defaults();
-        for action in Action::ALL {
-            let kb = km.binding(action);
-            assert_eq!(km.lookup(&kb), Some(action));
+    fn key_bindings_normalize_and_display() {
+        for (key, normalized) in [
+            ("D", "d"),
+            ("Escape", "Escape"),
+            ("Enter", "Enter"),
+            ("/", "/"),
+        ] {
+            assert_eq!(chord(key, false).key, normalized);
         }
-    }
-
-    #[test]
-    fn display_formats() {
-        assert_eq!(
-            KeyBinding::new("e", true, false, false).display(),
-            "Ctrl + E"
-        );
-        assert_eq!(
-            KeyBinding::new("Escape", false, false, false).display(),
-            "Esc"
-        );
-        assert_eq!(KeyBinding::new("f", false, false, false).display(), "F");
-        assert_eq!(
-            KeyBinding::new("n", false, true, false).display(),
-            "Shift + N"
-        );
-        // modifier order: Ctrl, Alt, Shift, key
-        assert_eq!(
-            KeyBinding::new("x", true, true, true).display(),
-            "Ctrl + Alt + Shift + X"
-        );
+        for (binding, shown) in [
+            (chord("e", true), "Ctrl + E"),
+            (chord("Escape", false), "Esc"),
+            (chord("f", false), "F"),
+            (KeyBinding::new("n", false, true, false), "Shift + N"),
+            (
+                KeyBinding::new("x", true, true, true),
+                "Ctrl + Alt + Shift + X",
+            ),
+        ] {
+            assert_eq!(binding.display(), shown);
+        }
     }
 
     #[test]
     fn rebind_rejects_duplicate_accepts_free_and_reset_restores() {
         let mut km = Keymap::defaults();
-        // 'n' is already ToggleNodesSidebar; binding ToggleDevPanel to it conflicts.
-        let conflict = KeyBinding::new("n", false, false, false);
         assert_eq!(
-            km.rebind(Action::ToggleDevPanel, conflict),
+            km.rebind(Action::ToggleDevPanel, chord("n", false)),
             Err(Action::ToggleNodesSidebar)
         );
-        // 'z' is free
-        let free = KeyBinding::new("z", false, false, false);
-        assert_eq!(km.rebind(Action::ToggleDevPanel, free.clone()), Ok(()));
-        assert_eq!(km.binding(Action::ToggleDevPanel), free);
-        // rebinding to its own current key is fine (not a conflict)
+        assert_eq!(km.rebind(Action::ToggleDevPanel, chord("z", false)), Ok(()));
+        assert_eq!(km.binding(Action::ToggleDevPanel), chord("z", false));
         assert_eq!(
             km.rebind(Action::ToggleDevPanel, km.binding(Action::ToggleDevPanel)),
-            Ok(())
+            Ok(()),
+            "rebinding to its own key is not a conflict"
         );
         km.reset();
         assert_eq!(km, Keymap::defaults());
@@ -532,139 +445,78 @@ mod tests {
     #[test]
     fn merge_overlays_partial_map_and_keeps_defaults_for_absent_actions() {
         let mut km = Keymap::defaults();
-        // Persisted map overriding one action and omitting the rest.
-        let mut stored = HashMap::new();
-        let rebound = KeyBinding::new("g", false, false, false);
-        stored.insert(Action::ToggleDevPanel, rebound.clone());
-        km.merge(stored);
-        // Overridden action takes the stored binding.
-        assert_eq!(km.binding(Action::ToggleDevPanel), rebound);
-        // Absent actions keep their defaults.
-        assert_eq!(
-            km.binding(Action::EscapeOrSettings),
-            KeyBinding::new("Escape", false, false, false)
-        );
-        assert_eq!(
-            km.binding(Action::ToggleNodesSidebar),
-            KeyBinding::new("n", false, false, false)
-        );
-        // Still covers every action.
-        assert_eq!(km.bindings.len(), Action::ALL.len());
+        km.merge(HashMap::from([(Action::ToggleDevPanel, chord("g", false))]));
+        assert_eq!(km.binding(Action::ToggleDevPanel), chord("g", false));
+        assert_eq!(km.binding(Action::EscapeOrSettings), chord("Escape", false));
+        assert_eq!(km.binding(Action::ToggleNodesSidebar), chord("n", false));
+        assert_eq!(km.bindings.len(), Action::DEFAULTS.len());
     }
 
     #[test]
-    fn serde_round_trip() {
-        let km = Keymap::defaults();
-        let json = serde_json::to_string(&km.bindings).unwrap();
-        let back: HashMap<Action, KeyBinding> = serde_json::from_str(&json).unwrap();
-        assert_eq!(back, km.bindings);
-    }
-
-    #[test]
-    fn resolve_escape_ignores_modal_overlays() {
-        let mut f = no_overlays();
-        f.settings_open = true;
-        assert_eq!(resolve_escape(&f), EscapeOutcome::Ignore);
-
-        let mut f = no_overlays();
-        f.lightbox_open = true;
-        assert_eq!(resolve_escape(&f), EscapeOutcome::Ignore);
-
-        let mut f = no_overlays();
-        f.tutorial_launched = true;
-        assert_eq!(resolve_escape(&f), EscapeOutcome::Ignore);
-    }
-
-    #[test]
-    fn resolve_escape_cascade_in_isolation() {
-        let mut f = no_overlays();
-        f.agent_launcher_open = true;
-        assert_eq!(resolve_escape(&f), EscapeOutcome::CloseLauncher);
-
-        let mut f = no_overlays();
-        f.creating_node = true;
-        assert_eq!(resolve_escape(&f), EscapeOutcome::ClearCreatingNode);
-
-        let mut f = no_overlays();
-        f.restoring_agent = true;
-        assert_eq!(resolve_escape(&f), EscapeOutcome::ClearRestoring);
-
-        let mut f = no_overlays();
-        f.questions_panel_open = true;
-        assert_eq!(resolve_escape(&f), EscapeOutcome::CloseQuestions);
-
-        let mut f = no_overlays();
-        f.files_panel_open = true;
-        assert_eq!(resolve_escape(&f), EscapeOutcome::CloseFiles);
-
-        let mut f = no_overlays();
-        f.dev_panel_open = true;
-        assert_eq!(resolve_escape(&f), EscapeOutcome::CloseDevPanel);
-
-        let mut f = no_overlays();
-        f.agent_panel_open = true;
-        assert_eq!(resolve_escape(&f), EscapeOutcome::ClosePanels);
-
-        let mut f = no_overlays();
-        f.sidebar_open = true;
-        assert_eq!(resolve_escape(&f), EscapeOutcome::ClosePanels);
-    }
-
-    #[test]
-    fn resolve_escape_all_false_opens_settings() {
-        assert_eq!(resolve_escape(&no_overlays()), EscapeOutcome::OpenSettings);
-    }
-
-    #[test]
-    fn resolve_escape_is_inert_for_box_select_mid_drag() {
-        let mut f = no_overlays();
-        f.box_select_active = true;
-        f.dragging_node = true;
-        assert_eq!(resolve_escape(&f), EscapeOutcome::Ignore);
-        f.dragging_node = false;
-        assert_eq!(resolve_escape(&f), EscapeOutcome::DismissBoxSelect);
-        // Inertness needs the conjunction: a solo drag doesn't gate Escape.
-        f.box_select_active = false;
-        f.dragging_node = true;
-        assert_eq!(resolve_escape(&f), EscapeOutcome::OpenSettings);
-    }
-
-    #[test]
-    fn resolve_escape_dismisses_box_select_first() {
-        let mut f = no_overlays();
-        f.box_select_active = true;
-        assert_eq!(resolve_escape(&f), EscapeOutcome::DismissBoxSelect);
-
-        // box-select beats launcher and panels...
-        f.agent_launcher_open = true;
-        f.agent_panel_open = true;
-        assert_eq!(resolve_escape(&f), EscapeOutcome::DismissBoxSelect);
-
-        // ...but modal overlays still own Esc.
-        f.settings_open = true;
-        assert_eq!(resolve_escape(&f), EscapeOutcome::Ignore);
-    }
-
-    #[test]
-    fn resolve_escape_priority() {
-        // launcher beats panels
-        let mut f = no_overlays();
-        f.agent_launcher_open = true;
-        f.agent_panel_open = true;
-        f.sidebar_open = true;
-        assert_eq!(resolve_escape(&f), EscapeOutcome::CloseLauncher);
-
-        // creating_node beats questions/files/panels
-        let mut f = no_overlays();
-        f.creating_node = true;
-        f.questions_panel_open = true;
-        f.dev_panel_open = true;
-        assert_eq!(resolve_escape(&f), EscapeOutcome::ClearCreatingNode);
-
-        // modal overlay beats everything in the cascade
-        let mut f = no_overlays();
-        f.settings_open = true;
-        f.agent_launcher_open = true;
-        assert_eq!(resolve_escape(&f), EscapeOutcome::Ignore);
+    fn resolve_escape_cascade() {
+        use EscapeOutcome::*;
+        type SetFlags = fn(&mut OverlayFlags);
+        let cases: [(SetFlags, EscapeOutcome); 19] = [
+            (|_| {}, OpenSettings),
+            // Modal overlays own Esc, even over box-select and the launcher.
+            (|f| f.settings_open = true, Ignore),
+            (|f| f.lightbox_open = true, Ignore),
+            (|f| f.tutorial_launched = true, Ignore),
+            (
+                |f| {
+                    f.settings_open = true;
+                    f.box_select_active = true;
+                    f.agent_launcher_open = true;
+                },
+                Ignore,
+            ),
+            (|f| f.box_select_active = true, DismissBoxSelect),
+            (
+                |f| {
+                    f.box_select_active = true;
+                    f.agent_launcher_open = true;
+                    f.agent_panel_open = true;
+                },
+                DismissBoxSelect,
+            ),
+            // Box-select is inert mid-drag; a solo drag doesn't gate Escape.
+            (
+                |f| {
+                    f.box_select_active = true;
+                    f.dragging_node = true;
+                },
+                Ignore,
+            ),
+            (|f| f.dragging_node = true, OpenSettings),
+            (|f| f.agent_launcher_open = true, CloseLauncher),
+            (
+                |f| {
+                    f.agent_launcher_open = true;
+                    f.agent_panel_open = true;
+                    f.sidebar_open = true;
+                },
+                CloseLauncher,
+            ),
+            (|f| f.creating_node = true, ClearCreatingNode),
+            (
+                |f| {
+                    f.creating_node = true;
+                    f.questions_panel_open = true;
+                    f.dev_panel_open = true;
+                },
+                ClearCreatingNode,
+            ),
+            (|f| f.restoring_agent = true, ClearRestoring),
+            (|f| f.questions_panel_open = true, CloseQuestions),
+            (|f| f.files_panel_open = true, CloseFiles),
+            (|f| f.dev_panel_open = true, CloseDevPanel),
+            (|f| f.agent_panel_open = true, ClosePanels),
+            (|f| f.sidebar_open = true, ClosePanels),
+        ];
+        for (i, (set, want)) in cases.into_iter().enumerate() {
+            let mut flags = OverlayFlags::default();
+            set(&mut flags);
+            assert_eq!(resolve_escape(&flags), want, "case {i}");
+        }
     }
 }

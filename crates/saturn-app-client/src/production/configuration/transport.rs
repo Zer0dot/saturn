@@ -79,16 +79,12 @@ impl Context {
     }
     // Called inside each spawned operation immediately before its first API and
     // every mutation boundary, not merely when the event was admitted.
-    pub(super) fn before_write(mut self, ticket: &Ticket) -> bool {
+    pub(super) fn before_write(self, ticket: &Ticket) -> bool {
         if !self.valid(ticket, true) {
             return false;
         }
         let capable = match &ticket.target {
-            Target::Agent(id) => self.graph.try_peek().is_ok_and(|graph| {
-                graph.nodes.get(id).is_some_and(|node| {
-                    node.status != AgentStatus::Terminated && !node.is_ephemeral()
-                })
-            }),
+            Target::Agent(id) => self.writable(id),
             Target::Settings | Target::Skill(_) | Target::Integration(_) => true,
         };
         let allowed = self
@@ -96,19 +92,43 @@ impl Context {
             .peek()
             .life
             .can_dispatch_write(ticket, true, capable);
-        if !allowed && !capable {
-            let mut state = self.state.write();
-            state.life.finish_write(ticket, false);
-            if let Target::Agent(id) = &ticket.target {
-                if let Some(draft) = state.agents.get_mut(id) {
-                    draft.state =
-                        EditorState::Failed("This agent is no longer writable. Draft kept.".into());
-                    draft.notice = Some("This agent is no longer writable. Draft kept.".into());
-                }
-            }
-            state.sync_dirty();
+        if let (false, Target::Agent(id)) = (capable, &ticket.target) {
+            self.fail_agent(ticket, id, |draft| {
+                let message = "This agent is no longer writable. Draft kept.";
+                draft.state = EditorState::Failed(message.into());
+                draft.notice = Some(message.into());
+            });
         }
         allowed
+    }
+
+    fn writable(self, id: &str) -> bool {
+        self.graph.try_peek().is_ok_and(|graph| {
+            graph
+                .nodes
+                .get(id)
+                .is_some_and(|node| node.status != AgentStatus::Terminated && !node.is_ephemeral())
+        })
+    }
+
+    fn finish(
+        mut self,
+        ticket: &Ticket,
+        success: bool,
+        edit: impl FnOnce(&mut ConfigurationState),
+    ) {
+        let mut state = self.state.write();
+        edit(&mut state);
+        state.life.finish_write(ticket, success);
+        state.sync_dirty();
+    }
+
+    fn fail_agent(self, ticket: &Ticket, id: &str, edit: impl FnOnce(&mut AgentDraft)) {
+        self.finish(ticket, false, |state| {
+            if let Some(draft) = state.agents.get_mut(id) {
+                edit(draft);
+            }
+        });
     }
 
     pub(super) fn selected(self) -> Option<String> {
@@ -631,27 +651,23 @@ impl Context {
                     if current.as_deref().unwrap_or_default() != baseline
                         && current.as_deref().unwrap_or_default() != value =>
                 {
-                    let mut state = self.state.write();
-                    if let Some(form) = state.settings.forms.get_mut(&FormId::Instructions) {
-                        form.saved
-                            .insert("text".into(), current.unwrap_or_default());
-                        form.state = EditorState::Conflict;
-                    }
-                    state.life.finish_write(&ticket, false);
-                    state.sync_dirty();
-                    return;
+                    return self.finish(&ticket, false, |state| {
+                        if let Some(form) = state.settings.forms.get_mut(&FormId::Instructions) {
+                            form.saved
+                                .insert("text".into(), current.unwrap_or_default());
+                            form.state = EditorState::Conflict;
+                        }
+                    });
                 }
                 Err(_) => {
-                    let mut state = self.state.write();
-                    if let Some(form) = state.settings.forms.get_mut(&FormId::Instructions) {
-                        form.state = EditorState::Failed(
-                            "Could not verify current Canvas instructions. Draft kept; try again."
-                                .into(),
-                        );
-                    }
-                    state.life.finish_write(&ticket, false);
-                    state.sync_dirty();
-                    return;
+                    return self.finish(&ticket, false, |state| {
+                        if let Some(form) = state.settings.forms.get_mut(&FormId::Instructions) {
+                            form.state = EditorState::Failed(
+                                "Could not verify current Canvas instructions. Draft kept; try again."
+                                    .into(),
+                            );
+                        }
+                    });
                 }
                 _ => {}
             }
@@ -669,23 +685,17 @@ impl Context {
             if !self.valid(&ticket, true) {
                 return;
             }
-            let mut state = self.state.write();
-            let success = result.is_ok();
-            if let Some(form) = state.settings.forms.get_mut(&FormId::Instructions) {
-                match result {
-                    Ok(value) => {
-                        *form = FormDraft::new(&[("text", &value.unwrap_or_default())]);
-                        form.state = EditorState::Saved;
-                    }
-                    Err(_) => {
-                        form.state = EditorState::Failed(
-                            "Save or canonical refresh failed. Draft kept; retry is safe.".into(),
-                        )
+            self.finish(&ticket, result.is_ok(), |state| {
+                if let Some(form) = state.settings.forms.get_mut(&FormId::Instructions) {
+                    match result {
+                        Ok(value) => {
+                            *form = FormDraft::new(&[("text", &value.unwrap_or_default())]);
+                            form.state = EditorState::Saved;
+                        }
+                        Err(_) => form.state = EditorState::Failed(SAVE_FAILED.into()),
                     }
                 }
-            }
-            state.life.finish_write(&ticket, success);
-            state.sync_dirty();
+            });
         });
     }
 
@@ -791,13 +801,7 @@ impl Context {
         if !self.session_ready() {
             return;
         }
-        if self
-            .graph
-            .peek()
-            .nodes
-            .get(&id)
-            .is_none_or(|node| node.status == AgentStatus::Terminated || node.is_ephemeral())
-        {
+        if !self.writable(&id) {
             return;
         }
         let (baseline, patch, ticket) = {
@@ -828,39 +832,27 @@ impl Context {
             }
             match current {
                 Ok(response) if !patch.canonical_title_available(&response.title) => {
-                    let mut state = self.state.write();
-                    if let Some(draft) = state.agents.get_mut(&id) {
+                    return self.fail_agent(&ticket, &id, |draft| {
                         draft.state = EditorState::Failed("Canonical agent title is unavailable. Rename was not sent; draft kept.".into());
-                    }
-                    state.life.finish_write(&ticket, false);
-                    state.sync_dirty();
-                    return;
+                    });
                 }
                 Ok(response) => {
                     let current = AgentValues::from_response(baseline.name.clone(), response);
                     if patch.conflicts(&baseline, &current) {
-                        let mut state = self.state.write();
-                        if let Some(draft) = state.agents.get_mut(&id) {
+                        return self.fail_agent(&ticket, &id, |draft| {
                             draft.baseline = current;
                             draft.state = EditorState::Conflict;
                             draft.notice = Some("Changed elsewhere. Draft kept; reset to load current configuration.".into());
-                        }
-                        state.life.finish_write(&ticket, false);
-                        state.sync_dirty();
-                        return;
+                        });
                     }
                 }
                 Err(_) => {
-                    let mut state = self.state.write();
-                    if let Some(draft) = state.agents.get_mut(&id) {
+                    return self.fail_agent(&ticket, &id, |draft| {
                         draft.state = EditorState::Failed(
                             "Could not verify current agent configuration. Draft kept; try again."
                                 .into(),
                         );
-                    }
-                    state.life.finish_write(&ticket, false);
-                    state.sync_dirty();
-                    return;
+                    });
                 }
             }
             if !self.before_write(&ticket) {
@@ -896,9 +888,11 @@ impl Context {
             if !self.valid(&ticket, true) {
                 return;
             }
-            let mut state = self.state.write();
-            let success = result.is_ok();
-            if let Some(draft) = state.agents.get_mut(&id) {
+            let mut graph = self.graph;
+            self.finish(&ticket, result.is_ok(), |state| {
+                let Some(draft) = state.agents.get_mut(&id) else {
+                    return;
+                };
                 match result {
                     Ok(response) => {
                         let fresh = AgentValues::from_response(baseline.name.clone(), response);
@@ -911,7 +905,7 @@ impl Context {
                             EditorState::Saved
                         };
                         draft.notice = conflict.then(|| "Other configuration changed elsewhere. Unapplied draft kept; reset before applying.".into());
-                        if let Some(node) = self.graph.write().nodes.get_mut(&id) {
+                        if let Some(node) = graph.write().nodes.get_mut(&id) {
                             node.title = fresh.name;
                             node.prompt_addendum = Some(fresh.instructions);
                             node.model = fresh.model;
@@ -923,18 +917,14 @@ impl Context {
                             node.config_loaded = true;
                         }
                     }
-                    Err(_) => {
-                        draft.state = EditorState::Failed(
-                            "Save or canonical refresh failed. Draft kept; retry is safe.".into(),
-                        )
-                    }
+                    Err(_) => draft.state = EditorState::Failed(SAVE_FAILED.into()),
                 }
-            }
-            state.life.finish_write(&ticket, success);
-            state.sync_dirty();
+            });
         });
     }
 }
+
+const SAVE_FAILED: &str = "Save or canonical refresh failed. Draft kept; retry is safe.";
 
 fn model_value(value: ModelSelection) -> Option<String> {
     match value {
@@ -958,6 +948,7 @@ pub(super) fn override_ref(value: &Override<String>) -> Option<Option<&str>> {
 }
 
 mod skills;
+pub(super) use skills::fork_target;
 
 /// Browser-local short date-time for an RFC3339 instant.
 fn local_time(rfc3339: &str) -> Option<String> {
@@ -979,40 +970,125 @@ mod navigation_tests {
     use super::*;
     use crate::models::User;
     use saturn_app_client::surfaces::shell::ShellIntent;
+
+    /// A signed-in test `Context`; call once per render, like any hook.
+    fn harness(
+        state: Signal<ConfigurationState>,
+        sections: SectionCoordinator,
+        on_navigate: EventHandler<ShellIntent>,
+    ) -> Context {
+        Context {
+            state,
+            agent_reads: use_signal(Default::default),
+            sections: use_signal(|| sections),
+            graph: use_signal(GraphState::default),
+            user: use_signal(|| CurrentUserState {
+                user: Some(User {
+                    id: "u".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ui: use_signal(UiState::default),
+            toasts: use_signal(ToastState::default),
+            on_navigate,
+        }
+    }
+
+    /// One section target that blocks close while dirty or pending and
+    /// accepts only its own discard once settled.
+    fn guarded(
+        id: &'static str,
+        mut dirty: Signal<bool>,
+        pending: Signal<bool>,
+    ) -> SectionCoordinator {
+        SectionCoordinator {
+            readers: vec![Callback::new(move |_| {
+                vec![SectionTarget {
+                    id: id.into(),
+                    dirty: *dirty.peek(),
+                    pending: *pending.peek(),
+                    ..Default::default()
+                }]
+            })],
+            guards: vec![Callback::new(move |command| {
+                if command != SectionGuardCommand::Discard(id.into()) || *pending.peek() {
+                    return false;
+                }
+                dirty.set(false);
+                true
+            })],
+        }
+    }
+
+    fn signed_in() -> ConfigurationState {
+        ConfigurationState {
+            user: Some("u".into()),
+            ..Default::default()
+        }
+    }
+    #[test]
+    fn before_write_releases_unwritable_agent_tickets_and_keeps_the_draft() {
+        fn root() -> Element {
+            let mut state = use_signal(signed_in);
+            let mut context = harness(state, Default::default(), EventHandler::new(|_| {}));
+            let message = "This agent is no longer writable. Draft kept.";
+            for (id, status, parent, writable) in [
+                ("missing", None, None, false),
+                ("terminated", Some(AgentStatus::Terminated), None, false),
+                (
+                    "ephemeral",
+                    Some(AgentStatus::Idle),
+                    Some("p".to_string()),
+                    false,
+                ),
+                ("live", Some(AgentStatus::Idle), None, true),
+            ] {
+                let mut node = AgentNode::new(id.into(), id.into(), None, None, parent);
+                let mut draft = AgentDraft::new(&node);
+                draft.values.name = "edited".into();
+                if let Some(status) = status {
+                    node.status = status;
+                    context.graph.write().nodes.insert(id.into(), node);
+                }
+                let target = Target::Agent(id.into());
+                let ticket = {
+                    let mut state = state.write();
+                    state.agents.insert(id.into(), draft);
+                    state.life.begin_write(target.clone()).unwrap()
+                };
+                assert_eq!(context.before_write(&ticket), writable, "{id}");
+                let state = state.peek();
+                assert_eq!(state.life.busy(&target), writable, "{id}");
+                let draft = &state.agents[id];
+                assert_eq!(draft.values.name, "edited", "{id}");
+                assert_eq!(
+                    draft.notice.as_deref(),
+                    (!writable).then_some(message),
+                    "{id}"
+                );
+                let failed = matches!(&draft.state, EditorState::Failed(text) if text == message);
+                assert_eq!(failed, !writable, "{id}");
+            }
+            rsx! {}
+        }
+        VirtualDom::new(root).rebuild_in_place();
+    }
+
     #[test]
     fn hydrated_refreshes_coalesce_and_replay_the_last_invalidation() {
         fn root() -> Element {
             let node = AgentNode::new("a".into(), "A".into(), None, None, None);
             let state = use_signal(|| {
-                let mut state = ConfigurationState {
-                    user: Some("u".into()),
-                    ..Default::default()
-                };
+                let mut state = signed_in();
                 let mut draft = AgentDraft::new(&node);
                 draft.loading = false;
                 draft.hydrated = true;
                 state.agents.insert("a".into(), draft);
                 state
             });
-            let context = Context {
-                state,
-                agent_reads: use_signal(Default::default),
-                sections: use_signal(SectionCoordinator::default),
-                graph: use_signal(|| GraphState {
-                    nodes: [("a".into(), node)].into(),
-                    ..Default::default()
-                }),
-                user: use_signal(|| CurrentUserState {
-                    user: Some(User {
-                        id: "u".into(),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                }),
-                ui: use_signal(UiState::default),
-                toasts: use_signal(ToastState::default),
-                on_navigate: EventHandler::new(|_| {}),
-            };
+            let mut context = harness(state, Default::default(), EventHandler::new(|_| {}));
+            context.graph.write().nodes.insert("a".into(), node);
             let (_, _, held) = context.begin_agent_read("a".into(), true).unwrap();
             assert!(!state.peek().agents["a"].loading);
             assert!(context.begin_agent_read("a".into(), true).is_none());
@@ -1047,43 +1123,12 @@ mod navigation_tests {
             let mut dirty = use_signal(|| true);
             let mut pending = use_signal(|| false);
             let mut resumes = use_signal(Vec::<ShellIntent>::new);
-            let mut state = use_signal(|| ConfigurationState {
-                user: Some("u".into()),
-                ..Default::default()
-            });
-            let sections = use_signal(|| SectionCoordinator {
-                readers: vec![Callback::new(move |_| {
-                    vec![SectionTarget {
-                        id: "personal".into(),
-                        dirty: *dirty.peek(),
-                        pending: *pending.peek(),
-                        ..Default::default()
-                    }]
-                })],
-                guards: vec![Callback::new(move |command| {
-                    if !matches!(command, SectionGuardCommand::Discard(_)) || *pending.peek() {
-                        return false;
-                    }
-                    dirty.set(false);
-                    true
-                })],
-            });
-            let mut context = Context {
+            let mut state = use_signal(signed_in);
+            let mut context = harness(
                 state,
-                agent_reads: use_signal(Default::default),
-                sections,
-                graph: use_signal(GraphState::default),
-                user: use_signal(|| CurrentUserState {
-                    user: Some(User {
-                        id: "u".into(),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                }),
-                ui: use_signal(UiState::default),
-                toasts: use_signal(ToastState::default),
-                on_navigate: EventHandler::new(move |intent| resumes.write().push(intent)),
-            };
+                guarded("personal", dirty, pending),
+                EventHandler::new(move |intent| resumes.write().push(intent)),
+            );
             assert!(!context.request_navigation(ShellIntent::SelectAgent("a".into())));
             assert!(!context.request_navigation(ShellIntent::SelectAgent("b".into())));
             assert!(
@@ -1137,50 +1182,16 @@ mod navigation_tests {
     fn file_origin_is_deferred_whole_kept_or_resumed_only_after_live_guard_admission() {
         fn root() -> Element {
             let mut pending = use_signal(|| false);
-            let mut dirty = use_signal(|| true);
-            let mut state = use_signal(|| ConfigurationState {
-                user: Some("u".into()),
-                ..Default::default()
-            });
+            let dirty = use_signal(|| true);
+            let mut state = use_signal(signed_in);
             state.write().settings.open = true;
             let mut resumes = use_signal(Vec::<ShellIntent>::new);
-            let context = Context {
+            let mut context = harness(
                 state,
-                agent_reads: use_signal(Default::default),
-                sections: use_signal(|| SectionCoordinator {
-                    readers: vec![Callback::new(move |_| {
-                        vec![SectionTarget {
-                            id: "management:operation".into(),
-                            pending: *pending.peek(),
-                            dirty: *dirty.peek(),
-                            ..Default::default()
-                        }]
-                    })],
-                    guards: vec![Callback::new(move |command| {
-                        if command != SectionGuardCommand::Discard("management:operation".into())
-                            || *pending.peek()
-                        {
-                            return false;
-                        }
-                        dirty.set(false);
-                        true
-                    })],
-                }),
-                graph: use_signal(GraphState::default),
-                user: use_signal(|| CurrentUserState {
-                    user: Some(User {
-                        id: "u".into(),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                }),
-                ui: use_signal(|| UiState {
-                    selected_node: Some("current".into()),
-                    ..Default::default()
-                }),
-                toasts: use_signal(ToastState::default),
-                on_navigate: EventHandler::new(move |intent| resumes.write().push(intent)),
-            };
+                guarded("management:operation", dirty, pending),
+                EventHandler::new(move |intent| resumes.write().push(intent)),
+            );
+            context.ui.write().selected_node = Some("current".into());
             let intent = ShellIntent::FilesGoToMessage {
                 agent_id: "source".into(),
                 filename: "exact.png".into(),
@@ -1213,16 +1224,8 @@ mod navigation_tests {
     fn every_exposed_settings_category_supports_direct_and_search_navigation() {
         fn root() -> Element {
             let mut state = use_signal(ConfigurationState::default);
-            let context = Context {
-                state,
-                agent_reads: use_signal(Default::default),
-                sections: use_signal(SectionCoordinator::default),
-                graph: use_signal(GraphState::default),
-                user: use_signal(CurrentUserState::default),
-                ui: use_signal(UiState::default),
-                toasts: use_signal(ToastState::default),
-                on_navigate: EventHandler::new(|_| {}),
-            };
+            let mut context = harness(state, Default::default(), EventHandler::new(|_| {}));
+            context.user.set(CurrentUserState::default());
             for category in super::super::data::live_settings_categories() {
                 context.settings_intent(SettingsIntent::Navigate(category));
                 assert_eq!(state.peek().settings.category, category);
@@ -1250,48 +1253,16 @@ mod navigation_tests {
     fn context_menu_open_is_non_navigational_but_different_agent_action_retains_whole_guarded_intent(
     ) {
         fn root() -> Element {
-            let mut state = use_signal(|| ConfigurationState {
-                user: Some("u".into()),
-                ..Default::default()
-            });
+            let mut state = use_signal(signed_in);
             state.write().settings.open = true;
             let mut resumed = use_signal(Vec::<ShellIntent>::new);
-            let mut dirty = use_signal(|| true);
-            let context = Context {
+            let dirty = use_signal(|| true);
+            let mut context = harness(
                 state,
-                agent_reads: use_signal(Default::default),
-                sections: use_signal(|| SectionCoordinator {
-                    readers: vec![Callback::new(move |_| {
-                        vec![SectionTarget {
-                            id: "personal".into(),
-                            dirty: *dirty.peek(),
-                            ..Default::default()
-                        }]
-                    })],
-                    guards: vec![Callback::new(move |command| {
-                        if command == SectionGuardCommand::Discard("personal".into()) {
-                            dirty.set(false);
-                            true
-                        } else {
-                            false
-                        }
-                    })],
-                }),
-                graph: use_signal(GraphState::default),
-                user: use_signal(|| CurrentUserState {
-                    user: Some(User {
-                        id: "u".into(),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                }),
-                ui: use_signal(|| UiState {
-                    selected_node: Some("current".into()),
-                    ..Default::default()
-                }),
-                toasts: use_signal(ToastState::default),
-                on_navigate: EventHandler::new(move |intent| resumed.write().push(intent)),
-            };
+                guarded("personal", dirty, use_signal(|| false)),
+                EventHandler::new(move |intent| resumed.write().push(intent)),
+            );
+            context.ui.write().selected_node = Some("current".into());
             assert!(context.request_navigation(ShellIntent::OpenAgentMenu {
                 agent_id: "other".into(),
                 x: 40.,

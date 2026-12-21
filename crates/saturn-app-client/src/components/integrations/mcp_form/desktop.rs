@@ -1,3 +1,5 @@
+use dioxus::prelude::*;
+
 use super::McpAuthorize;
 use crate::components::shell::ModalBackdrop;
 use crate::models::McpStatus;
@@ -6,7 +8,6 @@ use crate::net::api;
 fn awaiting(kind: &str, status: &str) -> bool {
     kind == "mcp" && status == "needs_authorization"
 }
-use dioxus::prelude::*;
 
 fn take_handoff() -> bool {
     let Some(window) = web_sys::window() else {

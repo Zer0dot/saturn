@@ -1,8 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-/// Three-tier model alias config. Matches `GET /settings/tier-models` —
-/// strings only (server falls back to compile defaults on miss, so callers
-/// always see populated aliases).
+/// `GET /settings/tier-models`; the server always fills every alias.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 pub struct TierModels {
     #[serde(default)]
@@ -62,16 +60,13 @@ pub struct ReasoningEffortResponse {
 pub struct TierModelsState {
     pub tiers: TierModels,
     pub default_tier: TierName,
-    /// Global default reasoning effort (`off`/`low`/`medium`/`high`). Empty
-    /// until the bootstrap fetch resolves.
+    /// Empty until the bootstrap fetch resolves.
     pub default_reasoning_effort: String,
     pub loaded: bool,
-    /// In-flight POST counter; SSE `tier_models_updated` refetch skips while
-    /// non-zero, else it may overtake the POST and revert to a stale read.
+    /// In-flight POSTs; the SSE refetch skips while non-zero or it may revert
+    /// to a stale read. One counter per setting.
     pub tier_models_pending: u32,
-    /// Same as `tier_models_pending`, for `set_default_tier`.
     pub default_tier_pending: u32,
-    /// Same gate, for `set_default_reasoning_effort`.
     pub default_reasoning_effort_pending: u32,
 }
 
@@ -108,15 +103,11 @@ mod tests {
     }
 
     #[test]
-    fn effective_model_prefers_the_agent_override() {
+    fn effective_model_prefers_the_override_then_the_default_tier_alias() {
         assert_eq!(
             state().effective_model(Some("claude-opus-4-8")),
             "claude-opus-4-8"
         );
-    }
-
-    #[test]
-    fn effective_model_falls_back_to_the_default_tier_alias() {
         assert_eq!(state().effective_model(None), "deepseek-v4-flash");
         // An empty override is the same "inherit" signal the picker writes.
         assert_eq!(state().effective_model(Some("")), "deepseek-v4-flash");

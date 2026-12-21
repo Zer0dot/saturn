@@ -45,7 +45,6 @@ selfhost/
 # Docs + spec material — not needed at runtime.
 docs/
 TODO.md
-SPEC.md
 DIOXUS.md
 README.md
 

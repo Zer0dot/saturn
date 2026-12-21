@@ -1768,9 +1768,9 @@ def workspace(config, packages):
             if name == 'saturn-app-client':
                 run(['cargo', 'clippy', *flags, '--target', 'wasm32-unknown-unknown', '--', '-D', 'warnings'])
     else:
-        flags = ['-p', 'saturn-app-client', '--features', 'ui-gallery,ui-production']
+        flags = ['-p', 'saturn-app-client', '--features', 'ui-production']
         if config == 'production-open':
-            flags = ['-p', 'saturn-app-client', '--no-default-features', '--features', 'web,ui-gallery,ui-production']
+            flags = ['-p', 'saturn-app-client', '--no-default-features', '--features', 'web,ui-production']
         run(['cargo', 'clippy', *flags, '--all-targets', '--', '-D', 'warnings'])
         run(['cargo', 'test', *flags])
         run(['cargo', 'clippy', *flags, '--target', 'wasm32-unknown-unknown', '--', '-D', 'warnings'])

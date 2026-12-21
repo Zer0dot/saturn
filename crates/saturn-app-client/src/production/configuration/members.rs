@@ -404,28 +404,17 @@ mod tests {
 
     #[test]
     fn a_member_without_a_name_shows_the_start_of_their_id() {
-        let named = member("ada", "owner");
-        assert_eq!(label(&named), Label::Name("ADA".into()));
+        let with_name = |id: &str, name: Option<&str>| api::CanvasMember {
+            display_name: name.map(str::to_owned),
+            ..member(id, "member")
+        };
+        assert_eq!(label(&member("ada", "owner")), Label::Name("ADA".into()));
         for name in [None, Some(""), Some("  ")] {
-            let gone = api::CanvasMember {
-                user_id: "b0d1e5a7-9c42-4f1e-8a77-2c6f0e9d1b33".into(),
-                display_name: name.map(str::to_owned),
-                role: "member".into(),
-            };
+            let gone = with_name("b0d1e5a7-9c42-4f1e-8a77-2c6f0e9d1b33", name);
             assert_eq!(label(&gone), Label::Id("b0d1e5a7".into()), "{name:?}");
         }
-        let short = api::CanvasMember {
-            user_id: "bo".into(),
-            display_name: None,
-            role: "member".into(),
-        };
-        assert_eq!(label(&short), Label::Id("bo".into()));
-        let blank = api::CanvasMember {
-            user_id: " ".into(),
-            display_name: None,
-            role: "member".into(),
-        };
-        assert_eq!(label(&blank), Label::Unknown);
+        assert_eq!(label(&with_name("bo", None)), Label::Id("bo".into()));
+        assert_eq!(label(&with_name(" ", None)), Label::Unknown);
     }
 
     #[test]

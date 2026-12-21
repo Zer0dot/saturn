@@ -92,6 +92,5 @@ hosted = []
 # browser console. Off by default; enable with `dx serve --features dev-logs`
 # (or `cargo build ... --features dev-logs`) when diagnosing wire/state bugs.
 dev-logs = []
-ui-gallery = []
 # Staged authenticated UI adapters; legacy remains default even when compiled.
 ui-production = []

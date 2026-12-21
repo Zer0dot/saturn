@@ -33,6 +33,19 @@ struct Form {
     stored: Signal<Option<ToolApprovalSettings>>,
 }
 
+fn use_form() -> Form {
+    Form {
+        mode: use_signal(|| "off".to_string()),
+        allow: use_signal(Vec::new),
+        allow_tools: use_signal(Vec::new),
+        deny: use_signal(Vec::new),
+        layer: use_signal(SecondLayerSettings::default),
+        cutoffs: use_signal(JevCutoffs::default),
+        judge_instructions: use_signal(|| None),
+        stored: use_signal(|| None),
+    }
+}
+
 impl Form {
     /// `try_write` because a save can land after the modal closed.
     fn apply(mut self, s: ToolApprovalSettings) {
@@ -102,16 +115,7 @@ fn unreadable_note(what: &str, error: Option<&str>, auto: bool) -> String {
 #[component]
 pub fn ToolApprovalSection() -> Element {
     let mut toasts = use_context::<Signal<ToastState>>();
-    let form = Form {
-        mode: use_signal(|| "off".to_string()),
-        allow: use_signal(Vec::<String>::new),
-        allow_tools: use_signal(Vec::<String>::new),
-        deny: use_signal(Vec::<String>::new),
-        layer: use_signal(SecondLayerSettings::default),
-        cutoffs: use_signal(JevCutoffs::default),
-        judge_instructions: use_signal(|| None),
-        stored: use_signal(|| None::<ToolApprovalSettings>),
-    };
+    let form = use_form();
     let Form {
         mut mode,
         allow,
@@ -396,15 +400,13 @@ fn Stage(
 /// call passes after the rules.
 #[component]
 fn SecondLayerControls(
-    layer: Signal<SecondLayerSettings>,
-    cutoffs: Signal<JevCutoffs>,
+    mut layer: Signal<SecondLayerSettings>,
+    mut cutoffs: Signal<JevCutoffs>,
     jev_key: bool,
     auto: bool,
     jev_n: u8,
     llm_n: u8,
 ) -> Element {
-    let mut layer = layer;
-    let mut cutoffs = cutoffs;
     let models_registry = use_context::<Signal<ModelsState>>();
     let tier_models = use_context::<Signal<TierModelsState>>();
     let current = layer.read().clone();
@@ -499,8 +501,11 @@ fn SecondLayerControls(
 }
 
 #[component]
-fn RuleList(label: &'static str, placeholder: &'static str, rows: Signal<Vec<String>>) -> Element {
-    let mut rows = rows;
+fn RuleList(
+    label: &'static str,
+    placeholder: &'static str,
+    mut rows: Signal<Vec<String>>,
+) -> Element {
     let count = rows.read().len();
     rsx! {
         div {
@@ -553,16 +558,7 @@ mod tests {
     #[test]
     fn legacy_llm_toggle_does_not_write_cutoffs() {
         fn fixture() -> Element {
-            let form = Form {
-                mode: use_signal(|| "auto".into()),
-                allow: use_signal(Vec::new),
-                allow_tools: use_signal(Vec::new),
-                deny: use_signal(Vec::new),
-                layer: use_signal(SecondLayerSettings::default),
-                cutoffs: use_signal(JevCutoffs::default),
-                judge_instructions: use_signal(|| None),
-                stored: use_signal(|| None),
-            };
+            let form = use_form();
             let loaded: ToolApprovalSettings = serde_json::from_value(serde_json::json!({
                 "mode": "auto", "rules": {}, "judge_instructions": "",
                 "second_layer": {"enabled": true, "model": "cheap"},

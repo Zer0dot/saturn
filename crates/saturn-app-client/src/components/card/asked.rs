@@ -2,16 +2,17 @@
 //! agent in the session, from any user or agent.
 
 use dioxus::prelude::*;
-use wasm_bindgen::JsCast;
 
+use super::history::element;
 use crate::components::shell::question_answer::QuestionText;
+use crate::helpers::color::user_color;
 use crate::helpers::errors::report_api_error;
 use crate::helpers::format::{friendly_callback_reason, relative_time, truncate_text};
+use crate::helpers::hooks::use_tick;
 use crate::helpers::markdown::render_markdown;
-use crate::models::StreamingState;
 use crate::models::{
-    AgentNode, AskedQuestion, AskedQuestionStatus, AskedQuestionsState, Asker, CurrentUserState,
-    DraftsState, GraphState, ToastKind, ToastState, UiState, UsersState, ASKED_PAGE_SIZE,
+    AskedQuestionStatus, AskedQuestionsState, Asker, CurrentUserState, DraftsState, GraphState,
+    StreamingState, ToastKind, ToastState, UiState, UsersState, ASKED_PAGE_SIZE,
 };
 use crate::net::api;
 
@@ -21,8 +22,6 @@ const ASKED_COMPOSER_MAX_HEIGHT: f64 = 360.0;
 #[component]
 pub fn AskedQuestionsView(agent_id: String) -> Element {
     let mut asked = use_context::<Signal<AskedQuestionsState>>();
-    let graph = use_context::<Signal<GraphState>>();
-    let users = use_context::<Signal<UsersState>>();
     let current_user = use_context::<Signal<CurrentUserState>>();
     let mut toasts = use_context::<Signal<ToastState>>();
 
@@ -57,7 +56,7 @@ pub fn AskedQuestionsView(agent_id: String) -> Element {
             }
             match api::fetch_asked_questions(&id, ASKED_PAGE_SIZE as u32, 0).await {
                 Ok(rows) => {
-                    let fetched: Vec<AskedQuestion> = rows.into_iter().map(Into::into).collect();
+                    let fetched = rows.into_iter().map(Into::into).collect();
                     asked.write().hydrate_page(id, fetched, ASKED_PAGE_SIZE);
                     if let Ok(mut f) = load_failed.try_write() {
                         *f = false;
@@ -75,26 +74,14 @@ pub fn AskedQuestionsView(agent_id: String) -> Element {
         }
     });
 
-    // Re-renders only on invalidations affecting this agent, not every callback.
-    let _inv = asked
-        .read()
-        .invalidations
-        .get(&agent_id)
-        .copied()
-        .unwrap_or(0);
-
-    let entries: Vec<AskedQuestion> = asked
-        .read()
-        .by_target
-        .get(&agent_id)
-        .cloned()
-        .unwrap_or_default();
-    let (initial_loaded, has_more) = {
-        let a = asked.read();
-        a.pages
-            .get(&agent_id)
-            .map(|p| (p.initial_loaded, p.has_more))
-            .unwrap_or((false, false))
+    let (mut entries, initial_loaded, has_more) = {
+        let asked = asked.read();
+        let page = asked.pages.get(&agent_id);
+        (
+            asked.by_target.get(&agent_id).cloned().unwrap_or_default(),
+            page.is_some_and(|p| p.initial_loaded),
+            page.is_some_and(|p| p.has_more),
+        )
     };
 
     if entries.is_empty() {
@@ -127,8 +114,7 @@ pub fn AskedQuestionsView(agent_id: String) -> Element {
     }
 
     // Most recent first.
-    let mut entries_sorted = entries;
-    entries_sorted.sort_by(|a, b| {
+    entries.sort_by(|a, b| {
         b.asked_at
             .partial_cmp(&a.asked_at)
             .unwrap_or(std::cmp::Ordering::Equal)
@@ -145,10 +131,7 @@ pub fn AskedQuestionsView(agent_id: String) -> Element {
         if loading() || !has_more || scroll_agent.starts_with("local-") {
             return;
         }
-        let Some(el) = web_sys::window()
-            .and_then(|w| w.document())
-            .and_then(|d| d.get_element_by_id(&scroll_id_for_handler))
-        else {
+        let Some(el) = element::<web_sys::Element>(&scroll_id_for_handler) else {
             return;
         };
         if el.scroll_top() + el.client_height() < el.scroll_height() - 60 {
@@ -166,7 +149,7 @@ pub fn AskedQuestionsView(agent_id: String) -> Element {
             match api::fetch_asked_questions(&id, ASKED_PAGE_SIZE as u32, next_offset as u32).await
             {
                 Ok(rows) => {
-                    let fetched: Vec<AskedQuestion> = rows.into_iter().map(Into::into).collect();
+                    let fetched = rows.into_iter().map(Into::into).collect();
                     asked.write().hydrate_page(id, fetched, ASKED_PAGE_SIZE);
                 }
                 Err(e) => report_api_error(&mut toasts, "Load older asked questions", e),
@@ -182,14 +165,8 @@ pub fn AskedQuestionsView(agent_id: String) -> Element {
             id: "{scroll_id}",
             class: "h-full overflow-y-auto p-3 space-y-3",
             onscroll,
-            for q in entries_sorted {
-                AskedQuestionCard {
-                    key: "{q.callback_id}",
-                    question: q,
-                    me_id: me_id.clone(),
-                    graph_snapshot: graph,
-                    users_snapshot: users,
-                }
+            for q in entries {
+                AskedQuestionCard { key: "{q.callback_id}", question: q, me_id: me_id.clone() }
             }
             if loading() {
                 div {
@@ -202,12 +179,9 @@ pub fn AskedQuestionsView(agent_id: String) -> Element {
 }
 
 #[component]
-fn AskedQuestionCard(
-    question: AskedQuestion,
-    me_id: Option<String>,
-    graph_snapshot: Signal<GraphState>,
-    users_snapshot: Signal<UsersState>,
-) -> Element {
+fn AskedQuestionCard(question: crate::models::AskedQuestion, me_id: Option<String>) -> Element {
+    let graph = use_context::<Signal<GraphState>>();
+    let users = use_context::<Signal<UsersState>>();
     let mut ui = use_context::<Signal<UiState>>();
     let mut toasts = use_context::<Signal<ToastState>>();
     let mut continuing = use_signal(|| false);
@@ -220,40 +194,31 @@ fn AskedQuestionCard(
     );
     let fork_id = question.fork_id.clone();
 
-    let (asker_label, asker_color, is_me) = match &question.asker {
-        Asker::User(uid) => {
-            let label = users_snapshot
-                .read()
-                .users
-                .get(uid)
-                .map(|u| u.display_name.clone())
-                .unwrap_or_else(|| truncate_text(uid, 8));
-            let color = crate::helpers::color::user_color(uid).to_string();
-            let me = me_id.as_deref() == Some(uid.as_str());
-            (label, color, me)
-        }
-        Asker::Agent(aid) => {
-            let label = graph_snapshot
-                .read()
-                .nodes
-                .get(aid)
-                .map(|n: &AgentNode| n.title.clone())
-                .unwrap_or_else(|| truncate_text(aid, 8));
-            (label, "#94a3b8".to_string(), false)
-        }
+    // Memoized: graph/users churn constantly, but only this asker's name renders.
+    let asker = question.asker.clone();
+    let asker_label = use_memo(use_reactive!(|asker| {
+        let (name, id) = match &asker {
+            Asker::User(uid) => (
+                users.read().users.get(uid).map(|u| u.display_name.clone()),
+                uid,
+            ),
+            Asker::Agent(aid) => (graph.read().nodes.get(aid).map(|n| n.title.clone()), aid),
+            Asker::System => return "system".to_string(),
+        };
+        name.unwrap_or_else(|| truncate_text(id, 8))
+    }));
+    let asker_label = asker_label();
+    let (asker_color, asker_kind_label) = match &question.asker {
+        Asker::User(uid) if me_id.as_deref() == Some(uid.as_str()) => (user_color(uid), "you"),
+        Asker::User(uid) => (user_color(uid), "user"),
+        Asker::Agent(_) => ("#94a3b8", "agent"),
         // Scheduled ephemeral fork — surfaced only by the backfill, no live SSE.
-        Asker::System => ("system".to_string(), "#7c8699".to_string(), false),
+        Asker::System => ("#7c8699", "schedule"),
     };
 
-    let asker_kind_label = match &question.asker {
-        Asker::User(_) if is_me => "you",
-        Asker::User(_) => "user",
-        Asker::Agent(_) => "agent",
-        Asker::System => "schedule",
-    };
-
-    let asked_seconds = question.asked_at / 1000.0;
-    let asked_relative = relative_time(asked_seconds);
+    // The asker memo skips graph churn; tick so relative time keeps moving.
+    let _tick = use_tick(10_000);
+    let asked_relative = relative_time(question.asked_at / 1000.0);
 
     rsx! {
         div {
@@ -515,11 +480,7 @@ pub fn AskedComposer(agent_id: String) -> Element {
         let _ = aid.read();
         let id = textarea_id_for_effect.clone();
         crate::helpers::dom::next_frame(move || {
-            if let Some(ta) = web_sys::window()
-                .and_then(|w| w.document())
-                .and_then(|d| d.get_element_by_id(&id))
-                .and_then(|el| el.dyn_into::<web_sys::HtmlElement>().ok())
-            {
+            if let Some(ta) = element::<web_sys::HtmlElement>(&id) {
                 let style = ta.style();
                 let _ = style.set_property("height", "auto");
                 let scroll_h = ta.scroll_height() as f64;

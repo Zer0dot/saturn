@@ -1,4 +1,4 @@
-use super::{model::*, Player};
+use super::{listener::Listener, model::*, Player};
 use dioxus::prelude::*;
 use gloo_timers::future::TimeoutFuture;
 use js_sys::Reflect;
@@ -135,42 +135,26 @@ fn linked() -> Option<(SceneKey, Consent)> {
 // Install before the shell shortcuts. An opaque frame forwards Escape
 // separately via the source-checked player bridge.
 pub(super) fn use_escape(deck: super::Deck) {
-    use wasm_bindgen::closure::Closure;
-    let listener = use_hook(move || {
-        let callback = Closure::<dyn FnMut(web_sys::KeyboardEvent)>::new(
-            move |event: web_sys::KeyboardEvent| {
-                if event.key() != "Escape"
-                    || event.default_prevented()
-                    || event.is_composing()
-                    || deck.overlay.peek().is_none()
-                {
-                    return;
-                }
-                // Keep the shell from consuming the same key. Leave the native
-                // default intact for open dialogs and popovers.
-                event.stop_immediate_propagation();
-                if !event.repeat() && deck.escape() {
-                    event.prevent_default();
-                }
-            },
-        );
-        if let Some(w) = web_sys::window() {
-            let _ = w.add_event_listener_with_callback_and_bool(
-                "keydown",
-                callback.as_ref().unchecked_ref(),
-                true,
-            );
-        }
-        std::rc::Rc::new(callback)
-    });
-    use_drop(move || {
-        if let Some(w) = web_sys::window() {
-            let _ = w.remove_event_listener_with_callback_and_bool(
-                "keydown",
-                listener.as_ref().as_ref().unchecked_ref(),
-                true,
-            );
-        }
+    use_hook(move || {
+        let escape = move |event: web_sys::KeyboardEvent| {
+            if event.key() != "Escape"
+                || event.default_prevented()
+                || event.is_composing()
+                || deck.overlay.peek().is_none()
+            {
+                return;
+            }
+            // Keep the shell from consuming the same key. Leave the native
+            // default intact for open dialogs and popovers.
+            event.stop_immediate_propagation();
+            if !event.repeat() && deck.escape() {
+                event.prevent_default();
+            }
+        };
+        let window = web_sys::window()?;
+        Some(std::rc::Rc::new(Listener::new(
+            &window, "keydown", true, escape,
+        )))
     });
 }
 

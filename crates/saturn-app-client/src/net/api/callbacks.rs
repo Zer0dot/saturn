@@ -2,14 +2,13 @@ use serde::Deserialize;
 
 use saturn_app_client::surfaces::conversation::ToolApprovalChoice;
 
-use super::{api_call, api_call_unit, get, post, BASE_URL};
+use super::{get, post};
 use crate::models::{AskedQuestion, AskedQuestionStatus, Asker, PendingQuestion};
 
 /// Typed asker on a `Callback` row. `id` is omitted when `kind == "system"`.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct AskerRef {
     pub kind: String,
-    #[serde(default)]
     pub id: Option<String>,
 }
 
@@ -19,16 +18,11 @@ pub struct PendingCallback {
     pub id: String,
     pub asker: AskerRef,
     pub created_at: i64,
-    #[serde(default)]
     pub target_user_id: Option<String>,
-    #[serde(default)]
     pub question: Option<String>,
-    #[serde(default)]
     pub options: Option<Vec<String>>,
     /// Batched ask (2+ questions as one unit); lets it restore intact after reload.
-    #[serde(default)]
     pub sub_questions: Option<Vec<crate::models::SubQuestion>>,
-    #[serde(default)]
     pub purpose: Option<String>,
 }
 
@@ -50,13 +44,9 @@ impl PendingCallback {
 }
 
 pub async fn fetch_pending_callbacks() -> Result<Vec<PendingCallback>, String> {
-    api_call(
-        get(&format!("{BASE_URL}/callbacks/pending")),
-        None,
-        "fetch_pending_callbacks",
-        false,
-    )
-    .await
+    get("callbacks/pending")
+        .json("fetch_pending_callbacks")
+        .await
 }
 
 pub async fn decide_tool_approval(
@@ -64,15 +54,10 @@ pub async fn decide_tool_approval(
     callback_id: &str,
     decision: ToolApprovalChoice,
 ) -> Result<(), String> {
-    api_call_unit(
-        post(&format!(
-            "{BASE_URL}/agents/{agent_id}/tool-approvals/{callback_id}"
-        )),
-        Some(&serde_json::json!({ "decision": decision })),
-        "decide_tool_approval",
-        false,
-    )
-    .await
+    post(format!("agents/{agent_id}/tool-approvals/{callback_id}"))
+        .body(serde_json::json!({ "decision": decision }))
+        .unit("decide_tool_approval")
+        .await
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -92,37 +77,27 @@ pub async fn ask_agent(
     if !options.is_empty() {
         body["options"] = serde_json::json!(options);
     }
-    api_call(
-        post(&format!("{BASE_URL}/agents/{target_id}/ask")),
-        Some(&body),
-        "ask_agent",
-        false,
-    )
-    .await
+    post(format!("agents/{target_id}/ask"))
+        .body(body)
+        .json("ask_agent")
+        .await
 }
 
 /// Row from `GET /agents/{id}/asked-questions`; missing fields default (old rows).
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct AskedQuestionRow {
     pub id: String,
-    #[serde(default)]
     pub exchange_id: Option<String>,
-    #[serde(default)]
     pub skill_name: Option<String>,
     pub asker: AskerRef,
     /// The answering ephemeral fork; persistent target is the route param.
     pub to_agent: String,
     pub created_at: i64,
     pub status: String,
-    #[serde(default)]
     pub question: Option<String>,
-    #[serde(default)]
     pub options: Option<Vec<String>>,
-    #[serde(default)]
     pub response_payload: Option<String>,
-    #[serde(default)]
     pub resolved_at: Option<i64>,
-    #[serde(default)]
     pub fail_reason: Option<String>,
 }
 
@@ -168,14 +143,10 @@ pub async fn fetch_asked_questions(
     limit: u32,
     offset: u32,
 ) -> Result<Vec<AskedQuestionRow>, String> {
-    api_call(
-        get(&format!(
-            "{BASE_URL}/agents/{agent_id}/asked-questions?limit={limit}&offset={offset}"
-        )),
-        None,
-        "fetch_asked_questions",
-        false,
-    )
+    get(format!(
+        "agents/{agent_id}/asked-questions?limit={limit}&offset={offset}"
+    ))
+    .json("fetch_asked_questions")
     .await
 }
 
@@ -213,11 +184,9 @@ impl AskExchangeResponse {
 
 #[cfg(feature = "ui-production")]
 pub async fn fetch_ask_exchange(fork_id: &str) -> Result<Option<AskExchangeResponse>, String> {
-    super::api_get_optional(
-        &format!("{BASE_URL}/agents/{fork_id}/ask-exchange"),
-        "fetch_ask_exchange",
-    )
-    .await
+    get(format!("agents/{fork_id}/ask-exchange"))
+        .optional("fetch_ask_exchange")
+        .await
 }
 
 #[cfg(feature = "ui-production")]
@@ -226,13 +195,10 @@ pub async fn follow_up_ask(
     question: &str,
     request_id: &str,
 ) -> Result<AskAgentResponse, String> {
-    api_call(
-        post(&format!("{BASE_URL}/agents/{fork_id}/follow_up")),
-        Some(&serde_json::json!({"question": question, "request_id": request_id})),
-        "follow_up_ask",
-        false,
-    )
-    .await
+    post(format!("agents/{fork_id}/follow_up"))
+        .body(serde_json::json!({"question": question, "request_id": request_id}))
+        .json("follow_up_ask")
+        .await
 }
 
 #[cfg(test)]
@@ -240,23 +206,13 @@ mod tests {
     use super::*;
 
     fn row(kind: &str, id: Option<&str>, status: &str) -> AskedQuestionRow {
-        AskedQuestionRow {
-            skill_name: None,
-            id: "cb1".to_string(),
-            exchange_id: None,
-            asker: AskerRef {
-                kind: kind.to_string(),
-                id: id.map(str::to_string),
-            },
-            to_agent: "fork1".to_string(),
-            created_at: 1_700,
-            status: status.to_string(),
-            question: Some("q?".to_string()),
-            options: Some(vec!["a".to_string()]),
-            response_payload: Some("answer".to_string()),
-            resolved_at: Some(1_900),
-            fail_reason: Some("responder_terminated".to_string()),
-        }
+        serde_json::from_value(serde_json::json!({
+            "id": "cb1", "asker": {"kind": kind, "id": id}, "to_agent": "fork1",
+            "created_at": 1_700, "status": status, "question": "q?", "options": ["a"],
+            "response_payload": "answer", "resolved_at": 1_900,
+            "fail_reason": "responder_terminated",
+        }))
+        .unwrap()
     }
 
     #[test]
@@ -314,15 +270,12 @@ mod tests {
             failed.status,
             AskedQuestionStatus::Failed { reason, .. } if reason == "responder_terminated"
         ));
-    }
 
-    #[test]
-    fn resolved_at_falls_back_to_created_at_when_absent() {
-        let mut r = row("agent", Some("a"), "fulfilled");
-        r.resolved_at = None;
-        match AskedQuestion::from(r).status {
-            AskedQuestionStatus::Resolved { at, .. } => assert_eq!(at, 1_700_000.0),
-            _ => panic!("expected Resolved"),
-        }
+        let mut unresolved = row("agent", Some("a"), "fulfilled");
+        unresolved.resolved_at = None;
+        assert!(matches!(
+            AskedQuestion::from(unresolved).status,
+            AskedQuestionStatus::Resolved { at, .. } if at == 1_700_000.0
+        ));
     }
 }

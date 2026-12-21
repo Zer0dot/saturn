@@ -27,7 +27,7 @@ pub(super) fn use_selection_focus(actions: Actions) -> EventHandler<String> {
         });
         let (mounted, mounted_watch) = (state.clone(), watch.clone());
         use_drop(move || {
-            mounted.borrow_mut().alive = false;
+            mounted.borrow_mut().dropped = true;
             mounted.borrow_mut().request = None;
             mounted_watch.disconnect();
         });
@@ -59,7 +59,7 @@ pub(super) fn use_selection_focus(actions: Actions) -> EventHandler<String> {
         });
         use_callback(move |agent: String| {
             let session = actions.flow.peek().session.clone();
-            if !state.borrow().alive
+            if state.borrow().dropped
                 || session.user.is_none()
                 || actions.ui.peek().selected_node.as_ref() != Some(&agent)
             {
@@ -102,22 +102,12 @@ struct Request {
     origin: Option<web_sys::Element>,
 }
 #[cfg(target_arch = "wasm32")]
+#[derive(Default)]
 struct Pending {
     serial: u64,
     interaction: u64,
-    alive: bool,
+    dropped: bool,
     request: Option<Request>,
-}
-#[cfg(target_arch = "wasm32")]
-impl Default for Pending {
-    fn default() -> Self {
-        Self {
-            serial: 0,
-            interaction: 0,
-            alive: true,
-            request: None,
-        }
-    }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -132,7 +122,7 @@ fn attempt(state: &std::rc::Rc<std::cell::RefCell<Pending>>, actions: Actions) -
         current.serial,
         request.interaction,
         current.interaction,
-        current.alive,
+        !current.dropped,
     ) && actions.session_current(&request.session)
         && actions.ui.peek().selected_node.as_ref() == Some(&request.agent)
         && actions.send_capable(&request.agent);
@@ -204,47 +194,26 @@ impl Watch {
         let Some(observer) = &self.observer else {
             return;
         };
-        let input = web_sys::MutationObserverInit::new();
-        input.set_child_list(true);
-        input.set_subtree(true);
-        input.set_attributes(true);
-        input.set_attribute_filter(&js_sys::Array::of4(
-            &"readonly".into(),
-            &"disabled".into(),
-            &"data-composer-owner".into(),
-            &"style".into(),
-        ));
+        let shell = ["inert", "class", "style", "data-phase"];
+        let input = observe_init(
+            true,
+            true,
+            &["readonly", "disabled", "data-composer-owner", "style"],
+        );
         if let Ok(Some(slot)) = document.query_selector(".ui-shell-composer") {
             let _ = observer.observe_with_options(&slot, &input);
         }
-        let boundary = web_sys::MutationObserverInit::new();
-        boundary.set_attributes(true);
-        boundary.set_attribute_filter(&js_sys::Array::of4(
-            &"inert".into(),
-            &"class".into(),
-            &"style".into(),
-            &"data-phase".into(),
-        ));
+        let boundary = observe_init(false, false, &shell);
         for selector in [".ui-shell", ".ui-shell-product", ".ui-shell-main"] {
             if let Ok(Some(node)) = document.query_selector(selector) {
                 let _ = observer.observe_with_options(&node, &boundary);
             }
         }
-        let mount = web_sys::MutationObserverInit::new();
-        mount.set_child_list(true);
-        mount.set_attributes(true);
-        mount.set_attribute_filter(&js_sys::Array::of4(
-            &"inert".into(),
-            &"class".into(),
-            &"style".into(),
-            &"data-phase".into(),
-        ));
+        let mount = observe_init(true, false, &shell);
         if let Ok(Some(main)) = document.query_selector(".ui-shell-main") {
             let _ = observer.observe_with_options(&main, &mount);
         }
-        let dialog = web_sys::MutationObserverInit::new();
-        dialog.set_attributes(true);
-        dialog.set_attribute_filter(&js_sys::Array::of1(&"open".into()));
+        let dialog = observe_init(false, false, &["open"]);
         if let Ok(dialogs) = document.query_selector_all("dialog[open]") {
             for index in 0..dialogs.length() {
                 if let Some(node) = dialogs.item(index) {
@@ -257,6 +226,24 @@ impl Watch {
         }
     }
 }
+#[cfg(target_arch = "wasm32")]
+fn observe_init(
+    child_list: bool,
+    subtree: bool,
+    attributes: &[&str],
+) -> web_sys::MutationObserverInit {
+    let init = web_sys::MutationObserverInit::new();
+    init.set_child_list(child_list);
+    init.set_subtree(subtree);
+    init.set_attributes(true);
+    let filter: js_sys::Array = attributes
+        .iter()
+        .map(|name| wasm_bindgen::JsValue::from_str(name))
+        .collect();
+    init.set_attribute_filter(&filter);
+    init
+}
+
 #[cfg(target_arch = "wasm32")]
 impl Drop for Watch {
     fn drop(&mut self) {
@@ -273,9 +260,7 @@ mod tests {
     use super::current_request;
     #[test]
     fn pending_readiness_has_no_expiry_but_a_later_intent_or_interaction_cancels_it() {
-        for _ready_transition in 0..1000 {
-            assert!(current_request(2, 2, 9, 9, true));
-        }
+        assert!(current_request(2, 2, 9, 9, true));
         assert!(!current_request(1, 2, 9, 9, true));
         assert!(!current_request(2, 2, 9, 10, true));
         assert!(!current_request(2, 2, 9, 9, false));

@@ -4,7 +4,7 @@ use crate::helpers::color::workstream_color;
 use crate::helpers::geometry::convex_hull;
 use crate::models::{GraphState, NodePositions};
 
-/// Render convex hull backgrounds for workstream clusters.
+/// Convex-hull backgrounds for workstream clusters.
 #[component]
 pub fn WorkstreamHulls() -> Element {
     let graph = use_context::<Signal<GraphState>>();
@@ -14,12 +14,9 @@ pub fn WorkstreamHulls() -> Element {
 
     let mut ws_groups: std::collections::HashMap<String, Vec<(f64, f64)>> =
         std::collections::HashMap::new();
-
     for node in graph_read.nodes.values() {
-        if let Some(ref ws) = node.workstream {
-            if let Some((x, y)) = positions_read.xy(&node.id) {
-                ws_groups.entry(ws.clone()).or_default().push((x, y));
-            }
+        if let (Some(ws), Some(xy)) = (&node.workstream, positions_read.xy(&node.id)) {
+            ws_groups.entry(ws.clone()).or_default().push(xy);
         }
     }
 
@@ -69,18 +66,20 @@ fn render_hull(ws_id: &str, points: &[(f64, f64)]) -> Element {
     let cx: f64 = hull.iter().map(|p| p.0).sum::<f64>() / hull.len() as f64;
     let cy: f64 = hull.iter().map(|p| p.1).sum::<f64>() / hull.len() as f64;
 
-    // Push hull points outward from the centroid by `padding`.
-    let expanded: Vec<(f64, f64)> = hull
-        .iter()
-        .map(|&(px, py)| {
-            let dx = px - cx;
-            let dy = py - cy;
-            let dist = (dx * dx + dy * dy).sqrt().max(1.0);
-            (px + dx / dist * padding, py + dy / dist * padding)
-        })
-        .collect();
-
-    let path = build_smooth_path(&expanded);
+    // Polygon pushed `padding` outward from the centroid.
+    let mut path = String::new();
+    for (i, &(px, py)) in hull.iter().enumerate() {
+        let dx = px - cx;
+        let dy = py - cy;
+        let dist = (dx * dx + dy * dy).sqrt().max(1.0);
+        let cmd = if i == 0 { "M" } else { " L" };
+        path.push_str(&format!(
+            "{cmd} {},{}",
+            px + dx / dist * padding,
+            py + dy / dist * padding
+        ));
+    }
+    path.push_str(" Z");
 
     rsx! {
         path {
@@ -92,17 +91,4 @@ fn render_hull(ws_id: &str, points: &[(f64, f64)]) -> Element {
             stroke_opacity: "0.15",
         }
     }
-}
-
-fn build_smooth_path(points: &[(f64, f64)]) -> String {
-    if points.is_empty() {
-        return String::new();
-    }
-
-    let mut path = format!("M {},{}", points[0].0, points[0].1);
-    for p in &points[1..] {
-        path.push_str(&format!(" L {},{}", p.0, p.1));
-    }
-    path.push_str(" Z");
-    path
 }

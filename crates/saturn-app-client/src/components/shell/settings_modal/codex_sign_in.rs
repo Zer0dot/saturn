@@ -4,6 +4,7 @@
 
 use dioxus::prelude::*;
 
+use super::save_flow::spawn_busy;
 use crate::helpers::errors::report_api_error;
 use crate::models::{CodexStatus, ToastKind, ToastState};
 use crate::net::api;
@@ -107,15 +108,11 @@ pub fn complete_sign_in(
 }
 
 pub fn refresh_models(
-    mut running: Signal<bool>,
+    running: Signal<bool>,
     mut reload: Signal<u32>,
     mut toasts: Signal<ToastState>,
 ) {
-    if running() {
-        return;
-    }
-    running.set(true);
-    wasm_bindgen_futures::spawn_local(async move {
+    spawn_busy(running, async move {
         match api::refresh_codex_models().await {
             Ok(result) => {
                 toasts.write().push(
@@ -130,7 +127,6 @@ pub fn refresh_models(
             }
             Err(error) => report_api_error(&mut toasts, "Refresh Codex models", &error),
         }
-        let _ = running.try_write().map(|mut value| *value = false);
     });
 }
 
@@ -153,18 +149,15 @@ pub fn disconnect(mut reload: Signal<u32>, mut toasts: Signal<ToastState>) {
     });
 }
 
-/// Popups are blocked unless the click is still the current user gesture, so
-/// this must run before any `.await`. Falls back to a copyable toast.
-fn open_consent_tab(url: &str, toasts: &mut Signal<ToastState>) -> bool {
+/// Falls back to a copyable toast when the browser blocks the popup.
+fn open_consent_tab(url: &str, toasts: &mut Signal<ToastState>) {
     let opened = web_sys::window().and_then(|w| w.open_with_url_and_target(url, "_blank").ok());
     if opened.flatten().is_none() {
         toasts.write().push(
             ToastKind::Error,
             format!("Popup blocked — open this to finish signing in: {url}"),
         );
-        return false;
     }
-    true
 }
 
 async fn poll_until_connected(
@@ -190,7 +183,7 @@ async fn poll_until_connected(
                 continue;
             }
             match poll_verdict(&s) {
-                Verdict::Connected => {
+                Some(PollOutcome::Connected) => {
                     if status.try_write().map(|mut w| *w = Some(s)).is_err() {
                         return PollOutcome::Abandoned;
                     }
@@ -198,11 +191,11 @@ async fn poll_until_connected(
                     let _ = reload.try_write().map(|mut r| *r += 1);
                     return PollOutcome::Connected;
                 }
-                Verdict::Ended => {
+                Some(outcome) => {
                     let _ = waiting.try_write().map(|mut w| *w = false);
-                    return PollOutcome::Ended;
+                    return outcome;
                 }
-                Verdict::Keep => {}
+                None => {}
             }
         }
     }
@@ -210,36 +203,30 @@ async fn poll_until_connected(
     PollOutcome::TimedOut
 }
 
-/// Whether the credential the user is waiting on has landed. A re-login
-/// starts out already connected, so the expired flag clearing — not
-/// `connected` — is what says the new one arrived.
-fn login_landed(s: &CodexStatus) -> bool {
+/// A usable credential. A re-login starts out already connected, so the
+/// expired flag clearing — not `connected` — says the new one arrived.
+pub fn healthy(s: &CodexStatus) -> bool {
     s.connected && !s.needs_relogin
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum Verdict {
-    Connected,
-    /// The runtime no longer holds the login and nothing landed: it was
-    /// declined, went stale, or the exchange failed. Polling on is pointless.
-    Ended,
-    Keep,
-}
-
-fn poll_verdict(s: &CodexStatus) -> Verdict {
-    if login_landed(s) {
-        Verdict::Connected
+/// `None` while the runtime still holds the pending login.
+fn poll_verdict(s: &CodexStatus) -> Option<PollOutcome> {
+    if healthy(s) {
+        Some(PollOutcome::Connected)
     } else if !s.pending_login {
-        Verdict::Ended
+        Some(PollOutcome::Ended)
     } else {
-        Verdict::Keep
+        None
     }
 }
 
 /// Why the poll stopped; `TimedOut` and `Ended` owe the user an explanation.
+#[derive(Debug, PartialEq, Eq)]
 enum PollOutcome {
     Connected,
     TimedOut,
+    /// The runtime dropped the login with nothing landed: declined, stale,
+    /// or a failed exchange.
     Ended,
     Abandoned,
 }
@@ -268,12 +255,18 @@ mod tests {
     /// burning the full timeout.
     #[test]
     fn poll_stops_when_the_runtime_drops_the_login() {
-        assert_eq!(poll_verdict(&pending(false, false)), Verdict::Keep);
-        assert_eq!(poll_verdict(&status(false, false)), Verdict::Ended);
-        assert_eq!(poll_verdict(&status(true, false)), Verdict::Connected);
+        assert_eq!(poll_verdict(&pending(false, false)), None);
+        assert_eq!(
+            poll_verdict(&status(false, false)),
+            Some(PollOutcome::Ended)
+        );
+        assert_eq!(
+            poll_verdict(&status(true, false)),
+            Some(PollOutcome::Connected)
+        );
         // Re-login: still connected on the old credential while it waits.
-        assert_eq!(poll_verdict(&pending(true, true)), Verdict::Keep);
-        assert_eq!(poll_verdict(&status(true, true)), Verdict::Ended);
+        assert_eq!(poll_verdict(&pending(true, true)), None);
+        assert_eq!(poll_verdict(&status(true, true)), Some(PollOutcome::Ended));
     }
 
     #[test]
@@ -288,10 +281,11 @@ mod tests {
         );
     }
 
+    // Also gates the catalog: an expired credential reopens sign-in.
     #[test]
     fn a_re_login_is_not_done_until_the_expired_flag_clears() {
-        assert!(login_landed(&status(true, false)));
-        assert!(!login_landed(&status(true, true)));
-        assert!(!login_landed(&status(false, false)));
+        assert!(healthy(&status(true, false)));
+        assert!(!healthy(&status(true, true)));
+        assert!(!healthy(&status(false, false)));
     }
 }

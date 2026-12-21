@@ -1,5 +1,6 @@
 use dioxus::prelude::*;
 
+use super::save_flow::confirm;
 use super::SettingsSection;
 use wasm_bindgen::JsCast;
 
@@ -24,16 +25,10 @@ pub fn BackupSection() -> Element {
             return;
         };
 
-        let confirmed = web_sys::window()
-            .and_then(|w| {
-                w.confirm_with_message(
-                    "Import this canvas? This REPLACES all current agents, messages, \
-                     integrations, and history, then restarts Saturn. This cannot be undone.",
-                )
-                .ok()
-            })
-            .unwrap_or(false);
-        if !confirmed {
+        if !confirm(
+            "Import this canvas? This REPLACES all current agents, messages, \
+             integrations, and history, then restarts Saturn. This cannot be undone.",
+        ) {
             clear_input();
             return;
         }

@@ -397,16 +397,15 @@ impl Context {
     fn accepts(&self, expected: &SectionSession) -> bool {
         self.state.peek().session.as_ref() == Some(expected) && self.input.peek().accepts(expected)
     }
-    fn load(self) {
+    fn load(mut self) {
         if !self.live() || self.state.peek().loading || self.state.peek().pending {
             return;
         }
         let Some(expected) = self.state.peek().session.clone() else {
             return;
         };
-        let mut state = self.state;
         let generation = {
-            let mut state = state.write();
+            let mut state = self.state.write();
             state.loading = true;
             state.generation += 1;
             state.generation
@@ -417,8 +416,7 @@ impl Context {
             if !self.accepts(&expected) || self.state.peek().generation != generation {
                 return;
             }
-            let mut state = self.state;
-            let mut state = state.write();
+            let mut state = self.state.write();
             state.loading = false;
             match (settings, keys) {
                 (Ok(settings), Ok(keys)) => {
@@ -433,16 +431,15 @@ impl Context {
             }
         });
     }
-    fn load_decisions(self) {
+    fn load_decisions(mut self) {
         if !self.live() {
             return;
         }
         let Some(expected) = self.state.peek().session.clone() else {
             return;
         };
-        let mut state = self.state;
         let generation = {
-            let mut state = state.write();
+            let mut state = self.state.write();
             state.decisions_generation += 1;
             state.decisions_generation
         };
@@ -451,19 +448,17 @@ impl Context {
             if !self.accepts(&expected) || self.state.peek().decisions_generation != generation {
                 return;
             }
-            let mut state = self.state;
-            state.write().decisions = Some(result.map_err(|_| ()));
+            self.state.write().decisions = Some(result.map_err(|_| ()));
         });
     }
-    fn save(self) {
+    fn save(mut self) {
         if !self.live() {
             return;
         }
         let Some(expected) = self.state.peek().session.clone() else {
             return;
         };
-        let mut state = self.state;
-        let Some((ticket, update)) = state.write().begin_save() else {
+        let Some((ticket, update)) = self.state.write().begin_save() else {
             return;
         };
         spawn(async move {
@@ -473,12 +468,11 @@ impl Context {
             if !self.accepts(&expected) {
                 return;
             }
-            let mut state = self.state;
-            state.write().finish_save(ticket, result);
+            self.state.write().finish_save(ticket, result);
             self.load_decisions();
         });
     }
-    fn intent(self, intent: ToolApprovalIntent) {
+    fn intent(mut self, intent: ToolApprovalIntent) {
         if !self.live() {
             return;
         }
@@ -491,13 +485,11 @@ impl Context {
             RefreshDecisions => self.load_decisions(),
             Save => self.save(),
             Discard => {
-                let mut state = self.state;
-                state.write().discard();
+                self.state.write().discard();
             }
             OpenProviders => {}
             edit => {
-                let mut state = self.state;
-                state.write().edit(edit);
+                self.state.write().edit(edit);
             }
         }
     }
@@ -516,7 +508,7 @@ pub(super) fn use_tool_approval(input: SectionsInput) -> ToolApprovalOutput {
     if *latest.peek() != input {
         latest.set(input.clone());
     }
-    let state = use_signal(State::default);
+    let mut state = use_signal(State::default);
     let context = Context {
         state,
         input: latest,
@@ -528,7 +520,6 @@ pub(super) fn use_tool_approval(input: SectionsInput) -> ToolApprovalOutput {
         (&input.session, &input.active),
         move |(session, active)| {
             if state.peek().session != session {
-                let mut state = state;
                 state.write().reset_session(session);
             }
             if active == Some(Category::ToolApproval) {
@@ -576,11 +567,7 @@ pub(super) fn use_tool_approval(input: SectionsInput) -> ToolApprovalOutput {
                 return false;
             }
             match command {
-                SectionGuardCommand::Discard(id) if id == TARGET => {
-                    let mut state = state;
-                    let discarded = state.write().discard();
-                    discarded
-                }
+                SectionGuardCommand::Discard(id) if id == TARGET => state.write().discard(),
                 _ => false,
             }
         }),
@@ -624,6 +611,10 @@ mod tests {
         tiers
     }
 
+    fn projected(state: &State) -> ToolApprovalData {
+        project(state, &models(), &tiers(), 0)
+    }
+
     #[test]
     fn judge_instructions_refresh_preserves_concurrent_server_value_on_unrelated_save() {
         let mut state = loaded(r#"{"mode":"auto","judge_instructions":"original"}"#);
@@ -632,7 +623,7 @@ mod tests {
             stored(r#"{"mode":"auto","judge_instructions":"changed elsewhere"}"#),
             false,
         );
-        let view = project(&state, &models(), &tiers(), 0);
+        let view = projected(&state);
         assert_eq!(
             view.judge_instructions.as_deref(),
             Some("changed elsewhere")
@@ -655,9 +646,7 @@ mod tests {
         );
         state.finish_save(ticket, Err("read failed".into()));
         assert_eq!(
-            project(&state, &models(), &tiers(), 0)
-                .judge_instructions
-                .as_deref(),
+            projected(&state).judge_instructions.as_deref(),
             Some(" \t\r\n")
         );
         let (ticket, _) = state.begin_save().unwrap();
@@ -665,12 +654,7 @@ mod tests {
             ticket,
             Ok(stored(r#"{"mode":"auto","judge_instructions":""}"#)),
         );
-        assert_eq!(
-            project(&state, &models(), &tiers(), 0)
-                .judge_instructions
-                .as_deref(),
-            Some("")
-        );
+        assert_eq!(projected(&state).judge_instructions.as_deref(), Some(""));
         assert!(state.targets().is_empty());
     }
 
@@ -680,7 +664,7 @@ mod tests {
             r#"{"mode":"auto","judge_instructions":null,"judge_instructions_error":"unreadable"}"#,
         );
         assert!(!state.edit(ToolApprovalIntent::JudgeInstructions("replacement".into())));
-        let view = project(&state, &models(), &tiers(), 0);
+        let view = projected(&state);
         assert!(view.judge_instructions_unreadable);
         assert!(view.judge_instructions.is_none());
         assert!(state.edit(ToolApprovalIntent::Mode("off".into())));
@@ -688,7 +672,7 @@ mod tests {
             stored(r#"{"mode":"auto","judge_instructions":"restored"}"#),
             false,
         );
-        let view = project(&state, &models(), &tiers(), 0);
+        let view = projected(&state);
         assert!(!view.judge_instructions_unreadable);
         assert_eq!(view.judge_instructions.as_deref(), Some("restored"));
         assert_eq!(
@@ -707,7 +691,7 @@ mod tests {
             "unsaved guidance".into()
         )));
         state.hydrate(stored(unreadable), false);
-        let view = project(&state, &models(), &tiers(), 0);
+        let view = projected(&state);
         assert_eq!(view.judge_instructions.as_deref(), Some("unsaved guidance"));
         assert!(view.judge_instructions_readonly);
         assert!(state.targets()[0].blocks_close());
@@ -723,7 +707,7 @@ mod tests {
         );
         state.finish_save(ticket, Ok(stored(&unreadable.replace("off", "auto"))));
         assert!(state.targets()[0].blocks_close());
-        let view = project(&state, &models(), &tiers(), 0);
+        let view = projected(&state);
         assert_eq!(view.judge_instructions.as_deref(), Some("unsaved guidance"));
         assert!(view.judge_instructions_readonly);
 
@@ -731,7 +715,7 @@ mod tests {
             stored(r#"{"mode":"off","judge_instructions":"original","rules":{"deny":["printf"]},"second_layer":{"enabled":true,"model":"llm2"},"jev_allow_below":0.2,"jev_block_at":0.6}"#),
             false,
         );
-        let view = project(&state, &models(), &tiers(), 0);
+        let view = projected(&state);
         assert_eq!(view.judge_instructions.as_deref(), Some("unsaved guidance"));
         assert!(!view.judge_instructions_readonly);
         let (ticket, update) = state.begin_save().unwrap();
@@ -882,7 +866,7 @@ mod tests {
             serde_json::to_value(&update).unwrap(),
             serde_json::json!({"mode":"off"})
         );
-        let data = project(&state, &models(), &tiers(), 0);
+        let data = projected(&state);
         assert!(data.rules.is_none());
         assert!(data.rules_note.unwrap().contains("bad rules"));
         assert!(data.layer_note.unwrap().contains("bad layer"));
@@ -913,7 +897,7 @@ mod tests {
         assert_eq!(rows[0].detail, "jev · p=0.83 · 5m ago");
         state.jev_key = true;
         state.edit(ToolApprovalIntent::LayerEnabled(false));
-        let data = project(&state, &models(), &tiers(), 0);
+        let data = projected(&state);
         assert!(data.summary.unwrap().contains("Jev alone"));
         assert!(data.status.dirty);
     }
@@ -940,7 +924,7 @@ mod tests {
         ));
         for open in [true, false, true] {
             saturn_app_client::ui::store_open(section::RULES, open);
-            let html = render(project(&state, &models(), &tiers(), 0));
+            let html = render(projected(&state));
             let at = html.find("id=\"settings-tool-approval-rules\"").unwrap();
             let tag =
                 &html[html[..at].rfind("<details").unwrap()..at + html[at..].find('>').unwrap()];
@@ -956,7 +940,7 @@ mod tests {
         let mut state = loaded(READABLE);
         state.jev_key = true;
         state.edit(ToolApprovalIntent::Cutoff(0.3));
-        let html = render(project(&state, &models(), &tiers(), 0));
+        let html = render(projected(&state));
         assert!(html.contains("id=\"jev-allow-below\""));
         assert!(!html.contains("jev-block-at"));
         assert!(html.contains("Allow below 0.3"));
@@ -974,7 +958,7 @@ mod tests {
         assert!(toggle(&html));
         assert!(!html.contains("id=\"jev-llm-toggle\""));
         state.edit(ToolApprovalIntent::LayerEnabled(false));
-        let html = render(project(&state, &models(), &tiers(), 0));
+        let html = render(projected(&state));
         assert!(!html.contains("jev-allow-below"));
         assert!(!html.contains("jev-allow-range"));
         assert!(html.contains("id=\"jev-block-at\""));
@@ -988,7 +972,7 @@ mod tests {
             decisions: Some(Err(())),
             ..Default::default()
         };
-        let data = project(&state, &models(), &tiers(), 0);
+        let data = projected(&state);
         assert!(!data.loaded);
         assert_eq!(data.error.as_deref(), Some("Could not load"));
         assert_eq!(data.decisions, DecisionsView::Failed);

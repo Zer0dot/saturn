@@ -23,23 +23,52 @@ mod pending;
 mod preview;
 mod render;
 
-fn history_request_current(
-    id: &str,
+/// The open view a request was issued for.
+struct Ticket {
+    id: String,
     generation: u64,
     epoch: HistoryEpoch,
-    current_agent: Signal<String>,
+}
+
+/// Signals that decide whether a late reply still belongs to the open view.
+#[derive(Clone, Copy)]
+struct ViewSignals {
+    agent: Signal<String>,
     navigation: Signal<u64>,
+    epoch: Signal<HistoryEpoch>,
     stream: Signal<HistoryStreamState>,
-) -> bool {
-    current_agent
-        .try_peek()
-        .is_ok_and(|current| current.as_str() == id)
-        && navigation
-            .try_peek()
-            .is_ok_and(|current| *current == generation)
-        && stream
-            .try_peek()
-            .is_ok_and(|current| current.epoch(id) == epoch)
+}
+
+impl ViewSignals {
+    fn ticket(self, id: String) -> Ticket {
+        Ticket {
+            id,
+            generation: *self.navigation.peek(),
+            epoch: *self.epoch.peek(),
+        }
+    }
+
+    /// False once the agent, navigation or epoch moved on, or the view dropped.
+    fn is_current(self, ticket: &Ticket) -> bool {
+        let id = ticket.id.as_str();
+        self.agent.try_peek().is_ok_and(|agent| *agent == id)
+            && self
+                .navigation
+                .try_peek()
+                .is_ok_and(|generation| *generation == ticket.generation)
+            && self
+                .stream
+                .try_peek()
+                .is_ok_and(|stream| stream.epoch(id) == ticket.epoch)
+    }
+}
+
+pub(super) fn element<T: JsCast>(id: &str) -> Option<T> {
+    web_sys::window()?
+        .document()?
+        .get_element_by_id(id)?
+        .dyn_into()
+        .ok()
 }
 
 #[derive(Clone, PartialEq, Default)]
@@ -53,35 +82,14 @@ struct AgentView {
 #[derive(Clone, PartialEq)]
 struct HistoryInputs {
     entries: Vec<HistoryEntry>,
-    names: std::collections::HashMap<String, String>,
-    sender: (String, String, Option<String>),
+    titles: items::Titles,
+    sender: SenderInfo,
 }
 
 impl HistoryInputs {
-    fn sender(&self) -> SenderInfo {
-        SenderInfo {
-            default_name: self.sender.0.clone(),
-            default_color: self.sender.1.clone(),
-            current_user_id: self.sender.2.clone(),
-        }
-    }
-
     fn project(&self) -> Vec<(String, items::DisplayItem)> {
         crate::render_health::desktop::history(self.entries.len());
-        let graph = GraphState {
-            nodes: self
-                .names
-                .iter()
-                .map(|(id, name)| {
-                    (
-                        id.clone(),
-                        crate::models::AgentNode::new(id.clone(), name.clone(), None, None, None),
-                    )
-                })
-                .collect(),
-            ..Default::default()
-        };
-        build_display_items(&self.entries, &graph, &self.sender())
+        build_display_items(&self.entries, &self.titles, &self.sender)
     }
 }
 
@@ -90,7 +98,7 @@ fn use_history_inputs(
     graph: Signal<GraphState>,
     user: Signal<CurrentUserState>,
 ) -> Memo<HistoryInputs> {
-    let names = use_memo(move || {
+    let titles = use_memo(move || {
         graph
             .read()
             .nodes
@@ -99,21 +107,17 @@ fn use_history_inputs(
             .collect()
     });
     let sender = use_memo(move || {
-        user.read()
-            .user
-            .as_ref()
-            .map(|user| {
-                (
-                    user.display_name.clone(),
-                    user_color(&user.id).to_owned(),
-                    Some(user.id.clone()),
-                )
-            })
-            .unwrap_or_else(|| ("User".into(), "#7a92b0".into(), None))
+        let user = user.read();
+        let user = user.user.as_ref();
+        SenderInfo {
+            default_name: user.map_or_else(|| "User".into(), |u| u.display_name.clone()),
+            default_color: user.map_or("#7a92b0", |u| user_color(&u.id)).to_owned(),
+            current_user_id: user.map(|u| u.id.clone()),
+        }
     });
     use_memo(move || HistoryInputs {
         entries: history.read().entries.clone(),
-        names: names(),
+        titles: titles(),
         sender: sender(),
     })
 }
@@ -163,6 +167,12 @@ pub fn HistoryView(agent_id: String) -> Element {
         revision: 0,
     });
     let mut navigation = use_signal(|| 0u64);
+    let view = ViewSignals {
+        agent: current_agent,
+        navigation,
+        epoch: view_epoch,
+        stream: history_stream,
+    };
     let streaming = use_context::<Signal<StreamingState>>();
     let connected = use_memo(move || history_stream.read().connected);
     let agent_stream = use_memo(move || {
@@ -377,23 +387,12 @@ pub fn HistoryView(agent_id: String) -> Element {
             return;
         };
         restore_anchor.set(None);
-        let id = current_agent.peek().clone();
-        let generation = *navigation.peek();
-        let epoch = *view_epoch.peek();
+        let ticket = view.ticket(current_agent.peek().clone());
         crate::helpers::dom::next_frame(move || {
-            if !history_request_current(
-                &id,
-                generation,
-                epoch,
-                current_agent,
-                navigation,
-                history_stream,
-            ) {
+            if !view.is_current(&ticket) {
                 return;
             }
-            let Some(el) = web_sys::window()
-                .and_then(|w| w.document())
-                .and_then(|d| d.get_element_by_id(&format!("history-scroll-{id}")))
+            let Some(el) = element::<web_sys::Element>(&format!("history-scroll-{}", ticket.id))
             else {
                 return;
             };
@@ -411,10 +410,13 @@ pub fn HistoryView(agent_id: String) -> Element {
     // Initial fetch (re-runs when current_agent changes)
     let history_scroll_fetch = history_scroll.clone();
     let _initial = use_resource(move || {
-        let id = current_agent.read().clone();
+        let ticket = Ticket {
+            id: current_agent.read().clone(),
+            epoch: view_epoch(),
+            generation: navigation(),
+        };
+        let id = ticket.id.clone();
         let saved_position = history_scroll_fetch.get(&id);
-        let epoch = view_epoch();
-        let generation = navigation();
         let online = connected();
         let sync = repair.enabled();
         let requests = history_requests.clone();
@@ -425,14 +427,7 @@ pub fn HistoryView(agent_id: String) -> Element {
                 || id.starts_with("local-")
                 || *initial_loaded.peek()
                 || !online
-                || !history_request_current(
-                    &id,
-                    generation,
-                    epoch,
-                    current_agent,
-                    navigation,
-                    history_stream,
-                )
+                || !view.is_current(&ticket)
             {
                 return;
             }
@@ -446,7 +441,7 @@ pub fn HistoryView(agent_id: String) -> Element {
                 requests
                     .load(api::HistoryRequest {
                         agent_id: id.clone(),
-                        epoch,
+                        epoch: ticket.epoch,
                         limit: batch_size,
                         offset: 0,
                         before_seq: None,
@@ -454,15 +449,7 @@ pub fn HistoryView(agent_id: String) -> Element {
                     .await
                     .map(|batch| HistorySnapshot::from_page(batch, batch_size))
             };
-            if !history_request_current(
-                &id,
-                generation,
-                epoch,
-                current_agent,
-                navigation,
-                history_stream,
-            ) || repair.enabled()
-            {
+            if !view.is_current(&ticket) || repair.enabled() {
                 return;
             }
             match result {
@@ -551,9 +538,8 @@ pub fn HistoryView(agent_id: String) -> Element {
         }
     });
 
-    // Scroll-to-entry request (e.g. from Files panel): if `ui.scroll_target`
-    // matches this agent and is in the loaded batch, scroll it into view via
-    // its `history-entry-{ts}` DOM id (set on each entry wrapper below).
+    // Scroll-to-entry request (e.g. from the Files panel) via the entry's
+    // `history-entry-{ts}` DOM id; cleared once handled or not loaded.
     let aid_scroll_target = agent_id.clone();
     use_effect(move || {
         let target = ui.read().scroll_target.clone();
@@ -563,30 +549,20 @@ pub fn HistoryView(agent_id: String) -> Element {
         if tgt_agent != aid_scroll_target || !initial_loaded() {
             return;
         }
-        let tgt_ts_i64 = tgt_ts as i64;
-        let has = history
+        let ts = tgt_ts as i64;
+        let loaded = history
             .read()
             .entries
             .iter()
-            .any(|e| (e.created_at as i64) == tgt_ts_i64);
-        if !has {
-            // Not in the loaded batch — clear the target and give up for now.
-            ui.write().scroll_target = None;
-            return;
-        }
-        let element_id = format!("history-entry-{tgt_ts_i64}");
-        crate::helpers::dom::next_frame(move || {
-            if let Some(win) = web_sys::window() {
-                if let Some(doc) = win.document() {
-                    if let Some(el) = doc.get_element_by_id(&element_id) {
-                        // Align to bottom: the file-attachment marker sits at
-                        // the bottom of its bubble; top-align would hide it.
-                        el.scroll_into_view_with_bool(false);
-                    }
+            .any(|e| e.created_at as i64 == ts);
+        if loaded {
+            crate::helpers::dom::next_frame(move || {
+                if let Some(el) = element::<web_sys::Element>(&format!("history-entry-{ts}")) {
+                    // Bottom-align: the attachment marker sits at the bubble's end.
+                    el.scroll_into_view_with_bool(false);
                 }
-            }
-        });
-        // Clear the target so we don't re-scroll on every re-render
+            });
+        }
         ui.write().scroll_target = None;
     });
 
@@ -646,23 +622,15 @@ pub fn HistoryView(agent_id: String) -> Element {
                 preview::Transition::Hold => {}
                 preview::Transition::Retire => clear_preview(),
                 preview::Transition::Schedule(serial) => {
-                    let id = aid_effect.clone();
-                    let generation = *navigation.peek();
-                    let epoch = *view_epoch.peek();
+                    let ticket = view.ticket(aid_effect.clone());
                     spawn(async move {
                         gloo_timers::future::TimeoutFuture::new(3000).await;
-                        if history_request_current(
-                            &id,
-                            generation,
-                            epoch,
-                            current_agent,
-                            navigation,
-                            history_stream,
-                        ) && streaming
-                            .peek()
-                            .streams
-                            .get(&id)
-                            .is_none_or(String::is_empty)
+                        if view.is_current(&ticket)
+                            && streaming
+                                .peek()
+                                .streams
+                                .get(&ticket.id)
+                                .is_none_or(String::is_empty)
                             && preview.write().expire(serial)
                         {
                             clear_preview();
@@ -726,128 +694,95 @@ pub fn HistoryView(agent_id: String) -> Element {
     let scroll_id_scroll = scroll_id.clone();
     let history_scroll_onscroll = history_scroll.clone();
     let onscroll = move |_evt: Event<ScrollData>| {
-        let window = web_sys::window().unwrap();
-        let document = window.document().unwrap();
-        if let Some(el) = document.get_element_by_id(&scroll_id_scroll) {
-            let scroll_top = el.scroll_top();
-            let client_height = el.client_height();
-            let scroll_height = el.scroll_height();
-            let at_bottom = is_near_bottom(scroll_top, client_height, scroll_height);
+        let Some(el) = element::<web_sys::Element>(&scroll_id_scroll) else {
+            return;
+        };
+        let scroll_top = el.scroll_top();
+        let at_bottom = is_near_bottom(scroll_top, el.client_height(), el.scroll_height());
+        // Skip no-op writes: each one re-runs HistoryView and its scroll effect.
+        if *is_at_bottom.peek() != at_bottom {
             is_at_bottom.set(at_bottom);
-            history_scroll_onscroll.save(
-                &aid2,
-                HistoryScrollPosition {
-                    top: scroll_top,
-                    at_bottom,
-                },
-            );
-            if scroll_top < 40
-                && initial_loaded()
-                && connected()
-                && !loading()
-                && !aid2.starts_with("local-")
-            {
-                let sync = repair.enabled();
-                if !can_page(sync, &history.peek()) {
-                    return;
-                }
-                if sync {
-                    repair.older();
-                    return;
-                }
-                let id = aid2.clone();
-                let sid = scroll_id_scroll.clone();
-                let requests = history_requests_page.clone();
-                let epoch = view_epoch();
-                let generation = navigation();
-                let before_seq = history.peek().before_seq();
-                crate::render_health::desktop::page();
-                let current_offset = history.peek().offset;
-                loading.set(true);
-                wasm_bindgen_futures::spawn_local(async move {
-                    let bs = batch_size;
-                    let old_height = {
-                        let window = web_sys::window().unwrap();
-                        let document = window.document().unwrap();
-                        document
-                            .get_element_by_id(&sid)
-                            .map(|el| el.scroll_height())
-                            .unwrap_or(0)
-                    };
-
-                    let result = requests
-                        .load(api::HistoryRequest {
-                            agent_id: id.clone(),
-                            epoch,
-                            limit: bs,
-                            offset: current_offset,
-                            before_seq,
-                        })
-                        .await;
-                    if !history_request_current(
-                        &id,
-                        generation,
-                        epoch,
-                        current_agent,
-                        navigation,
-                        history_stream,
-                    ) || repair.enabled()
+        }
+        history_scroll_onscroll.save(
+            &aid2,
+            HistoryScrollPosition {
+                top: scroll_top,
+                at_bottom,
+            },
+        );
+        if scroll_top >= 40
+            || !initial_loaded()
+            || !connected()
+            || loading()
+            || aid2.starts_with("local-")
+        {
+            return;
+        }
+        let sync = repair.enabled();
+        if !can_page(sync, &history.peek()) {
+            return;
+        }
+        if sync {
+            repair.older();
+            return;
+        }
+        let ticket = view.ticket(aid2.clone());
+        let sid = scroll_id_scroll.clone();
+        let requests = history_requests_page.clone();
+        let before_seq = history.peek().before_seq();
+        crate::render_health::desktop::page();
+        let current_offset = history.peek().offset;
+        loading.set(true);
+        wasm_bindgen_futures::spawn_local(async move {
+            let id = &ticket.id;
+            let old_height = element::<web_sys::Element>(&sid).map_or(0, |el| el.scroll_height());
+            let result = requests
+                .load(api::HistoryRequest {
+                    agent_id: id.clone(),
+                    epoch: ticket.epoch,
+                    limit: batch_size,
+                    offset: current_offset,
+                    before_seq,
+                })
+                .await;
+            if !view.is_current(&ticket) || repair.enabled() {
+                return;
+            }
+            match result {
+                Ok(batch) => {
                     {
+                        let mut fs = files_state.write();
+                        for entry in &batch {
+                            for fr in parse_file_refs(entry, id) {
+                                fs.insert_unique(fr);
+                            }
+                        }
+                    }
+                    {
+                        let mut snapshot = history.write();
+                        snapshot.prepend_older(batch, batch_size, current_offset);
+                        history_stream
+                            .write()
+                            .cache
+                            .admit(id, &snapshot, history_now_ms());
+                    }
+                    // Restore the reader's position once the prepend has laid out.
+                    gloo_timers::future::TimeoutFuture::new(30).await;
+                    if !view.is_current(&ticket) {
                         return;
                     }
-                    match result {
-                        Ok(batch) => {
-                            {
-                                let mut fs = files_state.write();
-                                for entry in &batch {
-                                    for fr in parse_file_refs(entry, &id) {
-                                        fs.insert_unique(fr);
-                                    }
-                                }
-                            }
-                            {
-                                let mut snapshot = history.write();
-                                snapshot.prepend_older(batch, bs, current_offset);
-                                history_stream.write().cache.admit(
-                                    &id,
-                                    &snapshot,
-                                    history_now_ms(),
-                                );
-                            }
-
-                            // Restore scroll position after prepend
-                            gloo_timers::future::TimeoutFuture::new(30).await;
-                            if !history_request_current(
-                                &id,
-                                generation,
-                                epoch,
-                                current_agent,
-                                navigation,
-                                history_stream,
-                            ) {
-                                return;
-                            }
-                            let window = web_sys::window().unwrap();
-                            let document = window.document().unwrap();
-                            if let Some(el) = document.get_element_by_id(&sid) {
-                                let new_height = el.scroll_height();
-                                el.set_scroll_top(new_height - old_height);
-                            }
-                        }
-                        Err(e) => {
-                            crate::helpers::errors::report_api_error(
-                                &mut toasts,
-                                "Load older history",
-                                e,
-                            );
-                        }
+                    if let Some(el) = element::<web_sys::Element>(&sid) {
+                        el.set_scroll_top(el.scroll_height() - old_height);
                     }
-                    if let Ok(mut l) = loading.try_write() {
-                        *l = false;
-                    }
-                });
+                }
+                Err(e) => {
+                    crate::helpers::errors::report_api_error(&mut toasts, "Load older history", e);
+                }
             }
-        }
+            if let Ok(mut l) = loading.try_write() {
+                *l = false;
+            }
+        });
     };
 
     let history_inputs = use_history_inputs(history, graph, current_user);
@@ -871,27 +806,8 @@ pub fn HistoryView(agent_id: String) -> Element {
     // unrelated re-renders.
     let (delivered_sends, queued_sends) =
         partition_pending(pending_sends.read().for_agent(&agent_id));
-    // `char_indices().nth(n)` gives a UTF-8-safe byte boundary at char `n`.
-    // `None` = no active stream.
-    let stream_text = {
-        let target_read = stream_target.read();
-        let n = stream_visible_len();
-        target_read.as_ref().map(|t| {
-            let cut = t.char_indices().nth(n).map(|(i, _)| i).unwrap_or(t.len());
-            t[..cut].to_string()
-        })
-    };
-    // Live reasoning (raw, no typewriter): auto-expanded "Thinking" block until
-    // the turn finalizes and the collapsed history disclosure takes over.
-    let stream_reasoning = stream_reasoning();
-    let has_stream_text = stream_text.as_ref().is_some_and(|t| !t.is_empty());
-    let has_stream_reasoning = stream_reasoning.as_ref().is_some_and(|r| !r.is_empty());
-
     let t = tick;
     let expanded_rows = expanded_set.read();
-
-    // Resolve current user info for sender attribution on human-sent messages.
-    let sender_info = history_inputs.read().sender();
 
     // Forks reject both /duplicate and /revert; reconnecting is mid-turn.
     let AgentView {
@@ -909,8 +825,7 @@ pub fn HistoryView(agent_id: String) -> Element {
         &[]
     };
 
-    // Resolve the same name+color the finalized self-sent entry will use.
-    let (optimistic_name, optimistic_color) = optimistic_sender(&sender_info);
+    let (optimistic_name, optimistic_color) = optimistic_sender(&history_inputs.read().sender);
 
     // Always-render + display:none toggle: conditional insert/remove during
     // the data-arrival cascade triggers HierarchyRequestError crashes.
@@ -1009,32 +924,12 @@ pub fn HistoryView(agent_id: String) -> Element {
                 }
             }
 
-            // Compacting outranks executing; amber matches the node ring.
-            if agent_compacting {
-                div {
-                    class: "flex justify-start",
-                    div {
-                        class: "px-3 py-2 text-xs text-gray-400 italic flex items-center gap-2",
-                        span { class: "text-amber animate-pulse", "●" }
-                        "Compacting conversation…"
-                    }
-                }
-            } else if agent_executing && !has_stream_text && !has_stream_reasoning {
-                div {
-                    class: "flex justify-start",
-                    div {
-                        class: "px-3 py-2 text-xs text-gray-400 italic flex items-center gap-2",
-                        span { class: "text-sky animate-pulse", "●" }
-                        "Processing…"
-                    }
-                }
-            }
-
-            if has_stream_text || has_stream_reasoning {
-                StreamingPreview {
-                    text: stream_text.clone().unwrap_or_default(),
-                    reasoning: stream_reasoning.clone(),
-                }
+            StreamTail {
+                compacting: agent_compacting,
+                executing: agent_executing,
+                target: stream_target,
+                visible_len: stream_visible_len,
+                reasoning: stream_reasoning,
             }
 
             // Queued sends render below the indicator + preview: they wait in
@@ -1067,30 +962,71 @@ pub fn HistoryView(agent_id: String) -> Element {
     }
 }
 
+/// Activity indicator and live stream preview. Owns the per-frame typewriter
+/// reads so a frame re-renders only this tail, not every history row.
+#[component]
+fn StreamTail(
+    compacting: bool,
+    executing: bool,
+    target: Signal<Option<String>>,
+    visible_len: Signal<usize>,
+    reasoning: Memo<Option<String>>,
+) -> Element {
+    // `char_indices().nth(n)` gives a UTF-8-safe byte boundary at char `n`.
+    let text = target.read().as_ref().map(|t| {
+        let cut = t
+            .char_indices()
+            .nth(visible_len())
+            .map_or(t.len(), |(i, _)| i);
+        t[..cut].to_string()
+    });
+    // Live reasoning shows raw (no typewriter) until the turn finalizes.
+    let reasoning = reasoning();
+    let has_text = text.as_ref().is_some_and(|t| !t.is_empty());
+    let has_reasoning = reasoning.as_ref().is_some_and(|r| !r.is_empty());
+    rsx! {
+        // Compacting outranks executing; amber matches the node ring.
+        if compacting {
+            div {
+                class: "flex justify-start",
+                div {
+                    class: "px-3 py-2 text-xs text-gray-400 italic flex items-center gap-2",
+                    span { class: "text-amber animate-pulse", "●" }
+                    "Compacting conversation…"
+                }
+            }
+        } else if executing && !has_text && !has_reasoning {
+            div {
+                class: "flex justify-start",
+                div {
+                    class: "px-3 py-2 text-xs text-gray-400 italic flex items-center gap-2",
+                    span { class: "text-sky animate-pulse", "●" }
+                    "Processing…"
+                }
+            }
+        }
+        if has_text || has_reasoning {
+            StreamingPreview { text: text.unwrap_or_default(), reasoning }
+        }
+    }
+}
+
 fn scroll_to_bottom(id: &str) {
-    let window = web_sys::window().unwrap();
-    let document = window.document().unwrap();
-    if let Some(el) = document.get_element_by_id(id) {
-        let html_el: web_sys::HtmlElement = el.unchecked_into();
-        html_el.set_scroll_top(html_el.scroll_height());
+    if let Some(el) = element::<web_sys::Element>(id) {
+        el.set_scroll_top(el.scroll_height());
     }
 }
 
 fn restore_scroll_position(id: &str, position: HistoryScrollPosition) {
     if position.at_bottom {
         scroll_to_bottom(id);
-        return;
-    }
-    if let Some(el) = web_sys::window()
-        .and_then(|window| window.document())
-        .and_then(|document| document.get_element_by_id(id))
-    {
+    } else if let Some(el) = element::<web_sys::Element>(id) {
         el.set_scroll_top(position.top);
     }
 }
 
 fn current_scroll_position(id: &str) -> Option<HistoryScrollPosition> {
-    let el = web_sys::window()?.document()?.get_element_by_id(id)?;
+    let el = element::<web_sys::Element>(id)?;
     let top = el.scroll_top();
     Some(HistoryScrollPosition {
         top,
@@ -1113,8 +1049,8 @@ fn is_near_bottom(scroll_top: i32, client_height: i32, scroll_height: i32) -> bo
 }
 
 #[cfg(test)]
-mod scroll_tests {
-    use super::{can_page, is_near_bottom};
+mod tests {
+    use super::*;
 
     #[test]
     fn raw_cursor_allows_paging_through_empty_projections_but_not_an_unverified_tail() {
@@ -1146,11 +1082,6 @@ mod scroll_tests {
         assert!(is_near_bottom(470, 500, 1_000));
         assert!(is_near_bottom(500, 500, 1_000));
     }
-}
-
-#[cfg(test)]
-mod request_freshness_tests {
-    use super::*;
 
     #[test]
     fn reconnect_keeps_only_synced_history_without_a_rewrite() {
@@ -1171,41 +1102,102 @@ mod request_freshness_tests {
     #[test]
     fn replies_cannot_cross_navigation_rewrite_session_or_dropped_view() {
         let dom = VirtualDom::new(|| rsx! {});
-        let (mut agent, mut navigation, mut stream) = dom.in_runtime(|| {
-            (
-                Signal::new_in_scope("a".to_string(), ScopeId::ROOT),
-                Signal::new_in_scope(1u64, ScopeId::ROOT),
-                Signal::new_in_scope(HistoryStreamState::default(), ScopeId::ROOT),
-            )
+        let mut view = dom.in_runtime(|| ViewSignals {
+            agent: Signal::new_in_scope("a".to_string(), ScopeId::ROOT),
+            navigation: Signal::new_in_scope(1u64, ScopeId::ROOT),
+            epoch: Signal::new_in_scope(
+                HistoryEpoch {
+                    session: 0,
+                    revision: 0,
+                },
+                ScopeId::ROOT,
+            ),
+            stream: Signal::new_in_scope(HistoryStreamState::default(), ScopeId::ROOT),
         });
-        let epoch = dom.in_runtime(|| stream.peek().epoch("a"));
+        let current = |view: ViewSignals, generation, epoch| {
+            view.is_current(&Ticket {
+                id: "a".into(),
+                generation,
+                epoch,
+            })
+        };
+        let epoch = dom.in_runtime(|| view.stream.peek().epoch("a"));
         dom.in_runtime(|| {
-            assert!(history_request_current(
-                "a", 1, epoch, agent, navigation, stream
-            ));
-            agent.set("b".into());
-            assert!(!history_request_current(
-                "a", 1, epoch, agent, navigation, stream
-            ));
-            agent.set("a".into());
-            navigation += 1;
-            assert!(!history_request_current(
-                "a", 1, epoch, agent, navigation, stream
-            ));
-            stream.write().invalidate("a");
-            assert!(!history_request_current(
-                "a", 2, epoch, agent, navigation, stream
-            ));
-            let epoch = stream.peek().epoch("a");
-            stream.write().set_connected(true);
-            assert!(!history_request_current(
-                "a", 2, epoch, agent, navigation, stream
-            ));
+            view.epoch.set(HistoryEpoch {
+                session: 9,
+                revision: 9,
+            });
+            assert!(!view.is_current(&view.ticket("a".into())));
+            view.epoch.set(epoch);
+            let issued = view.ticket("a".into());
+            assert!(view.is_current(&issued));
+            assert!(current(view, 1, epoch));
+            view.agent.set("b".into());
+            assert!(!current(view, 1, epoch));
+            view.agent.set("a".into());
+            view.navigation += 1;
+            assert!(!view.is_current(&issued));
+            assert!(!current(view, 1, epoch));
+            view.stream.write().invalidate("a");
+            assert!(!current(view, 2, epoch));
+            let epoch = view.stream.peek().epoch("a");
+            view.stream.write().set_connected(true);
+            assert!(!current(view, 2, epoch));
         });
         drop(dom);
-        assert!(!history_request_current(
-            "a", 2, epoch, agent, navigation, stream
-        ));
+        assert!(!current(view, 2, epoch));
+    }
+
+    #[test]
+    fn stream_tail_ranks_compacting_over_processing_over_preview() {
+        #[component]
+        fn Tail(
+            compacting: bool,
+            executing: bool,
+            text: Option<String>,
+            reasoning: Option<String>,
+        ) -> Element {
+            let target = use_signal(|| text.clone());
+            let visible_len = use_signal(|| 3);
+            let reasoning = use_memo(move || reasoning.clone());
+            rsx! {
+                StreamTail { compacting, executing, target, visible_len, reasoning }
+            }
+        }
+        let text = || Some("hello".to_string());
+        let think = || Some("think".to_string());
+        // (compacting, executing, text, reasoning) -> (compacting, processing, preview)
+        let cases = [
+            (true, true, text(), None, (true, false, true)),
+            (true, true, None, None, (true, false, false)),
+            (false, true, None, None, (false, true, false)),
+            (false, true, Some(String::new()), None, (false, true, false)),
+            (false, true, None, think(), (false, false, true)),
+            (false, false, text(), None, (false, false, true)),
+            (false, false, None, None, (false, false, false)),
+        ];
+        for (compacting, executing, text, reasoning, expected) in cases {
+            let mut dom = VirtualDom::new_with_props(
+                Tail,
+                TailProps {
+                    compacting,
+                    executing,
+                    text: text.clone(),
+                    reasoning,
+                },
+            );
+            dom.rebuild_in_place();
+            let html = dioxus_ssr::render(&dom);
+            let shown = (
+                html.contains("Compacting conversation…"),
+                html.contains("Processing…"),
+                html.contains("text-good animate-pulse"),
+            );
+            assert_eq!(shown, expected, "{html}");
+            if text.is_some_and(|t| !t.is_empty()) {
+                assert!(html.contains("hel") && !html.contains("hello"), "{html}");
+            }
+        }
     }
 }
 
@@ -1228,20 +1220,9 @@ mod projection_tests {
 
     fn root() -> Element {
         let entries = use_signal(|| {
-            HistorySnapshot::from_page(
-                vec![HistoryEntry {
-                    integration_ids: Vec::new(),
-                    origin: None,
-                    msg_type: None,
-                    message_id: None,
-                    seq: Some(1),
-                    role: "Assistant".into(),
-                    content: serde_json::json!("hello"),
-                    created_at: 1.0,
-                    from: None,
-                }],
-                50,
-            )
+            let row =
+                serde_json::json!({"seq":1,"role":"Assistant","created_at":1.0,"content":"hello"});
+            HistorySnapshot::from_page(vec![serde_json::from_value(row).unwrap()], 50)
         });
         let graph = use_signal(|| GraphState {
             nodes: [(

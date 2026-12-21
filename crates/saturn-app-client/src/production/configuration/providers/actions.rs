@@ -48,9 +48,17 @@ pub(super) fn removal_confirmation(state: &State, row: &str) -> Option<String> {
 
 /// What a failed input-override save tells the user.
 pub(super) fn input_override_error(error: &str) -> String {
+    server_or(
+        error,
+        "Input override not saved: ",
+        "Input override failed or its outcome is uncertain; reload before retrying.",
+    )
+}
+
+fn server_or(error: &str, prefix: &str, fallback: &str) -> String {
     match server_message(error) {
-        Some(message) => format!("Input override not saved: {message}"),
-        None => "Input override failed or its outcome is uncertain; reload before retrying.".into(),
+        Some(message) => format!("{prefix}{message}"),
+        None => fallback.into(),
     }
 }
 
@@ -75,35 +83,14 @@ fn server_message(error: &str) -> Option<String> {
 }
 /// Adopts the canonical snapshot fetched after a successful action.
 fn settle(state: &mut State, target: &str, ticket: u64, outcome: Outcome, fresh: Snapshot) {
-    state.snapshot = Some(fresh);
-    {
-        state.keys.remove(target);
-        if target == "custom:new" {
-            state.custom = Default::default();
-            state.created_provider = None;
-            state.selected.clear();
-        }
-        if let Some(row) = target.strip_prefix("models:") {
-            state.checklists.remove(row);
-        }
-        if let (Some(row), Some(changed)) = (target.strip_prefix("discover:"), outcome.discovered) {
-            let note = state
-                .snapshot
-                .as_ref()
-                .and_then(|s| s.checklist(row))
-                .map(|source| checklist::rerun_note(&source.items, changed));
-            state.checklist_ui.entry(row.into()).or_default().note = note;
-        }
-        if let Some(key) = target.strip_prefix("context:") {
-            state.contexts.remove(key);
-        }
-        if target == "codex:login" {
-            state.redirect.clear();
-        }
-        if target == "tier:ladder" {
-            state.ladder = None;
-        }
+    state.clear_draft(target);
+    if let (Some(row), Some(changed)) = (target.strip_prefix("discover:"), outcome.discovered) {
+        let note = fresh
+            .checklist(row)
+            .map(|source| checklist::rerun_note(&source.items, changed));
+        state.checklist_ui.entry(row.into()).or_default().note = note;
     }
+    state.snapshot = Some(fresh);
     if let Some(url) = outcome.authorization {
         state.authorize_url = Some(url);
     }
@@ -173,8 +160,7 @@ impl Context {
                     if !self.current(&expected, &target, ticket) {
                         return;
                     }
-                    let mut state = self.state;
-                    let mut state = state.write();
+                    let mut state = self.state.write();
                     match fresh {
                         Ok(fresh) => {
                             settle(&mut state, &target, ticket, outcome, fresh);
@@ -206,49 +192,6 @@ impl Context {
         if !self.current(expected, target, ticket) {
             return Err("Session or target changed.".into());
         }
-        let draft = {
-            let state = self.state.peek();
-            State {
-                keys: state
-                    .keys
-                    .get(target)
-                    .map(|key| [(target.to_string(), key.clone())].into_iter().collect())
-                    .unwrap_or_default(),
-                custom: if matches!(&action, ProviderIntent::CreateCustom) {
-                    state.custom.clone()
-                } else {
-                    Default::default()
-                },
-                selected: if matches!(&action, ProviderIntent::CreateCustom) {
-                    state.selected.clone()
-                } else {
-                    Default::default()
-                },
-                redirect: if matches!(&action, ProviderIntent::CodexComplete) {
-                    state.redirect.clone()
-                } else {
-                    String::new()
-                },
-                checklists: match &action {
-                    ProviderIntent::SaveModels(row) => state
-                        .checklists
-                        .get(row)
-                        .map(|draft| [(row.clone(), draft.clone())].into_iter().collect())
-                        .unwrap_or_default(),
-                    _ => Default::default(),
-                },
-                snapshot: state.snapshot.clone(),
-                contexts: match &action {
-                    ProviderIntent::SaveContext(key) => state
-                        .contexts
-                        .get(key)
-                        .map(|draft| [(key.clone(), draft.clone())].into_iter().collect())
-                        .unwrap_or_default(),
-                    _ => Default::default(),
-                },
-                ..Default::default()
-            }
-        };
         use ProviderIntent::*;
         let mut outcome = Outcome {
             note: "Saved and refreshed from Saturn.".into(),
@@ -256,13 +199,9 @@ impl Context {
         };
         let result = match action {
             SaveKey(id) => {
-                let key = draft
-                    .keys
-                    .get(target)
-                    .filter(|key| !key.trim().is_empty())
-                    .ok_or("Enter a new key.")?;
+                let key = self.staged_key(target).ok_or("Enter a new key.")?;
                 outcome.note = "Key saved; connectivity not tested.".into();
-                api::set_provider_key(&id, key).await
+                api::set_provider_key(&id, &key).await
             }
             RemoveKey(id) => {
                 outcome.note = "Stored key removed; effective configuration refreshed.".into();
@@ -287,7 +226,10 @@ impl Context {
                 Ok(())
             }
             CreateCustom => {
-                let custom = &draft.custom;
+                let (custom, selected) = {
+                    let state = self.state.peek();
+                    (state.custom.clone(), state.selected.clone())
+                };
                 if custom.name.trim().is_empty() || custom.url.trim().is_empty() {
                     return Err("Display name and base URL are required.".into());
                 }
@@ -308,7 +250,7 @@ impl Context {
                 }
                 self.state.write().created_provider = Some(id.clone());
                 let mut failed = Vec::new();
-                for model in &draft.selected {
+                for model in &selected {
                     if !self.current(expected, target, ticket) {
                         return Err("Session changed after provider creation; reload to inspect the result.".into());
                     }
@@ -330,17 +272,13 @@ impl Context {
                     .iter()
                     .find(|provider| provider.id == id && provider.managed_by.is_none())
                     .ok_or("Provider no longer exists or is managed by sign-in.")?;
-                let key = draft
-                    .keys
-                    .get(target)
-                    .filter(|key| !key.trim().is_empty())
-                    .ok_or("Enter a replacement key.")?;
+                let key = self.staged_key(target).ok_or("Enter a replacement key.")?;
                 api::update_custom_provider_key(
                     &id,
                     &provider.display_name,
                     &provider.base_url,
                     &provider.wire_protocol,
-                    key,
+                    &key,
                 )
                 .await
             }
@@ -355,18 +293,16 @@ impl Context {
                 api::delete_custom_provider(&id).await
             }
             SaveModels(row) => {
-                let seen = draft
-                    .snapshot
-                    .as_ref()
-                    .and_then(|s| s.checklist(&row))
-                    .ok_or("This provider's models are no longer listed. Reload.")?;
+                let (seen, staged) = {
+                    let state = self.state.peek();
+                    let seen = state.snapshot.as_ref().and_then(|s| s.checklist(&row));
+                    (seen, state.checklists.get(&row).cloned())
+                };
+                let seen = seen.ok_or("This provider's models are no longer listed. Reload.")?;
                 let now = fresh
                     .checklist(&row)
                     .ok_or("Provider no longer exists or is sign-in managed.")?;
-                let staged = draft
-                    .checklists
-                    .get(&row)
-                    .ok_or("No model changes to save.")?;
+                let staged = staged.ok_or("No model changes to save.")?;
                 let (add, remove) = staged.reconcile(&seen.items, &now.items);
                 if add.is_empty() && remove.is_empty() {
                     outcome.note = "Models already match.".into();
@@ -376,9 +312,8 @@ impl Context {
                     Some(id) => api::batch_custom_models(id, &add, &remove).await,
                     None => api::update_provider_catalog(&row, &remove, &add).await,
                 };
-                saved.map_err(|error| match server_message(&error) {
-                    Some(message) => format!("Nothing was saved: {message}"),
-                    None => "Save failed or its outcome is uncertain. Changes kept; reload before retrying.".into(),
+                saved.map_err(|error| {
+                    server_or(&error, "Nothing was saved: ", "Save failed or its outcome is uncertain. Changes kept; reload before retrying.")
                 })?;
                 outcome.note = "Models saved.".into();
                 return Ok(outcome);
@@ -399,9 +334,12 @@ impl Context {
                     None if supports_discovery(&row) => api::discover_provider_models(&row).await,
                     None => return Err("This provider does not support model discovery.".into()),
                 }
-                .map_err(|error| match server_message(&error) {
-                    Some(message) => format!("Discovery failed; previous list kept. {message}"),
-                    None => "Discovery failed; previous list kept.".into(),
+                .map_err(|error| {
+                    server_or(
+                        &error,
+                        "Discovery failed; previous list kept. ",
+                        "Discovery failed; previous list kept.",
+                    )
                 })?;
                 outcome.discovered = Some(changed);
                 outcome.note = "Discovery complete.".into();
@@ -417,10 +355,11 @@ impl Context {
                 Ok(())
             }
             CodexComplete => {
-                if draft.redirect.trim().is_empty() {
+                let redirect = self.state.peek().redirect.clone();
+                if redirect.trim().is_empty() {
                     return Err("Paste the complete redirect address.".into());
                 }
-                api::complete_codex_login(draft.redirect.trim()).await
+                api::complete_codex_login(redirect.trim()).await
             }
             CodexRefresh => {
                 let result = api::refresh_codex_models().await.map_err(|e| server_reason(&e, "Codex model refresh failed; saved models retained. Reconnect if sign-in expired."))?;
@@ -458,10 +397,8 @@ impl Context {
                 return Ok(outcome);
             }
             SaveContext(key) => {
-                let context = draft
-                    .contexts
-                    .get(&key)
-                    .ok_or("No context draft to apply.")?;
+                let context = self.state.peek().contexts.get(&key).cloned();
+                let context = context.ok_or("No context draft to apply.")?;
                 if fresh
                     .context
                     .overrides
@@ -504,6 +441,11 @@ impl Context {
             )
         })?;
         Ok(outcome)
+    }
+    fn staged_key(&self, target: &str) -> Option<String> {
+        let state = self.state.peek();
+        let key = state.keys.get(target)?;
+        (!key.trim().is_empty()).then(|| key.clone())
     }
     fn cancel_test(mut self, expected: &SectionSession, ticket: u64) {
         let owns_session = state::same_session(&self.state.peek().session, expected);

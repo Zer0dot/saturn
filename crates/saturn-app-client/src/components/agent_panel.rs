@@ -1,5 +1,7 @@
-//! Right sidebar panel for the selected agent's chat, config, and inbox.
-//! Replaces floating AgentCard overlays with a fixed sidebar.
+//! Right drawer for the selected agent's chat, config, inbox, asks and loadout.
+
+use std::cell::RefCell;
+use std::rc::Rc;
 
 use dioxus::prelude::*;
 use wasm_bindgen::JsCast;
@@ -11,6 +13,7 @@ use crate::components::card::history::HistoryView;
 use crate::components::card::message_input::MessageInput;
 use crate::components::card::message_list::MessageList;
 use crate::components::card::skills::LoadoutView;
+use crate::helpers::dom::{add_listener, ListenerHandle};
 use crate::helpers::errors::report_api_error;
 use crate::models::{
     AgentPanelWidth, AgentStatus, GraphState, InboxMessage, InboxStreamState, PresenceState,
@@ -41,27 +44,21 @@ impl Tab {
     }
 }
 
-/// Drawer offset: flush open, parked off-screen closed. Uses an inline CSS
-/// `transform` transition (not class-toggled keyframes, unreliable on this
-/// stack) so both open triggers share one declarative path.
-fn drawer_translate_x(open: bool) -> &'static str {
-    if open {
-        "0"
+/// `agent_panel_open` defaults true, so selection gates the first slide-in.
+fn drawer_shown(open: bool, is_agent: bool) -> bool {
+    open && is_agent
+}
+
+/// `translateX` and `pointer-events`: flush when shown, parked off-screen else.
+fn drawer_slide(shown: bool) -> (&'static str, &'static str) {
+    if shown {
+        ("0", "auto")
     } else {
-        "100%"
+        ("100%", "none")
     }
 }
 
-/// True only when flagged open AND an agent is selected. `agent_panel_open`
-/// defaults `true`, so a flag-only check skips the slide-in on first agent
-/// click; this also makes the drawer auto-close when the shown agent terminates.
-fn drawer_shown(panel_open: bool, is_agent: bool) -> bool {
-    panel_open && is_agent
-}
-
-/// Width the drawer covers, from live state: its rendered width when shown,
-/// else 0. Fit-to-viewport subtracts it, the minimap offsets right by it
-/// (fit's 0.5× zoom floor can still overflow the uncovered strip).
+/// Width the drawer covers on screen: its rendered width when shown, else 0.
 pub(crate) fn drawer_inset(
     ui: &UiState,
     graph: &GraphState,
@@ -87,26 +84,28 @@ pub(crate) fn viewport_width() -> f64 {
         .unwrap_or(1200.0)
 }
 
-/// Default drawer width (1/3 viewport) until the user resizes, which sets
-/// `AgentPanelWidth`.
-pub(crate) fn default_panel_width() -> f64 {
+pub(crate) fn viewport_height() -> f64 {
+    web_sys::window()
+        .and_then(|w| w.inner_height().ok())
+        .and_then(|v| v.as_f64())
+        .unwrap_or(700.0)
+}
+
+fn default_panel_width() -> f64 {
     viewport_width() / 3.0
 }
 
 const PANEL_MIN_W: f64 = 300.0;
 const PANEL_MAX_VW_FRAC: f64 = 0.8;
 
-/// Rendered width: stored preference (default 1/3 viewport) clamped to 80% of
-/// the viewport. Mirrors the CSS `min(..px, ..vw)` so camera/minimap math
-/// matches what's on screen when the OS window is narrower than the preference.
+/// Stored width (default 1/3 viewport) clamped like the CSS `min(..px, ..vw)`.
 pub(crate) fn effective_panel_width(stored: Option<f64>, viewport_w: f64) -> f64 {
     stored
         .unwrap_or(viewport_w / 3.0)
         .min(viewport_w * PANEL_MAX_VW_FRAC)
 }
 
-/// Drag clamp. The ceiling floors at `PANEL_MIN_W`: on viewports narrower than
-/// 375px, 0.8*vw < 300 would invert `clamp` bounds and panic.
+/// Ceiling floors at `PANEL_MIN_W`: below 375px `clamp` bounds would invert.
 pub(crate) fn drag_panel_width(start_w: f64, dx: f64, viewport_w: f64) -> f64 {
     let max_w = (viewport_w * PANEL_MAX_VW_FRAC).max(PANEL_MIN_W);
     (start_w + dx).clamp(PANEL_MIN_W, max_w)
@@ -118,9 +117,7 @@ pub(crate) fn sanitize_stored_panel_width(w: f64) -> Option<f64> {
     w.is_finite().then(|| w.max(PANEL_MIN_W))
 }
 
-/// Always-mounted, right-pinned overlay; slides via CSS `transform` so the
-/// heavy chat subtree stays on the compositor (`left` would relayout every
-/// frame; lighter overlays animate `left` to dodge a backdrop-filter fringe).
+/// Always mounted; slides via `transform` so the chat subtree stays composited.
 #[component]
 pub fn RightDrawer() -> Element {
     let ui = use_context::<Signal<UiState>>();
@@ -138,16 +135,13 @@ pub fn RightDrawer() -> Element {
 
     let w = panel_width.read().0.unwrap_or_else(default_panel_width);
     let max_vw = PANEL_MAX_VW_FRAC * 100.0;
-    let shown = drawer_shown(open, is_agent);
-    let tx = drawer_translate_x(shown);
-    let pointer_events = if shown { "auto" } else { "none" };
+    let (tx, pointer_events) = drawer_slide(drawer_shown(open, is_agent));
 
     rsx! {
         div {
             // z-20: above canvas overlay (z-10, minimap), below modals/spotlight (z-50+).
             class: "agent-drawer absolute top-0 right-0 bottom-0 z-20 flex",
-            // min(..vw) keeps the resize grip on-screen when the OS window
-            // shrinks below the stored width (right-pinned drawer).
+            // min(..vw) keeps the resize grip on-screen in a narrow window.
             style: "width: min({w}px, {max_vw}vw); transform: translateX({tx}); \
                     transition: transform 200ms cubic-bezier(0.4, 0, 0.2, 1); \
                     pointer-events: {pointer_events};",
@@ -184,8 +178,7 @@ pub fn AgentPanel(agent_id: String) -> Element {
     };
     let mut active_tab = use_signal(move || initial_tab);
 
-    // Syncs active_tab when the persisted tab slug changes externally (e.g.
-    // Files-panel Jump); inequality check avoids the tab button's own write loop.
+    // Follows external slug writes (Files Jump); the guard avoids a write loop.
     let aid_tab_sync = agent_id.clone();
     use_effect(move || {
         let persisted = ui.read().card_tab(&aid_tab_sync);
@@ -230,9 +223,7 @@ pub fn AgentPanel(agent_id: String) -> Element {
                     inbox_messages.set(msgs);
                     inbox_loaded.set(true);
                 }
-                Err(e) => {
-                    crate::helpers::errors::report_api_error(&mut toasts, "Load inbox", e);
-                }
+                Err(e) => report_api_error(&mut toasts, "Load inbox", e),
             }
         }
     });
@@ -260,59 +251,29 @@ pub fn AgentPanel(agent_id: String) -> Element {
             )
         };
 
-        if !new_msgs.is_empty() {
-            let mut msgs = inbox_messages.write();
-            for msg in new_msgs {
-                if !msgs.iter().any(|m| m.id == msg.id) {
-                    msgs.insert(0, msg);
-                }
-            }
+        if new_msgs.is_empty() && proc_ids.is_empty() && removed_ids.is_empty() {
+            return;
         }
-
-        if !proc_ids.is_empty() {
-            let mut msgs = inbox_messages.write();
-            for msg in msgs.iter_mut() {
-                if proc_ids.contains(&msg.id) {
-                    msg.processed = true;
-                }
-            }
-        }
-
-        // Deleted rows are removed entirely (distinct from `processed`, which
-        // keeps the row visible); retain-by-id preserves surviving row order.
-        if !removed_ids.is_empty() {
-            let mut msgs = inbox_messages.write();
-            msgs.retain(|m| !removed_ids.contains(&m.id));
-        }
+        apply_inbox_drain(
+            &mut inbox_messages.write(),
+            new_msgs,
+            &proc_ids,
+            &removed_ids,
+        );
     });
 
-    let messages: Vec<InboxMessage> = inbox_messages.read().clone();
     let status = node.status.clone();
-    // Terminated agent still in graph: Chat tab shows restore-only body.
     let is_terminated = matches!(status, AgentStatus::Terminated);
+    let config_disabled = !config_tab_enabled(&node.title);
 
-    // Draft (empty title) can't use Config until it's named via the Chat tab.
-    let config_enabled = config_tab_enabled(&node.title);
-    let config_disabled = !config_enabled;
-
-    // Falls back to Chat if persisted state somehow points an unnamed draft at
-    // Config, so the gated tab never renders; onclick guard keeps it unselectable.
-    let current_tab = {
-        let t = active_tab();
-        if config_disabled && t == Tab::Config {
-            Tab::History
-        } else {
-            t
-        }
+    // An unnamed draft never renders Config, even if persisted state says so.
+    let current_tab = match active_tab() {
+        Tab::Config if config_disabled => Tab::History,
+        t => t,
     };
-    let config_active = current_tab == Tab::Config;
-    let history_active = current_tab == Tab::History;
-    let inbox_active = current_tab == Tab::Inbox;
+    let restore_body = shows_restore_body(current_tab, is_terminated);
     let asked_active = current_tab == Tab::Asked;
-    let loadout_active = current_tab == Tab::Loadout;
-    let restore_body = show_restore_body(history_active, is_terminated);
-    // Composer shows only on non-terminated Chat or on Asked tab.
-    let show_composer = (history_active && !is_terminated) || asked_active;
+    let show_composer = (current_tab == Tab::History && !restore_body) || asked_active;
 
     // Mono caps, amber underline on active; 0.18em tracking matches HUD chrome.
     let tab_class = |active: bool, disabled: bool| -> &'static str {
@@ -325,15 +286,11 @@ pub fn AgentPanel(agent_id: String) -> Element {
         }
     };
 
-    // Held in AgentPanelWidth (not UiState) so RightDrawer tracks drag live
-    // without a 60Hz write re-rendering every UI subscriber.
-    let default_w = default_panel_width();
     let mut resizing = use_signal(|| false);
     let mut resize_start_x = use_signal(|| 0.0f64);
     let mut resize_start_w = use_signal(|| 0.0f64);
 
-    let handles: std::rc::Rc<std::cell::RefCell<Vec<crate::helpers::dom::ListenerHandle>>> =
-        use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(Vec::new())));
+    let handles: Rc<RefCell<Vec<ListenerHandle>>> = use_hook(|| Rc::new(RefCell::new(Vec::new())));
     {
         let handles = handles.clone();
         use_effect(move || {
@@ -342,35 +299,26 @@ pub fn AgentPanel(agent_id: String) -> Element {
             let target: &web_sys::EventTarget = window.unchecked_ref();
             let mut h = handles.borrow_mut();
 
-            h.push(crate::helpers::dom::add_listener(
-                target,
-                "mousemove",
-                move |evt| {
-                    if !resizing() {
-                        return;
+            h.push(add_listener(target, "mousemove", move |evt| {
+                if !resizing() {
+                    return;
+                }
+                let mouse_evt: web_sys::MouseEvent = evt.unchecked_into();
+                let dx = resize_start_x() - mouse_evt.client_x() as f64;
+                let new_w = drag_panel_width(resize_start_w(), dx, viewport_width());
+                // Own signal: a 60Hz drag must not re-render UiState subscribers.
+                panel_width.set(AgentPanelWidth(Some(new_w)));
+            }));
+            h.push(add_listener(target, "mouseup", move |_| {
+                if resizing() {
+                    resizing.set(false);
+                    let w = panel_width.read().0;
+                    // Persist on drag-end only, never at the drag rate.
+                    if let Some(w) = w {
+                        crate::helpers::storage::set_json(crate::settings::PANEL_WIDTH_KEY, &w);
                     }
-                    let mouse_evt: web_sys::MouseEvent = evt.unchecked_into();
-                    let dx = resize_start_x() - mouse_evt.client_x() as f64;
-                    let new_w = drag_panel_width(resize_start_w(), dx, viewport_width());
-                    // own signal so the 60Hz drag doesn't re-render UI subscribers.
-                    panel_width.set(AgentPanelWidth(Some(new_w)));
-                },
-            ));
-
-            h.push(crate::helpers::dom::add_listener(
-                target,
-                "mouseup",
-                move |_| {
-                    if resizing() {
-                        resizing.set(false);
-                        let w = panel_width.read().0;
-                        // Persist on drag-end only — never at the 60Hz drag rate.
-                        if let Some(w) = w {
-                            crate::helpers::storage::set_json(crate::settings::PANEL_WIDTH_KEY, &w);
-                        }
-                    }
-                },
-            ));
+                }
+            }));
         });
     }
     {
@@ -380,20 +328,16 @@ pub fn AgentPanel(agent_id: String) -> Element {
         });
     }
 
-    let w = panel_width.read().0.unwrap_or(default_w);
+    let w = panel_width.read().0.unwrap_or_else(default_panel_width);
     let max_vw = PANEL_MAX_VW_FRAC * 100.0;
     let resize_class = if resizing() { "select-none" } else { "" };
     let font_scale = ui.read().agent_panel_font_scale;
 
     rsx! {
         div {
-            // Border color is inlined rgba (Tailwind arbitrary-alpha unreliable on the
-            // gold token). brk-flush keeps brackets inside the border-box so the
-            // body's `overflow:hidden` never clips them (no spacer margin needed).
+            // brk-flush keeps brackets inside the border-box, clear of overflow clip.
             class: "brk-flush relative flex-shrink-0 flex flex-row {resize_class}",
             style: "width: min({w}px, {max_vw}vw); background-color: rgba(20,26,36,0.72); backdrop-filter: blur(6px); border-left: 1px solid rgba(212,168,87,0.55);",
-
-            // Corner brackets — gold L-shapes anchoring the active panel.
             span { class: "brk tl" }
             span { class: "brk tr" }
             span { class: "brk bl" }
@@ -406,8 +350,7 @@ pub fn AgentPanel(agent_id: String) -> Element {
                     resizing.set(true);
                     resize_start_x.set(evt.page_coordinates().x);
                     let stored = panel_width.read().0;
-                    // Seed from the rendered (clamped) width: the raw stored
-                    // value after a window shrink would make the drag inert.
+                    // Seed from the clamped width, or a shrunk window makes it inert.
                     resize_start_w.set(effective_panel_width(stored, viewport_width()));
                 },
             }
@@ -425,8 +368,6 @@ pub fn AgentPanel(agent_id: String) -> Element {
                     is_ephemeral: node.is_ephemeral(),
                 }
 
-                // Panel-level so the error banner shows on any tab; cleared on leaving
-                // errored. Renders without error_message so Retry stays reachable.
                 if matches!(status, AgentStatus::Errored) {
                     ErroredBanner {
                         agent_id: agent_id.clone(),
@@ -434,8 +375,7 @@ pub fn AgentPanel(agent_id: String) -> Element {
                     }
                 }
 
-                // Chat always enabled; Config gates on the agent being named; other tabs
-                // gate on is_local since a draft has nothing there until persisted.
+                // A draft has nothing to show outside Chat until it is persisted.
                 div { class: "flex border-b border-gray-700 shrink-0 px-3",
                     for (tab , slug , label , disabled) in [
                         (Tab::Config, "config", "CONFIG", config_disabled),
@@ -466,29 +406,21 @@ pub fn AgentPanel(agent_id: String) -> Element {
                 }
 
                 div { class: "flex-1 overflow-hidden",
-                    if config_active {
-                        ConfigView { agent_id: agent_id.clone() }
-                    }
-                    if history_active {
-                        if restore_body {
+                    {match current_tab {
+                        Tab::Config => rsx! { ConfigView { agent_id: agent_id.clone() } },
+                        Tab::History if restore_body => rsx! {
                             TerminatedRestoreBody { agent_id: agent_id.clone() }
-                        } else {
-                            HistoryView { agent_id: agent_id.clone() }
-                        }
-                    }
-                    if inbox_active {
-                        MessageList { messages, agent_id: agent_id.clone() }
-                    }
-                    if asked_active {
-                        AskedQuestionsView { agent_id: agent_id.clone() }
-                    }
-                    if loadout_active {
-                        LoadoutView { agent_id: agent_id.clone() }
-                    }
+                        },
+                        Tab::History => rsx! { HistoryView { agent_id: agent_id.clone() } },
+                        Tab::Inbox => rsx! {
+                            MessageList { messages: inbox_messages.read().clone(), agent_id: agent_id.clone() }
+                        },
+                        Tab::Asked => rsx! { AskedQuestionsView { agent_id: agent_id.clone() } },
+                        Tab::Loadout => rsx! { LoadoutView { agent_id: agent_id.clone() } },
+                    }}
                 }
 
-                // `contents` keeps the wrapper layout-transparent; Asked swaps in a
-                // one-off composer, dropping the inactive composer's local draft on switch.
+                // Switching to Asked drops the inactive composer's local draft.
                 div { class: if show_composer { "contents" } else { "hidden" },
                     TypingIndicator { agent_id: agent_id.clone() }
                     if asked_active {
@@ -502,16 +434,34 @@ pub fn AgentPanel(agent_id: String) -> Element {
     }
 }
 
-/// Shown when an agent halts on an LLM error. Retry posts `/agents/{id}/retry`
-/// and clears via `status_changed{idle}` SSE; reachable without error_message.
-/// Saturn's compaction-halt marker: the one halt whose retry force-truncates
-/// history, so the button has to say so before the rows are gone.
+/// Prepends unseen ids; deleted rows vanish, processed rows stay visible.
+fn apply_inbox_drain(
+    msgs: &mut Vec<InboxMessage>,
+    new: Vec<InboxMessage>,
+    processed: &[String],
+    removed: &[String],
+) {
+    for msg in new {
+        if !msgs.iter().any(|m| m.id == msg.id) {
+            msgs.insert(0, msg);
+        }
+    }
+    for msg in msgs.iter_mut() {
+        if processed.contains(&msg.id) {
+            msg.processed = true;
+        }
+    }
+    msgs.retain(|m| !removed.contains(&m.id));
+}
+
+/// The one halt whose retry force-truncates history, so Retry must warn.
 const COMPACTION_HALT_MARKER: &str = "history compaction failed and cannot self-recover";
 
 pub(crate) fn retry_drops_history(error_message: Option<&str>) -> bool {
     error_message.is_some_and(|m| m.contains(COMPACTION_HALT_MARKER))
 }
 
+/// Shown on every tab while errored; Retry works without an error message.
 #[component]
 fn ErroredBanner(agent_id: String, error_message: Option<String>) -> Element {
     let mut toasts = use_context::<Signal<ToastState>>();
@@ -608,21 +558,17 @@ fn TypingIndicator(agent_id: String) -> Element {
     }
 }
 
-/// True once the agent has a non-blank name; disabled for an unnamed
-/// (empty/whitespace) draft.
+/// Config stays disabled until a draft has a non-blank name.
 fn config_tab_enabled(title: &str) -> bool {
     !title.trim().is_empty()
 }
 
-/// True when the Chat tab should show the restore-only body (terminated
-/// agent) instead of `HistoryView`, suppressing the composer.
-fn show_restore_body(history_active: bool, is_terminated: bool) -> bool {
-    history_active && is_terminated
+/// Chat on a terminated agent swaps history for the restore-only body.
+fn shows_restore_body(tab: Tab, is_terminated: bool) -> bool {
+    tab == Tab::History && is_terminated
 }
 
-/// Restore-only Chat-tab body for a terminated agent: muted line + Restore
-/// button. Un-terminates in place (node keeps its canvas position); shares
-/// the SSE-driven restore path with the header's Restore button.
+/// Chat body for a terminated agent; restores in place like the header button.
 #[component]
 fn TerminatedRestoreBody(agent_id: String) -> Element {
     let toasts = use_context::<Signal<ToastState>>();
@@ -651,11 +597,34 @@ fn TerminatedRestoreBody(agent_id: String) -> Element {
 #[cfg(test)]
 mod tests {
     use super::{
-        config_tab_enabled, drag_panel_width, drawer_inset, drawer_shown, drawer_translate_x,
-        effective_panel_width, retry_drops_history, sanitize_stored_panel_width, show_restore_body,
-        Tab,
+        apply_inbox_drain, config_tab_enabled, drag_panel_width, drawer_inset, drawer_shown,
+        drawer_slide, effective_panel_width, retry_drops_history, sanitize_stored_panel_width,
+        shows_restore_body, Tab,
     };
-    use crate::models::{AgentNode, GraphState, UiState};
+    use crate::models::{AgentNode, GraphState, InboxMessage, UiState};
+
+    fn inbox(id: &str) -> InboxMessage {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "msg_type": "standard", "payload": "p",
+            "processed": false, "created_at": 1,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn inbox_drain_prepends_new_marks_processed_and_drops_removed() {
+        let mut msgs = vec![inbox("a"), inbox("b"), inbox("c")];
+        let mut dup = inbox("a");
+        dup.payload = "dup".into();
+        let processed = ["b".to_string()];
+        let removed = ["c".to_string()];
+        apply_inbox_drain(&mut msgs, vec![inbox("n"), dup], &processed, &removed);
+        let ids: Vec<_> = msgs.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["n", "a", "b"]);
+        assert_eq!(msgs[1].payload, "p");
+        let flags: Vec<_> = msgs.iter().map(|m| m.processed).collect();
+        assert_eq!(flags, [false, false, true]);
+    }
 
     #[test]
     fn tab_slugs_map_including_legacy_alias() {
@@ -677,8 +646,7 @@ mod tests {
     #[test]
     fn drawer_inset_covers_only_when_drawer_shown() {
         let graph = graph_with_agent("a1");
-        // Open flag alone isn't enough: no selection, or a selection that left
-        // the graph, means no drawer on screen — inset must be 0.
+        // The open flag alone is not enough: the selection must be in the graph.
         let mut ui = UiState::default();
         assert_eq!(drawer_inset(&ui, &graph, Some(400.0), 1200.0), 0.0);
         ui.selected_node = Some("ghost".into());
@@ -690,14 +658,37 @@ mod tests {
     }
 
     #[test]
+    fn drawer_parks_offscreen_until_open_with_an_agent_selected() {
+        for (open, is_agent, slide) in [
+            (true, true, ("0", "auto")),
+            (true, false, ("100%", "none")),
+            (false, true, ("100%", "none")),
+            (false, false, ("100%", "none")),
+        ] {
+            assert_eq!(drawer_slide(drawer_shown(open, is_agent)), slide);
+        }
+    }
+
+    #[test]
+    fn chat_tab_swaps_history_for_restore_only_when_terminated() {
+        for (tab, terminated, restore) in [
+            (Tab::History, true, true),
+            (Tab::History, false, false),
+            (Tab::Inbox, true, false),
+            (Tab::Config, true, false),
+            (Tab::Asked, false, false),
+        ] {
+            assert_eq!(shows_restore_body(tab, terminated), restore);
+        }
+    }
+
+    #[test]
     fn drawer_inset_clamps_like_the_rendered_panel() {
         let graph = graph_with_agent("a1");
         let ui = UiState {
             selected_node: Some("a1".into()),
             ..Default::default()
         };
-        // Stored preference wins; unset falls back to 1/3 viewport; oversize
-        // clamps to 80% so the inset matches what's actually on screen.
         assert_eq!(drawer_inset(&ui, &graph, Some(500.0), 1200.0), 500.0);
         assert_eq!(drawer_inset(&ui, &graph, None, 1200.0), 400.0);
         assert_eq!(drawer_inset(&ui, &graph, Some(2000.0), 1000.0), 800.0);
@@ -705,11 +696,8 @@ mod tests {
 
     #[test]
     fn effective_width_clamps_to_viewport_but_keeps_preference_math() {
-        // Display clamps to 80% viewport. Shrinking alone leaves the stored
-        // preference intact; a drag-end while narrow persists the clamped width.
         assert_eq!(effective_panel_width(Some(1200.0), 1000.0), 800.0);
         assert_eq!(effective_panel_width(Some(400.0), 1000.0), 400.0);
-        // No stored width: 1/3-viewport default.
         assert_eq!(effective_panel_width(None, 900.0), 300.0);
     }
 
@@ -732,7 +720,6 @@ mod tests {
 
     #[test]
     fn stored_width_floors_at_min_and_rejects_junk() {
-        // Sub-minimum floors; non-finite falls back to the viewport default.
         assert_eq!(sanitize_stored_panel_width(120.0), Some(300.0));
         assert_eq!(sanitize_stored_panel_width(640.0), Some(640.0));
         assert_eq!(sanitize_stored_panel_width(f64::NAN), None);
@@ -741,8 +728,6 @@ mod tests {
 
     #[test]
     fn only_the_compaction_halt_warns_that_retry_drops_history() {
-        // Every other halt leaves history intact; warning there would train the
-        // operator to ignore the one case that really destroys it.
         assert!(retry_drops_history(Some(
             "LLM error: history compaction failed and cannot self-recover: LLM returned no summary"
         )));
@@ -754,40 +739,14 @@ mod tests {
 
     #[test]
     fn config_tab_gated_until_agent_is_named() {
-        // Unnamed drafts can't use Config; any real name enables it. DOM wiring
-        // (disabled attr, fallback-to-Chat) is integration-only, not asserted here.
-        assert!(!config_tab_enabled(""));
-        assert!(!config_tab_enabled("   "));
-        assert!(!config_tab_enabled("\t\n"));
-        assert!(config_tab_enabled("Alice"));
-        assert!(config_tab_enabled("  Alice  "));
-    }
-
-    #[test]
-    fn open_sits_flush_closed_parks_offscreen() {
-        // Explicit width means `translateX(100%)` parks exactly one panel-width
-        // off-edge; `0` is flush. Both open triggers flip the same flag.
-        assert_eq!(drawer_translate_x(true), "0");
-        assert_eq!(drawer_translate_x(false), "100%");
-    }
-
-    #[test]
-    fn drawer_parked_until_an_agent_is_selected() {
-        // `agent_panel_open` defaults true with nothing selected on first load,
-        // so the drawer must stay parked until both flag and selection hold.
-        assert!(!drawer_shown(true, false));
-        assert!(drawer_shown(true, true));
-        assert!(!drawer_shown(false, true));
-        assert!(!drawer_shown(false, false));
-    }
-
-    #[test]
-    fn chat_tab_swaps_history_for_restore_only_when_terminated() {
-        // Restore-only body replaces HistoryView (and suppresses composer) only
-        // on Chat + terminated; restore-control styling isn't asserted here.
-        assert!(show_restore_body(true, true));
-        assert!(!show_restore_body(true, false));
-        assert!(!show_restore_body(false, true));
-        assert!(!show_restore_body(false, false));
+        for (title, enabled) in [
+            ("", false),
+            ("   ", false),
+            ("\t\n", false),
+            ("Alice", true),
+            ("  Alice  ", true),
+        ] {
+            assert_eq!(config_tab_enabled(title), enabled, "{title:?}");
+        }
     }
 }

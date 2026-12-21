@@ -168,24 +168,32 @@ fn serve_health(port: u16) {
     });
 }
 
-#[test]
-fn native_up_status_restart_and_down_own_the_whole_session() {
-    let env = Env::new();
-    let up = env
-        .command(&["up"])
+/// Starts `up` while the test answers health, the way the fake caddy can't.
+fn boot(env: &Env, mut up: Command) -> Output {
+    let up = up
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
     wait_until("the supervisor pid file", || env.pid_file().is_file());
     serve_health(env.port);
-    let up = up.wait_with_output().unwrap();
-    assert!(
-        up.status.success(),
-        "{}\n{}",
-        stdout(&up),
-        String::from_utf8_lossy(&up.stderr)
-    );
+    up.wait_with_output().unwrap()
+}
+
+fn recorded_supervisor(env: &Env) -> i32 {
+    let recorded = fs::read_to_string(env.pid_file()).unwrap();
+    recorded.split_whitespace().next().unwrap().parse().unwrap()
+}
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+#[test]
+fn native_up_status_restart_and_down_own_the_whole_session() {
+    let env = Env::new();
+    let up = boot(&env, env.command(&["up"]));
+    assert!(up.status.success(), "{}\n{}", stdout(&up), stderr(&up));
     assert!(stdout(&up).contains("up (native)"), "{}", stdout(&up));
 
     wait_until("saturn's import restart", || {
@@ -262,9 +270,7 @@ fn native_up_status_restart_and_down_own_the_whole_session() {
     let logs = stdout(&env.run(&["logs", "-n", "50"]));
     assert!(logs.contains("canvas-import restart"), "{logs}");
 
-    let recorded = fs::read_to_string(env.pid_file()).unwrap();
-    let supervisor: i32 = recorded.split_whitespace().next().unwrap().parse().unwrap();
-    let mut stack = vec![supervisor];
+    let mut stack = vec![recorded_supervisor(&env)];
     for name in ["saturn.pids", "viz.pids", "caddy.pids", "agent.pid"] {
         stack.extend(pids(&env.out.join(name)));
     }
@@ -296,32 +302,10 @@ fn native_up_without_a_bundle_explains_how_to_get_one() {
     assert!(!env.pid_file().exists());
 }
 
-/// Starts `up` while the test answers health, the way the fake caddy can't.
-fn boot(env: &Env) -> Output {
-    let up = env
-        .command(&["up"])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    wait_until("the supervisor pid file", || env.pid_file().is_file());
-    serve_health(env.port);
-    up.wait_with_output().unwrap()
-}
-
-fn recorded_supervisor(env: &Env) -> i32 {
-    let recorded = fs::read_to_string(env.pid_file()).unwrap();
-    recorded.split_whitespace().next().unwrap().parse().unwrap()
-}
-
-fn stderr(out: &Output) -> String {
-    String::from_utf8_lossy(&out.stderr).into_owned()
-}
-
 #[test]
 fn down_reaps_a_stack_whose_supervisor_was_killed() {
     let env = Env::new();
-    assert!(boot(&env).status.success());
+    assert!(boot(&env, env.command(&["up"])).status.success());
     wait_until("the restarted saturn", || {
         env.out.join("agent.pid").is_file()
     });
@@ -403,14 +387,7 @@ fn env_forced_native_is_not_persisted_and_cannot_hijack_a_vm_install() {
     let env = Env::new();
     let mut up = env.command(&["up"]);
     up.env("SATURN_MODE", "native");
-    let spawned = up
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    wait_until("the supervisor pid file", || env.pid_file().is_file());
-    serve_health(env.port);
-    assert!(spawned.wait_with_output().unwrap().status.success());
+    assert!(boot(&env, up).status.success());
     assert!(
         !env.home.join("launcher-mode").exists(),
         "env mode must not persist"
@@ -443,7 +420,7 @@ fn garbage_mode_does_not_block_down() {
 #[test]
 fn nuke_stops_the_native_stack_and_removes_its_state() {
     let env = Env::new();
-    assert!(boot(&env).status.success());
+    assert!(boot(&env, env.command(&["up"])).status.success());
     wait_until("the restarted saturn", || {
         env.out.join("agent.pid").is_file()
     });

@@ -1,4 +1,4 @@
-//! Existing user keymap, routed to opt-in controllers, not legacy canvas state.
+//! User keymap routed to the production shell, not legacy canvas state.
 use crate::models::{Action, KeyBinding, Keymap};
 use dioxus::prelude::*;
 #[cfg(any(target_arch = "wasm32", test))]
@@ -8,9 +8,7 @@ use std::{cell::RefCell, rc::Rc};
 
 #[derive(Clone)]
 pub(super) struct Routes {
-    pub chat: EventHandler<ShellIntent>,
-    pub navigation: EventHandler<ShellIntent>,
-    pub configuration: EventHandler<ShellIntent>,
+    pub route: EventHandler<ShellIntent>,
     pub selected: Option<String>,
     pub menu_open: bool,
     pub launcher_open: bool,
@@ -19,28 +17,23 @@ pub(super) struct Routes {
 
 impl Routes {
     fn escape(&self) {
-        let intent = escape_intent(
+        self.route.call(escape_intent(
             self.menu_open,
             self.launcher_open,
             self.loadout_open,
             self.selected.is_some(),
-        );
-        match intent {
-            ShellIntent::NewChat => self.chat.call(intent),
-            ShellIntent::Settings | ShellIntent::CloseLoadout => self.configuration.call(intent),
-            _ => self.navigation.call(intent),
-        }
+        ));
     }
 
     #[cfg(target_arch = "wasm32")]
     fn dispatch(&self, action: Action) -> bool {
         match action {
-            Action::ToggleNodesSidebar => self.navigation.call(ShellIntent::ToggleSidebar),
-            Action::ToggleAgentLauncher => self.navigation.call(ShellIntent::ToggleLauncher),
-            Action::CreateAgent => self.chat.call(ShellIntent::CreateAgent),
+            Action::ToggleNodesSidebar => self.route.call(ShellIntent::ToggleSidebar),
+            Action::ToggleAgentLauncher => self.route.call(ShellIntent::ToggleLauncher),
+            Action::CreateAgent => self.route.call(ShellIntent::CreateAgent),
             Action::ToggleAgentPanel => {
                 if let Some(intent) = loadout_toggle(self.selected.as_deref(), self.loadout_open) {
-                    self.configuration.call(intent);
+                    self.route.call(intent);
                 }
             }
             Action::EscapeOrSettings => self.escape(),
@@ -59,17 +52,17 @@ impl Routes {
 
 pub(super) fn use_shortcuts(routes: Routes) -> EventHandler<()> {
     let keymap = use_context::<Signal<Keymap>>();
-    // Listener lifetime is one mounted authenticated root. Update its callbacks
-    // without retaining stale per-render EventHandlers or rebinding each key.
+    // One listener per mounted root; it reads the latest routes, never rebinds.
     let latest = use_hook(|| Rc::new(RefCell::new(routes.clone())));
     *latest.borrow_mut() = routes;
     let listener_routes = latest.clone();
     let _listener = use_hook(move || {
         #[cfg(target_arch = "wasm32")]
         {
+            use super::listener::Listener;
             use wasm_bindgen::JsCast;
             let window = web_sys::window()?;
-            let handle = Listener::new(window.unchecked_into(), move |event| {
+            let handle = Listener::new(window.unchecked_into(), "keydown", true, move |event| {
                 let Ok(key) = event.dyn_into::<web_sys::KeyboardEvent>() else {
                     return;
                 };
@@ -99,7 +92,7 @@ pub(super) fn use_shortcuts(routes: Routes) -> EventHandler<()> {
                 let handled = if let Some(action) = action {
                     snapshot.dispatch(action)
                 } else if binding == KeyBinding::new("g", false, false, false) {
-                    snapshot.chat.call(ShellIntent::NewChat);
+                    snapshot.route.call(ShellIntent::NewChat);
                     true
                 } else {
                     false
@@ -205,40 +198,6 @@ fn focus_target() -> FocusTarget {
     }
 }
 
-/// Unlike the app-lifetime legacy helper, keep the Closure so logout/unmount
-/// removes AND frees this listener; no forgotten closure retains old handlers.
-#[cfg(target_arch = "wasm32")]
-struct Listener {
-    target: web_sys::EventTarget,
-    callback: wasm_bindgen::closure::Closure<dyn FnMut(web_sys::Event)>,
-}
-#[cfg(target_arch = "wasm32")]
-impl Listener {
-    fn new(target: web_sys::EventTarget, handler: impl FnMut(web_sys::Event) + 'static) -> Self {
-        use wasm_bindgen::JsCast;
-        let callback = wasm_bindgen::closure::Closure::wrap(
-            Box::new(handler) as Box<dyn FnMut(web_sys::Event)>
-        );
-        let _ = target.add_event_listener_with_callback_and_bool(
-            "keydown",
-            callback.as_ref().unchecked_ref(),
-            true,
-        );
-        Self { target, callback }
-    }
-}
-#[cfg(target_arch = "wasm32")]
-impl Drop for Listener {
-    fn drop(&mut self) {
-        use wasm_bindgen::JsCast;
-        let _ = self.target.remove_event_listener_with_callback_and_bool(
-            "keydown",
-            self.callback.as_ref().unchecked_ref(),
-            true,
-        );
-    }
-}
-
 #[cfg(any(target_arch = "wasm32", test))]
 fn loadout_toggle(selected: Option<&str>, open: bool) -> Option<ShellIntent> {
     if open {
@@ -278,41 +237,31 @@ mod tests {
 
     #[test]
     fn escape_dismisses_overlays_before_returning_to_new_chat() {
-        assert!(matches!(
-            escape_intent(true, true, true, true),
-            ShellIntent::ToggleAgentMenu
-        ));
-        assert!(matches!(
-            escape_intent(false, true, true, true),
-            ShellIntent::ToggleLauncher
-        ));
-        assert!(matches!(
-            escape_intent(false, false, true, true),
-            ShellIntent::CloseLoadout
-        ));
-        assert!(matches!(
-            escape_intent(false, false, false, true),
-            ShellIntent::NewChat
-        ));
-        assert!(matches!(
-            escape_intent(false, false, false, false),
-            ShellIntent::Settings
-        ));
+        for (state, intent) in [
+            ((true, true, true, true), ShellIntent::ToggleAgentMenu),
+            ((false, true, true, true), ShellIntent::ToggleLauncher),
+            ((false, false, true, true), ShellIntent::CloseLoadout),
+            ((false, false, false, true), ShellIntent::NewChat),
+            ((false, false, false, false), ShellIntent::Settings),
+        ] {
+            assert_eq!(escape_intent(state.0, state.1, state.2, state.3), intent);
+        }
     }
 
     #[test]
     fn panel_shortcut_closes_open_drawer_and_only_opens_a_selected_agent() {
-        assert!(matches!(
+        assert_eq!(
             loadout_toggle(Some("agent"), true),
             Some(ShellIntent::CloseLoadout)
-        ));
-        assert!(matches!(
-            loadout_toggle(None, true),
-            Some(ShellIntent::CloseLoadout)
-        ));
-        assert!(
-            matches!(loadout_toggle(Some("agent"), false), Some(ShellIntent::AgentAction { agent_id, action: AgentAction::Loadout }) if agent_id == "agent")
         );
-        assert!(loadout_toggle(None, false).is_none());
+        assert_eq!(loadout_toggle(None, true), Some(ShellIntent::CloseLoadout));
+        assert_eq!(
+            loadout_toggle(Some("agent"), false),
+            Some(ShellIntent::AgentAction {
+                agent_id: "agent".into(),
+                action: AgentAction::Loadout
+            })
+        );
+        assert_eq!(loadout_toggle(None, false), None);
     }
 }

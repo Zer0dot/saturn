@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-
 use dioxus::prelude::*;
 
 use crate::components::shell::AddProviderModal;
@@ -10,13 +8,14 @@ use crate::helpers::provider_catalog::{search_catalog, CatalogAction};
 use crate::helpers::provider_models::{key_only, label_for, supports_discovery, PROVIDERS};
 use crate::models::{
     builtin_row_visible, placeholder_defaults_for, provider_search_view, wire_transport_label,
-    CustomProvider, DiscoveredContextDefaults, GlobalContextConfig, ModelContextOverride,
-    ModelContextRow, ModelContextState, ModelsState, PendingBuiltinKeysState, ProviderKeysState,
-    ToastKind, ToastState,
+    CustomProvider, ModelContextRow, ModelContextState, ModelsState, PendingBuiltinKeysState,
+    ProviderKeysState, ToastKind, ToastState,
 };
 use crate::net::api;
 
+use super::codex_sign_in::healthy;
 use super::model_context::ModelRowEditor;
+use super::save_flow::{confirm, spawn_busy, use_key_draft, KeyForm};
 
 /// Triggers the section's custom-provider refetch. Owned by the section, so a
 /// row that unmounted mid-request still refreshes the list behind it.
@@ -34,7 +33,6 @@ fn bump(reload: &mut Signal<u32>) {
 pub fn ProvidersAndModelsSection() -> Element {
     let provider_keys = use_context::<Signal<ProviderKeysState>>();
     let models_registry = use_context::<Signal<ModelsState>>();
-    let model_context = use_context::<Signal<ModelContextState>>();
     let mut toasts = use_context::<Signal<ToastState>>();
     let mut search = use_signal(String::new);
     // Built-ins added from the catalog but not yet keyed. App-lifetime context so
@@ -119,14 +117,6 @@ pub fn ProvidersAndModelsSection() -> Element {
 
     let summary = provider_keys.read().summary.clone();
     let grouped = models_registry.read().model_context_rows_by_provider();
-    let (overrides, global, discovered) = {
-        let st = model_context.read();
-        (
-            st.overrides.clone(),
-            st.global.clone(),
-            st.discovered.clone(),
-        )
-    };
     let query = search.read().clone();
     let pending: Vec<&'static str> = pending_builtins.read().ids().to_vec();
 
@@ -181,15 +171,10 @@ pub fn ProvidersAndModelsSection() -> Element {
     let no_matches = builtin_views.is_empty() && custom_views.is_empty() && has_query;
 
     // List entries: (selection key, label, honest stored-key status).
-    let mut entries: Vec<(String, String, String, String)> = Vec::new();
+    let mut entries: Vec<(String, String, String)> = Vec::new();
     for view in &builtin_views {
         let status = if view.has_key { "Key set" } else { "Needs key" };
-        entries.push((
-            builtin_key(view.id),
-            builtin_key(view.id),
-            view.label.to_string(),
-            status.into(),
-        ));
+        entries.push((builtin_key(view.id), view.label.to_string(), status.into()));
     }
     for view in &custom_views {
         let kind = if view.provider.managed_by.is_some() {
@@ -204,7 +189,6 @@ pub fn ProvidersAndModelsSection() -> Element {
         };
         entries.push((
             custom_key(&view.provider.id),
-            custom_key(&view.provider.id),
             view.provider.display_name.clone(),
             format!("{kind} · {key}"),
         ));
@@ -214,7 +198,6 @@ pub fn ProvidersAndModelsSection() -> Element {
     if codex_flow {
         entries.push((
             SIGN_IN_CODEX.to_string(),
-            SIGN_IN_CODEX.to_string(),
             "ChatGPT sign-in".to_string(),
             "Sign-in in progress".to_string(),
         ));
@@ -222,17 +205,7 @@ pub fn ProvidersAndModelsSection() -> Element {
     let keys: Vec<String> = entries.iter().map(|entry| entry.0.clone()).collect();
     let current = effective_selection(&keys, selected.read().as_deref()).map(str::to_string);
     let is_current = |key: &str| current.as_deref() == Some(key);
-    let codex_flow_active = is_current(SIGN_IN_CODEX);
-    // Every listed provider keeps its inspector mounted; only the selected
-    // one is shown. Key drafts and in-flight saves survive switching.
-    let shown_builtin: Vec<(bool, ProviderView)> = builtin_views
-        .into_iter()
-        .map(|view| (is_current(&builtin_key(view.id)), view))
-        .collect();
-    let shown_custom: Vec<(bool, CustomView)> = custom_views
-        .into_iter()
-        .map(|view| (is_current(&custom_key(&view.provider.id)), view))
-        .collect();
+    let active = |key: &str| if is_current(key) { "true" } else { "false" };
     let known_ids: Vec<String> = custom.read().iter().map(|p| p.id.clone()).collect();
 
     rsx! {
@@ -279,14 +252,14 @@ pub fn ProvidersAndModelsSection() -> Element {
                         class: "sl-split-list",
                         ul {
                             aria_label: "Configured providers",
-                            for (key, pick, label, status) in entries {
+                            for (key, label, status) in entries {
                                 li {
                                     key: "{key}",
                                     button {
                                         class: "sl-split-item",
                                         r#type: "button",
-                                        aria_current: if current.as_deref() == Some(key.as_str()) { "true" } else { "false" },
-                                        onclick: move |_| selected.set(Some(pick.clone())),
+                                        aria_current: active(&key),
+                                        onclick: move |_| selected.set(Some(key.clone())),
                                         b { "{label}" }
                                         small { "{status}" }
                                     }
@@ -294,40 +267,34 @@ pub fn ProvidersAndModelsSection() -> Element {
                             }
                         }
                     }
-                    // Keyed per provider and never shared: a half-typed key
-                    // stays in its own provider's hidden inspector.
-                    for (active, view) in shown_builtin {
+                    // Every listed provider keeps its own keyed inspector
+                    // mounted, so a half-typed key never moves providers.
+                    for view in builtin_views {
                         div {
                             key: "builtin:{view.id}",
                             class: "sl-inspector-slot",
-                            "data-active": if active { "true" } else { "false" },
+                            "data-active": active(&builtin_key(view.id)),
                             ProviderRow {
                                 provider_id: view.id,
                                 provider_label: view.label,
                                 has_key: view.has_key,
                                 rows: view.rows,
                                 force_open: view.force_open,
-                                overrides: overrides.clone(),
-                                global: global.clone(),
-                                discovered: discovered.clone(),
                                 on_removed: move |id: &'static str| {
                                     pending_builtins.write().remove(id);
                                 },
                             }
                         }
                     }
-                    for (active, view) in shown_custom {
+                    for view in custom_views {
                         div {
                             key: "custom:{view.provider.id}",
                             class: "sl-inspector-slot",
-                            "data-active": if active { "true" } else { "false" },
+                            "data-active": active(&custom_key(&view.provider.id)),
                             CustomProviderRow {
                                 provider: view.provider.clone(),
                                 rows: view.rows,
                                 force_open: view.force_open,
-                                overrides: overrides.clone(),
-                                global: global.clone(),
-                                discovered: discovered.clone(),
                                 codex_status: codex,
                                 codex_status_revision,
                                 codex_waiting,
@@ -338,7 +305,7 @@ pub fn ProvidersAndModelsSection() -> Element {
                     if codex_flow {
                         div {
                             class: "sl-inspector-slot",
-                            "data-active": if codex_flow_active { "true" } else { "false" },
+                            "data-active": active(SIGN_IN_CODEX),
                             div {
                                 class: "sl-inspector",
                                 div {
@@ -389,7 +356,8 @@ pub fn ProvidersAndModelsSection() -> Element {
                         .iter()
                         .map(|c| c.display_name.clone())
                         .collect::<Vec<_>>(),
-                    oauth: codex.read().as_ref().map(|s| vec![("Codex", codex_catalog_configured(s))]).unwrap_or_default(),
+                    // An expired credential stays pickable so sign-in doubles as Reconnect.
+                    oauth: codex.read().as_ref().map(|s| vec![("Codex", healthy(s))]).unwrap_or_default(),
                     on_close: move |_| show_catalog.set(false),
                     on_pick_builtin: move |id: &'static str| {
                         show_catalog.set(false);
@@ -480,9 +448,6 @@ fn ProviderRow(
     has_key: bool,
     rows: Vec<ModelContextRow>,
     force_open: bool,
-    overrides: HashMap<String, ModelContextOverride>,
-    global: GlobalContextConfig,
-    discovered: HashMap<String, DiscoveredContextDefaults>,
     on_removed: EventHandler<&'static str>,
 ) -> Element {
     // Reveals the key-entry input for a keyed provider (zero-downtime rotation).
@@ -525,7 +490,7 @@ fn ProviderRow(
                         if rows.is_empty() {
                             p { class: "sl-note", "No usable models from this provider yet." }
                         } else {
-                            ModelsOverrides { rows, overrides, global, discovered }
+                            ModelsOverrides { rows }
                         }
                     }
                 }
@@ -577,12 +542,9 @@ fn effective_model_selection<'a>(
 /// Close) hides it. Every editor stays mounted and keyed, so a draft or an
 /// in-flight save survives switching models.
 #[component]
-fn ModelsOverrides(
-    rows: Vec<ModelContextRow>,
-    overrides: HashMap<String, ModelContextOverride>,
-    global: GlobalContextConfig,
-    discovered: HashMap<String, DiscoveredContextDefaults>,
-) -> Element {
+fn ModelsOverrides(rows: Vec<ModelContextRow>) -> Element {
+    let model_context = use_context::<Signal<ModelContextState>>();
+    let st = model_context.read();
     let mut picked = use_signal(|| None::<String>);
     let picked_now = picked.read().clone();
     let selected = effective_model_selection(&rows, picked_now.as_deref()).map(str::to_string);
@@ -610,7 +572,7 @@ fn ModelsOverrides(
                                 key: "{row.key}",
                                 value: "{row.key}",
                                 selected: selected.as_deref() == Some(row.key.as_str()),
-                                if overrides.contains_key(&row.key) {
+                                if st.overrides.contains_key(&row.key) {
                                     "{row.concrete_id} (override)"
                                 } else {
                                     "{row.concrete_id}"
@@ -633,20 +595,13 @@ fn ModelsOverrides(
                     key: "{row.key}",
                     model_key: row.key.clone(),
                     concrete_id: row.concrete_id.clone(),
-                    current: overrides.get(&row.key).cloned(),
-                    global: placeholder_defaults_for(&global, discovered.get(&row.key), overrides.get(&row.key).and_then(|o| o.max_tokens)),
+                    current: st.overrides.get(&row.key).cloned(),
+                    global: placeholder_defaults_for(&st.global, st.discovered.get(&row.key), st.overrides.get(&row.key).and_then(|o| o.max_tokens)),
                     active: selected.as_deref() == Some(row.key.as_str()),
                 }
             }
         }
     }
-}
-
-/// A healthy connected account is already configured. A latched credential
-/// is deliberately selectable again so the existing in-place sign-in flow is
-/// available as Reconnect without destructive logout/unpin.
-fn codex_catalog_configured(status: &crate::models::CodexStatus) -> bool {
-    status.connected && !status.needs_relogin
 }
 
 /// Retire manual-refresh progress when the authoritative shared status stops
@@ -661,7 +616,7 @@ fn use_refresh_progress_guard(
         if !enabled {
             return;
         }
-        let authenticated = status.read().as_ref().is_some_and(codex_catalog_configured);
+        let authenticated = status.read().as_ref().is_some_and(healthy);
         if !authenticated && refreshing_models() {
             refreshing_models.set(false);
         }
@@ -675,25 +630,17 @@ fn CustomProviderRow(
     provider: CustomProvider,
     rows: Vec<ModelContextRow>,
     force_open: bool,
-    overrides: HashMap<String, ModelContextOverride>,
-    global: GlobalContextConfig,
-    discovered: HashMap<String, DiscoveredContextDefaults>,
     codex_status: Signal<Option<crate::models::CodexStatus>>,
     codex_status_revision: Signal<crate::models::CodexStatusRequestRevision>,
     codex_waiting: Signal<bool>,
     mut reload: Signal<u32>,
 ) -> Element {
-    let mut removing = use_signal(|| false);
+    let removing = use_signal(|| false);
     let mut show_update = use_signal(|| false);
     let (codex_connected, codex_needs_relogin) = codex_status
         .read()
         .as_ref()
-        .map(|s| {
-            (
-                s.connected && !s.needs_relogin,
-                s.connected && s.needs_relogin,
-            )
-        })
+        .map(|s| (healthy(s), s.connected && s.needs_relogin))
         .unwrap_or((false, false));
     let refreshing_models = use_signal(|| false);
     // An authoritative background 400/401 can invalidate auth while this row
@@ -716,16 +663,12 @@ fn CustomProviderRow(
         let msg = format!(
             "Remove provider “{pname}”? Its models leave the picker and agents pinned to them will error on the next dispatch."
         );
-        let confirmed = web_sys::window()
-            .and_then(|w| w.confirm_with_message(&msg).ok())
-            .unwrap_or(false);
-        if !confirmed {
+        if !confirm(&msg) {
             return;
         }
-        removing.set(true);
         let pid = pid.clone();
         let pname = pname.clone();
-        wasm_bindgen_futures::spawn_local(async move {
+        spawn_busy(removing, async move {
             match api::delete_custom_provider(&pid).await {
                 Ok(()) => {
                     toasts
@@ -734,9 +677,6 @@ fn CustomProviderRow(
                     bump(&mut reload);
                 }
                 Err(e) => report_api_error(&mut toasts, "Remove custom provider", e),
-            }
-            if let Ok(mut r) = removing.try_write() {
-                *r = false;
             }
         });
     };
@@ -805,71 +745,71 @@ fn CustomProviderRow(
                     }
                 }
                 if !rows.is_empty() {
-                    ModelsOverrides { rows, overrides, global, discovered }
+                    ModelsOverrides { rows }
                 }
             }
             if !force_open {
-                        if provider.managed_by.as_deref() == Some("codex") {
-                            div {
-                                class: "sl-actions",
-                                if codex_connected {
-                                    button {
-                                        class: "sl-action sl-action-quiet",
-                                        r#type: "button",
-                                        disabled: refreshing_models(),
-                                        onclick: move |_| super::codex_sign_in::refresh_models(
-                                            refreshing_models,
-                                            reload,
-                                            toasts,
-                                        ),
-                                        if refreshing_models() { "Refreshing…" } else { "Refresh models" }
-                                    }
-                                } else if codex_needs_relogin {
-                                    button {
-                                        class: "sl-action",
-                                        r#type: "button",
-                                        disabled: codex_waiting(),
-                                        onclick: move |_| super::codex_sign_in::start_sign_in(
-                                            codex_status,
-                                            codex_status_revision,
-                                            codex_waiting,
-                                            reload,
-                                            toasts,
-                                        ),
-                                        if codex_waiting() { "Reconnecting…" } else { "Reconnect" }
-                                    }
-                                }
-                                button {
-                                    class: "sl-action sl-action-danger",
-                                    r#type: "button",
-                                    onclick: move |_| super::codex_sign_in::disconnect(reload, toasts),
-                                    "Disconnect"
-                                }
+                if provider.managed_by.as_deref() == Some("codex") {
+                    div {
+                        class: "sl-actions",
+                        if codex_connected {
+                            button {
+                                class: "sl-action sl-action-quiet",
+                                r#type: "button",
+                                disabled: refreshing_models(),
+                                onclick: move |_| super::codex_sign_in::refresh_models(
+                                    refreshing_models,
+                                    reload,
+                                    toasts,
+                                ),
+                                if refreshing_models() { "Refreshing…" } else { "Refresh models" }
                             }
-                        } else if !managed {
-                            if show_update() {
-                                CustomKeyUpdateRow {
-                                    provider: provider.clone(),
-                                    on_saved: move |_| show_update.set(false),
-                                }
-                            }
-                            div {
-                                class: "sl-actions",
-                                button {
-                                    class: "sl-action sl-action-quiet",
-                                    r#type: "button",
-                                    onclick: move |_| show_update.toggle(),
-                                    if show_update() { "Cancel update" } else { "Update key" }
-                                }
-                                button {
-                                    class: "sl-action sl-action-danger",
-                                    r#type: "button",
-                                    disabled: removing(),
-                                    onclick: on_remove,
-                                    if removing() { "Removing…" } else { "Remove provider" }
-                                }
+                        } else if codex_needs_relogin {
+                            button {
+                                class: "sl-action",
+                                r#type: "button",
+                                disabled: codex_waiting(),
+                                onclick: move |_| super::codex_sign_in::start_sign_in(
+                                    codex_status,
+                                    codex_status_revision,
+                                    codex_waiting,
+                                    reload,
+                                    toasts,
+                                ),
+                                if codex_waiting() { "Reconnecting…" } else { "Reconnect" }
                             }
                         }
+                        button {
+                            class: "sl-action sl-action-danger",
+                            r#type: "button",
+                            onclick: move |_| super::codex_sign_in::disconnect(reload, toasts),
+                            "Disconnect"
+                        }
+                    }
+                } else if !managed {
+                    if show_update() {
+                        CustomKeyUpdateRow {
+                            provider: provider.clone(),
+                            on_saved: move |_| show_update.set(false),
+                        }
+                    }
+                    div {
+                        class: "sl-actions",
+                        button {
+                            class: "sl-action sl-action-quiet",
+                            r#type: "button",
+                            onclick: move |_| show_update.toggle(),
+                            if show_update() { "Cancel update" } else { "Update key" }
+                        }
+                        button {
+                            class: "sl-action sl-action-danger",
+                            r#type: "button",
+                            disabled: removing(),
+                            onclick: on_remove,
+                            if removing() { "Removing…" } else { "Remove provider" }
+                        }
+                    }
+                }
             }
         }
     }
@@ -878,21 +818,14 @@ fn CustomProviderRow(
 #[component]
 fn CustomModelChip(model_pk: String, label: String, mut reload: Signal<u32>) -> Element {
     let mut toasts = use_context::<Signal<ToastState>>();
-    let mut removing = use_signal(|| false);
+    let removing = use_signal(|| false);
 
     let on_delete = move |_| {
-        if removing() {
-            return;
-        }
-        removing.set(true);
         let model_pk = model_pk.clone();
-        wasm_bindgen_futures::spawn_local(async move {
+        spawn_busy(removing, async move {
             match api::delete_custom_model(&model_pk).await {
                 Ok(()) => bump(&mut reload),
                 Err(e) => report_api_error(&mut toasts, "Remove custom model", e),
-            }
-            if let Ok(mut r) = removing.try_write() {
-                *r = false;
             }
         });
     };
@@ -916,9 +849,7 @@ fn CustomModelChip(model_pk: String, label: String, mut reload: Signal<u32>) -> 
 #[component]
 fn CustomKeyUpdateRow(provider: CustomProvider, on_saved: EventHandler<()>) -> Element {
     let mut toasts = use_context::<Signal<ToastState>>();
-    let mut key_input = use_signal(String::new);
-    let mut saving = use_signal(|| false);
-    let mut error_msg = use_signal(|| None::<String>);
+    let draft = use_key_draft();
     let mounted = use_mounted();
     let prop_provider = provider;
     let mut provider = use_signal(|| prop_provider.clone());
@@ -928,17 +859,7 @@ fn CustomKeyUpdateRow(provider: CustomProvider, on_saved: EventHandler<()>) -> E
         provider.set(prop_provider);
     }
 
-    let mut do_save = move || {
-        if saving() {
-            return;
-        }
-        let value = key_input.read().trim().to_string();
-        if value.is_empty() {
-            error_msg.set(Some("Paste a key first.".into()));
-            return;
-        }
-        saving.set(true);
-        error_msg.set(None);
+    let on_submit = move |value: String| {
         let p = provider.peek().clone();
         let mounted = mounted.clone();
         wasm_bindgen_futures::spawn_local(async move {
@@ -952,9 +873,7 @@ fn CustomKeyUpdateRow(provider: CustomProvider, on_saved: EventHandler<()>) -> E
             .await
             {
                 Ok(()) => {
-                    if let Ok(mut k) = key_input.try_write() {
-                        *k = String::new();
-                    }
+                    draft.clear_value();
                     toasts.write().push(
                         ToastKind::Success,
                         format!("“{}” key updated", p.display_name),
@@ -963,54 +882,23 @@ fn CustomKeyUpdateRow(provider: CustomProvider, on_saved: EventHandler<()>) -> E
                 }
                 Err(e) => {
                     let friendly = friendly_byok_error(&e);
-                    match error_msg.try_write() {
-                        Ok(mut em) => *em = Some(friendly),
-                        // Form is gone — a failed save must not be silent.
-                        Err(_) => toasts.write().push(
+                    // Form is gone — a failed save must not be silent.
+                    if !draft.show_error(friendly.clone()) {
+                        toasts.write().push(
                             ToastKind::Error,
                             format!("“{}” key: {friendly}", p.display_name),
-                        ),
+                        );
                     }
                 }
             }
-            if let Ok(mut s) = saving.try_write() {
-                *s = false;
-            }
+            draft.done();
         });
     };
-    let mut do_save_click = do_save.clone();
 
     rsx! {
         div {
             class: "flex flex-col gap-1.5",
-            div {
-                class: "flex gap-2",
-                input {
-                    r#type: "password",
-                    autocomplete: "off",
-                    spellcheck: "false",
-                    placeholder: "Paste new key…",
-                    class: "flex-1 min-w-0 bg-gray-800 border border-gray-700 text-cream text-xs rounded px-2 py-1.5 font-mono focus:outline-none focus:border-gold",
-                    value: "{key_input.read()}",
-                    oninput: move |evt| key_input.set(evt.value()),
-                    onkeydown: move |evt: KeyboardEvent| {
-                        if evt.key() == Key::Enter {
-                            evt.prevent_default();
-                            do_save();
-                        }
-                    },
-                }
-                button {
-                    class: "text-xs px-3 py-1.5 rounded font-medium disabled:opacity-50 flex-shrink-0",
-                    class: if saving() { "text-mute/60 border border-gray-700 bg-transparent" } else { "text-bg bg-gold hover:bg-amber" },
-                    disabled: saving(),
-                    onclick: move |_| do_save_click(),
-                    if saving() { "Saving…" } else { "Save" }
-                }
-            }
-            if let Some(ref err) = *error_msg.read() {
-                p { class: "text-xs text-red-400", "{err}" }
-            }
+            KeyForm { draft, placeholder: "Paste new key…", on_submit }
         }
     }
 }
@@ -1021,11 +909,11 @@ fn CustomKeyUpdateRow(provider: CustomProvider, on_saved: EventHandler<()>) -> E
 fn AddCustomModelRow(provider_id: String, mut reload: Signal<u32>) -> Element {
     let mut toasts = use_context::<Signal<ToastState>>();
     let mut model_id = use_signal(String::new);
-    let mut adding = use_signal(|| false);
+    let adding = use_signal(|| false);
     // Stash the id in a signal so both handlers can share one Copy closure.
     let provider_id = use_signal(|| provider_id);
 
-    let mut do_add = move || {
+    let do_add = move || {
         if adding() {
             return;
         }
@@ -1033,9 +921,8 @@ fn AddCustomModelRow(provider_id: String, mut reload: Signal<u32>) -> Element {
         if id.is_empty() {
             return;
         }
-        adding.set(true);
         let pid = provider_id.peek().clone();
-        wasm_bindgen_futures::spawn_local(async move {
+        spawn_busy(adding, async move {
             match api::add_custom_model(&pid, &id, &id).await {
                 Ok(_) => {
                     if let Ok(mut m) = model_id.try_write() {
@@ -1044,9 +931,6 @@ fn AddCustomModelRow(provider_id: String, mut reload: Signal<u32>) -> Element {
                     bump(&mut reload);
                 }
                 Err(e) => report_api_error(&mut toasts, "Add custom model", &e),
-            }
-            if let Ok(mut a) = adding.try_write() {
-                *a = false;
             }
         });
     };
@@ -1178,14 +1062,10 @@ fn ProviderCatalogDialog(
 #[component]
 fn DiscoverModelsButton(provider_id: &'static str) -> Element {
     let mut toasts = use_context::<Signal<ToastState>>();
-    let mut running = use_signal(|| false);
+    let running = use_signal(|| false);
 
     let on_click = move |_| {
-        if running() {
-            return;
-        }
-        running.set(true);
-        wasm_bindgen_futures::spawn_local(async move {
+        spawn_busy(running, async move {
             match api::discover_provider_models(provider_id).await {
                 Ok(true) => toasts.write().push(
                     ToastKind::Success,
@@ -1196,9 +1076,6 @@ fn DiscoverModelsButton(provider_id: &'static str) -> Element {
                     format!("{} models already up to date", label_for(provider_id)),
                 ),
                 Err(e) => report_api_error(&mut toasts, "Discover models", &e),
-            }
-            if let Ok(mut r) = running.try_write() {
-                *r = false;
             }
         });
     };
@@ -1222,7 +1099,7 @@ fn KeyRemoveRow(
     on_removed: EventHandler<&'static str>,
 ) -> Element {
     let mut toasts = use_context::<Signal<ToastState>>();
-    let mut removing = use_signal(|| false);
+    let removing = use_signal(|| false);
     let mounted = use_mounted();
 
     let on_remove = move |_| {
@@ -1232,15 +1109,11 @@ fn KeyRemoveRow(
         let msg = format!(
             "Remove the {provider_label} API key? Agents using {provider_label} models will error on the next dispatch."
         );
-        let confirmed = web_sys::window()
-            .and_then(|w| w.confirm_with_message(&msg).ok())
-            .unwrap_or(false);
-        if !confirmed {
+        if !confirm(&msg) {
             return;
         }
-        removing.set(true);
         let mounted = mounted.clone();
-        wasm_bindgen_futures::spawn_local(async move {
+        spawn_busy(removing, async move {
             match api::delete_provider_key(provider_id).await {
                 Ok(()) => {
                     toasts
@@ -1249,9 +1122,6 @@ fn KeyRemoveRow(
                     call_if_mounted(&mounted, on_removed, provider_id);
                 }
                 Err(e) => report_api_error(&mut toasts, "Remove provider key", e),
-            }
-            if let Ok(mut r) = removing.try_write() {
-                *r = false;
             }
         });
     };
@@ -1275,34 +1145,18 @@ fn ProviderKeyInput(
     let mut provider_keys = use_context::<Signal<ProviderKeysState>>();
     let mut pending_builtins = use_context::<Signal<PendingBuiltinKeysState>>();
     let mut toasts = use_context::<Signal<ToastState>>();
-    let mut key_input = use_signal(String::new);
-    let mut saving = use_signal(|| false);
-    let mut error_msg = use_signal(|| None::<String>);
+    let draft = use_key_draft();
     let mounted = use_mounted();
 
-    let mut do_save = move || {
-        if saving() {
-            return;
-        }
-        let value = key_input.read().trim().to_string();
-        if value.is_empty() {
-            error_msg.set(Some("Paste a key first.".into()));
-            return;
-        }
+    let on_submit = move |value: String| {
         // Snapshot old state first — server UPSERTs return 204 either way,
         // so this is the only way to tell updated vs saved.
         let was_set = provider_keys.read().summary.get(provider_id);
-        saving.set(true);
-        error_msg.set(None);
-        // Local signals die if the modal unmounts mid-save; use try_write(),
-        // not .set(), to avoid a panic. `toasts` is context, .write() is safe.
         let mounted = mounted.clone();
         wasm_bindgen_futures::spawn_local(async move {
             match api::set_provider_key(provider_id, &value).await {
                 Ok(()) => {
-                    if let Ok(mut k) = key_input.try_write() {
-                        *k = String::new();
-                    }
+                    draft.clear_value();
                     let verb = if was_set { "updated" } else { "saved" };
                     toasts.write().push(
                         ToastKind::Success,
@@ -1320,57 +1174,26 @@ fn ProviderKeyInput(
                     }
                 }
                 Err(e) => {
-                    // error_msg is user-facing; log the raw wire error to console.
+                    // The inline error is user-facing; log the raw wire error.
                     web_sys::console::warn_1(&format!("set_provider_key failed: {e}").into());
                     let friendly = friendly_byok_error(&e);
-                    match error_msg.try_write() {
-                        Ok(mut em) => *em = Some(friendly),
-                        // Form is gone — a failed save must not be silent.
-                        Err(_) => toasts.write().push(
+                    // Form is gone — a failed save must not be silent.
+                    if !draft.show_error(friendly.clone()) {
+                        toasts.write().push(
                             ToastKind::Error,
                             format!("{} key: {friendly}", label_for(provider_id)),
-                        ),
+                        );
                     }
                 }
             }
-            if let Ok(mut s) = saving.try_write() {
-                *s = false;
-            }
+            draft.done();
         });
     };
-    let mut do_save_click = do_save.clone();
 
     rsx! {
         div {
             class: "flex flex-col gap-1.5",
-            div {
-                class: "flex gap-2",
-                input {
-                    r#type: "password",
-                    autocomplete: "off",
-                    spellcheck: "false",
-                    placeholder: "Paste {provider_label} API key…",
-                    class: "flex-1 min-w-0 bg-gray-800 border border-gray-700 text-cream text-xs rounded px-2 py-1.5 font-mono focus:outline-none focus:border-gold",
-                    value: "{key_input.read()}",
-                    oninput: move |evt| key_input.set(evt.value()),
-                    onkeydown: move |evt: KeyboardEvent| {
-                        if evt.key() == Key::Enter {
-                            evt.prevent_default();
-                            do_save();
-                        }
-                    },
-                }
-                button {
-                    class: "text-xs px-3 py-1.5 rounded font-medium disabled:opacity-50 flex-shrink-0",
-                    class: if saving() { "text-mute/60 border border-gray-700 bg-transparent" } else { "text-bg bg-gold hover:bg-amber" },
-                    disabled: saving(),
-                    onclick: move |_| do_save_click(),
-                    if saving() { "Saving…" } else { "Save" }
-                }
-            }
-            if let Some(ref err) = *error_msg.read() {
-                p { class: "text-xs text-red-400", "{err}" }
-            }
+            KeyForm { draft, placeholder: format!("Paste {provider_label} API key…"), on_submit }
         }
     }
 }
@@ -1458,24 +1281,6 @@ mod tests {
             !dom.in_runtime(|| *running.peek()),
             "the mounted reactive effect must clear stale Refreshing progress"
         );
-    }
-
-    #[test]
-    fn codex_catalog_reopens_sign_in_only_when_relogin_is_needed() {
-        let healthy = crate::models::CodexStatus {
-            connected: true,
-            ..Default::default()
-        };
-        let expired = crate::models::CodexStatus {
-            connected: true,
-            needs_relogin: true,
-            ..Default::default()
-        };
-        assert!(codex_catalog_configured(&healthy));
-        assert!(!codex_catalog_configured(&expired));
-        assert!(!codex_catalog_configured(
-            &crate::models::CodexStatus::default()
-        ));
     }
 
     #[test]

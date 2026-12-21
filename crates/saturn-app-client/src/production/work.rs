@@ -1,5 +1,6 @@
-//! The selected agent’s live wait group, independent of Loadout readiness.
+//! The selected agent’s live wait group.
 
+use crate::helpers::avatar_crop::initial_for;
 use crate::models::{GraphState, UiState, WorkState};
 use crate::production::navigation::projection;
 use dioxus::prelude::*;
@@ -9,28 +10,17 @@ use saturn_app_client::surfaces::work::{WorkMap, WorkMapModel};
 use saturn_app_client::work_graph::WorkAgent;
 use std::collections::BTreeSet;
 
-#[derive(Clone, PartialEq)]
-struct MapProjection {
-    agents: Vec<AgentRow>,
-    pairs: BTreeSet<(String, String)>,
+#[derive(Clone, Copy)]
+pub(super) struct Dock {
+    place: Signal<Place>,
+    model: Memo<Option<WorkMapModel>>,
 }
 
-impl MapProjection {
-    fn model(&self, instance: &str, selected: &str) -> WorkMapModel {
-        WorkMapModel {
-            instance: instance.to_owned(),
-            agents: self.agents.clone(),
-            pairs: self.pairs.clone(),
-            selected: selected.to_owned(),
-        }
-    }
-}
-
-fn use_projection(
-    work: Option<Signal<WorkState>>,
-    graph: Signal<GraphState>,
-    ui: Signal<UiState>,
-) -> Memo<Option<MapProjection>> {
+pub(super) fn use_dock() -> Dock {
+    let work = try_use_context::<Signal<WorkState>>();
+    let graph = use_context::<Signal<GraphState>>();
+    let ui = use_context::<Signal<UiState>>();
+    let place = use_signal(|| Place::Inline);
     // A snapshot can contain an edge before it contains a row for the selected
     // endpoint. Keep that identity check reactive without rerunning the walk for
     // a rename, a fetch ticket, or a second callback along an existing arrow.
@@ -56,7 +46,7 @@ fn use_projection(
         let selected = selected()?;
         let pairs = pairs.read();
         #[cfg(test)]
-        GROUP_RUNS.with(|runs| runs.set(runs.get() + 1));
+        tests::count(&tests::GROUP_RUNS);
         let members = work.peek().graph.wait_group(&selected);
         if members.len() < 2 {
             return None;
@@ -68,26 +58,26 @@ fn use_projection(
             .collect();
         Some((members, pairs))
     });
-    use_memo(move || {
+    let model = use_memo(move || {
         let work = work?;
         let membership = membership.read();
         let (members, pairs) = membership.as_ref()?;
+        #[cfg(test)]
+        tests::count(&tests::MODEL_RUNS);
         let work = work.read();
         let graph = graph.read();
         let agents = members
             .iter()
             .filter_map(|id| work.graph.agent(id).map(|agent| member_row(&graph, agent)))
             .collect();
-        Some(MapProjection {
+        Some(WorkMapModel {
+            instance: format!("production-{}", place().name()),
             agents,
             pairs: pairs.clone(),
+            selected: selected()?,
         })
-    })
-}
-
-#[cfg(test)]
-thread_local! {
-    static GROUP_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    });
+    Dock { place, model }
 }
 
 fn member_row(graph: &GraphState, agent: &WorkAgent) -> AgentRow {
@@ -98,8 +88,8 @@ fn member_row(graph: &GraphState, agent: &WorkAgent) -> AgentRow {
     let name = node.map_or(agent.name.as_str(), |node| &node.title);
     let status = node.map_or_else(
         || match agent.status.as_str() {
-            "executing" | "working" => AgentStatus::Working,
-            "errored" | "error" => AgentStatus::Error,
+            "executing" => AgentStatus::Working,
+            "errored" => AgentStatus::Error,
             "reconnecting" => AgentStatus::Reconnecting,
             _ => AgentStatus::Idle,
         },
@@ -109,11 +99,7 @@ fn member_row(graph: &GraphState, agent: &WorkAgent) -> AgentRow {
         id: agent.id.clone(),
         name: name.to_owned(),
         role: node.and_then(|node| node.role.clone()).unwrap_or_default(),
-        initial: name
-            .chars()
-            .find(|c| !c.is_whitespace())
-            .map(|c| c.to_uppercase().collect())
-            .unwrap_or_else(|| "?".into()),
+        initial: initial_for(name),
         avatar_src: node
             .and_then(|node| node.avatar_path.as_deref())
             .map(crate::helpers::files::upload_url),
@@ -126,25 +112,6 @@ fn member_row(graph: &GraphState, agent: &WorkAgent) -> AgentRow {
 }
 
 pub(crate) mod window;
-
-#[derive(Clone, Copy)]
-pub(super) struct Dock {
-    place: Signal<Place>,
-    model: Memo<Option<WorkMapModel>>,
-}
-
-pub(super) fn use_dock() -> Dock {
-    let ui = use_context::<Signal<UiState>>();
-    let map = use_projection(try_use_context(), use_context(), ui);
-    let place = use_signal(|| Place::Inline);
-    let model = use_memo(move || {
-        let map = map.read();
-        let map = map.as_ref()?;
-        let selected = ui.read().selected_node.clone()?;
-        Some(map.model(&format!("production-{}", place().name()), &selected))
-    });
-    Dock { place, model }
-}
 
 impl Dock {
     pub(super) fn on_left(self) -> bool {
@@ -223,18 +190,26 @@ mod tests {
     use dioxus::dioxus_core::NoOpMutations;
     use saturn_app_client::work_graph::{WorkEdge, WorkGraph, WorkSnapshot};
     use std::cell::{Cell, RefCell};
+    use std::thread::LocalKey;
 
     type Inputs = (
         Signal<WorkState>,
         Signal<GraphState>,
         Signal<UiState>,
         Signal<String>,
+        Signal<Place>,
     );
     type Output = Option<WorkMapModel>;
     thread_local! {
         static INPUTS: RefCell<Option<Inputs>> = const { RefCell::new(None) };
         static OUTPUT: RefCell<Output> = const { RefCell::new(None) };
         static RENDERS: Cell<usize> = const { Cell::new(0) };
+        pub(super) static GROUP_RUNS: Cell<usize> = const { Cell::new(0) };
+        pub(super) static MODEL_RUNS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn count(runs: &'static LocalKey<Cell<usize>>) {
+        runs.with(|runs| runs.set(runs.get() + 1));
     }
 
     fn root() -> Element {
@@ -271,12 +246,12 @@ mod tests {
             ..Default::default()
         });
         let chat_draft = use_signal(String::new);
-        let map = use_projection(Some(work), graph, ui);
-        let selected = ui.read().selected_node.clone().unwrap_or_default();
-        INPUTS.with(|slot| *slot.borrow_mut() = Some((work, graph, ui, chat_draft)));
-        OUTPUT.with(|slot| {
-            *slot.borrow_mut() = map.read().as_ref().map(|map| map.model("test", &selected));
-        });
+        use_context_provider(|| work);
+        use_context_provider(|| graph);
+        use_context_provider(|| ui);
+        let dock = use_dock();
+        INPUTS.with(|slot| *slot.borrow_mut() = Some((work, graph, ui, chat_draft, dock.place)));
+        OUTPUT.with(|slot| *slot.borrow_mut() = dock.model.read().clone());
         let _ = chat_draft.read();
         RENDERS.with(|renders| renders.set(renders.get() + 1));
         rsx! {}
@@ -286,17 +261,24 @@ mod tests {
         OUTPUT.with(|slot| slot.borrow().clone())
     }
 
+    fn step(dom: &mut VirtualDom, change: impl FnOnce()) {
+        dom.in_runtime(change);
+        dom.render_immediate(&mut NoOpMutations);
+    }
+
     #[test]
     fn chat_edits_and_duplicate_callbacks_skip_wait_traversal_but_real_changes_update() {
-        GROUP_RUNS.with(|runs| runs.set(0));
-        RENDERS.with(|runs| runs.set(0));
+        for runs in [&GROUP_RUNS, &MODEL_RUNS, &RENDERS] {
+            runs.with(|runs| runs.set(0));
+        }
         let mut dom = VirtualDom::new(root);
         dom.rebuild_in_place();
-        let (mut work, mut graph, mut ui, mut chat_draft) =
+        let (mut work, mut graph, mut ui, mut chat_draft, mut place) =
             INPUTS.with(|slot| slot.borrow().unwrap());
         let initial = output();
         assert_eq!(GROUP_RUNS.with(Cell::get), 1);
         let model = initial.as_ref().unwrap();
+        assert_eq!(model.instance, "production-inline");
         assert_eq!(
             model.pairs,
             [("a".into(), "b".into()), ("b".into(), "a".into())].into()
@@ -305,47 +287,50 @@ mod tests {
         assert_eq!(model.agents[1].name, "b fallback");
         assert_eq!(model.agents[1].status, AgentStatus::Reconnecting);
 
-        dom.in_runtime(|| chat_draft.set("typing".into()));
-        dom.render_immediate(&mut NoOpMutations);
+        step(&mut dom, || chat_draft.set("typing".into()));
         assert!(
             RENDERS.with(Cell::get) > 1,
             "the parent must really rerender"
         );
         assert_eq!(GROUP_RUNS.with(Cell::get), 1);
         assert_eq!(output(), initial);
-        dom.in_runtime(|| {
+        step(&mut dom, || {
             work.write().graph.begin_fetch();
             assert!(work.write().graph.remove_callback("1"));
         });
-        dom.render_immediate(&mut NoOpMutations);
         assert_eq!(GROUP_RUNS.with(Cell::get), 1);
         assert_eq!(output(), initial);
 
-        dom.in_runtime(|| {
+        step(&mut dom, || {
             let mut graph = graph.write();
             let alice = graph.nodes.get_mut("a").unwrap();
             alice.title = "Renamed".into();
             alice.status = RuntimeStatus::Executing;
         });
-        dom.render_immediate(&mut NoOpMutations);
         let renamed = output().unwrap();
         assert_eq!(GROUP_RUNS.with(Cell::get), 1);
         assert_eq!(renamed.agents[0].name, "Renamed");
         assert_eq!(renamed.agents[0].status, AgentStatus::Working);
         assert_eq!(renamed.pairs, model.pairs);
 
-        dom.in_runtime(|| assert!(work.write().graph.remove_callback("2")));
-        dom.render_immediate(&mut NoOpMutations);
+        step(&mut dom, || {
+            assert!(work.write().graph.remove_callback("2"))
+        });
         let map = output().unwrap();
         let groups = GROUP_RUNS.with(Cell::get);
         assert!(groups > 1, "topology must refresh");
         assert_eq!(map.pairs, [("b".into(), "a".into())].into());
-        dom.in_runtime(|| chat_draft.set("still typing".into()));
-        dom.render_immediate(&mut NoOpMutations);
+        step(&mut dom, || chat_draft.set("still typing".into()));
+        assert_eq!(GROUP_RUNS.with(Cell::get), groups);
+        let models = MODEL_RUNS.with(Cell::get);
+        step(&mut dom, || ui.write().sidebar_open ^= true);
+        assert_eq!(GROUP_RUNS.with(Cell::get), groups);
+        assert_eq!(MODEL_RUNS.with(Cell::get), models);
+        step(&mut dom, || place.set(Place::Left));
+        assert_eq!(output().unwrap().instance, "production-left");
         assert_eq!(GROUP_RUNS.with(Cell::get), groups);
 
-        dom.in_runtime(|| ui.write().selected_node = Some("b".into()));
-        dom.render_immediate(&mut NoOpMutations);
+        step(&mut dom, || ui.write().selected_node = Some("b".into()));
         assert_eq!(output().unwrap().selected, "b");
         let selected_groups = GROUP_RUNS.with(Cell::get);
         assert!(selected_groups > groups);
@@ -362,22 +347,23 @@ mod tests {
                 .graph
                 .apply_snapshot(ticket, WorkSnapshot { agents, edges }));
         };
-        dom.in_runtime(|| replace_members(&mut work.write(), vec![fallback("a", "A")]));
-        dom.render_immediate(&mut NoOpMutations);
+        step(&mut dom, || {
+            replace_members(&mut work.write(), vec![fallback("a", "A")])
+        });
         assert_eq!(output(), None);
         assert_eq!(GROUP_RUNS.with(Cell::get), selected_groups);
-        dom.in_runtime(|| {
+        step(&mut dom, || {
             replace_members(
                 &mut work.write(),
                 vec![fallback("a", "A"), fallback("b", "Fresh B")],
             );
         });
-        dom.render_immediate(&mut NoOpMutations);
         assert_eq!(output().unwrap().agents[1].name, "Fresh B");
         let restored_groups = GROUP_RUNS.with(Cell::get);
         assert!(restored_groups > selected_groups);
-        dom.in_runtime(|| assert!(work.write().graph.remove_callback("3")));
-        dom.render_immediate(&mut NoOpMutations);
+        step(&mut dom, || {
+            assert!(work.write().graph.remove_callback("3"))
+        });
         assert_eq!(output(), None);
     }
 }

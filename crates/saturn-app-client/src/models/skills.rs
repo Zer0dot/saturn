@@ -21,8 +21,6 @@ pub struct AttachedSkillEntry {
     pub last_used_at: Option<i64>,
 }
 
-/// Bumped on every `skill.attached` / `skill.detached` event. The LOADOUT
-/// tab's list is a `use_resource` keyed on this, so scout/agent curation
-/// refreshes an open panel without holding rows in a context signal.
+/// Bumped on every `skill.attached` / `skill.detached` to refetch LOADOUT.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SkillLoadoutRevision(pub u32);

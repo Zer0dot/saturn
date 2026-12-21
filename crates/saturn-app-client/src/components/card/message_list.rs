@@ -25,19 +25,11 @@ pub fn MessageList(messages: Vec<InboxMessage>, agent_id: String) -> Element {
 
     // Best-effort preview; may go stale if a row processes before the click —
     // the response toast always carries the authoritative final counts.
-    let (unprocessed_count, callback_request_count) = {
-        let mut unprocessed = 0u32;
-        let mut callbacks = 0u32;
-        for m in &messages {
-            if !m.processed {
-                unprocessed += 1;
-                if matches!(m.msg_type, MessageType::CallbackRequest) {
-                    callbacks += 1;
-                }
-            }
-        }
-        (unprocessed, callbacks)
-    };
+    let unprocessed = || messages.iter().filter(|m| !m.processed);
+    let unprocessed_count = unprocessed().count() as u32;
+    let callback_request_count = unprocessed()
+        .filter(|m| matches!(m.msg_type, MessageType::CallbackRequest))
+        .count() as u32;
     let total_count = messages.len() as u32;
 
     rsx! {
@@ -72,7 +64,7 @@ pub fn MessageList(messages: Vec<InboxMessage>, agent_id: String) -> Element {
                 for msg in messages {
                     MessageRow {
                         key: "{msg.id}",
-                        msg: msg.clone(),
+                        msg,
                         agent_id: agent_id.clone(),
                         tick: t,
                     }
@@ -169,33 +161,11 @@ fn ClearInboxModal(
                                 }
                                 match result {
                                     Ok(resp) => {
-                                        let mut parts = vec![format!(
-                                            "Cleared {} message{}",
-                                            resp.deleted,
-                                            if resp.deleted == 1 { "" } else { "s" },
-                                        )];
-                                        if resp.callbacks_failed > 0 {
-                                            parts.push(format!(
-                                                "{} callback{} failed",
-                                                resp.callbacks_failed,
-                                                if resp.callbacks_failed == 1 { "" } else { "s" },
-                                            ));
-                                        }
-                                        if resp.auto_terminated_forks > 0 {
-                                            parts.push(format!(
-                                                "{} fork{} terminated",
-                                                resp.auto_terminated_forks,
-                                                if resp.auto_terminated_forks == 1 { "" } else { "s" },
-                                            ));
-                                        }
-                                        toasts.write().push(ToastKind::Info, parts.join(" — "));
-                                        call_if_mounted(&mounted, on_close, ());
+                                        toasts.write().push(ToastKind::Info, clear_inbox_summary(&resp));
                                     }
-                                    Err(e) => {
-                                        report_api_error(&mut toasts, "Clear inbox", e);
-                                        call_if_mounted(&mounted, on_close, ());
-                                    }
+                                    Err(e) => report_api_error(&mut toasts, "Clear inbox", e),
                                 }
+                                call_if_mounted(&mounted, on_close, ());
                             });
                         },
                         if clearing() {
@@ -211,10 +181,28 @@ fn ClearInboxModal(
     }
 }
 
+fn clear_inbox_summary(resp: &api::ClearInboxResponse) -> String {
+    let plural = |n: u32, noun: &str| format!("{n} {noun}{}", if n == 1 { "" } else { "s" });
+    let mut parts = vec![format!("Cleared {}", plural(resp.deleted, "message"))];
+    if resp.callbacks_failed > 0 {
+        parts.push(format!(
+            "{} failed",
+            plural(resp.callbacks_failed, "callback")
+        ));
+    }
+    if resp.auto_terminated_forks > 0 {
+        parts.push(format!(
+            "{} terminated",
+            plural(resp.auto_terminated_forks, "fork")
+        ));
+    }
+    parts.join(" — ")
+}
+
 #[component]
 fn MessageRow(msg: InboxMessage, agent_id: String, tick: u64) -> Element {
     let mut expanded = use_signal(|| false);
-    let _ = tick; // triggers re-render so relative_time recomputes
+    let _ = tick; // prop change forces re-render so relative_time recomputes
 
     // Sender label: UsersState (users) → raw id (agents) → current user (fallback).
     let current_user = use_context::<Signal<CurrentUserState>>();
@@ -252,7 +240,6 @@ fn MessageRow(msg: InboxMessage, agent_id: String, tick: u64) -> Element {
 
     let is_truncated = msg.payload.len() > 80;
     let msg_id = msg.id.clone();
-    let aid = agent_id.clone();
 
     let mut toasts = use_context::<Signal<ToastState>>();
     // Per-row delete state: disabled+spinning until SSE drains the row,
@@ -296,7 +283,7 @@ fn MessageRow(msg: InboxMessage, agent_id: String, tick: u64) -> Element {
                                 }
                                 deleting.set(true);
                                 let id = msg_id.clone();
-                                let agent = aid.clone();
+                                let agent = agent_id.clone();
                                 wasm_bindgen_futures::spawn_local(async move {
                                     if let Err(e) = api::delete_message(&agent, &id).await {
                                         // Reset for retry; success drops row via SSE.
@@ -321,13 +308,39 @@ fn MessageRow(msg: InboxMessage, agent_id: String, tick: u64) -> Element {
                 class: "text-gray-400 break-words",
                 onclick: move |_| {
                     if is_truncated {
-                        let current = expanded();
-                        expanded.set(!current);
+                        expanded.toggle();
                     }
                 },
                 cursor: if is_truncated { "pointer" } else { "default" },
                 "{content}"
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clear_inbox_summary_pluralizes_and_lists_only_nonzero_extras() {
+        let cases = [
+            ((0, 0, 0), "Cleared 0 messages"),
+            ((1, 0, 0), "Cleared 1 message"),
+            ((2, 1, 0), "Cleared 2 messages — 1 callback failed"),
+            (
+                (3, 2, 1),
+                "Cleared 3 messages — 2 callbacks failed — 1 fork terminated",
+            ),
+            ((1, 0, 2), "Cleared 1 message — 2 forks terminated"),
+        ];
+        for ((deleted, callbacks_failed, auto_terminated_forks), expected) in cases {
+            let resp = api::ClearInboxResponse {
+                deleted,
+                callbacks_failed,
+                auto_terminated_forks,
+            };
+            assert_eq!(clear_inbox_summary(&resp), expected);
         }
     }
 }

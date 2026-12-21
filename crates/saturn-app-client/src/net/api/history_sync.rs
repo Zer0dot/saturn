@@ -7,7 +7,7 @@ use serde::{de, Deserialize};
 use serde_json::json;
 use web_sys::{AbortController, RequestRedirect};
 
-use super::{fetch_me, post, AuthError, BASE_URL};
+use super::{fetch_me, post, AuthError};
 use crate::models::{
     history_now_ms, CurrentUserState, HistoryCheckpoint, HistoryEntry, HistoryMode,
     HistorySyncError, HistorySyncRequest, HistorySyncResponse, ReceiptStatus, User,
@@ -87,7 +87,8 @@ pub async fn sync_history(
     }
     let agent = saturn_app_client::canvas::encode_path_segment(agent);
     let cancel = Cancel(AbortController::new().map_err(|_| Transient)?);
-    let req = post(&format!("{BASE_URL}/agents/{agent}/history/sync"))
+    let req = post(format!("agents/{agent}/history/sync"))
+        .req
         .header("Saturn-History-Viewer", viewer)
         .redirect(RequestRedirect::Error)
         .abort_signal(Some(&cancel.0.signal()))

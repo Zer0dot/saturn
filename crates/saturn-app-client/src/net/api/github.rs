@@ -1,6 +1,8 @@
 use serde::Deserialize;
 
-use super::{api_call, api_call_unit, delete, get, post, put, BASE_URL};
+use serde_json::json;
+
+use super::{delete, get, post, put};
 use crate::models::{GithubAuthMode, GithubAuthState, GithubCandidate, GithubPatState, UserRef};
 
 /// One installed repository plus whether it's in the active canvas pool.
@@ -65,21 +67,16 @@ struct GithubStatusResponse {
     stale: bool,
     #[serde(default)]
     suspended: bool,
-    #[serde(default)]
     candidates: Option<Vec<GithubCandidate>>,
-    #[serde(default)]
     source: Option<String>,
-    #[serde(default)]
     owner_login: Option<String>,
     account_login: Option<String>,
     bot_login: Option<String>,
     repository_selection: Option<String>,
     connected_by: Option<UserRef>,
-    #[serde(default)]
     auth_mode: Option<String>,
     #[serde(default)]
     pat_configured: bool,
-    #[serde(default)]
     pat_login: Option<String>,
     #[serde(default)]
     pat_invalid: bool,
@@ -155,28 +152,10 @@ fn map_github_status(body: GithubStatusResponse) -> GithubAuthState {
 /// `force` adds `?refresh=1` to bypass the server's 60s reconcile cache
 /// (settings-panel open / pending-install landings).
 pub async fn fetch_github_status(force: bool) -> Result<GithubStatus, String> {
-    let url = if force {
-        format!("{BASE_URL}/auth/github/status?refresh=1")
-    } else {
-        format!("{BASE_URL}/auth/github/status")
-    };
-    let resp = get(&url)
-        .send()
-        .await
-        .map_err(|e| format!("fetch_github_status request failed: {e}"))?;
-
-    if !resp.ok() {
-        return Err(format!(
-            "fetch_github_status returned status {}",
-            resp.status()
-        ));
-    }
-
-    let body: GithubStatusResponse = resp
-        .json()
-        .await
-        .map_err(|e| format!("fetch_github_status parse failed: {e}"))?;
-
+    let query = if force { "?refresh=1" } else { "" };
+    let body: GithubStatusResponse = get(format!("auth/github/status{query}"))
+        .json::<_, String>("fetch_github_status")
+        .await?;
     Ok(GithubStatus {
         app_source: body.source.clone(),
         pat: map_github_pat(&body),
@@ -188,109 +167,81 @@ pub async fn fetch_github_status(force: bool) -> Result<GithubStatus, String> {
 /// `PUT /auth/github/pat`: store (or replace) a personal access token —
 /// validated server-side against GitHub before anything is written.
 pub async fn put_github_pat(token: String) -> Result<(), String> {
-    let body = serde_json::json!({ "token": token });
-    api_call_unit(
-        put(&format!("{BASE_URL}/auth/github/pat")),
-        Some(&body),
-        "put_github_pat",
-        true,
-    )
-    .await
+    put("auth/github/pat")
+        .body(json!({ "token": token }))
+        .verbose()
+        .unit("put_github_pat")
+        .await
 }
 
 /// `DELETE /auth/github/pat`: forget the stored token (local-only).
 pub async fn delete_github_pat() -> Result<(), String> {
-    api_call_unit(
-        delete(&format!("{BASE_URL}/auth/github/pat")),
-        None,
-        "delete_github_pat",
-        true,
-    )
-    .await
+    delete("auth/github/pat")
+        .verbose()
+        .unit("delete_github_pat")
+        .await
 }
 
 /// `POST /auth/github/mode`: pick the active credential (`"app"` | `"pat"`).
 pub async fn post_github_auth_mode(mode: &str) -> Result<(), String> {
-    let body = serde_json::json!({ "mode": mode });
-    api_call_unit(
-        post(&format!("{BASE_URL}/auth/github/mode")),
-        Some(&body),
-        "post_github_auth_mode",
-        true,
-    )
-    .await
+    post("auth/github/mode")
+        .body(json!({ "mode": mode }))
+        .verbose()
+        .unit("post_github_auth_mode")
+        .await
 }
 
 /// `POST /auth/github/installation`: connect one of the live installations
 /// offered by the picker.
 pub async fn post_github_select_installation(installation_id: i64) -> Result<(), String> {
-    let body = serde_json::json!({ "installation_id": installation_id });
-    api_call_unit(
-        post(&format!("{BASE_URL}/auth/github/installation")),
-        Some(&body),
-        "post_github_select_installation",
-        true,
-    )
-    .await
+    post("auth/github/installation")
+        .body(json!({ "installation_id": installation_id }))
+        .verbose()
+        .unit("post_github_select_installation")
+        .await
 }
 
 /// `POST /auth/github/disconnect` — uninstalls the App from its account on
 /// GitHub, then clears local state; 502 when GitHub is unreachable.
 pub async fn post_github_disconnect() -> Result<(), String> {
-    api_call_unit(
-        post(&format!("{BASE_URL}/auth/github/disconnect")),
-        None,
-        "post_github_disconnect",
-        false,
-    )
-    .await
+    post("auth/github/disconnect")
+        .unit("post_github_disconnect")
+        .await
 }
 
 /// `POST /auth/github/app/deprovision`: drops the self-provisioned App's key
 /// and installation; 409 for config/env Apps (no DB row to deprovision).
 pub async fn post_github_app_deprovision() -> Result<(), String> {
-    api_call_unit(
-        post(&format!("{BASE_URL}/auth/github/app/deprovision")),
-        None,
-        "post_github_app_deprovision",
-        true,
-    )
-    .await
+    post("auth/github/app/deprovision")
+        .verbose()
+        .unit("post_github_app_deprovision")
+        .await
 }
 
 /// `GET /auth/github/repositories`: installed repos with pool flags.
 pub async fn fetch_github_repositories() -> Result<GithubRepoList, String> {
-    api_call(
-        get(&format!("{BASE_URL}/auth/github/repositories")),
-        None,
-        "fetch_github_repositories",
-        true,
-    )
-    .await
+    get("auth/github/repositories")
+        .verbose()
+        .json("fetch_github_repositories")
+        .await
 }
 
 /// `DELETE /auth/github/pool`: the pool opens no repository.
 #[cfg_attr(not(feature = "ui-production"), allow(dead_code))]
 pub async fn delete_github_pool() -> Result<(), String> {
-    api_call_unit(
-        delete(&format!("{BASE_URL}/auth/github/pool")),
-        None,
-        "delete_github_pool",
-        true,
-    )
-    .await
+    delete("auth/github/pool")
+        .verbose()
+        .unit("delete_github_pool")
+        .await
 }
 
 /// `PUT /auth/github/pool`: an empty list selects All; a nonempty list stays Selected.
 pub async fn put_github_pool(repo_ids: Vec<i64>) -> Result<(), String> {
-    let body = serde_json::json!({ "repo_ids": repo_ids });
-    api_call_unit(
-        put(&format!("{BASE_URL}/auth/github/pool")),
-        Some(&body),
-        "put_github_pool",
-        true,
-    )
-    .await
+    put("auth/github/pool")
+        .body(json!({ "repo_ids": repo_ids }))
+        .verbose()
+        .unit("put_github_pool")
+        .await
 }
 
 #[cfg(test)]
@@ -309,15 +260,15 @@ mod status_tests {
     fn grant_repo_distinguishes_allow_deny_and_missing() {
         for (json, expected) in [
             (
-                serde_json::json!({ "connected": true, "can": { "grant_repo": true } }),
+                json!({ "connected": true, "can": { "grant_repo": true } }),
                 Some(true),
             ),
             (
-                serde_json::json!({ "connected": true, "can": { "grant_repo": false } }),
+                json!({ "connected": true, "can": { "grant_repo": false } }),
                 Some(false),
             ),
-            (serde_json::json!({ "connected": true, "can": {} }), None),
-            (serde_json::json!({ "connected": true }), None),
+            (json!({ "connected": true, "can": {} }), None),
+            (json!({ "connected": true }), None),
         ] {
             let status: GithubStatusResponse = serde_json::from_value(json).unwrap();
             assert_eq!(status.can.grant_repo, expected);
@@ -326,90 +277,136 @@ mod status_tests {
     }
 
     #[test]
-    fn pat_fields_absent_defaults_to_app_mode() {
-        // Older servers without PAT support must map to a benign default.
-        let p = parse_pat(serde_json::json!({
-            "connected": false, "provisioned": false, "key_error": false
-        }));
-        assert_eq!(p, GithubPatState::default());
-        assert_eq!(p.mode, GithubAuthMode::App);
+    fn pat_half_maps_mode_login_and_flags() {
+        use GithubAuthMode::{App, Pat};
+        assert_eq!(GithubPatState::default().mode, App);
+        let octocat = Some("octocat".to_string());
+        for (json, expected) in [
+            // Older servers without PAT support must map to a benign default.
+            (
+                json!({"connected": false, "provisioned": false, "key_error": false}),
+                GithubPatState::default(),
+            ),
+            (
+                json!({"connected": false, "provisioned": false, "key_error": false,
+                    "auth_mode": "pat", "pat_configured": true, "pat_login": "octocat",
+                    "pat_invalid": true, "pat_stale": true}),
+                GithubPatState {
+                    mode: Pat,
+                    configured: true,
+                    login: octocat.clone(),
+                    invalid: true,
+                    stale: true,
+                    key_error: false,
+                },
+            ),
+            (
+                json!({"connected": true, "provisioned": true, "key_error": false,
+                    "auth_mode": "app", "pat_configured": true, "pat_login": "octocat"}),
+                GithubPatState {
+                    mode: App,
+                    configured: true,
+                    login: octocat,
+                    ..Default::default()
+                },
+            ),
+            (
+                json!({"connected": false, "provisioned": false, "key_error": false,
+                    "auth_mode": "pat", "pat_configured": true, "pat_key_error": true}),
+                GithubPatState {
+                    mode: Pat,
+                    configured: true,
+                    key_error: true,
+                    ..Default::default()
+                },
+            ),
+        ] {
+            assert_eq!(parse_pat(json.clone()), expected, "{json}");
+        }
     }
 
     #[test]
-    fn pat_active_mode_carries_login_and_flags() {
-        let p = parse_pat(serde_json::json!({
-            "connected": false, "provisioned": false, "key_error": false,
-            "auth_mode": "pat", "pat_configured": true, "pat_login": "octocat",
-            "pat_invalid": true, "pat_stale": true
-        }));
-        assert_eq!(p.mode, GithubAuthMode::Pat);
-        assert!(p.configured);
-        assert_eq!(p.login.as_deref(), Some("octocat"));
-        assert!(p.invalid);
-        assert!(p.stale);
-        assert!(!p.key_error);
-    }
-
-    #[test]
-    fn pat_configured_but_app_active_keeps_app_mode() {
-        let p = parse_pat(serde_json::json!({
-            "connected": true, "provisioned": true, "key_error": false,
-            "auth_mode": "app", "pat_configured": true, "pat_login": "octocat"
-        }));
-        assert_eq!(p.mode, GithubAuthMode::App);
-        assert!(p.configured);
-        assert_eq!(p.login.as_deref(), Some("octocat"));
-    }
-
-    #[test]
-    fn pat_key_error_carries_through() {
-        let p = parse_pat(serde_json::json!({
-            "connected": false, "provisioned": false, "key_error": false,
-            "auth_mode": "pat", "pat_configured": true, "pat_key_error": true
-        }));
-        assert!(p.key_error);
-        assert!(!p.invalid);
-    }
-
-    #[test]
-    fn key_error_takes_precedence() {
-        // source/owner present alongside key_error; key_error still wins.
-        let s = parse(serde_json::json!({
-            "configured": false, "connected": false, "provisioned": false,
-            "url_configured": true, "key_error": true, "source": "manifest",
-            "owner_login": "acme"
-        }));
-        assert_eq!(s, GithubAuthState::KeyError);
-    }
-
-    #[test]
-    fn no_app_is_not_provisioned() {
-        let s = parse(serde_json::json!({
-            "connected": false, "provisioned": false, "key_error": false
-        }));
-        assert_eq!(s, GithubAuthState::NotProvisioned);
-    }
-
-    #[test]
-    fn app_unreachable_beats_stale_connected_row() {
-        // The App is gone on GitHub: that wins over the last-known install.
-        let s = parse(serde_json::json!({
-            "connected": true, "provisioned": true, "key_error": false,
-            "app_unreachable": true, "source": "manifest", "owner_login": "acme",
-            "account_login": "acme", "bot_login": "saturn[bot]"
-        }));
-        assert_eq!(
-            s,
-            GithubAuthState::AppUnreachable {
-                source: Some("manifest".into()),
-                owner_login: Some("acme".into()),
-            }
-        );
+    fn status_maps_to_connect_panel_state_in_precedence_order() {
+        let connected =
+            |selection: &str, source: Option<&str>, suspended, stale| GithubAuthState::Connected {
+                account: "acme".into(),
+                bot_login: "saturn[bot]".into(),
+                repository_selection: selection.into(),
+                connected_by: None,
+                source: source.map(Into::into),
+                suspended,
+                stale,
+            };
+        for (json, expected) in [
+            // key_error wins over source/owner and even a stale connected row.
+            (
+                json!({"configured": false, "connected": false, "provisioned": false,
+                    "url_configured": true, "key_error": true, "source": "manifest",
+                    "owner_login": "acme"}),
+                GithubAuthState::KeyError,
+            ),
+            (
+                json!({"configured": false, "connected": true, "provisioned": false,
+                    "url_configured": true, "key_error": true, "account_login": "acme",
+                    "bot_login": "saturn[bot]", "repository_selection": "selected"}),
+                GithubAuthState::KeyError,
+            ),
+            (
+                json!({"connected": false, "provisioned": false, "key_error": false}),
+                GithubAuthState::NotProvisioned,
+            ),
+            // The App is gone on GitHub: that wins over the last-known install.
+            (
+                json!({"connected": true, "provisioned": true, "key_error": false,
+                    "app_unreachable": true, "source": "manifest", "owner_login": "acme",
+                    "account_login": "acme", "bot_login": "saturn[bot]"}),
+                GithubAuthState::AppUnreachable {
+                    source: Some("manifest".into()),
+                    owner_login: Some("acme".into()),
+                },
+            ),
+            (
+                json!({"configured": true, "connected": false, "provisioned": true,
+                    "url_configured": true, "key_error": false,
+                    "source": "manifest", "owner_login": "acme-org"}),
+                GithubAuthState::Provisioned {
+                    source: Some("manifest".into()),
+                    owner_login: Some("acme-org".into()),
+                },
+            ),
+            (
+                json!({"configured": true, "connected": true, "provisioned": true,
+                    "url_configured": true, "key_error": false, "source": "manifest",
+                    "account_login": "acme", "bot_login": "saturn[bot]",
+                    "repository_selection": "selected"}),
+                connected("selected", Some("manifest"), false, false),
+            ),
+            (
+                json!({"connected": true, "provisioned": true, "key_error": false,
+                    "suspended": true, "stale": true, "account_login": "acme",
+                    "bot_login": "saturn[bot]", "repository_selection": "all"}),
+                connected("all", None, true, true),
+            ),
+            (
+                json!({"connected": true, "provisioned": true, "key_error": false,
+                    "suspended": true, "account_login": "acme",
+                    "bot_login": "saturn[bot]", "repository_selection": "all"}),
+                connected("all", None, true, false),
+            ),
+            (
+                json!({"connected": true, "provisioned": true, "key_error": false,
+                    "stale": true, "account_login": "acme",
+                    "bot_login": "saturn[bot]", "repository_selection": "all"}),
+                connected("all", None, false, true),
+            ),
+        ] {
+            assert_eq!(parse(json.clone()), expected, "{json}");
+        }
     }
 
     #[test]
     fn candidates_map_to_pick_installation() {
-        let s = parse(serde_json::json!({
+        let s = parse(json!({
             "connected": false, "provisioned": true, "key_error": false,
             "candidates": [
                 {"installation_id": 1, "account_login": "octocat",
@@ -426,74 +423,5 @@ mod status_tests {
             }
             other => panic!("expected PickInstallation, got {other:?}"),
         }
-    }
-
-    #[test]
-    fn suspended_and_stale_carry_into_connected() {
-        let s = parse(serde_json::json!({
-            "connected": true, "provisioned": true, "key_error": false,
-            "suspended": true, "stale": true,
-            "account_login": "acme", "bot_login": "saturn[bot]",
-            "repository_selection": "all"
-        }));
-        match s {
-            GithubAuthState::Connected {
-                suspended, stale, ..
-            } => {
-                assert!(suspended);
-                assert!(stale);
-            }
-            other => panic!("expected Connected, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn key_error_wins_even_when_install_row_is_stale() {
-        // key_error must win even over a stale connected:true install row.
-        let s = parse(serde_json::json!({
-            "configured": false, "connected": true, "provisioned": false,
-            "url_configured": true, "key_error": true,
-            "account_login": "acme", "bot_login": "saturn[bot]",
-            "repository_selection": "selected"
-        }));
-        assert_eq!(s, GithubAuthState::KeyError);
-    }
-
-    #[test]
-    fn provisioned_not_installed_carries_source_and_owner() {
-        let s = parse(serde_json::json!({
-            "configured": true, "connected": false, "provisioned": true,
-            "url_configured": true, "key_error": false,
-            "source": "manifest", "owner_login": "acme-org"
-        }));
-        assert_eq!(
-            s,
-            GithubAuthState::Provisioned {
-                source: Some("manifest".into()),
-                owner_login: Some("acme-org".into()),
-            }
-        );
-    }
-
-    #[test]
-    fn installed_is_connected() {
-        let s = parse(serde_json::json!({
-            "configured": true, "connected": true, "provisioned": true,
-            "url_configured": true, "key_error": false, "source": "manifest",
-            "account_login": "acme", "bot_login": "saturn[bot]",
-            "repository_selection": "selected"
-        }));
-        assert_eq!(
-            s,
-            GithubAuthState::Connected {
-                account: "acme".into(),
-                bot_login: "saturn[bot]".into(),
-                repository_selection: "selected".into(),
-                connected_by: None,
-                source: Some("manifest".into()),
-                suspended: false,
-                stale: false,
-            }
-        );
     }
 }

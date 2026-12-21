@@ -215,25 +215,26 @@ pub fn McpDetailModal(integration: Integration, on_close: EventHandler<()>) -> E
     rsx! {
         DetailModal {
             title: integration.name.clone(),
-            badge_text: kind_label.to_string(),
-            badge_class: "bg-gray-800 text-gray-300".to_string(),
+            badge_text: kind_label,
+            badge_class: "bg-gray-800 text-gray-300",
             header_truncate: true,
             agent_id: integration.agent_id.clone(),
             integration_id: integration.id.clone(),
-            remove_noun: "MCP integration".to_string(),
-            removed_toast: "MCP integration removed".to_string(),
+            noun: "MCP integration",
+            removed_toast: "MCP integration removed",
+            hint: "To change the server, rotate credentials, or reconnect, ask the agent — for example: \u{201C}Recreate this MCP integration with a new token.\u{201D} Direct edit isn't wired yet.",
             on_close: move |_| on_close.call(()),
 
             div {
                 class: "px-4 py-3 space-y-3 text-xs text-gray-300",
 
-                DetailField { label: "Status".to_string(),
+                DetailField { label: "Status",
                     span { class: "{status_class}", "{status_label}" }
                 }
 
                 McpAuthorize { integration_id: integration.id.clone(), name: integration.name.clone(), status: cfg.status }
 
-                DetailField { label: "Server target".to_string(),
+                DetailField { label: "Server target",
                     div {
                         class: "px-2 py-1.5 bg-gray-950 border border-gray-800 rounded font-mono text-[11px] text-gray-200 break-all",
                         "{cfg.server_target}"
@@ -241,13 +242,13 @@ pub fn McpDetailModal(integration: Integration, on_close: EventHandler<()>) -> E
                 }
 
                 if let (Some(label), Some(class)) = (cred_label, cred_class) {
-                    DetailField { label: "Credentials".to_string(),
+                    DetailField { label: "Credentials",
                         span { class: "{class}", "{label}" }
                     }
                 }
 
                 if let Some(err) = cfg.last_error.as_ref() {
-                    DetailField { label: "Last error".to_string(),
+                    DetailField { label: "Last error",
                         div {
                             class: "px-2 py-1.5 bg-red-900/20 border border-red-900/40 rounded text-[11px] text-red-300 whitespace-pre-wrap break-words",
                             "{err}"
@@ -282,14 +283,6 @@ pub fn McpDetailModal(integration: Integration, on_close: EventHandler<()>) -> E
                             }
                         }
                     }
-                }
-            }
-
-            div {
-                class: "px-4 py-2 border-t border-gray-800 bg-gray-950/50",
-                div {
-                    class: "text-[10px] text-gray-500 leading-relaxed",
-                    "To change the server, rotate credentials, or reconnect, ask the agent — for example: \u{201C}Recreate this MCP integration with a new token.\u{201D} Direct edit isn't wired yet."
                 }
             }
         }

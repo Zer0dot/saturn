@@ -320,52 +320,48 @@ mod tests {
         assert!(!env!("SATURN_VERSION").is_empty());
     }
 
+    fn parse(args: &[&str]) -> super::Cli {
+        super::Cli::try_parse_from(args).unwrap()
+    }
+
     #[test]
     fn version_flags_parse_and_stay_distinct() {
-        let cli = super::Cli::try_parse_from(["saturn", "-V"]).unwrap();
+        let cli = parse(&["saturn", "-V"]);
         assert!(cli.version && !cli.launcher_version);
-        let cli = super::Cli::try_parse_from(["saturn", "--version"]).unwrap();
-        assert!(cli.version);
-        let cli = super::Cli::try_parse_from(["saturn", "--launcher-version"]).unwrap();
+        assert!(parse(&["saturn", "--version"]).version);
+        let cli = parse(&["saturn", "--launcher-version"]);
         assert!(cli.launcher_version && !cli.version);
         // Global like every other flag: subcommand position must keep working.
-        let cli = super::Cli::try_parse_from(["saturn", "up", "-V"]).unwrap();
-        assert!(cli.version);
-        let cli = super::Cli::try_parse_from(["saturn", "status", "--launcher-version"]).unwrap();
-        assert!(cli.launcher_version);
+        assert!(parse(&["saturn", "up", "-V"]).version);
+        assert!(parse(&["saturn", "status", "--launcher-version"]).launcher_version);
     }
 
     #[test]
-    fn legacy_optout_does_not_disable_codex() {
-        for args in [
-            vec!["saturn", "--no-claude-oauth"],
-            vec!["saturn", "up", "--no-claude-oauth"],
-        ] {
-            let cli = super::Cli::try_parse_from(args).unwrap();
-            assert!(cli.no_claude_oauth);
-            assert!(!cli.no_codex_oauth);
-        }
-    }
-
-    #[test]
-    fn max_concurrent_flag_parses() {
-        let cli = super::Cli::try_parse_from(["saturn", "up", "--max-concurrent", "10"]).unwrap();
+    fn max_concurrent_and_bind_flags_parse() {
+        let cli = parse(&["saturn", "up", "--max-concurrent", "10"]);
         assert_eq!(cli.max_concurrent, Some(10));
+        let cli = parse(&["saturn", "up", "--bind", "0.0.0.0"]);
+        assert_eq!(cli.bind, Some(std::net::Ipv4Addr::UNSPECIFIED));
     }
 
     #[test]
     fn backend_flags_parse_globally_and_exclude_each_other() {
-        let cli = super::Cli::try_parse_from(["saturn", "up", "--native"]).unwrap();
+        let cli = parse(&["saturn", "up", "--native"]);
         assert!(cli.native && !cli.vm);
-        let cli = super::Cli::try_parse_from(["saturn", "--vm", "status"]).unwrap();
+        let cli = parse(&["saturn", "--vm", "status"]);
         assert!(cli.vm && !cli.native);
         assert!(super::Cli::try_parse_from(["saturn", "--vm", "--native", "up"]).is_err());
     }
 
     #[test]
-    fn bind_flag_parses() {
-        let cli = super::Cli::try_parse_from(["saturn", "up", "--bind", "0.0.0.0"]).unwrap();
-        assert_eq!(cli.bind, Some(std::net::Ipv4Addr::UNSPECIFIED));
+    fn legacy_optout_does_not_disable_codex() {
+        for args in [
+            &["saturn", "--no-claude-oauth"][..],
+            &["saturn", "up", "--no-claude-oauth"],
+        ] {
+            let cli = parse(args);
+            assert!(cli.no_claude_oauth && !cli.no_codex_oauth);
+        }
     }
 
     #[test]
