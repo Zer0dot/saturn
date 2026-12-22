@@ -32,79 +32,54 @@ fn busy_action_is_natively_disabled_and_announces_busy() {
     assert!(html.contains("type=\"button\""));
 }
 
-#[test]
-fn editor_reports_conflict_without_dropping_the_controlled_draft() {
-    let html = render(|| {
-        rsx! {
-            StagedTextEditor {
-                id: "instructions", label: "Instructions", description: "Shared guidance",
-                value: "Keep my draft", dirty: true, state: EditorState::Conflict,
-                on_input: |_| {}, on_apply: |_| {}, on_reset: |_| {},
-            }
+#[component]
+fn Editor(value: String, dirty: bool, state: EditorState, readonly: bool) -> Element {
+    rsx! {
+        StagedTextEditor {
+            id: "instructions", label: "Instructions", description: "Shared guidance",
+            value, dirty, state, readonly,
+            on_input: |_| {}, on_apply: |_| {}, on_reset: |_| {},
         }
-    });
-    assert!(html.contains("Keep my draft"));
-    assert!(html.contains("Changed elsewhere. Draft kept."));
-    assert!(html.contains("aria-describedby=\"instructions-description\""));
-    assert!(html.contains("role=\"status\""));
-    assert_eq!(html.matches("disabled").count(), 1);
+    }
 }
 
 #[test]
-fn clean_conflict_can_reset_to_the_new_baseline_but_cannot_apply() {
-    let html = render(|| {
-        rsx! {
-            StagedTextEditor {
-                id: "instructions", label: "Instructions", description: "Shared guidance",
-                value: "Saved", dirty: false, state: EditorState::Conflict,
-                on_input: |_| {}, on_apply: |_| {}, on_reset: |_| {},
-            }
+fn editor_enables_only_the_mutations_its_state_allows() {
+    let conflict_kept: &[&str] = &[
+        "Keep my draft",
+        "Changed elsewhere. Draft kept.",
+        "aria-describedby=\"instructions-description\"",
+        "role=\"status\"",
+    ];
+    for (value, dirty, state, readonly, disabled, present) in [
+        (
+            "Keep my draft",
+            true,
+            EditorState::Conflict,
+            false,
+            1,
+            conflict_kept,
+        ),
+        // A clean conflict can reset to the new baseline but cannot apply.
+        ("Saved", false, EditorState::Conflict, false, 1, &[]),
+        ("Saved", false, EditorState::Ready, false, 2, &[]),
+        ("Saved", false, EditorState::Conflict, true, 2, &[]),
+        ("Saved", true, EditorState::Ready, true, 2, &["readonly"]),
+    ] {
+        let props = EditorProps {
+            value: value.into(),
+            dirty,
+            state,
+            readonly,
+        };
+        let mut dom = VirtualDom::new_with_props(Editor, props);
+        dom.rebuild_in_place();
+        let html = dioxus_ssr::render(&dom);
+        assert_eq!(html.matches("disabled").count(), disabled, "{html}");
+        for needle in present {
+            assert!(html.contains(needle), "{needle}: {html}");
         }
-    });
-    assert_eq!(html.matches("disabled").count(), 1);
-}
-
-#[test]
-fn clean_ready_editor_has_no_enabled_mutations() {
-    let html = render(|| {
-        rsx! {
-            StagedTextEditor {
-                id: "instructions", label: "Instructions", description: "Shared guidance",
-                value: "Saved", dirty: false, state: EditorState::Ready,
-                on_input: |_| {}, on_apply: |_| {}, on_reset: |_| {},
-            }
-        }
-    });
-    assert_eq!(html.matches("disabled").count(), 2);
-}
-
-#[test]
-fn readonly_conflict_does_not_enable_reset() {
-    let html = render(|| {
-        rsx! {
-            StagedTextEditor {
-                id: "instructions", label: "Instructions", description: "Shared guidance",
-                value: "Saved", dirty: false, state: EditorState::Conflict, readonly: true,
-                on_input: |_| {}, on_apply: |_| {}, on_reset: |_| {},
-            }
-        }
-    });
-    assert_eq!(html.matches("disabled").count(), 2);
-}
-
-#[test]
-fn readonly_editor_never_offers_enabled_mutations() {
-    let html = render(|| {
-        rsx! {
-            StagedTextEditor {
-                id: "instructions", label: "Instructions", description: "Shared guidance",
-                value: "Saved", dirty: true, state: EditorState::Ready, readonly: true,
-                on_input: |_| {}, on_apply: |_| {}, on_reset: |_| {},
-            }
-        }
-    });
-    assert!(html.contains("readonly"));
-    assert_eq!(html.matches("disabled").count(), 2);
+    }
 }
 
 #[test]

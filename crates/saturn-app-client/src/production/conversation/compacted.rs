@@ -260,7 +260,7 @@ mod tests {
     }
 
     fn project(rows: &[HistoryEntry]) -> Vec<TranscriptEntry> {
-        super::super::history::entries_with_stream(rows, vec![], "agent", "Agent", "u", None)
+        super::super::history::entries_with_stream(rows, vec![], "agent", "u", None)
     }
 
     #[test]

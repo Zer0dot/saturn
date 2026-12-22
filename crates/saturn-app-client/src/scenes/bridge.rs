@@ -1,10 +1,10 @@
 use super::{
     engine::SRCDOC,
-    listener::Listener,
     model::{Event as Input, Place, Scene},
     resources,
     window::random_id,
 };
+use crate::dom::{element, Listener};
 use dioxus::prelude::*;
 use serde_json::{json, Value};
 use std::{cell::Cell, rc::Rc};
@@ -12,11 +12,7 @@ use wasm_bindgen::JsCast;
 use web_sys::{HtmlIFrameElement, MessageChannel, MessageEvent, Window};
 
 fn frame(id: &str) -> Option<HtmlIFrameElement> {
-    web_sys::window()?
-        .document()?
-        .get_element_by_id(id)?
-        .dyn_into()
-        .ok()
+    element(id)
 }
 
 fn init(

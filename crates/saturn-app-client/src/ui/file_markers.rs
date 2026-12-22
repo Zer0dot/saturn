@@ -19,23 +19,17 @@ pub fn parse_file_markers(text: &str) -> Vec<FileMarkerToken<'_>> {
         };
         let inner = &after_tag[..end_rel]; // "filename (mime/type)"
         let after_close = inner_start + end_rel + 1;
-        if let Some((filename, mime_rest)) = inner.rsplit_once(" (") {
-            if start > cursor {
-                out.push(FileMarkerToken::Text(&text[cursor..start]));
-            }
-            let mime_type = mime_rest.trim_end_matches(')');
-            out.push(FileMarkerToken::File {
-                filename: filename.to_string(),
-                mime: mime_type.to_string(),
-            });
-            cursor = after_close;
-        } else {
-            if start > cursor {
-                out.push(FileMarkerToken::Text(&text[cursor..start]));
-            }
-            out.push(FileMarkerToken::Text(&text[start..after_close]));
-            cursor = after_close;
+        if start > cursor {
+            out.push(FileMarkerToken::Text(&text[cursor..start]));
         }
+        out.push(match inner.rsplit_once(" (") {
+            Some((filename, mime)) => FileMarkerToken::File {
+                filename: filename.to_string(),
+                mime: mime.trim_end_matches(')').to_string(),
+            },
+            None => FileMarkerToken::Text(&text[start..after_close]),
+        });
+        cursor = after_close;
     }
     if cursor < text.len() {
         out.push(FileMarkerToken::Text(&text[cursor..]));

@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use crate::models::{PendingAttachment, PendingFile};
 
@@ -14,18 +14,17 @@ pub(crate) fn pending_attachment_meta(
             let mime = files
                 .iter()
                 .find(|f| f.uploaded_path.as_deref() == Some(path.as_str()))
-                .map(|f| f.mime_type.clone())
-                .unwrap_or_default();
+                .map_or("", |f| f.mime_type.as_str());
             // Runtime inlines SVG as text, never an image part — render the
             // generic chip so the bubble doesn't flash <img> → text block.
             let mime = if mime.starts_with("image/svg+xml") {
-                "text/plain".to_string()
+                "text/plain"
             } else {
                 mime
             };
             PendingAttachment {
                 filename: path.rsplit('/').next().unwrap_or(path).to_string(),
-                mime,
+                mime: mime.to_string(),
             }
         })
         .collect()
@@ -42,19 +41,7 @@ pub(crate) fn build_markers_text(ids: &[usize]) -> String {
 /// Removes every occurrence of `marker` from `text`. Returns None if not
 /// found, so callers can skip an unnecessary signal write.
 pub(crate) fn strip_marker(text: &str, marker: &str) -> Option<String> {
-    let mut result = String::with_capacity(text.len());
-    let mut remaining = text;
-    let mut found = false;
-    while let Some(idx) = remaining.find(marker) {
-        result.push_str(&remaining[..idx]);
-        remaining = &remaining[idx + marker.len()..];
-        found = true;
-    }
-    if !found {
-        return None;
-    }
-    result.push_str(remaining);
-    Some(result)
+    text.contains(marker).then(|| text.replace(marker, ""))
 }
 
 /// Parses [attachment:N] markers, builds an ordered attachments array, and
@@ -67,7 +54,6 @@ pub(crate) fn resolve_markers(text: &str, files: &[PendingFile]) -> (String, Vec
 
     let mut attachments: Vec<String> = Vec::new();
     let mut id_to_new_idx: HashMap<usize, usize> = HashMap::new();
-    let mut referenced: HashSet<usize> = HashSet::new();
     let mut result = String::new();
     let mut remaining = text;
 
@@ -83,7 +69,6 @@ pub(crate) fn resolve_markers(text: &str, files: &[PendingFile]) -> (String, Vec
                             attachments.push(path.to_string());
                             attachments.len()
                         });
-                        referenced.insert(local_id);
                         result.push_str(&format!("[attachment:{new_idx}]"));
                     }
                     // else: file removed or upload pending — drop the marker
@@ -102,7 +87,7 @@ pub(crate) fn resolve_markers(text: &str, files: &[PendingFile]) -> (String, Vec
 
     for file in files {
         if let Some(ref path) = file.uploaded_path {
-            if !referenced.contains(&file.local_id) {
+            if !id_to_new_idx.contains_key(&file.local_id) {
                 attachments.push(path.clone());
                 let idx = attachments.len();
                 if !result.is_empty() && !result.ends_with('\n') {
@@ -121,6 +106,9 @@ mod pending_attachment_meta_tests {
     use super::*;
     use crate::models::UploadStatus;
 
+    const AA: &str = "data/uploads/aa.png";
+    const BB: &str = "data/uploads/bb.txt";
+
     fn uploaded(local_id: usize, mime: &str, path: &str) -> PendingFile {
         PendingFile {
             local_id,
@@ -135,90 +123,80 @@ mod pending_attachment_meta_tests {
     }
 
     #[test]
-    fn meta_keeps_path_order_and_takes_basename_plus_mime() {
-        let files = vec![
-            uploaded(0, "image/png", "data/uploads/aa.png"),
-            uploaded(1, "text/plain", "data/uploads/bb.txt"),
+    fn meta_follows_path_order_with_basename_and_chip_mime() {
+        let files = [
+            uploaded(0, "image/png", AA),
+            uploaded(1, "text/plain", BB),
+            uploaded(2, "image/svg+xml", "data/uploads/pic.svg"),
+            uploaded(3, "image/svg+xml;charset=utf-8", "data/uploads/qq.svg"),
         ];
-        // Reversed vs files: order must follow paths (= marker numbering).
-        let paths = vec![
-            "data/uploads/bb.txt".to_string(),
-            "data/uploads/aa.png".to_string(),
-        ];
-        let meta = pending_attachment_meta(&paths, &files);
-        assert_eq!(
-            meta,
-            vec![
-                PendingAttachment {
-                    filename: "bb.txt".into(),
-                    mime: "text/plain".into()
-                },
-                PendingAttachment {
-                    filename: "aa.png".into(),
-                    mime: "image/png".into()
-                },
-            ]
-        );
+        // Order follows paths (= marker numbering), not files; an unknown path
+        // keeps its row with an empty mime; SVG renders as the generic chip.
+        let paths = [
+            BB,
+            AA,
+            "data/uploads/gone.png",
+            "data/uploads/pic.svg",
+            "data/uploads/qq.svg",
+        ]
+        .map(String::from);
+        let expected = [
+            ("bb.txt", "text/plain"),
+            ("aa.png", "image/png"),
+            ("gone.png", ""),
+            ("pic.svg", "text/plain"),
+            ("qq.svg", "text/plain"),
+        ]
+        .map(|(filename, mime)| PendingAttachment {
+            filename: filename.into(),
+            mime: mime.into(),
+        });
+        assert_eq!(pending_attachment_meta(&paths, &files), expected);
     }
 
     #[test]
-    fn meta_for_unknown_path_gets_empty_mime_not_a_skip() {
-        let meta = pending_attachment_meta(&["data/uploads/gone.png".to_string()], &[]);
-        assert_eq!(
-            meta,
-            vec![PendingAttachment {
-                filename: "gone.png".into(),
-                mime: String::new()
-            }]
-        );
+    fn resolve_renumbers_dedups_and_appends_unreferenced_files() {
+        let files = [uploaded(0, "image/png", AA), uploaded(1, "text/plain", BB)];
+        for (files, text, payload, attachments) in [
+            (
+                &files[..],
+                "[attachment:2] then [attachment:1]",
+                "[attachment:1] then [attachment:2]",
+                &[BB, AA][..],
+            ),
+            (
+                &files[..1],
+                "[attachment:1] and [attachment:1]",
+                "[attachment:1] and [attachment:1]",
+                &[AA][..],
+            ),
+            (
+                &files[..],
+                "no markers here",
+                "no markers here\n[attachment:1]\n[attachment:2]",
+                &[AA, BB][..],
+            ),
+        ] {
+            let (got, paths) = resolve_markers(text, files);
+            assert_eq!(got, payload, "{text}");
+            assert_eq!(paths, attachments, "{text}");
+        }
     }
 
     #[test]
-    fn meta_clamps_svg_to_generic_chip_mime() {
-        let files = vec![
-            uploaded(0, "image/svg+xml", "data/uploads/pic.svg"),
-            uploaded(1, "image/svg+xml;charset=utf-8", "data/uploads/qq.svg"),
-        ];
-        let meta = pending_attachment_meta(
-            &[
-                "data/uploads/pic.svg".to_string(),
-                "data/uploads/qq.svg".to_string(),
-            ],
-            &files,
-        );
-        assert_eq!(meta[0].mime, "text/plain");
-        assert_eq!(meta[1].mime, "text/plain");
-    }
-
-    #[test]
-    fn resolve_renumbers_by_first_appearance_and_meta_follows() {
-        let files = vec![
-            uploaded(0, "image/png", "data/uploads/aa.png"),
-            uploaded(1, "text/plain", "data/uploads/bb.txt"),
-        ];
-        let (payload, attachments) = resolve_markers("[attachment:2] then [attachment:1]", &files);
-        assert_eq!(payload, "[attachment:1] then [attachment:2]");
-        let meta = pending_attachment_meta(&attachments, &files);
-        assert_eq!(meta[0].filename, "bb.txt");
-        assert_eq!(meta[1].filename, "aa.png");
-    }
-
-    #[test]
-    fn resolve_dedups_repeated_markers_to_one_attachment() {
-        let files = vec![uploaded(0, "image/png", "data/uploads/aa.png")];
-        let (payload, attachments) = resolve_markers("[attachment:1] and [attachment:1]", &files);
-        assert_eq!(payload, "[attachment:1] and [attachment:1]");
-        assert_eq!(attachments, vec!["data/uploads/aa.png".to_string()]);
-    }
-
-    #[test]
-    fn resolve_appends_unreferenced_files_with_contiguous_indices() {
-        let files = vec![
-            uploaded(0, "image/png", "data/uploads/aa.png"),
-            uploaded(1, "text/plain", "data/uploads/bb.txt"),
-        ];
-        let (payload, attachments) = resolve_markers("no markers here", &files);
-        assert_eq!(payload, "no markers here\n[attachment:1]\n[attachment:2]");
-        assert_eq!(attachments.len(), 2);
+    fn strip_marker_removes_every_occurrence() {
+        let m = "[attachment:1]";
+        for (text, expected) in [
+            ("no marker", None),
+            ("a [attachment:1] b", Some("a  b")),
+            ("[attachment:1]x[attachment:1]", Some("x")),
+            (
+                "[attachment:1][attachment:1][attachment:2]",
+                Some("[attachment:2]"),
+            ),
+            ("[attachment:12]", None),
+        ] {
+            assert_eq!(strip_marker(text, m).as_deref(), expected, "{text}");
+        }
     }
 }

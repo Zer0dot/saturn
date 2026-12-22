@@ -1,30 +1,13 @@
 use dioxus::prelude::*;
 
 use super::save_flow::{finish_write, flash_saved, SaveMark};
+use crate::helpers::hooks::set_if_mounted;
 use crate::helpers::provider_models::prefill_tiers;
 use crate::models::{
-    ModelsState, ProviderKeysState, TierModels, TierModelsState, TierName, ToastKind, ToastState,
+    ModelsState, ProviderKeysState, TierModelsState, TierName, ToastKind, ToastState,
 };
 use crate::net::api;
 use saturn_app_client::surfaces::settings::providers::ladder::effort_label;
-
-const TIERS: [TierName; 3] = [TierName::Cheap, TierName::Normal, TierName::Powerful];
-
-pub(super) fn tier_label(tier: TierName) -> &'static str {
-    match tier {
-        TierName::Cheap => "Cheap",
-        TierName::Normal => "Normal",
-        TierName::Powerful => "Powerful",
-    }
-}
-
-pub(super) fn tier_model(tiers: &TierModels, tier: TierName) -> &str {
-    match tier {
-        TierName::Cheap => &tiers.cheap,
-        TierName::Normal => &tiers.normal,
-        TierName::Powerful => &tiers.powerful,
-    }
-}
 
 /// Effort levels the tier's chosen model accepts. Empty when the model is not
 /// adjustable or not in the registry — unknown models get no invented levels.
@@ -35,17 +18,6 @@ fn model_effort_levels(models: &ModelsState, model: &str) -> Vec<String> {
         .find(|entry| entry.id == model || entry.genai_name == model)
         .map(|entry| entry.effort_levels())
         .unwrap_or_default()
-}
-
-/// Stored per-tier effort. Outer `None` = server has no per-tier efforts
-/// (older Saturn); inner `None` = the tier's model is not effort-adjustable.
-fn stored_tier_effort(tiers: &TierModels, tier: TierName) -> Option<Option<String>> {
-    let efforts = tiers.efforts.as_ref()?;
-    Some(match tier {
-        TierName::Cheap => efforts.cheap.clone(),
-        TierName::Normal => efforts.normal.clone(),
-        TierName::Powerful => efforts.powerful.clone(),
-    })
 }
 
 /// Sparse tier-models body writing only `tier`'s effort. `None` when `level`
@@ -106,9 +78,7 @@ impl TierWriter {
             (label, "Refetch tier models"),
         )
         .await;
-        if let Ok(mut s) = self.saving.try_write() {
-            *s = false;
-        }
+        set_if_mounted(self.saving, false);
         if ok {
             flash_saved(self.just_saved);
         }
@@ -128,13 +98,11 @@ pub fn TierModelsSection() -> Element {
     let aliases = models_registry.read().dispatchable_ids();
     let state = tier_models.read().clone();
 
-    let (pf_cheap, pf_normal, pf_powerful) = prefill_tiers(&summary);
-    let prefill = [pf_cheap, pf_normal, pf_powerful];
-    let prefill_available = prefill.iter().any(Option::is_some);
-    let prefill_would_change = TIERS
-        .iter()
-        .zip(prefill)
-        .any(|(&tier, pf)| pf.is_some_and(|v| v != tier_model(&state.tiers, tier)));
+    let prefill = prefill_tiers(&summary);
+    let prefill_would_change = TierName::ALL
+        .into_iter()
+        .zip(prefill.into_iter().flatten())
+        .any(|(tier, model)| model != state.tiers.model(tier));
     // Skip if a recommended alias isn't dispatchable yet (registry not loaded).
     let prefill_aliases_dispatchable = prefill
         .iter()
@@ -142,13 +110,13 @@ pub fn TierModelsSection() -> Element {
         .all(|alias| aliases.iter().any(|a| a == alias));
 
     // Removed-key tiers drive the warning banner instead of a dispatch-time error.
-    let broken_tiers: Vec<&'static str> = TIERS
+    let broken_tiers: Vec<&'static str> = TierName::ALL
         .into_iter()
         .filter(|&tier| {
-            let alias = tier_model(&state.tiers, tier);
+            let alias = state.tiers.model(tier);
             !alias.is_empty() && !aliases.iter().any(|a| a == alias)
         })
-        .map(tier_label)
+        .map(TierName::label)
         .collect();
     let broken_tiers_list = broken_tiers.join(", ");
 
@@ -157,8 +125,9 @@ pub fn TierModelsSection() -> Element {
             return;
         }
         let mut toasts = writer.toasts;
+        let models = prefill.into_iter().flatten();
         wasm_bindgen_futures::spawn_local(async move {
-            let res = api::set_tier_models(pf_cheap, pf_normal, pf_powerful).await;
+            let res = api::set_tier_models(TierName::ALL.into_iter().zip(models)).await;
             if writer.finish(res, "Set tier models").await {
                 toasts
                     .write()
@@ -173,7 +142,7 @@ pub fn TierModelsSection() -> Element {
             div {
                 class: "sl-section-head",
                 h3 { class: "sl-section-title", "Model tiers" }
-                if prefill_available && prefill_would_change && prefill_aliases_dispatchable {
+                if prefill_would_change && prefill_aliases_dispatchable {
                     div {
                         class: "flex items-center gap-1.5",
                         button {
@@ -208,13 +177,13 @@ pub fn TierModelsSection() -> Element {
                     }
                 }
             }
-            for tier in TIERS {
+            for tier in TierName::ALL {
                 TierRow {
                     key: "{tier.as_str()}",
                     tier,
-                    current: tier_model(&state.tiers, tier).to_string(),
+                    current: state.tiers.model(tier).to_string(),
                     per_tier_efforts: state.tiers.efforts.is_some(),
-                    effort: stored_tier_effort(&state.tiers, tier).flatten(),
+                    effort: state.tiers.effort(tier).map(str::to_string),
                     aliases: aliases.clone(),
                 }
             }
@@ -240,7 +209,7 @@ fn TierRow(
     let mut pending: Signal<Option<String>> = use_signal(|| None);
     let mut pending_effort: Signal<Option<String>> = use_signal(|| None);
 
-    let tier_label = tier_label(tier);
+    let tier_label = tier.label();
     let displayed = pending.read().clone().unwrap_or_else(|| current.clone());
     // `displayed` may be missing from the list (key removed) — show as disabled.
     let current_in_list = aliases.iter().any(|a| a == &displayed);
@@ -267,9 +236,7 @@ fn TierRow(
         wasm_bindgen_futures::spawn_local(async move {
             let res = api::apply_tier_settings(&body).await;
             writer.finish(res, "Set tier effort").await;
-            if let Ok(mut p) = pending_effort.try_write() {
-                *p = None;
-            }
+            set_if_mounted(pending_effort, None);
         });
     };
 
@@ -280,15 +247,9 @@ fn TierRow(
         }
         pending.set(Some(value.clone()));
         wasm_bindgen_futures::spawn_local(async move {
-            let only = |t: TierName| (t == tier).then_some(value.as_str());
-            let res = api::set_tier_models(
-                only(TierName::Cheap),
-                only(TierName::Normal),
-                only(TierName::Powerful),
-            )
-            .await;
+            let res = api::set_tier_models([(tier, value.as_str())]).await;
             if writer.finish(res, "Set tier model").await {
-                let actual = tier_model(&writer.tier_models.peek().tiers, tier).to_string();
+                let actual = writer.tier_models.peek().tiers.model(tier).to_string();
                 if actual != value {
                     web_sys::console::warn_1(
                         &format!(
@@ -298,9 +259,7 @@ fn TierRow(
                     );
                 }
             }
-            if let Ok(mut p) = pending.try_write() {
-                *p = None;
-            }
+            set_if_mounted(pending, None);
         });
     };
 
@@ -408,17 +367,13 @@ fn TierRow(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{ModelEntry, TierEfforts};
+    use crate::models::ModelEntry;
 
     fn entry(id: &str, efforts: Option<&[&str]>) -> ModelEntry {
-        let mut value = serde_json::json!({
-            "id": id, "genai_name": id, "provider": "anthropic", "label": id,
-            "dispatchable": true,
-        });
-        if let Some(efforts) = efforts {
-            value["reasoning_efforts"] = serde_json::json!(efforts);
+        ModelEntry {
+            reasoning_efforts: efforts.map(|e| e.iter().map(|s| s.to_string()).collect()),
+            ..ModelEntry::test_entry(id, "anthropic")
         }
-        serde_json::from_value(value).unwrap()
     }
 
     fn registry() -> ModelsState {
@@ -447,26 +402,6 @@ mod tests {
         );
         // Unknown model: nothing invented.
         assert!(model_effort_levels(&models, "gone").is_empty());
-    }
-
-    #[test]
-    fn stored_effort_distinguishes_old_server_from_not_adjustable() {
-        let mut tiers = TierModels::default();
-        assert_eq!(stored_tier_effort(&tiers, TierName::Normal), None);
-        tiers.efforts = Some(TierEfforts {
-            cheap: None,
-            normal: Some("high".into()),
-            powerful: Some("max".into()),
-        });
-        assert_eq!(stored_tier_effort(&tiers, TierName::Cheap), Some(None));
-        assert_eq!(
-            stored_tier_effort(&tiers, TierName::Normal),
-            Some(Some("high".into()))
-        );
-        assert_eq!(
-            stored_tier_effort(&tiers, TierName::Powerful),
-            Some(Some("max".into()))
-        );
     }
 
     #[test]

@@ -2,10 +2,7 @@ use super::*;
 
 impl Controller {
     pub(super) fn live(&self) -> bool {
-        self.input
-            .session
-            .as_ref()
-            .is_some_and(|session| self.input.accepts(session))
+        self.input.live(self.input.session.as_ref())
             && self
                 .state
                 .try_peek()
@@ -444,6 +441,6 @@ mod tests {
             assert!(state.peek().pending.is_empty());
             rsx! {}
         }
-        VirtualDom::new(root).rebuild_in_place();
+        crate::helpers::testing::check_component(root);
     }
 }

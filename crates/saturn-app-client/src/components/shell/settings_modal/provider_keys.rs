@@ -3,7 +3,7 @@ use dioxus::prelude::*;
 use crate::components::shell::AddProviderModal;
 use crate::helpers::errors::report_api_error;
 use crate::helpers::format::truncate_text;
-use crate::helpers::hooks::{call_if_mounted, use_mounted};
+use crate::helpers::hooks::{call_if_mounted, set_if_mounted, use_mounted};
 use crate::helpers::provider_catalog::{search_catalog, CatalogAction};
 use crate::helpers::provider_models::{key_only, label_for, supports_discovery, PROVIDERS};
 use crate::models::{
@@ -15,7 +15,8 @@ use crate::net::api;
 
 use super::codex_sign_in::healthy;
 use super::model_context::ModelRowEditor;
-use super::save_flow::{confirm, spawn_busy, use_key_draft, KeyForm};
+use super::save_flow::{spawn_busy, use_key_draft, KeyForm};
+use saturn_app_client::dom::confirm;
 
 /// Triggers the section's custom-provider refetch. Owned by the section, so a
 /// row that unmounted mid-request still refreshes the list behind it.
@@ -45,23 +46,19 @@ pub fn ProvidersAndModelsSection() -> Element {
     let mut add_prefill = use_signal(|| None::<(String, String)>);
 
     // Custom providers: lazy-fetched, refetched on mutation.
-    let mut custom = use_signal(Vec::<CustomProvider>::new);
-    let mut custom_loaded = use_signal(|| false);
+    let custom = use_signal(Vec::<CustomProvider>::new);
+    let custom_loaded = use_signal(|| false);
     let reload = use_signal(|| 0u32);
     use_effect(move || {
         let _ = reload();
         wasm_bindgen_futures::spawn_local(async move {
             match api::fetch_custom_providers().await {
                 Ok(list) => {
-                    if let Ok(mut c) = custom.try_write() {
-                        *c = list;
-                    }
+                    set_if_mounted(custom, list);
                 }
                 Err(e) => report_api_error(&mut toasts, "Fetch custom providers", &e),
             }
-            if let Ok(mut l) = custom_loaded.try_write() {
-                *l = true;
-            }
+            set_if_mounted(custom_loaded, true);
         });
     });
 
@@ -925,9 +922,7 @@ fn AddCustomModelRow(provider_id: String, mut reload: Signal<u32>) -> Element {
         spawn_busy(adding, async move {
             match api::add_custom_model(&pid, &id, &id).await {
                 Ok(_) => {
-                    if let Ok(mut m) = model_id.try_write() {
-                        *m = String::new();
-                    }
+                    set_if_mounted(model_id, String::new());
                     bump(&mut reload);
                 }
                 Err(e) => report_api_error(&mut toasts, "Add custom model", &e),
@@ -975,7 +970,7 @@ fn ProviderCatalogDialog(
     on_pick_custom: EventHandler<(String, String)>,
     on_pick_oauth: EventHandler<()>,
 ) -> Element {
-    use crate::components::shell::ModalBackdrop;
+    use crate::components::shell::{corner_brackets, ModalBackdrop};
 
     let mut query = use_signal(String::new);
     let custom_refs: Vec<&str> = custom_names.iter().map(String::as_str).collect();
@@ -988,10 +983,7 @@ fn ProviderCatalogDialog(
             div {
                 class: "relative shadow-2xl w-[420px] max-h-[80vh] flex flex-col",
                 style: "background-color: rgba(20,26,36,0.92); backdrop-filter: blur(8px); border: 1px solid rgba(212,168,87,0.55); border-radius: 2px;",
-                span { class: "brk tl" }
-                span { class: "brk tr" }
-                span { class: "brk bl" }
-                span { class: "brk br" }
+                {corner_brackets()}
                 div {
                     class: "flex items-center justify-between p-4 border-b border-gray-700",
                     div {

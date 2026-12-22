@@ -1,8 +1,8 @@
-use super::super::providers::actions::confirm;
 use super::state::{host_target, mcp_target, pool_selection};
 use super::*;
 use crate::models::GithubAuthState;
 use crate::net::api::GithubPoolMode;
+use saturn_app_client::dom::confirm;
 
 fn target(action: &ConnectionIntent) -> Option<String> {
     use ConnectionIntent::*;

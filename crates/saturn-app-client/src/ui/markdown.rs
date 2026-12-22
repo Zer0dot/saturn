@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use dioxus::prelude::*;
-use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag};
 
 /// Production supplies the existing authenticated navigation path, not a new router.
 #[derive(Clone, Copy)]
@@ -69,30 +69,17 @@ pub fn parse_markdown(input: &str) -> Vec<MdNode> {
 }
 
 enum Frame {
-    /// Top-level or nested block container.
+    /// Root, or an unhandled tag (image, footnote) whose blocks lift into the
+    /// parent and whose inlines are dropped.
     Blocks(Vec<MdNode>),
-    Paragraph(Vec<MdInline>),
-    Heading(u8, Vec<MdInline>),
-    CodeBlock(Option<String>, String),
-    BlockQuote(Vec<MdNode>),
-    /// ordered?, items collected so far
-    List(bool, Vec<Vec<MdNode>>),
-    /// A single list item: blocks + loose inlines (for tight lists).
+    Block(MdNode),
+    Inline(MdInline),
+    /// A list item: blocks plus loose inlines (tight lists have no paragraph).
     Item(Vec<MdNode>, Vec<MdInline>),
-    Emphasis(Vec<MdInline>),
-    Strong(Vec<MdInline>),
-    Link(String, Vec<MdInline>),
-    Table {
-        alignments: Vec<Alignment>,
-        header: Vec<Vec<MdInline>>,
-        rows: Vec<Vec<Vec<MdInline>>>,
-    },
-    /// One header row; on close, cells move into the parent `Frame::Table.header`.
-    TableHead(Vec<Vec<MdInline>>),
-    /// One body row.
-    TableRow(Vec<Vec<MdInline>>),
-    /// One cell; inline-only — pulldown-cmark never emits blocks inside a cell.
-    TableCell(Vec<MdInline>),
+    /// The table head (`true`) or a body row.
+    Row(bool, Vec<Vec<MdInline>>),
+    /// Inline-only: pulldown-cmark never emits blocks inside a cell.
+    Cell(Vec<MdInline>),
 }
 
 struct TreeBuilder {
@@ -116,172 +103,129 @@ impl TreeBuilder {
     fn process(&mut self, event: Event) {
         match event {
             Event::Start(tag) => self.open_tag(tag),
-            Event::End(tag) => self.close_tag(tag),
-            Event::Text(t) => {
-                let text = t.to_string();
-                if let Some(Frame::CodeBlock(_, ref mut code)) = self.stack.last_mut() {
-                    code.push_str(&text);
-                } else {
-                    self.push_inline(MdInline::Text(text));
-                }
-            }
+            Event::End(_) => self.close_tag(),
+            Event::Text(t) => match self.code() {
+                Some(code) => code.push_str(&t),
+                None => self.push_inline(MdInline::Text(t.to_string())),
+            },
             Event::Code(c) => self.push_inline(MdInline::Code(c.to_string())),
-            Event::SoftBreak => {
-                if let Some(Frame::CodeBlock(_, ref mut code)) = self.stack.last_mut() {
-                    code.push('\n');
-                } else {
-                    self.push_inline(MdInline::SoftBreak);
-                }
-            }
+            Event::SoftBreak => match self.code() {
+                Some(code) => code.push('\n'),
+                None => self.push_inline(MdInline::SoftBreak),
+            },
             Event::HardBreak => self.push_inline(MdInline::HardBreak),
             Event::Rule => self.push_block(MdNode::ThematicBreak),
-            Event::Html(h) => self.push_block_html(&h),
+            Event::Html(h) => {
+                let text = self.strip_comments(&h);
+                self.emit_block_html(&text);
+            }
             Event::InlineHtml(h) => self.push_inline_html(&h),
             _ => {}
         }
     }
 
+    fn code(&mut self) -> Option<&mut String> {
+        match self.stack.last_mut() {
+            Some(Frame::Block(MdNode::CodeBlock(_, code))) => Some(code),
+            _ => None,
+        }
+    }
+
     fn open_tag(&mut self, tag: Tag) {
         let frame = match tag {
-            Tag::Paragraph => Frame::Paragraph(Vec::new()),
-            Tag::Heading { level, .. } => Frame::Heading(level_to_u8(level), Vec::new()),
-            Tag::CodeBlock(kind) => Frame::CodeBlock(extract_lang(&kind), String::new()),
-            Tag::BlockQuote(_) => Frame::BlockQuote(Vec::new()),
-            Tag::List(start) => Frame::List(start.is_some(), Vec::new()),
+            Tag::Paragraph => Frame::Block(MdNode::Paragraph(Vec::new())),
+            Tag::Heading { level, .. } => Frame::Block(MdNode::Heading(level as u8, Vec::new())),
+            Tag::CodeBlock(kind) => {
+                let lang = match kind {
+                    CodeBlockKind::Fenced(lang) if !lang.trim().is_empty() => {
+                        Some(lang.trim().to_string())
+                    }
+                    _ => None,
+                };
+                Frame::Block(MdNode::CodeBlock(lang, String::new()))
+            }
+            Tag::BlockQuote(_) => Frame::Block(MdNode::BlockQuote(Vec::new())),
+            Tag::List(start) => Frame::Block(MdNode::List(start.is_some(), Vec::new())),
             Tag::Item => Frame::Item(Vec::new(), Vec::new()),
-            Tag::Emphasis => Frame::Emphasis(Vec::new()),
-            Tag::Strong => Frame::Strong(Vec::new()),
-            Tag::Link { dest_url, .. } => Frame::Link(dest_url.to_string(), Vec::new()),
-            Tag::Table(alignments) => Frame::Table {
+            Tag::Emphasis => Frame::Inline(MdInline::Emphasis(Vec::new())),
+            Tag::Strong => Frame::Inline(MdInline::Strong(Vec::new())),
+            Tag::Link { dest_url, .. } => {
+                Frame::Inline(MdInline::Link(dest_url.to_string(), Vec::new()))
+            }
+            Tag::Table(alignments) => Frame::Block(MdNode::Table {
                 alignments,
                 header: Vec::new(),
                 rows: Vec::new(),
-            },
-            Tag::TableHead => Frame::TableHead(Vec::new()),
-            Tag::TableRow => Frame::TableRow(Vec::new()),
-            Tag::TableCell => Frame::TableCell(Vec::new()),
-            // Unhandled tags (image, html block) get a generic block container.
+            }),
+            Tag::TableHead => Frame::Row(true, Vec::new()),
+            Tag::TableRow => Frame::Row(false, Vec::new()),
+            Tag::TableCell => Frame::Cell(Vec::new()),
             _ => Frame::Blocks(Vec::new()),
         };
         self.stack.push(frame);
     }
 
-    fn close_tag(&mut self, tag: TagEnd) {
-        let frame = match self.stack.pop() {
-            Some(f) => f,
-            None => return,
-        };
-
-        match tag {
-            TagEnd::Paragraph => {
-                if let Frame::Paragraph(inlines) = frame {
-                    self.push_block(MdNode::Paragraph(inlines));
+    fn close_tag(&mut self) {
+        match self.stack.pop() {
+            Some(Frame::Blocks(nodes)) => {
+                for node in nodes {
+                    self.push_block(node);
                 }
             }
-            TagEnd::Heading(_) => {
-                if let Frame::Heading(level, inlines) = frame {
-                    self.push_block(MdNode::Heading(level, inlines));
+            Some(Frame::Block(node)) => self.push_block(node),
+            Some(Frame::Inline(inline)) => self.push_inline(inline),
+            Some(Frame::Item(mut blocks, inlines)) => {
+                if !inlines.is_empty() {
+                    blocks.insert(0, MdNode::Paragraph(inlines));
+                }
+                if let Some(Frame::Block(MdNode::List(_, items))) = self.stack.last_mut() {
+                    items.push(blocks);
                 }
             }
-            TagEnd::CodeBlock => {
-                if let Frame::CodeBlock(lang, code) = frame {
-                    self.push_block(MdNode::CodeBlock(lang, code));
-                }
-            }
-            TagEnd::BlockQuote(_) => {
-                if let Frame::BlockQuote(children) = frame {
-                    self.push_block(MdNode::BlockQuote(children));
-                }
-            }
-            TagEnd::List(_) => {
-                if let Frame::List(ordered, items) = frame {
-                    self.push_block(MdNode::List(ordered, items));
-                }
-            }
-            TagEnd::Item => {
-                if let Frame::Item(mut blocks, inlines) = frame {
-                    // Tight list items have no Paragraph wrapper — synthesize one
-                    if !inlines.is_empty() {
-                        blocks.insert(0, MdNode::Paragraph(inlines));
-                    }
-                    if let Some(Frame::List(_, ref mut items)) = self.stack.last_mut() {
-                        items.push(blocks);
-                    }
-                }
-            }
-            TagEnd::Emphasis => {
-                if let Frame::Emphasis(inlines) = frame {
-                    self.push_inline(MdInline::Emphasis(inlines));
-                }
-            }
-            TagEnd::Strong => {
-                if let Frame::Strong(inlines) = frame {
-                    self.push_inline(MdInline::Strong(inlines));
-                }
-            }
-            TagEnd::Link => {
-                if let Frame::Link(url, inlines) = frame {
-                    self.push_inline(MdInline::Link(url, inlines));
-                }
-            }
-            TagEnd::Table => {
-                if let Frame::Table {
-                    alignments,
-                    header,
-                    rows,
-                } = frame
+            Some(Frame::Row(head, cells)) => {
+                if let Some(Frame::Block(MdNode::Table { header, rows, .. })) =
+                    self.stack.last_mut()
                 {
-                    self.push_block(MdNode::Table {
-                        alignments,
-                        header,
-                        rows,
-                    });
-                }
-            }
-            TagEnd::TableHead => {
-                if let Frame::TableHead(cells) = frame {
-                    if let Some(Frame::Table { header, .. }) = self.stack.last_mut() {
+                    if head {
                         *header = cells;
-                    }
-                }
-            }
-            TagEnd::TableRow => {
-                if let Frame::TableRow(cells) = frame {
-                    if let Some(Frame::Table { rows, .. }) = self.stack.last_mut() {
+                    } else {
                         rows.push(cells);
                     }
                 }
             }
-            TagEnd::TableCell => {
-                if let Frame::TableCell(inlines) = frame {
-                    match self.stack.last_mut() {
-                        Some(Frame::TableHead(cells)) | Some(Frame::TableRow(cells)) => {
-                            cells.push(inlines);
-                        }
-                        _ => {}
-                    }
+            Some(Frame::Cell(inlines)) => {
+                if let Some(Frame::Row(_, cells)) = self.stack.last_mut() {
+                    cells.push(inlines);
                 }
             }
-            _ => {
-                if let Frame::Blocks(nodes) = frame {
-                    for node in nodes {
-                        self.push_block(node);
-                    }
-                }
-            }
+            None => {}
         }
     }
 
     fn push_inline(&mut self, inline: MdInline) {
         match self.stack.last_mut() {
-            Some(Frame::Paragraph(ref mut v))
-            | Some(Frame::Heading(_, ref mut v))
-            | Some(Frame::Emphasis(ref mut v))
-            | Some(Frame::Strong(ref mut v))
-            | Some(Frame::Link(_, ref mut v))
-            | Some(Frame::TableCell(ref mut v)) => v.push(inline),
-            Some(Frame::Item(_, ref mut inlines)) => inlines.push(inline),
+            Some(Frame::Block(MdNode::Paragraph(v) | MdNode::Heading(_, v)))
+            | Some(Frame::Inline(
+                MdInline::Emphasis(v) | MdInline::Strong(v) | MdInline::Link(_, v),
+            ))
+            | Some(Frame::Cell(v))
+            | Some(Frame::Item(_, v)) => v.push(inline),
             _ => {}
+        }
+    }
+
+    fn blocks(&mut self) -> Option<&mut Vec<MdNode>> {
+        match self.stack.last_mut() {
+            Some(Frame::Blocks(v))
+            | Some(Frame::Block(MdNode::BlockQuote(v)))
+            | Some(Frame::Item(v, _)) => Some(v),
+            _ => None,
+        }
+    }
+
+    fn push_block(&mut self, node: MdNode) {
+        if let Some(blocks) = self.blocks() {
+            blocks.push(node);
         }
     }
 
@@ -301,20 +245,13 @@ impl TreeBuilder {
 
     /// Block HTML shows as preformatted source. pulldown-cmark emits one event
     /// per line, so consecutive lines merge into a single node.
-    fn push_block_html(&mut self, raw: &str) {
-        let text = self.strip_comments(raw);
-        self.emit_block_html(&text);
-    }
-
     fn emit_block_html(&mut self, raw: &str) {
         let text = raw.trim_end_matches('\n');
         if text.trim().is_empty() {
             return;
         }
-        let target = match self.stack.last_mut() {
-            Some(Frame::Blocks(ref mut v)) | Some(Frame::BlockQuote(ref mut v)) => v,
-            Some(Frame::Item(ref mut v, _)) => v,
-            _ => return,
+        let Some(target) = self.blocks() else {
+            return;
         };
         match target.last_mut() {
             Some(MdNode::HtmlBlock(existing)) => {
@@ -360,14 +297,6 @@ impl TreeBuilder {
         }
     }
 
-    fn push_block(&mut self, node: MdNode) {
-        match self.stack.last_mut() {
-            Some(Frame::Blocks(ref mut v)) | Some(Frame::BlockQuote(ref mut v)) => v.push(node),
-            Some(Frame::Item(ref mut v, _)) => v.push(node),
-            _ => {}
-        }
-    }
-
     fn finish(mut self) -> Vec<MdNode> {
         if self.in_comment {
             let swallowed = std::mem::take(&mut self.open_comment);
@@ -378,31 +307,6 @@ impl TreeBuilder {
             Some(Frame::Blocks(nodes)) => nodes,
             _ => Vec::new(),
         }
-    }
-}
-
-fn level_to_u8(level: HeadingLevel) -> u8 {
-    match level {
-        HeadingLevel::H1 => 1,
-        HeadingLevel::H2 => 2,
-        HeadingLevel::H3 => 3,
-        HeadingLevel::H4 => 4,
-        HeadingLevel::H5 => 5,
-        HeadingLevel::H6 => 6,
-    }
-}
-
-fn extract_lang(kind: &CodeBlockKind) -> Option<String> {
-    match kind {
-        CodeBlockKind::Fenced(lang) => {
-            let lang = lang.trim();
-            if lang.is_empty() {
-                None
-            } else {
-                Some(lang.to_string())
-            }
-        }
-        CodeBlockKind::Indented => None,
     }
 }
 
@@ -635,25 +539,20 @@ pub(crate) fn render_block(
             }
         },
         MdNode::List(ordered, items) => {
+            let items = rsx! {
+                for (j, item_blocks) in items.iter().enumerate() {
+                    li { key: "{j}", class: "text-gray-300",
+                        {render_blocks(item_blocks, text)}
+                    }
+                }
+            };
             if *ordered {
                 rsx! {
-                    ol { key: "{key}", class: "mb-2 pl-4 list-decimal space-y-0.5",
-                        for (j, item_blocks) in items.iter().enumerate() {
-                            li { key: "{j}", class: "text-gray-300",
-                                {render_blocks(item_blocks, text)}
-                            }
-                        }
-                    }
+                    ol { key: "{key}", class: "mb-2 pl-4 list-decimal space-y-0.5", {items} }
                 }
             } else {
                 rsx! {
-                    ul { key: "{key}", class: "mb-2 pl-4 list-disc space-y-0.5",
-                        for (j, item_blocks) in items.iter().enumerate() {
-                            li { key: "{j}", class: "text-gray-300",
-                                {render_blocks(item_blocks, text)}
-                            }
-                        }
-                    }
+                    ul { key: "{key}", class: "mb-2 pl-4 list-disc space-y-0.5", {items} }
                 }
             }
         }
@@ -664,44 +563,28 @@ pub(crate) fn render_block(
             alignments,
             header,
             rows,
-        } => {
-            let header_cells: Vec<(usize, &'static str, &Vec<MdInline>)> = header
-                .iter()
-                .enumerate()
-                .map(|(i, cell)| (i, alignment_class(alignments.get(i).copied()), cell))
-                .collect();
-            let body_rows: Vec<Vec<(usize, &'static str, &Vec<MdInline>)>> = rows
-                .iter()
-                .map(|row| {
-                    row.iter()
-                        .enumerate()
-                        .map(|(i, cell)| (i, alignment_class(alignments.get(i).copied()), cell))
-                        .collect()
-                })
-                .collect();
-            rsx! {
-                div { key: "{key}", class: "mb-2 overflow-x-auto",
-                    table { class: "min-w-full text-xs border border-gray-700 border-collapse",
-                        thead { class: "bg-gray-800",
-                            tr {
-                                for (j, align_class, cell) in header_cells {
-                                    th {
-                                        key: "{j}",
-                                        class: "px-2 py-1 border border-gray-700 font-semibold text-gray-200 {align_class}",
-                                        {render_inlines(cell, text)}
-                                    }
+        } => rsx! {
+            div { key: "{key}", class: "mb-2 overflow-x-auto",
+                table { class: "min-w-full text-xs border border-gray-700 border-collapse",
+                    thead { class: "bg-gray-800",
+                        tr {
+                            for (j, cell) in header.iter().enumerate() {
+                                th {
+                                    key: "{j}",
+                                    class: "px-2 py-1 border border-gray-700 font-semibold text-gray-200 {alignment_class(alignments, j)}",
+                                    {render_inlines(cell, text)}
                                 }
                             }
                         }
-                        tbody {
-                            for (ri, row) in body_rows.into_iter().enumerate() {
-                                tr { key: "{ri}",
-                                    for (ci, align_class, cell) in row {
-                                        td {
-                                            key: "{ci}",
-                                            class: "px-2 py-1 border border-gray-700 text-gray-300 {align_class}",
-                                            {render_inlines(cell, text)}
-                                        }
+                    }
+                    tbody {
+                        for (ri, row) in rows.iter().enumerate() {
+                            tr { key: "{ri}",
+                                for (ci, cell) in row.iter().enumerate() {
+                                    td {
+                                        key: "{ci}",
+                                        class: "px-2 py-1 border border-gray-700 text-gray-300 {alignment_class(alignments, ci)}",
+                                        {render_inlines(cell, text)}
                                     }
                                 }
                             }
@@ -709,15 +592,15 @@ pub(crate) fn render_block(
                     }
                 }
             }
-        }
+        },
     }
 }
 
-fn alignment_class(alignment: Option<Alignment>) -> &'static str {
-    match alignment.unwrap_or(Alignment::None) {
-        Alignment::Left | Alignment::None => "text-left",
-        Alignment::Center => "text-center",
-        Alignment::Right => "text-right",
+fn alignment_class(alignments: &[Alignment], column: usize) -> &'static str {
+    match alignments.get(column) {
+        Some(Alignment::Center) => "text-center",
+        Some(Alignment::Right) => "text-right",
+        _ => "text-left",
     }
 }
 
@@ -880,6 +763,59 @@ mod render_tests {
     }
 
     #[test]
+    fn blocks_keep_level_list_kind_fence_language_and_table_layout() {
+        let source = "# h\n\n###### h6\n\n1. a\n\n- b\n\n```  rs  \nx\n```\n\n| l | c | r |\n|:-|:-:|-:|\n| 1 | 2 | 3 |";
+        let nodes = parse_markdown(source);
+        assert_eq!(nodes.len(), 6);
+        assert!(matches!(&nodes[0], MdNode::Heading(1, _)));
+        assert!(matches!(&nodes[1], MdNode::Heading(6, _)));
+        assert!(matches!(&nodes[2], MdNode::List(true, items) if items.len() == 1));
+        assert!(matches!(&nodes[3], MdNode::List(false, items) if items.len() == 1));
+        assert!(matches!(
+            &nodes[4],
+            MdNode::CodeBlock(Some(lang), code) if lang == "rs" && code == "x\n"
+        ));
+        let MdNode::Table {
+            alignments,
+            header,
+            rows,
+        } = &nodes[5]
+        else {
+            panic!("expected a table last");
+        };
+        assert_eq!(
+            alignments,
+            &[Alignment::Left, Alignment::Center, Alignment::Right]
+        );
+        let plain = |row: &[Vec<MdInline>]| -> Vec<String> {
+            row.iter()
+                .map(|cell| {
+                    let mut out = String::new();
+                    push_inlines_plain(cell, &mut out);
+                    out
+                })
+                .collect()
+        };
+        assert_eq!(plain(header), ["l", "c", "r"]);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(plain(&rows[0]), ["1", "2", "3"]);
+
+        let html = render(source);
+        assert!(
+            html.contains("list-decimal") && html.contains("list-disc"),
+            "{html}"
+        );
+        let table = &html[html.find("<table").expect("table")..];
+        let (head, body) = table.split_once("<tbody").expect("table body");
+        for part in [head, body] {
+            let at = |class: &str| part.find(class).expect(class);
+            assert!(at("text-left") < at("text-center"), "{part}");
+            assert!(at("text-center") < at("text-right"), "{part}");
+        }
+        assert!(head.contains(">l<") && body.contains(">1<"), "{html}");
+    }
+
+    #[test]
     fn code_payloads_preserve_multiline_text_without_markdown_or_chrome() {
         let source = "Intro\n\n```html\n<div>**literal** &amp;</div>\n\n\t雪  \n```\n\nBetween\n\n~~~\nsecond\n  block\n~~~";
         let payloads: Vec<_> = parse_markdown(source)
@@ -910,100 +846,81 @@ mod render_tests {
     }
 
     #[test]
-    fn safe_links_render_as_anchors() {
-        let html = render("[docs](https://example.com/x)");
-        assert!(html.contains("href=\"https://example.com/x\""), "{html}");
-    }
-
-    // pulldown-cmark entity-decodes destinations before we see them, so the
-    // sanitizer must run on the decoded form.
-    #[test]
-    fn entity_encoded_scheme_is_still_rejected() {
-        let html = render("[click me](&#106;avascript:alert&lpar;1&rpar;)");
-        assert!(!html.contains("<a"), "{html}");
-        assert!(!html.contains("javascript:"), "{html}");
-    }
-
-    // Escaped, so the source shows and no markup reaches the DOM.
-    #[test]
-    fn html_shaped_text_survives_as_escaped_text() {
-        let html = render("Delete <all-branches> or <stale-only>?");
-        assert!(html.contains("&#60;all-branches&#62;"), "{html}");
-        assert!(html.contains("&#60;stale-only&#62;"), "{html}");
-        assert!(!html.contains("<all-branches>"), "{html}");
-    }
-
-    #[test]
-    fn block_level_html_survives_as_escaped_text() {
-        let html = render("<div>pick one</div>");
-        assert!(html.contains("&#60;div&#62;pick one"), "{html}");
-        assert!(!html.contains("<div>"), "{html}");
-    }
-
-    // One preformatted node for the whole block, not a paragraph per line.
-    #[test]
-    fn multi_line_html_block_renders_as_one_node() {
-        let html = render("<div>\n  <span>one</span>\n</div>");
-        assert_eq!(html.matches("whitespace-pre-wrap").count(), 1, "{html}");
-        assert!(html.contains("&#60;span&#62;one"), "{html}");
-    }
-
-    #[test]
-    fn br_becomes_a_line_break() {
-        for source in ["one<br>two", "one<br/>two", "one<br />two", "one<BR >two"] {
+    fn html_comments_images_and_links_render_safely() {
+        let cases: &[(&str, &[&str], &[&str])] = &[
+            (
+                "[docs](https://example.com/x)",
+                &["href=\"https://example.com/x\""],
+                &[],
+            ),
+            (
+                "[click me](javascript:alert(1))",
+                &["click me"],
+                &["<a", "javascript:"],
+            ),
+            // pulldown-cmark entity-decodes destinations before the sanitizer runs.
+            (
+                "[click me](&#106;avascript:alert&lpar;1&rpar;)",
+                &[],
+                &["<a", "javascript:"],
+            ),
+            (
+                "Delete <all-branches> or <stale-only>?",
+                &["&#60;all-branches&#62;", "&#60;stale-only&#62;"],
+                &["<all-branches>"],
+            ),
+            (
+                "<div>pick one</div>",
+                &["&#60;div&#62;pick one"],
+                &["<div>"],
+            ),
+            ("one<br>two", &["<br"], &["&#60;br"]),
+            ("one<br/>two", &["<br"], &["&#60;br"]),
+            ("one<br />two", &["<br"], &["&#60;br"]),
+            ("one<BR >two", &["<br"], &["&#60;br"]),
+            // CommonMark lets an unclosed comment swallow the rest; keep its text.
+            (
+                "<!-- start\n\nvisible after",
+                &["&#60;!-- start", "visible after"],
+                &[],
+            ),
+            (
+                "Deploy <!-- internal note --> now?",
+                &["Deploy", "now?"],
+                &["internal note"],
+            ),
+            (
+                "<!-- line one\nline two -->\n\nvisible",
+                &["visible"],
+                &["line one", "line two"],
+            ),
+            // Alt text belongs to the image, not a sibling block.
+            (
+                "- text ![altbody <x> b](u) more",
+                &["text", "more"],
+                &["altbody", "&#60;x&#62;"],
+            ),
+        ];
+        for (source, present, absent) in cases {
             let html = render(source);
-            assert!(html.contains("<br"), "{source}: {html}");
-            assert!(!html.contains("&#60;br"), "{source}: {html}");
+            for needle in *present {
+                assert!(html.contains(needle), "{source}: {html}");
+            }
+            for needle in *absent {
+                assert!(!html.contains(needle), "{source}: {html}");
+            }
         }
     }
 
-    // An unclosed comment swallows the rest of the document in CommonMark; the
-    // text still has to reach the reader, mid-stream included.
     #[test]
-    fn an_unterminated_comment_keeps_its_text() {
-        let html = render("<!-- start\n\nvisible after");
-        assert!(html.contains("&#60;!-- start"), "{html}");
-        assert!(html.contains("visible after"), "{html}");
-    }
-
-    // A closed comment leaves nothing behind for the next one to carry.
-    #[test]
-    fn a_closed_comment_does_not_prefix_a_later_unterminated_one() {
+    fn html_blocks_merge_and_closed_comments_leave_nothing_behind() {
+        let html = render("<div>\n  <span>one</span>\n</div>");
+        assert_eq!(html.matches("whitespace-pre-wrap").count(), 1, "{html}");
+        assert!(html.contains("&#60;span&#62;one"), "{html}");
         let html = render("<!-- one -->\n\ntext\n\n<!-- two");
         assert!(!html.contains("one"), "{html}");
-        assert!(html.contains("&#60;!-- two"), "{html}");
         assert_eq!(html.matches("&#60;!--").count(), 1, "{html}");
-    }
-
-    #[test]
-    fn comments_never_render() {
-        let inline = render("Deploy <!-- internal note --> now?");
-        assert!(!inline.contains("internal note"), "{inline}");
-        assert!(inline.contains("Deploy"), "{inline}");
-        assert!(inline.contains("now?"), "{inline}");
-
-        let multi_line = render("<!-- line one\nline two -->\n\nvisible");
-        assert!(!multi_line.contains("line one"), "{multi_line}");
-        assert!(!multi_line.contains("line two"), "{multi_line}");
-        assert!(multi_line.contains("visible"), "{multi_line}");
-    }
-
-    // Alt text belongs to the image, so it must not leak out as a sibling block.
-    #[test]
-    fn image_alt_text_stays_out_of_the_document() {
-        let html = render("- text ![altbody <x> b](u) more");
-        assert!(!html.contains("altbody"), "{html}");
-        assert!(!html.contains("&#60;x&#62;"), "{html}");
-        assert!(html.contains("text"), "{html}");
-        assert!(html.contains("more"), "{html}");
-    }
-
-    #[test]
-    fn unsafe_links_render_as_inert_text() {
-        let html = render("[click me](javascript:alert(1))");
-        assert!(!html.contains("<a"), "{html}");
-        assert!(!html.contains("javascript:"), "{html}");
-        assert!(html.contains("click me"), "{html}");
+        assert!(html.contains("&#60;!-- two"), "{html}");
     }
 }
 
@@ -1012,7 +929,7 @@ mod href_tests {
     use super::*;
 
     #[test]
-    fn ordinary_targets_stay_linked() {
+    fn only_allowlisted_or_scheme_less_targets_stay_linked() {
         for url in [
             "https://example.com/x?y=1#z",
             "http://example.com",
@@ -1025,28 +942,19 @@ mod href_tests {
         ] {
             assert!(is_safe_href(url), "{url}");
         }
-    }
-
-    #[test]
-    fn script_bearing_schemes_are_rejected() {
+        // Browsers ignore whitespace/control chars inside a scheme.
         for url in [
             "javascript:alert(1)",
             "JaVaScRiPt:alert(1)",
             "data:text/html;base64,PHNjcmlwdD4=",
             "vbscript:msgbox(1)",
             "file:///etc/passwd",
+            "java\nscript:alert(1)",
+            "  javascript\t:alert(1)",
+            "java\u{0}script:alert(1)",
         ] {
-            assert!(!is_safe_href(url), "{url}");
+            assert!(!is_safe_href(url), "{url:?}");
         }
-    }
-
-    // Browsers ignore whitespace/control chars inside a scheme, so `java\nscript:`
-    // navigates; default-deny rejects it without normalizing first.
-    #[test]
-    fn whitespace_smuggled_schemes_are_rejected() {
-        assert!(!is_safe_href("java\nscript:alert(1)"));
-        assert!(!is_safe_href("  javascript\t:alert(1)"));
-        assert!(!is_safe_href("java\u{0}script:alert(1)"));
     }
 }
 
@@ -1055,68 +963,35 @@ mod plain_tests {
     use super::*;
 
     #[test]
-    fn inline_markers_are_dropped_and_text_kept() {
-        assert_eq!(
-            markdown_to_plain("**Deploy** the `edge` app to *Fly*?"),
-            "Deploy the edge app to Fly?"
-        );
-    }
-
-    #[test]
-    fn link_keeps_its_label_not_its_url() {
-        assert_eq!(
-            markdown_to_plain("See [the runbook](https://example.com/runbook)"),
-            "See the runbook"
-        );
-    }
-
-    // Chips label block-HTML questions from the same source text.
-    #[test]
-    fn html_block_source_reaches_plain_text() {
-        assert_eq!(
-            markdown_to_plain("<section>\npick one\n</section>"),
-            "<section> pick one </section>"
-        );
-    }
-
-    #[test]
-    fn html_shaped_words_are_kept() {
-        assert_eq!(
-            markdown_to_plain("Delete <all-branches> or <stale-only>?"),
-            "Delete <all-branches> or <stale-only>?"
-        );
-    }
-
-    #[test]
-    fn blocks_and_list_items_join_on_one_line() {
-        assert_eq!(
-            markdown_to_plain("## Pick one\n\n- alpha\n- beta\n"),
-            "Pick one alpha beta"
-        );
-    }
-
-    #[test]
-    fn code_blocks_and_quotes_keep_their_text() {
-        assert_eq!(
-            markdown_to_plain("> quoted ask\n\n```sh\ncargo test\n```"),
-            "quoted ask cargo test"
-        );
-    }
-
-    #[test]
-    fn table_cells_and_rules_flatten() {
-        assert_eq!(
-            markdown_to_plain("| a | b |\n| - | - |\n| 1 | 2 |\n\n---\n"),
-            "a b 1 2"
-        );
-    }
-
-    #[test]
-    fn breaks_and_runs_of_whitespace_collapse() {
-        assert_eq!(
-            markdown_to_plain("one\ntwo   three  \nfour"),
-            "one two three four"
-        );
+    fn markdown_flattens_to_one_line_of_text() {
+        for (source, plain) in [
+            (
+                "**Deploy** the `edge` app to *Fly*?",
+                "Deploy the edge app to Fly?",
+            ),
+            (
+                "See [the runbook](https://example.com/runbook)",
+                "See the runbook",
+            ),
+            // Chips label block-HTML questions from the same source text.
+            (
+                "<section>\npick one\n</section>",
+                "<section> pick one </section>",
+            ),
+            (
+                "Delete <all-branches> or <stale-only>?",
+                "Delete <all-branches> or <stale-only>?",
+            ),
+            ("## Pick one\n\n- alpha\n- beta\n", "Pick one alpha beta"),
+            (
+                "> quoted ask\n\n```sh\ncargo test\n```",
+                "quoted ask cargo test",
+            ),
+            ("| a | b |\n| - | - |\n| 1 | 2 |\n\n---\n", "a b 1 2"),
+            ("one\ntwo   three  \nfour", "one two three four"),
+        ] {
+            assert_eq!(markdown_to_plain(source), plain, "{source}");
+        }
     }
 }
 
@@ -1126,10 +1001,14 @@ mod parse_cache_tests {
 
     // Test threads get their own thread_local cache — no cross-test bleed.
     #[test]
-    fn same_input_returns_the_cached_tree() {
+    fn same_input_returns_the_cached_tree_and_distinct_inputs_do_not() {
         let a = parse_markdown_cached("# hi\n\nsame **doc**");
         let b = parse_markdown_cached("# hi\n\nsame **doc**");
         assert!(Rc::ptr_eq(&a, &b));
+        assert!(!Rc::ptr_eq(
+            &parse_markdown_cached("one"),
+            &parse_markdown_cached("two")
+        ));
     }
 
     #[test]
@@ -1144,13 +1023,6 @@ mod parse_cache_tests {
             &parse_markdown_cached(&large)
         ));
         assert!(Rc::ptr_eq(&first, &parse_markdown_cached("first row")));
-    }
-
-    #[test]
-    fn distinct_inputs_parse_to_distinct_trees() {
-        let a = parse_markdown_cached("one");
-        let b = parse_markdown_cached("two");
-        assert!(!Rc::ptr_eq(&a, &b));
     }
 
     #[test]

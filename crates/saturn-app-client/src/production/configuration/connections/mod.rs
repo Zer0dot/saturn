@@ -1,11 +1,11 @@
 mod actions;
 mod project;
 mod state;
-use super::sections::{SectionGuardCommand, SectionSession, SectionsInput, SectionsOutput};
+use super::sections::{use_latest_input, use_section, Section, SectionSession, SectionsInput};
 use crate::net::{api, github_grant::GithubGrantStatus};
 use dioxus::prelude::*;
 use saturn_app_client::surfaces::settings::{
-    connections::{ConnectionIntent, ConnectionsView, PoolMode as ViewPoolMode},
+    connections::{ConnectionIntent, ConnectionsView},
     Category,
 };
 use state::{Snapshot, State};
@@ -18,15 +18,10 @@ struct Context {
 }
 impl Context {
     fn live(&self) -> bool {
-        self.state
-            .peek()
-            .session
-            .as_ref()
-            .is_some_and(|session| self.input.peek().accepts(session))
+        self.input.peek().live(self.state.peek().session.as_ref())
     }
     fn accepts(&self, expected: &SectionSession) -> bool {
-        super::providers::state::same_session(&self.state.peek().session, expected)
-            && self.input.peek().accepts(expected)
+        self.state.peek().session.as_ref() == Some(expected) && self.input.peek().accepts(expected)
     }
     fn current(&self, expected: &SectionSession, target: &str, ticket: u64) -> bool {
         self.accepts(expected) && self.state.peek().guards.current(target, ticket)
@@ -129,11 +124,6 @@ impl Context {
                 if state.guards.busy() || state.pool.loading || state.pool.canonical.is_none() {
                     return;
                 }
-                let mode = match mode {
-                    ViewPoolMode::All => api::GithubPoolMode::All,
-                    ViewPoolMode::Selected => api::GithubPoolMode::Selected,
-                    ViewPoolMode::None => api::GithubPoolMode::None,
-                };
                 // Leaving All for Selected starts from what All showed.
                 if mode == api::GithubPoolMode::Selected
                     && state.pool.mode == Some(api::GithubPoolMode::All)
@@ -211,11 +201,8 @@ impl Context {
     }
 }
 
-pub fn use_connections(input: SectionsInput) -> SectionsOutput {
-    let mut latest = use_signal(|| input.clone());
-    if *latest.peek() != input {
-        latest.set(input.clone());
-    }
+pub fn use_connections(input: SectionsInput) -> (Element, Section) {
+    let latest = use_latest_input(&input);
     let state = use_signal(State::default);
     let context = Context {
         state,
@@ -236,38 +223,19 @@ pub fn use_connections(input: SectionsInput) -> SectionsOutput {
             context.reload(false);
         }
     });
-    let on_guard = use_callback(move |command: SectionGuardCommand| {
-        if !context.live() {
-            return false;
-        }
-        let SectionGuardCommand::Discard(target) = command;
-        context.discard(&target)
-    });
-    let read_targets = use_callback(move |_| {
-        if context.live() {
-            context.state.peek().targets()
-        } else {
-            Vec::new()
-        }
-    });
-    let targets = if state.peek().session == input.session {
-        state.read().targets()
-    } else {
-        Vec::new()
-    };
     let data = if input.active == Some(Category::Connections) && context.live() {
         project::project(&state.read())
     } else {
         Default::default()
     };
-    SectionsOutput {
-        connections: rsx! { ConnectionsView { data, on_intent: move |intent| context.intent(intent),
-        initial: super::deep_link::initial_row(super::deep_link::requested()) } },
-        targets,
-        on_guard,
-        read_targets,
-        models: rsx! {},
-        models_actions: rsx! {},
-        overlays: rsx! {},
-    }
+    let content = rsx! { ConnectionsView { data, on_intent: move |intent| context.intent(intent),
+    initial: super::deep_link::initial_row(super::deep_link::requested()) } };
+    let section = use_section(
+        state,
+        latest,
+        |state| state.session.as_ref(),
+        State::targets,
+        State::discard,
+    );
+    (content, section)
 }

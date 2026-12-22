@@ -23,9 +23,6 @@ pub(super) fn use_receipts(mut history: History) {
             else {
                 return;
             };
-            if !crate::net::api::history_sync_enabled(&history.actions.user.read()) {
-                return;
-            }
             let user = session.user.as_deref().unwrap_or_default();
             let revision = history.stream.read().rewind_revision(&view.id);
             let accepted = history.actions.accepted.read();
@@ -242,12 +239,7 @@ impl<'a> Source<'a> {
             }
             _ => QueueState::Pending,
         };
-        QueuedMessage {
-            message,
-            state,
-            can_delete: false,
-            can_send_now: false,
-        }
+        QueuedMessage { message, state }
     }
 }
 
@@ -314,23 +306,22 @@ pub(super) fn project(
     view: &View,
     user: &str,
     revision: u64,
-    queue: &mut Vec<QueuedMessage>,
-) {
+) -> Vec<QueuedMessage> {
     let accepted = history.actions.accepted.read();
     let echoes = history.actions.echoes.read();
     let fallback = QueueLedger::default();
     let ledger = view.ledger().unwrap_or(&fallback);
-    queue.extend(
-        outstanding(
-            view,
-            user,
-            revision,
-            accepted.rows(&view.id, revision),
-            &echoes,
-        )
-        .map(|delivery| delivery.queued(user, ledger)),
-    );
+    outstanding(
+        view,
+        user,
+        revision,
+        accepted.rows(&view.id, revision),
+        &echoes,
+    )
+    .map(|delivery| delivery.queued(user, ledger))
+    .collect()
 }
+
 #[cfg(test)]
 mod tests {
     use super::super::super::flow::Session;
@@ -363,12 +354,98 @@ mod tests {
         ledger.apply(changes, now);
     }
 
-    fn queue(view: &View, accepted: &[InboxMessage], echoes: &Echoes) -> Vec<QueuedMessage> {
+    fn queue_for(
+        view: &View,
+        user: &str,
+        accepted: &[InboxMessage],
+        echoes: &Echoes,
+    ) -> Vec<QueuedMessage> {
         let fallback = QueueLedger::default();
         let ledger = view.ledger().unwrap_or(&fallback);
-        outstanding(view, "u", 0, accepted, echoes)
-            .map(|source| source.queued("u", ledger))
+        outstanding(view, user, 0, accepted, echoes)
+            .map(|source| source.queued(user, ledger))
             .collect()
+    }
+
+    fn queue(view: &View, accepted: &[InboxMessage], echoes: &Echoes) -> Vec<QueuedMessage> {
+        queue_for(view, "u", accepted, echoes)
+    }
+
+    fn ids(queue: &[QueuedMessage]) -> Vec<&str> {
+        queue.iter().map(|row| row.message.id.as_str()).collect()
+    }
+
+    fn normal(id: &str, sender: serde_json::Value) -> InboxMessage {
+        serde_json::from_value(json!({
+            "id": id, "sender": sender, "msg_type": "standard", "urgency": "normal",
+            "payload": "equal prose", "processed": false, "created_at": 2,
+            "attachments": ["/uploads/report.txt", "/uploads/image.png"],
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn inbox_queues_only_the_current_viewers_rows_with_read_only_attachments() {
+        let mut view = view();
+        view.inbox = vec![
+            normal("own", json!({"kind":"user", "id":"u"})),
+            normal("other", json!({"kind":"user", "id":"other"})),
+            normal("agent", json!({"kind":"agent", "id":"u"})),
+            normal("system", json!({"kind":"system"})),
+            normal("unknown", json!(null)),
+            normal("no-id", json!({"kind":"user"})),
+            normal("empty-id", json!({"kind":"user", "id":""})),
+            normal("future", json!({"kind":"future", "id":"u"})),
+        ];
+        let accepted = [send("sent", "u")];
+        for (viewer, expected) in [
+            ("u", vec!["sent", "own"]),
+            ("other", vec!["other"]),
+            ("", vec![]),
+        ] {
+            let queue = queue_for(&view, viewer, &accepted, &Echoes::default());
+            assert_eq!(ids(&queue), expected);
+            let Some(row) = queue.last() else { continue };
+            assert_eq!(row.message.sender_id, viewer);
+            assert_eq!(row.message.sender_name, "You");
+            assert_eq!(row.message.text, "equal prose");
+            assert!(!row.message.can_edit);
+            assert!(row.state == QueueState::Queued);
+            let [report, image] = &row.message.attachments[..] else {
+                panic!("two attachments")
+            };
+            assert_eq!(report.id, "file:/uploads/report.txt");
+            assert_eq!(report.name, "report.txt");
+            assert!(report.image_src.is_none());
+            assert_eq!(image.detail, "image/png");
+            assert_eq!(image.image_src.as_deref(), Some("/api/v1/files/image.png"));
+            assert!([report, image]
+                .iter()
+                .all(|file| matches!(file.state, AttachmentState::Ready)));
+        }
+    }
+
+    #[test]
+    fn equal_prose_in_delivered_history_does_not_hide_a_modern_queue() {
+        let mut view = view();
+        let own = json!({"kind":"user", "id":"u"});
+        view.inbox = ["equal-text-first", "equal-text-second"]
+            .map(|id| normal(id, own.clone()))
+            .into();
+        let row = |id: Option<&str>| {
+            serde_json::from_value(
+                json!({"role":"User", "from":"user:u:Person", "message_id":id,
+                "content":"equal prose", "created_at":0.0}),
+            )
+            .unwrap()
+        };
+        view.snapshot.entries = vec![row(None)];
+        assert!(queue(&view, &[], &Echoes::default()).is_empty());
+        view.snapshot.entries.push(row(Some("modern-delivered")));
+        assert_eq!(
+            ids(&queue(&view, &[], &Echoes::default())),
+            ["equal-text-first", "equal-text-second"]
+        );
     }
 
     #[test]
@@ -428,13 +505,7 @@ mod tests {
             },
         ];
         let pending = queue(&view, &accepted, &echoes);
-        assert_eq!(
-            pending
-                .iter()
-                .map(|row| row.message.id.as_str())
-                .collect::<Vec<_>>(),
-            ["send", "equal"]
-        );
+        assert_eq!(ids(&pending), ["send", "equal"]);
         assert!(pending.iter().all(|row| row.state == QueueState::Pending));
         apply(&mut view, ReceiptStatus::Recorded, 1, 3);
         view.ledger_mut().delivered("send");
@@ -493,14 +564,18 @@ mod tests {
         echoes.track_restored_draft(1, 12);
         assert_eq!(poll(&view, &echoes), 1);
         apply(&mut view, ReceiptStatus::Unknown, 1, 2);
-        assert!(queue(&view, &[], &echoes)[0].state == QueueState::Unconfirmed);
+        let unconfirmed = queue(&view, &[], &echoes);
+        assert_eq!(ids(&unconfirmed), ["send"]);
+        assert!(unconfirmed[0].state == QueueState::Unconfirmed);
         assert!(view.ledger_mut().batch(vec!["send".into()], 3).is_empty());
         assert!(echo_evidence(&view, echoes.get(1).unwrap(), 0).is_none());
         view.inbox.push(send("send", "u"));
         view.ledger_mut().delivered("send");
         let evidence = echo_evidence(&view, echoes.get(1).unwrap(), 0).unwrap();
         assert_eq!(echoes.observe(1, evidence), Some(12));
-        assert!(queue(&view, &[], &echoes)[0].state == QueueState::Pending);
+        let confirmed = queue(&view, &[], &echoes);
+        assert_eq!(ids(&confirmed), ["send"]);
+        assert!(confirmed[0].state == QueueState::Pending);
         apply(&mut view, ReceiptStatus::Recorded, 3, 5);
         let evidence = echo_evidence(&view, echoes.get(1).unwrap(), 0).unwrap();
         assert_eq!(echoes.observe(1, evidence), None);

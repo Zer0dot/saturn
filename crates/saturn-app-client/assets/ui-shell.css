@@ -71,7 +71,6 @@
 .saturn-ui .ui-shell-new { font-weight: 600 !important; }
 .saturn-ui .ui-shell-nav-icon { width: 26px; flex: 0 0 26px; text-align: center; font-size: 22px; line-height: 1; }
 .saturn-ui .ui-shell-nav-row kbd { margin-left: auto; font: 10px var(--ui-mono); color: var(--ui-muted); }
-.saturn-ui .ui-shell-section-label { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; font-weight: 500; color: var(--ui-muted); margin: 16px 8px 5px; height: 15px; }
 .saturn-ui .ui-shell-section-toggle { width: 100%; display: flex; align-items: center; text-align: left; gap: 8px; height: 40px; border-radius: 6px; margin-top: 12px; padding: 0 8px; font-weight: 600 !important; }
 .saturn-ui .ui-shell-disclosure { flex: 0 0 26px; font-size: 18px; text-align: center; }
 .saturn-ui .ui-shell-count { color: var(--ui-muted); background: var(--ui-raised); border-radius: 5px; font-size: 11px; padding: 1px 5px; margin-left: auto; }
@@ -91,7 +90,6 @@
 .saturn-ui .ui-shell-favorite-star { flex: none; margin-left: auto; color: #ad8950; font-size: 11px; }
 .saturn-ui .ui-shell-favorite-role { overflow: hidden; color: #716d66; font-size: 10.5px; }
 .saturn-ui .ui-shell-request-row { display: flex; align-items: center; width: 100%; gap: 9px; height: 54px; padding: 6px 8px; border-radius: 7px; text-align: left; overflow: hidden; }
-.saturn-ui .ui-shell-request-mark { display: grid; place-items: center; flex: 0 0 26px; height: 26px; border-radius: 7px; color: var(--ui-accent); border: 1px solid var(--ui-border); }
 .saturn-ui .ui-shell-request-text { display: flex; flex-direction: column; }
 .saturn-ui .ui-shell-request-text strong { font-weight: 550; }
 .saturn-ui .ui-shell-request-text > span { font-size: 11px; color: var(--ui-muted); overflow: hidden; }
@@ -121,11 +119,10 @@
 .saturn-ui .ui-shell-status-working { --ui-shell-status-color: var(--ui-accent); }
 .saturn-ui .ui-shell-status-error { --ui-shell-status-color: var(--ui-danger); }
 .saturn-ui .ui-shell-status-reconnecting { --ui-shell-status-color: var(--ui-focus); }
-.saturn-ui .ui-shell-status-idle, .saturn-ui .ui-shell-status-paused { --ui-shell-status-color: var(--ui-muted); }
+.saturn-ui .ui-shell-status-idle { --ui-shell-status-color: var(--ui-muted); }
 .saturn-ui .ui-shell-row-status { display: none; }
-.saturn-ui .ui-shell-status { display: flex; align-items: center; gap: 5px; color: var(--ui-muted); font-size: 11px; font-weight: 400; }
 .saturn-ui .ui-shell-status-dot { width: 5px; height: 5px; border-radius: 50%; background: var(--ui-shell-status-color); }
-.saturn-ui .ui-shell-status[data-stale=true], .saturn-ui .ui-shell-row-status[data-stale=true] { opacity: .6; }
+.saturn-ui .ui-shell-row-status[data-stale=true] { opacity: .6; }
 .saturn-ui .ui-shell-user { flex-shrink: 0; width: 100%; margin: 8px 0 0; border-top: 1px solid var(--ui-divider) !important; border-radius: 0; }
 .saturn-ui .ui-shell-resize { position: absolute; z-index: 5; left: calc(var(--ui-shell-width) - 4px); transition: left var(--ui-nav-motion); top: 0; bottom: 0; width: 10px; cursor: ew-resize; touch-action: none; }
 .saturn-ui .ui-shell-rail:not([data-dragging=true]) .ui-shell-resize { pointer-events: none; visibility: hidden; }
@@ -281,18 +278,9 @@
 .saturn-ui .ui-shell-exec-orbit { position: absolute; z-index: 0; left: 50%; top: 50%; width: 51px; height: 43px; overflow: visible; pointer-events: none; transform: translate(-50%,-50%); transform-origin: center; animation: ui-shell-execution-wobble 12s ease-in-out infinite; opacity: 0; transition: opacity 280ms ease-out; }
 .saturn-ui .ui-shell-avatar-working > .ui-shell-exec-orbit { opacity: 1; }
 @starting-style { .saturn-ui .ui-shell-avatar-working > .ui-shell-exec-orbit { opacity: 0; } }
-.saturn-ui .ui-shell-avatar:not(.ui-shell-avatar-working) :is(.ui-shell-exec-orbit,.ui-shell-orbit-moon) { animation-play-state: paused; }
+.saturn-ui .ui-shell-avatar:not(.ui-shell-avatar-working) .ui-shell-exec-orbit { animation-play-state: paused; }
 .saturn-ui .ui-shell-orbit-front { z-index: 2; }
-.saturn-ui .ui-shell-orbit-ring { fill: none; stroke: #b9a17b; stroke-width: .72; }
-.saturn-ui .ui-shell-orbit-back .ui-shell-orbit-ring { stroke: #726754; }
-.saturn-ui .ui-shell-orbit-front .ui-shell-orbit-ring { stroke: #c7ae85; }
-.saturn-ui .ui-shell-orbit-moon { fill: #e7d8bd; transform-origin: 36px 30px; animation: ui-shell-moon-orbit 6s linear infinite; }
-.saturn-ui .ui-shell-moon-near { animation: ui-shell-moon-orbit 6s linear infinite, ui-shell-moon-near 6s steps(1,end) infinite; }
-.saturn-ui .ui-shell-moon-rear { animation: ui-shell-moon-orbit 6s linear infinite, ui-shell-moon-rear 6s steps(1,end) infinite; }
 @keyframes ui-shell-execution-wobble { 0%,100% { transform:translate(-50%,-50%) rotate(-3.5deg); } 50% { transform:translate(-50%,-50%) rotate(3.5deg); } }
-@keyframes ui-shell-moon-orbit { 0%,100% {transform:translate(31px,0)} 12.5%{transform:translate(22px,6.4px)}25%{transform:translate(0,9px)}37.5%{transform:translate(-22px,6.4px)}50%{transform:translate(-31px,0)}62.5%{transform:translate(-22px,-6.4px)}75%{transform:translate(0,-9px)}87.5%{transform:translate(22px,-6.4px)} }
-@keyframes ui-shell-moon-near { 0%,49.9%,100%{opacity:1}50%,99.9%{opacity:0} }
-@keyframes ui-shell-moon-rear { 0%,49.9%,100%{opacity:0}50%,99.9%{opacity:1} }
 /* The v39 hierarchy has continuous child-list trunks and inline disclosure.
    Margins interpolate to zero at the rail, retaining each avatar's vertical slot. */
 .saturn-ui .ui-shell-branch-toggle { position: relative; height: 24px; display: flex; align-items: center; gap: 3px; padding: 0 3px 0 0; max-width: 64px; flex: 0 0 auto; border: 0; background: transparent; color: #777168; font: 9px var(--ui-font); cursor: pointer; }

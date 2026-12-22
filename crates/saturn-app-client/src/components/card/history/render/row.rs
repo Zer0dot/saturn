@@ -31,7 +31,7 @@ pub(in crate::components::card::history) fn HistoryItemRow(
     let key = item_key.clone();
     let toggle_self = use_callback(move |_: ()| on_toggle_key.call(key.clone()));
     let current_user = use_context::<Signal<CurrentUserState>>();
-    let current_user_id = current_user.read().user.as_ref().map(|u| u.id.clone());
+    let current_user_id = current_user.read().id();
     rsx! {
         div {
             id: entry_dom_id,

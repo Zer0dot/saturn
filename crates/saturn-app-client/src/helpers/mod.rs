@@ -11,13 +11,14 @@ pub mod geometry;
 pub mod history_repair;
 pub mod hooks;
 pub mod log;
-pub mod markdown;
 pub(crate) mod message_markers;
 pub mod provider_catalog;
 pub mod provider_models;
 pub mod removal;
 pub mod schedule;
 pub mod storage;
+#[cfg(test)]
+pub mod testing;
 pub mod timezone;
 pub mod typewriter;
 pub mod watcher;

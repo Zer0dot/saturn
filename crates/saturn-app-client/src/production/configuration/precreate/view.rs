@@ -1,5 +1,5 @@
 use super::*;
-use crate::models::{ModelsState, TierModelsState};
+use crate::models::{ModelsState, TierModelsState, TierName};
 use saturn_app_client::ui::{ActionButton, ButtonTone, DialogFrame};
 
 fn edit(mut draft: Signal<Draft>, current: Signal<Current>, apply: impl FnOnce(&mut Draft)) {
@@ -44,11 +44,7 @@ pub(super) fn PrecreateView(draft: Signal<Draft>, current: Signal<Current>) -> E
     let (models, tiers) = (models.read(), tiers.read());
     let choices = super::choices::model_choices(
         tiers.effective_model(None),
-        &[
-            ("cheap", tiers.tiers.cheap.as_str()),
-            ("normal", tiers.tiers.normal.as_str()),
-            ("powerful", tiers.tiers.powerful.as_str()),
-        ],
+        &TierName::ALL.map(|tier| (tier.as_str(), tiers.tiers.model(tier))),
         models
             .models
             .iter()

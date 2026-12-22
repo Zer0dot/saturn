@@ -1,61 +1,48 @@
 use super::split::{effective_selection, ListInspector, ListRow};
 use super::*;
+use crate::dom::by_id;
 use crate::surfaces::{EditorKind, EditorRequest};
 use crate::ui::{
-    ActionButton, ButtonTone, DialogFrame, EditorState, Feedback, StagedTextEditor, ToggleField,
+    ActionButton, DialogFrame, EditorState, Feedback, FeedbackState, StagedTextEditor,
 };
 use dioxus::prelude::*;
+use std::collections::BTreeSet;
+use wasm_bindgen::JsCast;
 
 fn reveal_control(id: Option<String>) {
-    #[cfg(target_arch = "wasm32")]
-    if let Some(id) = id {
-        if let Some(element) = web_sys::window()
-            .and_then(|window| window.document())
-            .and_then(|document| document.get_element_by_id(&format!("settings-{id}")))
-        {
-            element.scroll_into_view_with_bool(true);
-        }
+    if let Some(element) = id.and_then(|id| by_id(&format!("settings-{id}"))) {
+        element.scroll_into_view_with_bool(true);
     }
-    #[cfg(not(target_arch = "wasm32"))]
-    let _ = id;
 }
 
-/// Edge-fade state of the narrow category strip: (scrolled from start, more after).
+/// Edge-fade state of a scrolled strip: (scrolled from start, more after).
+pub(super) fn fade_edges(left: f64, end: f64) -> (bool, bool) {
+    (left > 1.0, left < end - 1.0)
+}
+
 fn strip_edges() -> (bool, bool) {
-    #[cfg(target_arch = "wasm32")]
-    if let Some(strip) = web_sys::window()
-        .and_then(|window| window.document())
-        .and_then(|document| document.get_element_by_id("settings-category-strip"))
-    {
-        let left = strip.scroll_left();
+    if let Some(strip) = by_id("settings-category-strip") {
         let end = strip.scroll_width() - strip.client_width();
-        return (left > 1, left < end - 1);
+        return fade_edges(f64::from(strip.scroll_left()), f64::from(end));
     }
     (false, false)
 }
 
 /// Keeps the current category visible when the strip opens scrolled.
 fn reveal_current_category() {
-    #[cfg(target_arch = "wasm32")]
-    {
-        use wasm_bindgen::JsCast;
-        let Some(strip) = web_sys::window()
-            .and_then(|window| window.document())
-            .and_then(|document| document.get_element_by_id("settings-category-strip"))
-        else {
-            return;
-        };
-        let Some(current) = strip
-            .query_selector("[aria-current=page]")
-            .ok()
-            .flatten()
-            .and_then(|node| node.dyn_into::<web_sys::HtmlElement>().ok())
-        else {
-            return;
-        };
-        if strip.scroll_width() > strip.client_width() {
-            strip.set_scroll_left(current.offset_left() - 12);
-        }
+    let Some(strip) = by_id("settings-category-strip") else {
+        return;
+    };
+    let Some(current) = strip
+        .query_selector("[aria-current=page]")
+        .ok()
+        .flatten()
+        .and_then(|node| node.dyn_into::<web_sys::HtmlElement>().ok())
+    else {
+        return;
+    };
+    if strip.scroll_width() > strip.client_width() {
+        strip.set_scroll_left(current.offset_left() - 12);
     }
 }
 
@@ -70,23 +57,27 @@ fn section_class(data: &SettingsData, id: &str) -> String {
 #[component]
 pub fn SettingsView(
     data: SettingsData,
+    /// Categories this page offers, in rail order.
+    categories: Vec<Category>,
+    /// Controls the settings search can jump to.
+    controls: Vec<ControlDestination>,
     on_intent: EventHandler<SettingsIntent>,
-    on_editor_request: EventHandler<EditorRequest>,
-    #[props(default)] capabilities: SettingsCapabilities,
     #[props(default)] category_content: Option<Element>,
     /// Category-wide actions shown beside the category title.
     #[props(default)]
     category_actions: Option<Element>,
 ) -> Element {
     let category = data.category;
-    let categories: Vec<_> = Category::ALL
-        .into_iter()
-        .filter(|c| capabilities.allows(*c))
-        .collect();
-    let search_results = capabilities.search(&data.query);
-    let readonly = data.readonly();
+    let offered = categories.contains(&category);
+    let search_results = search_controls(&controls, &categories, &data.query);
     // (more before, more after) for the narrow horizontal category strip.
     let mut fade = use_signal(|| (false, false));
+    // Scroll fires per frame; only an edge change may re-render the dialog.
+    let mut set_fade = move |next| {
+        if *fade.peek() != next {
+            fade.set(next);
+        }
+    };
     rsx! {
         document::Stylesheet { href: asset!("/assets/ui-settings.css") }
         if data.open {
@@ -98,18 +89,16 @@ pub fn SettingsView(
                         placeholder: "Search settings", value: data.query.clone(),
                         oninput: move |event| on_intent.call(SettingsIntent::Search(event.value())),
                     }
-                    if capabilities.role_badge && data.role == Role::Member { span { class: "settings-badge", "Member" } }
                 }
                 div { class: "ui-settings-layout",
                     nav { class: "ui-settings-nav settings-navigation", aria_label: "Settings categories",
                         "data-fade-start": fade().0.to_string(), "data-fade-end": fade().1.to_string(),
                         div { id: "settings-category-strip", class: "settings-wide-nav",
-                            onmounted: move |_| { reveal_current_category(); fade.set(strip_edges()); },
-                            onresize: move |_| fade.set(strip_edges()),
+                            onmounted: move |_| { reveal_current_category(); set_fade(strip_edges()); },
+                            onresize: move |_| set_fade(strip_edges()),
                             onscroll: move |event: Event<ScrollData>| {
-                                let left = event.scroll_left();
                                 let end = f64::from(event.scroll_width() - event.client_width());
-                                fade.set((left > 1.0, left < end - 1.0));
+                                set_fade(fade_edges(event.scroll_left(), end));
                             },
                             for personal in [true, false] {
                                 p { class: "ui-nav-group", if personal { "Personal" } else { "Canvas" } }
@@ -136,14 +125,11 @@ pub fn SettingsView(
                         } else {
                             header { class: "settings-page-head", "data-category": if category == Category::ToolApproval { "tool-approval" },
                                 h2 { "{category.label()}" }
-                                if capabilities.allows(category) {
-                                    if let Some(actions) = category_actions.clone() {
-                                        div { class: "settings-page-actions", {actions} }
-                                    }
+                                if let Some(actions) = category_actions.clone().filter(|_| offered) {
+                                    div { class: "settings-page-actions", {actions} }
                                 }
                             }
-                            if readonly { p { class: "settings-scope", "Canvas configuration · Read only" } }
-                            if !capabilities.allows(category) {
+                            if !offered {
                                 p { class: "ui-secondary", "Not available on this backend" }
                             } else { match &data.load {
                                 LoadState::Loading => rsx! { p { role: "status", "Loading {category.label()}…" } },
@@ -151,47 +137,18 @@ pub fn SettingsView(
                                     p { class: "ui-error", role: "alert", "{error}" }
                                     ActionButton { label: "Retry", onclick: move |_| on_intent.call(SettingsIntent::RetryLoad) }
                                 },
-                                LoadState::Unavailable => rsx! { p { class: "ui-secondary", "Not available on this backend" } },
                                 LoadState::Ready => rsx! {
                                     div { class: "settings-category-page", onmounted: { let highlight = data.highlight.clone(); move |_| reveal_control(highlight.clone()) },
-                                    if let Some(content) = category_content.clone() { {content} } else { match category {
-                                        Category::Instructions if capabilities.allows_form(FormId::Instructions) => rsx! { Instructions { data: data.clone(), on_intent } },
-                                        category if category.inventory() => rsx! { InventoryView { data: data.clone(), show_associations: capabilities.inventory_associations, on_intent, on_editor_request } },
-                                        _ => rsx! { p { "Not available on this backend" } },
-                                    } }
+                                    if let Some(content) = category_content.clone() { {content} }
+                                    else if category == Category::Instructions { Instructions { data: data.clone(), on_intent } }
+                                    else { p { "Not available on this backend" } }
                                     }
                                 },
                             } }
                         }
                     }
                 }
-                div { class: "settings-status", Feedback { state: data.feedback.clone() }
-                    if let Some(notice) = data.notice.clone() { p { role: "status", "{notice}" } }
-                }
-                if data.close_guard && (data.dirty() || data.saving()) {
-                    div { class: "ui-close-guard", role: "alert",
-                        span { "Unapplied changes" }
-                        if data.saving() { span { role: "status", "Saving…" } }
-                        div { class: "ui-actions",
-                            ActionButton { label: "Keep editing", onclick: move |_| on_intent.call(SettingsIntent::KeepEditing) }
-                            ActionButton { label: "Discard & close", tone: ButtonTone::Danger, disabled: data.saving(),
-                                onclick: move |_| on_intent.call(SettingsIntent::DiscardAndClose) }
-                        }
-                    }
-                }
-            }
-            if let Some(confirmation) = data.confirmation.clone() {
-                ConfirmationView { confirmation, on_intent }
-            }
-            if let Some(request) = data.protected_request.clone() {
-                DialogFrame { id: "settings-protected-ask", title: request, class: "settings-lane settings-small-dialog",
-                    on_close: move |_| on_intent.call(SettingsIntent::DismissProtectedRequest),
-                    div { class: "settings-dialog-body",
-                        p { class: "settings-badge", "Protected Ask" }
-                        p { "Protected credential or reauthentication handoff. No secret is collected in this preview." }
-                        ActionButton { label: "Close", onclick: move |_| on_intent.call(SettingsIntent::DismissProtectedRequest) }
-                    }
-                }
+                div { class: "settings-status", Feedback { state: FeedbackState::Idle } }
             }
         }
     }
@@ -206,20 +163,20 @@ fn initial(name: &str) -> String {
 
 #[component]
 fn Instructions(data: SettingsData, on_intent: EventHandler<SettingsIntent>) -> Element {
-    let draft = data.form(FormId::Instructions);
+    let draft = &data.instructions;
     rsx! {
         section { id: "settings-guidance", class: section_class(&data, "guidance"),
             StagedTextEditor { id: "settings-canvas-guidance", label: "Canvas addendum",
                 description: "Adds shared guidance to Saturn’s base instructions.",
-                value: draft.value("text"), dirty: draft.dirty(), state: draft.state.clone(), readonly: data.readonly(),
-                on_input: move |value| on_intent.call(SettingsIntent::Edit(FormId::Instructions, "text".into(), value)),
-                on_apply: move |_| on_intent.call(SettingsIntent::Apply(FormId::Instructions)),
-                on_reset: move |_| on_intent.call(SettingsIntent::Reset(FormId::Instructions)),
+                value: draft.text.clone(), dirty: draft.dirty(), state: draft.state.clone(),
+                on_input: move |value| on_intent.call(SettingsIntent::EditInstructions(value)),
+                on_apply: move |_| on_intent.call(SettingsIntent::ApplyInstructions),
+                on_reset: move |_| on_intent.call(SettingsIntent::ResetInstructions),
             }
             if draft.state == EditorState::Conflict {
-                ActionButton { label: "Load saved version", onclick: move |_| on_intent.call(SettingsIntent::Reload(FormId::Instructions)) }
+                ActionButton { label: "Load saved version", onclick: move |_| on_intent.call(SettingsIntent::ReloadInstructions) }
             }
-            details { class: "ui-base", summary { "Base instructions · Read only" } pre { "{data.base_instructions}" } }
+            details { class: "ui-base", summary { "Base instructions · Read only" } pre { "Base instructions are not returned by this settings endpoint." } }
         }
     }
 }
@@ -227,7 +184,6 @@ fn Instructions(data: SettingsData, on_intent: EventHandler<SettingsIntent>) -> 
 #[component]
 pub fn InventoryView(
     data: SettingsData,
-    show_associations: bool,
     on_intent: EventHandler<SettingsIntent>,
     on_editor_request: EventHandler<EditorRequest>,
     /// Primary add action rendered after search in the toolbar.
@@ -236,26 +192,13 @@ pub fn InventoryView(
     /// Extra inspector controls for the shown item id (e.g. delete).
     #[props(default)]
     item_actions: Option<Callback<String, Element>>,
-    /// Controls beside the shown item's kind badge, at the top of the inspector.
+    /// Controls beside a shown skill's Edit action, at the top of the inspector.
     #[props(default)]
     header_actions: Option<Callback<String, Element>>,
-    /// Show the editor action as "Edit" in the heading instead of at the end.
-    #[props(default)]
-    editor_in_header: bool,
-    /// Omit the kind badge where the category already says it (one kind).
-    #[props(default)]
-    hide_kind_badge: bool,
-    /// Search and filters on one line; each filter names itself in its select.
-    #[props(default)]
-    compact_toolbar: bool,
 ) -> Element {
-    let Some(mut inventory) = data.inventory().cloned() else {
+    let Some(inventory) = data.inventory().cloned() else {
         return rsx! { p { "Not available on this backend" } };
     };
-    // Missing association metadata is unknown, not an empty membership set.
-    if !show_associations {
-        inventory.association.clear();
-    }
     match &inventory.state {
         LoadState::Loading => return rsx! { p { role: "status", "Loading inventory…" } },
         LoadState::Failed(error) => {
@@ -264,11 +207,10 @@ pub fn InventoryView(
                 ActionButton { label: "Retry", onclick: move |_| on_intent.call(SettingsIntent::RetryLoad) }
             }
         }
-        LoadState::Unavailable => {
-            return rsx! { p { class: "ui-secondary", "Not available on this backend" } }
-        }
         LoadState::Ready => (),
     }
+    // Skills are one kind: no kind badge, Edit in the heading, one-line filters.
+    let skills = inventory.category == Category::Skills;
     let status_label = |status: &str| {
         if inventory.category == Category::Integrations {
             integration_status_label(status)
@@ -286,12 +228,12 @@ pub fn InventoryView(
             .map(|value| (value.clone(), value))
             .collect()
     };
-    let mut associations = vec![("unattached".into(), "Unattached".into())];
-    for item in &inventory.items {
-        for association in &item.agents {
-            if !associations.contains(association) {
-                associations.push(association.clone());
-            }
+    let unattached = ("unattached".to_string(), "Unattached".to_string());
+    let mut seen = BTreeSet::from([&unattached]);
+    let mut associations = vec![unattached.clone()];
+    for association in inventory.items.iter().flat_map(|item| &item.agents) {
+        if seen.insert(association) {
+            associations.push(association.clone());
         }
     }
     let rows: Vec<ListRow> = filtered
@@ -299,20 +241,16 @@ pub fn InventoryView(
         .map(|item| ListRow {
             id: item.id.clone(),
             name: item.name.clone(),
-            status: if show_associations {
-                format!(
-                    "{} · {} · {}",
-                    item.kind,
-                    status_label(&item.status),
-                    if item.agents.is_empty() {
-                        "Unattached".to_string()
-                    } else {
-                        format!("{} agent(s)", item.agents.len())
-                    }
-                )
-            } else {
-                format!("{} · {}", item.kind, status_label(&item.status))
-            },
+            status: format!(
+                "{} · {} · {}",
+                item.kind,
+                status_label(&item.status),
+                if item.agents.is_empty() {
+                    "Unattached".to_string()
+                } else {
+                    format!("{} agent(s)", item.agents.len())
+                }
+            ),
             mark: initial(&item.kind),
             ..Default::default()
         })
@@ -330,16 +268,7 @@ pub fn InventoryView(
             },
         })
     });
-    let editor_label = |request: &EditorRequest| {
-        if request.kind == EditorKind::Skill {
-            "Open shared skill editor"
-        } else {
-            "Open shared editor"
-        }
-    };
-    let header_editor = request.clone().filter(|_| editor_in_header);
-    let footer_editor = request.filter(|_| !editor_in_header);
-    let controls = if compact_toolbar {
+    let controls = if skills {
         "settings-inventory-controls settings-inventory-oneline"
     } else {
         "settings-inventory-controls"
@@ -358,28 +287,25 @@ pub fn InventoryView(
                     oninput: move |event| on_intent.call(SettingsIntent::InventorySearch(event.value())) }
                 {toolbar_extra}
                 div { class: controls,
-                    InventoryFilter { name: "kind", label: "Kind", compact: compact_toolbar, value: inventory.kind, options: unique(|item| item.kind.clone()), on_intent }
-                    if show_associations {
-                        InventoryFilter { name: "association", label: "Agent", compact: compact_toolbar, value: inventory.association, options: associations, on_intent }
-                    }
-                    InventoryFilter { name: "origin", label: "Origin", compact: compact_toolbar, value: inventory.origin, options: unique(|item| item.origin.clone()), on_intent }
-                    InventoryFilter { name: "status", label: "Status", compact: compact_toolbar, value: inventory.status, options: unique(|item| item.status.clone()).into_iter().map(|(value, _)| { let label = status_label(&value); (value, label) }).collect::<Vec<_>>(), on_intent }
+                    InventoryFilter { name: "kind", label: "Kind", compact: skills, value: inventory.kind, options: unique(|item| item.kind.clone()), on_intent }
+                    InventoryFilter { name: "association", label: "Agent", compact: skills, value: inventory.association, options: associations, on_intent }
+                    InventoryFilter { name: "origin", label: "Origin", compact: skills, value: inventory.origin, options: unique(|item| item.origin.clone()), on_intent }
+                    InventoryFilter { name: "status", label: "Status", compact: skills, value: inventory.status, options: unique(|item| item.status.clone()).into_iter().map(|(value, _)| { let label = status_label(&value); (value, label) }).collect::<Vec<_>>(), on_intent }
                 }
             },
             inspector: rsx! {
                 if let Some(item) = item {
                     section { class: "settings-inventory-detail",
                         div { class: "settings-card-heading", h3 { "{item.name}" }
-                            if header_editor.is_some() || header_actions.is_some() {
+                            if skills {
                                 div { class: "settings-card-actions",
-                                    if !hide_kind_badge { span { class: "settings-badge", "{item.kind}" } }
-                                    if let Some(request) = header_editor {
-                                        ActionButton { label: "Edit", aria_label: editor_label(&request).to_string(),
+                                    if let Some(request) = request.clone() {
+                                        ActionButton { label: "Edit", aria_label: "Open shared skill editor",
                                             onclick: move |_| on_editor_request.call(request.clone()) }
                                     }
                                     if let Some(actions) = header_actions { {actions.call(item.id.clone())} }
                                 }
-                            } else if !hide_kind_badge {
+                            } else {
                                 span { class: "settings-badge", "{item.kind}" }
                             }
                         }
@@ -387,9 +313,7 @@ pub fn InventoryView(
                         dl { class: "settings-facts",
                             dt { "Status" } dd { {status_label(&item.status)} }
                             dt { "Creator / origin" } dd { "{item.origin}" }
-                            if show_associations {
-                                dt { "Agents" } dd { if item.agents.is_empty() { "Unattached" } else { {item.agents.iter().map(|(_, name)| name.as_str()).collect::<Vec<_>>().join(", ")} } }
-                            }
+                            dt { "Agents" } dd { if item.agents.is_empty() { "Unattached" } else { {item.agents.iter().map(|(_, name)| name.as_str()).collect::<Vec<_>>().join(", ")} } }
                             for (label, value) in item.details { dt { "{label}" } dd { "{value}" } }
                         }
                         if let Some(instructions) = item.instructions {
@@ -402,8 +326,8 @@ pub fn InventoryView(
                             h3 { "How to modify" }
                             p { class: "ui-secondary", "{item.modification_route}" }
                         }
-                        if let Some(request) = footer_editor {
-                            ActionButton { label: editor_label(&request),
+                        if let Some(request) = request.filter(|_| !skills) {
+                            ActionButton { label: "Open shared editor",
                                 onclick: move |_| on_editor_request.call(request.clone()) }
                         }
                         if let Some(actions) = item_actions { {actions.call(item.id.clone())} }
@@ -430,59 +354,6 @@ fn InventoryFilter(
             select { class: "ui-select", value, onchange: move |event| on_intent.call(SettingsIntent::InventoryFilter(name.clone(), event.value())),
                 option { value: "", "{all}" }
                 for (value, label) in options { option { value, "{label}" } }
-            }
-        }
-    }
-}
-
-#[component]
-fn ConfirmationView(
-    confirmation: Confirmation,
-    on_intent: EventHandler<SettingsIntent>,
-) -> Element {
-    let kind = confirmation.kind;
-    let blocked = !confirmation.acknowledged
-        || (kind.needs_replacement()
-            && !confirmation
-                .replacements
-                .iter()
-                .any(|(value, _)| value == &confirmation.replacement))
-        || (kind == DangerKind::RestoreCanvas && !confirmation.validated);
-    rsx! {
-        DialogFrame { id: "settings-confirmation", title: kind.title(), class: "settings-lane settings-small-dialog",
-            on_close: move |_| on_intent.call(SettingsIntent::CancelDanger),
-            div { class: "settings-dialog-body",
-                p { "{kind.detail()}" }
-                if let Some(error) = confirmation.error { p { class: "ui-error", role: "alert", "{error}" } }
-                if let Some(notice) = confirmation.notice { p { role: "status", "{notice}" } }
-                if kind == DangerKind::RestoreCanvas {
-                    div { class: "ui-setting-row", span { "Archive" } span { class: "ui-value", "{confirmation.archive}" }
-                        ActionButton { label: "Choose archive", onclick: move |_| on_intent.call(SettingsIntent::ChooseArchive) }
-                    }
-                    div { class: "settings-action-row",
-                        ActionButton { label: "Validate archive", onclick: move |_| on_intent.call(SettingsIntent::ValidateArchive) }
-                        ActionButton { label: "Export current Canvas", onclick: move |_| on_intent.call(SettingsIntent::Export) }
-                    }
-                    p { role: "status", if confirmation.validated { "Archive validated" } else { "Not validated" } }
-                }
-                if kind.needs_replacement() && confirmation.replacements.is_empty() { p { class: "ui-error", "No compatible replacement available. Keep the existing connection." } }
-                if kind.needs_replacement() {
-                    label { class: "settings-field", "Replacement / resulting mode"
-                        select { class: "ui-select", value: confirmation.replacement,
-                            onchange: move |event| on_intent.call(SettingsIntent::Replacement(event.value())),
-                            option { value: "", "Choose explicitly" }
-                            for (value, label) in confirmation.replacements {
-                                option { value, "{label}" }
-                            }
-                        }
-                    }
-                }
-                ToggleField { id: "settings-confirm-impact", label: "I confirm this impact", checked: confirmation.acknowledged,
-                    onchange: move |value| on_intent.call(SettingsIntent::Acknowledge(value)) }
-                div { class: "settings-action-row",
-                    ActionButton { label: "Cancel", onclick: move |_| on_intent.call(SettingsIntent::CancelDanger) }
-                    ActionButton { label: "Confirm", tone: ButtonTone::Danger, disabled: blocked, onclick: move |_| on_intent.call(SettingsIntent::ConfirmDanger) }
-                }
             }
         }
     }

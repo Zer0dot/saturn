@@ -1,6 +1,6 @@
 use dioxus::prelude::*;
 
-use super::ModalBackdrop;
+use super::{corner_brackets, ModalBackdrop};
 use crate::components::tutorial::script::STEPS as TUTORIAL_STEPS;
 use crate::models::{CurrentUserState, SimParams, SimState, TutorialState, UiState};
 use crate::net::api;
@@ -69,10 +69,7 @@ pub fn DevPanel() -> Element {
             div {
             class: "fixed top-16 right-4 w-72 p-4 text-xs text-gray-300 z-50 shadow-2xl",
             style: "background-color: rgba(20,26,36,0.85); backdrop-filter: blur(8px); border: 1px solid rgba(139,168,200,0.16); border-radius: 2px;",
-            span { class: "brk tl" }
-            span { class: "brk tr" }
-            span { class: "brk bl" }
-            span { class: "brk br" }
+            {corner_brackets()}
             div {
                 class: "flex items-center gap-2 mb-3",
                 span { class: "w-1.5 h-1.5 bg-gold", style: "border-radius: 1px;" }

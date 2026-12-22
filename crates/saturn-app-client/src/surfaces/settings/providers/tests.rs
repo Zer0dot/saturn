@@ -1,9 +1,8 @@
+use super::super::tests::render_root as render;
 use super::ladder::*;
 use super::*;
-fn render(root: fn() -> Element) -> String {
-    let mut dom = VirtualDom::new(root);
-    dom.rebuild_in_place();
-    dioxus_ssr::render(&dom)
+fn levels(levels: &[&str]) -> Vec<String> {
+    levels.iter().map(|level| level.to_string()).collect()
 }
 #[test]
 fn configured_key_is_write_only_not_reported_as_verified() {
@@ -18,13 +17,45 @@ fn configured_key_is_write_only_not_reported_as_verified() {
     assert!(!html.contains("Refresh models"));
     assert!(html.contains("Remove stored key…"));
 }
+fn custom_provider(pending: bool) -> ModelsProvidersData {
+    ModelsProvidersData {
+        loaded: true,
+        selected: "custom:c1".into(),
+        custom: vec![CustomProviderRow {
+            id: "c1".into(),
+            label: "Custom".into(),
+            key: "sk-draft".into(),
+            status: FormStatus {
+                pending,
+                ..Default::default()
+            },
+            ..Default::default()
+        }],
+        ..Default::default()
+    }
+}
+#[test]
+fn custom_provider_replacement_key_is_masked_and_locked_while_pending() {
+    let key_input = |html: &str| {
+        let input = html.split_once("<input id=\"custom-key-c1\"").unwrap().1;
+        input.split_once('>').unwrap().0.to_string()
+    };
+    let idle =
+        render(|| rsx! { ModelsProvidersView { data: custom_provider(false), on_intent: |_| {} } });
+    let idle = key_input(&idle);
+    assert!(idle.contains("type=\"password\""), "{idle}");
+    assert!(!idle.contains("disabled"), "{idle}");
+    let pending =
+        render(|| rsx! { ModelsProvidersView { data: custom_provider(true), on_intent: |_| {} } });
+    let pending = key_input(&pending);
+    assert!(pending.contains("type=\"password\""), "{pending}");
+    assert!(pending.contains("disabled"), "{pending}");
+}
 #[test]
 fn effort_control_offers_only_the_selected_models_levels_and_no_tier_editing() {
     let html = render(|| {
         let mut ladder = ladder_fixture();
-        ladder.rows[2].model.efforts = ["low", "medium", "high", "xhigh"]
-            .map(String::from)
-            .to_vec();
+        ladder.rows[2].model.efforts = levels(&["low", "medium", "high", "xhigh"]);
         ladder.rows[2].effort = Some("xhigh".into());
         rsx! { ModelsProvidersView { data: ModelsProvidersData { loaded: true, ladder, ..Default::default() }, on_intent: |_| {} } }
     });
@@ -57,8 +88,10 @@ fn pending_context_retains_controlled_sibling_fields_and_disables_mutations() {
                 status: FormStatus { pending: true, dirty: true, ..Default::default() }, ..Default::default() }], ..Default::default()
         }, on_intent: |_| {} } }
     });
-    // The unapplied draft opens its editor inside the provider's Models box.
-    assert!(html.contains("aria-controls=\"model-overrides-openai::synthetic\""));
+    assert!(
+        html.contains("aria-controls=\"model-overrides-openai::synthetic\""),
+        "the unapplied draft opens its editor inside the provider's Models box"
+    );
     assert!(html.contains("id=\"model-overrides-openai::synthetic\""));
     assert!(html.contains("Overrides for Synthetic"));
     assert!(!html.contains("Model context overrides"));
@@ -121,7 +154,6 @@ fn subscription_and_models_only_rows_nest_only_their_own_overrides() {
     for mutation in ["type=\"password\"", "Remove", "Disconnect", "Apply key"] {
         assert!(!managed.contains(mutation), "{mutation}");
     }
-    // The standalone overrides inspector is gone; its id selects nothing.
     let orphan = render(
         || rsx! { ModelsProvidersView { data: ModelsProvidersData { loaded: true, selected: "contexts".into(), contexts: nested("").contexts, ..Default::default() }, on_intent: |_| {} } },
     );
@@ -157,13 +189,9 @@ fn override_picks_preserve_each_providers_closed_state_and_draft() {
 }
 
 #[test]
-fn external_refresh_moves_the_button_out_and_keeps_it_through_load_and_error() {
-    let inline = render(
-        || rsx! { ModelsProvidersView { data: ModelsProvidersData { error: Some("Could not load".into()), ..Default::default() }, on_intent: |_| {} } },
-    );
-    assert!(inline.contains("Refresh providers"));
+fn refresh_lives_with_the_host_title_and_load_errors_still_show() {
     let hosted = render(
-        || rsx! { ModelsProvidersView { data: ModelsProvidersData { error: Some("Could not load".into()), ..Default::default() }, external_refresh: true, on_intent: |_| {} } },
+        || rsx! { ModelsProvidersView { data: ModelsProvidersData { error: Some("Could not load".into()), ..Default::default() }, on_intent: |_| {} } },
     );
     assert!(hosted.contains("Could not load"));
     assert!(!hosted.contains("Refresh providers"));
@@ -194,7 +222,6 @@ fn provider_catalog_offers_anthropic_keys_and_only_codex_sign_in() {
 }
 
 fn ladder_fixture() -> LadderData {
-    let levels = |l: &[&str]| l.iter().map(|x| x.to_string()).collect::<Vec<_>>();
     let model = |id: &str, efforts: Vec<String>| LadderModel {
         id: id.into(),
         label: id.into(),
@@ -227,8 +254,6 @@ fn ladder_fixture() -> LadderData {
 }
 #[test]
 fn loaded_ladder_shows_stored_values_not_first_option() {
-    // Regression on the ladder: each row renders its stored model,
-    // effort and default — never the first option.
     let html = render(|| {
         rsx! { ModelsProvidersView { data: ModelsProvidersData {
             loaded: true, ladder: ladder_fixture(), ..Default::default()
@@ -247,9 +272,11 @@ fn loaded_ladder_shows_stored_values_not_first_option() {
     assert!(!html.contains("value=\"off\" checked=true"));
     assert!(!html.contains("value=\"cheap\" checked=true"));
     assert!(html.contains("Not adjustable"));
-    // Constant footprint: no notice text, Apply hidden with zero changes.
-    assert!(!html.contains("unsaved change"));
-    assert!(!html.contains(">Apply<"));
+    assert!(
+        !html.contains("unsaved change"),
+        "no notice with zero changes"
+    );
+    assert!(!html.contains(">Apply<"), "Apply hidden with zero changes");
 }
 #[test]
 fn ladder_with_changes_shows_apply_and_count() {
@@ -265,26 +292,29 @@ fn ladder_with_changes_shows_apply_and_count() {
 }
 #[test]
 fn effort_rules() {
-    let v = |l: &[&str]| l.iter().map(|x| x.to_string()).collect::<Vec<_>>();
-    let full = v(&["off", "low", "medium", "high", "max"]);
+    let full = levels(&["off", "low", "medium", "high", "max"]);
     assert_eq!(middle_effort(&full).as_deref(), Some("medium"));
-    assert_eq!(middle_effort(&v(&["low", "high"])).as_deref(), Some("low"));
     assert_eq!(
-        middle_effort(&v(&["off", "low", "high", "xhigh"])).as_deref(),
+        middle_effort(&levels(&["low", "high"])).as_deref(),
+        Some("low")
+    );
+    assert_eq!(
+        middle_effort(&levels(&["off", "low", "high", "xhigh"])).as_deref(),
         Some("high")
     );
     assert_eq!(middle_effort(&[]), None);
-    // identical sets keep level; different sets → middle.
     assert_eq!(
         effort_after_switch(&full, &full, Some("max")).as_deref(),
-        Some("max")
+        Some("max"),
+        "identical effort sets keep the level"
     );
     assert_eq!(
-        effort_after_switch(&full, &v(&["low", "medium", "high"]), Some("max")).as_deref(),
-        Some("medium")
+        effort_after_switch(&full, &levels(&["low", "medium", "high"]), Some("max")).as_deref(),
+        Some("medium"),
+        "a different effort set falls back to its middle"
     );
     assert_eq!(
-        effort_after_switch(&full, &v(&["low", "medium", "high"]), Some("low")).as_deref(),
+        effort_after_switch(&full, &levels(&["low", "medium", "high"]), Some("low")).as_deref(),
         Some("medium")
     );
     assert_eq!(effort_after_switch(&full, &[], Some("low")), None);

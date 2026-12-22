@@ -1,17 +1,15 @@
 use super::{
     bridge::Frames,
-    layout::storage,
-    listener::Listener,
     model::{Draft, Event as Input, Place, Proposal, Scene, SceneKey},
     preview::{Preview, Stamp, Still},
     window::random_id,
     Action, Deck,
 };
+use crate::dom::{add_listener, element};
 use dioxus::prelude::*;
 use gloo_net::http::Request;
 use gloo_timers::future::TimeoutFuture;
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
-use wasm_bindgen::JsCast;
 use web_sys::{HtmlDialogElement, RequestCredentials};
 
 thread_local! {
@@ -28,15 +26,12 @@ fn load(owner: &SceneKey) -> Option<Draft> {
     if let Some(draft) = UNSAVED.with(|cache| cache.borrow().get(&key).cloned()) {
         return Some(draft);
     }
-    let data = storage()?.get_item(&key).ok()??;
+    let data = crate::dom::stored(&key)?;
     serde_json::from_str(&data).ok()
 }
 fn save(owner: &SceneKey, draft: &Draft) -> bool {
     let key = owner.storage();
-    let saved = storage().is_some_and(|db| {
-        db.set_item(&key, &serde_json::to_string(draft).unwrap())
-            .is_ok()
-    });
+    let saved = crate::dom::store(&key, &serde_json::to_string(draft).unwrap());
     UNSAVED.with(|cache| {
         if saved {
             cache.borrow_mut().remove(&key);
@@ -107,8 +102,8 @@ fn use_document_visible() -> bool {
     let (visible, on_visibility) = use_visibility(!document.hidden());
     use_hook(|| {
         let doc = document.clone();
-        let changed = move |_: web_sys::Event| on_visibility.call(!doc.hidden());
-        Rc::new(Listener::new(&document, "visibilitychange", false, changed))
+        let changed = move |_| on_visibility.call(!doc.hidden());
+        Rc::new(add_listener(&document, "visibilitychange", changed))
     });
     visible
 }
@@ -456,11 +451,7 @@ pub(super) fn Player(
 }
 
 fn show_modal(id: &str) {
-    if let Some(dialog) = web_sys::window()
-        .and_then(|w| w.document())
-        .and_then(|d| d.get_element_by_id(id))
-        .and_then(|e| e.dyn_into::<HtmlDialogElement>().ok())
-    {
+    if let Some(dialog) = element::<HtmlDialogElement>(id) {
         let _ = dialog.show_modal();
     }
 }

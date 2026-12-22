@@ -82,7 +82,6 @@ pub fn ToggleField(
     id: String,
     label: String,
     checked: bool,
-    #[props(default)] disabled: bool,
     onchange: EventHandler<bool>,
 ) -> Element {
     rsx! {
@@ -93,7 +92,6 @@ pub fn ToggleField(
                 class: "ui-toggle",
                 r#type: "checkbox",
                 checked,
-                disabled,
                 onchange: move |event| onchange.call(event.checked()),
             }
         }

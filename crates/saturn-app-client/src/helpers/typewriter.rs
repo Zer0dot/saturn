@@ -1,41 +1,20 @@
-//! Per-character typewriter rAF loop for the LLM streaming preview; runs at
-//! `typewriter_rate_cps`, × `typewriter_drain_multiplier` after stream end.
-//! Cancellation is generation-based (as in `camera_anim.rs`): the loop bails
-//! when `anim_id_signal` no longer matches; callers cancel by writing `None`.
-//! `visible_len` is a CHAR count, not a byte index — the render site must
-//! convert to a byte boundary via `char_indices`.
+//! Typewriter rAF loop for the streaming preview, at `typewriter_rate_cps`
+//! (× `typewriter_drain_multiplier` after the stream ends). Cancelled by
+//! generation: the loop stops once `anim_id` no longer matches, so callers
+//! cancel by writing `None`. `visible_len` is a char count, not a byte
+//! index: the render site slices via `char_indices`.
 
-use std::cell::RefCell;
-use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use dioxus::prelude::*;
-use wasm_bindgen::prelude::*;
 
+use super::hooks::set_if_mounted;
 use crate::models::{StreamingState, UiState};
-
-type RafCallback = Rc<RefCell<Option<Closure<dyn FnMut(f64)>>>>;
+use saturn_app_client::dom::run_frames;
 
 static NEXT_ANIM_ID: AtomicU64 = AtomicU64::new(1);
 
-fn next_anim_id() -> u64 {
-    NEXT_ANIM_ID.fetch_add(1, Ordering::Relaxed)
-}
-
-fn now_ms() -> f64 {
-    js_sys::Date::now()
-}
-
-fn schedule_next(cb: &RafCallback) {
-    if let Some(window) = web_sys::window() {
-        if let Some(closure) = cb.borrow().as_ref() {
-            let _ = window.request_animation_frame(closure.as_ref().unchecked_ref());
-        }
-    }
-}
-
-/// Signals the typewriter rAF loop reads/writes; Signals are `Copy`, so
-/// passing by value hands out independent handles per field.
+/// Signals the typewriter rAF loop reads/writes.
 pub struct TypewriterSignals {
     pub streaming: Signal<StreamingState>,
     pub ui: Signal<UiState>,
@@ -47,142 +26,137 @@ pub struct TypewriterSignals {
 }
 
 /// Spawn the typewriter rAF loop for `agent_id`; call only when `anim_id`
-/// is `None`. Bails on cancel, cleared target, or caught-up+stream-gone,
-/// leaving state for HistoryView's drain branch to clear atomically (no flash).
-pub fn start_typewriter(signals: TypewriterSignals, agent_id: String) {
-    let TypewriterSignals {
-        streaming,
-        ui,
-        stream_target,
-        mut visible_len,
-        anim_id: mut anim_id_signal,
-        mut needs_scroll,
-        is_at_bottom,
-    } = signals;
-    let anim_id = next_anim_id();
-    anim_id_signal.set(Some(anim_id));
+/// is `None`. Stopping leaves the text for HistoryView's drain branch to
+/// clear atomically (no flash).
+pub fn start_typewriter(mut signals: TypewriterSignals, agent_id: String) {
+    let anim_id = NEXT_ANIM_ID.fetch_add(1, Ordering::Relaxed);
+    signals.anim_id.set(Some(anim_id));
+    let mut last = js_sys::Date::now();
+    let mut carry = 0.0;
+    run_frames(move || step(&mut signals, &agent_id, anim_id, &mut last, &mut carry).is_some());
+}
 
-    let last_tick = Rc::new(RefCell::new(now_ms()));
-    let leftover = Rc::new(RefCell::new(0.0_f64));
+/// One frame's effect on the visible prefix.
+#[derive(Debug, PartialEq)]
+enum Tick {
+    /// Caught up after the stream ended.
+    Stop,
+    /// Typewriter disabled: show all of the target.
+    Snap,
+    /// Show this many chars and keep running.
+    Show(usize),
+}
 
-    let cb: RafCallback = Rc::new(RefCell::new(None));
-    let cb_inner = cb.clone();
+fn advance(
+    ui: &UiState,
+    visible: usize,
+    total: usize,
+    live: bool,
+    dt_secs: f64,
+    carry: &mut f64,
+) -> Tick {
+    if visible >= total && !live {
+        return Tick::Stop;
+    }
+    if !ui.typewriter_enabled {
+        return Tick::Snap;
+    }
+    let mut rate = ui.typewriter_rate_cps.max(1.0);
+    if !live {
+        rate *= ui.typewriter_drain_multiplier.max(1.0);
+    }
+    // Clamped so a paused tab doesn't catch up in one frame.
+    let want = rate * dt_secs.clamp(0.0, 0.1) + *carry;
+    let shown = want.floor();
+    *carry = want - shown;
+    Tick::Show((visible + shown as usize).min(total))
+}
 
-    *cb.borrow_mut() = Some(Closure::new(move |_ts: f64| {
-        // HistoryView-owned signals: unmount drops storage but rAF still fires.
-        // try_read/try_write Err = orphaned loop → terminate cleanly.
-        let bail = || {
-            let _ = cb_inner.borrow_mut().take();
-        };
-
-        // Cancelled by a later call or by HistoryView's drain/reset path.
-        match anim_id_signal.try_read() {
-            Ok(guard) if *guard == Some(anim_id) => {}
-            _ => {
-                bail();
-                return;
-            }
-        }
-
-        // Target gone (drain branch finalized). Bail.
-        let target_snapshot = match stream_target.try_read() {
-            Ok(g) => g.clone(),
-            Err(_) => {
-                bail();
-                return;
-            }
-        };
-        let Some(target) = target_snapshot else {
-            let _ = anim_id_signal.try_write().map(|mut g| *g = None);
-            bail();
-            return;
-        };
-
-        let total_chars = target.chars().count();
-        let current_visible = match visible_len.try_read() {
-            Ok(g) => *g,
-            Err(_) => {
-                bail();
-                return;
-            }
-        };
-        let stream_live = match streaming.try_read() {
-            Ok(g) => g.streams.contains_key(&agent_id),
-            Err(_) => {
-                bail();
-                return;
-            }
-        };
-
-        // Caught up + stream done: bail; drain branch clears state, no flash.
-        if current_visible >= total_chars && !stream_live {
-            let _ = anim_id_signal.try_write().map(|mut g| *g = None);
-            bail();
-            return;
-        }
-
-        let (enabled, base_rate, drain_mult) = match ui.try_read() {
-            Ok(g) => (
-                g.typewriter_enabled,
-                g.typewriter_rate_cps.max(1.0),
-                g.typewriter_drain_multiplier.max(1.0),
-            ),
-            Err(_) => {
-                bail();
-                return;
-            }
-        };
-
-        let at_bottom = is_at_bottom.try_read().map(|g| *g).unwrap_or(false);
-
-        // Toggle flipped off mid-stream: snap to full text, clear, bail.
-        if !enabled {
-            let _ = visible_len.try_write().map(|mut g| *g = total_chars);
+/// One frame; `None` stops the loop. A failed `try_read`/`try_write` means
+/// HistoryView unmounted while rAF still fires, so `anim_id` stays as is.
+fn step(
+    s: &mut TypewriterSignals,
+    agent_id: &str,
+    anim_id: u64,
+    last: &mut f64,
+    carry: &mut f64,
+) -> Option<()> {
+    if *s.anim_id.try_read().ok()? != Some(anim_id) {
+        return None;
+    }
+    let total = s
+        .stream_target
+        .try_read()
+        .ok()?
+        .as_ref()
+        .map(|t| t.chars().count());
+    let Some(total) = total else {
+        set_if_mounted(s.anim_id, None);
+        return None;
+    };
+    let visible = *s.visible_len.try_read().ok()?;
+    let live = s.streaming.try_read().ok()?.streams.contains_key(agent_id);
+    let now = js_sys::Date::now();
+    let dt_secs = (now - *last) / 1000.0;
+    *last = now;
+    let ui = s.ui.try_read().ok()?;
+    let tick = advance(&ui, visible, total, live, dt_secs, carry);
+    let at_bottom = s.is_at_bottom.try_read().map(|g| *g).unwrap_or(false);
+    match tick {
+        Tick::Stop => {}
+        Tick::Snap => {
+            set_if_mounted(s.visible_len, total);
             if at_bottom {
-                let _ = needs_scroll.try_write().map(|mut g| *g = true);
-            }
-            let _ = anim_id_signal.try_write().map(|mut g| *g = None);
-            bail();
-            return;
-        }
-
-        let rate = if stream_live {
-            base_rate
-        } else {
-            base_rate * drain_mult
-        };
-
-        let now = now_ms();
-        let mut last = last_tick.borrow_mut();
-        let dt_secs = ((now - *last) / 1000.0).clamp(0.0, 0.1); // clamp paused-tab catch-up
-        *last = now;
-        drop(last);
-
-        let mut carry = leftover.borrow_mut();
-        let want = rate * dt_secs + *carry;
-        let advance = want.floor();
-        *carry = want - advance;
-        drop(carry);
-
-        let advance_n = advance as usize;
-        let new_visible = (current_visible + advance_n).min(total_chars);
-
-        if new_visible != current_visible {
-            if visible_len
-                .try_write()
-                .map(|mut g| *g = new_visible)
-                .is_err()
-            {
-                bail();
-                return;
-            }
-            if at_bottom {
-                let _ = needs_scroll.try_write().map(|mut g| *g = true);
+                set_if_mounted(s.needs_scroll, true);
             }
         }
+        Tick::Show(next) => {
+            if next != visible {
+                *s.visible_len.try_write().ok()? = next;
+                if at_bottom {
+                    set_if_mounted(s.needs_scroll, true);
+                }
+            }
+            return Some(());
+        }
+    }
+    set_if_mounted(s.anim_id, None);
+    None
+}
 
-        schedule_next(&cb_inner);
-    }));
+#[cfg(test)]
+mod tests {
+    use super::Tick::{Show, Snap, Stop};
+    use super::*;
 
-    schedule_next(&cb);
+    #[test]
+    fn advance_paces_drains_and_stops() {
+        // (enabled, rate, drain), visible, total, live, dt, carry in → out
+        let cases = [
+            ((true, 30.0, 3.0), 5, 5, false, 0.05, 0.0, Stop, 0.0),
+            ((true, 30.0, 3.0), 9, 5, false, 0.05, 0.0, Stop, 0.0),
+            ((false, 30.0, 3.0), 0, 5, true, 0.05, 0.0, Snap, 0.0),
+            ((true, 30.0, 3.0), 5, 5, true, 0.05, 0.25, Show(5), 0.75),
+            ((true, 100.0, 3.0), 0, 50, true, 0.05, 0.0, Show(5), 0.0),
+            ((true, 100.0, 3.0), 0, 50, false, 0.05, 0.0, Show(15), 0.0),
+            ((true, 100.0, 3.0), 0, 50, true, 5.0, 0.0, Show(10), 0.0),
+            ((true, 100.0, 3.0), 0, 50, true, -1.0, 0.5, Show(0), 0.5),
+            ((true, 10.0, 3.0), 0, 50, true, 0.05, 0.75, Show(1), 0.25),
+            ((true, 100.0, 3.0), 48, 50, true, 0.1, 0.0, Show(50), 0.0),
+            ((true, 0.0, 0.0), 0, 50, false, 0.1, 0.0, Show(0), 0.1),
+        ];
+        for ((enabled, rate, drain), visible, total, live, dt, carry_in, tick, carry_out) in cases {
+            let ui = UiState {
+                typewriter_enabled: enabled,
+                typewriter_rate_cps: rate,
+                typewriter_drain_multiplier: drain,
+                ..UiState::default()
+            };
+            let mut carry = carry_in;
+            let got = advance(&ui, visible, total, live, dt, &mut carry);
+            let label = (enabled, rate, drain, visible, total, live, dt, carry_in);
+            assert_eq!(got, tick, "{label:?}");
+            assert!((carry - carry_out).abs() < 1e-9, "{label:?}: carry {carry}");
+        }
+    }
 }

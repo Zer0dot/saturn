@@ -11,7 +11,7 @@ use saturn_app_client::surfaces::{
     settings::Category,
 };
 
-use super::sections::{SectionGuardCommand, SectionSession, SectionTarget, SectionsInput};
+use super::sections::{Section, SectionSession, SectionTarget, SectionsInput};
 use crate::{
     models::{CurrentUserState, DispatcherState, UsersState},
     net::api,
@@ -169,9 +169,7 @@ pub(super) struct PersonalOutput {
     pub scout_models: Option<Scouts<Option<String>>>,
     pub refresh_scouts: Callback<()>,
     pub content: Option<Element>,
-    pub targets: Vec<SectionTarget>,
-    pub read_targets: Callback<(), Vec<SectionTarget>>,
-    pub on_guard: Callback<SectionGuardCommand, bool>,
+    pub section: Section,
 }
 
 pub(super) fn use_personal(
@@ -261,21 +259,18 @@ pub(super) fn use_personal(
             .map(|_| current.scout_models.clone()),
         refresh_scouts,
         content,
-        targets,
-        read_targets: use_callback(move |_| {
-            state
-                .try_peek()
-                .map(|state| state.targets())
-                .unwrap_or_default()
-        }),
-        on_guard: use_callback(move |command| {
-            let controller = controller.clone();
-            if !controller.live() {
-                return false;
-            }
-            let SectionGuardCommand::Discard(id) = command;
-            state.write().reset(&id)
-        }),
+        section: Section {
+            targets,
+            read_targets: use_callback(move |_| {
+                state
+                    .try_peek()
+                    .map(|state| state.targets())
+                    .unwrap_or_default()
+            }),
+            on_discard: use_callback(move |id: String| {
+                controller.live() && state.write().reset(&id)
+            }),
+        },
     }
 }
 

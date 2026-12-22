@@ -82,7 +82,7 @@ pub(super) fn SetupForm(setup: Box<McpSetup>, on_prepare: EventHandler<Option<Va
                 onclick: move |_| {
                     let redirect = redirect.clone();
                     async move {
-                        let copied = crate::components::integrations::copy(&redirect).await;
+                        let copied = saturn_app_client::dom::copy_text(&redirect).await;
                         feedback.set(if copied { "Copied" } else { "Copy failed — select URI above" });
                     }
                 }, "{feedback}"

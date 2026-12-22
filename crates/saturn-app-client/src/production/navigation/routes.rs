@@ -36,16 +36,12 @@ pub(in crate::production) fn use_routes(request: Callback<(ShellIntent, bool), b
             browser.apply(change);
             browser.project(ui.peek().selected_node.as_deref(), false);
         });
-        let listener = crate::production::listener::Listener::new(
-            web_sys::window()?.into(),
-            "popstate",
-            false,
-            move |_| {
-                if let Some(entry) = browser_entry() {
-                    on_pop.call(entry);
-                }
-            },
-        );
+        let window = web_sys::window()?;
+        let listener = saturn_app_client::dom::add_listener(&window, "popstate", move |_| {
+            if let Some(entry) = browser_entry() {
+                on_pop.call(entry);
+            }
+        });
         Some(std::rc::Rc::new(listener))
     });
     use_effect(move || {
@@ -111,13 +107,7 @@ impl Route {
         if hash == "#saturn/new" {
             return Some(Self::New);
         }
-        let id = hash.strip_prefix("#saturn/chat/")?;
-        (!id.is_empty()
-            && id.len() <= 128
-            && id
-                .bytes()
-                .all(|ch| ch.is_ascii_alphanumeric() || b"-_".contains(&ch)))
-        .then(|| Self::Chat(id.into()))
+        saturn_app_client::ui::markdown::agent_chat_target(hash).map(|id| Self::Chat(id.into()))
     }
     pub fn hash(&self) -> String {
         match self {

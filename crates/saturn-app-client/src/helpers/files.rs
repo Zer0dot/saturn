@@ -12,7 +12,7 @@ pub fn upload_url(path: &str) -> String {
     format!("{}/files/{name}", crate::net::api::BASE_URL)
 }
 
-pub use saturn_app_client::ui::file_markers::{parse_file_markers, FileMarkerToken};
+use saturn_app_client::ui::file_markers::{parse_file_markers, FileMarkerToken};
 
 /// Scan a history entry's content (string, object, or array shapes) for file
 /// markers, returning `FileRef`s tagged with the owning agent.

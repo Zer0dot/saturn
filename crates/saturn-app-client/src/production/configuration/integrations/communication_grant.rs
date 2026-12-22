@@ -168,16 +168,8 @@ mod tests {
         InventoryItem {
             id: id.into(),
             name: id.into(),
-            description: String::new(),
             kind: kind.into(),
-            status: String::new(),
-            origin: String::new(),
-            agents: Vec::new(),
-            details: Vec::new(),
-            instructions: None,
-            files: Vec::new(),
-            editor: None,
-            modification_route: String::new(),
+            ..Default::default()
         }
     }
 

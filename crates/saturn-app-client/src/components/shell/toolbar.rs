@@ -1,32 +1,17 @@
 use dioxus::prelude::*;
-use wasm_bindgen::JsCast;
 
 use super::settings_modal::SettingsModal;
-use super::ModalBackdrop;
+use super::ConfirmModal;
 use super::QUESTIONS_PANEL_ANCHOR_ID;
 use crate::helpers::errors::report_api_error;
-use crate::helpers::hooks::use_tick;
+use crate::helpers::format::now_secs;
+use crate::helpers::hooks::{set_if_mounted, use_tick};
 use crate::models::{
     Action, AskUserState, CurrentUserState, DispatcherState, GraphState, Keymap, ToastKind,
     ToastState, UiState,
 };
 use crate::net::api;
-
-/// Calls `Element.hidePopover()` by id; no-op if missing or not open.
-fn hide_popover_by_id(id: &str) {
-    let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
-        return;
-    };
-    let Some(elem) = doc.get_element_by_id(id) else {
-        return;
-    };
-    let Ok(f) = js_sys::Reflect::get(&elem, &"hidePopover".into()) else {
-        return;
-    };
-    if let Ok(func) = f.dyn_into::<js_sys::Function>() {
-        let _ = func.call0(&elem);
-    }
-}
+use saturn_app_client::dom::set_popover;
 
 /// `n noun`, with the plural form unless `n` is exactly one.
 fn counted(n: u32, one: &str, many: &str) -> String {
@@ -149,7 +134,7 @@ pub fn Toolbar() -> Element {
                     class: "text-mute hover:text-cream p-1 rounded transition-colors",
                     title: "Files received from agents",
                     onclick: move |_| {
-                        hide_popover_by_id("questions-panel");
+                        set_popover("questions-panel", false);
                         let current = ui.peek().files_panel_open;
                         ui.write().files_panel_open = !current;
                     },
@@ -163,11 +148,7 @@ pub fn Toolbar() -> Element {
                     }
                 }
                 {
-                    let user_id = current_user
-                        .read()
-                        .user
-                        .as_ref()
-                        .map(|user| user.id.clone());
+                    let user_id = current_user.read().id();
                     let q_count = ask_user
                         .read()
                         .questions_for_user(user_id.as_deref())
@@ -277,62 +258,35 @@ fn StopAllModal(
         .live_executing_counts();
 
     rsx! {
-        ModalBackdrop {
-            on_close: move |_| {
-                if !stopping() {
-                    on_close.call(());
-                }
+        ConfirmModal {
+            title: "Stop all agents?",
+            action: "Stop all",
+            busy_label: "Stopping…",
+            busy: stopping,
+            on_close,
+            on_confirm: move |_| {
+                stopping.set(true);
+                wasm_bindgen_futures::spawn_local(async move {
+                    match api::stop_all().await {
+                        Ok(resp) => on_confirmed.call(resp),
+                        Err(e) => on_error.call(e),
+                    }
+                });
             },
-            div {
-                class: "bg-gray-900 border border-gray-700 rounded-lg p-5 max-w-md w-full mx-4 shadow-xl",
-                h3 {
-                    class: "text-base font-bold text-white mb-2",
-                    "Stop all agents?"
+            p {
+                class: "text-sm text-gray-300 mb-3",
+                "This halts every active agent on the canvas — "
+                span { class: "text-white font-medium", "{live_count}" }
+                " total"
+                if executing_count > 0 {
+                    ", "
+                    span { class: "text-amber-400 font-medium", "{executing_count} currently executing" }
                 }
-                p {
-                    class: "text-sm text-gray-300 mb-3",
-                    "This halts every active agent on the canvas — "
-                    span { class: "text-white font-medium", "{live_count}" }
-                    " total"
-                    if executing_count > 0 {
-                        ", "
-                        span { class: "text-amber-400 font-medium", "{executing_count} currently executing" }
-                    }
-                    "."
-                }
-                p {
-                    class: "text-xs text-gray-400 mb-4",
-                    "Stop is recoverable — agents stay alive and return to idle. Pending callbacks they owe will fail; askers get notified."
-                }
-                div {
-                    class: "flex justify-end gap-2",
-                    button {
-                        class: "text-xs px-3 py-1.5 bg-gray-700 hover:bg-gray-600 text-white rounded disabled:opacity-60 disabled:cursor-not-allowed",
-                        disabled: stopping(),
-                        onclick: move |_| on_close.call(()),
-                        "Cancel"
-                    }
-                    button {
-                        class: "text-xs px-3 py-1.5 bg-red-700 hover:bg-red-600 text-white rounded font-medium disabled:opacity-60 disabled:cursor-not-allowed",
-                        disabled: stopping(),
-                        onclick: move |_| {
-                            if stopping() { return; }
-                            stopping.set(true);
-                            wasm_bindgen_futures::spawn_local(async move {
-                                match api::stop_all().await {
-                                    Ok(resp) => on_confirmed.call(resp),
-                                    Err(e) => on_error.call(e),
-                                }
-                            });
-                        },
-                        if stopping() {
-                            span { class: "inline-block animate-spin mr-1", "⟳" }
-                            "Stopping…"
-                        } else {
-                            "Stop all"
-                        }
-                    }
-                }
+                "."
+            }
+            p {
+                class: "text-xs text-gray-400 mb-4",
+                "Stop is recoverable — agents stay alive and return to idle. Pending callbacks they owe will fail; askers get notified."
             }
         }
     }
@@ -352,59 +306,32 @@ fn ClearAllModal(
         .live_executing_counts();
 
     rsx! {
-        ModalBackdrop {
-            on_close: move |_| {
-                if !clearing() {
-                    on_close.call(());
-                }
+        ConfirmModal {
+            title: "Clear every inbox on the canvas?",
+            action: "Clear all",
+            busy_label: "Clearing…",
+            busy: clearing,
+            on_close,
+            on_confirm: move |_| {
+                clearing.set(true);
+                wasm_bindgen_futures::spawn_local(async move {
+                    match api::clear_all().await {
+                        Ok(resp) => on_confirmed.call(resp),
+                        Err(e) => on_error.call(e),
+                    }
+                });
             },
-            div {
-                class: "bg-gray-900 border border-gray-700 rounded-lg p-5 max-w-md w-full mx-4 shadow-xl",
-                h3 {
-                    class: "text-base font-bold text-white mb-2",
-                    "Clear every inbox on the canvas?"
-                }
-                p {
-                    class: "text-sm text-gray-300 mb-3",
-                    "Drains the unprocessed inbox of "
-                    span { class: "text-white font-medium", "{live_count}" }
-                    " live agent"
-                    if live_count != 1 { "s" }
-                    "."
-                }
-                p {
-                    class: "text-xs text-gray-400 mb-4",
-                    "Pending callbacks across the canvas will fail — askers get notified and ephemeral forks may auto-terminate. The dispatcher keeps ticking; pair with Pause first if you need a clean snapshot."
-                }
-                div {
-                    class: "flex justify-end gap-2",
-                    button {
-                        class: "text-xs px-3 py-1.5 bg-gray-700 hover:bg-gray-600 text-white rounded disabled:opacity-60 disabled:cursor-not-allowed",
-                        disabled: clearing(),
-                        onclick: move |_| on_close.call(()),
-                        "Cancel"
-                    }
-                    button {
-                        class: "text-xs px-3 py-1.5 bg-red-700 hover:bg-red-600 text-white rounded font-medium disabled:opacity-60 disabled:cursor-not-allowed",
-                        disabled: clearing(),
-                        onclick: move |_| {
-                            if clearing() { return; }
-                            clearing.set(true);
-                            wasm_bindgen_futures::spawn_local(async move {
-                                match api::clear_all().await {
-                                    Ok(resp) => on_confirmed.call(resp),
-                                    Err(e) => on_error.call(e),
-                                }
-                            });
-                        },
-                        if clearing() {
-                            span { class: "inline-block animate-spin mr-1", "⟳" }
-                            "Clearing…"
-                        } else {
-                            "Clear all"
-                        }
-                    }
-                }
+            p {
+                class: "text-sm text-gray-300 mb-3",
+                "Drains the unprocessed inbox of "
+                span { class: "text-white font-medium", "{live_count}" }
+                " live agent"
+                if live_count != 1 { "s" }
+                "."
+            }
+            p {
+                class: "text-xs text-gray-400 mb-4",
+                "Pending callbacks across the canvas will fail — askers get notified and ephemeral forks may auto-terminate. The dispatcher keeps ticking; pair with Pause first if you need a clean snapshot."
             }
         }
     }
@@ -421,7 +348,7 @@ fn PausedBanner() -> Element {
 
     let paused_since = dispatcher.read().paused_since;
     let elapsed = paused_since.map(|since| {
-        let now = (js_sys::Date::now() / 1000.0) as i64;
+        let now = now_secs();
         // Clamp negative deltas (clock skew) to 0 instead of showing "-3s".
         (now - since as i64).max(0) as u64
     });
@@ -462,9 +389,7 @@ fn PausedBanner() -> Element {
                     busy.set(true);
                     wasm_bindgen_futures::spawn_local(async move {
                         let result = api::resume_dispatcher().await;
-                        if let Ok(mut b) = busy.try_write() {
-                            *b = false;
-                        }
+                        set_if_mounted(busy, false);
                         match result {
                             Ok(()) => {
                                 if let Ok(mut d) = dispatcher.try_write() {

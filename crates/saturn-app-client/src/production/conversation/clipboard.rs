@@ -39,29 +39,16 @@ impl Clipboard {
 
 pub(super) fn copy(mut state: Signal<Clipboard>, request: MessageCopyRequest) {
     let serial = state.write().begin(request.clone());
-    #[cfg(target_arch = "wasm32")]
-    {
-        use wasm_bindgen::JsCast;
-        let promise = web_sys::window().and_then(|window| {
-            js_sys::Reflect::get(window.navigator().as_ref(), &"clipboard".into())
-                .ok()?
-                .dyn_into::<web_sys::Clipboard>()
-                .ok()
-                .map(|clipboard| clipboard.write_text(&request.text))
-        });
-        if let Some(promise) = promise {
-            spawn(async move {
-                let success = wasm_bindgen_futures::JsFuture::from(promise).await.is_ok();
-                if let Ok(mut state) = state.try_write() {
-                    state.finish(serial, success);
-                }
-            });
-        } else {
-            state.write().finish(serial, false);
+    let Some(promise) = saturn_app_client::dom::write_clipboard(&request.text) else {
+        state.write().finish(serial, false);
+        return;
+    };
+    spawn(async move {
+        let success = wasm_bindgen_futures::JsFuture::from(promise).await.is_ok();
+        if let Ok(mut state) = state.try_write() {
+            state.finish(serial, success);
         }
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    state.write().finish(serial, false);
+    });
 }
 
 #[cfg(test)]

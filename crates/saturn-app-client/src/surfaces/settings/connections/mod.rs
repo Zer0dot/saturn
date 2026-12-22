@@ -45,16 +45,18 @@ pub struct GithubView {
     pub pool_loaded: bool,
     pub pool_error: Option<String>,
     /// The staged mode: saved, or as changed and not yet applied.
-    pub pool_mode: PoolMode,
+    pub pool_mode: GithubPoolMode,
     /// What the viewer may change.
-    pub can: GithubCan,
+    pub can: GithubCapabilities,
     pub status: FormStatus,
     pub pat_form: FormStatus,
     pub pool_status: FormStatus,
 }
-/// The GitHub changes the viewer may make, one flag per action.
-#[derive(Clone, Copy, Default, PartialEq)]
-pub struct GithubCan {
+/// What of the GitHub setup the viewer may change, one flag per action;
+/// absent flags deny except `grant_repo`, which can be unknown.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(default)]
+pub struct GithubCapabilities {
     pub install: bool,
     pub pool_edit: bool,
     pub select_installation: bool,
@@ -66,12 +68,18 @@ pub struct GithubCan {
     /// May install from the default canvas: gates the link there from
     /// other canvases, where `install` itself is always false.
     pub install_default: bool,
+    /// May approve an agent's repository request.
+    pub grant_repo: Option<bool>,
 }
-/// Which repositories the canvas's App repo pool opens.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum PoolMode {
+/// Which repositories the canvas's App repo pool opens to its agents.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GithubPoolMode {
+    /// Every installed repository.
     All,
+    /// The repositories flagged as in the pool.
     Selected,
+    /// None beyond each agent's own grants.
     #[default]
     None,
 }
@@ -120,7 +128,7 @@ pub enum ConnectionIntent {
     LoadRepositories,
     ToggleRepository(i64, bool),
     /// Stage the pool's mode; applied with `SavePool`.
-    PoolMode(PoolMode),
+    PoolMode(GithubPoolMode),
     SavePool,
     RevokeHost(String, String),
     RemoveMcpCommand(String),
@@ -142,87 +150,49 @@ pub fn ConnectionsView(
     let mut rows: Vec<ListRow> = data
         .search
         .iter()
-        .map(|provider| ListRow {
-            id: format!("search:{}", provider.id),
-            name: provider.id.clone(),
-            status: format!(
-                "Web search · {}{}",
-                if !provider.configured {
-                    "Not configured"
-                } else if provider.removable {
-                    "Stored key"
-                } else {
-                    "Deployment key"
-                },
-                if data.selected_search.as_deref() == Some(provider.id.as_str()) {
-                    " · Active"
-                } else {
-                    ""
-                }
-            ),
-            mark: provider
-                .id
-                .chars()
-                .next()
-                .map(|c| c.to_string())
-                .unwrap_or_default(),
-            ..Default::default()
+        .map(|provider| {
+            let source = if !provider.configured {
+                "Not configured"
+            } else if provider.removable {
+                "Stored key"
+            } else {
+                "Deployment key"
+            };
+            let active = if data.selected_search.as_deref() == Some(provider.id.as_str()) {
+                " · Active"
+            } else {
+                ""
+            };
+            let mark = provider.id.chars().next().map(String::from);
+            row(
+                format!("search:{}", provider.id),
+                &provider.id,
+                format!("Web search · {source}{active}"),
+                mark.unwrap_or_default(),
+            )
         })
         .collect();
-    rows.push(ListRow {
-        id: "github".into(),
-        name: "GitHub".into(),
-        status: format!(
-            "{} · {}",
-            if data.github.mode == "pat" {
-                "Personal access token"
-            } else {
-                "GitHub App"
-            },
-            data.github.app_status
-        ),
-        mark: "GH".into(),
-        ..Default::default()
-    });
-    rows.extend(data.hosts.iter().map(|grant| ListRow {
-        id: format!("host:{}", grant.target),
-        name: grant.host.clone(),
-        status: format!("Private host · {}", grant.agent_label),
-        mark: "H".into(),
-        ..Default::default()
+    let source = if data.github.mode == "pat" {
+        "Personal access token"
+    } else {
+        "GitHub App"
+    };
+    let github_status = format!("{source} · {}", data.github.app_status);
+    rows.push(row("github", "GitHub", github_status, "GH"));
+    rows.extend(data.hosts.iter().map(|grant| {
+        let status = format!("Private host · {}", grant.agent_label);
+        row(format!("host:{}", grant.target), &grant.host, status, "H")
     }));
     if data.hosts.is_empty() {
-        rows.push(ListRow {
-            id: "hosts".into(),
-            name: "Private hosts".into(),
-            status: "No active grants".into(),
-            mark: "H".into(),
-            ..Default::default()
-        });
+        rows.push(row("hosts", "Private hosts", "No active grants", "H"));
     }
     rows.extend(data.mcp_commands.iter().map(|cmd| {
-        ListRow {
-            id: format!("mcp:{}", cmd.path),
-            name: cmd
-                .path
-                .rsplit('/')
-                .next()
-                .filter(|n| !n.is_empty())
-                .unwrap_or(&cmd.path)
-                .to_string(),
-            status: "MCP command · Approved".into(),
-            mark: "M".into(),
-            ..Default::default()
-        }
+        let name = cmd.path.rsplit('/').next().filter(|n| !n.is_empty());
+        let id = format!("mcp:{}", cmd.path);
+        row(id, name.unwrap_or(&cmd.path), "MCP command · Approved", "M")
     }));
     if data.mcp_commands.is_empty() {
-        rows.push(ListRow {
-            id: "mcp-commands".into(),
-            name: "MCP commands".into(),
-            status: "None approved".into(),
-            mark: "M".into(),
-            ..Default::default()
-        });
+        rows.push(row("mcp-commands", "MCP commands", "None approved", "M"));
     }
     rows.retain(|row| {
         needle.is_empty()
@@ -230,35 +200,18 @@ pub fn ConnectionsView(
             || row.status.to_lowercase().contains(&needle)
     });
     let current = effective_selection(&rows, selected().as_deref()).unwrap_or_default();
-    let search_item = data
-        .search
-        .iter()
-        .find(|provider| current == format!("search:{}", provider.id))
+    let search_item = current
+        .strip_prefix("search:")
+        .and_then(|id| data.search.iter().find(|provider| provider.id == id))
         .cloned();
-    let host_item = data
-        .hosts
-        .iter()
-        .find(|grant| current == format!("host:{}", grant.target))
+    let host_item = current
+        .strip_prefix("host:")
+        .and_then(|target| data.hosts.iter().find(|grant| grant.target == target))
         .cloned();
-    let mcp_item = data
-        .mcp_commands
-        .iter()
-        .find(|cmd| current == format!("mcp:{}", cmd.path))
+    let mcp_item = current
+        .strip_prefix("mcp:")
+        .and_then(|path| data.mcp_commands.iter().find(|cmd| cmd.path == path))
         .cloned();
-    let org_valid = data.github.org.is_empty()
-        || data
-            .github
-            .org
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-');
-    let api = crate::canvas::ApiBase;
-    // GitHub's callbacks are registered for the default canvas only.
-    let github_connect = crate::canvas::is_default();
-    let setup_href: String = if data.github.org.is_empty() {
-        format!("{api}/auth/github/app/new")
-    } else {
-        format!("{api}/auth/github/app/new?owner={}", data.github.org)
-    };
     rsx! {
         document::Stylesheet { href: asset!("/assets/ui-providers.css") }
         document::Stylesheet { href: asset!("/assets/ui-connections.css") }
@@ -277,72 +230,72 @@ pub fn ConnectionsView(
                         ActionButton { label: "Refresh connections", onclick: move |_| on_intent.call(ConnectionIntent::Reload) }
                     },
                     inspector: rsx! {
-                    if let Some(provider) = search_item {
-                section { class: "provider-card", id: "settings-search-provider", key: "{provider.id}", h3 { "{provider.id}" }
-                    p { class: "settings-help", "Keys are write-only. Configured does not mean verified; selecting a provider does not send a test search." }
-                    label { class: "provider-field", "Active search provider"
-                        select { class: "settings-input", value: data.selected_search.clone().unwrap_or_default(), disabled: data.search_status.pending,
-                            onchange: move |event| on_intent.call(ConnectionIntent::SelectSearch(event.value())),
-                            if data.selected_search.is_none() { option { value: "", disabled: true, "No provider configured" } }
-                            for provider in data.search.iter().filter(|provider| provider.configured) {
-                                option { value: provider.id.clone(), "{provider.id}" }
-                            }
-                        }
-                    }
-                    FormFeedback { status: data.search_status.clone() }
-                        div { class: "connection-secret",
-                            p { class: "settings-help", if !provider.configured { "Not configured" }
-                                else if provider.removable { "Stored key configured" } else { "Deployment-supplied key configured; cannot remove here" } }
-                            Field { id: format!("search-key-{}", provider.id), label: "New API key", secret: true, value: provider.key.clone(), disabled: provider.status.pending,
-                                oninput: { let id = provider.id.clone(); move |value| on_intent.call(ConnectionIntent::SearchKey(id.clone(), value)) } }
-                            div { class: "ui-actions",
-                                ActionButton { label: "Apply search key", disabled: provider.key.trim().is_empty(), busy: provider.status.pending,
-                                    onclick: { let id = provider.id.clone(); move |_| on_intent.call(ConnectionIntent::SaveSearch(id.clone())) } }
-                                ActionButton { label: "Discard key draft", disabled: provider.status.pending || !provider.status.dirty,
-                                    onclick: { let id = provider.id.clone(); move |_| on_intent.call(ConnectionIntent::Discard(format!("search:{id}"))) } }
-                                if provider.removable {
-                                    ActionButton { label: "Remove stored search key…", tone: ButtonTone::Danger, disabled: provider.status.pending,
-                                        onclick: { let id = provider.id.clone(); move |_| on_intent.call(ConnectionIntent::RemoveSearch(id.clone())) } }
+                        if let Some(provider) = search_item {
+                            section { class: "provider-card", id: "settings-search-provider", key: "{provider.id}", h3 { "{provider.id}" }
+                                p { class: "settings-help", "Keys are write-only. Configured does not mean verified; selecting a provider does not send a test search." }
+                                label { class: "provider-field", "Active search provider"
+                                    select { class: "settings-input", value: data.selected_search.clone().unwrap_or_default(), disabled: data.search_status.pending,
+                                        onchange: move |event| on_intent.call(ConnectionIntent::SelectSearch(event.value())),
+                                        if data.selected_search.is_none() { option { value: "", disabled: true, "No provider configured" } }
+                                        for provider in data.search.iter().filter(|provider| provider.configured) {
+                                            option { value: provider.id.clone(), "{provider.id}" }
+                                        }
+                                    }
+                                }
+                                FormFeedback { status: data.search_status.clone() }
+                                div { class: "connection-secret",
+                                    p { class: "settings-help", if !provider.configured { "Not configured" }
+                                        else if provider.removable { "Stored key configured" } else { "Deployment-supplied key configured; cannot remove here" } }
+                                    Field { id: format!("search-key-{}", provider.id), label: "New API key", secret: true, value: provider.key.clone(), disabled: provider.status.pending,
+                                        oninput: { let id = provider.id.clone(); move |value| on_intent.call(ConnectionIntent::SearchKey(id.clone(), value)) } }
+                                    div { class: "ui-actions",
+                                        ActionButton { label: "Apply search key", disabled: provider.key.trim().is_empty(), busy: provider.status.pending,
+                                            onclick: { let id = provider.id.clone(); move |_| on_intent.call(ConnectionIntent::SaveSearch(id.clone())) } }
+                                        ActionButton { label: "Discard key draft", disabled: provider.status.pending || !provider.status.dirty,
+                                            onclick: { let id = provider.id.clone(); move |_| on_intent.call(ConnectionIntent::Discard(format!("search:{id}"))) } }
+                                        if provider.removable {
+                                            ActionButton { label: "Remove stored search key…", tone: ButtonTone::Danger, disabled: provider.status.pending,
+                                                onclick: { let id = provider.id.clone(); move |_| on_intent.call(ConnectionIntent::RemoveSearch(id.clone())) } }
+                                        }
+                                    }
+                                    FormFeedback { status: provider.status.clone() }
                                 }
                             }
-                            FormFeedback { status: provider.status.clone() }
+                        } else if current == "github" {
+                            {github_card(data.github.clone(), more, on_intent)}
+                        } else if let Some(grant) = host_item {
+                            section { class: "provider-card", id: "settings-private-hosts", key: "{grant.target}", h3 { "{grant.host}" }
+                                p { class: "settings-help", "{HOSTS_HELP}" }
+                                div { class: "connection-grant",
+                                    p { "{grant.agent_label} · {grant.agent_id}" }
+                                    p { "Approved addresses: " {grant.addresses.join(", ")} }
+                                    p { "Granted: {grant.granted}" }
+                                    ActionButton { label: "Revoke agent's host access…", tone: ButtonTone::Danger, busy: grant.status.pending,
+                                        onclick: { let agent = grant.agent_id.clone(); let host = grant.host.clone(); move |_| on_intent.call(ConnectionIntent::RevokeHost(agent.clone(), host.clone())) } }
+                                    FormFeedback { status: grant.status.clone() }
+                                }
+                            }
+                        } else if let Some(cmd) = mcp_item {
+                            section { class: "provider-card", id: "settings-mcp-commands", key: "{cmd.path}", h3 { "{cmd.path}" }
+                                p { class: "settings-help", "{MCP_HELP}" }
+                                div { class: "connection-grant",
+                                    p { "Approved: {cmd.added}" }
+                                    ActionButton { label: "Remove from MCP allowlist…", tone: ButtonTone::Danger, busy: cmd.status.pending,
+                                        onclick: { let path = cmd.path.clone(); move |_| on_intent.call(ConnectionIntent::RemoveMcpCommand(path.clone())) } }
+                                    FormFeedback { status: cmd.status.clone() }
+                                }
+                            }
+                        } else if current == "mcp-commands" {
+                            section { class: "provider-card", id: "settings-mcp-commands", h3 { "MCP commands" }
+                                p { class: "settings-help", "{MCP_HELP}" }
+                                p { "None approved." }
+                            }
+                        } else if current == "hosts" {
+                            section { class: "provider-card", id: "settings-private-hosts", h3 { "Private-host access" }
+                                p { class: "settings-help", "{HOSTS_HELP}" }
+                                p { "No active grants." }
+                            }
                         }
-                }
-                    } else if current == "github" {
-                {github_card(data.github.clone(), github_connect, org_valid, setup_href.clone(), more, on_intent)}
-                    } else if let Some(grant) = host_item {
-                section { class: "provider-card", id: "settings-private-hosts", key: "{grant.target}", h3 { "{grant.host}" }
-                    p { class: "settings-help", "Grants are per agent, host and pinned address. Revoking removes all addresses for this host on that agent, affecting subsequent requests; other agents are unchanged." }
-                        div { class: "connection-grant",
-                            p { "{grant.agent_label} · {grant.agent_id}" }
-                            p { "Approved addresses: " {grant.addresses.join(", ")} }
-                            p { "Granted: {grant.granted}" }
-                            ActionButton { label: "Revoke agent's host access…", tone: ButtonTone::Danger, busy: grant.status.pending,
-                                onclick: { let agent = grant.agent_id.clone(); let host = grant.host.clone(); move |_| on_intent.call(ConnectionIntent::RevokeHost(agent.clone(), host.clone())) } }
-                            FormFeedback { status: grant.status.clone() }
-                        }
-                }
-                    } else if let Some(cmd) = mcp_item {
-                section { class: "provider-card", id: "settings-mcp-commands", key: "{cmd.path}", h3 { "{cmd.path}" }
-                    p { class: "settings-help", "Approved in chat when an agent asked to run this binary as an MCP server. Removing it blocks new integrations; servers using it keep running until they restart, then refuse to start." }
-                        div { class: "connection-grant",
-                            p { "Approved: {cmd.added}" }
-                            ActionButton { label: "Remove from MCP allowlist…", tone: ButtonTone::Danger, busy: cmd.status.pending,
-                                onclick: { let path = cmd.path.clone(); move |_| on_intent.call(ConnectionIntent::RemoveMcpCommand(path.clone())) } }
-                            FormFeedback { status: cmd.status.clone() }
-                        }
-                }
-                    } else if current == "mcp-commands" {
-                section { class: "provider-card", id: "settings-mcp-commands", h3 { "MCP commands" }
-                    p { class: "settings-help", "Approved in chat when an agent asked to run this binary as an MCP server. Removing it blocks new integrations; servers using it keep running until they restart, then refuse to start." }
-                    p { "None approved." }
-                }
-                    } else if current == "hosts" {
-                section { class: "provider-card", id: "settings-private-hosts", h3 { "Private-host access" }
-                    p { class: "settings-help", "Grants are per agent, host and pinned address. Revoking removes all addresses for this host on that agent, affecting subsequent requests; other agents are unchanged." }
-                    p { "No active grants." }
-                }
-                    }
                     },
                 }
             }
@@ -350,10 +303,28 @@ pub fn ConnectionsView(
     }
 }
 
-const POOL_MODES: [(PoolMode, &str); 3] = [
-    (PoolMode::All, "All"),
-    (PoolMode::Selected, "Selected"),
-    (PoolMode::None, "None"),
+const HOSTS_HELP: &str = "Grants are per agent, host and pinned address. Revoking removes all addresses for this host on that agent, affecting subsequent requests; other agents are unchanged.";
+const MCP_HELP: &str = "Approved in chat when an agent asked to run this binary as an MCP server. Removing it blocks new integrations; servers using it keep running until they restart, then refuse to start.";
+
+fn row(
+    id: impl Into<String>,
+    name: impl Into<String>,
+    status: impl Into<String>,
+    mark: impl Into<String>,
+) -> ListRow {
+    ListRow {
+        id: id.into(),
+        name: name.into(),
+        status: status.into(),
+        mark: mark.into(),
+        ..Default::default()
+    }
+}
+
+const POOL_MODES: [(GithubPoolMode, &str); 3] = [
+    (GithubPoolMode::All, "All"),
+    (GithubPoolMode::Selected, "Selected"),
+    (GithubPoolMode::None, "None"),
 ];
 
 /// Repositories, Connection and Personal access token, each a heading row,
@@ -361,20 +332,28 @@ const POOL_MODES: [(PoolMode, &str); 3] = [
 /// footer row.
 fn github_card(
     github: GithubView,
-    github_connect: bool,
-    org_valid: bool,
-    setup_href: String,
     mut more: Signal<bool>,
     on_intent: EventHandler<ConnectionIntent>,
 ) -> Element {
     let api = crate::canvas::ApiBase;
+    // GitHub's callbacks are registered for the default canvas only.
+    let github_connect = crate::canvas::is_default();
+    let org_valid = github
+        .org
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-');
+    let setup_href = if github.org.is_empty() {
+        format!("{api}/auth/github/app/new")
+    } else {
+        format!("{api}/auth/github/app/new?owner={}", github.org)
+    };
     let can = github.can;
     let pool = github.pool_status.clone();
     let pool_locked = pool.pending || !can.pool_edit || !github.pool_loaded;
-    let picks_locked = pool_locked || github.pool_mode != PoolMode::Selected;
+    let picks_locked = pool_locked || github.pool_mode != GithubPoolMode::Selected;
     let pool_apply = !pool_locked
         && pool.dirty
-        && (github.pool_mode != PoolMode::Selected
+        && (github.pool_mode != GithubPoolMode::Selected
             || github.repositories.iter().any(|repo| repo.selected));
     let status = github.status.clone();
     let status_shown = status.pending || status.error.is_some() || status.note.is_some();
@@ -419,7 +398,7 @@ fn github_card(
                             for repo in github.repositories.iter().cloned() {
                                 label { class: "provider-discovered", key: "{repo.id}", "data-locked": picks_locked.to_string(),
                                     input { r#type: "checkbox", disabled: picks_locked,
-                                        checked: match github.pool_mode { PoolMode::All => true, PoolMode::None => false, PoolMode::Selected => repo.selected },
+                                        checked: match github.pool_mode { GithubPoolMode::All => true, GithubPoolMode::None => false, GithubPoolMode::Selected => repo.selected },
                                         onchange: move |event| on_intent.call(ConnectionIntent::ToggleRepository(repo.id, event.checked())) }
                                     "{repo.label}"
                                 }
@@ -433,18 +412,18 @@ fn github_card(
                                 disabled: pool.pending || !can.pool_edit || !pool.dirty,
                                 onclick: move |_| on_intent.call(ConnectionIntent::Discard("github:pool".into())) }
                             match github.pool_mode {
-                                PoolMode::Selected => rsx! {
+                                GithubPoolMode::Selected => rsx! {
                                     ActionButton { label: "Apply", aria_label: "Apply repositories".to_string(), tone: ButtonTone::Primary,
                                         busy: pool.pending, disabled: !pool_apply,
                                         onclick: move |_| on_intent.call(ConnectionIntent::SavePool) }
                                 },
-                                PoolMode::All => rsx! {
+                                GithubPoolMode::All => rsx! {
                                     DelayedConfirmButton { identity: "github:pool:all", label: "Apply", aria_label: "Apply repositories".to_string(),
                                         tone: ButtonTone::Primary, disabled: !pool_apply,
                                         description: "Open every installed repository to this canvas's agents.",
                                         on_confirm: move |_| on_intent.call(ConnectionIntent::SavePool) }
                                 },
-                                PoolMode::None => rsx! {
+                                GithubPoolMode::None => rsx! {
                                     DelayedConfirmButton { identity: "github:pool:none", label: "Apply", aria_label: "Apply repositories".to_string(),
                                         disabled: !pool_apply,
                                         description: "Agents keep only repositories granted to them.",

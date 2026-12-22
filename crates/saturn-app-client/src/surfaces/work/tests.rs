@@ -117,59 +117,23 @@ fn large_orbits_stay_separated_as_waits_accumulate() {
     }
 }
 
-fn graph(edges: &[(&str, &str)]) -> crate::work_graph::WorkGraph {
-    use crate::work_graph::{WorkAgent, WorkEdge, WorkGraph, WorkSnapshot};
-    let mut ids: Vec<&str> = edges.iter().flat_map(|(a, b)| [*a, *b]).collect();
-    ids.extend(["loner"]);
-    ids.sort();
-    ids.dedup();
-    WorkGraph::from_snapshot(WorkSnapshot {
-        agents: ids
-            .iter()
-            .map(|id| WorkAgent {
-                id: id.to_string(),
+fn model(edges: &[(&str, &str)]) -> WorkMapModel {
+    let pairs = pairs(edges);
+    let members: BTreeSet<_> = pairs.iter().flat_map(|(a, b)| [a, b]).collect();
+    WorkMapModel {
+        instance: "m".into(),
+        agents: members
+            .into_iter()
+            .map(|id| crate::surfaces::shell::AgentRow {
+                id: id.clone(),
                 name: id.to_uppercase(),
-                status: "working".into(),
+                initial: id[..1].to_uppercase(),
+                ..Default::default()
             })
             .collect(),
-        edges: edges
-            .iter()
-            .enumerate()
-            .map(|(i, (f, t))| WorkEdge {
-                callback_id: format!("cb{i}"),
-                from: f.to_string(),
-                to: t.to_string(),
-                created_at: "2026-11-16T00:00:00Z".into(),
-            })
-            .collect(),
-    })
-}
-
-fn row(agent: &crate::work_graph::WorkAgent) -> crate::surfaces::shell::AgentRow {
-    use crate::surfaces::shell::{AgentRow, AgentStatus, AvatarShape};
-    AgentRow {
-        avatar_src: None,
-        id: agent.id.clone(),
-        name: agent.name.clone(),
-        role: String::new(),
-        initial: agent.name[..1].to_owned(),
-        shape: AvatarShape::Circle,
-        depth: 0,
-        status: AgentStatus::Idle,
-        stale: false,
-        favorite: false,
+        selected: edges[0].0.into(),
+        pairs,
     }
-}
-
-#[test]
-fn projection_is_the_wait_group_and_layout_ignores_selection() {
-    let g = graph(&[("a", "b"), ("b", "c"), ("x", "y")]);
-    assert!(WorkMapModel::project(&g, "loner", "m", row).is_none());
-    let from_a = WorkMapModel::project(&g, "a", "m", row).unwrap();
-    let from_c = WorkMapModel::project(&g, "c", "m", row).unwrap();
-    assert_eq!(from_a.members().len(), 3);
-    assert_eq!(from_a.layout(), from_c.layout());
-    assert_eq!(from_a.members(), from_c.members());
 }
 
 #[test]
@@ -184,15 +148,8 @@ fn reciprocal_callbacks_render_both_arrows_without_error_styling() {
     use crate::surfaces::shell::AgentStatus;
     use dioxus::prelude::*;
     fn root() -> Element {
-        let g = graph(&[("a", "b"), ("b", "a"), ("c", "b")]);
-        let model = WorkMapModel::project(&g, "a", "m", |agent| {
-            let mut row = row(agent);
-            if agent.id == "c" {
-                row.status = AgentStatus::Error;
-            }
-            row
-        })
-        .unwrap();
+        let mut model = model(&[("a", "b"), ("b", "a"), ("c", "b")]);
+        model.agents[2].status = AgentStatus::Error;
         rsx! { WorkMap { model, on_select: move |_: String| {} } }
     }
     let mut dom = VirtualDom::new(root);
@@ -224,9 +181,7 @@ fn zoom_hint_starts_off_and_names_why_it_is_up() {
     );
     use dioxus::prelude::*;
     fn root() -> Element {
-        let g = graph(&[("a", "b")]);
-        let model = WorkMapModel::project(&g, "a", "m", row).unwrap();
-        rsx! { WorkMap { model, on_select: move |_: String| {} } }
+        rsx! { WorkMap { model: model(&[("a", "b")]), on_select: move |_: String| {} } }
     }
     let mut dom = VirtualDom::new(root);
     dom.rebuild_in_place();

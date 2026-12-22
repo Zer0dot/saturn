@@ -3,7 +3,7 @@ use saturn_app_client::surfaces::{loadout::*, settings::*, EditorKind, EditorReq
 use saturn_app_client::ui::EditorState;
 
 use super::{
-    data::{AgentDraft, AgentValues, ConfigurationState, Destination, SkillFork},
+    data::{skill_item, AgentDraft, AgentValues, ConfigurationState, Destination, SkillFork},
     draft::SavePart,
     lifecycle::{Override, Target, Ticket},
 };
@@ -58,12 +58,7 @@ impl Context {
                 .is_ok_and(|state| state.life.session == session)
     }
     fn user_id(self) -> Option<String> {
-        self.user
-            .try_peek()
-            .ok()?
-            .user
-            .as_ref()
-            .map(|user| user.id.clone())
+        self.user.try_peek().ok()?.id()
     }
     pub(super) fn valid(self, ticket: &Ticket, write: bool) -> bool {
         let Ok(state) = self.state.try_peek() else {
@@ -72,7 +67,7 @@ impl Context {
         state.user.is_some()
             && state.user == self.user_id()
             && if write {
-                state.life.can_dispatch_write(ticket, true, true)
+                state.life.current_write(ticket)
             } else {
                 state.life.current_read(ticket)
             }
@@ -87,11 +82,7 @@ impl Context {
             Target::Agent(id) => self.writable(id),
             Target::Settings | Target::Skill(_) | Target::Integration(_) => true,
         };
-        let allowed = self
-            .state
-            .peek()
-            .life
-            .can_dispatch_write(ticket, true, capable);
+        let allowed = capable && self.state.peek().life.current_write(ticket);
         if let (false, Target::Agent(id)) = (capable, &ticket.target) {
             self.fail_agent(ticket, id, |draft| {
                 let message = "This agent is no longer writable. Draft kept.";
@@ -334,11 +325,7 @@ impl Context {
         if target.is_some_and(|target| !target.can_discard()) {
             return;
         }
-        if !self
-            .sections
-            .peek()
-            .command(super::sections::SectionGuardCommand::Discard(id))
-        {
+        if !self.sections.peek().discard(&id) {
             return;
         }
         let next = {
@@ -512,16 +499,12 @@ impl Context {
             match result {
                 Ok(value) => {
                     let value = value.unwrap_or_default();
-                    let draft = state
-                        .settings
-                        .forms
-                        .entry(FormId::Instructions)
-                        .or_insert_with(|| FormDraft::new(&[("text", &value)]));
-                    if draft.dirty() && draft.saved.get("text") != Some(&value) {
+                    let draft = &mut state.settings.instructions;
+                    if draft.dirty() && draft.saved != value {
                         draft.state = EditorState::Conflict;
-                        draft.saved.insert("text".into(), value);
+                        draft.saved = value;
                     } else if !draft.dirty() {
-                        *draft = FormDraft::new(&[("text", &value)]);
+                        *draft = FormDraft::new(value);
                     }
                     state.settings.load = LoadState::Ready;
                 }
@@ -535,10 +518,7 @@ impl Context {
 
     pub fn settings_intent(mut self, intent: SettingsIntent) {
         match intent {
-            SettingsIntent::Open => self.navigate(Destination::Settings),
             SettingsIntent::Close => self.navigate(Destination::CloseSettings),
-            SettingsIntent::KeepEditing => self.keep_editing(),
-            SettingsIntent::DiscardAndClose => self.discard(Target::Settings),
             SettingsIntent::Navigate(category)
                 if super::data::live_settings_categories().contains(&category) =>
             {
@@ -553,23 +533,21 @@ impl Context {
                 state.settings.highlight = Some(highlight);
                 state.settings.query.clear();
             }
-            SettingsIntent::Edit(FormId::Instructions, key, value) if key == "text" => {
+            SettingsIntent::EditInstructions(value) => {
                 let mut state = self.state.write();
                 if state.life.busy(&Target::Settings) {
                     return;
                 }
-                if let Some(form) = state.settings.forms.get_mut(&FormId::Instructions) {
-                    form.edit(key, value);
-                }
+                state.settings.instructions.edit(value);
                 state.sync_dirty();
             }
-            SettingsIntent::Apply(FormId::Instructions) => self.save_settings(),
-            SettingsIntent::Reset(FormId::Instructions) => {
+            SettingsIntent::ApplyInstructions => self.save_settings(),
+            SettingsIntent::ResetInstructions => {
                 if !self.state.peek().life.busy(&Target::Settings) {
                     self.state.write().reset_target(&Target::Settings);
                 }
             }
-            SettingsIntent::Reload(FormId::Instructions) => {
+            SettingsIntent::ReloadInstructions => {
                 if !self.state.peek().life.busy(&Target::Settings) {
                     self.state.write().reset_target(&Target::Settings);
                     self.load_settings();
@@ -619,23 +597,16 @@ impl Context {
         }
         let (baseline, value, ticket) = {
             let mut state = self.state.write();
-            let Some(form) = state.settings.forms.get(&FormId::Instructions) else {
-                return;
-            };
+            let form = &state.settings.instructions;
             if !form.dirty() || form.state == EditorState::Conflict {
                 return;
             }
-            let value = form.value("text");
-            let baseline = form.saved.get("text").cloned().unwrap_or_default();
+            let value = form.text.clone();
+            let baseline = form.saved.clone();
             let Some(ticket) = state.life.begin_write(Target::Settings) else {
                 return;
             };
-            state
-                .settings
-                .forms
-                .get_mut(&FormId::Instructions)
-                .unwrap()
-                .state = EditorState::Saving;
+            state.settings.instructions.state = EditorState::Saving;
             (baseline, value, ticket)
         };
         spawn(async move {
@@ -652,21 +623,17 @@ impl Context {
                         && current.as_deref().unwrap_or_default() != value =>
                 {
                     return self.finish(&ticket, false, |state| {
-                        if let Some(form) = state.settings.forms.get_mut(&FormId::Instructions) {
-                            form.saved
-                                .insert("text".into(), current.unwrap_or_default());
-                            form.state = EditorState::Conflict;
-                        }
+                        let form = &mut state.settings.instructions;
+                        form.saved = current.unwrap_or_default();
+                        form.state = EditorState::Conflict;
                     });
                 }
                 Err(_) => {
                     return self.finish(&ticket, false, |state| {
-                        if let Some(form) = state.settings.forms.get_mut(&FormId::Instructions) {
-                            form.state = EditorState::Failed(
-                                "Could not verify current Canvas instructions. Draft kept; try again."
-                                    .into(),
-                            );
-                        }
+                        state.settings.instructions.state = EditorState::Failed(
+                            "Could not verify current Canvas instructions. Draft kept; try again."
+                                .into(),
+                        );
                     });
                 }
                 _ => {}
@@ -686,14 +653,13 @@ impl Context {
                 return;
             }
             self.finish(&ticket, result.is_ok(), |state| {
-                if let Some(form) = state.settings.forms.get_mut(&FormId::Instructions) {
-                    match result {
-                        Ok(value) => {
-                            *form = FormDraft::new(&[("text", &value.unwrap_or_default())]);
-                            form.state = EditorState::Saved;
-                        }
-                        Err(_) => form.state = EditorState::Failed(SAVE_FAILED.into()),
+                let form = &mut state.settings.instructions;
+                match result {
+                    Ok(value) => {
+                        *form = FormDraft::new(value.unwrap_or_default());
+                        form.state = EditorState::Saved;
                     }
+                    Err(_) => form.state = EditorState::Failed(SAVE_FAILED.into()),
                 }
             });
         });
@@ -966,7 +932,7 @@ fn switch_target(intent: &saturn_app_client::surfaces::shell::ShellIntent) -> Op
 
 #[cfg(test)]
 mod navigation_tests {
-    use super::super::sections::{SectionCoordinator, SectionGuardCommand, SectionTarget};
+    use super::super::sections::{SectionCoordinator, SectionTarget};
     use super::*;
     use crate::models::User;
     use saturn_app_client::surfaces::shell::ShellIntent;
@@ -1011,8 +977,8 @@ mod navigation_tests {
                     ..Default::default()
                 }]
             })],
-            guards: vec![Callback::new(move |command| {
-                if command != SectionGuardCommand::Discard(id.into()) || *pending.peek() {
+            discards: vec![Callback::new(move |target: String| {
+                if target != id || *pending.peek() {
                     return false;
                 }
                 dirty.set(false);
@@ -1072,7 +1038,7 @@ mod navigation_tests {
             }
             rsx! {}
         }
-        VirtualDom::new(root).rebuild_in_place();
+        crate::helpers::testing::check_component(root);
     }
 
     #[test]
@@ -1114,7 +1080,7 @@ mod navigation_tests {
             assert!(context.agent_reads.peek().is_empty());
             rsx! {}
         }
-        VirtualDom::new(root).rebuild_in_place();
+        crate::helpers::testing::check_component(root);
     }
 
     #[test]
@@ -1176,7 +1142,7 @@ mod navigation_tests {
 
             rsx! {}
         }
-        VirtualDom::new(root).rebuild_in_place();
+        crate::helpers::testing::check_component(root);
     }
     #[test]
     fn file_origin_is_deferred_whole_kept_or_resumed_only_after_live_guard_admission() {
@@ -1217,7 +1183,7 @@ mod navigation_tests {
             assert_eq!(resumes.peek().len(), 1);
             rsx! {}
         }
-        VirtualDom::new(root).rebuild_in_place();
+        crate::helpers::testing::check_component(root);
     }
 
     #[test]
@@ -1247,7 +1213,7 @@ mod navigation_tests {
             }
             rsx! {}
         }
-        VirtualDom::new(root).rebuild_in_place();
+        crate::helpers::testing::check_component(root);
     }
     #[test]
     fn context_menu_open_is_non_navigational_but_different_agent_action_retains_whole_guarded_intent(
@@ -1288,6 +1254,6 @@ mod navigation_tests {
             assert_eq!(context.ui.peek().selected_node.as_deref(), Some("current"));
             rsx! {}
         }
-        VirtualDom::new(root).rebuild_in_place();
+        crate::helpers::testing::check_component(root);
     }
 }

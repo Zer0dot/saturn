@@ -5,6 +5,7 @@ use dioxus::prelude::*;
 
 use crate::components::agent_panel::{drawer_inset, viewport_width};
 use crate::components::canvas::{camera_centered_on, canvas_size};
+use crate::components::shell::corner_brackets;
 use crate::helpers::camera_anim::animate_camera_to;
 use crate::helpers::color::node_fill;
 use crate::models::{
@@ -113,10 +114,7 @@ pub fn Thumbnail() -> Element {
                     background-color: rgba(20,26,36,0.72); backdrop-filter: blur(8px); \
                     border: 1px solid var(--border); border-radius: 2px; \
                     transition: right 200ms cubic-bezier(0.4, 0, 0.2, 1);",
-            span { class: "brk tl" }
-            span { class: "brk tr" }
-            span { class: "brk bl" }
-            span { class: "brk br" }
+            {corner_brackets()}
 
             svg {
                 width: "{THUMB_W}",

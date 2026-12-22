@@ -1,4 +1,5 @@
 use super::*;
+use crate::models::HistorySyncResponse;
 use dioxus::dioxus_core::NoOpMutations;
 use std::cell::{Cell, RefCell};
 
@@ -10,6 +11,7 @@ struct Inputs {
     stream: Signal<HistoryStreamState>,
     visible: Signal<Option<String>>,
     handoff: Signal<super::super::handoff::Handoff>,
+    actions: Actions,
     display: Memo<ConversationDisplay>,
 }
 thread_local! {
@@ -46,10 +48,8 @@ fn root() -> Element {
         actions,
         stream,
         sync: Repair::fixture(actions.user),
-        batch: use_signal(Default::default),
         inbox_stream: actions.inbox,
         retry: use_signal(Default::default),
-        requests: Default::default(),
         files: use_signal(Default::default),
     };
     // Change only the raw stream inside render, before Dioxus drains memo tasks.
@@ -66,6 +66,7 @@ fn root() -> Element {
             stream,
             visible,
             handoff,
+            actions,
             display,
         })
     });
@@ -190,11 +191,48 @@ fn selected_mismatch_and_loading_never_show_previous_rows() {
         .entries
         .iter()
         .any(|e| matches!(e, TranscriptEntry::Ask(_))));
-    let d = step(&mut dom, |i| i.view.write().snapshot.all_loaded = true);
+    let d = step(&mut dom, |i| {
+        let end = HistorySyncResponse::test_page(HistoryMode::Same, 1, vec![], None);
+        i.view.write().snapshot.commit(&end, 0);
+    });
     assert!(d
         .entries
         .iter()
         .any(|e| matches!(e, TranscriptEntry::Ask(_))));
+}
+
+#[test]
+fn a_view_from_a_stale_session_shows_no_queued_rows() {
+    let mut dom = fixture();
+    let d = step(&mut dom, |i| {
+        open(i, "A");
+        let session = Session {
+            user: Some("u".into()),
+            revision: 1,
+        };
+        i.actions.user.write().user = Some(
+            serde_json::from_value(serde_json::json!(
+                {"id":"u", "display_name":"U", "created_at":0}
+            ))
+            .unwrap(),
+        );
+        i.actions.flow.write().session = session.clone();
+        let mut view = i.view.write();
+        view.session = Some(session);
+        view.inbox.push(
+            serde_json::from_value(serde_json::json!({
+                "id":"own", "sender":{"kind":"user", "id":"u"}, "msg_type":"standard",
+                "urgency":"normal", "payload":"queued", "processed":false, "created_at":1
+            }))
+            .unwrap(),
+        );
+    });
+    assert_eq!(d.queue.len(), 1);
+    let d = step(&mut dom, |i| {
+        i.actions.flow.write().session.revision += 1;
+        i.view.write().unseen += 1;
+    });
+    assert!(d.queue.is_empty());
 }
 
 #[test]

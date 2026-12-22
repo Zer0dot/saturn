@@ -2,6 +2,7 @@ use dioxus::prelude::*;
 
 use crate::components::card::history::items::fork_up_to_seq;
 use crate::helpers::dom::revoke_object_urls;
+use crate::helpers::hooks::set_if_mounted;
 use crate::models::{DraftsState, PendingFile, ToastKind, ToastState, UiState};
 use crate::net::api;
 
@@ -77,7 +78,6 @@ fn ActionRow(
     let mut ui = use_context::<Signal<UiState>>();
     let mut toasts = use_context::<Signal<ToastState>>();
     let mut confirming = confirming;
-    let mut copied = copied;
     let mut forking = use_signal(|| false);
 
     let justify = if align_end {
@@ -173,9 +173,7 @@ fn ActionRow(
                                         Some(fork_up_to_seq(anchor, is_user)),
                                     )
                                     .await;
-                                    if let Ok(mut f) = forking.try_write() {
-                                        *f = false;
-                                    }
+                                    set_if_mounted(forking, false);
                                     match result {
                                         Ok(copy) => {
                                             let switched = {
@@ -230,23 +228,13 @@ fn ActionRow(
                             class: "{copy_class}",
                             title: "{copy_title}",
                             onclick: move |_| {
-                                let Some(w) = web_sys::window() else { return };
-                                let nav = w.navigator();
-                                // navigator.clipboard is absent on non-secure origins.
-                                let probe = wasm_bindgen::JsValue::from_str("clipboard");
-                                if !js_sys::Reflect::has(nav.as_ref(), &probe).unwrap_or(false) {
+                                let Some(promise) = saturn_app_client::dom::write_clipboard(&copy_text) else {
                                     return;
-                                }
-                                let fut = wasm_bindgen_futures::JsFuture::from(
-                                    nav.clipboard().write_text(&copy_text),
-                                );
+                                };
+                                let fut = wasm_bindgen_futures::JsFuture::from(promise);
                                 spawn(async move {
-                                    // try_write: the scope may be dropping by
-                                    // the time the clipboard promise resolves.
                                     if fut.await.is_ok() {
-                                        if let Ok(mut c) = copied.try_write() {
-                                            *c = true;
-                                        }
+                                        set_if_mounted(copied, true);
                                     }
                                 });
                             },

@@ -15,17 +15,13 @@
 
     --border:     rgba(139, 168, 200, 0.16);
     --border-hot: rgba(212, 168, 87, 0.55);
-    --line:       rgba(139, 168, 200, 0.10);
 
     --gold:  #d4a857;
     --amber: #e89a3c;
-    --rust:  #b8772a;
     --cream: #ede4c8;
     --text:  #e8dfc8;
     --mute:  #7c8699;
-    --sky:   #7a92b0;
     --hot:   #ff9a3c;
-    --good:  #5ec27a;
 }
 
 *, *::before, *::after {
@@ -60,14 +56,6 @@ html, body {
     user-select: none;
 }
 
-/* Agent card overlay */
-.agent-card {
-    position: absolute;
-    pointer-events: auto;
-    z-index: 10;
-    transition: opacity 0.2s ease;
-}
-
 /* Saturn-restyled scrollbars: surface track, faint border thumb, mute hover. */
 ::-webkit-scrollbar {
     width: 6px;
@@ -81,16 +69,6 @@ html, body {
 }
 ::-webkit-scrollbar-thumb:hover {
     background: var(--mute);
-}
-
-/* Pulse animation for executing nodes */
-@keyframes node-pulse {
-    0%, 100% { opacity: 0.6; }
-    50% { opacity: 1.0; }
-}
-
-.node-executing {
-    animation: node-pulse 2s ease-in-out infinite;
 }
 
 /*

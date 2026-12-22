@@ -3,21 +3,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::{get, post, put};
+use crate::models::AgentNode;
 
 /// Create a new agent via POST /agents. Returns the server-assigned agent.
-/// `model: None` omits the field (tier default); `Some` sends an override.
+/// `model: None` omits the field (tier default); `Some` sends an override;
+/// `model_tier` binds a symbolic tier instead of a pin.
 pub async fn create_agent(
-    title: &str,
-    system_prompt: Option<&str>,
-    model: Option<&str>,
-    reasoning_effort: Option<&str>,
-) -> Result<AgentResponse, String> {
-    create_bound_agent(title, system_prompt, model, None, reasoning_effort).await
-}
-
-/// `create_agent` that may bind a symbolic `model_tier` instead of a pin.
-#[cfg_attr(not(feature = "ui-production"), allow(dead_code))]
-pub async fn create_bound_agent(
     title: &str,
     system_prompt: Option<&str>,
     model: Option<&str>,
@@ -207,7 +198,7 @@ pub fn duplicate_error_message(e: &str) -> String {
     }
 }
 
-/// User-facing message for a `create_bound_agent` failure. Only a definite
+/// User-facing message for a `create_agent` failure. Only a definite
 /// 4xx rejection means no agent exists; anything else may have created one.
 #[cfg_attr(not(feature = "ui-production"), allow(dead_code))]
 pub fn create_error_message(e: &str) -> String {
@@ -277,6 +268,29 @@ pub struct AgentResponse {
     pub approval_scout_reasoning_effort: Option<String>,
     pub avatar_source_path: Option<String>,
     pub avatar_transform: Option<AvatarTransform>,
+}
+
+impl AgentNode {
+    /// Hydrates the configuration this agent's `GET`/`POST` answered with.
+    pub fn load_config(&mut self, config: AgentResponse) {
+        self.prompt_addendum = config.system_prompt;
+        self.model = config.model;
+        self.model_tier = config.model_tier;
+        self.model_binding_edited = false;
+        self.reasoning_effort = config.reasoning_effort;
+        self.skill_scout_model = config.skill_scout_model;
+        self.skill_scout_reasoning_effort = config.skill_scout_reasoning_effort;
+        self.config_loaded = true;
+    }
+
+    /// The node for an agent this client just created, titled as the server has it.
+    #[cfg(feature = "ui-production")]
+    pub fn created(mut response: AgentResponse, title: String) -> Self {
+        let title = response.title.take().unwrap_or(title);
+        let mut node = Self::new(response.id.clone(), title, None, None, None);
+        node.load_config(response);
+        node
+    }
 }
 
 /// PUT only the avatar fields (tri-state server-side; all three always sent,
@@ -407,6 +421,60 @@ pub async fn clear_all() -> Result<ClearAllResponse, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn create_body_maps_each_slot_to_its_own_key_and_omits_none() {
+        let body = create_agent_body("t", Some("p"), Some("m"), Some("tier"), Some("e"));
+        assert_eq!(
+            body,
+            json!({"title": "t", "system_prompt": "p", "model": "m",
+                "model_tier": "tier", "reasoning_effort": "e"})
+        );
+        assert_eq!(
+            create_agent_body("t", None, None, None, None),
+            json!({"title": "t"})
+        );
+    }
+
+    fn configured(title: Option<&str>) -> AgentResponse {
+        serde_json::from_value(json!({
+            "id": "a", "title": title, "system_prompt": "prompt", "model": "model",
+            "model_tier": "tier", "reasoning_effort": "effort",
+            "skill_scout_model": "scout", "skill_scout_reasoning_effort": "scout-effort",
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn load_config_fills_each_node_field_from_its_own_response_field() {
+        let mut node = AgentNode {
+            model_binding_edited: true,
+            ..Default::default()
+        };
+        node.load_config(configured(None));
+        let loaded = [
+            &node.prompt_addendum,
+            &node.model,
+            &node.model_tier,
+            &node.reasoning_effort,
+            &node.skill_scout_model,
+            &node.skill_scout_reasoning_effort,
+        ];
+        let expected = ["prompt", "model", "tier", "effort", "scout", "scout-effort"];
+        assert_eq!(loaded.map(|field| field.as_deref()), expected.map(Some));
+        assert!(node.config_loaded && !node.model_binding_edited);
+    }
+
+    #[cfg(feature = "ui-production")]
+    #[test]
+    fn a_created_node_takes_the_server_title_else_the_requested_one() {
+        for (server, expected) in [(Some("Atlas (2)"), "Atlas (2)"), (None, "Atlas")] {
+            let node = AgentNode::created(configured(server), "Atlas".into());
+            assert_eq!((node.id.as_str(), node.title.as_str()), ("a", expected));
+            assert!(node.config_loaded);
+            assert_eq!(node.model.as_deref(), Some("model"));
+        }
+    }
 
     #[test]
     fn hydrated_save_sends_null_to_clear_and_values_to_set() {

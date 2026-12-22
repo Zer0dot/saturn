@@ -1,6 +1,8 @@
 //! Explicit selection only; pending focus follows composer readiness, not a deadline.
 use super::actions::Actions;
 use dioxus::prelude::*;
+#[cfg(target_arch = "wasm32")]
+use saturn_app_client::dom;
 
 pub(super) fn use_selection_focus(actions: Actions) -> EventHandler<String> {
     #[cfg(target_arch = "wasm32")]
@@ -33,7 +35,7 @@ pub(super) fn use_selection_focus(actions: Actions) -> EventHandler<String> {
         });
         let (interactions, interaction_watch) = (state.clone(), watch.clone());
         let _listeners = use_hook(move || {
-            let Some(document) = web_sys::window().and_then(|window| window.document()) else {
+            let Some(document) = dom::document() else {
                 return Rc::new(Vec::new());
             };
             let target = document.unchecked_into();
@@ -42,17 +44,12 @@ pub(super) fn use_selection_focus(actions: Actions) -> EventHandler<String> {
                     .into_iter()
                     .map(|event| {
                         let (state, watch) = (interactions.clone(), interaction_watch.clone());
-                        crate::helpers::dom::add_listener_with_capture(
-                            &target,
-                            event,
-                            true,
-                            move |_| {
-                                let mut state = state.borrow_mut();
-                                state.interaction = state.interaction.wrapping_add(1);
-                                state.request = None;
-                                watch.disconnect();
-                            },
-                        )
+                        dom::Listener::new(&target, event, true, move |_: web_sys::Event| {
+                            let mut state = state.borrow_mut();
+                            state.interaction = state.interaction.wrapping_add(1);
+                            state.request = None;
+                            watch.disconnect();
+                        })
                     })
                     .collect::<Vec<_>>(),
             )
@@ -65,7 +62,7 @@ pub(super) fn use_selection_focus(actions: Actions) -> EventHandler<String> {
             {
                 return;
             }
-            let Some(document) = web_sys::window().and_then(|window| window.document()) else {
+            let Some(document) = dom::document() else {
                 return;
             };
             {
@@ -131,12 +128,10 @@ fn attempt(state: &std::rc::Rc<std::cell::RefCell<Pending>>, actions: Actions) -
         state.borrow_mut().request = None;
         return true;
     }
-    let Some(document) = web_sys::window().and_then(|window| window.document()) else {
+    let Some(document) = dom::document() else {
         return false;
     };
-    let Some(input) = document
-        .get_element_by_id("production-composer-text")
-        .and_then(|element| element.dyn_into::<web_sys::HtmlTextAreaElement>().ok())
+    let Some(input) = dom::element::<web_sys::HtmlTextAreaElement>("production-composer-text")
     else {
         return false;
     };

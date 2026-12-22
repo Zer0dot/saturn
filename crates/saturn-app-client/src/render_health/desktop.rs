@@ -88,6 +88,7 @@ pub fn event() {
     }
 }
 
+#[cfg_attr(not(feature = "ui-production"), allow(dead_code))]
 pub fn page() {
     if update(Activity::page) == Some(true) {
         signal("page");

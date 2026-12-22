@@ -3,18 +3,18 @@
 
 use dioxus::prelude::*;
 
-use super::history::element;
 use crate::components::shell::question_answer::QuestionText;
 use crate::helpers::color::user_color;
 use crate::helpers::errors::report_api_error;
 use crate::helpers::format::{friendly_callback_reason, relative_time, truncate_text};
-use crate::helpers::hooks::use_tick;
-use crate::helpers::markdown::render_markdown;
+use crate::helpers::hooks::{set_if_mounted, use_tick};
 use crate::models::{
     AskedQuestionStatus, AskedQuestionsState, Asker, CurrentUserState, DraftsState, GraphState,
     StreamingState, ToastKind, ToastState, UiState, UsersState, ASKED_PAGE_SIZE,
 };
 use crate::net::api;
+use saturn_app_client::dom::{element, on_next_frame};
+use saturn_app_client::ui::markdown::render_markdown;
 
 const ASKED_COMPOSER_MIN_HEIGHT: f64 = 48.0;
 const ASKED_COMPOSER_MAX_HEIGHT: f64 = 360.0;
@@ -58,17 +58,13 @@ pub fn AskedQuestionsView(agent_id: String) -> Element {
                 Ok(rows) => {
                     let fetched = rows.into_iter().map(Into::into).collect();
                     asked.write().hydrate_page(id, fetched, ASKED_PAGE_SIZE);
-                    if let Ok(mut f) = load_failed.try_write() {
-                        *f = false;
-                    }
+                    set_if_mounted(load_failed, false);
                 }
                 Err(e) => {
                     report_api_error(&mut toasts, "Load asked questions", e);
                     // Without this flag empty state reads "Loading…" forever (no
                     // dependency to re-run on) — surface RETRY instead.
-                    if let Ok(mut f) = load_failed.try_write() {
-                        *f = true;
-                    }
+                    set_if_mounted(load_failed, true);
                 }
             }
         }
@@ -120,7 +116,7 @@ pub fn AskedQuestionsView(agent_id: String) -> Element {
             .unwrap_or(std::cmp::Ordering::Equal)
     });
 
-    let me_id = current_user.read().user.as_ref().map(|u| u.id.clone());
+    let me_id = current_user.read().id();
 
     // Fetch-on-scroll: older pages append below (list is newest-first).
     // Offset pagination + `hydrate_page` dedup keep concurrent live inserts safe.
@@ -154,9 +150,7 @@ pub fn AskedQuestionsView(agent_id: String) -> Element {
                 }
                 Err(e) => report_api_error(&mut toasts, "Load older asked questions", e),
             }
-            if let Ok(mut l) = loading.try_write() {
-                *l = false;
-            }
+            set_if_mounted(loading, false);
         });
     };
 
@@ -283,9 +277,7 @@ fn AskedQuestionCard(question: crate::models::AskedQuestion, me_id: Option<Strin
                             let fork = fork_id.clone();
                             wasm_bindgen_futures::spawn_local(async move {
                                 let res = api::continue_conversation(&fork, None).await;
-                                if let Ok(mut c) = continuing.try_write() {
-                                    *c = false;
-                                }
+                                set_if_mounted(continuing, false);
                                 match res {
                                     Ok(agent) => {
                                         let mut ui_w = ui.write();
@@ -448,9 +440,7 @@ pub fn AskedComposer(agent_id: String) -> Element {
         submitting.set(true);
         wasm_bindgen_futures::spawn_local(async move {
             let result = api::ask_agent(&target, &q, &[]).await;
-            if let Ok(mut s) = submitting.try_write() {
-                *s = false;
-            }
+            set_if_mounted(submitting, false);
             match result {
                 Ok(_) => {
                     let title = graph
@@ -479,7 +469,7 @@ pub fn AskedComposer(agent_id: String) -> Element {
         let _ = drafts.read();
         let _ = aid.read();
         let id = textarea_id_for_effect.clone();
-        crate::helpers::dom::next_frame(move || {
+        on_next_frame(move || {
             if let Some(ta) = element::<web_sys::HtmlElement>(&id) {
                 let style = ta.style();
                 let _ = style.set_property("height", "auto");

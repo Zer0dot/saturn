@@ -1,3 +1,4 @@
+use super::views::RequestView;
 use super::*;
 use dioxus::prelude::*;
 
@@ -7,6 +8,40 @@ fn render(root: fn() -> Element) -> String {
     dioxus_ssr::render(&dom)
 }
 
+fn render_with<P: Clone + 'static>(props: P, root: fn(P) -> Element) -> String {
+    let mut dom = VirtualDom::new_with_props(root, props);
+    dom.rebuild_in_place();
+    dioxus_ssr::render(&dom)
+}
+
+fn transcript(display: ConversationDisplay) -> String {
+    render_with(
+        display,
+        |display| rsx! { Conversation { display, on_intent: |_| {} } },
+    )
+}
+
+fn request_view(request: HumanRequest) -> String {
+    render_with(
+        request,
+        |request| rsx! { RequestView { request, on_intent: |_| {} } },
+    )
+}
+
+fn composer_view(display: ComposerDisplay) -> String {
+    render_with(
+        display,
+        |display| rsx! { Composer { display, on_intent: |_| {}, on_attachments: |_| {} } },
+    )
+}
+
+fn activity_view(block: ActivityBlock) -> String {
+    render_with(
+        block,
+        |block| rsx! { ActivityView { block, on_intent: |_| {} } },
+    )
+}
+
 fn message(sender: &str) -> HumanMessage {
     HumanMessage {
         id: "human-1".into(),
@@ -14,7 +49,6 @@ fn message(sender: &str) -> HumanMessage {
         sender_name: "Person".into(),
         text: "Original".into(),
         attachments: vec![],
-        edit: None,
         can_edit: true,
     }
 }
@@ -39,6 +73,39 @@ fn conversation() -> ConversationDisplay {
     }
 }
 
+fn with_entries(entries: Vec<TranscriptEntry>) -> ConversationDisplay {
+    ConversationDisplay {
+        entries,
+        ..conversation()
+    }
+}
+
+fn with_queue(queue: Vec<QueuedMessage>) -> ConversationDisplay {
+    ConversationDisplay {
+        queue,
+        ..conversation()
+    }
+}
+
+fn assistant(id: &str, text: &str, streaming: bool) -> TranscriptEntry {
+    TranscriptEntry::Assistant {
+        id: id.into(),
+        text: text.into(),
+        streaming,
+        attachments: vec![],
+    }
+}
+
+fn queued(id: &str, sender: &str, state: QueueState) -> QueuedMessage {
+    QueuedMessage {
+        message: HumanMessage {
+            id: id.into(),
+            ..message(sender)
+        },
+        state,
+    }
+}
+
 fn composer() -> ComposerDisplay {
     ComposerDisplay {
         height_owner: "fixture".into(),
@@ -47,11 +114,43 @@ fn composer() -> ComposerDisplay {
         text: "Draft".into(),
         attachments: vec![],
         phase: ComposerPhase::Ready,
-        sync: DraftSync::Synced,
+        local_uploads: false,
         agent_working: false,
         priority: true,
         readonly: false,
     }
+}
+
+fn file(id: &str, name: &str, detail: &str, state: AttachmentState) -> AttachmentDisplay {
+    AttachmentDisplay {
+        id: id.into(),
+        name: name.into(),
+        detail: detail.into(),
+        state,
+        image_src: None,
+    }
+}
+
+fn request(id: &str, content: RequestContent, state: RequestState) -> HumanRequest {
+    HumanRequest {
+        id: id.into(),
+        agent_name: "Atlas".into(),
+        content,
+        state,
+    }
+}
+
+fn question(prompt: &str, options: &[&str], draft: &str) -> QuestionDisplay {
+    QuestionDisplay {
+        prompt: prompt.into(),
+        options: options.iter().map(|option| (*option).into()).collect(),
+        draft: draft.into(),
+        withheld: vec![],
+    }
+}
+
+fn questions(prompt: &str, options: &[&str], draft: &str) -> RequestContent {
+    RequestContent::Questions(vec![question(prompt, options, draft)])
 }
 
 fn event(label: &str) -> ActivityEvent {
@@ -66,11 +165,55 @@ fn event(label: &str) -> ActivityEvent {
     }
 }
 
+fn system_events(id: &str, label: impl Fn(usize) -> String, count: usize) -> ActivityBlock {
+    ActivityBlock {
+        id: id.into(),
+        events: (0..count)
+            .map(|index| ActivityEvent {
+                tool_call_id: None,
+                id: format!("{id}-{index}"),
+                arrival_label: label(index),
+                detail: ActivityDetail::System {
+                    origin: "Runtime".into(),
+                    detail: format!("Detail {index}"),
+                },
+            })
+            .collect(),
+    }
+}
+
+fn ask_event(id: &str, presentation: AskPresentation) -> ActivityEvent {
+    ActivityEvent {
+        tool_call_id: None,
+        id: id.into(),
+        arrival_label: format!("Arrival {id}"),
+        detail: ActivityDetail::Ask(AgentAsk {
+            failure: None,
+            open_id: None,
+            continue_id: None,
+            asker: "Atlas".into(),
+            respondent: "Juniper".into(),
+            question: "Full question".into(),
+            answer: Some("Full answer".into()),
+            presentation,
+        }),
+    }
+}
+
+/// The markup inside the first `<{open}...>...</{close}>` pair.
+fn between<'a>(html: &'a str, open: &str, close: &str) -> &'a str {
+    html.split(open)
+        .nth(1)
+        .unwrap()
+        .split(close)
+        .next()
+        .unwrap()
+}
+
 #[test]
 fn inline_summary_follows_latest_label_and_always_has_an_ellipsis() {
     let events = vec![event("Thinking"), event("Inspect current failures")];
     assert_eq!(activity_summary(&events), "Inspect current failures…");
-    assert_eq!(events.len(), 2);
     assert_eq!(activity_summary(&[]), "");
     assert_eq!(activity_summary(&[event("Thinking...")]), "Thinking…");
     assert_eq!(activity_summary(&[event("Thinking…")]), "Thinking…");
@@ -243,76 +386,26 @@ fn inline_label_remounts_for_new_text_not_status_or_identical_labels() {
 }
 
 #[test]
-fn unchanged_save_closes_editor_without_rewind_intent() {
-    let mut message = message("viewer");
-    message.edit = Some(InlineEdit {
-        draft: "Original".into(),
-        state: EditState::Ready,
-        sync: DraftSync::Synced,
-    });
-    assert_eq!(
-        message.save_intent(EditMode::RewindRerun),
-        Some(ConversationIntent::CancelEdit("human-1".into()))
-    );
-    message.edit.as_mut().unwrap().draft = "Changed".into();
-    assert!(matches!(
-        message.save_intent(EditMode::RewindRerun),
-        Some(ConversationIntent::SaveEdit {
-            mode: EditMode::RewindRerun,
-            ..
-        })
-    ));
-    message.edit.as_mut().unwrap().state = EditState::Saving;
-    assert_eq!(message.save_intent(EditMode::RewindRerun), None);
-}
-
-#[test]
 fn only_sender_gets_processed_edit_and_never_processed_remove() {
-    let own = render(|| {
-        let mut display = conversation();
-        display
-            .entries
-            .push(TranscriptEntry::Human(message("viewer")));
-        rsx! { Conversation { display, on_intent: |_| {} } }
-    });
+    let own = transcript(with_entries(vec![TranscriptEntry::Human(message(
+        "viewer",
+    ))]));
     assert!(own.contains("aria-label=\"Edit\""));
     assert!(own.contains("class=\"cv-message-actions\""));
     assert!(own.contains("<svg"));
     assert!(!own.contains(">Remove<"));
-    let other = render(|| {
-        let mut display = conversation();
-        display
-            .entries
-            .push(TranscriptEntry::Human(message("other")));
-        rsx! { Conversation { display, on_intent: |_| {} } }
-    });
+    let other = transcript(with_entries(vec![TranscriptEntry::Human(message("other"))]));
     assert!(!other.contains("aria-label=\"Edit\""));
 }
 
 #[test]
 fn pending_queue_and_other_sender_have_no_queue_actions() {
-    let html = render(|| {
-        let mut display = conversation();
-        display.queue = vec![
-            QueuedMessage {
-                can_delete: false,
-                message: message("viewer"),
-                state: QueueState::Pending,
-                can_send_now: true,
-            },
-            QueuedMessage {
-                can_delete: false,
-                message: HumanMessage {
-                    id: "other".into(),
-                    ..message("other")
-                },
-                state: QueueState::Queued,
-                can_send_now: true,
-            },
-        ];
-        rsx! { Conversation { display, on_intent: |_| {} } }
-    });
-    for action in [">Edit<", ">Remove<", ">Send now<"] {
+    let rows = vec![
+        queued("human-1", "viewer", QueueState::Pending),
+        queued("other", "other", QueueState::Queued),
+    ];
+    let html = transcript(with_queue(rows));
+    for action in ["aria-label=\"Edit\"", ">Remove<"] {
         assert!(!html.contains(action), "{action}");
     }
     assert!(html.contains("role=\"status\">Pending</p>"));
@@ -320,59 +413,40 @@ fn pending_queue_and_other_sender_have_no_queue_actions() {
 
 #[test]
 fn outstanding_receipts_are_read_only_and_only_unknown_offers_dismissal() {
-    let html = render(|| {
-        let mut display = conversation();
-        for (index, state) in [
-            QueueState::Pending,
-            QueueState::Checking,
-            QueueState::Unconfirmed,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            display.queue.push(QueuedMessage {
-                can_delete: false,
-                message: HumanMessage {
-                    id: index.to_string(),
-                    ..message("viewer")
-                },
-                state,
-                can_send_now: false,
-            });
-        }
+    let rows = [
+        QueueState::Pending,
+        QueueState::Checking,
+        QueueState::Unconfirmed,
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, state)| queued(&index.to_string(), "viewer", state))
+    .collect();
+    let html = render_with(with_queue(rows), |display| {
         rsx! { Conversation { display, can_clear_queue: true, on_intent: |_| {} } }
     });
     for label in ["Pending", "Checking history", "Delivery not confirmed"] {
         assert!(html.contains(label));
     }
     assert_eq!(html.matches(">Dismiss<").count(), 1);
-    for action in [
-        "aria-label=\"Edit\"",
-        ">Remove<",
-        ">Send now<",
-        ">Clear all<",
-    ] {
+    for action in ["aria-label=\"Edit\"", ">Remove<", ">Clear all<"] {
         assert!(!html.contains(action), "{action}");
     }
 }
 
 #[test]
-fn queue_is_above_shared_composer_and_explicit_send_now_is_separate() {
+fn queue_is_above_shared_composer() {
     let html = render(|| {
-        let mut display = conversation();
-        display.queue.push(QueuedMessage {
-            can_delete: false,
-            message: message("viewer"),
-            state: QueueState::Queued,
-            can_send_now: true,
-        });
+        let row = queued("human-1", "viewer", QueueState::Queued);
         let mut draft = composer();
         draft.agent_working = true;
         draft.priority = false;
-        rsx! { Conversation { display, on_intent: |_| {} } Composer { display: draft, on_intent: |_| {}, on_attachments: |_| {} } }
+        rsx! {
+            Conversation { display: with_queue(vec![row]), on_intent: |_| {} }
+            Composer { display: draft, on_intent: |_| {}, on_attachments: |_| {} }
+        }
     });
     assert!(html.find("Queued messages").unwrap() < html.find("Message composer").unwrap());
-    assert!(html.contains(">Send now<"));
     assert!(html.contains("aria-label=\"Queue\""));
 }
 
@@ -395,71 +469,16 @@ fn compact_composer_keeps_labeled_native_controls_and_one_input() {
 }
 
 #[test]
-fn inline_editor_keeps_later_content_visible_and_explains_partial_failure() {
-    let html = render(|| {
-        let mut display = conversation();
-        let mut edited = message("viewer");
-        edited.edit = Some(InlineEdit {
-            draft: "Revised draft".into(),
-            state: EditState::RewoundRerunFailed("Model unavailable".into()),
-            sync: DraftSync::Failed("Sync unavailable".into()),
-        });
-        display.entries = vec![
-            TranscriptEntry::Human(edited),
-            TranscriptEntry::Assistant {
-                id: "later".into(),
-                text: "Later reply".into(),
-                attachments: vec![],
-                streaming: false,
-            },
-        ];
-        rsx! { Conversation { display, on_intent: |_| {} } }
-    });
-    for text in [
-        "Revised draft",
-        "Later reply",
-        "Conversation rewound; rerun failed",
-        "Draft kept on this device",
-        ">Cancel<",
-        ">Save<",
-        "Files and external actions are not undone",
-    ] {
-        assert!(html.contains(text), "{text}");
-    }
-    assert!(!html.contains("dialog"));
-}
-
-#[test]
-fn failed_human_send_is_dismiss_only_not_retry_or_draft_restore() {
-    let html = render(|| {
-        let mut display = conversation();
-        display.entries.push(TranscriptEntry::FailedSend {
-            id: "failed".into(),
-            text: "Unconfirmed text".into(),
-            error: "Connection closed".into(),
-        });
-        rsx! { Conversation { display, on_intent: |_| {} } }
-    });
-    assert!(html.contains(">Dismiss<"));
-    assert!(!html.contains("Retry"));
-    assert!(!html.contains("Restore"));
-}
-
-#[test]
 fn composer_accepts_send_during_uploads_but_waiting_can_cancel_not_resend() {
     let mut display = composer();
-    display.attachments.push(AttachmentDisplay {
-        id: "upload".into(),
-        name: "Notes".into(),
-        detail: "Local".into(),
-        state: AttachmentState::Uploading { percent: Some(30) },
-        image_src: None,
-    });
+    let uploading = AttachmentState::Uploading { percent: Some(30) };
+    display
+        .attachments
+        .push(file("upload", "Notes", "Local", uploading));
     assert!(display.can_submit());
-    let html = render(|| {
-        let mut display = composer();
-        display.phase = ComposerPhase::WaitingUploads;
-        rsx! { Composer { display, on_intent: |_| {}, on_attachments: |_| {} } }
+    let html = composer_view(ComposerDisplay {
+        phase: ComposerPhase::WaitingUploads,
+        ..composer()
     });
     assert!(html.contains("Waiting for uploads"));
     assert!(html.contains(">Cancel<"));
@@ -469,17 +488,11 @@ fn composer_accepts_send_during_uploads_but_waiting_can_cancel_not_resend() {
 
 #[test]
 fn upload_failure_offers_upload_retry_and_remove_not_partial_send() {
-    let html = render(|| {
-        let mut display = composer();
-        display.phase = ComposerPhase::WaitingUploads;
-        display.attachments.push(AttachmentDisplay {
-            id: "upload".into(),
-            name: "Notes".into(),
-            detail: "Local".into(),
-            state: AttachmentState::Failed("Upload failed".into()),
-            image_src: None,
-        });
-        rsx! { Composer { display, on_intent: |_| {}, on_attachments: |_| {} } }
+    let failed = AttachmentState::Failed("Upload failed".into());
+    let html = composer_view(ComposerDisplay {
+        phase: ComposerPhase::WaitingUploads,
+        attachments: vec![file("upload", "Notes", "Local", failed)],
+        ..composer()
     });
     assert!(html.contains(">Retry upload<"));
     assert!(html.contains(">Remove<"));
@@ -490,13 +503,10 @@ fn upload_failure_offers_upload_retry_and_remove_not_partial_send() {
 fn failed_attachment_blocks_ready_composer_until_retry_or_removal() {
     let mut display = composer();
     display.text = "kept draft".into();
-    display.attachments.push(AttachmentDisplay {
-        id: "failed".into(),
-        name: "notes.pdf".into(),
-        detail: "Local".into(),
-        state: AttachmentState::Failed("network".into()),
-        image_src: None,
-    });
+    let failed = AttachmentState::Failed("network".into());
+    display
+        .attachments
+        .push(file("failed", "notes.pdf", "Local", failed));
     assert!(!display.can_submit());
     display.attachments[0].state = AttachmentState::Uploading { percent: Some(0) };
     assert!(display.can_submit());
@@ -508,18 +518,12 @@ fn failed_attachment_blocks_ready_composer_until_retry_or_removal() {
 
 #[test]
 fn tool_approval_renders_preview_and_only_fixed_decisions() {
-    let html = render(|| {
-        let request = HumanRequest {
-            id: "approval".into(),
-            agent_name: "Atlas".into(),
-            eligible: true,
-            content: RequestContent::ToolApproval {
-                preview: "Tool: read\nPreview: <redacted>".into(),
-            },
-            state: RequestState::Pending,
-        };
-        rsx! { RequestView { request, on_intent: |_| {} } }
-    });
+    let preview = "Tool: read\nPreview: <redacted>".into();
+    let html = request_view(request(
+        "approval",
+        RequestContent::ToolApproval { preview },
+        RequestState::Pending,
+    ));
     assert!(html.contains("Tool approval · Atlas"));
     assert!(
         html.contains("Tool: read\nPreview: &#60;redacted&#62;"),
@@ -534,18 +538,12 @@ fn tool_approval_renders_preview_and_only_fixed_decisions() {
 
 #[test]
 fn protected_request_has_no_credential_input_or_value() {
-    let html = render(|| {
-        let request = HumanRequest {
-            id: "protected".into(),
-            agent_name: "Atlas".into(),
-            eligible: true,
-            content: RequestContent::Protected {
-                label: "Issue tracker".into(),
-            },
-            state: RequestState::Pending,
-        };
-        rsx! { RequestView { request, on_intent: |_| {} } }
-    });
+    let label = "Issue tracker".into();
+    let html = request_view(request(
+        "protected",
+        RequestContent::Protected { label },
+        RequestState::Pending,
+    ));
     assert!(html.contains("Provide securely"));
     assert!(html.contains("Protected credential request"));
     assert!(html.contains("aria-label=\"Refuse to answer\""));
@@ -555,65 +553,79 @@ fn protected_request_has_no_credential_input_or_value() {
 }
 
 #[test]
-fn request_failure_keeps_draft_and_resolved_shared_request_is_readonly() {
-    let html = render(|| {
-        let request = HumanRequest {
-            id: "request".into(),
-            agent_name: "Atlas".into(),
-            eligible: true,
-            content: RequestContent::Questions(vec![QuestionDisplay {
-                prompt: "Which layout?".into(),
-                options: vec!["Compact".into()],
-                draft: "My custom answer".into(),
-                withheld: Vec::new(),
-            }]),
-            state: RequestState::Failed("Answer not accepted".into()),
-        };
-        rsx! { RequestView { request, on_intent: |_| {} } }
-    });
+fn shortcut_requires_an_unrepeated_uncomposed_control_enter() {
+    assert!(answer_shortcut(true, false, false, false));
+    for (control, modified, repeat, composing) in [
+        (false, false, false, false),
+        (true, true, false, false),
+        (true, false, true, false),
+        (true, false, false, true),
+    ] {
+        assert!(!answer_shortcut(control, modified, repeat, composing));
+    }
+}
+
+#[test]
+fn submit_requires_every_answer_in_a_live_form() {
+    let submit = |second: &str, state: RequestState| {
+        let html = request_view(request(
+            "callback-a",
+            RequestContent::Questions(vec![
+                question("First", &[], "Answer"),
+                question("Second", &[], second),
+            ]),
+            state,
+        ));
+        html.split("<button")
+            .find(|button| button.contains(">Submit answers<"))
+            .map(|button| !button.split('>').next().unwrap().contains("disabled"))
+    };
+    let both = "Second answer";
+    assert_eq!(submit(" ", RequestState::Pending), None);
+    assert_eq!(submit(both, RequestState::Pending), Some(true));
+    assert_eq!(
+        submit(both, RequestState::Failed("Retry".into())),
+        Some(true)
+    );
+    for state in [
+        RequestState::Delivering,
+        RequestState::Submitting,
+        RequestState::Declining,
+    ] {
+        assert_eq!(submit(both, state), Some(false));
+    }
+    let protected = RequestContent::Protected {
+        label: "Protected".into(),
+    };
+    for content in [protected, RequestContent::Questions(vec![])] {
+        let html = request_view(request("callback-a", content, RequestState::Pending));
+        assert!(!html.contains("Submit answer"));
+    }
+}
+
+#[test]
+fn request_failure_keeps_the_draft() {
+    let html = request_view(request(
+        "request",
+        questions("Which layout?", &["Compact"], "My custom answer"),
+        RequestState::Failed("Answer not accepted".into()),
+    ));
     assert!(html.contains("My custom answer"));
     assert!(html.contains("Answer not accepted"));
-    let resolved = render(|| {
-        let request = HumanRequest {
-            id: "resolved".into(),
-            agent_name: "Atlas".into(),
-            eligible: true,
-            content: RequestContent::Questions(vec![QuestionDisplay {
-                prompt: "Which layout?".into(),
-                options: vec![],
-                draft: "Local draft".into(),
-                withheld: Vec::new(),
-            }]),
-            state: RequestState::Resolved {
-                answered_by: "Alex".into(),
-                answers: vec!["Accepted elsewhere".into()],
-            },
-        };
-        rsx! { RequestView { request, on_intent: |_| {} } }
-    });
-    assert!(resolved.contains("Accepted elsewhere"));
-    assert!(resolved.contains("Answered by Alex"));
-    assert!(!resolved.contains("Submit answer"));
-    assert!(!resolved.contains("Local draft"));
 }
 
 #[test]
 fn withheld_option_renders_disabled_and_cannot_be_submitted() {
-    fn request(draft: &str) -> HumanRequest {
-        HumanRequest {
-            id: "grant".into(),
-            agent_name: "Atlas".into(),
-            eligible: true,
-            content: RequestContent::Questions(vec![QuestionDisplay {
-                prompt: "Grant access to acme/api?".into(),
-                options: vec!["Approve".into(), "Deny".into()],
-                draft: draft.into(),
-                withheld: vec!["Approve".into()],
-            }]),
-            state: RequestState::Pending,
-        }
-    }
-    let html = render(|| rsx! { RequestView { request: request(""), on_intent: |_| {} } });
+    let request = |draft: &str| {
+        let mut prompt = question("Grant access to acme/api?", &["Approve", "Deny"], draft);
+        prompt.withheld = vec!["Approve".into()];
+        request(
+            "grant",
+            RequestContent::Questions(vec![prompt]),
+            RequestState::Pending,
+        )
+    };
+    let html = request_view(request(""));
     let select = |label: &str| {
         let start = html.find(&format!("aria-label=\"{label}\"")).unwrap();
         let tag_start = html[..start].rfind("<button").unwrap();
@@ -623,40 +635,48 @@ fn withheld_option_renders_disabled_and_cannot_be_submitted() {
     assert!(select("Approve").contains("disabled"), "{html}");
     assert!(!select("Deny").contains("disabled"), "{html}");
     assert!(html.contains("Refuse to answer"));
-    assert!(!request("Approve").can_submit());
-    assert!(!request(" approve ").can_submit());
-    assert!(request("Deny").can_submit());
+    for (draft, disabled) in [("Approve", true), (" approve ", true), ("Deny", false)] {
+        let html = request_view(request(draft));
+        let end = html.find(">Submit answer<").unwrap();
+        let button = &html[html[..end].rfind("<button").unwrap()..end];
+        assert_eq!(button.contains("disabled"), disabled, "{draft}: {button}");
+    }
+}
+
+#[test]
+fn request_markdown_uses_chat_renderer_for_prompt_and_options() {
+    let prompt = "Choose **bold** and `code`\n\n- First\n- Second\n\n[Docs](https://example.com) [Unsafe](javascript:alert%281%29)\n\n<script>bad()</script>";
+    let option = "**Recommended** — use `safe`\n\n[Details](https://example.com)";
+    let html = request_view(request(
+        "markdown-request",
+        questions(prompt, &[option], ""),
+        RequestState::Pending,
+    ));
+    assert!(html.contains("<strong") && html.contains(">bold</span></strong>"));
+    assert!(html.contains(">Recommended</span></strong>"));
+    assert!(html.contains("<ul") && html.contains(">First</span>"));
+    assert!(html.contains("href=\"https://example.com\""));
+    assert!(!html.contains("href=\"javascript:"));
+    assert!(!html.contains("<script>"));
+    assert!(html.contains("&#60;script&#62;"));
+    assert!(html.contains("aria-pressed=\"false\""));
 }
 
 #[test]
 fn ask_full_question_answer_and_snapshot_context_are_inspectable() {
-    let html = render(|| {
-        let block = ActivityBlock {
-            id: "activity".into(),
-            events: vec![ActivityEvent {
-                tool_call_id: None,
-                id: "ask".into(),
-                arrival_label: "Atlas asked Juniper".into(),
-                detail: ActivityDetail::Ask(AgentAsk {
-                    failure: None,
-                    open_id: None,
-                    continue_id: None,
-                    asker: "Atlas".into(),
-                    respondent: "Juniper".into(),
-                    question: "Complete question?".into(),
-                    answer: Some("Complete answer".into()),
-                    delivery: AskDelivery::Snapshot,
-                    presentation: AskPresentation::SeparateQuestion {
-                        answer_follows: false,
-                    },
-                }),
-            }],
-        };
-        rsx! { ActivityView { block } }
+    let ask = ask_event(
+        "ask",
+        AskPresentation::SeparateQuestion {
+            answer_follows: false,
+        },
+    );
+    let html = activity_view(ActivityBlock {
+        id: "activity".into(),
+        events: vec![ask],
     });
     for text in [
-        "Complete question?",
-        "Complete answer",
+        "Full question",
+        "Full answer",
         "Snapshot Ask",
         "Juniper’s conversation context",
     ] {
@@ -668,22 +688,24 @@ fn ask_full_question_answer_and_snapshot_context_are_inspectable() {
 #[test]
 fn retained_history_reconnect_and_reading_states_do_not_claim_sync_or_follow() {
     let html = render(|| {
-        let mut display = conversation();
-        display.reconnecting = true;
-        display.scroll = ScrollState::Reading { unseen: 7 };
-        display.history = HistoryState::Ready {
-            has_older: true,
-            loading_older: true,
+        let display = ConversationDisplay {
+            reconnecting: true,
+            scroll: ScrollState::Reading { unseen: 7 },
+            history: HistoryState::Ready {
+                has_older: true,
+                loading_older: true,
+            },
+            ..conversation()
         };
-        let mut draft = composer();
-        draft.sync = DraftSync::Failed("Sync unavailable".into());
-        rsx! { Conversation { display, on_intent: |_| {} } Composer { display: draft, on_intent: |_| {}, on_attachments: |_| {} } }
+        rsx! {
+            Conversation { display, on_intent: |_| {} }
+            Composer { display: composer(), on_intent: |_| {}, on_attachments: |_| {} }
+        }
     });
     for text in [
         "Reconnecting…",
         "Jump to latest · 7 new",
         "Loading older…",
-        "Draft kept on this device",
         "Draft",
     ] {
         assert!(html.contains(text), "{text}");
@@ -693,43 +715,27 @@ fn retained_history_reconnect_and_reading_states_do_not_claim_sync_or_follow() {
 
 #[test]
 fn escaped_long_text_cannot_inject_markup() {
-    let html = render(|| {
-        let mut display = conversation();
-        display.entries.push(TranscriptEntry::Assistant {
-            id: "escape".into(),
-            text: "<script>never()</script>".into(),
-            attachments: vec![],
-            streaming: false,
-        });
-        rsx! { Conversation { display, on_intent: |_| {} } }
-    });
+    let script = assistant("escape", "<script>never()</script>", false);
+    let html = transcript(with_entries(vec![script]));
     assert!(html.contains("&#60;script&#62;never()&#60;/script&#62;"));
     assert!(!html.contains("<script"));
     assert!(!html.contains("</script"));
 }
 
 #[test]
-fn readonly_composer_and_ineligible_question_are_natively_disabled() {
+fn readonly_composer_and_blocked_question_are_natively_disabled() {
     let html = render(|| {
         let mut display = composer();
         display.readonly = true;
-        let request = HumanRequest {
-            id: "ineligible".into(),
-            agent_name: "Atlas".into(),
-            eligible: false,
-            content: RequestContent::Questions(vec![QuestionDisplay {
-                prompt: "Which?".into(),
-                options: vec!["Compact".into()],
-                draft: "Draft".into(),
-                withheld: Vec::new(),
-            }]),
-            state: RequestState::Pending,
-        };
+        let request = request(
+            "blocked",
+            questions("Which?", &["Compact"], "Draft"),
+            RequestState::Delivering,
+        );
         rsx! { Composer { display, on_intent: |_| {}, on_attachments: |_| {} } RequestView { request, on_intent: |_| {} } }
     });
     assert!(html.contains("readonly"));
     assert!(html.contains("<fieldset class=\"cv-question\" disabled"));
-    assert!(html.contains("Waiting for an eligible person"));
     assert!(!composer().readonly);
 }
 
@@ -742,12 +748,9 @@ fn activity_status_updates_do_not_rewrite_arrival_labels_or_attribute_system_to_
         detail: "Changed again".into(),
     };
     assert_eq!(activity_summary(&events), summary);
-    let html = render(|| {
-        let block = ActivityBlock {
-            id: "system".into(),
-            events: vec![event("Context compacted")],
-        };
-        rsx! { ActivityView { block } }
+    let html = activity_view(ActivityBlock {
+        id: "system".into(),
+        events: vec![event("Context compacted")],
     });
     assert!(html.contains("class=\"cv-activity-chevron\""));
     assert!(!html.contains("◇"));
@@ -756,36 +759,10 @@ fn activity_status_updates_do_not_rewrite_arrival_labels_or_attribute_system_to_
 }
 
 #[test]
-fn unavailable_sent_file_has_no_download_or_preview_action() {
-    let html = render(|| {
-        let mut display = conversation();
-        let mut message = message("viewer");
-        message.attachments.push(AttachmentDisplay {
-            id: "missing".into(),
-            name: "old-notes.txt".into(),
-            detail: "Retained reference".into(),
-            state: AttachmentState::Unavailable,
-            image_src: None,
-        });
-        display.entries.push(TranscriptEntry::Human(message));
-        rsx! { Conversation { display, on_intent: |_| {} } }
-    });
-    assert!(html.contains("old-notes.txt"));
-    assert!(html.contains("Unavailable"));
-    assert!(!html.contains("Download"));
-    assert!(!html.contains("Preview"));
-}
-
-#[test]
 fn controlled_attachment_preview_uses_common_named_dialog() {
     let html = render(|| {
-        let attachment = AttachmentDisplay {
-            id: "image".into(),
-            name: "fixture.svg".into(),
-            detail: String::new(),
-            state: AttachmentState::Ready,
-            image_src: Some("/fixture.svg".into()),
-        };
+        let mut attachment = file("image", "fixture.svg", "", AttachmentState::Ready);
+        attachment.image_src = Some("/fixture.svg".into());
         rsx! { AttachmentPreview { id: "preview-test", attachment, on_close: |_| {} } }
     });
     assert!(html.contains("<dialog"));
@@ -796,21 +773,11 @@ fn controlled_attachment_preview_uses_common_named_dialog() {
 
 #[test]
 fn request_anchor_supports_programmatic_focus_without_an_extra_tab_stop() {
-    let html = render(|| {
-        let request = HumanRequest {
-            id: "request-anchor".into(),
-            agent_name: "Atlas".into(),
-            eligible: true,
-            content: RequestContent::Questions(vec![QuestionDisplay {
-                prompt: "Which layout?".into(),
-                options: vec![],
-                draft: String::new(),
-                withheld: Vec::new(),
-            }]),
-            state: RequestState::Pending,
-        };
-        rsx! { RequestView { request, on_intent: |_| {} } }
-    });
+    let html = request_view(request(
+        "request-anchor",
+        questions("Which layout?", &[], ""),
+        RequestState::Pending,
+    ));
     assert_eq!(html.matches(" id=\"request-anchor\"").count(), 1);
     assert!(html.contains("tabindex=\"-1\""));
     assert!(html.contains("Request from Atlas"));
@@ -818,102 +785,57 @@ fn request_anchor_supports_programmatic_focus_without_an_extra_tab_stop() {
 
 #[test]
 fn queue_successor_anchors_and_announcement_survive_until_the_queue_is_empty() {
-    let html = render(|| {
-        let mut display = conversation();
-        display.queue.push(QueuedMessage {
-            can_delete: false,
-            message: HumanMessage {
-                id: "queued-focus".into(),
-                ..message("viewer")
-            },
-            state: QueueState::Queued,
-            can_send_now: true,
-        });
-        rsx! { Conversation { display, composer_focus_id: Some("composer-focus-text".to_string()), on_intent: |_| {} } }
-    });
+    let html = transcript(with_queue(vec![queued(
+        "queued-focus",
+        "viewer",
+        QueueState::Queued,
+    )]));
     assert!(html.contains("id=\"history-test-queue-queued-focus\""));
     assert!(html.contains("data-queue-id=\"queued-focus\""));
     assert!(html.contains("data-conversation-id=\"history-test\""));
     assert!(html.contains("aria-label=\"Queued message from Person\""));
     assert!(html.contains("tabindex=\"-1\""));
     assert!(html.contains("class=\"cv-sr-only cv-queue-status\" role=\"status\" aria-live=\"polite\" aria-atomic=\"true\""));
-    let empty = render(|| rsx! { Conversation { display: conversation(), on_intent: |_| {} } });
+    let empty = transcript(conversation());
     assert!(empty.contains("cv-queue-status"));
     assert!(!empty.contains("data-queue-id"));
 }
 
 #[test]
 fn request_outcome_has_a_persistent_atomic_polite_status_region() {
-    for resolved in [false, true] {
-        // Separate roots keep render helper's fn signature and test both states.
-        fn pending() -> Element {
-            request_status(false)
-        }
-        fn answered() -> Element {
-            request_status(true)
-        }
-        fn request_status(resolved: bool) -> Element {
-            let request = HumanRequest {
-                id: "focus-request".into(),
-                agent_name: "Atlas".into(),
-                eligible: true,
-                content: RequestContent::Questions(vec![QuestionDisplay {
-                    prompt: "Proceed?".into(),
-                    options: vec![],
-                    draft: "Yes".into(),
-                    withheld: Vec::new(),
-                }]),
-                state: if resolved {
-                    RequestState::Resolved {
-                        answered_by: "Alex".into(),
-                        answers: vec!["Yes".into()],
-                    }
-                } else {
-                    RequestState::Pending
-                },
-            };
-            rsx! { RequestView { request, on_intent: |_| {} } }
-        }
-        let html = render(if resolved { answered } else { pending });
+    for (state, submitting) in [
+        (RequestState::Pending, false),
+        (RequestState::Submitting, true),
+    ] {
+        let html = request_view(request(
+            "focus-request",
+            questions("Proceed?", &[], "Yes"),
+            state,
+        ));
         assert!(html.contains("id=\"focus-request\" tabindex=\"-1\""));
         assert!(html.contains("class=\"cv-muted cv-request-status\" role=\"status\" aria-live=\"polite\" aria-atomic=\"true\""));
-        assert_eq!(html.contains("Answered by Alex"), resolved);
+        assert_eq!(html.contains("Submitting answer…"), submitting);
     }
 }
 
 #[test]
 fn ask_presentation_and_arrival_are_supplied_not_inferred_from_answer_presence() {
-    let html = render(|| {
-        let presentations = [
-            AskPresentation::SeparateQuestion {
-                answer_follows: false,
-            },
-            AskPresentation::SeparateQuestion {
-                answer_follows: true,
-            },
-            AskPresentation::SeparateAnswer,
-        ];
-        let events = presentations
-            .into_iter()
-            .enumerate()
-            .map(|(index, presentation)| ActivityEvent {
-                tool_call_id: None,
-                id: format!("ask-{index}"),
-                arrival_label: format!("Arrival {index}"),
-                detail: ActivityDetail::Ask(AgentAsk {
-                    failure: None,
-                    open_id: None,
-                    continue_id: None,
-                    asker: "Atlas".into(),
-                    respondent: "Juniper".into(),
-                    question: "Full question".into(),
-                    answer: Some("Full answer".into()),
-                    delivery: AskDelivery::Snapshot,
-                    presentation,
-                }),
-            })
-            .collect();
-        rsx! { ActivityView { block: ActivityBlock { id: "trace".into(), events } } }
+    let events = [
+        AskPresentation::SeparateQuestion {
+            answer_follows: false,
+        },
+        AskPresentation::SeparateQuestion {
+            answer_follows: true,
+        },
+        AskPresentation::SeparateAnswer,
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, presentation)| ask_event(&index.to_string(), presentation))
+    .collect();
+    let html = activity_view(ActivityBlock {
+        id: "trace".into(),
+        events,
     });
     assert_eq!(html.matches("class=\"cv-ask-body\"").count(), 3);
     assert_eq!(html.matches("class=\"cv-ask-slot\"").count(), 2);
@@ -927,59 +849,134 @@ fn ask_presentation_and_arrival_are_supplied_not_inferred_from_answer_presence()
 
 #[test]
 fn copy_is_an_optional_capability_and_streaming_responses_do_not_offer_it() {
-    fn display() -> ConversationDisplay {
-        let mut display = conversation();
-        display.entries = vec![
-            TranscriptEntry::Human(message("other")),
-            TranscriptEntry::Assistant {
-                id: "settled".into(),
-                text: "Settled reply".into(),
-                attachments: vec![],
-                streaming: false,
-            },
-            TranscriptEntry::Assistant {
-                id: "streaming".into(),
-                text: "Partial reply".into(),
-                attachments: vec![],
-                streaming: true,
-            },
-        ];
-        display
-    }
-    let absent = render(|| rsx! { Conversation { display: display(), on_intent: |_| {} } });
+    let display = with_entries(vec![
+        TranscriptEntry::Human(message("other")),
+        assistant("settled", "Settled reply", false),
+        assistant("streaming", "Partial reply", true),
+    ]);
+    let absent = transcript(display.clone());
     assert!(!absent.contains("Copy message"));
-    let supported =
-        render(|| rsx! { Conversation { display: display(), on_intent: |_| {}, on_copy: |_| {} } });
+    let supported = render_with(display, |display| {
+        rsx! { Conversation { display, on_intent: |_| {}, on_copy: |_| {} } }
+    });
     assert_eq!(supported.matches("aria-label=\"Copy message\"").count(), 2);
     assert!(!supported.contains("Fork"));
     assert!(!supported.contains("Regenerate"));
     assert!(!supported.contains("aria-label=\"Edit\""));
 }
 
+fn copy_feedback(message_id: &str, text: &str, phase: MessageCopyPhase) -> MessageCopyFeedback {
+    MessageCopyFeedback {
+        request: MessageCopyRequest {
+            conversation_id: "history-test".into(),
+            message_id: message_id.into(),
+            text: text.into(),
+        },
+        phase,
+    }
+}
+
+fn copyable(display: ConversationDisplay, feedback: Option<MessageCopyFeedback>) -> String {
+    render_with((display, feedback), |(display, copy_feedback)| {
+        rsx! { Conversation { display, on_intent: |_| {}, on_copy: |_| {}, copy_feedback } }
+    })
+}
+
+#[test]
+fn copy_feedback_changes_only_the_row_whose_request_matches() {
+    use MessageCopyPhase::*;
+    let display = with_entries(vec![
+        TranscriptEntry::Human(message("other")),
+        assistant("reply", "Settled reply", false),
+    ]);
+    let cases = [
+        (
+            copy_feedback("human-1", "Original", Copying),
+            "Copying…",
+            "Copy message",
+        ),
+        (
+            copy_feedback("human-1", "Original", Copied),
+            "Copied",
+            "Copy message",
+        ),
+        (
+            copy_feedback("reply", "Settled reply", Failed),
+            "Copy message",
+            "Copy failed — retry",
+        ),
+        (
+            copy_feedback("reply", "Older text", Copied),
+            "Copy message",
+            "Copy message",
+        ),
+    ];
+    for (feedback, human, reply) in cases {
+        let html = copyable(display.clone(), Some(feedback));
+        let (human_row, reply_row) = html.split_once("data-entry-id=\"reply\"").unwrap();
+        assert!(
+            human_row.contains(&format!("title=\"{human}\"")),
+            "{human_row}"
+        );
+        assert!(
+            reply_row.contains(&format!("title=\"{reply}\"")),
+            "{reply_row}"
+        );
+        assert_eq!(
+            human_row.contains("aria-busy=\"true\""),
+            human == "Copying…",
+            "{human_row}"
+        );
+    }
+}
+
+#[test]
+fn ask_copy_feedback_reaches_only_the_ask_that_owns_the_answer() {
+    let display = with_entries(vec![TranscriptEntry::Ask(side_ask())]);
+    let answer = |id: &str, phase| copy_feedback(id, "Full answer", phase);
+    let copied = copyable(
+        display.clone(),
+        Some(answer("ask-answer-callback", MessageCopyPhase::Copied)),
+    );
+    assert!(copied.contains(">Copied<"), "{copied}");
+    let failed = copyable(
+        display.clone(),
+        Some(answer("ask-answer-callback", MessageCopyPhase::Failed)),
+    );
+    assert!(failed.contains("Copy failed. Select the answer text to copy."));
+    for feedback in [
+        None,
+        Some(answer("ask-answer-other", MessageCopyPhase::Copied)),
+    ] {
+        let html = copyable(display.clone(), feedback);
+        assert!(html.contains(">Copy answer<") && !html.contains(">Copied<"));
+    }
+}
+
+#[test]
+fn only_history_rows_offer_copy_while_queued_rows_keep_their_actions() {
+    let mut display = with_entries(vec![TranscriptEntry::Human(message("other"))]);
+    display
+        .queue
+        .push(queued("queued-own", "viewer", QueueState::Queued));
+    let html = copyable(display, None);
+    assert_eq!(html.matches("aria-label=\"Copy message\"").count(), 1);
+    let history = between(&html, "data-entry-id=\"human-1\"", "data-queue-id");
+    assert!(history.contains("aria-label=\"Copy message\""));
+    let queued = html.split("data-queue-id=\"queued-own\"").nth(1).unwrap();
+    assert!(queued.contains(">Remove<"), "{queued}");
+    assert!(!queued.contains("aria-label=\"Edit\""), "{queued}");
+}
+
 #[test]
 fn singleton_activity_has_one_direct_disclosure_and_group_keeps_each_event() {
-    fn activity(count: usize) -> ActivityBlock {
-        ActivityBlock {
-            id: "events".into(),
-            events: (0..count)
-                .map(|index| ActivityEvent {
-                    tool_call_id: None,
-                    id: format!("event-{index}"),
-                    arrival_label: format!("Arrival {index}"),
-                    detail: ActivityDetail::System {
-                        origin: "Runtime".into(),
-                        detail: format!("Detail {index}"),
-                    },
-                })
-                .collect(),
-        }
-    }
-    let one = render(|| rsx! { ActivityView { block: activity(1) } });
+    let activity = |count| system_events("events", |index| format!("Arrival {index}"), count);
+    let one = activity_view(activity(1));
     assert_eq!(one.matches("<details").count(), 1);
     assert_eq!(one.matches("<summary").count(), 1);
     assert_eq!(one.matches(">Arrival 0…</span>").count(), 1);
     assert!(one.contains("Detail 0"));
-    let group = render(|| rsx! { ActivityView { block: activity(2) } });
+    let group = activity_view(activity(2));
     assert_eq!(group.matches("<details").count(), 3);
     assert_eq!(group.matches("<summary").count(), 3);
     assert!(group.contains("Detail 0") && group.contains("Detail 1"));
@@ -987,22 +984,7 @@ fn singleton_activity_has_one_direct_disclosure_and_group_keeps_each_event() {
 
 #[test]
 fn singleton_promotion_retains_open_event_without_cross_block_leaks() {
-    fn block(id: &str, count: usize) -> ActivityBlock {
-        ActivityBlock {
-            id: id.into(),
-            events: (0..count)
-                .map(|index| ActivityEvent {
-                    tool_call_id: None,
-                    id: format!("{id}-{index}"),
-                    arrival_label: "Arrival".into(),
-                    detail: ActivityDetail::System {
-                        origin: "Runtime".into(),
-                        detail: "Detail".into(),
-                    },
-                })
-                .collect(),
-        }
-    }
+    let block = |id, count| system_events(id, |_| "Arrival".into(), count);
     let mut state = super::views::ActivityPromotion::default();
     assert_eq!(state.update(&block("a", 1), false), None);
     assert_eq!(state.update(&block("a", 2), true), Some("a-0".into()));
@@ -1013,12 +995,8 @@ fn singleton_promotion_retains_open_event_without_cross_block_leaks() {
 }
 
 #[test]
-fn parent_bounded_history_is_explicit_without_changing_its_focus_identity() {
-    let default = render(|| rsx! { Conversation { display: conversation(), on_intent: |_| {} } });
-    let filled = render(
-        || rsx! { Conversation { display: conversation(), fill_parent: true, on_intent: |_| {} } },
-    );
-    assert!(!default.contains("cv-fill-parent"));
+fn history_fills_its_parent_and_is_labelled_once() {
+    let filled = transcript(conversation());
     assert!(filled.contains("ui-conversation cv-fill-parent"));
     assert_eq!(filled.matches("class=\"cv-transcript\"").count(), 1);
     assert!(filled.contains("aria-label=\"Message history\""));
@@ -1026,20 +1004,16 @@ fn parent_bounded_history_is_explicit_without_changing_its_focus_identity() {
 
 #[test]
 fn conversation_renders_safe_markdown_and_code_actions_for_both_senders() {
-    let html = render(|| {
-        let mut display = conversation();
-        let mut human = message("viewer");
-        human.text = "**Human** [safe](https://example.com)".into();
-        display.entries = vec![
-            TranscriptEntry::Human(human),
-            TranscriptEntry::Assistant {
-                id: "assistant".into(),
-                text: "**Answer**\n\n| Name | Value |\n| --- | --- |\n| key | value |\n\n```rust\nlet answer = 42;\n```\n\n[unsafe](javascript:alert(1))\n\n<script>alert(1)</script>".into(),
-                attachments: vec![], streaming: false,
-            },
-        ];
-        rsx! { Conversation { display, on_intent: |_| {} } }
-    });
+    let mut human = message("viewer");
+    human.text = "**Human** [safe](https://example.com)".into();
+    let html = transcript(with_entries(vec![
+        TranscriptEntry::Human(human),
+        assistant(
+            "assistant",
+            "**Answer**\n\n| Name | Value |\n| --- | --- |\n| key | value |\n\n```rust\nlet answer = 42;\n```\n\n[unsafe](javascript:alert(1))\n\n<script>alert(1)</script>",
+            false,
+        ),
+    ]));
     assert_eq!(html.matches("<strong").count(), 2);
     assert!(html.contains("<span>Human</span>"));
     assert!(html.contains("<span>Answer</span>"));
@@ -1054,19 +1028,17 @@ fn conversation_renders_safe_markdown_and_code_actions_for_both_senders() {
 
 #[test]
 fn priority_choice_is_explicit_and_does_not_silently_queue_busy_sends() {
-    let priority = render(|| {
-        let mut display = composer();
-        display.agent_working = true;
-        rsx! { Composer { display, on_intent: |_| {}, on_attachments: |_| {} } }
-    });
+    let busy = ComposerDisplay {
+        agent_working: true,
+        ..composer()
+    };
+    let priority = composer_view(busy.clone());
     assert!(priority.contains("type=\"checkbox\" checked"));
     assert!(priority.contains("aria-label=\"Send\""));
     assert!(!priority.contains("aria-label=\"Queue\""));
-    let normal = render(|| {
-        let mut display = composer();
-        display.agent_working = true;
-        display.priority = false;
-        rsx! { Composer { display, on_intent: |_| {}, on_attachments: |_| {} } }
+    let normal = composer_view(ComposerDisplay {
+        priority: false,
+        ..busy
     });
     assert!(normal.contains("aria-label=\"Queue\""));
     assert!(!normal.contains("type=\"checkbox\" checked"));
@@ -1074,34 +1046,24 @@ fn priority_choice_is_explicit_and_does_not_silently_queue_busy_sends() {
 
 #[test]
 fn submitting_announcement_does_not_add_a_layout_row() {
-    fn root() -> Element {
-        let mut display = composer();
-        display.phase = ComposerPhase::Submitting;
-        rsx! { Composer { display, on_intent: |_| {}, on_attachments: |_| {} } }
-    }
-    let html = render(root);
+    let html = composer_view(ComposerDisplay {
+        phase: ComposerPhase::Submitting,
+        ..composer()
+    });
     assert!(html.contains("role=\"status\" class=\"cv-sr-only\">Sending…"));
 }
 
 #[test]
 fn failed_snapshot_ask_has_truthful_terminal_state_and_continue_action() {
-    let html = render(|| {
-        rsx! {
-            ActivityView {
-                block: ActivityBlock { id:"failed-ask".into(), events:vec![ActivityEvent {
-                tool_call_id: None,
-                    id:"failed-event".into(), arrival_label:"Ask failed".into(),
-                    detail:ActivityDetail::Ask(AgentAsk {
-                    failure: None,
-                        open_id: None,
-                        continue_id:Some("canonical-callback".into()), asker:"Alex".into(), respondent:"Agent".into(),
-                        question:"Question".into(), answer:None, delivery:AskDelivery::Snapshot,
-                        presentation:AskPresentation::SeparateFailure,
-                    }),
-                }] },
-                on_intent: |_| {},
-            }
-        }
+    let mut event = ask_event("failed-event", AskPresentation::SeparateFailure);
+    event.arrival_label = "Ask failed".into();
+    if let ActivityDetail::Ask(ask) = &mut event.detail {
+        ask.continue_id = Some("canonical-callback".into());
+        ask.answer = None;
+    }
+    let html = activity_view(ActivityBlock {
+        id: "failed-ask".into(),
+        events: vec![event],
     });
     assert!(html.contains("Ask failed"));
     assert!(html.contains("Continue in new agent"));
@@ -1112,66 +1074,37 @@ fn failed_snapshot_ask_has_truthful_terminal_state_and_continue_action() {
 
 #[test]
 fn unknown_upload_length_is_indeterminate_not_an_invented_zero_percent() {
-    let html = render(|| {
-        rsx! {
-            Composer {
-                display: ComposerDisplay {
-                    attachments: vec![AttachmentDisplay { id:"unknown".into(), name:"pending.png".into(),
-                        detail:"10 bytes".into(), state:AttachmentState::Uploading { percent:None }, image_src:None }],
-                    ..composer()
-                },
-                on_intent: |_| {}, on_attachments: |_| {},
-            }
-        }
+    let uploading = AttachmentState::Uploading { percent: None };
+    let html = composer_view(ComposerDisplay {
+        attachments: vec![file("unknown", "pending.png", "10 bytes", uploading)],
+        ..composer()
     });
-    let progress = html
-        .split("<progress")
-        .nth(1)
-        .unwrap()
-        .split('>')
-        .next()
-        .unwrap();
+    let progress = between(&html, "<progress", ">");
     assert!(!progress.contains("value="), "{progress}");
     assert!(html.contains("Uploading…"));
     assert!(!html.contains("0%"));
 }
 
 #[test]
-fn controlled_queue_delete_is_per_item_and_not_clear_all_or_edit() {
-    let html = render(|| {
-        let mut display = conversation();
-        display.queue.push(QueuedMessage {
-            can_delete: true,
-            message: message("agent"),
-            state: QueueState::Queued,
-            can_send_now: false,
-        });
-        rsx! { Conversation { display, on_intent: |_| {} } }
-    });
-    assert!(html.contains(">Delete<"));
-    assert!(!html.contains(">Clear all<"));
-    assert!(!html.contains("aria-label=\"Edit\""));
-    assert!(!html.contains(">Send now<"));
-}
-
-#[test]
 fn composer_height_has_a_keyboard_handle_and_explicit_return_to_autogrow() {
-    let html = render(|| {
-        let mut display = composer();
-        display.manual_height = Some(120.0);
-        rsx! { Composer { display, on_intent: |_| {}, on_attachments: |_| {} } }
+    let html = composer_view(ComposerDisplay {
+        manual_height: Some(120.0),
+        ..composer()
     });
     assert!(html.contains("aria-label=\"Composer height\""));
     assert!(html.contains("Arrow Up/Down"));
     assert!(html.contains(">Auto size<"));
+    let auto = composer_view(composer());
+    assert!(auto.contains("aria-label=\"Composer height\""));
+    assert!(!auto.contains('⠿'));
+    assert!(auto.contains("Arrow Up/Down"));
 }
 
 #[test]
 fn working_is_a_bottom_status_before_any_token_or_tool_text() {
-    let html = render(|| {
-        let mut display = conversation();
-        display.working = true;
-        rsx! { Conversation { display, on_intent: |_| {} } }
+    let html = transcript(ConversationDisplay {
+        working: true,
+        ..conversation()
     });
     assert!(html.contains("class=\"cv-working\""));
     assert!(html.contains("Working…"));
@@ -1184,13 +1117,12 @@ fn working_is_a_bottom_status_before_any_token_or_tool_text() {
 
 #[test]
 fn compacting_replaces_working_and_reuses_the_cassini_planet() {
-    let html = render(|| {
-        let mut display = conversation();
-        display.working = true;
-        display.compacting = Some(CompactingInfo {
+    let html = transcript(ConversationDisplay {
+        working: true,
+        compacting: Some(CompactingInfo {
             token_count: Some(143_263),
-        });
-        rsx! { Conversation { display, on_intent: |_| {} } }
+        }),
+        ..conversation()
     });
     assert!(html.contains("class=\"cv-working\" role=\"status\" aria-live=\"polite\""));
     assert!(html.contains(">Compacting<"));
@@ -1205,10 +1137,9 @@ fn compacting_replaces_working_and_reuses_the_cassini_planet() {
 
 #[test]
 fn compacting_without_a_token_count_omits_the_suffix() {
-    let html = render(|| {
-        let mut display = conversation();
-        display.compacting = Some(CompactingInfo::default());
-        rsx! { Conversation { display, on_intent: |_| {} } }
+    let html = transcript(ConversationDisplay {
+        compacting: Some(CompactingInfo::default()),
+        ..conversation()
     });
     assert!(html.contains(">Compacting<"));
     assert!(!html.contains("tokens"));
@@ -1217,15 +1148,10 @@ fn compacting_without_a_token_count_omits_the_suffix() {
 
 #[test]
 fn compacting_glyph_keeps_the_working_box_and_lets_the_light_through_the_ink() {
-    let css = include_str!("../../../assets/ui-conversation.css");
-    let rule = |selector: &str| {
-        let start = css.find(&format!("{selector} {{")).unwrap();
-        css[start..start + css[start..].find('}').unwrap()].to_owned()
-    };
     // A sized glyph shifts the label when the status flips to compacting.
-    assert!(!css.contains(".cv-compacting-glyph {"));
+    assert!(!CONVERSATION_CSS.contains(".cv-compacting-glyph {"));
     // The amber fallback colour must not hide the background-clip sheen.
-    let sheen = rule("  .saturn-ui .ui-conversation .cv-working-ink.cv-compacting-ink");
+    let sheen = css_rule("  .saturn-ui .ui-conversation .cv-working-ink.cv-compacting-ink");
     assert!(sheen.contains("color:transparent"), "{sheen}");
 }
 
@@ -1247,17 +1173,11 @@ fn compacting_token_counts_read_as_compact_labels() {
 
 #[test]
 fn fork_icon_and_text_share_the_message_action_row_even_without_copy_capability() {
-    let html = render(|| {
-        let mut display = conversation();
-        display.entries = vec![
-            TranscriptEntry::Human(message("other")),
-            TranscriptEntry::Assistant {
-                id: "reply".into(),
-                text: "Markdown **still bold**".into(),
-                streaming: false,
-                attachments: vec![],
-            },
-        ];
+    let display = with_entries(vec![
+        TranscriptEntry::Human(message("other")),
+        assistant("reply", "Markdown **still bold**", false),
+    ]);
+    let html = render_with(display, |display| {
         rsx! { Conversation { display, can_fork: true, on_intent: |_| {} } }
     });
     assert_eq!(html.matches("class=\"cv-fork-button\"").count(), 2);
@@ -1271,27 +1191,12 @@ fn fork_icon_and_text_share_the_message_action_row_even_without_copy_capability(
 }
 
 #[test]
-fn composer_resize_handle_has_no_visible_extend_glyph_but_retains_keyboard_label() {
-    let html = render(
-        || rsx! { Composer { display: composer(), on_intent: |_| {}, on_attachments: |_| {} } },
-    );
-    assert!(html.contains("aria-label=\"Composer height\""));
-    assert!(!html.contains('⠿'));
-    assert!(html.contains("Arrow Up/Down"));
-}
-
-#[test]
 fn assistant_text_file_starts_collapsed_with_download_and_leaves_pdf_alone() {
-    let html = render(|| {
-        let mut display = conversation();
-        display.entries.push(TranscriptEntry::Assistant {
-            id: "files".into(),
-            streaming: false,
-            text: "[File: notes.TXT (text/plain)] [File: report.pdf (application/pdf)]".into(),
-            attachments: vec![],
-        });
-        rsx! { Conversation { display, on_intent: |_| {} } }
-    });
+    let html = transcript(with_entries(vec![assistant(
+        "files",
+        "[File: notes.TXT (text/plain)] [File: report.pdf (application/pdf)]",
+        false,
+    )]));
     assert!(html.contains("aria-label=\"Preview notes.TXT\""), "{html}");
     assert!(html.contains("aria-expanded=\"false\""));
     assert!(html.contains("download=\"notes.TXT\""));
@@ -1301,53 +1206,32 @@ fn assistant_text_file_starts_collapsed_with_download_and_leaves_pdf_alone() {
 
 #[test]
 fn attachment_substitution_preserves_markdown_structure_and_literal_contexts() {
-    let html = render(|| {
-        let mut display = conversation();
-        display.entries.push(TranscriptEntry::Assistant {
-            id: "formatting".into(), streaming: false,
-            text: "`[attachment:99]`\n\n```text\n[File: photo.png (image/png)]\n```\n\n**Before [attachment:1] after**\n\n- item [File: photo.png (image/png)] end\n\n| Column |\n| --- |\n| cell [attachment:1] end |\n\n[[attachment:1]](https://example.com)\n\n[unsafe](javascript:alert(1)) <b>[attachment:1]</b>".into(),
-            attachments: vec![AttachmentDisplay { id: "file:photo.png".into(), name: "photo.png".into(), detail: "image/png".into(), state: AttachmentState::Ready, image_src: Some("/api/v1/files/photo.png".into()) }],
-        });
-        rsx! { Conversation { display, on_intent: |_| {} } }
-    });
+    let mut photo = file(
+        "file:photo.png",
+        "photo.png",
+        "image/png",
+        AttachmentState::Ready,
+    );
+    photo.image_src = Some("/api/v1/files/photo.png".into());
+    let html = transcript(with_entries(vec![TranscriptEntry::Assistant {
+        id: "formatting".into(),
+        streaming: false,
+        text: "`[attachment:99]`\n\n```text\n[File: photo.png (image/png)]\n```\n\n**Before [attachment:1] after**\n\n- item [File: photo.png (image/png)] end\n\n| Column |\n| --- |\n| cell [attachment:1] end |\n\n[[attachment:1]](https://example.com)\n\n[unsafe](javascript:alert(1)) <b>[attachment:1]</b>".into(),
+        attachments: vec![photo],
+    }]));
     assert!(html.contains("[attachment:99]</code>"), "{html}");
     assert!(html.contains("[File: photo.png (image/png)]"));
-    let strong = html
-        .split("<strong")
-        .nth(1)
-        .unwrap()
-        .split("</strong>")
-        .next()
-        .unwrap();
+    let strong = between(&html, "<strong", "</strong>");
     assert!(
         strong.contains("Before")
             && strong.contains("cv-sent-attachment")
             && strong.contains("after"),
         "{html}"
     );
-    let item = html
-        .split("<li")
-        .nth(1)
-        .unwrap()
-        .split("</li>")
-        .next()
-        .unwrap();
+    let item = between(&html, "<li", "</li>");
     assert!(item.contains("cv-sent-attachment") && item.contains("item") && item.contains("end"));
-    let cell = html
-        .split("<td")
-        .nth(1)
-        .unwrap()
-        .split("</td>")
-        .next()
-        .unwrap();
-    assert!(cell.contains("cv-sent-attachment"));
-    let link = html
-        .split("<a ")
-        .nth(1)
-        .unwrap()
-        .split("</a>")
-        .next()
-        .unwrap();
+    assert!(between(&html, "<td", "</td>").contains("cv-sent-attachment"));
+    let link = between(&html, "<a ", "</a>");
     assert!(
         link.contains("https://example.com")
             && link.contains("attachment:1")
@@ -1388,16 +1272,15 @@ fn older_asks_auto_admission_and_retry_stay_inside_message_history() {
     failed.loading = false;
     failed.has_older = false;
     assert!(!failed.ready());
-    fn automatic() -> Element {
-        rsx! { Conversation { display:conversation(), older_asks:page(None), on_intent:move |_|{} } }
-    }
-    fn retry() -> Element {
-        rsx! { Conversation { display:conversation(), older_asks:page(Some("Read failed".into())), on_intent:move |_|{} } }
-    }
-    let html = render(automatic);
+    let older_asks = |page: OlderAsksDisplay| {
+        render_with(page, |page| {
+            rsx! { Conversation { display: conversation(), older_asks: page, on_intent: |_| {} } }
+        })
+    };
+    let html = older_asks(page(None));
     assert!(!html.contains("Load older asks"));
     assert!(!html.contains("Retry loading older asks"));
-    let html = render(retry);
+    let html = older_asks(page(Some("Read failed".into())));
     let history = html.find(r#"class="cv-transcript""#).unwrap();
     let error = html.find("Read failed").unwrap();
     let retry = html.find("Retry loading older asks").unwrap();
@@ -1430,13 +1313,8 @@ fn slash_choices_only_offer_available_skills_and_ask_without_consuming_arguments
     display.text = "/ask question".into();
     assert!(!display.can_submit_command(false));
     assert!(display.can_submit_command(true));
-    display.attachments.push(AttachmentDisplay {
-        id: "local".into(),
-        name: "draft.png".into(),
-        detail: "image/png".into(),
-        image_src: None,
-        state: AttachmentState::Ready,
-    });
+    let image = file("local", "draft.png", "image/png", AttachmentState::Ready);
+    display.attachments.push(image);
     assert!(!display.can_submit_command(true));
     display.text = "normal message".into();
     assert!(display.can_submit_command(false));
@@ -1463,6 +1341,12 @@ fn side_ask() -> AskExchangeDisplay {
     }
 }
 
+fn inline_ask(display: AskExchangeDisplay) -> String {
+    render_with(display, |display| {
+        rsx! { InlineAsk { display, conversation_id: "history", on_intent: |_| {} } }
+    })
+}
+
 #[test]
 fn inline_ask_retains_exchange_and_exposes_distinct_native_continuations() {
     let html = render(
@@ -1481,18 +1365,16 @@ fn inline_ask_retains_exchange_and_exposes_distinct_native_continuations() {
 
 #[test]
 fn followup_and_promotion_keep_all_turns_in_the_same_card() {
-    let html = render(|| {
-        let mut display = side_ask();
-        display.continuing = true;
-        display.draft = "Draft follow-up".into();
-        display.turns.push(AskTurnDisplay {
-            callback_id: "second".into(),
-            question: "Follow-up".into(),
-            answer: Some("Second answer".into()),
-            failure: None,
-        });
-        rsx! { InlineAsk { display, conversation_id: "history", on_intent: |_| {} } }
+    let mut display = side_ask();
+    display.continuing = true;
+    display.draft = "Draft follow-up".into();
+    display.turns.push(AskTurnDisplay {
+        callback_id: "second".into(),
+        question: "Follow-up".into(),
+        answer: Some("Second answer".into()),
+        failure: None,
     });
+    let html = inline_ask(display);
     for text in [
         "Full question",
         "Full answer",
@@ -1505,13 +1387,12 @@ fn followup_and_promotion_keep_all_turns_in_the_same_card() {
         assert!(html.contains(text), "{text}");
     }
     assert!(!html.contains(">Continue here<"));
-    let html = render(|| {
-        let mut display = side_ask();
-        display.promoted = Some(AskPromotion {
+    let html = inline_ask(AskExchangeDisplay {
+        promoted: Some(AskPromotion {
             id: "visible".into(),
             title: "Atlas (continued)".into(),
-        });
-        rsx! { InlineAsk { display, conversation_id: "history", on_intent: |_| {} } }
+        }),
+        ..side_ask()
     });
     assert!(html.contains("Continued as Atlas (continued) ↗"));
     assert!(!html.contains(">Continue in new agent<"));
@@ -1528,54 +1409,52 @@ fn pending_failed_and_collapsed_side_asks_preserve_safe_controls() {
     assert!(display.can_continue());
     display.busy = true;
     assert!(!display.can_continue());
-    let html = render(|| {
-        let mut display = side_ask();
-        display.collapsed = true;
-        rsx! { InlineAsk { display, conversation_id: "history", on_intent: |_| {} } }
+    let html = inline_ask(AskExchangeDisplay {
+        collapsed: true,
+        ..side_ask()
     });
     assert!(html.contains("Expand side question"));
     assert!(!html.contains("Full question"));
 }
 
 #[test]
-fn canonical_dates_share_message_actions_without_inventing_unknown_or_stream_dates() {
-    fn display() -> ConversationDisplay {
-        let mut display = conversation();
-        display.entries = vec![
-            TranscriptEntry::Human(message("viewer")),
-            TranscriptEntry::Assistant {
-                id: "saved".into(),
-                text: "Saved reply".into(),
-                attachments: vec![],
-                streaming: false,
-            },
-            TranscriptEntry::Assistant {
-                id: "unknown".into(),
-                text: "Old wire".into(),
-                attachments: vec![],
-                streaming: false,
-            },
-            TranscriptEntry::Assistant {
-                id: "stream".into(),
-                text: "Partial".into(),
-                attachments: vec![],
-                streaming: true,
-            },
-        ];
-        for id in ["human-1", "saved", "stream"] {
-            display.recorded_dates.insert(
-                id.into(),
-                RecordedMessageDate {
-                    label: "Sun, Oct 25, 11:48 PM".into(),
-                    datetime: "2026-10-25T23:48:00.000Z".into(),
-                },
-            );
-        }
-        display
-    }
-    let html = render(
-        || rsx! { Conversation { display: display(), on_intent: |_| {}, on_copy: |_| {}, can_fork: true } },
+fn inline_ask_answer_renders_safe_markdown_and_keeps_question_literal() {
+    let mut display = side_ask();
+    display.turns[0].question = "Is **this** literal?".into();
+    display.turns[0].answer = Some(
+        "Use **bold** and `code`\n\n- First\n- Second\n\n[Docs](https://example.com) [Unsafe](javascript:alert%281%29)\n\n<script>bad()</script>"
+            .into(),
     );
+    let html = inline_ask(display);
+    assert!(html.contains("Is **this** literal?"));
+    assert!(html.contains(">bold</span></strong>"));
+    assert!(!html.contains("**bold**"));
+    assert!(html.contains("<ul") && html.contains(">First</span>"));
+    assert!(html.contains("href=\"https://example.com\""));
+    assert!(!html.contains("href=\"javascript:"));
+    assert!(!html.contains("<script>"));
+}
+
+#[test]
+fn canonical_dates_share_message_actions_without_inventing_unknown_or_stream_dates() {
+    let mut display = with_entries(vec![
+        TranscriptEntry::Human(message("viewer")),
+        assistant("saved", "Saved reply", false),
+        assistant("unknown", "Old wire", false),
+        assistant("stream", "Partial", true),
+    ]);
+    for id in ["human-1", "saved", "stream"] {
+        display.recorded_dates.insert(
+            id.into(),
+            RecordedMessageDate {
+                label: "Sun, Oct 25, 11:48 PM".into(),
+                datetime: "2026-10-25T23:48:00.000Z".into(),
+            },
+        );
+    }
+    let html = render_with(display, |display| {
+        rsx! { Conversation { display, on_intent: |_| {}, on_copy: |_| {}, can_fork: true } }
+    });
     assert_eq!(html.matches("class=\"cv-message-date\"").count(), 2);
     assert_eq!(
         html.matches("datetime=\"2026-10-25T23:48:00.000Z\"")
@@ -1594,26 +1473,19 @@ fn canonical_dates_share_message_actions_without_inventing_unknown_or_stream_dat
 
 /// A transcript ending in a pending request, with the agent working or idle.
 fn transcript_with_pending_request(working: bool) -> String {
-    let mut display = conversation();
-    display.working = working;
-    display.entries = vec![
-        TranscriptEntry::Human(message("viewer")),
-        TranscriptEntry::Request(HumanRequest {
-            id: "request".into(),
-            agent_name: "Atlas".into(),
-            eligible: true,
-            content: RequestContent::Protected {
-                label: "Issue tracker".into(),
-            },
-            state: RequestState::Pending,
-        }),
-    ];
-    let mut dom = VirtualDom::new_with_props(
-        |display: ConversationDisplay| rsx! { Conversation { display, on_intent: |_| {} } },
-        display,
+    let label = "Issue tracker".into();
+    let pending = request(
+        "request",
+        RequestContent::Protected { label },
+        RequestState::Pending,
     );
-    dom.rebuild_in_place();
-    dioxus_ssr::render(&dom)
+    transcript(ConversationDisplay {
+        working,
+        ..with_entries(vec![
+            TranscriptEntry::Human(message("viewer")),
+            TranscriptEntry::Request(pending),
+        ])
+    })
 }
 
 /// The markup from the working slot to the end of the transcript.
@@ -1651,37 +1523,28 @@ fn idle_agent_keeps_an_empty_slot_above_a_pending_request() {
 
 #[test]
 fn idle_conversation_has_no_working_motion_or_status() {
-    let html = render(|| rsx! { Conversation { display: conversation(), on_intent: |_| {} } });
+    let html = transcript(conversation());
     assert!(!html.contains("cv-working"));
     assert!(!html.contains("Working…"));
 }
 
 #[test]
 fn ordinary_request_has_distinct_refuse_and_minimize_controls() {
-    fn request(state: RequestState) -> HumanRequest {
-        HumanRequest {
-            id: "same-callback".into(),
-            agent_name: "Agent".into(),
-            eligible: true,
-            content: RequestContent::Questions(vec![QuestionDisplay {
-                prompt: "Choose a path".into(),
-                options: vec![],
-                draft: "Kept answer".into(),
-                withheld: Vec::new(),
-            }]),
+    let ordinary = |state| {
+        let mut request = request(
+            "same-callback",
+            questions("Choose a path", &[], "Kept answer"),
             state,
-        }
-    }
-    let pending = render(
-        || rsx! { RequestView { request: request(RequestState::Pending), on_intent: |_| {} } },
-    );
+        );
+        request.agent_name = "Agent".into();
+        request_view(request)
+    };
+    let pending = ordinary(RequestState::Pending);
     assert!(pending.contains("aria-label=\"Refuse to answer\""));
     assert!(pending.contains("aria-label=\"Minimize request\""));
     assert!(pending.contains("Kept answer"));
     assert!(pending.contains("data-request-id=\"same-callback\""));
-    let declining = render(
-        || rsx! { RequestView { request: request(RequestState::Declining), on_intent: |_| {} } },
-    );
+    let declining = ordinary(RequestState::Declining);
     assert!(declining.contains("Declining request…"));
     assert!(!declining.contains("Submitting answer…"));
     assert!(!declining.contains("Answered by"));
@@ -1691,44 +1554,33 @@ fn ordinary_request_has_distinct_refuse_and_minimize_controls() {
 #[test]
 fn one_composer_tab_counts_only_minimized_ordinary_questions() {
     let html = render(|| {
-        let question = QuestionDisplay {
-            prompt: "Minimized prompt".into(),
-            options: vec![],
-            draft: "Deferred draft".into(),
-            withheld: vec![],
-        };
-        let request = HumanRequest {
-            id: "batch".into(),
-            agent_name: "Atlas".into(),
-            eligible: true,
-            content: RequestContent::Questions(vec![question.clone(), question.clone()]),
-            state: RequestState::Minimized,
-        };
-        let mut display = conversation();
-        display.entries.extend([
-            TranscriptEntry::Request(request.clone()),
+        let minimized = question("Minimized prompt", &[], "Deferred draft");
+        let batch = request(
+            "batch",
+            RequestContent::Questions(vec![minimized.clone(), minimized.clone()]),
+            RequestState::Minimized,
+        );
+        let label = "Protected prompt".into();
+        let display = with_entries(vec![
+            TranscriptEntry::Request(batch.clone()),
             TranscriptEntry::Request(HumanRequest {
                 id: "single".into(),
-                content: RequestContent::Questions(vec![question.clone()]),
-                ..request.clone()
+                content: RequestContent::Questions(vec![minimized.clone()]),
+                ..batch.clone()
             }),
-            TranscriptEntry::Request(HumanRequest {
-                id: "protected".into(),
-                content: RequestContent::Protected {
-                    label: "Protected prompt".into(),
-                },
-                state: RequestState::Pending,
-                ..request.clone()
-            }),
-            TranscriptEntry::Request(HumanRequest {
-                id: "open".into(),
-                content: RequestContent::Questions(vec![QuestionDisplay {
+            TranscriptEntry::Request(request(
+                "protected",
+                RequestContent::Protected { label },
+                RequestState::Pending,
+            )),
+            TranscriptEntry::Request(request(
+                "open",
+                RequestContent::Questions(vec![QuestionDisplay {
                     prompt: "Open prompt".into(),
-                    ..question
+                    ..minimized
                 }]),
-                state: RequestState::Pending,
-                ..request
-            }),
+                RequestState::Pending,
+            )),
         ]);
         let tab = rsx! { MinimizedRequestTab {
             conversation_id: display.id.clone(), requests: display.minimized_requests(), on_intent: |_| {},
@@ -1749,82 +1601,51 @@ fn one_composer_tab_counts_only_minimized_ordinary_questions() {
 }
 
 #[test]
-fn inline_ask_answer_renders_safe_markdown_and_keeps_question_literal() {
-    let html = render(|| {
-        let mut display = side_ask();
-        display.turns[0].question = "Is **this** literal?".into();
-        display.turns[0].answer = Some(
-            "Use **bold** and `code`\n\n- First\n- Second\n\n[Docs](https://example.com) [Unsafe](javascript:alert%281%29)\n\n<script>bad()</script>"
-                .into(),
-        );
-        rsx! { InlineAsk { display, conversation_id: "history", on_intent: |_| {} } }
-    });
-    assert!(html.contains("Is **this** literal?"));
-    assert!(html.contains(">bold</span></strong>"));
-    assert!(!html.contains("**bold**"));
-    assert!(html.contains("<ul") && html.contains(">First</span>"));
-    assert!(html.contains("href=\"https://example.com\""));
-    assert!(!html.contains("href=\"javascript:"));
-    assert!(!html.contains("<script>"));
-}
-
-#[test]
-fn agent_error_notice_shows_cause_and_retry() {
-    fn root() -> Element {
-        rsx! {
-            AgentErrorNotice {
-                error: AgentErrorDisplay { message: Some("provider 529: overloaded".into()), drops_history: false, can_retry: true },
-                on_retry: |_| {},
-            }
+fn agent_error_notice_renders_cause_and_matching_retry() {
+    let cases = [
+        (
+            Some("provider 529: overloaded"),
+            false,
+            true,
+            "provider 529: overloaded",
+            Some(">Retry</button>"),
+        ),
+        (None, false, false, "Cause not captured.", None),
+        (
+            Some("halt"),
+            true,
+            true,
+            "halt",
+            Some(">Retry (drops old history)</button>"),
+        ),
+    ];
+    for (message, drops_history, can_retry, cause, retry) in cases {
+        let error = AgentErrorDisplay {
+            message: message.map(str::to_owned),
+            drops_history,
+            can_retry,
+        };
+        let html = render_with(error, |error| {
+            rsx! { AgentErrorNotice { error, on_retry: |_| {} } }
+        });
+        assert!(html.contains("role=\"alert\"") && html.contains(AGENT_ERROR_TITLE));
+        assert!(html.contains(cause), "{html}");
+        match retry {
+            Some(button) => assert!(html.contains(button), "{html}"),
+            None => assert!(!html.contains("<button"), "{html}"),
         }
     }
-    let html = render(root);
-    assert!(html.contains("role=\"alert\""));
-    assert!(html.contains(AGENT_ERROR_TITLE));
-    assert!(html.contains("provider 529: overloaded"));
-    assert!(html.contains(">Retry</button>"));
-}
-
-#[test]
-fn agent_error_notice_falls_back_and_flags_lossy_retry() {
-    fn uncaptured() -> Element {
-        rsx! {
-            AgentErrorNotice {
-                error: AgentErrorDisplay { message: None, drops_history: false, can_retry: false },
-                on_retry: |_| {},
-            }
-        }
-    }
-    fn lossy() -> Element {
-        rsx! {
-            AgentErrorNotice {
-                error: AgentErrorDisplay { message: Some("halt".into()), drops_history: true, can_retry: true },
-                on_retry: |_| {},
-            }
-        }
-    }
-    let html = render(uncaptured);
-    assert!(html.contains("Cause not captured."));
-    assert!(!html.contains("<button"));
-    assert!(render(lossy).contains(">Retry (drops old history)</button>"));
 }
 
 #[test]
 fn priority_delivery_keeps_send_label_and_lock_without_busy_chrome() {
-    let html = render(|| {
-        let mut display = composer();
-        display.agent_working = true;
-        display.priority = true;
-        display.phase = ComposerPhase::Delivering;
-        rsx! { Composer { display, on_intent: |_| {}, on_attachments: |_| {} } }
+    let html = composer_view(ComposerDisplay {
+        agent_working: true,
+        priority: true,
+        phase: ComposerPhase::Delivering,
+        ..composer()
     });
-    let button = html
-        .split("class=\"cv-send\"")
-        .nth(1)
-        .unwrap()
-        .split('>')
-        .next()
-        .unwrap();
+    let button = between(&html, "class=\"cv-send\"", ">");
     assert!(button.contains("aria-label=\"Send\"") && button.contains("title=\"Send\""));
     assert!(button.contains("disabled=true") && button.contains("aria-busy=\"false\""));
     assert!(!html.contains("Sending…"));
@@ -1832,18 +1653,11 @@ fn priority_delivery_keeps_send_label_and_lock_without_busy_chrome() {
 
 #[test]
 fn ordinary_delivering_answer_keeps_submit_disabled_without_spinner() {
-    let html = render(|| {
-        rsx! {
-            RequestView {
-                request: HumanRequest {
-                    id:"ordinary".into(), agent_name:"Atlas".into(), eligible:true,
-                    content:RequestContent::Questions(vec![QuestionDisplay {
-                        prompt:"Question".into(), options:vec![], draft:"Answer".into(), withheld:vec![],
-                    }]), state:RequestState::Delivering,
-                }, on_intent: |_| {},
-            }
-        }
-    });
+    let html = request_view(request(
+        "ordinary",
+        questions("Question", &[], "Answer"),
+        RequestState::Delivering,
+    ));
     assert!(
         html.contains("<fieldset class=\"cv-question\" disabled"),
         "{html}"
@@ -1855,34 +1669,15 @@ fn ordinary_delivering_answer_keeps_submit_disabled_without_spinner() {
 
 #[test]
 fn streaming_status_and_settled_actions_share_the_out_of_flow_footer_slot() {
-    fn assistant(streaming: bool) -> String {
-        let html = if streaming {
-            render(|| {
-                let mut display = conversation();
-                display.entries = vec![TranscriptEntry::Assistant {
-                    id: "reply".into(),
-                    text: "Reading the file".into(),
-                    attachments: vec![],
-                    streaming: true,
-                }];
-                rsx! { Conversation { display, on_intent: |_| {}, on_copy: |_| {} } }
-            })
-        } else {
-            render(|| {
-                let mut display = conversation();
-                display.entries = vec![TranscriptEntry::Assistant {
-                    id: "reply".into(),
-                    text: "Reading the file".into(),
-                    attachments: vec![],
-                    streaming: false,
-                }];
-                rsx! { Conversation { display, on_intent: |_| {}, on_copy: |_| {} } }
-            })
-        };
+    let assistant = |streaming| {
+        let display = with_entries(vec![assistant("reply", "Reading the file", streaming)]);
+        let html = render_with(display, |display| {
+            rsx! { Conversation { display, on_intent: |_| {}, on_copy: |_| {} } }
+        });
         let start = html.find("<article").unwrap();
         let end = html[start..].find("</article>").unwrap() + start;
         html[start..end].to_owned()
-    }
+    };
     let footer = |article: &str| {
         let body = article.find("cv-markdown").unwrap();
         let slot = article.find("<div class=\"cv-message-actions").unwrap();
@@ -1905,40 +1700,31 @@ fn streaming_status_and_settled_actions_share_the_out_of_flow_footer_slot() {
     assert!(!footer(&streaming).contains("cv-streaming"), "{streaming}");
     assert!(settled.contains("cv-message-date") || settled.contains("Copy message"));
     assert_eq!(footer(&streaming), footer(&settled));
-    let css = include_str!("../../../assets/ui-conversation.css");
-    let rule = |selector: &str| {
-        let start = css.find(&format!("{selector} {{")).unwrap();
-        css[start..start + css[start..].find('}').unwrap()].to_owned()
-    };
-    assert!(rule(".saturn-ui .ui-conversation .cv-message-actions").contains("position: absolute"));
     assert!(
-        !rule(".saturn-ui .ui-conversation .cv-assistant > .cv-message-status")
+        css_rule(".saturn-ui .ui-conversation .cv-message-actions").contains("position: absolute")
+    );
+    assert!(
+        !css_rule(".saturn-ui .ui-conversation .cv-assistant > .cv-message-status")
             .contains("position")
     );
 }
 
-fn queued(id: &str) -> QueuedMessage {
-    QueuedMessage {
-        can_delete: false,
-        message: HumanMessage {
-            id: id.into(),
-            ..message("viewer")
-        },
-        state: QueueState::Queued,
-        can_send_now: false,
-    }
+const CONVERSATION_CSS: &str = include_str!("../../../assets/ui-conversation.css");
+
+/// The declarations of the first `{selector} {` rule.
+fn css_rule(selector: &str) -> &'static str {
+    let css = CONVERSATION_CSS;
+    let start = css.find(&format!("{selector} {{")).unwrap();
+    &css[start..start + css[start..].find('}').unwrap()]
 }
 
 #[test]
 fn queued_messages_render_as_ghost_bubbles_after_history_without_separator() {
-    let html = render(|| {
-        let mut display = conversation();
-        display
-            .entries
-            .push(TranscriptEntry::Human(message("viewer")));
-        display.queue.push(queued("queued-a"));
-        rsx! { Conversation { display, on_intent: |_| {} } }
-    });
+    let mut display = with_entries(vec![TranscriptEntry::Human(message("viewer"))]);
+    display
+        .queue
+        .push(queued("queued-a", "viewer", QueueState::Queued));
+    let html = transcript(display);
     let history = html.find("data-entry-id=\"human-1\"").unwrap();
     let item = html.find("data-queue-id=\"queued-a\"").unwrap();
     let status = html.find("cv-queue-status").unwrap();
@@ -1950,21 +1736,13 @@ fn queued_messages_render_as_ghost_bubbles_after_history_without_separator() {
 
 #[test]
 fn queued_message_moves_to_history_once_when_processed() {
-    let queued_html = render(|| {
-        let mut display = conversation();
-        display.queue.push(queued("m1"));
-        rsx! { Conversation { display, on_intent: |_| {} } }
-    });
+    let queued_html = transcript(with_queue(vec![queued("m1", "viewer", QueueState::Queued)]));
     assert_eq!(queued_html.matches("data-message-id=\"m1\"").count(), 1);
     assert!(queued_html.contains("data-queue-id=\"m1\""));
-    let processed = render(|| {
-        let mut display = conversation();
-        display.entries.push(TranscriptEntry::Human(HumanMessage {
-            id: "m1".into(),
-            ..message("viewer")
-        }));
-        rsx! { Conversation { display, on_intent: |_| {} } }
-    });
+    let processed = transcript(with_entries(vec![TranscriptEntry::Human(HumanMessage {
+        id: "m1".into(),
+        ..message("viewer")
+    })]));
     assert_eq!(processed.matches("data-message-id=\"m1\"").count(), 1);
     assert!(processed.contains("data-entry-id=\"m1\""));
     assert!(!processed.contains("data-queue-id"));
@@ -1972,55 +1750,50 @@ fn queued_message_moves_to_history_once_when_processed() {
 }
 
 #[test]
-fn clear_all_needs_two_queued_messages() {
-    let one = render(|| {
-        let mut display = conversation();
-        display.queue.push(queued("a"));
-        rsx! { Conversation { display, can_clear_queue: true, on_intent: |_| {} } }
-    });
-    assert!(!one.contains(">Clear all<"));
-    let two = render(|| {
-        let mut display = conversation();
-        display.queue.push(queued("a"));
-        display.queue.push(queued("b"));
-        rsx! { Conversation { display, can_clear_queue: true, on_intent: |_| {} } }
-    });
-    assert!(two.contains(">Clear all<"));
-}
-
-#[test]
-fn queue_css_has_no_separator_and_dims_only_the_bubble() {
-    let css = include_str!("../../../assets/ui-conversation.css");
-    let shell = include_str!("../../../assets/ui-shell.css");
-    for line in css.lines().chain(shell.lines()) {
-        if line.contains(".cv-queue") {
-            assert!(!line.contains("border-top"), "{line}");
+fn each_queued_row_has_its_own_remove_and_two_share_one_clear_all() {
+    for (ids, clear_all) in [(&["a"][..], 0), (&["first", "second"][..], 1)] {
+        let rows = ids
+            .iter()
+            .map(|id| queued(id, "viewer", QueueState::Queued))
+            .collect();
+        let html = render_with(with_queue(rows), |display| {
+            rsx! { Conversation { display, can_clear_queue: true, on_intent: |_| {} } }
+        });
+        assert_eq!(html.matches(">Clear all<").count(), clear_all, "{ids:?}");
+        for row in html.split("data-queue-id=").skip(1) {
+            assert_eq!(row.matches(">Remove<").count(), 1, "{row}");
         }
     }
-    let item = css
-        .lines()
-        .find(|l| l.contains(".cv-queue-item {"))
-        .unwrap();
-    assert!(!item.contains("opacity"));
-    let bubble = css
-        .lines()
-        .find(|l| l.contains(".cv-queue-item .cv-human-bubble .cv-prose"))
-        .unwrap();
-    assert!(bubble.contains("opacity"));
 }
 
 #[test]
-fn queued_messages_render_in_send_order() {
-    let html = render(|| {
-        let mut display = conversation();
-        display.queue.push(queued("first"));
-        display.queue.push(queued("second"));
-        rsx! { Conversation { display, on_intent: |_| {} } }
-    });
+fn queued_rows_keep_send_order() {
+    let html = transcript(with_queue(vec![
+        queued("first", "viewer", QueueState::Queued),
+        queued("second", "viewer", QueueState::Queued),
+    ]));
     assert!(
         html.find("data-queue-id=\"first\"").unwrap()
             < html.find("data-queue-id=\"second\"").unwrap()
     );
+}
+
+#[test]
+fn queue_css_has_no_separator_and_dims_only_the_bubble() {
+    let shell = include_str!("../../../assets/ui-shell.css");
+    for line in CONVERSATION_CSS.lines().chain(shell.lines()) {
+        if line.contains(".cv-queue") {
+            assert!(!line.contains("border-top"), "{line}");
+        }
+    }
+    let line = |needle: &str| {
+        CONVERSATION_CSS
+            .lines()
+            .find(|line| line.contains(needle))
+            .unwrap()
+    };
+    assert!(!line(".cv-queue-item {").contains("opacity"));
+    assert!(line(".cv-queue-item .cv-human-bubble .cv-prose").contains("opacity"));
 }
 
 #[test]
@@ -2033,12 +1806,7 @@ fn typewriter_updates_only_the_live_assistant_in_a_stable_transcript() {
         LIVE.with(|slot| slot.set(Some(stream)));
         let mut display = conversation();
         for (text, streaming) in [("Saved reply", false), ("First token", true)] {
-            display.entries.push(TranscriptEntry::Assistant {
-                id: text.to_owned(),
-                text: text.to_owned(),
-                streaming,
-                attachments: vec![],
-            });
+            display.entries.push(assistant(text, text, streaming));
         }
         rsx! { Conversation { display, visible_stream: Some(stream), on_intent: |_| {} } }
     });
@@ -2080,28 +1848,17 @@ fn typewriter_updates_only_the_live_assistant_in_a_stable_transcript() {
 
 #[test]
 fn concurrent_batches_render_only_one_editable_question_with_its_draft() {
-    let html = render(|| {
-        let mut display = conversation();
-        for id in ["first", "second"] {
-            display.entries.push(TranscriptEntry::Request(HumanRequest {
-                id: id.into(),
-                agent_name: "Atlas".into(),
-                eligible: true,
-                content: RequestContent::Questions(
-                    (1..=2)
-                        .map(|number| QuestionDisplay {
-                            prompt: format!("{id} question {number}"),
-                            options: vec![],
-                            draft: format!("{id} draft {number}"),
-                            withheld: vec![],
-                        })
-                        .collect(),
-                ),
-                state: RequestState::Pending,
-            }));
-        }
-        rsx! { Conversation { display, on_intent: |_| {} } }
-    });
+    let batch = |id: &str| {
+        let questions = (1..=2)
+            .map(|number| {
+                let prompt = format!("{id} question {number}");
+                question(&prompt, &[], &format!("{id} draft {number}"))
+            })
+            .collect();
+        let pending = RequestState::Pending;
+        TranscriptEntry::Request(request(id, RequestContent::Questions(questions), pending))
+    };
+    let html = transcript(with_entries(vec![batch("first"), batch("second")]));
     assert_eq!(html.matches("cv-answer-input").count(), 1);
     assert!(html.contains("Batch 1 of 2"));
     assert!(html.contains("Question 2 of 2: first question 2"));

@@ -1,6 +1,5 @@
 use super::state::*;
 use crate::models::{GithubAuthMode, GithubAuthState};
-use crate::net::api::{GithubCapabilities, GithubPoolMode};
 use saturn_app_client::surfaces::settings::connections::*;
 
 pub fn project(state: &State) -> ConnectionsData {
@@ -160,13 +159,9 @@ pub fn project(state: &State) -> ConnectionsData {
     view.pool_loaded = state.pool.canonical.is_some();
     view.pool_error = state.pool.error.clone();
     view.pool_status.pending |= state.pool.loading;
-    view.can = github_can(github.can);
+    view.can = github.can;
     if let Some(pool) = &state.pool.canonical {
-        view.pool_mode = match state.pool.mode.unwrap_or(pool.mode) {
-            GithubPoolMode::All => PoolMode::All,
-            GithubPoolMode::Selected => PoolMode::Selected,
-            GithubPoolMode::None => PoolMode::None,
-        };
+        view.pool_mode = state.pool.mode.unwrap_or(pool.mode);
         view.can.pool_edit = pool.can.pool_edit;
         view.repositories = pool
             .repositories
@@ -205,18 +200,4 @@ pub fn project(state: &State) -> ConnectionsData {
         })
         .collect();
     data
-}
-
-fn github_can(can: GithubCapabilities) -> GithubCan {
-    GithubCan {
-        install: can.install,
-        pool_edit: can.pool_edit,
-        select_installation: can.select_installation,
-        disconnect: can.disconnect,
-        forget_app: can.forget_app,
-        pat_save: can.pat_save,
-        pat_remove: can.pat_remove,
-        pat_mode: can.pat_mode,
-        install_default: can.install_default,
-    }
 }

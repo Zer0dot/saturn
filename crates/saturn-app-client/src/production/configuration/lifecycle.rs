@@ -61,15 +61,6 @@ impl Lifecycle {
             && self.writes.get(&ticket.target) == Some(&ticket.generation)
     }
 
-    pub fn can_dispatch_write(
-        &self,
-        ticket: &Ticket,
-        session_live: bool,
-        capability: bool,
-    ) -> bool {
-        session_live && capability && self.current_write(ticket)
-    }
-
     pub fn finish_write(&mut self, ticket: &Ticket, success: bool) -> bool {
         if !self.current_write(ticket) {
             return false;
@@ -197,18 +188,16 @@ mod tests {
     }
 
     #[test]
-    fn queued_write_dispatches_only_while_live_capable_and_current() {
+    fn queued_write_dispatches_only_while_current() {
         let mut life = Lifecycle::default();
         let queued = life.begin_write(agent("a")).unwrap();
-        assert!(life.can_dispatch_write(&queued, true, true));
-        assert!(!life.can_dispatch_write(&queued, false, true));
-        assert!(!life.can_dispatch_write(&queued, true, false));
+        assert!(life.current_write(&queued));
         assert!(life.finish_write(&queued, false));
         assert!(!life.any_pending());
         let queued = life.begin_write(Target::Settings).unwrap();
-        assert!(life.can_dispatch_write(&queued, true, true));
+        assert!(life.current_write(&queued));
         life.change_session();
-        assert!(!life.can_dispatch_write(&queued, true, true));
+        assert!(!life.current_write(&queued));
     }
 
     #[test]

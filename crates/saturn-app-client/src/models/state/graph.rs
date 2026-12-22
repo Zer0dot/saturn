@@ -52,23 +52,21 @@ impl GraphState {
     }
 
     /// Remove a node and every edge touching it (edges would otherwise leak
-    /// and resurrect on restore). Returns its workstream for count cleanup.
-    pub fn remove_node(&mut self, id: &str) -> Option<String> {
-        let ws = self.nodes.remove(id).and_then(|n| n.workstream);
+    /// and resurrect on restore).
+    pub fn remove_node(&mut self, id: &str) {
+        self.nodes.remove(id);
         self.edges.retain(|(from, to), _| from != id && to != id);
-        ws
     }
 
-    /// Grey out a terminated node and arm its linger sweep at `deadline`
-    /// (epoch ms). Returns its workstream for count cleanup; no-op on a
-    /// missing node.
-    pub fn mark_terminated(&mut self, id: &str, deadline: f64) -> Option<String> {
-        self.nodes.get_mut(id).and_then(|node| {
+    /// Grey out a terminated node, leave its workstream and arm its linger
+    /// sweep at `deadline` (epoch ms); no-op on a missing node.
+    pub fn mark_terminated(&mut self, id: &str, deadline: f64) {
+        if let Some(node) = self.nodes.get_mut(id) {
             node.status = AgentStatus::Terminated;
             node.removal_deadline = Some(deadline);
             node.clear_compaction();
-            node.workstream.take()
-        })
+            node.workstream = None;
+        }
     }
 
     /// Display avatar for a node: its own picture, else the nearest ancestor's
@@ -299,7 +297,7 @@ mod tests {
     }
 
     #[test]
-    fn remove_node_prunes_its_edges_and_returns_workstream() {
+    fn remove_node_prunes_its_edges() {
         let mut g = graph([
             AgentNode {
                 workstream: Some("ws".into()),
@@ -310,9 +308,9 @@ mod tests {
         g.ensure_edge("a".into(), "b".into());
         g.ensure_edge("b".into(), "a".into());
         g.ensure_edge("b".into(), "b".into());
-        assert_eq!(g.remove_node("ghost"), None);
+        g.remove_node("ghost");
         assert_eq!(g.edges.len(), 3);
-        assert_eq!(g.remove_node("a"), Some("ws".into()));
+        g.remove_node("a");
         // Both directions pruned — leaked entries resurrect on restore.
         assert!(!g.nodes.contains_key("a"));
         assert_eq!(
@@ -322,22 +320,23 @@ mod tests {
     }
 
     #[test]
-    fn mark_terminated_arms_the_sweep_and_takes_the_workstream() {
+    fn mark_terminated_arms_the_sweep_and_clears_the_workstream() {
         let mut g = graph([AgentNode {
             workstream: Some("ws".into()),
             compacting: true,
             compaction_tokens: Some(7),
             ..node("a", Idle)
         }]);
-        assert_eq!(g.mark_terminated("a", 100.0), Some("ws".into()));
+        g.mark_terminated("a", 100.0);
         // A re-termination must push the sweep out, not keep the stale time.
-        assert_eq!(g.mark_terminated("a", 500.0), None);
+        g.mark_terminated("a", 500.0);
         let want = AgentNode {
             removal_deadline: Some(500.0),
             ..node("a", Terminated)
         };
         assert_eq!(g.nodes["a"], want);
-        assert_eq!(g.mark_terminated("ghost", 1.0), None);
+        g.mark_terminated("ghost", 1.0);
+        assert_eq!(g.nodes.len(), 1);
     }
 
     #[test]

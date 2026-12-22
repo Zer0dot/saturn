@@ -20,7 +20,7 @@ pub(super) fn InventoryActions(
     on_editor_request: EventHandler<EditorRequest>,
 ) -> Element {
     rsx! {
-        InventoryView { data, show_associations: true, on_intent, on_editor_request, editor_in_header: true, hide_kind_badge: true, compact_toolbar: true,
+        InventoryView { data, on_intent, on_editor_request,
             header_actions: move |id: String| rsx! {
                 ActionButton { label: "Fork", tone: ButtonTone::Primary,
                     onclick: move |_| { if context.in_session(session) { context.open_skill_fork(id.clone()); } } }
@@ -83,19 +83,11 @@ pub(super) fn ForkDialog(context: Context, session: u64) -> Element {
 
 /// Focus the name and select it, after the dialog has taken focus.
 fn select_name() {
-    use wasm_bindgen::JsCast;
-    let select = wasm_bindgen::closure::Closure::once(|| {
-        let input = web_sys::window()
-            .and_then(|window| window.document())
-            .and_then(|document| document.get_element_by_id(FORK_NAME_INPUT))
-            .and_then(|element| element.dyn_into::<web_sys::HtmlInputElement>().ok());
-        if let Some(input) = input {
+    use saturn_app_client::dom::{element, on_next_frame};
+    on_next_frame(|| {
+        if let Some(input) = element::<web_sys::HtmlInputElement>(FORK_NAME_INPUT) {
             let _ = input.focus();
             input.select();
         }
     });
-    if let Some(window) = web_sys::window() {
-        let _ = window.request_animation_frame(select.as_ref().unchecked_ref());
-    }
-    select.forget();
 }

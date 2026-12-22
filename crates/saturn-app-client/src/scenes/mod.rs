@@ -3,7 +3,6 @@ mod bridge;
 mod engine;
 mod geometry;
 mod layout;
-mod listener;
 mod model;
 mod player;
 mod preview;
@@ -12,17 +11,18 @@ mod resources;
 mod wheel;
 pub use wheel::column_wheel;
 mod window;
+use crate::dom::document;
 use dioxus::prelude::*;
 use gloo_timers::future::TimeoutFuture;
 use layout::Action;
 use layout::*;
-pub use model::Place;
 use model::*;
+pub use model::{is_uuid, Place};
 use player::{DockButton, Player};
 use rails::Widget;
 pub use rails::WorkspaceRails;
 use std::collections::HashMap;
-pub use window::{detached, SceneWindow};
+pub use window::{detached, uuid_v4, SceneWindow};
 use window::{Consent, Popup};
 const STYLE: Asset = asset!("/assets/scenes.css");
 const PLAYER_STYLE: Asset = asset!("/assets/scene-player.css");
@@ -71,14 +71,11 @@ impl Deck {
         if self.overlay.peek().is_none() {
             return false;
         }
-        if web_sys::window()
-            .and_then(|w| w.document())
-            .is_some_and(|d| {
-                ["dialog[open]", ":popover-open"]
-                    .iter()
-                    .any(|s| d.query_selector(s).ok().flatten().is_some())
-            })
-        {
+        if document().is_some_and(|d| {
+            ["dialog[open]", ":popover-open"]
+                .iter()
+                .any(|s| d.query_selector(s).ok().flatten().is_some())
+        }) {
             return false;
         }
         self.overlay.set(None);
@@ -158,7 +155,7 @@ impl Deck {
 pub fn use_deck(viewer: Option<String>, selected: Option<String>) -> Deck {
     let next = viewer
         .clone()
-        .zip(selected.filter(|s| uuid(s)))
+        .zip(selected.filter(|s| is_uuid(s)))
         .map(|(user, agent)| Room { user, agent });
     let room = use_signal(|| None::<Room>);
     let preferences = use_signal(Preferences::default);
@@ -270,9 +267,7 @@ pub fn Studio(mut deck: Deck) -> Element {
                         .write()
                         .remember(&current, items, js_sys::Date::now());
                 }
-                let hidden = web_sys::window()
-                    .and_then(|w| w.document())
-                    .is_some_and(|d| d.hidden());
+                let hidden = document().is_some_and(|d| d.hidden());
                 TimeoutFuture::new(if hidden { 10000 } else { POLL_MS }).await;
             }
         }

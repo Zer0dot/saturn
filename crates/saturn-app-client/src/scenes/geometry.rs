@@ -1,3 +1,4 @@
+use crate::dom;
 use dioxus::prelude::*;
 
 pub(super) const RAIL_TOP: i32 = 65;
@@ -12,7 +13,6 @@ pub(super) struct Geometry {
     bottom: Option<i32>,
 }
 
-#[cfg(any(target_arch = "wasm32", test))]
 impl Geometry {
     fn production(viewport: f64, left: f64, right: f64) -> Self {
         // Expanded navigation and Loadout paint above the rails.
@@ -51,74 +51,38 @@ impl Geometry {
 
 pub(super) fn use_geometry() -> Geometry {
     let geometry = use_signal(Geometry::default);
-    #[cfg(target_arch = "wasm32")]
-    {
-        let observer = use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(None)));
-        use_effect(move || *observer.borrow_mut() = Observer::new(geometry));
-    }
+    dom::use_resize_watch((), move |()| watch(geometry));
     geometry()
 }
 
-#[cfg(target_arch = "wasm32")]
-struct Observer {
-    resize: web_sys::ResizeObserver,
-    _callback: wasm_bindgen::closure::Closure<dyn FnMut()>,
-}
-
-#[cfg(target_arch = "wasm32")]
-impl Observer {
-    fn new(mut geometry: Signal<Geometry>) -> Option<Self> {
-        use wasm_bindgen::JsCast;
-        let document = web_sys::window()?.document()?;
-        let (root, column, legacy) =
-            if let Some(shell) = document.get_element_by_id("production-shell") {
-                let composer = shell.query_selector(".ui-shell-composer").ok()??;
-                (shell, composer, false)
-            } else {
-                let canvas = document.get_element_by_id("legacy-workspace-insets")?;
-                let drawer = document.query_selector(".agent-drawer").ok()??;
-                (canvas, drawer, true)
-            };
-        let viewport = document.document_element()?;
-        let callback = {
-            let viewport = viewport.clone();
-            let root = root.clone();
-            let column = column.clone();
-            wasm_bindgen::closure::Closure::new(move || {
-                let bounds = root.get_bounding_client_rect();
-                let chat = column.get_bounding_client_rect();
-                let next = if legacy {
-                    Geometry::legacy(
-                        bounds.left(),
-                        bounds.width(),
-                        chat.width(),
-                        bounds.top(),
-                        f64::from(viewport.client_height()) - bounds.bottom(),
-                    )
-                } else {
-                    Geometry::production(bounds.width(), chat.left(), chat.right())
-                };
-                if geometry.try_peek().is_ok_and(|current| *current != next) {
-                    geometry.set(next);
-                }
-            })
+fn watch(geometry: Signal<Geometry>) -> Option<dom::ResizeWatch> {
+    let document = dom::document()?;
+    let (root, column, legacy) = if let Some(shell) = dom::by_id("production-shell") {
+        let composer = shell.query_selector(".ui-shell-composer").ok()??;
+        (shell, composer, false)
+    } else {
+        let canvas = dom::by_id("legacy-workspace-insets")?;
+        let drawer = document.query_selector(".agent-drawer").ok()??;
+        (canvas, drawer, true)
+    };
+    let viewport = document.document_element()?;
+    let targets = [viewport.clone(), root.clone(), column.clone()];
+    dom::ResizeWatch::new(&targets.each_ref(), move |_| {
+        let bounds = root.get_bounding_client_rect();
+        let chat = column.get_bounding_client_rect();
+        let next = if legacy {
+            Geometry::legacy(
+                bounds.left(),
+                bounds.width(),
+                chat.width(),
+                bounds.top(),
+                f64::from(viewport.client_height()) - bounds.bottom(),
+            )
+        } else {
+            Geometry::production(bounds.width(), chat.left(), chat.right())
         };
-        let resize = web_sys::ResizeObserver::new(callback.as_ref().unchecked_ref()).ok()?;
-        resize.observe(&viewport);
-        resize.observe(&root);
-        resize.observe(&column);
-        Some(Self {
-            resize,
-            _callback: callback,
-        })
-    }
-}
-
-#[cfg(target_arch = "wasm32")]
-impl Drop for Observer {
-    fn drop(&mut self) {
-        self.resize.disconnect();
-    }
+        dom::set_if_changed(geometry, next);
+    })
 }
 
 #[cfg(test)]

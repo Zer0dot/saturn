@@ -10,10 +10,8 @@ use saturn_app_client::surfaces::settings::providers::ladder::{
 use saturn_app_client::surfaces::settings::providers::{CustomProviderDraft, FormStatus};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const TIER_ORDER: [TierName; 3] = [TierName::Cheap, TierName::Normal, TierName::Powerful];
-
 pub fn tier(name: &str) -> Option<TierName> {
-    TIER_ORDER.into_iter().find(|tier| tier.as_str() == name)
+    TierName::ALL.into_iter().find(|tier| tier.as_str() == name)
 }
 
 /// Draft of the whole tier ladder; `State::ladder` is `Some` only while it
@@ -107,11 +105,7 @@ impl Snapshot {
     /// Stored ladder. Older servers without per-tier efforts fall back to the
     /// shared effort when the tier model supports it, else its middle level.
     pub fn ladder(&self) -> LadderDraft {
-        let models = [
-            self.tiers.cheap.clone(),
-            self.tiers.normal.clone(),
-            self.tiers.powerful.clone(),
-        ];
+        let models = TierName::ALL.map(|tier| self.tiers.model(tier).to_owned());
         let efforts = match &self.tiers.efforts {
             Some(e) => [e.cheap.clone(), e.normal.clone(), e.powerful.clone()],
             None => models.clone().map(|model| {
@@ -312,7 +306,7 @@ impl State {
         self.guards.edit(&format!("models:{row}"), dirty)
     }
     pub fn set_tier_model(&mut self, tier: TierName, model: &str) -> bool {
-        let index = TIER_ORDER.iter().position(|t| *t == tier).unwrap_or(0);
+        let index = TierName::ALL.iter().position(|t| *t == tier).unwrap_or(0);
         self.edit_ladder(|draft, snapshot| {
             let old = snapshot.levels(&draft.models[index]);
             let new = snapshot.levels(model);
@@ -366,27 +360,10 @@ impl State {
         true
     }
     pub fn status(&self, id: &str) -> FormStatus {
-        let target = self.guards.targets.get(id).cloned().unwrap_or_default();
-        FormStatus {
-            pending: self.guards.busy() || self.loading,
-            dirty: target.dirty,
-            error: target.error,
-            note: target.note,
-        }
+        self.guards.status(id, self.loading)
     }
     pub fn targets(&self) -> Vec<SectionTarget> {
-        self.guards
-            .targets
-            .iter()
-            .map(|(id, target)| SectionTarget {
-                id: id.clone(),
-                label: label(id),
-                dirty: target.dirty,
-                pending: target.pending,
-                needs_guard: target.unknown,
-                error: target.error.clone(),
-            })
-            .collect()
+        self.guards.section_targets(label)
     }
     /// Drops the staged input a settled or discarded target owned.
     pub(super) fn clear_draft(&mut self, id: &str) {
@@ -424,10 +401,6 @@ impl State {
         true
     }
 }
-pub fn same_session(current: &Option<SectionSession>, expected: &SectionSession) -> bool {
-    current.as_ref() == Some(expected)
-}
-
 /// Guard-target prefixes this section owns, with their close-prompt labels.
 const MODEL_TARGETS: [(&str, &str); 7] = [
     ("context:", "Model context override"),
@@ -497,8 +470,8 @@ mod tests {
         state.reset_session(Some(next.clone()));
         let reused_ticket = state.guards.begin("provider:openai").unwrap();
         assert_eq!(old_ticket, reused_ticket);
-        assert!(!same_session(&state.session, &first));
-        assert!(same_session(&state.session, &next));
+        assert_ne!(state.session.as_ref(), Some(&first));
+        assert_eq!(state.session.as_ref(), Some(&next));
         assert!(state.keys.is_empty());
         assert!(state.custom.key.is_empty());
         assert!(state.redirect.is_empty());

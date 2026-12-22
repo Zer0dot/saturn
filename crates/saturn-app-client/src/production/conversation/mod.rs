@@ -7,7 +7,6 @@ mod clipboard;
 mod compacted;
 mod controls;
 mod detail;
-mod dispatch;
 mod echo;
 mod files;
 mod flow;
@@ -28,18 +27,15 @@ use super::contract::{
 use crate::components::shell::tool_approval::use_tool_approvals;
 use crate::models::{
     AgentStatus, AskUserState, CurrentUserState, DraftsState, GraphState, ModelsState,
-    ProviderKeysState, StreamingState, TierModelsState, ToastKind, ToastState, UiState,
-    UploadStatus,
+    ProviderKeysState, StreamingState, TierModelsState, UiState, UploadStatus,
 };
 use actions::{Actions, UploadFiles};
 use answers::{AnswerState, Answers, AnswersProps, SecureForm};
 use dioxus::prelude::*;
-use flow::{Flow, Operation};
+use flow::Flow;
 use saturn_app_client::surfaces::conversation::*;
 use saturn_app_client::surfaces::shell::{AgentAction, ShellIntent, StartOperation, StartPhase};
 use saturn_app_client::ui::ActionButton;
-
-const PLACEMENT_NOTICE: &str = "Canvas agent placement is not available in this opt-in shell yet. No agent was created. Use the legacy canvas to place an agent; New chat is separate.";
 
 pub(super) fn use_conversation(
     create_resolver: Signal<Callback<CreateTarget, Option<CreateOptions>>>,
@@ -61,7 +57,6 @@ pub(super) fn use_conversation(
     let mut pending_questions = use_context::<Signal<AskUserState>>();
     let mut answer_state = use_signal(AnswerState::default);
     let mut navigation = use_signal(QuestionNavigation::default);
-    let mut toasts = use_context::<Signal<ToastState>>();
     let mut preview = use_signal(|| None::<AttachmentDisplay>);
     let streaming = use_context::<Signal<StreamingState>>();
     let mut clipboard = use_signal(clipboard::Clipboard::default);
@@ -73,7 +68,7 @@ pub(super) fn use_conversation(
         Some(model_pick::apply(options, &current))
     });
     let create_resolver = use_signal(|| picked_create);
-    let identity = user.read().user.as_ref().map(|user| user.id.clone());
+    let identity = user.read().id();
     // Synchronous admission closes the render→effect window for action callbacks.
     if flow.peek().session.user != identity || flow.peek().new_key.is_empty() {
         let previous = flow.peek().session.user.clone();
@@ -91,7 +86,7 @@ pub(super) fn use_conversation(
                 .values()
                 .flat_map(|draft| draft.files.clone())
                 .collect();
-            actions::revoke(&removed);
+            crate::helpers::dom::revoke_object_urls(&removed);
             drafts.set(DraftsState::default());
             uploads.write().clear();
             ui.write().selected_node = None;
@@ -129,8 +124,6 @@ pub(super) fn use_conversation(
             ui.write().selected_node = None;
             focus_composer();
         }
-        // Canvas placement, not New chat: selection and draft stay untouched.
-        ShellIntent::CreateAgent => toasts.write().push(ToastKind::Info, PLACEMENT_NOTICE),
         ShellIntent::SelectAgent(id) => {
             if graph.peek().nodes.contains_key(&id) {
                 ui.write().selected_node = Some(id);
@@ -188,99 +181,87 @@ pub(super) fn use_conversation(
     let conv_answers = answers;
     let tool_approvals = use_tool_approvals();
     let mut conv_history = history.clone();
-    let on_conversation = use_callback(move |intent: ConversationIntent| {
-        match intent {
-            ConversationIntent::OpenAsk(callback) => asks.open(&callback, false),
-            ConversationIntent::ContinueAskHere(callback) => asks.open(&callback, true),
-            ConversationIntent::ContinueAsk(callback) => asks.promote(callback),
-            ConversationIntent::ToggleAsk(id) => asks.toggle(&id),
-            ConversationIntent::AskFollowupDraft { exchange_id, text } => {
-                asks.draft(exchange_id, text)
+    let on_conversation = use_callback(move |intent: ConversationIntent| match intent {
+        ConversationIntent::OpenAsk(callback) => asks.open(&callback, false),
+        ConversationIntent::ContinueAskHere(callback) => asks.open(&callback, true),
+        ConversationIntent::ContinueAsk(callback) => asks.promote(callback),
+        ConversationIntent::ToggleAsk(id) => asks.toggle(&id),
+        ConversationIntent::AskFollowupDraft { exchange_id, text } => asks.draft(exchange_id, text),
+        ConversationIntent::SubmitAskFollowup(id) => asks.follow_up(id),
+        ConversationIntent::RefreshAsk(id) => asks.refresh(&id),
+        ConversationIntent::OpenAskPromotion(id) => asks.open_promotion(id),
+        ConversationIntent::NewAsk => {
+            if let Some(target) = ui.peek().selected_node.clone() {
+                let text = drafts.peek().chat_text(&target).to_owned();
+                if ask_question(&text).is_none() {
+                    drafts
+                        .write()
+                        .set_chat_text(&target, format!("/ask {text}"));
+                }
+                focus_composer();
             }
-            ConversationIntent::SubmitAskFollowup(id) => asks.follow_up(id),
-            ConversationIntent::RefreshAsk(id) => asks.refresh(&id),
-            ConversationIntent::OpenAskPromotion(id) => asks.open_promotion(id),
-            ConversationIntent::NewAsk => {
-                if let Some(target) = ui.peek().selected_node.clone() {
-                    let text = drafts.peek().chat_text(&target).to_owned();
-                    if ask_question(&text).is_none() {
-                        drafts
-                            .write()
-                            .set_chat_text(&target, format!("/ask {text}"));
-                    }
-                    focus_composer();
+        }
+        ConversationIntent::LoadOlder => conv_history.clone().older(),
+        ConversationIntent::LoadOlderAsks => {
+            if let Some(id) = ui.peek().selected_node.clone() {
+                asks.load_older(id);
+            }
+        }
+        ConversationIntent::RetryHistory => conv_history.sync.retry(),
+        ConversationIntent::JumpLatest => {
+            conv_history.view.write().follow_latest();
+        }
+        ConversationIntent::ReadingPositionChanged {
+            conversation_id,
+            following,
+        } => {
+            let id = conv_history.view.peek().id.clone();
+            if conversation_id == format!("production-history-{id}") {
+                conv_history.view.write().following.insert(id, following);
+                if following {
+                    conv_history.view.write().unseen = 0;
                 }
             }
-            ConversationIntent::LoadOlder => conv_history.clone().older(),
-            ConversationIntent::LoadOlderAsks => {
-                if let Some(id) = ui.peek().selected_node.clone() {
-                    asks.load_older(id);
-                }
+        }
+        intent @ (ConversationIntent::BeginEdit(_)
+        | ConversationIntent::ForkFrom(_)
+        | ConversationIntent::ClearQueue
+        | ConversationIntent::RemoveQueued(_)) => on_controls.call(intent),
+        ConversationIntent::DismissFailedSend(id) => {
+            if let Some(agent) = ui.peek().selected_node.as_deref() {
+                conv_history.dismiss_receipt(agent, &id);
             }
-            ConversationIntent::RetryHistory => {
-                if conv_history.sync.enabled() {
-                    conv_history.sync.retry();
-                } else {
-                    conv_history.retry += 1;
-                }
+        }
+        ConversationIntent::AnswerDraft {
+            request_id,
+            question,
+            text,
+        } => conv_answers.change(request_id, question, text),
+        ConversationIntent::SubmitAnswer(id) => {
+            conv_answers.submit(id, None);
+        }
+        ConversationIntent::DeclineRequest(id) => {
+            conv_answers.decline(id);
+        }
+        ConversationIntent::DecideToolApproval {
+            request_id,
+            decision,
+        } => {
+            tool_approvals.decide(request_id, decision);
+        }
+        ConversationIntent::MinimizeRequest(id) => conv_answers.set_minimized(id, true),
+        ConversationIntent::RestoreRequest(id) => conv_answers.set_minimized(id, false),
+        ConversationIntent::OpenProtectedRequest(id) => {
+            preview.set(None);
+            conv_answers.open_secure(id);
+        }
+        ConversationIntent::PreviewAttachment(id) => {
+            preview.set(find_attachment(&conv_history, &id));
+        }
+        ConversationIntent::DownloadAttachment(id) => {
+            if let Some(path) = id.strip_prefix("file:") {
+                open_file(path);
             }
-            ConversationIntent::JumpLatest => {
-                conv_history.view.write().follow_latest();
-            }
-            ConversationIntent::ReadingPositionChanged {
-                conversation_id,
-                following,
-            } => {
-                let id = conv_history.view.peek().id.clone();
-                if conversation_id == format!("production-history-{id}") {
-                    conv_history.view.write().following.insert(id, following);
-                    if following {
-                        conv_history.view.write().unseen = 0;
-                    }
-                }
-            }
-            intent @ (ConversationIntent::BeginEdit(_)
-            | ConversationIntent::ForkFrom(_)
-            | ConversationIntent::ClearQueue
-            | ConversationIntent::RemoveQueued(_)) => on_controls.call(intent),
-            ConversationIntent::DismissFailedSend(id) => {
-                if let Some(agent) = ui.peek().selected_node.as_deref() {
-                    conv_history.dismiss_receipt(agent, &id);
-                }
-            }
-            ConversationIntent::AnswerDraft {
-                request_id,
-                question,
-                text,
-            } => conv_answers.change(request_id, question, text),
-            ConversationIntent::SubmitAnswer(id) => {
-                conv_answers.submit(id, None);
-            }
-            ConversationIntent::DeclineRequest(id) => {
-                conv_answers.decline(id);
-            }
-            ConversationIntent::DecideToolApproval {
-                request_id,
-                decision,
-            } => {
-                tool_approvals.decide(request_id, decision);
-            }
-            ConversationIntent::MinimizeRequest(id) => conv_answers.set_minimized(id, true),
-            ConversationIntent::RestoreRequest(id) => conv_answers.set_minimized(id, false),
-            ConversationIntent::OpenProtectedRequest(id) => {
-                preview.set(None);
-                conv_answers.open_secure(id);
-            }
-            ConversationIntent::PreviewAttachment(id) => {
-                preview.set(find_attachment(&conv_history, &id));
-            }
-            ConversationIntent::DownloadAttachment(id) => {
-                if let Some(path) = id.strip_prefix("file:") {
-                    open_file(path);
-                }
-            }
-            // Queue editing, send-now and history rewrite are never exposed.
-            _ => {}
         }
     });
     let files = files::use_files(actions, history.clone(), on_conversation, file_navigation);
@@ -470,7 +451,7 @@ pub(super) fn use_conversation(
     drop(nodes);
     // While the echo owns the outgoing snapshot, present a cleared composer;
     // the underlying draft stays locked until acceptance or a real failure.
-    let echoed = chat_busy && draft.is_priority && operation == Operation::Sending;
+    let echoed = chat_busy && draft.is_priority && operation == StartOperation::Sending;
     let display = ComposerDisplay {
         height_owner: format!("{session_revision}:{key}"),
         manual_height: draft.manual_height,
@@ -490,15 +471,10 @@ pub(super) fn use_conversation(
         } else {
             ComposerPhase::Ready
         },
-        sync: if draft
+        local_uploads: draft
             .files
             .iter()
-            .any(|file| file.status == UploadStatus::Uploading)
-        {
-            DraftSync::LocalUploads
-        } else {
-            DraftSync::Synced
-        },
+            .any(|file| file.status == UploadStatus::Uploading),
         agent_working,
         priority: draft.is_priority,
         readonly,
@@ -596,7 +572,7 @@ pub(super) fn use_conversation(
         model_picker_ready,
         create: create_controls,
         files: files.content,
-        history: rsx! { Conversation { display: conversation, question_navigation: Some(navigation), visible_stream: Some(visible_stream), older_asks, older_failed, fill_parent: true, can_fork: !readonly, can_clear_queue: !readonly, on_intent: on_conversation, copy_feedback, on_copy, integration_embeds: Some(integration_embeds) } },
+        history: rsx! { Conversation { display: conversation, question_navigation: Some(navigation), visible_stream: Some(visible_stream), older_asks, older_failed, can_fork: !readonly, can_clear_queue: !readonly, on_intent: on_conversation, copy_feedback, on_copy, integration_embeds: Some(integration_embeds) } },
         composer: rsx! {
             if let Some(error) = error { p { class: "cv-muted", role: "alert", "{error}" } }
             if removing { p { role: "status", "Removing queued message…" } }
@@ -629,13 +605,7 @@ pub(super) fn use_conversation(
         } else {
             StartPhase::Chat
         },
-        operation: match operation {
-            Operation::Ready => StartOperation::Ready,
-            Operation::Creating => StartOperation::Creating,
-            Operation::CreateFailed => StartOperation::CreateFailed,
-            Operation::Sending => StartOperation::Sending,
-            Operation::SendFailed => StartOperation::SendFailed,
-        },
+        operation,
         needs_you,
         on_shell_intent,
         request_composer_focus,
@@ -677,27 +647,14 @@ fn focus_composer() {
     focus_request("production-composer-text");
 }
 fn focus_request(id: &str) {
-    #[cfg(target_arch = "wasm32")]
-    {
-        use wasm_bindgen::{closure::Closure, JsCast};
-        let id = id.to_owned();
-        let callback = Closure::once(move || {
-            if let Some(element) = web_sys::window()
-                .and_then(|window| window.document())
-                .and_then(|document| document.get_element_by_id(&id))
-                .and_then(|element| element.dyn_into::<web_sys::HtmlElement>().ok())
-            {
-                element.scroll_into_view_with_bool(false);
-                let _ = element.focus();
-            }
-        });
-        if let Some(window) = web_sys::window() {
-            let _ = window.request_animation_frame(callback.as_ref().unchecked_ref());
+    use saturn_app_client::dom::{element, on_next_frame};
+    let id = id.to_owned();
+    on_next_frame(move || {
+        if let Some(target) = element::<web_sys::HtmlElement>(&id) {
+            target.scroll_into_view_with_bool(false);
+            let _ = target.focus();
         }
-        callback.forget();
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    let _ = id;
+    });
 }
 
 fn submit_and_follow(mut view: Signal<history::View>, submit: impl FnOnce() -> bool) {

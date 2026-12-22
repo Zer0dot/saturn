@@ -2,7 +2,7 @@ use super::state::*;
 use crate::helpers::provider_models::{
     is_builtin, key_only, label_for, prefill_tiers, supports_discovery, PROVIDERS,
 };
-use crate::models::{placeholder_defaults_for, DiscoveredContextDefaults, ModelEntry};
+use crate::models::{placeholder_defaults_for, DiscoveredContextDefaults, ModelEntry, TierName};
 use saturn_app_client::surfaces::settings::providers::checklist::{
     project_checklist, ChecklistContext,
 };
@@ -28,7 +28,7 @@ pub fn ladder(state: &State, snapshot: &Snapshot) -> LadderData {
     let base = snapshot.ladder();
     let draft = state.ladder.clone().unwrap_or_else(|| base.clone());
     let default_moved = draft.default_tier != base.default_tier;
-    let rows: Vec<LadderRow> = TIER_ORDER
+    let rows: Vec<LadderRow> = TierName::ALL
         .iter()
         .enumerate()
         .map(|(index, tier)| {
@@ -67,35 +67,20 @@ pub fn ladder(state: &State, snapshot: &Snapshot) -> LadderData {
         .sum::<usize>()
         + default_moved as usize;
     let prefill = prefill_tiers(&snapshot.keys);
-    let values = [prefill.0, prefill.1, prefill.2];
     LadderData {
         rows,
         default_tier: draft.default_tier.as_str().into(),
-        default_dirty: default_moved,
         models: snapshot.models.iter().map(ladder_model).collect(),
         changes,
         status: state.status("tier:ladder"),
-        can_prefill: values.iter().flatten().next().is_some()
-            && values.iter().flatten().all(|id| {
+        can_prefill: prefill.is_some_and(|ids| {
+            ids.iter().all(|id| {
                 snapshot
                     .models
                     .iter()
                     .any(|model| model.id == *id && model.dispatchable)
-            }),
-    }
-}
-
-fn now_secs() -> i64 {
-    #[cfg(target_arch = "wasm32")]
-    {
-        (js_sys::Date::now() / 1000.0) as i64
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or_default()
+            })
+        }),
     }
 }
 
@@ -115,7 +100,7 @@ pub fn checklist_view(state: &State, snapshot: &Snapshot, row: &str) -> Option<C
             can_discover: source.can_discover,
             can_add: source.can_add,
             discovered_at: source.discovered_at,
-            now: now_secs(),
+            now: crate::helpers::format::now_secs(),
             rediscovering: discover.is_some_and(|t| t.pending),
             status: state.status(&format!("models:{row}")),
             discover_error: discover.and_then(|t| t.error.clone()),
@@ -425,7 +410,7 @@ fn output_limit_label(discovered: Option<&DiscoveredContextDefaults>) -> String 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{ModelEntry, TierEfforts, TierModels, TierName};
+    use crate::models::{TierEfforts, TierModels};
     use dioxus::prelude::*;
 
     fn html(data: ModelsProvidersData) -> String {

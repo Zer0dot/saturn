@@ -1,5 +1,5 @@
 use dioxus::prelude::*;
-use wasm_bindgen::JsCast;
+use saturn_app_client::dom::{element, on_next_frame};
 
 use super::attachments::is_image_mime;
 use super::markers::build_markers_text;
@@ -67,15 +67,6 @@ fn process_file(file: web_sys::File, mut drafts: Signal<DraftsState>, aid: &str)
     Some(id)
 }
 
-/// The mounted DOM element `id` as `T`, if present and of that type.
-pub(super) fn element_by_id<T: JsCast>(id: &str) -> Option<T> {
-    web_sys::window()?
-        .document()?
-        .get_element_by_id(id)?
-        .dyn_into()
-        .ok()
-}
-
 /// Builds markers for accepted files and inserts at the cursor; shared by
 /// paste, drop, and file-picker handlers. Duplicates reuse their local_id.
 pub(super) fn ingest_files(files: &web_sys::FileList, drafts: Signal<DraftsState>, aid: &str) {
@@ -107,7 +98,7 @@ fn insert_at_char_offset(current: &str, cursor: Option<usize>, insert: &str) -> 
 /// Inserts text at the cursor (falls back to appending if position unknown).
 fn insert_text_at_cursor(mut drafts: Signal<DraftsState>, aid: &str, text_to_insert: &str) {
     let ta_id = format!("textarea-{aid}");
-    let cursor_char_offset = element_by_id::<web_sys::HtmlTextAreaElement>(&ta_id)
+    let cursor_char_offset = element::<web_sys::HtmlTextAreaElement>(&ta_id)
         .and_then(|ta| ta.selection_start().ok().flatten())
         .map(|p| p as usize);
 
@@ -118,8 +109,8 @@ fn insert_text_at_cursor(mut drafts: Signal<DraftsState>, aid: &str, text_to_ins
 
     // Restore the cursor after Dioxus re-renders the textarea.
     let new_pos = new_cursor_chars as u32;
-    crate::helpers::dom::next_frame(move || {
-        if let Some(ta) = element_by_id::<web_sys::HtmlTextAreaElement>(&ta_id) {
+    on_next_frame(move || {
+        if let Some(ta) = element::<web_sys::HtmlTextAreaElement>(&ta_id) {
             let _ = ta.set_selection_range(new_pos, new_pos);
             let _ = ta.focus();
         }

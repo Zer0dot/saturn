@@ -4,6 +4,7 @@ use super::save_flow::spawn_busy;
 use super::SettingsSection;
 
 use crate::helpers::errors::report_api_error;
+use crate::helpers::hooks::set_if_mounted;
 use crate::models::{DispatcherState, GraphState, ToastKind, ToastState, UiState};
 use crate::net::api;
 
@@ -31,19 +32,11 @@ pub fn CanvasControlsSection() -> Element {
     }
 }
 
-/// Refetch the authoritative cap after any mutation; local signals may be
-/// dead if the modal unmounted mid-flight — try_write only.
-async fn refetch_cap(
-    mut cap: Signal<Option<api::DispatcherCapResponse>>,
-    mut cap_input: Signal<String>,
-) {
+/// Refetch the authoritative cap after any mutation.
+async fn refetch_cap(cap: Signal<Option<api::DispatcherCapResponse>>, cap_input: Signal<String>) {
     if let Ok(fresh) = api::fetch_dispatcher_cap().await {
-        if let Ok(mut i) = cap_input.try_write() {
-            *i = fresh.value.to_string();
-        }
-        if let Ok(mut c) = cap.try_write() {
-            *c = Some(fresh);
-        }
+        set_if_mounted(cap_input, fresh.value.to_string());
+        set_if_mounted(cap, Some(fresh));
     }
 }
 
@@ -186,9 +179,7 @@ fn PauseRow() -> Element {
                     } else {
                         api::pause_dispatcher().await.map(|s| (s.paused, s.paused_since))
                     };
-                    if let Ok(mut b) = busy.try_write() {
-                        *b = false;
-                    }
+                    set_if_mounted(busy, false);
                     match result {
                         Ok((paused, since)) => {
                             if let Ok(mut d) = dispatcher.try_write() {

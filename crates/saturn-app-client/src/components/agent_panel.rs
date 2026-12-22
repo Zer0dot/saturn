@@ -1,10 +1,6 @@
 //! Right drawer for the selected agent's chat, config, inbox, asks and loadout.
 
-use std::cell::RefCell;
-use std::rc::Rc;
-
 use dioxus::prelude::*;
-use wasm_bindgen::JsCast;
 
 use crate::components::card::asked::{AskedComposer, AskedQuestionsView};
 use crate::components::card::config::ConfigView;
@@ -13,8 +9,9 @@ use crate::components::card::history::HistoryView;
 use crate::components::card::message_input::MessageInput;
 use crate::components::card::message_list::MessageList;
 use crate::components::card::skills::LoadoutView;
-use crate::helpers::dom::{add_listener, ListenerHandle};
+use crate::components::shell::corner_brackets;
 use crate::helpers::errors::report_api_error;
+use crate::helpers::hooks::{set_if_mounted, use_window_listener};
 use crate::models::{
     AgentPanelWidth, AgentStatus, GraphState, InboxMessage, InboxStreamState, PresenceState,
     ToastState, UiState,
@@ -78,17 +75,11 @@ pub(crate) fn drawer_inset(
 
 /// Live viewport width; single fallback so every width computation agrees.
 pub(crate) fn viewport_width() -> f64 {
-    web_sys::window()
-        .and_then(|w| w.inner_width().ok())
-        .and_then(|v| v.as_f64())
-        .unwrap_or(1200.0)
+    saturn_app_client::dom::viewport(1200.0).0
 }
 
 pub(crate) fn viewport_height() -> f64 {
-    web_sys::window()
-        .and_then(|w| w.inner_height().ok())
-        .and_then(|v| v.as_f64())
-        .unwrap_or(700.0)
+    saturn_app_client::dom::viewport(700.0).1
 }
 
 fn default_panel_width() -> f64 {
@@ -290,43 +281,24 @@ pub fn AgentPanel(agent_id: String) -> Element {
     let mut resize_start_x = use_signal(|| 0.0f64);
     let mut resize_start_w = use_signal(|| 0.0f64);
 
-    let handles: Rc<RefCell<Vec<ListenerHandle>>> = use_hook(|| Rc::new(RefCell::new(Vec::new())));
-    {
-        let handles = handles.clone();
-        use_effect(move || {
-            handles.borrow_mut().clear();
-            let window = web_sys::window().unwrap();
-            let target: &web_sys::EventTarget = window.unchecked_ref();
-            let mut h = handles.borrow_mut();
-
-            h.push(add_listener(target, "mousemove", move |evt| {
-                if !resizing() {
-                    return;
-                }
-                let mouse_evt: web_sys::MouseEvent = evt.unchecked_into();
-                let dx = resize_start_x() - mouse_evt.client_x() as f64;
-                let new_w = drag_panel_width(resize_start_w(), dx, viewport_width());
-                // Own signal: a 60Hz drag must not re-render UiState subscribers.
-                panel_width.set(AgentPanelWidth(Some(new_w)));
-            }));
-            h.push(add_listener(target, "mouseup", move |_| {
-                if resizing() {
-                    resizing.set(false);
-                    let w = panel_width.read().0;
-                    // Persist on drag-end only, never at the drag rate.
-                    if let Some(w) = w {
-                        crate::helpers::storage::set_json(crate::settings::PANEL_WIDTH_KEY, &w);
-                    }
-                }
-            }));
-        });
-    }
-    {
-        let handles = handles.clone();
-        use_drop(move || {
-            handles.borrow_mut().clear();
-        });
-    }
+    use_window_listener("mousemove", move |event: web_sys::MouseEvent| {
+        if !resizing() {
+            return;
+        }
+        let dx = resize_start_x() - event.client_x() as f64;
+        let new_w = drag_panel_width(resize_start_w(), dx, viewport_width());
+        // Own signal: a 60Hz drag must not re-render UiState subscribers.
+        panel_width.set(AgentPanelWidth(Some(new_w)));
+    });
+    use_window_listener("mouseup", move |_: web_sys::MouseEvent| {
+        if resizing() {
+            resizing.set(false);
+            // Persist on drag-end only, never at the drag rate.
+            if let Some(w) = panel_width.read().0 {
+                crate::helpers::storage::set_json(crate::settings::PANEL_WIDTH_KEY, &w);
+            }
+        }
+    });
 
     let w = panel_width.read().0.unwrap_or_else(default_panel_width);
     let max_vw = PANEL_MAX_VW_FRAC * 100.0;
@@ -338,10 +310,7 @@ pub fn AgentPanel(agent_id: String) -> Element {
             // brk-flush keeps brackets inside the border-box, clear of overflow clip.
             class: "brk-flush relative flex-shrink-0 flex flex-row {resize_class}",
             style: "width: min({w}px, {max_vw}vw); background-color: rgba(20,26,36,0.72); backdrop-filter: blur(6px); border-left: 1px solid rgba(212,168,87,0.55);",
-            span { class: "brk tl" }
-            span { class: "brk tr" }
-            span { class: "brk bl" }
-            span { class: "brk br" }
+            {corner_brackets()}
 
             div {
                 class: "w-1 cursor-col-resize hover:bg-gold/30 active:bg-gold/50 flex-shrink-0",
@@ -501,9 +470,7 @@ fn ErroredBanner(agent_id: String, error_message: Option<String>) -> Element {
                     let id = aid.clone();
                     wasm_bindgen_futures::spawn_local(async move {
                         if let Err(e) = api::retry_agent(&id).await {
-                            if let Ok(mut r) = retrying.try_write() {
-                                *r = false;
-                            }
+                            set_if_mounted(retrying, false);
                             report_api_error(&mut toasts, "Retry agent", e);
                         }
                     });

@@ -42,6 +42,27 @@ pub struct HistorySyncResponse {
     pub receipts: HashMap<String, ReceiptStatus>,
 }
 
+#[cfg(test)]
+impl HistorySyncResponse {
+    pub fn test_page(
+        mode: HistoryMode,
+        head: i64,
+        rows: Vec<HistoryEntry>,
+        older_cursor: Option<i64>,
+    ) -> Self {
+        Self {
+            mode,
+            checkpoint: HistoryCheckpoint {
+                boot: "first".into(),
+                seq: head,
+            },
+            rows,
+            older_cursor,
+            receipts: HashMap::new(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HistorySyncError {
     Transient,

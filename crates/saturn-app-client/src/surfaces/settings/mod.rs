@@ -8,7 +8,7 @@ pub mod tool_approval;
 mod view;
 
 pub use model::*;
-pub use view::{InventoryView, InventoryViewProps, SettingsView, SettingsViewProps};
+pub use view::{InventoryView, SettingsView};
 
 #[cfg(test)]
 mod tests;

@@ -1,7 +1,7 @@
 use dioxus::prelude::*;
 
 use super::SettingsSection;
-
+use crate::helpers::hooks::set_if_mounted;
 use crate::models::{CurrentUserState, ToastKind, ToastState, UsersState};
 
 /// Lets users with a collision fallback name (`user-<8hex>`) pick a real one.
@@ -69,15 +69,11 @@ pub fn DisplayNameSection() -> Element {
                 }
                 Err(e) => {
                     let friendly = friendly_rename_error(&e);
-                    if let Ok(mut em) = error_msg.try_write() {
-                        *em = Some(friendly);
-                    }
+                    set_if_mounted(error_msg, Some(friendly));
                     web_sys::console::warn_1(&format!("set_display_name failed: {e}").into());
                 }
             }
-            if let Ok(mut s) = saving.try_write() {
-                *s = false;
-            }
+            set_if_mounted(saving, false);
         });
     };
 

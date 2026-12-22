@@ -38,14 +38,8 @@
 .saturn-ui .ui-conversation .cv-connection { text-align: center; background: var(--ui-surface); padding: 8px; color: var(--ui-muted); font-size: 12px; }
 .saturn-ui .ui-conversation .cv-queue-item { margin-bottom: 12px; }
 .saturn-ui .ui-conversation .cv-queue-item .cv-human-bubble .cv-prose { opacity: .65; }
-.saturn-ui .ui-conversation .cv-queue-item .cv-edit-button { align-self: end; }
 .saturn-ui .ui-conversation .cv-actions { display: flex; gap: 8px; align-items: center; justify-content: flex-end; flex-wrap: wrap; }
-.saturn-ui .ui-conversation .cv-inline-edit { width: min(100%, 650px); border: 1px solid var(--ui-border); border-radius: var(--ui-radius-panel); padding: 12px; background: var(--ui-panel); }
 .saturn-ui .ui-conversation .cv-input { display: block; width: 100%; min-height: 80px; resize: vertical; background: transparent; border: 0; padding: 8px; color: var(--ui-text); line-height: 1.65; }
-.saturn-ui .ui-conversation .cv-edit-footer { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
-.saturn-ui .ui-conversation .cv-rewind-info { max-width: 55%; font-size: 11px; color: var(--ui-muted); }
-.saturn-ui .ui-conversation .cv-rewind-info summary { cursor: pointer; list-style: none; color: var(--ui-text); font-size: 16px; padding: 4px 8px; }
-.saturn-ui .ui-conversation .cv-rewind-info p { margin: 8px; }
 /* The same input rests at the canonical chat dimensions; Shell supplies the
    78px / 15px-radius starting pose. Extra files shrink/scroll above the same input. */
 .saturn-ui .ui-conversation.cv-composer { position: relative; display: flex; flex-direction: column; justify-content: center; min-height: var(--ui-composer-min-height,48px); max-height: var(--ui-composer-max-height,none); max-width: 740px; margin: 0 auto; border: 1px solid var(--ui-composer-border,#393631); border-radius: var(--ui-composer-radius,8px); padding: 6px var(--ui-composer-pad-x,14px); background: var(--ui-composer-bg,var(--ui-surface)); transition: min-height 650ms cubic-bezier(.2,.75,.2,1), border-radius 650ms cubic-bezier(.2,.75,.2,1), background-color 650ms cubic-bezier(.2,.75,.2,1); }
@@ -81,7 +75,7 @@
 .saturn-ui .ui-conversation .cv-image-button img { display: block; width: 72px; height: 64px; object-fit: contain; background: var(--ui-bg); }
 .saturn-ui .ui-conversation.cv-activity { color: #77726b; margin: -6px 0 13px; font: 10.5px/17px var(--ui-font); }
 .saturn-ui .ui-conversation.cv-activity > summary { display: flex; align-items: center; width: max-content; max-width: 100%; min-height: 26px; gap: 7px; list-style: none; cursor: pointer; padding: 3px 7px 3px 3px; border-radius: 7px; }
-.saturn-ui .ui-conversation.cv-activity > summary > span:not(.cv-activity-chevron):not(.cv-more) { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.saturn-ui .ui-conversation.cv-activity > summary > span:not(.cv-activity-chevron) { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .saturn-ui .ui-conversation.cv-activity > summary:hover { background: #171817; color: #b5aea4; }
 .saturn-ui .ui-conversation.cv-activity summary::-webkit-details-marker { display: none; }
 .saturn-ui .ui-conversation .cv-activity-chevron { position: relative; width: 13px; height: 17px; flex: 0 0 13px; color: #77726b; }
@@ -105,7 +99,6 @@
 .saturn-ui .ui-conversation .cv-activity-event summary:hover { background: #171817; color: #b5aea4; }
 .saturn-ui .ui-conversation .cv-activity-detail { margin: 3px 0 8px 23px; padding: 7px 9px; border-radius: 8px; background: #141515; color: #8e8981; font: 10.5px/1.45 var(--ui-font); white-space: pre-wrap; overflow-wrap: anywhere; }
 .saturn-ui .ui-conversation pre.cv-activity-detail { font-family: var(--ui-mono); }
-.saturn-ui .ui-conversation .cv-ask-owned { max-width: 620px; margin: 3px 0 8px 23px; padding: 3px 0 9px; color: #cbc4b8; font: 10.5px/1.55 var(--ui-font); white-space: pre-wrap; overflow-wrap: anywhere; }
 .saturn-ui .ui-conversation .cv-ask-body { max-width: 620px; margin: 3px 0 8px 23px; padding: 8px 9px 9px; border-radius: 8px; background: #141515; }
 .saturn-ui .ui-conversation .cv-ask-route { margin-bottom: 6px; color: #756f66; font-size: 9.5px; }
 .saturn-ui .ui-conversation .cv-ask-body .cv-ask-question { color: #ddd5c9; font-size: 10.5px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -175,9 +168,7 @@
 .saturn-ui .ui-conversation .cv-option:has(> .cv-option-select[disabled]) { opacity: .5; }
 .saturn-ui .ui-conversation .cv-option-select[disabled] { cursor: not-allowed; }
 .saturn-ui .ui-conversation .cv-answer-input { border: 1px solid var(--ui-border); border-radius: var(--ui-radius-control); margin-top: 10px; min-height: 64px; }
-.saturn-ui .ui-conversation .cv-answer { white-space: pre-wrap; }
 .saturn-ui .ui-conversation .cv-protected { color: var(--ui-muted); padding: 10px 0; }
-.saturn-ui .ui-conversation .cv-failed-send { border-left: 2px solid var(--ui-danger); padding: 12px; background: var(--ui-surface); }
 .saturn-ui .ui-conversation .cv-sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0; }
 @media (max-width: 640px) {
     .saturn-ui .ui-conversation.cv-composer { padding: 4px 14px; }
@@ -187,9 +178,6 @@
     .saturn-ui .ui-conversation .cv-transcript { padding: 12px 4px 40px; max-height: 60dvh; }
     .saturn-ui .ui-conversation.cv-fill-parent > .cv-scrollport > .cv-transcript { padding-inline:0; }
     .saturn-ui .ui-conversation .cv-human-bubble { max-width: 94%; }
-    .saturn-ui .ui-conversation .cv-inline-edit { width: 100%; }
-    .saturn-ui .ui-conversation .cv-edit-footer { flex-wrap: wrap; }
-    .saturn-ui .ui-conversation .cv-rewind-info { max-width: 100%; }
     .saturn-ui .ui-conversation .cv-draft-attachment { align-items: flex-start; }
     .saturn-ui .ui-conversation .cv-draft-attachment .cv-actions { width: 100%; }
     .saturn-ui .ui-conversation.cv-request { padding: 12px; }
@@ -366,7 +354,6 @@
 @media(max-width:900px) { .saturn-ui .cv-inline-ask { max-height:calc(100dvh - 230px); } .saturn-ui .cv-inline-ask.cv-ask-collapsed { max-height:none; } }
 @media(max-width:800px) { .saturn-ui .cv-ask-result-actions { gap:5px 10px; } .saturn-ui .cv-ask-result-actions .cv-ask-new { margin-left:0; } }
 @media(prefers-reduced-motion:reduce) { .saturn-ui .cv-ask-collapse span { transition:none; } }
-.saturn-ui .ui-shell-transcript .cv-jump { left:var(--ui-shell-transcript-inset); width:var(--ui-shell-column); right:auto; }
 .saturn-ui .ui-conversation.cv-agent-error { display: flex; align-items: flex-start; gap: 12px; max-width: 740px; margin: 0 auto 8px; padding: 10px 12px; border-left: 2px solid var(--ui-danger); background: var(--ui-surface); }
 .saturn-ui .ui-conversation .cv-agent-error-body { flex: 1; min-width: 0; }
 .saturn-ui .ui-conversation .cv-agent-error-title { margin: 0 0 2px; font-size: 11px; font-weight: 600; color: var(--ui-danger); }

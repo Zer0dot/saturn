@@ -2,24 +2,24 @@ mod attachments;
 mod handlers;
 use crate::helpers::message_markers as markers;
 
-use std::cell::RefCell;
 use std::collections::HashSet;
-use std::rc::Rc;
 
 use dioxus::html::Modifiers;
 use dioxus::prelude::*;
 use wasm_bindgen::JsCast;
 
 use attachments::AttachmentChip;
-use handlers::{element_by_id, ingest_files};
+use handlers::ingest_files;
 use markers::{pending_attachment_meta, resolve_markers, strip_marker};
+use saturn_app_client::dom::{element, on_next_frame};
 
 use crate::components::shell::question_answer::{
     is_credential_purpose, submit_user_answer, BatchedQuestionForm, QuestionAnswerControls,
     QuestionText, UserAnswer,
 };
 use crate::components::shell::tool_approval::ToolApprovalControls;
-use crate::helpers::dom::{add_listener, next_frame, revoke_object_urls, ListenerHandle};
+use crate::helpers::dom::revoke_object_urls;
+use crate::helpers::hooks::use_window_listener;
 use crate::models::{
     AgentStatus, AskUserState, CurrentUserState, DraftsState, GraphState, ModelsState,
     PendingQuestion, PendingSendsState, TierModelsState, ToastKind, ToastState, UiState,
@@ -103,7 +103,7 @@ fn ctrl_left_nudge(
 }
 
 fn prepare_ctrl_left(textarea_id: &str, modifiers: Modifiers) {
-    let Some(textarea) = element_by_id::<web_sys::HtmlTextAreaElement>(textarea_id) else {
+    let Some(textarea) = element::<web_sys::HtmlTextAreaElement>(textarea_id) else {
         return;
     };
     let (Ok(Some(start)), Ok(Some(end))) = (textarea.selection_start(), textarea.selection_end())
@@ -145,31 +145,22 @@ pub fn MessageInput(agent_id: String) -> Element {
         model_probed.set(false);
     }
 
-    let resize_handles: Rc<RefCell<Vec<ListenerHandle>>> = use_hook(Rc::default);
-    let handles = resize_handles.clone();
-    use_effect(move || {
-        let window = web_sys::window().unwrap();
-        let target: &web_sys::EventTarget = window.unchecked_ref();
-        let mousemove = add_listener(target, "mousemove", move |evt| {
-            if !resizing() {
-                return;
-            }
-            let mouse_evt: web_sys::MouseEvent = evt.unchecked_into();
-            let (start_y, start_h) = resize_start();
-            // Top-right handle: dragging up grows the textarea (delta_y > 0).
-            let delta_y = start_y - mouse_evt.client_y() as f64;
-            let new_h = (start_h + delta_y).clamp(TEXTAREA_MIN_HEIGHT, TEXTAREA_MAX_HEIGHT);
-            let id = aid.read().clone();
-            drafts.write().chat_mut(&id).manual_height = Some(new_h);
-        });
-        let mouseup = add_listener(target, "mouseup", move |_| {
-            if resizing() {
-                resizing.set(false);
-            }
-        });
-        *handles.borrow_mut() = vec![mousemove, mouseup];
+    use_window_listener("mousemove", move |event: web_sys::MouseEvent| {
+        if !resizing() {
+            return;
+        }
+        let (start_y, start_h) = resize_start();
+        // Top-right handle: dragging up grows the textarea (delta_y > 0).
+        let delta_y = start_y - event.client_y() as f64;
+        let new_h = (start_h + delta_y).clamp(TEXTAREA_MIN_HEIGHT, TEXTAREA_MAX_HEIGHT);
+        let id = aid.read().clone();
+        drafts.write().chat_mut(&id).manual_height = Some(new_h);
     });
-    use_drop(move || resize_handles.borrow_mut().clear());
+    use_window_listener("mouseup", move |_: web_sys::MouseEvent| {
+        if resizing() {
+            resizing.set(false);
+        }
+    });
 
     // Auto-grow skipped once manual resize is set; user's drag wins until send.
     let textarea_id_for_effect = format!("textarea-{}", aid.read());
@@ -182,8 +173,8 @@ pub fn MessageInput(agent_id: String) -> Element {
         }
         let id = textarea_id_for_effect.clone();
         // Defer to after Dioxus commits the new value into the DOM.
-        next_frame(move || {
-            if let Some(ta) = element_by_id::<web_sys::HtmlElement>(&id) {
+        on_next_frame(move || {
+            if let Some(ta) = element::<web_sys::HtmlElement>(&id) {
                 let style = ta.style();
                 // Reset to auto so scrollHeight reflects new content, not old height.
                 let _ = style.set_property("height", "auto");
@@ -195,7 +186,7 @@ pub fn MessageInput(agent_id: String) -> Element {
     });
 
     let file_input =
-        move || element_by_id::<web_sys::HtmlInputElement>(&format!("file-picker-{}", aid.read()));
+        move || element::<web_sys::HtmlInputElement>(&format!("file-picker-{}", aid.read()));
     let open_file_picker = move |_| {
         if let Some(input) = file_input() {
             input.click();
@@ -307,8 +298,8 @@ pub fn MessageInput(agent_id: String) -> Element {
             u.focus_composer = None;
         }
         let ta_id = format!("textarea-{current}");
-        next_frame(move || {
-            if let Some(ta) = element_by_id::<web_sys::HtmlTextAreaElement>(&ta_id) {
+        on_next_frame(move || {
+            if let Some(ta) = element::<web_sys::HtmlTextAreaElement>(&ta_id) {
                 let _ = ta.focus();
             }
         });
@@ -425,7 +416,7 @@ pub fn MessageInput(agent_id: String) -> Element {
 
     // Pending question replaces the composer (credentials never typed in chat);
     // auto-takeover only over an empty box — oldest first, one at a time.
-    let my_id = current_user.read().user.as_ref().map(|u| u.id.clone());
+    let my_id = current_user.read().id();
     let (mut pending_for_agent, active_idx) = {
         let st = ask_user.read();
         let pending = questions_for_chat(&st.pending, &agent_id, my_id.as_deref());
@@ -716,7 +707,7 @@ pub fn MessageInput(agent_id: String) -> Element {
                         evt.stop_propagation();
                         evt.prevent_default();
                         let textarea_id = format!("textarea-{}", aid.read());
-                        let current_h = element_by_id::<web_sys::HtmlElement>(&textarea_id)
+                        let current_h = element::<web_sys::HtmlElement>(&textarea_id)
                             .map(|el| el.offset_height() as f64)
                             .unwrap_or(TEXTAREA_MIN_HEIGHT);
                         resize_start.set((evt.page_coordinates().y, current_h));
@@ -845,8 +836,8 @@ fn commit_draft_name(
 
 /// rAF-deferred focus of the draft-name entry once it mounts.
 fn focus_draft_name(input_id: String) {
-    next_frame(move || {
-        if let Some(input) = element_by_id::<web_sys::HtmlInputElement>(&input_id) {
+    on_next_frame(move || {
+        if let Some(input) = element::<web_sys::HtmlInputElement>(&input_id) {
             let _ = input.focus();
         }
     });
@@ -858,6 +849,8 @@ mod tests {
     use crate::models::AgentNode;
     use dioxus::dioxus_core::{ElementId, Mutation, Mutations};
     use dioxus::html::{Code, HasKeyboardData, KeyboardData, Location};
+    use std::cell::RefCell;
+    use std::rc::Rc;
 
     struct EnterKey {
         shift: bool,

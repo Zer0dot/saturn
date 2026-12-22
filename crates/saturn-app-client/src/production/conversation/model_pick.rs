@@ -51,9 +51,8 @@ impl Pick {
 }
 
 pub(in crate::production) fn tier_name(value: &str) -> Option<TierName> {
-    TIERS
-        .iter()
-        .map(|(tier, _)| *tier)
+    TierName::ALL
+        .into_iter()
         .find(|tier| tier.as_str() == value)
 }
 
@@ -62,23 +61,6 @@ fn tier_title(tier: TierName) -> &'static str {
         .iter()
         .find(|(candidate, _)| *candidate == tier)
         .map_or("Normal", |(_, title)| title)
-}
-
-pub(in crate::production) fn tier_model(tiers: &TierModelsState, tier: TierName) -> &str {
-    match tier {
-        TierName::Cheap => &tiers.tiers.cheap,
-        TierName::Normal => &tiers.tiers.normal,
-        TierName::Powerful => &tiers.tiers.powerful,
-    }
-}
-
-fn tier_effort(tiers: &TierModelsState, tier: TierName) -> Option<&str> {
-    let efforts = tiers.tiers.efforts.as_ref()?;
-    match tier {
-        TierName::Cheap => efforts.cheap.as_deref(),
-        TierName::Normal => efforts.normal.as_deref(),
-        TierName::Powerful => efforts.powerful.as_deref(),
-    }
 }
 
 /// The approval scorer's key never backs a chat model.
@@ -98,7 +80,7 @@ pub(in crate::production) fn entry<'a>(
 
 fn model_id<'a>(binding: &'a Binding, tiers: &'a TierModelsState) -> &'a str {
     match binding {
-        Binding::Tier(tier) => tier_model(tiers, *tier),
+        Binding::Tier(tier) => tiers.tiers.model(*tier),
         Binding::Model(id) => id,
     }
 }
@@ -173,7 +155,7 @@ pub(in crate::production) fn display_with_entry(
     chosen: Option<&ModelEntry>,
 ) -> ModelPickerDisplay {
     let label = match &pick.binding {
-        Binding::Tier(tier) => match tier_model(tiers, *tier) {
+        Binding::Tier(tier) => match tiers.tiers.model(*tier) {
             "" => tier_title(*tier).to_string(),
             model => format!("{} · {model}", tier_title(*tier)),
         },
@@ -184,7 +166,7 @@ pub(in crate::production) fn display_with_entry(
         .map(|(tier, title)| ModelPickerRow {
             value: tier.as_str().into(),
             title: (*title).into(),
-            detail: Some(match tier_model(tiers, *tier) {
+            detail: Some(match tiers.tiers.model(*tier) {
                 "" if !tiers.loaded => "Loading…".into(),
                 "" => "Not configured".into(),
                 model => model.into(),
@@ -213,7 +195,9 @@ pub(in crate::production) fn display_with_entry(
     }
     let effort = (!efforts.is_empty()).then(|| match (&pick.effort, &pick.binding) {
         (Some(effort), _) => effort_label(effort).to_string(),
-        (None, Binding::Tier(tier)) => tier_effort(tiers, *tier)
+        (None, Binding::Tier(tier)) => tiers
+            .tiers
+            .effort(*tier)
             .filter(|effort| levels.iter().any(|level| level == effort))
             .map_or_else(|| "Default".into(), |effort| effort_label(effort).into()),
         (None, Binding::Model(_)) => "Default".into(),
@@ -267,18 +251,9 @@ mod tests {
 
     fn model(id: &str, provider: &str, group: &str, efforts: Option<&[&str]>) -> ModelEntry {
         ModelEntry {
-            id: id.into(),
-            genai_name: id.into(),
-            provider: provider.into(),
-            label: id.into(),
             group: group.into(),
-            provider_id: None,
-            dispatchable: true,
-            supports_images: true,
-            max_input_tokens: None,
-            max_output_tokens: None,
             reasoning_efforts: efforts.map(|e| e.iter().map(|s| s.to_string()).collect()),
-            input_modalities: None,
+            ..ModelEntry::test_entry(id, provider)
         }
     }
 

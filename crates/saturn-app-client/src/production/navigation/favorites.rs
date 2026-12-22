@@ -1,6 +1,5 @@
 use std::collections::HashSet;
 
-#[cfg(any(target_arch = "wasm32", test))]
 fn key(user: &str) -> String {
     saturn_app_client::canvas::scoped_key(&format!("saturn_ui_favorites:{user}")).into_owned()
 }
@@ -10,7 +9,6 @@ fn decode(raw: Option<&str>) -> HashSet<String> {
         .unwrap_or_default()
 }
 
-#[cfg(any(target_arch = "wasm32", test))]
 fn encode(favorites: &HashSet<String>) -> String {
     let mut ids: Vec<_> = favorites.iter().collect();
     ids.sort_unstable();
@@ -39,27 +37,11 @@ fn observe_with(
 }
 
 pub(super) fn read(user: &str) -> HashSet<String> {
-    #[cfg(target_arch = "wasm32")]
-    let raw = web_sys::window()
-        .and_then(|window| window.local_storage().ok().flatten())
-        .and_then(|storage| storage.get_item(&key(user)).ok().flatten());
-    #[cfg(not(target_arch = "wasm32"))]
-    let raw = {
-        let _ = user;
-        None::<String>
-    };
-    decode(raw.as_deref())
+    decode(saturn_app_client::dom::stored(&key(user)).as_deref())
 }
 
 pub(super) fn store(user: &str, favorites: &HashSet<String>) {
-    #[cfg(target_arch = "wasm32")]
-    if let Some(storage) =
-        web_sys::window().and_then(|window| window.local_storage().ok().flatten())
-    {
-        let _ = storage.set_item(&key(user), &encode(favorites));
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    let _ = (user, favorites);
+    saturn_app_client::dom::store(&key(user), &encode(favorites));
 }
 
 #[cfg(test)]

@@ -85,13 +85,6 @@ pub struct Summary {
 }
 
 impl Summary {
-    fn text(text: impl Into<String>) -> Self {
-        Self {
-            text: Some(text.into()),
-            dim: None,
-        }
-    }
-
     pub fn count(count: usize) -> Self {
         Self {
             text: (count > 0).then(|| count.to_string()),
@@ -107,7 +100,10 @@ pub fn is_schedule(item: &AttachedItem) -> bool {
 pub fn section_summary(model: &LoadoutModel, id: SectionId) -> Option<Summary> {
     Some(match id {
         SectionId::Advanced => return None,
-        SectionId::Agent => Summary::text(model.name.trim()),
+        SectionId::Agent => Summary {
+            text: Some(model.name.trim().into()),
+            dim: None,
+        },
         SectionId::Model => {
             let effort = match &model.model.effort {
                 EffortSelection::Explicit(id) => model

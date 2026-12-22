@@ -1,6 +1,6 @@
 //! Graph → controlled Shell view. No fetching or graph mutation.
 use crate::models::{AgentNode, AgentStatus as RuntimeStatus, GraphState};
-use saturn_app_client::surfaces::shell::{AgentCapabilities, AgentRow, AgentStatus, AvatarShape};
+use saturn_app_client::surfaces::shell::{AgentCapabilities, AgentRow, AgentStatus};
 use std::collections::{HashMap, HashSet};
 
 pub fn visible(node: &AgentNode) -> bool {
@@ -24,8 +24,7 @@ pub fn capabilities(node: &AgentNode) -> AgentCapabilities {
         favorite: visible(node) && !node.id.starts_with("local-"),
         // Root enables after the management controller is mounted.
         avatar: false,
-        // No per-agent paused state, approved subtree Delete/Restore, or per-user sync API.
-        resume: false,
+        // No approved subtree Delete/Restore or per-user sync API.
         delete: false,
     }
 }
@@ -133,7 +132,6 @@ fn row(node: &NavigationNode, depth: u8, favorites: &HashSet<String>, connected:
             .find(|c| !c.is_whitespace())
             .map(|c| c.to_uppercase().collect())
             .unwrap_or_else(|| "?".into()),
-        shape: AvatarShape::Circle,
         depth,
         status: status(&node.status),
         stale: !connected,
@@ -212,13 +210,13 @@ mod tests {
     }
 
     #[test]
-    fn no_fake_resume_delete_or_lifecycle_on_local_ephemeral() {
+    fn no_fake_delete_or_lifecycle_on_local_ephemeral() {
         let mut n = node("a", "A", None);
         n.status = RuntimeStatus::Errored;
         let c = capabilities(&n);
         assert!(c.retry && c.duplicate);
         assert!(!c.stop);
-        assert!(!c.resume && !c.delete);
+        assert!(!c.delete);
         n.ephemeral_parent_id = Some("p".into());
         let c = capabilities(&n);
         assert!(!c.retry && !c.duplicate && !c.loadout);

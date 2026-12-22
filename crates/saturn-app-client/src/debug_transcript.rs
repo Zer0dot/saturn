@@ -14,18 +14,17 @@ use crate::net::api::{fetch_graph, fetch_stored_history_page};
 
 const PARAM: &str = "debug-transcript";
 /// Text longer than this is clipped behind an explicit "show all" toggle.
-pub(crate) const CLIP_CHARS: usize = 2_000;
+const CLIP_CHARS: usize = 2_000;
 const PAGE_SIZES: [u32; 4] = [25, 50, 100, 200];
 /// Sentinel part index for a row's raw-JSON block in the expansion set.
 const RAW: usize = usize::MAX;
 
 /// `Some(agent)` (possibly empty) when the viewer was explicitly requested.
 pub fn requested() -> Option<String> {
-    let search = web_sys::window()?.location().search().ok()?;
-    requested_from(&search)
+    requested_from(&saturn_app_client::dom::location_search())
 }
 
-pub(crate) fn requested_from(search: &str) -> Option<String> {
+fn requested_from(search: &str) -> Option<String> {
     let params = search.trim_start_matches('?');
     params.split('&').find_map(|pair| {
         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
@@ -48,17 +47,17 @@ fn decode(value: &str) -> String {
 
 /// A fetched page: rows oldest-first for display plus the older-page cursor.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Page {
-    pub rows: Vec<Value>,
+struct Page {
+    rows: Vec<Value>,
     /// `before_seq` for the next older page; `None` only once a probe returned no rows.
-    pub older: Option<i64>,
+    older: Option<i64>,
 }
 
 /// `newest_first` was fetched with `limit + 1`. A short page is NOT proof of the start:
 /// the server drops rows whose stored JSON fails to parse after applying its SQL LIMIT, so
 /// older valid rows may still exist. Keep paging from the oldest returned seq and declare
 /// the start of stored history only when a page comes back empty.
-pub(crate) fn split_page(mut newest_first: Vec<Value>, limit: usize) -> Page {
+fn split_page(mut newest_first: Vec<Value>, limit: usize) -> Page {
     newest_first.truncate(limit);
     let older = newest_first.last().and_then(seq);
     newest_first.reverse();
@@ -68,12 +67,12 @@ pub(crate) fn split_page(mut newest_first: Vec<Value>, limit: usize) -> Page {
     }
 }
 
-pub(crate) fn seq(row: &Value) -> Option<i64> {
+fn seq(row: &Value) -> Option<i64> {
     row.get("seq").and_then(Value::as_i64)
 }
 
 /// Char-boundary clip; `None` when the text fits.
-pub(crate) fn clip(text: &str, max: usize) -> Option<&str> {
+fn clip(text: &str, max: usize) -> Option<&str> {
     text.char_indices().nth(max).map(|(at, _)| &text[..at])
 }
 
@@ -85,7 +84,7 @@ fn pretty(value: &Value) -> String {
 }
 
 /// Display parts: `(kind, label, body)`. Unknown shapes fall back to raw JSON, never dropped.
-pub(crate) fn parts(content: &Value) -> Vec<(String, String, String)> {
+fn parts(content: &Value) -> Vec<(String, String, String)> {
     let items: Vec<&Value> = match content {
         Value::Array(items) => items.iter().collect(),
         Value::Null => Vec::new(),
@@ -116,20 +115,14 @@ pub(crate) fn parts(content: &Value) -> Vec<(String, String, String)> {
         .collect()
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Nav {
-    Latest,
-    Before(i64),
-}
-
 #[component]
 pub fn TranscriptViewer() -> Element {
-    let initial = requested().unwrap_or_default();
+    let initial = use_hook(|| requested().unwrap_or_default());
     let mut agent = use_signal(|| initial.clone());
     let mut draft = use_signal(|| initial);
     let mut page_size = use_signal(|| 50u32);
-    // Cursor stack; the last entry is the page shown, earlier entries are newer pages.
-    let mut stack = use_signal(|| vec![Nav::Latest]);
+    // `before_seq` cursor stack (`None` = latest page); the last entry is shown.
+    let mut stack = use_signal(|| vec![None::<i64>]);
     let mut expanded = use_signal(HashSet::<(i64, usize)>::new);
     let mut jump = use_signal(String::new);
 
@@ -137,14 +130,10 @@ pub fn TranscriptViewer() -> Element {
     let page = use_resource(move || async move {
         let agent = agent();
         let limit = page_size();
-        let cursor = *stack.read().last().unwrap_or(&Nav::Latest);
+        let before = stack.read().last().copied().flatten();
         if agent.is_empty() {
             return Ok(None);
         }
-        let before = match cursor {
-            Nav::Latest => None,
-            Nav::Before(seq) => Some(seq),
-        };
         fetch_stored_history_page(&agent, limit + 1, before)
             .await
             .map(|rows| Some(split_page(rows, limit as usize)))
@@ -153,7 +142,7 @@ pub fn TranscriptViewer() -> Element {
     let mut open = move |id: String| {
         draft.set(id.clone());
         agent.set(id);
-        stack.set(vec![Nav::Latest]);
+        stack.set(vec![None]);
         expanded.write().clear();
     };
 
@@ -204,7 +193,7 @@ pub fn TranscriptViewer() -> Element {
                     button {
                         r#type: "button", disabled: older.is_none(),
                         onclick: move |_| if let Some(seq) = older {
-                            stack.write().push(Nav::Before(seq));
+                            stack.write().push(Some(seq));
                         },
                         "← Older"
                     }
@@ -215,7 +204,7 @@ pub fn TranscriptViewer() -> Element {
                     }
                     button {
                         r#type: "button", disabled: depth == 1,
-                        onclick: move |_| stack.set(vec![Nav::Latest]),
+                        onclick: move |_| stack.set(vec![None]),
                         "Latest"
                     }
                     span { class: "dt-range", "data-testid": "dt-range", "{range}{start}{latest}" }
@@ -260,7 +249,7 @@ pub fn TranscriptViewer() -> Element {
                             onchange: move |evt| {
                                 if let Ok(size) = evt.value().parse() {
                                     page_size.set(size);
-                                    stack.set(vec![Nav::Latest]);
+                                    stack.set(vec![None]);
                                 }
                             },
                             for size in PAGE_SIZES {
@@ -275,7 +264,7 @@ pub fn TranscriptViewer() -> Element {
                             if let Ok(seq) = jump().trim().parse::<i64>() {
                                 if seq > 0 {
                                     // Page ending at `seq` (inclusive).
-                                    stack.write().push(Nav::Before(seq.saturating_add(1)));
+                                    stack.write().push(Some(seq.saturating_add(1)));
                                 }
                             }
                         },
@@ -349,19 +338,21 @@ fn Clipped(text: String, id: (i64, usize), expanded: Signal<HashSet<(i64, usize)
     let open = expanded.read().contains(&id);
     let total = text.chars().count();
     let shown = if open { None } else { clip(&text, CLIP_CHARS) };
+    let label = if open {
+        "Collapse".to_string()
+    } else {
+        format!("Show all {total} chars")
+    };
     rsx! {
         pre { class: "dt-pre", {shown.unwrap_or(&text).to_string()} }
-        if shown.is_some() {
+        if open || shown.is_some() {
             button {
                 r#type: "button", class: "dt-more",
-                onclick: move |_| { expanded.write().insert(id); },
-                "Show all {total} chars"
-            }
-        } else if open {
-            button {
-                r#type: "button", class: "dt-more",
-                onclick: move |_| { expanded.write().remove(&id); },
-                "Collapse"
+                onclick: move |_| {
+                    let mut set = expanded.write();
+                    if open { set.remove(&id) } else { set.insert(id) };
+                },
+                "{label}"
             }
         }
     }

@@ -2,7 +2,7 @@ mod choices;
 mod model;
 mod view;
 
-use super::sections::{SectionGuardCommand, SectionTarget, SectionsInput};
+use super::sections::{Section, SectionTarget, SectionsInput};
 use crate::production::contract::{CreateCommitted, CreateControls, CreateOptions, CreateTarget};
 use dioxus::prelude::*;
 use model::Draft;
@@ -12,9 +12,7 @@ pub(super) struct PrecreateOutput {
     pub on_open: EventHandler<()>,
     pub resolve_create: Callback<CreateTarget, Option<CreateOptions>>,
     pub on_create_committed: EventHandler<CreateCommitted>,
-    pub targets: Vec<SectionTarget>,
-    pub read_targets: Callback<(), Vec<SectionTarget>>,
-    pub on_guard: Callback<SectionGuardCommand, bool>,
+    pub section: Section,
 }
 
 #[derive(Clone)]
@@ -131,8 +129,8 @@ pub(super) fn use_precreate(input: SectionsInput, controls: CreateControls) -> P
         };
         vec![active.guard_target(&value)]
     });
-    let on_guard = use_callback(move |command| {
-        if !matches!(command,SectionGuardCommand::Discard(ref id) if id=="precreate") {
+    let on_discard = use_callback(move |id: String| {
+        if id != "precreate" {
             return false;
         }
         let Ok(active) = current.try_peek() else {
@@ -154,9 +152,11 @@ pub(super) fn use_precreate(input: SectionsInput, controls: CreateControls) -> P
         on_open,
         resolve_create,
         on_create_committed,
-        targets,
-        read_targets,
-        on_guard,
+        section: Section {
+            targets,
+            read_targets,
+            on_discard,
+        },
     }
 }
 
@@ -172,7 +172,7 @@ mod callback_tests {
         committed: EventHandler<CreateCommitted>,
         open: EventHandler<()>,
         targets: Callback<(), Vec<SectionTarget>>,
-        guard: Callback<SectionGuardCommand, bool>,
+        discard: Callback<String, bool>,
     }
     thread_local! {
         static TARGET: RefCell<CreateTarget> = RefCell::new(target("a", 1));
@@ -213,8 +213,8 @@ mod callback_tests {
                 resolve: output.resolve_create,
                 committed: output.on_create_committed,
                 open: output.on_open,
-                targets: output.read_targets,
-                guard: output.on_guard,
+                targets: output.section.read_targets,
+                discard: output.section.on_discard,
             }))
         });
         rsx! {}

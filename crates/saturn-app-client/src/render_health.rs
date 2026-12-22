@@ -1,7 +1,7 @@
-use crate::helpers::dom::add_listener;
 use dioxus::core::{generation, schedule_update};
 use dioxus::prelude::*;
 use gloo_timers::callback::Interval;
+use saturn_app_client::dom::add_listener;
 use std::{cell::Cell, rc::Rc};
 
 pub mod desktop;
@@ -34,10 +34,7 @@ pub fn install_panic_hook() {
             (source_key(loc.file()), loc.line(), loc.column())
         });
         desktop::signal(&format!("panic,{key},{line},{col}"));
-        if let Some(banner) = web_sys::window()
-            .and_then(|w| w.document())
-            .and_then(|d| d.get_element_by_id("saturn-recovery"))
-        {
+        if let Some(banner) = saturn_app_client::dom::by_id("saturn-recovery") {
             let _ = banner.set_attribute("data-fatal", "");
             let _ = banner.remove_attribute("hidden");
         }

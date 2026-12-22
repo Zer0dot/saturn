@@ -17,11 +17,6 @@
     --ui-mono: ui-monospace, SFMono-Regular, monospace;
     --ui-radius-control: 6px;
     --ui-radius-panel: 11px;
-    --ui-space-1: 4px;
-    --ui-space-2: 8px;
-    --ui-space-3: 12px;
-    --ui-space-4: 16px;
-    --ui-space-5: 24px;
     --ui-fast: 140ms;
     --ui-shadow: 0 30px 90px #000b;
     color-scheme: dark;
@@ -85,7 +80,7 @@
 .saturn-ui .ui-settings-content h3 { font-size: 12px; font-weight: 650; margin: 24px 0 8px; }
 .saturn-ui .ui-setting-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 16px 0; border-bottom: 1px solid var(--ui-divider); }
 .saturn-ui .ui-setting-row label { flex: 1; }
-.saturn-ui .ui-value, .saturn-ui .ui-secondary { color: var(--ui-muted); }
+.saturn-ui .ui-secondary { color: var(--ui-muted); }
 .saturn-ui .ui-toggle { accent-color: var(--ui-accent); width: 17px; height: 17px; flex-shrink: 0; }
 .saturn-ui .ui-select { max-width: 100%; border: 1px solid var(--ui-border); border-radius: var(--ui-radius-control); background: var(--ui-surface); color: var(--ui-text); min-height: 34px; padding: 6px 28px 6px 10px; }
 .saturn-ui .ui-field-label { display: block; font-weight: 600; }
@@ -98,7 +93,6 @@
 .saturn-ui .ui-base { margin-top: 28px; color: var(--ui-muted); }
 .saturn-ui .ui-base summary { cursor: pointer; }
 .saturn-ui .ui-base pre { white-space: pre-wrap; overflow-wrap: anywhere; font: 11px/1.6 var(--ui-mono); padding: 12px; background: var(--ui-bg); border-radius: var(--ui-radius-control); }
-.saturn-ui .ui-close-guard { padding: 12px 20px; border-top: 1px solid var(--ui-divider); background: var(--ui-surface); display: flex; align-items: center; gap: 12px; flex-wrap: wrap; flex-shrink: 0; }
 @media (max-width: 640px) {
     .saturn-ui.ui-dialog { width: calc(100vw - 24px); max-height: calc(100dvh - 24px); }
     .saturn-ui.ui-dialog.ui-settings-dialog { width: calc(100vw - 24px); height: calc(100dvh - 24px); max-height: calc(100dvh - 24px); }

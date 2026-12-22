@@ -1,3 +1,4 @@
+use super::panel::Picker;
 use super::*;
 use crate::surfaces::{EditorKind, EditorRequest};
 use crate::ui::EditorState;
@@ -22,31 +23,31 @@ fn model() -> SharedEditorModel {
         associations: vec!["Atlas".into(), "Lyra".into()],
         baseline: draft.clone(),
         draft,
-        scope: EditScope::Shared,
-        baseline_scope: EditScope::Shared,
         mode: CommitMode::Edit,
         state: EditorState::Ready,
         readonly: false,
         loading: false,
-        confirm_discard: false,
         credentials: CredentialStatus::NotRequired,
         connection_status: None,
-        next_fire: None,
     }
+}
+
+fn http_model() -> SharedEditorModel {
+    let mut model = model();
+    model.request.kind = EditorKind::Http;
+    model.draft = http();
+    model.baseline = model.draft.clone();
+    model
 }
 
 fn http() -> EditorDraft {
     EditorDraft::Http(HttpDraft {
         name: "Fixture".into(),
         url: "https://example.invalid/path".into(),
-        method: "GET".into(),
-        headers: "{}".into(),
-        body_schema: "{}".into(),
         tool_name: "fixture_http".into(),
         description: "Local fixture".into(),
         auth_kind: "bearer".into(),
-        response_mode: "inline".into(),
-        max_response_bytes: "2097152".into(),
+        ..Default::default()
     })
 }
 
@@ -65,7 +66,6 @@ fn controls() -> ModelControls {
         effort: EffortSelection::Inherit,
         efforts: fields::choices(&[("off", "Off · explicit"), ("low", "Low"), ("high", "High")]),
         inherited_effort: "tier effort".into(),
-        fallback: FallbackSelection::CanvasDefault,
     }
 }
 
@@ -85,7 +85,6 @@ fn loadout() -> LoadoutModel {
         instance_id: "loadout-atlas-fixture".into(),
         agent_id: "atlas-fixture".into(),
         name: "Atlas".into(),
-        role: "Research and synthesis".into(),
         model: controls(),
         scouts: Scouts::from_fn(|_| controls()),
         instructions: "Be precise about evidence and uncertainty.".into(),
@@ -101,8 +100,6 @@ fn loadout() -> LoadoutModel {
             item("schedule-fixture", "Morning review", EditorKind::Schedule),
             item("watcher-fixture", "Example watcher", EditorKind::Watcher),
         ],
-        keep_workspace: true,
-        workspace_status: "Protected by Keep workspace".into(),
         readonly: false,
         saving: false,
         loading: false,
@@ -118,20 +115,24 @@ fn render(root: fn() -> Element) -> String {
     dioxus_ssr::render(&dom)
 }
 
+fn render_with<P: Clone + 'static>(root: fn(P) -> Element, props: P) -> String {
+    let mut dom = VirtualDom::new_with_props(root, props);
+    dom.rebuild_in_place();
+    dioxus_ssr::render(&dom)
+}
+
+fn section<'a>(html: &'a str, slug: &str) -> &'a str {
+    let start = html
+        .split(&format!("data-section=\"{slug}\""))
+        .nth(1)
+        .unwrap();
+    start.split("</section>").next().unwrap()
+}
+
 #[test]
-fn clean_editor_is_a_noop_and_explicit_variant_is_a_real_change() {
-    let mut model = model();
-    assert!(!model.dirty());
-    assert!(!model.can_apply());
-    model.request.kind = EditorKind::Http;
-    model.draft = http();
-    model.baseline = model.draft.clone();
-    model.scope = EditScope::AgentVariant;
-    assert!(model.dirty());
-    assert!(model.can_apply());
-    model.baseline_scope = EditScope::AgentVariant;
-    assert!(!model.dirty());
-    assert!(!model.can_apply());
+fn clean_editor_is_a_noop() {
+    assert!(!model().dirty());
+    assert!(!model().can_apply());
 }
 
 #[test]
@@ -237,7 +238,6 @@ fn shared_skill_dialog_contains_coherent_body_files_and_impact_without_rename_de
     assert!(html.contains("A shared instruction draft"));
     assert!(html.contains("Reference draft"));
     assert!(html.contains("for=\"editor-test-Body\""));
-    assert!(html.contains("id=\"editor-test-file-0-path\""));
     assert!(!html.contains("Rename"));
     assert!(!html.contains("Delete skill"));
 }
@@ -259,27 +259,28 @@ fn conflict_keeps_controlled_body_and_reset_route_while_disabling_apply() {
 }
 
 #[test]
-fn dirty_guard_and_readonly_are_explicit_not_silent_save_paths() {
-    let html = render(|| {
+fn readonly_editor_is_badged_and_cannot_apply() {
+    fn dirty_editor(readonly: bool) -> Element {
         let mut model = model();
-        model.confirm_discard = true;
-        model.readonly = true;
+        model.draft.set_field(EditorField::Body, "Changed".into());
+        model.readonly = readonly;
         rsx! { SharedEditor { model, on_intent: |_| {} } }
-    });
-    assert!(html.contains("Discard unapplied changes?"));
-    assert!(html.contains("Keep editing"));
-    assert!(html.contains("Discard changes"));
+    }
+    fn apply_button(html: &str) -> &str {
+        let (before, _) = html.split_once(">Apply<").unwrap();
+        before.rsplit("<button").next().unwrap()
+    }
+    let writable = render_with(dirty_editor, false);
+    assert!(!apply_button(&writable).contains("disabled=true"));
+    let html = render_with(dirty_editor, true);
     assert!(html.contains("Read only"));
-    assert!(!html.contains(">Apply<"));
+    assert!(apply_button(&html).contains("disabled=true"), "{html}");
 }
 
 #[test]
 fn http_credentials_are_placeholder_only_and_auth_kind_is_immutable_on_edit() {
     let html = render(|| {
-        let mut model = model();
-        model.request.kind = EditorKind::Http;
-        model.draft = http();
-        model.baseline = model.draft.clone();
+        let mut model = http_model();
         model.credentials = CredentialStatus::Configured;
         rsx! { SharedEditor { model, on_intent: |_| {} } }
     });
@@ -296,8 +297,11 @@ fn loadout_uses_one_panel_and_preserves_inherit_separate_from_explicit_off() {
         let model = loadout();
         rsx! { LoadoutView { model, on_intent: |_| {} } }
     });
-    assert_eq!(html.matches("class=\"loadout-panel\"").count(), 1);
-    assert!(html.contains("Keep workspace"));
+    assert_eq!(
+        html.matches("class=\"loadout-panel loadout-embedded\"")
+            .count(),
+        1
+    );
     assert!(html.contains("Inherit · tier effort"));
     assert!(html.contains("Off · explicit"));
     for scout in Scout::ALL {
@@ -328,23 +332,11 @@ fn skill_and_http_drafts_validate_and_only_http_create_applies() {
 #[test]
 fn shared_skill_and_http_auth_guards_remain_stricter_than_dirty_state() {
     let mut model = model();
-    model.scope = EditScope::AgentVariant;
-    assert!(!model.can_apply());
-    model.scope = EditScope::Shared;
     model.mode = CommitMode::Create;
     assert!(!model.can_apply());
-    model.request.kind = EditorKind::Http;
-    model.draft = http();
-    model.baseline = model.draft.clone();
-    model.mode = CommitMode::Edit;
+    let mut model = http_model();
     model.draft.set_field(EditorField::AuthKind, "basic".into());
     assert!(!model.can_apply());
-    model.draft = model.baseline.clone();
-    model.scope = EditScope::AgentVariant;
-    model.request.agent_id = None;
-    assert!(!model.can_apply());
-    model.request.agent_id = Some("agent-test".into());
-    assert!(model.can_apply());
 }
 
 #[test]
@@ -352,7 +344,7 @@ fn composed_loadout_leaves_its_title_and_scrolling_to_the_frame() {
     let html = render(|| {
         let mut model = loadout();
         model.readonly = true;
-        rsx! { LoadoutView { model, show_heading: false, on_intent: |_| {} } }
+        rsx! { LoadoutView { model, on_intent: |_| {} } }
     });
     assert!(html.contains("loadout-embedded"));
     assert!(!html.contains("<h2>Loadout</h2>"));
@@ -361,67 +353,98 @@ fn composed_loadout_leaves_its_title_and_scrolling_to_the_frame() {
 }
 
 #[test]
-fn controlled_loadout_capabilities_hide_unsupported_mutations() {
-    let html = render(|| {
-        let mut model = loadout();
-        model.model.selection = ModelSelection::Direct("test".into());
-        model.picker = Some(AttachmentPicker {
-            kind: PickerKind::Skills,
-            query: String::new(),
-            available: Vec::new(),
-            loading: false,
-            error: None,
-        });
-        rsx! { LoadoutView { model, on_intent: |_| {}, capabilities: LoadoutCapabilities {
-            role: false, fallback: false, keep_workspace: false,
-            skill_attach: false, skill_remove: false, skill_edit: false,
-            integration_attach: false, integration_remove: false, integration_edit: true,
-            edit_kinds: Some(vec![EditorKind::Http]),
-        } } }
-    });
-    assert!(html.contains("Agent instructions"));
-    for unavailable in [
-        "Discovery role",
-        "Keep workspace",
-        "Add skills",
-        "Add integrations",
-        "Fallback",
-        "Remove ",
-    ] {
-        assert!(
-            !html.contains(unavailable),
-            "unexpected unsupported control: {unavailable}"
-        );
+fn every_attachment_can_be_removed_but_only_skills_and_http_edited() {
+    let html = render(|| rsx! { LoadoutView { model: loadout(), on_intent: |_| {} } });
+    for label in ["Add skills", "Add integrations", "Add schedule"] {
+        assert!(html.contains(label), "{label}");
     }
     let catalogue = loadout();
-    for item in catalogue.skills.iter().chain(catalogue.integrations.iter()) {
+    for item in catalogue.skills.iter().chain(&catalogue.integrations) {
+        assert!(html.contains(&format!("Remove {}", item.name)));
         assert_eq!(
             html.contains(&format!("Edit {}", item.name)),
-            item.kind == EditorKind::Http
+            matches!(item.kind, EditorKind::Skill | EditorKind::Http),
+            "{}",
+            item.name
+        );
+    }
+}
+
+#[component]
+fn PickerHarness(picker: AttachmentPicker, schedules: bool) -> Element {
+    rsx! { Picker { prefix: "picker-test", picker, schedules, disabled: false, on_intent: |_| {} } }
+}
+
+#[test]
+fn picker_matches_name_or_detail_and_splits_schedules_from_integrations() {
+    let available = vec![
+        item("http-fixture", "Example HTTP", EditorKind::Http),
+        AttachedItem {
+            detail: "Tue 09:00".into(),
+            ..item("s1", "Nightly digest", EditorKind::Schedule)
+        },
+    ];
+    let both: &[&str] = &["Example HTTP", "Nightly digest"];
+    for (kind, schedules, query, shown) in [
+        (PickerKind::Integrations, false, "", &["Example HTTP"][..]),
+        (PickerKind::Integrations, true, "", &["Nightly digest"][..]),
+        (
+            PickerKind::Integrations,
+            true,
+            "  TUE ",
+            &["Nightly digest"][..],
+        ),
+        (
+            PickerKind::Integrations,
+            false,
+            "example http",
+            &["Example HTTP"][..],
+        ),
+        (PickerKind::Skills, false, "", both),
+        (PickerKind::Integrations, false, "tue", &[][..]),
+    ] {
+        let picker = AttachmentPicker {
+            kind,
+            query: query.into(),
+            available: available.clone(),
+            loading: false,
+            error: None,
+        };
+        let html = render_with(PickerHarness, PickerHarnessProps { picker, schedules });
+        for name in both {
+            let attach = format!("Attach {name}");
+            assert_eq!(
+                html.contains(&attach),
+                shown.contains(name),
+                "{query:?}: {name}"
+            );
+        }
+        assert_eq!(
+            html.contains("No matching items"),
+            shown.is_empty(),
+            "{query:?}"
         );
     }
 }
 
 #[test]
-fn editor_capabilities_hide_variant_response_policy_and_unsupported_auth() {
-    let html = render(|| {
-        let mut model = model();
-        model.request.kind = EditorKind::Http;
-        model.draft = http();
-        model.baseline = model.draft.clone();
-        rsx! { SharedEditor { model, on_intent: |_| {}, allow_agent_variant: false,
-        allow_response_settings: false, http_auth_kinds: Some(vec!["none".to_string()]) } }
-    });
-    assert!(!html.contains("Apply changes to"));
-    assert!(!html.contains("Response mode"));
-    assert!(!html.contains("Response limit"));
-    assert!(!html.contains("value=\"bot\""));
-    assert!(html.contains("value=\"none\""));
+fn only_an_existing_http_definition_offers_url_inline_auth_and_a_test() {
+    fn editor(mode: CommitMode) -> Element {
+        let mut model = http_model();
+        model.mode = mode;
+        rsx! { SharedEditor { model, on_intent: |_| {} } }
+    }
+    for (mode, existing) in [(CommitMode::Create, false), (CommitMode::Edit, true)] {
+        let html = render_with(editor, mode);
+        assert!(html.contains("value=\"bot\"") && html.contains("value=\"none\""));
+        assert_eq!(html.contains("value=\"url_inline\""), existing);
+        assert_eq!(html.contains("Test saved HTTP definition"), existing);
+    }
 }
 
 #[test]
-fn shared_skill_editor_can_keep_supporting_files_read_only() {
-    fn app() -> Element {
+fn shared_skill_editor_shows_supporting_files_read_only() {
+    let html = render(|| {
         let mut model = model();
         model.draft = EditorDraft::Skill(SkillDraft {
             body: "Editable main body".into(),
@@ -430,11 +453,8 @@ fn shared_skill_editor_can_keep_supporting_files_read_only() {
                 content: "Read-only context".into(),
             }],
         });
-        rsx! { SharedEditor {model, allow_supporting_file_edit:false, on_intent:move |_| {}} }
-    }
-    let mut dom = VirtualDom::new(app);
-    dom.rebuild_in_place();
-    let html = dioxus_ssr::render(&dom);
+        rsx! { SharedEditor { model, on_intent: |_| {} } }
+    });
     assert!(html.contains("Editable main body"));
     assert!(html.contains("reference.md") && html.contains("Read-only context"));
     assert!(!html.contains("Add supporting file"));
@@ -449,20 +469,13 @@ fn sectioned_loadout() -> LoadoutModel {
         .retain(|item| item.kind != EditorKind::Schedule);
     model.integrations.extend([
         AttachedItem {
-            id: "s1".into(),
-            name: "Nightly digest".into(),
             detail: "Tue 09:00".into(),
-            kind: EditorKind::Schedule,
-            human_pinned: false,
-            paused: false,
+            ..item("s1", "Nightly digest", EditorKind::Schedule)
         },
         AttachedItem {
-            id: "s2".into(),
-            name: "Weekly audit".into(),
             detail: "paused".into(),
-            kind: EditorKind::Schedule,
-            human_pinned: false,
             paused: true,
+            ..item("s2", "Weekly audit", EditorKind::Schedule)
         },
     ]);
     model
@@ -511,37 +524,31 @@ fn collapsed_sections_summarise_values_and_split_schedules_from_integrations() {
         None
     );
 
-    let html = render(
-        || rsx! { LoadoutView { model: sectioned_loadout(), show_heading: false, on_intent: |_| {} } },
+    let html = render(|| rsx! { LoadoutView { model: sectioned_loadout(), on_intent: |_| {} } });
+    let slugs: Vec<_> = html
+        .split("data-section=\"")
+        .skip(1)
+        .map(|rest| rest.split('"').next().unwrap())
+        .collect();
+    assert_eq!(
+        slugs,
+        [
+            "agent",
+            "model",
+            "instructions",
+            "skills",
+            "integrations",
+            "schedules",
+            "advanced"
+        ]
     );
-    let section = |slug: &str| {
-        html.split(&format!("data-section=\"{slug}\""))
-            .nth(1)
-            .unwrap()
-            .split("</section>")
-            .next()
-            .unwrap()
-            .to_owned()
-    };
-    for slug in [
-        "agent",
-        "model",
-        "instructions",
-        "skills",
-        "integrations",
-        "schedules",
-        "advanced",
-    ] {
-        assert!(html.contains(&format!("data-section=\"{slug}\"")), "{slug}");
-    }
-    assert!(!html.contains("data-section=\"work\""));
-    let schedules = section("schedules");
+    let schedules = section(&html, "schedules");
     assert!(
         schedules.contains("Nightly digest")
             && schedules.contains("Weekly audit")
             && schedules.contains("paused")
     );
-    assert!(!section("integrations").contains("Nightly digest"));
+    assert!(!section(&html, "integrations").contains("Nightly digest"));
     assert!(html.contains("Add schedule"));
 }
 
@@ -553,28 +560,14 @@ fn open_state_is_shared_across_agents_and_collapsed_bodies_are_inert() {
     open.toggle(SectionId::Model);
     assert!(open.is_open(SectionId::Agent) && !open.is_open(SectionId::Model));
 
-    let html = render(
-        || rsx! { LoadoutView { model: sectioned_loadout(), show_heading: false, on_intent: |_| {} } },
-    );
-    let agent = html
-        .split("data-section=\"agent\"")
-        .nth(1)
-        .unwrap()
-        .split("</section>")
-        .next()
-        .unwrap();
+    let html = render(|| rsx! { LoadoutView { model: sectioned_loadout(), on_intent: |_| {} } });
+    let agent = section(&html, "agent");
     assert!(agent.contains("aria-expanded=\"false\""));
     assert!(agent.contains("inert=\"true\""));
     assert!(agent.contains("ui-shell-branch-body"));
     // Collapsed bodies stay mounted so staged drafts survive.
     assert!(agent.contains("value=\"Atlas\""));
-    let model = html
-        .split("data-section=\"model\"")
-        .nth(1)
-        .unwrap()
-        .split("</section>")
-        .next()
-        .unwrap();
+    let model = section(&html, "model");
     assert!(model.contains("aria-expanded=\"true\""));
     assert!(!model.contains("inert="));
 }
@@ -584,7 +577,7 @@ fn changed_dot_and_apply_footer_follow_unapplied_state() {
     fn view(unapplied: bool) -> Element {
         let mut model = sectioned_loadout();
         model.changed.model = unapplied;
-        rsx! { LoadoutView { model, show_heading: false, on_intent: |_| {}, unapplied,
+        rsx! { LoadoutView { model, on_intent: |_| {}, unapplied,
         footer: rsx! { button { "Apply changes" } } } }
     }
     let clean = render(|| view(false));
@@ -592,14 +585,7 @@ fn changed_dot_and_apply_footer_follow_unapplied_state() {
     let footer = clean.split("loadout-apply-footer").nth(1).unwrap();
     assert!(footer.contains("data-open=\"false\"") && footer.contains("inert=\"true\""));
     let dirty = render(|| view(true));
-    let model = dirty
-        .split("data-section=\"model\"")
-        .nth(1)
-        .unwrap()
-        .split("</section>")
-        .next()
-        .unwrap();
-    assert!(model.contains("aria-label=\"Changed\""));
+    assert!(section(&dirty, "model").contains("aria-label=\"Changed\""));
     let footer = dirty
         .split("loadout-apply-footer")
         .nth(1)

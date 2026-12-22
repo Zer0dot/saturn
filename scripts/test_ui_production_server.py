@@ -31,10 +31,10 @@ class TransportTest(unittest.TestCase):
         self.thread.join()
         self.directory.cleanup()
 
-    def request(self, path, method="GET", body=None):
+    def request(self, path, method="GET", body=None, headers={}):
         req = urllib.request.Request(self.base + path, method=method,
                                      data=json.dumps(body).encode() if body is not None else None,
-                                     headers={"Content-Type": "application/json"})
+                                     headers={"Content-Type": "application/json", **headers})
         try:
             response = urllib.request.urlopen(req, timeout=3)
         except urllib.error.HTTPError as response:
@@ -101,16 +101,69 @@ class TransportTest(unittest.TestCase):
         self.assertEqual((first[0], second[0]), (201, 201))
         self.assertNotEqual(first[1]["id"], second[1]["id"])
 
-    def test_history_pages_respect_order_and_exclusive_cursor(self):
-        route = "/api/v1/agents/atlas/history"
-        for query, expected in [("", [1, 2]), ("?order=asc&offset=1", [2]),
-                                ("?order=desc&limit=1", [2]), ("?order=desc&before_seq=2", [1])]:
-            status, rows = self.request(route + query)
-            self.assertEqual(status, 200)
-            self.assertEqual([row["seq"] for row in rows], expected)
-        for query in ["offset=-1", "limit=0", "limit=501", "before_seq=0", "before_seq=2&offset=1"]:
-            status, error = self.request(route + "?" + query)
-            self.assertEqual((status, error["code"]), (400, "invalid_query_param"))
+    def sync(self, body, agent="atlas", viewer="test-user"):
+        return self.request(f"/api/v1/agents/{agent}/history/sync", "POST", body, {"Saturn-History-Viewer": viewer})
+
+    def page(self, body, mode, seqs, older=None, agent="atlas"):
+        status, page = self.sync(body, agent)
+        self.assertEqual((status, page["mode"], [row["seq"] for row in page["rows"]], page["older_cursor"]),
+                         (200, mode, seqs, older))
+        return page["checkpoint"]
+
+    def publish(self, name, **data):
+        self.request("/__test/control", "POST", {"events": [{"name": name, "data": {"agent_id": "atlas", **data}}]})
+
+    def test_history_sync_checkpoints_follow_the_runtime(self):
+        self.request("/__test/control", "POST", {"history": {"atlas": [
+            {"role": "user", "content": "Test", "created_at": 1, "seq": seq} for seq in range(10, 130, 10)]}})
+        self.assertEqual(self.page({}, "replace", [], agent="juniper")["seq"], "0")
+        head = self.page({"checkpoint": None, "before_seq": None}, "replace", list(range(10, 130, 10)))
+        self.assertEqual(head["seq"], "120")
+        self.page({"limit": 10}, "replace", list(range(30, 130, 10)), "30")
+        self.assertEqual(self.page({"checkpoint": head, "before_seq": "30", "limit": 10}, "older", [10, 20]), head)
+        self.page({"checkpoint": head, "before_seq": "120", "limit": 10}, "older", list(range(20, 120, 10)), "20")
+        self.assertEqual(self.page({"checkpoint": head}, "same", []), head)
+
+        self.publish("agent.history_updated", entry={"role": "assistant", "content": "New", "created_at": 2, "seq": 135})
+        latest = self.page({"checkpoint": head}, "append", [135])
+        self.assertEqual(latest, {"boot": head["boot"], "seq": "135"})
+        self.page({"checkpoint": {**head, "seq": "0"}, "limit": 50}, "append", [*range(10, 130, 10), 135])
+        self.page({"checkpoint": {**head, "seq": "10"}, "limit": 10}, "replace", [*range(40, 130, 10), 135], "40")
+        self.page({"checkpoint": {**latest, "boot": "earlier"}, "before_seq": "30", "limit": 10},
+                  "replace", [*range(40, 130, 10), 135], "40")
+        self.publish("agent.history_reverted", from_seq=20, deleted=12)
+        self.page({"checkpoint": latest}, "replace", [10])
+
+    def test_history_sync_receipts_are_private_to_their_sender_and_agent(self):
+        sent = [self.request("/api/v1/agents/atlas/priority", "POST", {"payload": "Test"})[1]["id"] for _ in range(3)]
+        elsewhere = self.request("/api/v1/agents/juniper/priority", "POST", {"payload": "Test"})[1]["id"]
+        inbox = self.server.state.snapshot()["inbox"]
+        inbox["atlas"].append({**inbox["atlas"][0], "id": "theirs", "sender": {"kind": "user", "id": "other"}})
+        self.request("/__test/control", "POST", {"inbox": inbox})
+        for message_id in sent[:2]:
+            self.publish("message.processed", id=message_id)
+        self.publish("agent.history_updated", entry={"role": "user", "content": "Test", "seq": 3, "message_id": sent[0]})
+        ids = [*sent, elsewhere, "theirs", "missing"]
+        self.assertEqual(self.sync({"receipt_ids": ids})[1]["receipts"], dict(zip(
+            ids, ["recorded", "processed", "pending", "unknown", "unknown", "unknown"])))
+        self.assertEqual(self.sync({})[1]["receipts"], {})
+
+    def test_history_sync_is_advertised_and_guarded(self):
+        with urllib.request.urlopen(self.base + "/api/v1/me") as response:
+            self.assertEqual(response.headers["Saturn-History-Sync"], "1")
+        for (status, code), reply in [((403, "viewer_changed"), self.sync({}, viewer="other")),
+                                      ((404, "not_found"), self.sync({}, agent="missing"))]:
+            self.assertEqual((reply[0], reply[1]["code"]), (status, code))
+        for invalid in [{"limit": 9}, {"limit": 51}, {"before_seq": "1"}, {"unknown": 1},
+                        *({"checkpoint": {"boot": "b", "seq": seq}} for seq in ("9223372036854775808", "+1", "", 1)),
+                        *({"checkpoint": {"boot": "b", "seq": "1"}, "before_seq": seq} for seq in ("0", "2")),
+                        {"checkpoint": {"boot": "", "seq": "1"}}, {"checkpoint": {"seq": "1"}},
+                        *({"receipt_ids": ids} for ids in ([""], ["x", "x"], ["\u00e9" * 65], [str(n) for n in range(33)]))]:
+            status, error = self.sync(invalid)
+            self.assertEqual((status, error["code"]), (400, "invalid_request"), invalid)
+        self.assertEqual(self.request("/api/v1/agents/atlas/history")[0], 501, "legacy paging fails closed")
+        self.request("/__test/control", "POST", {"authenticated": False})
+        self.assertEqual(self.sync({})[0], 401)
 
     def test_credentials_and_callback_payloads_redacted_in_logs(self):
         for route, body in [("/provider-keys", {"value": "SYNTHETIC_TEST_VALUE"}),

@@ -1,8 +1,14 @@
+use super::view::fade_edges;
 use super::*;
+use dioxus::prelude::{Element, VirtualDom};
+
+fn search(query: &str) -> Vec<ControlDestination> {
+    search_controls(CONTROLS, &Category::ALL, query)
+}
 
 #[test]
 fn settings_has_exact_confirmed_categories_and_controls_only_search() {
-    assert_eq!(Category::ALL.len(), 14);
+    assert_eq!(Category::ALL.len(), 13);
     assert_eq!(
         Category::ALL
             .iter()
@@ -10,38 +16,71 @@ fn settings_has_exact_confirmed_categories_and_controls_only_search() {
             .count(),
         3
     );
-    assert_eq!(search_controls("tokens")[0].category, Category::Models);
-    assert_eq!(search_controls("private-host")[0].id, "hosts");
-    assert!(search_controls("example skill").is_empty());
-    assert!(search_controls("   ").is_empty());
-    assert!(search_controls("EXA")
+    let ids: Vec<_> = CONTROLS.iter().map(|control| control.id).collect();
+    assert_eq!(
+        ids,
+        [
+            "files",
+            "agent-management",
+            "display-name",
+            "identity",
+            "bindings",
+            "provider",
+            "tier",
+            "context",
+            "guidance",
+            "search",
+            "github",
+            "hosts",
+            "tool-approval",
+            "execution",
+            "backup",
+            "diagnostics",
+            "scout-models",
+            "scouts",
+            "display",
+            "streaming",
+        ]
+    );
+    let keywords = |id| CONTROLS.iter().find(|c| c.id == id).unwrap().keywords;
+    assert_eq!(keywords("context"), "tokens compaction limits");
+    assert_eq!(keywords("tier"), "model effort default");
+    assert_eq!(
+        keywords("execution"),
+        "pause resume concurrency cap pending"
+    );
+    assert_eq!(search("tokens")[0].category, Category::Models);
+    assert_eq!(search("private-host")[0].id, "hosts");
+    assert!(search("example skill").is_empty());
+    assert!(search("   ").is_empty());
+    assert!(search("EXA")
         .iter()
         .all(|result| result.category == Category::Connections));
-    assert!(CONTROLS.iter().all(|control| !control.category.inventory()));
+    assert!(CONTROLS
+        .iter()
+        .all(|control| !matches!(control.category, Category::Integrations | Category::Skills)));
 }
 
 #[test]
-fn staged_forms_compare_actual_saved_values_and_do_not_commit_noops() {
-    let mut draft = FormDraft::new(&[("text", "saved")]);
-    draft.commit();
-    assert!(draft.state == crate::ui::EditorState::Ready);
-    draft.edit("text".into(), "changed".into());
+fn staged_forms_compare_actual_saved_values() {
+    let mut draft = FormDraft::new("saved");
+    draft.edit("changed".into());
     assert!(draft.dirty());
     draft.state = crate::ui::EditorState::Conflict;
-    draft.edit("text".into(), "saved".into());
+    draft.edit("saved".into());
     assert!(!draft.dirty());
     assert!(draft.state == crate::ui::EditorState::Ready);
 }
 
 #[test]
 fn pending_form_cannot_reset_or_edit_its_submitted_values() {
-    let mut draft = FormDraft::new(&[("text", "saved")]);
-    draft.edit("text".into(), "submitted".into());
+    let mut draft = FormDraft::new("saved");
+    draft.edit("submitted".into());
     draft.state = crate::ui::EditorState::Saving;
     draft.reset();
-    draft.edit("text".into(), "replacement".into());
-    assert_eq!(draft.value("text"), "submitted");
-    assert_eq!(draft.saved.get("text").unwrap(), "saved");
+    draft.edit("replacement".into());
+    assert_eq!(draft.text, "submitted");
+    assert_eq!(draft.saved, "saved");
     assert!(draft.state.is_busy());
 }
 
@@ -69,83 +108,63 @@ fn data(category: Category) -> SettingsData {
     SettingsData {
         open: true,
         category,
-        role: Role::Admin,
-        query: String::new(),
-        highlight: None,
         load: LoadState::Ready,
-        forms: [(
-            FormId::Instructions,
-            FormDraft::new(&[("text", "Keep updates concise.")]),
-        )]
-        .into_iter()
-        .collect(),
-        close_guard: false,
-        feedback: crate::ui::FeedbackState::Idle,
-        notice: None,
-        reduce_motion: false,
-        desktop_alerts: false,
-        alert_permission: String::new(),
-        email: String::new(),
-        verification: String::new(),
-        timezone: String::new(),
-        identity: String::new(),
-        sign_in_methods: Vec::new(),
-        shortcuts: Vec::new(),
-        shortcut_conflict: None,
-        users: Vec::new(),
-        invitation: None,
-        providers: Vec::new(),
-        configurations: Vec::new(),
-        model_efforts: Vec::new(),
-        search_credentials: Vec::new(),
-        repository_grants: Vec::new(),
-        tiers: Vec::new(),
-        hosts: Vec::new(),
+        instructions: FormDraft::new("Keep updates concise."),
         inventories: [
             (Category::Skills, skill.clone()),
             (Category::Integrations, item("Example integration")),
-            (Category::GeneratedTools, item("Example tool")),
         ]
         .into_iter()
         .map(|(category, item)| Inventory {
             category,
             state: LoadState::Ready,
-            query: String::new(),
-            kind: String::new(),
-            association: String::new(),
-            origin: String::new(),
-            status: String::new(),
-            selected: None,
             items: vec![item],
+            ..Default::default()
         })
         .collect(),
-        base_instructions: String::new(),
-        paused: false,
-        concurrency: String::new(),
-        cleanup: false,
-        cleanup_days: String::new(),
-        browser_connection: String::new(),
-        rtk_estimate: None,
-        deleted_agents: Vec::new(),
-        confirmation: None,
-        protected_request: None,
-        tool_approval: Default::default(),
+        ..Default::default()
     }
 }
 
-fn render_with(data: SettingsData, capabilities: SettingsCapabilities) -> String {
+fn render_with(data: SettingsData, categories: Vec<Category>) -> String {
     use dioxus::prelude::*;
-    fn root(props: (SettingsData, SettingsCapabilities)) -> Element {
-        let (data, capabilities) = props;
-        rsx! { SettingsView { data, capabilities, on_intent: |_| {}, on_editor_request: |_| {} } }
+    fn root(props: (SettingsData, Vec<Category>)) -> Element {
+        let (data, categories) = props;
+        rsx! { SettingsView { data, categories, controls: CONTROLS.to_vec(), on_intent: |_| {} } }
     }
-    let mut dom = VirtualDom::new_with_props(root, (data, capabilities));
+    let mut dom = VirtualDom::new_with_props(root, (data, categories));
     dom.rebuild_in_place();
     dioxus_ssr::render(&dom)
 }
 
 fn render(data: SettingsData) -> String {
-    render_with(data, SettingsCapabilities::default())
+    render_with(data, Category::ALL.to_vec())
+}
+
+fn render_inventory(data: SettingsData) -> String {
+    use dioxus::prelude::*;
+    fn root(data: SettingsData) -> Element {
+        rsx! { InventoryView { data, on_intent: |_| {}, on_editor_request: |_| {} } }
+    }
+    let mut dom = VirtualDom::new_with_props(root, data);
+    dom.rebuild_in_place();
+    dioxus_ssr::render(&dom)
+}
+
+pub(super) fn render_root(root: fn() -> Element) -> String {
+    let mut dom = VirtualDom::new(root);
+    dom.rebuild_in_place();
+    dioxus_ssr::render(&dom)
+}
+
+/// The attributes of the first `<textarea>` on the page.
+pub(super) fn textarea(page: &str) -> &str {
+    page.split_once("<textarea")
+        .unwrap()
+        .1
+        .split_once('>')
+        .unwrap()
+        .0
 }
 
 fn skills_inventory(data: &mut SettingsData) -> &mut Inventory {
@@ -156,7 +175,7 @@ fn skills_inventory(data: &mut SettingsData) -> &mut Inventory {
 }
 
 #[test]
-fn pending_save_disables_discard_and_only_the_pending_editor_controls() {
+fn a_pending_save_locks_the_instructions_editor_and_an_edit_does_not() {
     fn button_attributes<'a>(html: &'a str, label: &str) -> &'a str {
         html.split_once(label)
             .unwrap()
@@ -165,83 +184,59 @@ fn pending_save_disables_discard_and_only_the_pending_editor_controls() {
             .unwrap()
             .1
     }
-    fn textarea_disabled(html: &str) -> bool {
-        html.split_once("<textarea")
-            .unwrap()
-            .1
-            .split_once('>')
-            .unwrap()
-            .0
-            .contains("disabled")
-    }
     let mut pending = data(Category::Instructions);
-    pending.close_guard = true;
-    let mut form = FormDraft::new(&[("text", "saved")]);
-    form.edit("text".into(), "submitted guidance".into());
-    form.state = crate::ui::EditorState::Saving;
-    pending.forms.insert(FormId::Instructions, form);
+    pending.instructions.edit("submitted guidance".into());
+    pending.instructions.state = crate::ui::EditorState::Saving;
     let html = render(pending);
-    assert!(button_attributes(&html, "Discard &#38; close").contains("disabled"));
     assert!(button_attributes(&html, ">Reset</button>").contains("disabled"));
-    assert!(textarea_disabled(&html));
+    assert!(textarea(&html).contains("disabled"));
 
-    let mut other = data(Category::Instructions);
-    other.close_guard = true;
-    let mut account = FormDraft::new(&[("name", "saved")]);
-    account.edit("name".into(), "submitted name".into());
-    account.state = crate::ui::EditorState::Saving;
-    other.forms.insert(FormId::Account, account);
-    let mut instructions = FormDraft::new(&[("text", "saved")]);
-    instructions.edit("text".into(), "other draft".into());
-    other.forms.insert(FormId::Instructions, instructions);
-    let html = render(other);
+    let mut edited = data(Category::Instructions);
+    edited.instructions.edit("new draft".into());
+    let html = render(edited);
     assert!(!html.contains("<fieldset"));
     assert!(!button_attributes(&html, ">Reset</button>").contains("disabled"));
     assert!(!button_attributes(&html, ">Apply</button>").contains("disabled"));
-    assert!(!textarea_disabled(&html));
-    assert!(button_attributes(&html, "Discard &#38; close").contains("disabled"));
+    assert!(!textarea(&html).contains("disabled"));
 }
 
 #[test]
-fn every_category_renders_for_both_roles_without_runtime_context() {
-    for role in [Role::Admin, Role::Member] {
-        for category in Category::ALL {
-            let html = render(SettingsData {
-                role,
-                ..data(category)
-            });
-            let heading = html
-                .split_once("<h2>")
-                .and_then(|(_, tail)| tail.split_once("</h2>"))
-                .map(|(heading, _)| heading);
-            let expected = category.label().replace('&', "&#38;");
-            assert_eq!(
-                heading,
-                Some(expected.as_str()),
-                "{} heading: {html}",
-                category.label()
-            );
-            assert!(!html.contains("type=\"password\""));
-            let fallback = html.contains("Not available on this backend");
-            match category {
-                Category::Skills => assert!(html.contains("Example skill")),
-                Category::Integrations => assert!(html.contains("Example integration")),
-                Category::GeneratedTools => assert!(html.contains("Example tool")),
-                Category::Instructions => assert!(html.contains("<textarea") && !fallback),
-                _ => assert!(fallback, "{} without content: {html}", category.label()),
-            }
+fn every_category_renders_without_runtime_context() {
+    for category in Category::ALL {
+        let html = render(data(category));
+        let heading = html
+            .split_once("<h2>")
+            .and_then(|(_, tail)| tail.split_once("</h2>"))
+            .map(|(heading, _)| heading);
+        let expected = category.label().replace('&', "&#38;");
+        assert_eq!(
+            heading,
+            Some(expected.as_str()),
+            "{} heading: {html}",
+            category.label()
+        );
+        assert!(!html.contains("type=\"password\""));
+        let fallback = html.contains("Not available on this backend");
+        if category == Category::Instructions {
+            assert!(html.contains("<textarea") && !fallback);
+        } else {
+            assert!(fallback, "{} without content: {html}", category.label());
         }
+    }
+    for (category, name) in [
+        (Category::Skills, "Example skill"),
+        (Category::Integrations, "Example integration"),
+    ] {
+        let html = render_inventory(data(category));
+        assert!(html.contains(name) && !html.contains("type=\"password\""));
     }
 }
 
 #[test]
-fn category_rail_lists_only_capability_allowed_categories() {
+fn category_rail_lists_only_offered_categories() {
     let html = render_with(
         data(Category::Instructions),
-        SettingsCapabilities {
-            categories: Some(vec![Category::General, Category::Instructions]),
-            ..Default::default()
-        },
+        vec![Category::General, Category::Instructions],
     );
     let rail = html
         .split_once("settings-category-strip")
@@ -258,52 +253,27 @@ fn category_rail_lists_only_capability_allowed_categories() {
 fn complete_metadata_and_private_fields_are_distinct_from_secret_values() {
     let mut data = data(Category::Skills);
     skills_inventory(&mut data).selected = Some("example-skill".into());
-    let html = render(data);
+    let html = render_inventory(data);
     assert!(html.contains("Open shared skill editor"));
     assert!(html.contains("reference.md"));
     assert!(!html.contains("who attached"));
     assert!(!html.contains("type=\"password\""));
+    assert!(!html.contains("settings-badge"));
+    let html = render_inventory(self::data(Category::Integrations));
+    assert!(
+        html.contains("</h3><span class=\"settings-badge\">"),
+        "inspector heading without actions keeps the bare badge: {html}"
+    );
+    assert!(!html.contains("settings-card-actions"));
 }
 
 #[test]
-fn capability_search_never_routes_to_unavailable_controls() {
-    let capabilities = SettingsCapabilities {
-        categories: Some(vec![
-            Category::Account,
-            Category::Models,
-            Category::Instructions,
-        ]),
-        forms: Some(vec![FormId::Account, FormId::Tier, FormId::Instructions]),
-        tier_fallback: false,
-        ..Default::default()
-    };
-    assert!(capabilities.search("private-host").is_empty());
-    assert!(capabilities.search("tokens").is_empty());
-    assert!(capabilities.search("fallback").is_empty());
-    assert_eq!(capabilities.search("effort")[0].id, "tier");
-    assert!(SettingsCapabilities::default().allows(Category::Runtime));
-    assert!(SettingsCapabilities::default().allows_form(FormId::Provider));
-}
-
-#[test]
-fn unknown_inventory_membership_is_not_rendered_as_unattached_or_filtered() {
-    for selected in [false, true] {
-        let mut data = data(Category::Skills);
-        let inventory = skills_inventory(&mut data);
-        inventory.association = "not-a-known-agent".into();
-        inventory.selected = selected.then(|| inventory.items[0].id.clone());
-        let html = render_with(
-            data,
-            SettingsCapabilities {
-                inventory_associations: false,
-                ..Default::default()
-            },
-        );
-        assert!(!html.contains("Unattached") && !html.contains("agent(s)"));
-        assert!(!html.contains("<dt>Agents</dt>"));
-        assert!(!html.contains("No matching definitions"));
-        assert!(!html.contains("settings-filter\">Agent"));
-    }
+fn search_never_routes_to_categories_that_are_not_offered() {
+    let offered = [Category::Account, Category::Models, Category::Instructions];
+    let search = |query| search_controls(CONTROLS, &offered, query);
+    assert!(search("private-host").is_empty());
+    assert!(search("fallback").is_empty());
+    assert_eq!(search("effort")[0].id, "tier");
 }
 
 #[test]
@@ -330,32 +300,65 @@ fn inventory_association_filter_separates_unattached_from_agent_members() {
 }
 
 #[test]
-fn inspector_heading_without_actions_keeps_the_bare_badge() {
+fn agent_filter_lists_each_association_once_in_first_seen_order() {
     let mut data = data(Category::Skills);
     let inventory = skills_inventory(&mut data);
-    inventory.selected = Some(inventory.items[0].id.clone());
-    let html = render(data);
-    assert!(
-        html.contains("</h3><span class=\"settings-badge\">"),
-        "{html}"
-    );
-    assert!(!html.contains("settings-card-actions"));
+    let base = inventory.items[0].clone();
+    for (id, agents) in [
+        ("first", vec![("b", "B"), ("unattached", "Unattached")]),
+        ("second", vec![("b", "B"), ("a", "A")]),
+    ] {
+        inventory.items.push(InventoryItem {
+            id: id.into(),
+            agents: agents
+                .into_iter()
+                .map(|(id, name)| (id.into(), name.into()))
+                .collect(),
+            ..base.clone()
+        });
+    }
+    let html = render_inventory(data);
+    let filter = html
+        .split_once("settings-sr-only\">Agent</span>")
+        .unwrap()
+        .1
+        .split_once("</select>")
+        .unwrap()
+        .0;
+    let values: Vec<_> = filter
+        .split("<option value=\"")
+        .skip(1)
+        .map(|option| option.split_once('"').unwrap().0)
+        .collect();
+    assert_eq!(values, ["", "unattached", "b", "a"]);
 }
 
 #[test]
-fn production_search_only_exposes_supplied_live_controls() {
-    let capabilities = SettingsCapabilities {
-        controls: Some(vec![ControlDestination {
-            category: Category::General,
-            id: "display",
-            label: "Conversation display",
-            keywords: "font history batch",
-        }]),
-        ..Default::default()
-    };
-    assert_eq!(capabilities.search("font")[0].id, "display");
+fn strip_fade_marks_only_the_edges_with_hidden_content() {
+    for (left, end, fade) in [
+        (0.0, 0.0, (false, false)),
+        (0.0, 200.0, (false, true)),
+        (1.0, 200.0, (false, true)),
+        (100.0, 200.0, (true, true)),
+        (199.0, 200.0, (true, false)),
+        (200.0, 200.0, (true, false)),
+    ] {
+        assert_eq!(fade_edges(left, end), fade, "left {left}, end {end}");
+    }
+}
+
+#[test]
+fn search_only_exposes_supplied_live_controls() {
+    let controls = [ControlDestination {
+        category: Category::General,
+        id: "display",
+        label: "Conversation display",
+        keywords: "font history batch",
+    }];
+    let search = |query| search_controls(&controls, &Category::ALL, query);
+    assert_eq!(search("font")[0].id, "display");
     for unavailable in ["password", "retention", "alerts", "invite", "appearance"] {
-        assert!(capabilities.search(unavailable).is_empty());
+        assert!(search(unavailable).is_empty());
     }
 }
 
@@ -365,43 +368,33 @@ fn controlled_category_slot_replaces_fallback_without_replacing_shell() {
     fn root() -> Element {
         let data = data(Category::General);
         rsx! { SettingsView {
-            data, on_intent: |_| {}, on_editor_request: |_| {},
+            data, categories: Category::ALL.to_vec(), controls: CONTROLS.to_vec(), on_intent: |_| {},
             category_content: Some(rsx! { section { id: "live-preferences", "Actual browser preferences" } }),
         } }
     }
-    let mut dom = VirtualDom::new(root);
-    dom.rebuild_in_place();
-    let html = dioxus_ssr::render(&dom);
+    let html = render_root(root);
     assert!(html.contains("Actual browser preferences"));
     assert!(html.contains("Search settings controls"));
     assert!(!html.contains("Not available on this backend"));
 }
 
 #[test]
-fn files_and_agents_are_real_searchable_capability_filtered_sections() {
+fn files_and_agents_are_real_searchable_filtered_sections() {
     for (query, category, id) in [
         ("download", Category::Files, "files"),
         ("restore", Category::Agents, "agent-management"),
     ] {
-        let results = SettingsCapabilities::default().search(query);
-        assert!(results
+        assert!(search(query)
             .iter()
             .any(|result| result.category == category && result.id == id));
-        assert!(SettingsCapabilities {
-            categories: Some(vec![Category::General]),
-            ..Default::default()
-        }
-        .search(query)
-        .is_empty());
+        assert!(search_controls(CONTROLS, &[Category::General], query).is_empty());
     }
     fn root() -> dioxus::prelude::Element {
         use dioxus::prelude::*;
         let data = data(Category::Files);
-        rsx! { SettingsView { data, on_intent: |_| {}, on_editor_request: |_| {}, category_content: rsx! { section { id:"settings-files", "Live inventory" } } } }
+        rsx! { SettingsView { data, categories: Category::ALL.to_vec(), controls: CONTROLS.to_vec(), on_intent: |_| {}, category_content: rsx! { section { id:"settings-files", "Live inventory" } } } }
     }
-    let mut dom = dioxus::prelude::VirtualDom::new(root);
-    dom.rebuild_in_place();
-    let html = dioxus_ssr::render(&dom);
+    let html = render_root(root);
     assert!(html.contains("Live inventory"));
     assert!(html.contains("settings-files"));
 }
@@ -411,6 +404,7 @@ fn list_categories_use_list_inspector_and_rail_has_no_select() {
     let html = render(data(Category::Skills));
     assert!(html.contains("settings-category-strip"));
     assert!(!html.contains("<select id=\"settings-category\""));
+    let html = render_inventory(data(Category::Skills));
     assert!(html.contains("class=\"settings-split\""));
     assert!(html.contains("settings-split-toolbar"));
     assert_eq!(
@@ -436,14 +430,12 @@ fn header_slot_holds_tool_approval_refresh_and_body_omits_it_when_settings_fail(
             ..Default::default()
         };
         rsx! { SettingsView {
-            data: data(Category::ToolApproval), on_intent: |_| {}, on_editor_request: |_| {},
+            data: data(Category::ToolApproval), categories: Category::ALL.to_vec(), controls: CONTROLS.to_vec(), on_intent: |_| {},
             category_actions: rsx! { ToolApprovalRefresh { busy: false, on_refresh: |_| {} } },
-            category_content: rsx! { ToolApprovalView { data: approval, readonly: false, refresh_in_header: true, on_intent: |_| {} } },
+            category_content: rsx! { ToolApprovalView { data: approval, on_intent: |_| {} } },
         } }
     }
-    let mut dom = VirtualDom::new(root);
-    dom.rebuild_in_place();
-    let page = dioxus_ssr::render(&dom);
+    let page = render_root(root);
     let (head, body) = page
         .split_once("data-category=\"tool-approval\"")
         .unwrap()

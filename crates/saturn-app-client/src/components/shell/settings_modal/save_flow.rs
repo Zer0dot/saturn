@@ -8,6 +8,7 @@ use dioxus::prelude::*;
 use std::future::Future;
 
 use crate::helpers::errors::report_api_error;
+use crate::helpers::hooks::set_if_mounted;
 use crate::models::ToastState;
 
 /// Post-write flow: on POST success, awaits `refetch`; on refetch success runs
@@ -73,30 +74,16 @@ pub fn spawn_busy(mut busy: Signal<bool>, task: impl Future<Output = ()> + 'stat
     busy.set(true);
     wasm_bindgen_futures::spawn_local(async move {
         task.await;
-        if let Ok(mut b) = busy.try_write() {
-            *b = false;
-        }
+        set_if_mounted(busy, false);
     });
-}
-
-/// Blocking `window.confirm`; false when the window is unavailable.
-pub fn confirm(msg: &str) -> bool {
-    web_sys::window()
-        .and_then(|w| w.confirm_with_message(msg).ok())
-        .unwrap_or(false)
 }
 
 /// Set `just_saved`, then clear it after 1.5s so the "✓ Saved" flash fades.
 pub fn flash_saved(just_saved: Signal<bool>) {
-    let mut js = just_saved;
-    if let Ok(mut s) = js.try_write() {
-        *s = true;
-    }
+    set_if_mounted(just_saved, true);
     wasm_bindgen_futures::spawn_local(async move {
         gloo_timers::future::TimeoutFuture::new(1500).await;
-        if let Ok(mut s) = js.try_write() {
-            *s = false;
-        }
+        set_if_mounted(just_saved, false);
     });
 }
 
@@ -149,10 +136,8 @@ impl KeyDraft {
         }
     }
 
-    pub fn done(mut self) {
-        if let Ok(mut s) = self.saving.try_write() {
-            *s = false;
-        }
+    pub fn done(self) {
+        set_if_mounted(self.saving, false);
     }
 }
 

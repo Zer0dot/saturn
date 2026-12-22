@@ -1,4 +1,4 @@
-use super::split::{ListInspector, ListRow};
+use super::split::{mark, ListInspector, ListRow};
 use crate::ui::{ActionButton, ButtonTone};
 use dioxus::prelude::*;
 use std::collections::BTreeMap;
@@ -6,6 +6,14 @@ pub mod checklist;
 pub mod ladder;
 pub use checklist::{ChecklistView, ModelChecklist};
 pub use ladder::{LadderData, LadderModel, LadderRow, TierLadder};
+
+/// `(wire value, label)` of every protocol a custom provider may speak.
+pub const WIRE_PROTOCOLS: [(&str, &str); 4] = [
+    ("openai", "OpenAI Chat Completions"),
+    ("openai_resp", "OpenAI Responses"),
+    ("anthropic", "Anthropic"),
+    ("gemini", "Gemini"),
+];
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FormStatus {
@@ -185,14 +193,6 @@ pub enum ProviderIntent {
     Discard(String),
 }
 
-fn mark(label: &str) -> String {
-    label
-        .chars()
-        .next()
-        .map(|c| c.to_uppercase().collect())
-        .unwrap_or_default()
-}
-
 /// One list row per visible provider surface, in display order.
 pub fn provider_rows(data: &ModelsProvidersData) -> Vec<ListRow> {
     let mut rows: Vec<ListRow> = data
@@ -298,9 +298,6 @@ pub fn RefreshProviders(on_intent: EventHandler<ProviderIntent>) -> Element {
 pub fn ModelsProvidersView(
     data: ModelsProvidersData,
     on_intent: EventHandler<ProviderIntent>,
-    /// The host shows [`RefreshProviders`] beside its category title.
-    #[props(default)]
-    external_refresh: bool,
 ) -> Element {
     let overrides_pick = use_signal(OverridePicks::new);
     let rows = provider_rows(&data);
@@ -327,10 +324,6 @@ pub fn ModelsProvidersView(
     rsx! {
         document::Stylesheet { href: asset!("/assets/ui-providers.css") }
         div { class: "providers-settings", "data-testid": "settings-providers",
-            // Shown while loading and on error too, so a failed load can retry.
-            if !external_refresh {
-                div { class: "provider-toolbar", RefreshProviders { on_intent } }
-            }
             if let Some(error) = data.error.clone() { p { class: "ui-error", role: "alert", "{error}" } }
             if !data.loaded {
                 if data.error.is_none() { p { role: "status", "Loading providers and model settings…" } }
@@ -472,11 +465,8 @@ fn inspector(
                     dt { "Protocol" } dd { "{row.protocol}" }
                 }
                 div { class: "provider-keyrow",
-                    label { class: "provider-field", r#for: format!("custom-key-{}", row.id), span { "Replace API key" }
-                        input { id: format!("custom-key-{}", row.id), class: "settings-input", r#type: "password", value: row.key.clone(),
-                            autocomplete: "off", spellcheck: "false", disabled: row.status.pending,
-                            oninput: { let id = row.id.clone(); move |event: FormEvent| on_intent.call(ProviderIntent::CustomKey(id.clone(), event.value())) } }
-                    }
+                    Field { id: format!("custom-key-{}", row.id), label: "Replace API key", value: row.key.clone(), secret: true,
+                        disabled: row.status.pending, oninput: { let id = row.id.clone(); move |value| on_intent.call(ProviderIntent::CustomKey(id.clone(), value)) } }
                     ActionButton { label: "Apply key", tone: ButtonTone::Primary, aria_label: "Apply replacement key".to_string(), busy: row.status.pending, disabled: row.key.trim().is_empty(),
                         onclick: { let id = row.id.clone(); move |_| on_intent.call(ProviderIntent::SaveCustomKey(id.clone())) } }
                     span { class: "provider-spacer" }
@@ -505,7 +495,7 @@ fn inspector(
                     label { class: "provider-field", "Protocol"
                         select { class: "settings-input", value: draft.protocol.clone(), disabled: draft.status.pending,
                             onchange: move |event| on_intent.call(ProviderIntent::CustomField("protocol".into(), event.value())),
-                            for (value, label) in [("openai", "OpenAI Chat Completions"), ("openai_resp", "OpenAI Responses"), ("anthropic", "Anthropic"), ("gemini", "Gemini")] {
+                            for (value, label) in WIRE_PROTOCOLS {
                                 option { value, selected: draft.protocol == value, "{label}" }
                             }
                         }

@@ -5,22 +5,14 @@
 //! camera writers MUST clear `camera_anim_id` to `None` or they'll fight an
 //! in-flight tween.
 
-use std::cell::RefCell;
-use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use dioxus::prelude::*;
-use wasm_bindgen::prelude::*;
 
 use crate::models::{Camera, CameraState};
-
-type RafCallback = Rc<RefCell<Option<Closure<dyn FnMut(f64)>>>>;
+use saturn_app_client::dom::run_frames;
 
 static NEXT_ANIM_ID: AtomicU64 = AtomicU64::new(1);
-
-fn next_anim_id() -> u64 {
-    NEXT_ANIM_ID.fetch_add(1, Ordering::Relaxed)
-}
 
 fn ease_in_out_cubic(t: f64) -> f64 {
     if t < 0.5 {
@@ -38,17 +30,9 @@ fn lerp(from: &Camera, to: &Camera, t: f64) -> Camera {
     }
 }
 
+/// Not strictly monotonic, but fine for sub-second tweens.
 fn now_ms() -> f64 {
-    // Not strictly monotonic, but fine for sub-second tweens; avoids web-sys Performance.
     js_sys::Date::now()
-}
-
-fn schedule_next(cb: &RafCallback) {
-    if let Some(window) = web_sys::window() {
-        if let Some(closure) = cb.borrow().as_ref() {
-            let _ = window.request_animation_frame(closure.as_ref().unchecked_ref());
-        }
-    }
 }
 
 /// Tween `CameraState.camera` to `target` over `duration_ms` using rAF + cubic
@@ -60,7 +44,7 @@ pub fn animate_camera_to(mut cam: Signal<CameraState>, target: Camera, duration_
         return;
     }
 
-    let anim_id = next_anim_id();
+    let anim_id = NEXT_ANIM_ID.fetch_add(1, Ordering::Relaxed);
     let start = now_ms();
     let from = {
         let mut cam_w = cam.write();
@@ -68,39 +52,19 @@ pub fn animate_camera_to(mut cam: Signal<CameraState>, target: Camera, duration_
         cam_w.camera.clone()
     };
 
-    // cb_inner clones cb into the closure it holds; break the Rc cycle by
-    // take()-ing the cell on terminate.
-    let cb: RafCallback = Rc::new(RefCell::new(None));
-    let cb_inner = cb.clone();
-
-    *cb.borrow_mut() = Some(Closure::new(move |_ts: f64| {
-        // Ignore rAF's ts arg; reuse now_ms() so the time base matches `start`.
-        let elapsed = now_ms() - start;
-        let t = (elapsed / duration_ms).clamp(0.0, 1.0);
-        let eased = ease_in_out_cubic(t);
-
+    run_frames(move || {
+        let t = ((now_ms() - start) / duration_ms).clamp(0.0, 1.0);
         let mut cam_w = cam.write();
-        if cam_w.camera_anim_id != Some(anim_id) {
-            // Cancelled by a later animation or a direct camera write.
-            drop(cam_w);
-            let _ = cb_inner.borrow_mut().take();
-            return;
+        // A later animation or a direct camera write cancels this one.
+        let live = cam_w.camera_anim_id == Some(anim_id);
+        if live {
+            cam_w.camera = lerp(&from, &target, ease_in_out_cubic(t));
+            // Sync parallax per frame so backdrop rides the lerp, not snaps at the end.
+            cam_w.parallax_pan = (cam_w.camera.x, cam_w.camera.y);
+            if t >= 1.0 {
+                cam_w.camera_anim_id = None;
+            }
         }
-        cam_w.camera = lerp(&from, &target, eased);
-        // Sync parallax per frame so backdrop rides the lerp, not snaps at the end.
-        cam_w.parallax_pan = (cam_w.camera.x, cam_w.camera.y);
-
-        if t >= 1.0 {
-            cam_w.camera_anim_id = None;
-            drop(cam_w);
-            let _ = cb_inner.borrow_mut().take();
-            return;
-        }
-        drop(cam_w);
-        schedule_next(&cb_inner);
-    }));
-
-    schedule_next(&cb);
-    // Local cb Rc drops here; cb_inner + the pending rAF ref keep it alive
-    // until take()-ing the cell on the terminating tick.
+        live && t < 1.0
+    });
 }

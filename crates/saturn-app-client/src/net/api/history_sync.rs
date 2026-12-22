@@ -14,13 +14,6 @@ use crate::models::{
 };
 use HistorySyncError::{Denied, Invalid, Transient};
 
-pub fn history_sync_enabled(session: &CurrentUserState) -> bool {
-    session
-        .user
-        .as_ref()
-        .is_some_and(|user| session.history_sync_viewer.as_ref() == Some(&user.id))
-}
-
 pub fn history_sync_denied(mut session: Signal<CurrentUserState>) {
     let now = history_now_ms();
     {
@@ -29,7 +22,6 @@ pub fn history_sync_denied(mut session: Signal<CurrentUserState>) {
             return;
         }
         user.bootstrap_complete = false;
-        user.history_sync_viewer = None;
     }
     wasm_bindgen_futures::spawn_local(async move {
         let result = match select(Box::pin(fetch_me()), TimeoutFuture::new(10_000)).await {
@@ -42,11 +34,7 @@ pub fn history_sync_denied(mut session: Signal<CurrentUserState>) {
     });
 }
 
-fn finish_recheck(
-    session: &mut CurrentUserState,
-    result: Result<(User, bool), AuthError>,
-    now: u64,
-) {
+fn finish_recheck(session: &mut CurrentUserState, result: Result<User, AuthError>, now: u64) {
     if session.bootstrap_complete || session.user.is_some() {
         return;
     }
@@ -54,12 +42,12 @@ fn finish_recheck(
     session.loading = false;
     // A successful /me must not loop on a persistently denied POST.
     match result {
-        Ok((user, true))
+        Ok(user)
             if session
                 .history_denied_at
                 .is_none_or(|last| now.saturating_sub(last) >= 30_000) =>
         {
-            session.sign_in(user, true);
+            session.sign_in(user);
             session.history_denied_at = Some(now);
         }
         _ => session.error = Some("Session changed. Please sign in again.".into()),
@@ -367,7 +355,7 @@ mod tests {
     }
 
     #[test]
-    fn denied_session_cannot_downgrade_or_override_a_later_sign_in() {
+    fn recheck_and_rename_cannot_override_a_later_sign_in_or_sign_out() {
         let alice = User {
             id: "alice".into(),
             ..Default::default()
@@ -377,21 +365,18 @@ mod tests {
             ..Default::default()
         };
         let mut session = CurrentUserState::default();
-        finish_recheck(&mut session, Ok((alice.clone(), false)), 10);
+        finish_recheck(&mut session, Err(AuthError::Unauthorized), 10);
         assert!(session.user.is_none());
         assert!(session.bootstrap_complete);
-        session.sign_in(bob.clone(), false);
-        finish_recheck(&mut session, Ok((alice.clone(), true)), 20);
+        session.sign_in(bob.clone());
+        finish_recheck(&mut session, Ok(alice.clone()), 20);
         assert_eq!(session.user, Some(bob.clone()));
-        assert!(!history_sync_enabled(&session));
-        session.sign_in(alice, true);
-        assert!(history_sync_enabled(&session));
+        session.sign_in(alice.clone());
         session.apply_rename(bob.clone());
-        assert!(history_sync_enabled(&session));
+        assert_eq!(session.user, Some(alice));
         session.user = None;
         session.apply_rename(bob);
         assert!(session.user.is_none());
-        assert!(!history_sync_enabled(&session));
     }
 
     #[test]
@@ -401,17 +386,17 @@ mod tests {
             id: "alice".into(),
             ..Default::default()
         };
-        finish_recheck(&mut session, Ok((user.clone(), true)), 100);
-        assert!(history_sync_enabled(&session));
+        finish_recheck(&mut session, Ok(user.clone()), 100);
+        assert_eq!(session.user, Some(user.clone()));
         session.bootstrap_complete = false;
         session.user = None;
-        finish_recheck(&mut session, Ok((user, true)), 200);
+        finish_recheck(&mut session, Ok(user), 200);
         assert!(session.user.is_none());
         assert!(session.bootstrap_complete);
     }
 
     #[test]
-    fn denial_is_not_a_legacy_or_retry_signal() {
+    fn denial_is_not_a_retry_signal() {
         assert_eq!(check_status(401), Err(Denied));
         assert_eq!(check_status(403), Err(Denied));
         assert_eq!(check_status(404), Err(Invalid));

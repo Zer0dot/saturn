@@ -19,11 +19,11 @@ const ID: &str = "production-agent-model-picker";
 
 fn effective_model<'a>(values: &'a AgentValues, tiers: &'a TierModelsState) -> &'a str {
     if let Some(tier) = values.model_tier.as_deref().and_then(model_pick::tier_name) {
-        model_pick::tier_model(tiers, tier)
+        tiers.tiers.model(tier)
     } else if let Some(model) = values.model.as_deref().filter(|model| !model.is_empty()) {
         model
     } else {
-        model_pick::tier_model(tiers, tiers.default_tier)
+        tiers.tiers.model(tiers.default_tier)
     }
 }
 
@@ -69,7 +69,7 @@ fn display(
     );
     view.tiers.retain(|row| {
         model_pick::tier_name(&row.value)
-            .is_some_and(|tier| dispatchable(models, model_pick::tier_model(tiers, tier)))
+            .is_some_and(|tier| dispatchable(models, tiers.tiers.model(tier)))
     });
     if inherited {
         for row in &mut view.tiers {
@@ -80,7 +80,7 @@ fn display(
             view.label = format!("Canvas default · {model}");
         }
     }
-    let default = model_pick::tier_model(tiers, tiers.default_tier);
+    let default = tiers.tiers.model(tiers.default_tier);
     if dispatchable(models, default) {
         view.tiers.insert(
             0,
@@ -351,18 +351,9 @@ mod tests {
 
     fn models() -> ModelsState {
         let model = |id: &str, provider: &str, dispatchable, levels: &[&str]| ModelEntry {
-            id: id.into(),
-            label: id.into(),
-            genai_name: id.into(),
-            provider: provider.into(),
-            group: provider.into(),
-            provider_id: None,
             dispatchable,
-            supports_images: true,
-            max_input_tokens: None,
-            max_output_tokens: None,
             reasoning_efforts: Some(levels.iter().map(|level| level.to_string()).collect()),
-            input_modalities: None,
+            ..ModelEntry::test_entry(id, provider)
         };
         ModelsState {
             loaded: true,

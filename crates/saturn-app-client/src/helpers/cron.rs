@@ -23,39 +23,32 @@ pub fn human_readable_cron(cron: &str, next_fire_at: Option<i64>) -> Option<Stri
     let dom_any = matches!(dom, "*" | "?");
     let dow_any = matches!(dow, "*" | "?");
 
+    let every = |n: u32, unit: &str| match n {
+        1 => format!("Every {unit}"),
+        n => format!("Every {n} {unit}s"),
+    };
     // Every N minutes: 0 */N * ? * * — no time-of-day, no tz issue.
     if let Some(n) = step_after_star(min) {
         if hour == "*" && dom_any && dow_any {
-            return Some(if n == 1 {
-                "Every minute".into()
-            } else {
-                format!("Every {n} minutes")
-            });
+            return Some(every(n, "minute"));
         }
     }
-
-    // Hourly on the dot: 0 0 * * * *
-    if min == "0" && hour == "*" && dom_any && dow_any {
-        return Some("Every hour".into());
-    }
-
-    // Every N hours: 0 0 */N ? * *
-    if min == "0" {
-        if let Some(n) = step_after_star(hour) {
-            if dom_any && dow_any {
-                return Some(if n == 1 {
-                    "Every hour".into()
-                } else {
-                    format!("Every {n} hours")
-                });
-            }
+    // Hourly on the dot (0 0 * * * *) or every N hours (0 0 */N ? * *).
+    if min == "0" && dom_any && dow_any {
+        let hours = if hour == "*" {
+            Some(1)
+        } else {
+            step_after_star(hour)
+        };
+        if let Some(n) = hours {
+            return Some(every(n, "hour"));
         }
     }
 
     // Time-of-day fields (UTC): prefer next_fire_at (DST-correct) over tz-shift
     // — tz-shift can land weekly DOW on the wrong day across midnight wraps.
     let local = next_fire_at.and_then(local_components);
-    let (h, m) = match (local, parse_int(min), parse_int(hour)) {
+    let (h, m) = match (local, min.parse().ok(), hour.parse().ok()) {
         (Some(c), _, _) => (c.hour, c.minute),
         (None, Some(m), Some(h)) => utc_to_local_hm(h, m),
         _ => return None,
@@ -67,7 +60,7 @@ pub fn human_readable_cron(cron: &str, next_fire_at: Option<i64>) -> Option<Stri
     if dom_any {
         // Weekly: prefer local DOW — cron's UTC day can shift to a different weekday.
         if let Some(c) = local {
-            if let Some(name) = local_dow_name(c.day_of_week) {
+            if let Some(name) = DAYS.get(c.day_of_week as usize) {
                 return Some(format!("Every {name} at {}", fmt_time(h, m)));
             }
         }
@@ -98,6 +91,17 @@ fn utc_to_local_hm(hour: u32, minute: u32) -> (u32, u32) {
     (hour, minute)
 }
 
+/// Indexed like `js_sys::Date::get_day` (0 = Sunday).
+const DAYS: [&str; 7] = [
+    "Sunday",
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+];
+
 #[derive(Debug, Clone, Copy)]
 struct LocalTime {
     hour: u32,
@@ -119,23 +123,6 @@ fn local_components(epoch_secs: i64) -> Option<LocalTime> {
 fn local_components(_epoch_secs: i64) -> Option<LocalTime> {
     // Native tests fall back to cron's literal fields; wasm uses js_sys::Date.
     None
-}
-
-fn local_dow_name(day_of_week: u32) -> Option<&'static str> {
-    match day_of_week {
-        0 => Some("Sunday"),
-        1 => Some("Monday"),
-        2 => Some("Tuesday"),
-        3 => Some("Wednesday"),
-        4 => Some("Thursday"),
-        5 => Some("Friday"),
-        6 => Some("Saturday"),
-        _ => None,
-    }
-}
-
-fn parse_int(s: &str) -> Option<u32> {
-    s.parse().ok()
 }
 
 /// Parse the `N` from a `*/N` step expression. Returns `None` if not in that form.
@@ -168,16 +155,16 @@ fn day_of_week_label(dow: &str) -> Option<String> {
         return Some("Weekends".into());
     }
     let day = match upper.as_str() {
-        "0" | "SUN" => "Sunday",
-        "1" | "MON" => "Monday",
-        "2" | "TUE" => "Tuesday",
-        "3" | "WED" => "Wednesday",
-        "4" | "THU" => "Thursday",
-        "5" | "FRI" => "Friday",
-        "6" | "SAT" => "Saturday",
+        "0" | "SUN" => 0,
+        "1" | "MON" => 1,
+        "2" | "TUE" => 2,
+        "3" | "WED" => 3,
+        "4" | "THU" => 4,
+        "5" | "FRI" => 5,
+        "6" | "SAT" => 6,
         _ => return None,
     };
-    Some(format!("Every {day}"))
+    Some(format!("Every {}", DAYS[day]))
 }
 
 #[cfg(test)]
@@ -185,37 +172,22 @@ mod tests {
     use super::*;
 
     // Tests pass None for next_fire_at; cron's literal fields drive the output.
-
     #[test]
     fn common_patterns() {
-        assert_eq!(
-            human_readable_cron("0 0 9 * * *", None).as_deref(),
-            Some("Every day at 9:00 AM")
-        );
-        assert_eq!(
-            human_readable_cron("0 30 14 * * *", None).as_deref(),
-            Some("Every day at 2:30 PM")
-        );
-        assert_eq!(
-            human_readable_cron("0 0 9 ? * MON", None).as_deref(),
-            Some("Every Monday at 9:00 AM")
-        );
-        assert_eq!(
-            human_readable_cron("0 0 9 ? * MON-FRI", None).as_deref(),
-            Some("Weekdays at 9:00 AM")
-        );
-        assert_eq!(
-            human_readable_cron("0 */15 * ? * *", None).as_deref(),
-            Some("Every 15 minutes")
-        );
-        assert_eq!(
-            human_readable_cron("0 0 * ? * *", None).as_deref(),
-            Some("Every hour")
-        );
-        assert_eq!(
-            human_readable_cron("0 0 0 1 * ?", None).as_deref(),
-            Some("First of every month at 12:00 AM")
-        );
+        for (cron, expected) in [
+            ("0 0 9 * * *", "Every day at 9:00 AM"),
+            ("0 30 14 * * *", "Every day at 2:30 PM"),
+            ("0 0 9 ? * MON", "Every Monday at 9:00 AM"),
+            ("0 0 9 ? * MON-FRI", "Weekdays at 9:00 AM"),
+            ("0 */15 * ? * *", "Every 15 minutes"),
+            ("0 0 * ? * *", "Every hour"),
+            ("0 0 */2 ? * *", "Every 2 hours"),
+            ("0 0 */1 ? * *", "Every hour"),
+            ("0 */1 * ? * *", "Every minute"),
+            ("0 0 0 1 * ?", "First of every month at 12:00 AM"),
+        ] {
+            assert_eq!(human_readable_cron(cron, None).as_deref(), Some(expected));
+        }
     }
 
     #[test]
@@ -223,5 +195,6 @@ mod tests {
         assert!(human_readable_cron("not a cron", None).is_none());
         assert!(human_readable_cron("0 0 0 0 0", None).is_none()); // 5-field POSIX
         assert!(human_readable_cron("30 0 9 * * *", None).is_none()); // sec != 0
+        assert!(human_readable_cron("0 0 */2 1 * ?", None).is_none());
     }
 }

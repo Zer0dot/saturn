@@ -1,4 +1,5 @@
-use super::{listener::Listener, model::*, Player};
+use super::{model::*, Player};
+use crate::dom::{location_search, Listener};
 use dioxus::prelude::*;
 use gloo_timers::future::TimeoutFuture;
 use js_sys::Reflect;
@@ -9,6 +10,11 @@ pub(super) fn random_id() -> String {
     let mut bytes = [0u8; 16];
     let crypto = web_sys::window().unwrap().crypto().unwrap();
     crypto.get_random_values_with_u8_array(&mut bytes).unwrap();
+    uuid_v4(bytes)
+}
+
+/// Formats 16 random bytes as a version 4 UUID.
+pub fn uuid_v4(mut bytes: [u8; 16]) -> String {
     bytes[6] = bytes[6] & 0x0f | 0x40;
     bytes[8] = bytes[8] & 0x3f | 0x80;
     let hex = format!("{:032x}", u128::from_be_bytes(bytes));
@@ -23,9 +29,9 @@ pub(super) fn random_id() -> String {
 }
 
 fn token() -> Option<String> {
-    let search = web_sys::window()?.location().search().ok()?;
+    let search = location_search();
     let id = search.strip_prefix("?scene-window=")?;
-    uuid(id).then(|| id.into())
+    is_uuid(id).then(|| id.into())
 }
 
 pub fn detached() -> bool {

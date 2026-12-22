@@ -1,5 +1,5 @@
 //! Agent order is authoritative except where the viewer has taken control.
-use super::model::{uuid, Place, SceneKey};
+use super::model::{is_uuid, Place, SceneKey};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -72,21 +72,14 @@ impl Room {
             .into_owned()
     }
 }
-pub(super) fn storage() -> Option<web_sys::Storage> {
-    web_sys::window()?.local_storage().ok()?
-}
 impl Preferences {
     pub fn load(room: &Room) -> Self {
-        storage()
-            .and_then(|s| s.get_item(&room.storage()).ok().flatten())
+        crate::dom::stored(&room.storage())
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default()
     }
     pub fn save(&self, room: &Room) -> bool {
-        storage().is_some_and(|s| {
-            s.set_item(&room.storage(), &serde_json::to_string(self).unwrap())
-                .is_ok()
-        })
+        crate::dom::store(&room.storage(), &serde_json::to_string(self).unwrap())
     }
     pub fn arrange(&self, room: &Room, items: &[Item]) -> Vec<Tile> {
         let mut tiles = vec![];
@@ -96,7 +89,7 @@ impl Preferences {
             for item in items {
                 let pref = self.0.get(&item.scene_id).cloned().unwrap_or_default();
                 if pref.place.unwrap_or(item.placement) != side
-                    || !uuid(&item.scene_id)
+                    || !is_uuid(&item.scene_id)
                     || item.status == "removed"
                 {
                     continue;

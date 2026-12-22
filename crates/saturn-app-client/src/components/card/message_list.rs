@@ -1,10 +1,10 @@
 use dioxus::prelude::*;
 
-use crate::components::shell::ModalBackdrop;
+use crate::components::shell::ConfirmModal;
 use crate::helpers::color::message_color;
 use crate::helpers::errors::report_api_error;
-use crate::helpers::format::{relative_time, truncate_text};
-use crate::helpers::hooks::{call_if_mounted, use_mounted, use_tick};
+use crate::helpers::format::{relative_time, short_id, truncate_text};
+use crate::helpers::hooks::{call_if_mounted, set_if_mounted, use_mounted, use_tick};
 use crate::models::{
     CurrentUserState, InboxMessage, MessageType, ToastKind, ToastState, UsersState,
 };
@@ -97,84 +97,53 @@ fn ClearInboxModal(
     let mounted = use_mounted();
 
     rsx! {
-        ModalBackdrop {
-            on_close: move |_| {
-                if !clearing() {
-                    on_close.call(());
-                }
+        ConfirmModal {
+            title: "Clear inbox?",
+            action: "Clear all",
+            busy_label: "Clearing…",
+            busy: clearing,
+            on_close,
+            on_confirm: move |_| {
+                clearing.set(true);
+                let id = agent_id.clone();
+                let mounted = mounted.clone();
+                wasm_bindgen_futures::spawn_local(async move {
+                    let result = api::clear_inbox(&id).await;
+                    set_if_mounted(clearing, false);
+                    match result {
+                        Ok(resp) => {
+                            toasts.write().push(ToastKind::Info, clear_inbox_summary(&resp));
+                        }
+                        Err(e) => report_api_error(&mut toasts, "Clear inbox", e),
+                    }
+                    call_if_mounted(&mounted, on_close, ());
+                });
             },
-            div {
-                class: "bg-gray-900 border border-gray-700 rounded-lg p-5 max-w-md w-full mx-4 shadow-xl",
-                h3 {
-                    class: "text-base font-bold text-white mb-2",
-                    "Clear inbox?"
+            p {
+                class: "text-sm text-gray-300 mb-3",
+                "This deletes "
+                // Plural "s" must be inside the styled span or it renders grey.
+                span {
+                    class: "text-white font-medium",
+                    "{unprocessed_count} pending message"
+                    if unprocessed_count != 1 { "s" }
                 }
+                "."
+            }
+            if callback_request_count > 0 {
                 p {
-                    class: "text-sm text-gray-300 mb-3",
-                    "This deletes "
-                    // Plural "s" must be inside the styled span or it renders grey.
+                    class: "text-xs text-gray-400 mb-4",
                     span {
-                        class: "text-white font-medium",
-                        "{unprocessed_count} pending message"
-                        if unprocessed_count != 1 { "s" }
+                        class: "text-amber-400 font-medium",
+                        "{callback_request_count} pending callback"
+                        if callback_request_count != 1 { "s" }
                     }
-                    "."
+                    " will fail — askers get notified and ephemeral forks may auto-terminate."
                 }
-                if callback_request_count > 0 {
-                    p {
-                        class: "text-xs text-gray-400 mb-4",
-                        span {
-                            class: "text-amber-400 font-medium",
-                            "{callback_request_count} pending callback"
-                            if callback_request_count != 1 { "s" }
-                        }
-                        " will fail — askers get notified and ephemeral forks may auto-terminate."
-                    }
-                } else {
-                    p {
-                        class: "text-xs text-gray-400 mb-4",
-                        "No pending callbacks — nothing else will be affected."
-                    }
-                }
-                div {
-                    class: "flex justify-end gap-2",
-                    button {
-                        class: "text-xs px-3 py-1.5 bg-gray-700 hover:bg-gray-600 text-white rounded disabled:opacity-60 disabled:cursor-not-allowed",
-                        disabled: clearing(),
-                        onclick: move |_| on_close.call(()),
-                        "Cancel"
-                    }
-                    button {
-                        class: "text-xs px-3 py-1.5 bg-red-700 hover:bg-red-600 text-white rounded font-medium disabled:opacity-60 disabled:cursor-not-allowed",
-                        disabled: clearing(),
-                        onclick: move |_| {
-                            if clearing() { return; }
-                            clearing.set(true);
-                            let id = agent_id.clone();
-                            let mounted = mounted.clone();
-                            wasm_bindgen_futures::spawn_local(async move {
-                                let result = api::clear_inbox(&id).await;
-                                // try_write: modal may have unmounted via an agent switch
-                                // before the response arrived.
-                                if let Ok(mut c) = clearing.try_write() {
-                                    *c = false;
-                                }
-                                match result {
-                                    Ok(resp) => {
-                                        toasts.write().push(ToastKind::Info, clear_inbox_summary(&resp));
-                                    }
-                                    Err(e) => report_api_error(&mut toasts, "Clear inbox", e),
-                                }
-                                call_if_mounted(&mounted, on_close, ());
-                            });
-                        },
-                        if clearing() {
-                            span { class: "inline-block animate-spin mr-1", "⟳" }
-                            "Clearing…"
-                        } else {
-                            "Clear all"
-                        }
-                    }
+            } else {
+                p {
+                    class: "text-xs text-gray-400 mb-4",
+                    "No pending callbacks — nothing else will be affected."
                 }
             }
         }
@@ -215,7 +184,7 @@ fn MessageRow(msg: InboxMessage, agent_id: String, tick: u64) -> Element {
             .get(id)
             .map(|u| u.display_name.clone())
             .or_else(|| graph.read().nodes.get(id).map(|n| n.title.clone()))
-            .unwrap_or_else(|| id[..8.min(id.len())].to_string()),
+            .unwrap_or_else(|| short_id(id).to_string()),
         None => current_user
             .read()
             .user
@@ -287,9 +256,7 @@ fn MessageRow(msg: InboxMessage, agent_id: String, tick: u64) -> Element {
                                 wasm_bindgen_futures::spawn_local(async move {
                                     if let Err(e) = api::delete_message(&agent, &id).await {
                                         // Reset for retry; success drops row via SSE.
-                                        if let Ok(mut d) = deleting.try_write() {
-                                            *d = false;
-                                        }
+                                        set_if_mounted(deleting, false);
                                         report_api_error(&mut toasts, "Delete message", e);
                                     }
                                 });

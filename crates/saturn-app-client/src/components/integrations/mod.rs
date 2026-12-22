@@ -8,11 +8,11 @@ pub mod watcher_form;
 
 use dioxus::prelude::*;
 
-use crate::components::shell::settings_modal::save_flow::confirm;
-use crate::components::shell::ModalBackdrop;
+use crate::components::shell::{corner_brackets, ModalBackdrop};
 use crate::helpers::hooks::{call_if_mounted, use_mounted};
 use crate::models::{IntegrationsState, ToastKind, ToastState};
 use crate::net::api;
+use saturn_app_client::dom::confirm;
 
 /// Shared shell for the read-only integration detail modals. `noun` names
 /// the integration in the remove confirm; `hint` is the footer.
@@ -87,10 +87,7 @@ pub fn DetailModal(
                 class: "relative shadow-2xl w-[480px] max-h-[80vh] overflow-y-auto",
                 style: "background-color: rgba(20,26,36,0.85); backdrop-filter: blur(8px); border: 1px solid rgba(212,168,87,0.55); border-radius: 2px;",
                 onclick: move |evt| evt.stop_propagation(),
-                span { class: "brk tl" }
-                span { class: "brk tr" }
-                span { class: "brk bl" }
-                span { class: "brk br" }
+                {corner_brackets()}
 
                 div {
                     class: "flex items-center justify-between px-4 py-3 border-b border-gray-800",
@@ -145,17 +142,4 @@ pub fn DetailField(#[props(into)] label: String, children: Element) -> Element {
             {children}
         }
     }
-}
-
-async fn copy(text: &str) -> bool {
-    let Some(window) = web_sys::window() else {
-        return false;
-    };
-    let navigator = window.navigator();
-    if !js_sys::Reflect::has(navigator.as_ref(), &"clipboard".into()).unwrap_or(false) {
-        return false;
-    }
-    wasm_bindgen_futures::JsFuture::from(navigator.clipboard().write_text(text))
-        .await
-        .is_ok()
 }

@@ -2,7 +2,9 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use crate::models::Camera;
+use dioxus::prelude::*;
+
+use crate::models::{Camera, ToastKind, ToastState};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HistoryScrollPosition {
@@ -111,7 +113,7 @@ pub struct UiState {
     pub focus_name_edit: Option<String>,
     /// Agent whose composer focuses on the next render; consumed once.
     pub focus_composer: Option<String>,
-    /// Agent panel zoom; the dev-panel slider spans 0.7..=1.6.
+    /// Agent panel zoom factor, 0.5..=2.0.
     pub agent_panel_font_scale: f64,
     /// Production chat column maximum in CSS pixels.
     pub chat_width: u32,
@@ -214,33 +216,25 @@ pub fn resolve_agent_panel_toggle(panel_open: bool, has_agent: bool) -> AgentPan
     }
 }
 
-/// Outcome of the CREATE button or shortcut.
-#[derive(Debug, PartialEq, Eq)]
-pub enum CreateAgentOutcome {
-    /// No LLM key: open settings; toast only if the modal was closed.
-    OpenByokGate {
-        toast: bool,
-    },
-    CancelPlacement,
-    /// Also clears an armed restore: both claim the canvas's next click.
-    ArmPlacement,
-}
-
-/// Without an LLM key the first dispatch would fail, so funnel into settings.
-pub fn resolve_create_agent(
+/// Applies one create request: the button, or its keyboard shortcut.
+pub fn request_create_agent(
     has_keys: bool,
-    modal_already_open: bool,
-    placing: bool,
-) -> CreateAgentOutcome {
+    mut ui: Signal<UiState>,
+    mut toasts: Signal<ToastState>,
+) {
+    let mut ui = ui.write();
+    let placing = ui.creating_node.take().is_some();
     if !has_keys {
-        return CreateAgentOutcome::OpenByokGate {
-            toast: !modal_already_open,
-        };
-    }
-    if placing {
-        CreateAgentOutcome::CancelPlacement
-    } else {
-        CreateAgentOutcome::ArmPlacement
+        // The first dispatch would fail without an LLM key; open settings.
+        if !std::mem::replace(&mut ui.settings_modal_open, true) {
+            toasts
+                .write()
+                .push(ToastKind::Info, "Add an LLM API key to spawn agents");
+        }
+    } else if !placing {
+        // An armed restore claims the same next canvas click.
+        ui.restoring_agent = None;
+        ui.creating_node = Some("agent");
     }
 }
 
@@ -276,22 +270,47 @@ mod tests {
     }
 
     #[test]
-    fn create_agent_and_panel_toggle_decisions() {
-        use CreateAgentOutcome::*;
-        // (has keys, modal open, placing)
-        for (args, want) in [
-            ((false, false, false), OpenByokGate { toast: true }),
-            ((false, false, true), OpenByokGate { toast: true }),
-            ((false, true, false), OpenByokGate { toast: false }),
-            ((true, false, false), ArmPlacement),
-            ((true, false, true), CancelPlacement),
-        ] {
-            assert_eq!(
-                resolve_create_agent(args.0, args.1, args.2),
-                want,
-                "{args:?}"
-            );
+    fn create_requests_gate_on_keys_then_toggle_placement() {
+        fn root() -> Element {
+            let mut ui = use_signal(UiState::default);
+            let mut toasts = use_signal(ToastState::default);
+            // (has keys, modal open, placing) -> (modal open, placing, toasts)
+            for (args, want) in [
+                ((false, false, false), (true, false, 1)),
+                ((false, false, true), (true, false, 1)),
+                ((false, true, false), (true, false, 0)),
+                ((true, false, false), (false, true, 0)),
+                ((true, false, true), (false, false, 0)),
+            ] {
+                let (has_keys, settings_modal_open, placing) = args;
+                toasts.set(ToastState::default());
+                ui.set(UiState {
+                    settings_modal_open,
+                    creating_node: placing.then_some("agent"),
+                    restoring_agent: Some(RestoreDraft {
+                        id: "old".into(),
+                        title: "Old".into(),
+                        role: None,
+                    }),
+                    ..Default::default()
+                });
+                request_create_agent(has_keys, ui, toasts);
+                let after = ui.peek();
+                let got = (
+                    after.settings_modal_open,
+                    after.creating_node.is_some(),
+                    toasts.peek().toasts.len(),
+                );
+                assert_eq!(got, want, "{args:?}");
+                assert_eq!(after.restoring_agent.is_none(), want.1, "{args:?}");
+            }
+            rsx! {}
         }
+        crate::helpers::testing::check_component(root);
+    }
+
+    #[test]
+    fn panel_toggle_needs_an_agent_only_to_open() {
         // (panel open, has agent): closing is always allowed.
         for (args, want) in [
             ((false, false), AgentPanelToggle::NeedsAgent),

@@ -1,6 +1,6 @@
 //! Persisted UI/sim settings: localStorage keys + backing serde shapes.
 
-use crate::models::SimParams;
+use crate::models::{SimParams, UiState};
 
 pub const CHAT_WIDTH_DEFAULT: u32 = 700;
 pub const CHAT_WIDTH_MIN: u32 = 560;
@@ -38,37 +38,76 @@ pub struct DraftSettings {
     pub ask: std::collections::HashMap<String, String>,
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
+/// Fields added after the first release are `Option`: older blobs still load
+/// and `None` keeps the `UiState` default.
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct UiSettings {
-    #[serde(default)]
     pub chat_width: Option<u32>,
     pub font_scale: f64,
     pub sidebar_open: bool,
     pub agent_panel_open: bool,
-    #[serde(default)]
     pub typewriter_enabled: Option<bool>,
-    #[serde(default)]
     pub typewriter_rate_cps: Option<f64>,
-    #[serde(default)]
     pub typewriter_drain_multiplier: Option<f64>,
-    #[serde(default)]
     pub show_hotkey_hints: Option<bool>,
-    #[serde(default)]
     pub show_xyzoom: Option<bool>,
-    #[serde(default)]
     pub show_minimap: Option<bool>,
-    #[serde(default)]
     pub terminated_linger_secs: Option<f64>,
+}
+
+impl From<&UiState> for UiSettings {
+    fn from(ui: &UiState) -> Self {
+        Self {
+            chat_width: Some(chat_width(ui.chat_width)),
+            font_scale: ui.agent_panel_font_scale,
+            sidebar_open: ui.sidebar_open,
+            agent_panel_open: ui.agent_panel_open,
+            typewriter_enabled: Some(ui.typewriter_enabled),
+            typewriter_rate_cps: Some(ui.typewriter_rate_cps),
+            typewriter_drain_multiplier: Some(ui.typewriter_drain_multiplier),
+            show_hotkey_hints: Some(ui.show_hotkey_hints),
+            show_xyzoom: Some(ui.show_xyzoom),
+            show_minimap: Some(ui.show_minimap),
+            terminated_linger_secs: Some(ui.terminated_linger_secs),
+        }
+    }
+}
+
+impl UiSettings {
+    pub fn apply(self, ui: &mut UiState) {
+        ui.agent_panel_font_scale = self.font_scale.clamp(0.5, 2.0);
+        ui.chat_width = chat_width(self.chat_width.unwrap_or(CHAT_WIDTH_DEFAULT));
+        ui.sidebar_open = self.sidebar_open;
+        ui.agent_panel_open = self.agent_panel_open;
+        ui.typewriter_enabled = self.typewriter_enabled.unwrap_or(ui.typewriter_enabled);
+        if let Some(v) = self.typewriter_rate_cps {
+            ui.typewriter_rate_cps = v.clamp(30.0, 1500.0);
+        }
+        if let Some(v) = self.typewriter_drain_multiplier {
+            ui.typewriter_drain_multiplier = v.clamp(1.0, 10.0);
+        }
+        ui.show_hotkey_hints = self.show_hotkey_hints.unwrap_or(ui.show_hotkey_hints);
+        ui.show_xyzoom = self.show_xyzoom.unwrap_or(ui.show_xyzoom);
+        ui.show_minimap = self.show_minimap.unwrap_or(ui.show_minimap);
+        if let Some(v) = self.terminated_linger_secs {
+            ui.terminated_linger_secs = v.clamp(1.0, 3600.0);
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    const OLD_BLOB: &str = r#"{"font_scale":1.0,"sidebar_open":true,"agent_panel_open":true"#;
+
+    fn parse(extra: &str) -> UiSettings {
+        serde_json::from_str(&format!("{OLD_BLOB}{extra}}}")).unwrap()
+    }
+
     #[test]
     fn chat_width_keeps_old_preferences_and_bounds_saved_values() {
-        let old = r#"{"font_scale":1.0,"sidebar_open":true,"agent_panel_open":true}"#;
-        let mut preferences: UiSettings = serde_json::from_str(old).unwrap();
+        let mut preferences = parse("");
         assert_eq!(preferences.chat_width, None);
         assert_eq!(chat_width(CHAT_WIDTH_DEFAULT), 700);
         for (value, expected) in [
@@ -86,50 +125,71 @@ mod tests {
     }
 
     #[test]
-    fn ui_settings_without_hotkey_hints_field_loads_as_none() {
-        // Blobs predating `show_hotkey_hints` must deserialize; None = keep default.
-        let json = r#"{"font_scale":1.0,"sidebar_open":true,"agent_panel_open":true}"#;
-        let parsed: UiSettings = serde_json::from_str(json).unwrap();
-        assert_eq!(parsed.show_hotkey_hints, None);
+    fn old_blobs_load_and_apply_clamps() {
+        let old = parse("");
+        assert_eq!(old.show_hotkey_hints, None);
+        assert_eq!(old.show_xyzoom, None);
+        assert_eq!(old.show_minimap, None);
+        assert_eq!(old.terminated_linger_secs, None);
+        let new = parse(
+            r#","show_hotkey_hints":true,"show_xyzoom":true,"show_minimap":true,"terminated_linger_secs":45.0"#,
+        );
+        assert_eq!(new.show_hotkey_hints, Some(true));
+        assert_eq!(new.show_xyzoom, Some(true));
+        assert_eq!(new.show_minimap, Some(true));
+        assert_eq!(new.terminated_linger_secs, Some(45.0));
+
+        let mut ui = UiState::default();
+        parse("").apply(&mut ui);
+        assert_eq!(ui, UiState::default(), "None keeps every default");
+
+        // (font_scale, rate, drain, linger) in, then the clamped values out.
+        let cases = [
+            ((9.0, 1.0, 0.0, 0.0), (2.0, 30.0, 1.0, 1.0)),
+            ((0.1, 1e6, 99.0, 1e9), (0.5, 1500.0, 10.0, 3600.0)),
+        ];
+        for ((font, rate, drain, linger), expected) in cases {
+            let mut settings = parse("");
+            settings.font_scale = font;
+            settings.typewriter_rate_cps = Some(rate);
+            settings.typewriter_drain_multiplier = Some(drain);
+            settings.terminated_linger_secs = Some(linger);
+            let mut ui = UiState::default();
+            settings.apply(&mut ui);
+            let got = (
+                ui.agent_panel_font_scale,
+                ui.typewriter_rate_cps,
+                ui.typewriter_drain_multiplier,
+                ui.terminated_linger_secs,
+            );
+            assert_eq!(got, expected);
+        }
     }
 
     #[test]
-    fn ui_settings_round_trips_hotkey_hints_flag() {
-        let json = r#"{"font_scale":1.0,"sidebar_open":true,"agent_panel_open":true,"show_hotkey_hints":true}"#;
-        let parsed: UiSettings = serde_json::from_str(json).unwrap();
-        assert_eq!(parsed.show_hotkey_hints, Some(true));
-    }
-
-    #[test]
-    fn ui_settings_without_overlay_fields_load_as_none() {
-        // Blobs predating xyzoom/minimap toggles must deserialize; None = keep default.
-        let json = r#"{"font_scale":1.0,"sidebar_open":true,"agent_panel_open":true}"#;
-        let parsed: UiSettings = serde_json::from_str(json).unwrap();
-        assert_eq!(parsed.show_xyzoom, None);
-        assert_eq!(parsed.show_minimap, None);
-    }
-
-    #[test]
-    fn ui_settings_round_trips_overlay_flags() {
-        let json = r#"{"font_scale":1.0,"sidebar_open":true,"agent_panel_open":true,"show_xyzoom":true,"show_minimap":true}"#;
-        let parsed: UiSettings = serde_json::from_str(json).unwrap();
-        assert_eq!(parsed.show_xyzoom, Some(true));
-        assert_eq!(parsed.show_minimap, Some(true));
-    }
-
-    #[test]
-    fn ui_settings_without_linger_field_loads_as_none() {
-        // Blobs predating the linger setting must deserialize; None = default.
-        let json = r#"{"font_scale":1.0,"sidebar_open":true,"agent_panel_open":true}"#;
-        let parsed: UiSettings = serde_json::from_str(json).unwrap();
-        assert_eq!(parsed.terminated_linger_secs, None);
-    }
-
-    #[test]
-    fn ui_settings_round_trips_linger_secs() {
-        let json = r#"{"font_scale":1.0,"sidebar_open":true,"agent_panel_open":true,"terminated_linger_secs":45.0}"#;
-        let parsed: UiSettings = serde_json::from_str(json).unwrap();
-        assert_eq!(parsed.terminated_linger_secs, Some(45.0));
+    fn ui_settings_round_trip_every_persisted_field() {
+        for flag in [false, true] {
+            let source = UiState {
+                agent_panel_font_scale: 1.5,
+                chat_width: 900,
+                sidebar_open: flag,
+                agent_panel_open: !flag,
+                typewriter_enabled: flag,
+                typewriter_rate_cps: 120.0,
+                typewriter_drain_multiplier: 5.0,
+                show_hotkey_hints: !flag,
+                show_xyzoom: flag,
+                show_minimap: !flag,
+                terminated_linger_secs: 45.0,
+                ..UiState::default()
+            };
+            let saved = serde_json::to_string(&UiSettings::from(&source)).unwrap();
+            let mut restored = UiState::default();
+            serde_json::from_str::<UiSettings>(&saved)
+                .unwrap()
+                .apply(&mut restored);
+            assert_eq!(restored, source);
+        }
     }
 
     #[test]

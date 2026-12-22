@@ -438,11 +438,12 @@ fn only_enabled_rows_carry_input_switches() {
     for item in &mut items {
         item.inputs = Some(inputs([(true, None); 3]));
     }
-    let ui = ChecklistUi {
-        open: true,
-        ..Default::default()
-    };
-    let view = project_checklist(&items, &ChecklistDraft::default(), &ui, Default::default());
+    let view = project_checklist(
+        &items,
+        &ChecklistDraft::default(),
+        &open(),
+        Default::default(),
+    );
     assert!(!view.enabled.is_empty());
     assert!(view.enabled.iter().all(|row| row.inputs.is_some()));
     assert!(!view.other.is_empty());

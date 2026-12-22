@@ -24,21 +24,13 @@ pub async fn fetch_tier_models() -> Result<TierModels, String> {
     get("settings/tier-models").json("fetch_tier_models").await
 }
 
-/// Sparse update: each tier sent only when `Some`. All-`None` errors locally
-/// (Saturn would 400 `empty_body`).
-pub async fn set_tier_models(
-    cheap: Option<&str>,
-    normal: Option<&str>,
-    powerful: Option<&str>,
+/// Sparse update: only the listed tiers change.
+pub async fn set_tier_models<'a>(
+    models: impl IntoIterator<Item = (TierName, &'a str)>,
 ) -> Result<(), String> {
-    if cheap.is_none() && normal.is_none() && powerful.is_none() {
-        return Err("set_tier_models called with no fields".into());
-    }
     let mut body = json!({});
-    for (tier, model) in [("cheap", cheap), ("normal", normal), ("powerful", powerful)] {
-        if let Some(model) = model {
-            body[tier] = json!(model);
-        }
+    for (tier, model) in models {
+        body[tier.as_str()] = json!(model);
     }
     post("settings/tier-models")
         .body(body)

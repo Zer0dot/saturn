@@ -7,6 +7,8 @@ use dioxus::prelude::*;
 use wasm_bindgen::JsCast;
 
 use crate::models::{Toast, ToastKind, ToastState};
+#[cfg(target_arch = "wasm32")]
+use saturn_app_client::dom;
 use saturn_app_client::ui::DialogNotificationHost;
 
 /// How long a toast stays fully visible before the fade-out begins.
@@ -191,9 +193,8 @@ fn ToastViewport(#[props(default)] host: Option<String>) -> Element {
 /// the dialog or the window changes size.
 #[cfg(target_arch = "wasm32")]
 struct DialogPlacement {
-    observer: web_sys::ResizeObserver,
-    _resized: wasm_bindgen::closure::Closure<dyn FnMut(js_sys::Array, web_sys::ResizeObserver)>,
-    window_resized: wasm_bindgen::closure::Closure<dyn FnMut()>,
+    _observer: dom::ResizeWatch,
+    _window: dom::Listener,
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -207,34 +208,11 @@ impl DialogPlacement {
             move || place_in_dialog(&window, &stack, header.as_ref())
         };
         place();
-        let resized = wasm_bindgen::closure::Closure::new({
-            let place = place.clone();
-            move |_: js_sys::Array, _: web_sys::ResizeObserver| place()
-        });
-        let observer = web_sys::ResizeObserver::new(resized.as_ref().unchecked_ref()).ok()?;
-        observer.observe(&dialog);
-        observer.observe(&stack);
-        let window_resized = wasm_bindgen::closure::Closure::<dyn FnMut()>::new(place);
-        let _ = window
-            .add_event_listener_with_callback("resize", window_resized.as_ref().unchecked_ref());
+        let resized = place.clone();
         Some(Self {
-            observer,
-            _resized: resized,
-            window_resized,
+            _observer: dom::ResizeWatch::new(&[&dialog, &stack], move |_| resized())?,
+            _window: dom::add_listener(&window, "resize", move |_| place()),
         })
-    }
-}
-
-#[cfg(target_arch = "wasm32")]
-impl Drop for DialogPlacement {
-    fn drop(&mut self) {
-        self.observer.disconnect();
-        if let Some(window) = web_sys::window() {
-            let _ = window.remove_event_listener_with_callback(
-                "resize",
-                self.window_resized.as_ref().unchecked_ref(),
-            );
-        }
     }
 }
 

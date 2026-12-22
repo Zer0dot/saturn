@@ -8,31 +8,33 @@ fn render(root: fn() -> Element) -> String {
 }
 fn agent() -> AgentRow {
     AgentRow {
-        avatar_src: None,
         id: "atlas".into(),
         name: "Atlas".into(),
         role: "Research".into(),
         initial: "A".into(),
-        shape: AvatarShape::Circle,
-        depth: 0,
         status: AgentStatus::Working,
-        stale: false,
-        favorite: false,
+        ..Default::default()
     }
 }
-#[test]
-fn disconnected_status_does_not_claim_paused_blocked_or_finished() {
-    let html = render(|| rsx! { AgentStatusView { status: AgentStatus::Working, stale: true } });
-    assert!(html.contains("Working · stale"));
-    for fiction in ["Paused", "Blocked", "Finished"] {
-        assert!(!html.contains(fiction));
+fn header(capabilities: AgentCapabilities) -> HeaderModel {
+    HeaderModel {
+        agent: agent(),
+        capabilities,
+        busy: false,
+        error: None,
+    }
+}
+fn loadout_only() -> AgentCapabilities {
+    AgentCapabilities {
+        loadout: true,
+        ..Default::default()
     }
 }
 #[test]
 fn unsupported_header_actions_are_absent_not_dead_controls() {
     let html = render(|| {
         rsx! { ShellHeader {
-            id: "test-header", model: HeaderModel { agent: agent(), capabilities: AgentCapabilities { loadout: true, ..Default::default() }, menu_open: true, busy: false, error: None }, on_intent: |_| {},
+            id: "test-header", model: header(loadout_only()), on_intent: |_| {},
         } }
     });
     assert!(html.contains("Loadout"));
@@ -66,17 +68,28 @@ fn frame_owns_one_composer_slot_and_no_editor_or_goals_navigation() {
     assert!(!html.contains("class=\"ui-shell-product\" inert"));
 }
 #[test]
+fn closed_loadout_effects_run_without_a_signal_double_borrow() {
+    let mut dom = VirtualDom::new(|| {
+        rsx! { ShellFrame {
+            id: "frame", navigation: NavigationModel::default(), sidebar: SidebarState::default(), phase: StartPhase::Start,
+            conversation: rsx! {}, composer: rsx! {}, loadout: rsx! {}, on_intent: |_| {},
+        } }
+    });
+    dom.rebuild_in_place();
+    dom.process_events();
+}
+#[test]
 fn restored_header_has_info_and_only_supported_stop_or_error_retry() {
-    fn header() -> Element {
+    fn restored() -> Element {
         rsx! { ShellHeader {
             id: "canonical-header", drawer_active: true,
             model: HeaderModel {
-                agent: AgentRow { status: AgentStatus::Error, ..agent() }, menu_open: true, busy: false, error: None,
-                capabilities: AgentCapabilities { loadout: true, ask: true, stop: true, resume: true, duplicate: true, delete: true, retry: true, favorite: true, avatar: true },
+                agent: AgentRow { status: AgentStatus::Error, ..agent() },
+                ..header(AgentCapabilities { loadout: true, ask: true, stop: true, duplicate: true, delete: true, retry: true, favorite: true, avatar: true })
             }, on_intent: |_| {},
         } }
     }
-    let html = render(header);
+    let html = render(restored);
     assert!(html.contains("aria-label=\"Open Loadout\""));
     assert!(html.contains("title=\"Agent context\""));
     assert!(html.contains("ⓘ"));
@@ -101,7 +114,7 @@ fn chat_avatar_keeps_its_identity_and_capability_gated_edit_button() {
         rsx! {
             for (id, avatar, busy) in [("ready-avatar", true, false), ("busy-avatar", true, true), ("readonly-avatar", false, false)] {
                 ShellHeader { id,
-                    model: HeaderModel { agent: agent(), capabilities: AgentCapabilities { avatar, ..Default::default() }, menu_open: false, busy, error: None },
+                    model: HeaderModel { busy, ..header(AgentCapabilities { avatar, ..Default::default() }) },
                     on_intent: |_| {},
                 }
             }
@@ -132,8 +145,7 @@ fn chat_avatar_keeps_its_identity_and_capability_gated_edit_button() {
 fn chat_header_names_the_agent_beside_its_avatar() {
     let html = render(|| {
         rsx! { ShellHeader {
-            id: "named", model: HeaderModel { agent: agent(), menu_open: false, busy: false, error: None,
-                capabilities: AgentCapabilities { avatar: true, ..Default::default() } }, on_intent: |_| {},
+            id: "named", model: header(AgentCapabilities { avatar: true, ..Default::default() }), on_intent: |_| {},
         } }
     });
     let identity = html
@@ -152,8 +164,7 @@ fn chat_header_names_the_agent_beside_its_avatar() {
 fn inactive_info_is_not_inert_and_is_in_the_tab_order() {
     let html = render(|| {
         rsx! { ShellHeader {
-            id:"inactive-info", model:HeaderModel { agent:agent(), menu_open:false, busy:false, error:None,
-                capabilities:AgentCapabilities { loadout:true, ..Default::default() } }, on_intent: |_| {},
+            id: "inactive-info", model: header(loadout_only()), on_intent: |_| {},
         } }
     });
     assert!(html.contains("tabindex=\"0\""));
@@ -164,10 +175,7 @@ fn inactive_info_is_not_inert_and_is_in_the_tab_order() {
 #[test]
 fn context_menu_uses_its_target_capabilities_not_the_selected_header_or_mock_actions() {
     fn menu() -> Element {
-        rsx! { navigation::AgentContextMenu { id:"target-context", model:AgentMenuModel { x:20., y:80., header: HeaderModel {
-            agent: agent(), menu_open:false, busy:false, error:None,
-            capabilities:AgentCapabilities { ask:true, loadout:true, favorite:true, duplicate:true, avatar:true, delete:true, ..Default::default() }
-        } }, on_intent: |_| {} } }
+        rsx! { navigation::AgentContextMenu { id:"target-context", model:AgentMenuModel { x:20., y:80., header: header(AgentCapabilities { ask:true, loadout:true, favorite:true, duplicate:true, avatar:true, delete:true, ..Default::default() }) }, on_intent: |_| {} } }
     }
     let html = render(menu);
     assert!(html.contains("role=\"menu\""));
@@ -199,7 +207,7 @@ fn drawer_is_an_always_mounted_edge_panel_with_one_scrolling_configuration_slot(
     fn frame() -> Element {
         rsx! { ShellFrame {
             id: "drawer-frame", navigation: NavigationModel::default(), sidebar: SidebarState::default(), phase: StartPhase::Chat,
-            header: Some(HeaderModel { agent: agent(), capabilities: AgentCapabilities { loadout: true, ..Default::default() }, menu_open: false, busy: false, error: None }),
+            header: Some(header(loadout_only())),
             conversation: rsx! {}, composer: rsx! {}, loadout: rsx! { input { value: "kept per-agent draft" } }, on_intent: |_| {},
         } }
     }
@@ -226,42 +234,26 @@ fn drawer_is_an_always_mounted_edge_panel_with_one_scrolling_configuration_slot(
     assert!(!drawer.contains("role=\"tablist\""));
 }
 
-#[test]
-fn sidebar_starts_at_280_without_changing_compact_or_resize_limits() {
-    let sidebar = SidebarState::default();
-    assert_eq!(sidebar.expanded_width, 280.);
-    assert_eq!(sidebar.width(), 280.);
-    assert!(!sidebar.collapsed);
-    assert_eq!(
-        SidebarState {
-            collapsed: true,
-            ..sidebar
-        }
-        .width(),
-        46.
-    );
-    assert_eq!(
-        SidebarState {
-            collapsed: false,
-            ..sidebar
-        }
-        .width(),
-        280.
-    );
-    assert_eq!(sidebar.dragged(208.).width(), 260.);
-    assert_eq!(sidebar.dragged(600.).width(), 480.);
+fn request(agent_id: &str, agent_name: &str, pending_requests: usize) -> NeedsYouRow {
+    NeedsYouRow {
+        agent_id: agent_id.into(),
+        agent_name: agent_name.into(),
+        pending_requests,
+        oldest_request_id: format!("request-{agent_id}"),
+        safe_preview: "Choose a layout".into(),
+    }
 }
 
 fn counted_navigation(needs_open: bool, request_counts: &[usize]) -> Element {
     let needs_you = request_counts
         .iter()
         .enumerate()
-        .map(|(index, &pending_requests)| NeedsYouRow {
-            agent_id: format!("agent-{index}"),
-            agent_name: format!("Agent {index}"),
-            pending_requests,
-            oldest_request_id: format!("request-{index}"),
-            safe_preview: "Choose a layout".into(),
+        .map(|(index, &pending)| {
+            request(
+                &format!("agent-{index}"),
+                &format!("Agent {index}"),
+                pending,
+            )
         })
         .collect();
     rsx! { ShellNavigation {
@@ -289,13 +281,7 @@ fn needs_you_keeps_one_shortcut_until_both_requests_and_error_clear() {
             status: AgentStatus::Error,
             ..agent()
         }],
-        needs_you: vec![NeedsYouRow {
-            agent_id: "atlas".into(),
-            agent_name: "Atlas".into(),
-            pending_requests: 2,
-            oldest_request_id: "first".into(),
-            safe_preview: "Pick one".into(),
-        }],
+        needs_you: vec![request("atlas", "Atlas", 2)],
         ..Default::default()
     };
     assert!(navigation.needs_you_errors().is_empty());
@@ -320,13 +306,7 @@ fn needs_you_counts_an_error_alongside_pending_requests() {
                 ..agent()
             }],
             needs_open: false,
-            needs_you: vec![NeedsYouRow {
-                agent_id: "other".into(),
-                agent_name: "Other".into(),
-                pending_requests: 2,
-                oldest_request_id: "first".into(),
-                safe_preview: "Pick one".into(),
-            }],
+            needs_you: vec![request("other", "Other", 2)],
             ..Default::default()
         };
         rsx! { ShellNavigation { id: "errors", navigation, sidebar: SidebarState::default(), on_intent: |_| {} } }
@@ -343,13 +323,7 @@ fn needs_you_resolves_avatars_by_id_even_with_duplicate_names() {
     let html = render(|| {
         let needs_you = ["atlas", "unknown", "other"]
             .into_iter()
-            .map(|id| NeedsYouRow {
-                agent_id: id.into(),
-                agent_name: "Atlas".into(),
-                pending_requests: 1,
-                oldest_request_id: format!("request-{id}"),
-                safe_preview: "Choose a layout".into(),
-            })
+            .map(|id| request(id, "Atlas", 1))
             .collect();
         let agents = vec![
             AgentRow {
@@ -580,27 +554,12 @@ fn shortcut_hint_visibility_is_controlled_not_only_persisted() {
 }
 
 #[test]
-fn stored_avatar_is_displayed_without_replacing_execution_status_orbit() {
-    fn image() -> Element {
-        let mut value = agent();
-        value.avatar_src = Some("/api/v1/files/stored-avatar.png".into());
-        rsx! { AgentAvatar { agent:value } }
-    }
-    let html = render(image);
-    assert!(html.contains("ui-shell-avatar-image"));
-    assert!(html.contains("/api/v1/files/stored-avatar.png"));
-    assert!(html.contains("ui-shell-orbit-front"));
-    assert!(html.contains("ui-shell-orbit-back"));
-}
-
-#[test]
 fn sidebar_management_moves_to_settings_while_per_agent_actions_keep_capabilities() {
     fn management() -> Element {
         rsx! {
             ShellNavigation { id:"managed-navigation", sidebar:SidebarState::default(),
-                navigation:NavigationModel { can_manage_agents:true, ..Default::default() }, on_intent: |_| {} }
-            navigation::AgentContextMenu { id:"managed-context", model:AgentMenuModel { x:20.,y:80., header:HeaderModel { agent:agent(), menu_open:true,busy:false,error:None,
-                capabilities:AgentCapabilities {avatar:true,delete:true,..Default::default()} } }, on_intent: |_| {} }
+                navigation:NavigationModel::default(), on_intent: |_| {} }
+            navigation::AgentContextMenu { id:"managed-context", model:AgentMenuModel { x:20.,y:80., header:header(AgentCapabilities {avatar:true,delete:true,..Default::default()}) }, on_intent: |_| {} }
         }
     }
     let html = render(management);
@@ -618,7 +577,6 @@ fn agent_pick_closes_compact_overlay_without_a_width_transition() {
         ShellIntent::ToggleSidebar,
         ShellIntent::NewChat,
         ShellIntent::Settings,
-        ShellIntent::ManageAgents,
     ] {
         assert!(!animated.closes_compact_navigation_instantly());
     }
@@ -632,6 +590,27 @@ fn agent_pick_closes_compact_overlay_without_a_width_transition() {
         } }
     });
     assert!(html.contains("data-nav-close=\"animated\""));
+}
+
+#[test]
+fn frame_root_class_carries_each_active_modifier_in_order() {
+    let html = render(|| {
+        rsx! {
+            for on in [false, true] {
+                ShellFrame {
+                    id: "frame-{on}", navigation: NavigationModel::default(),
+                    sidebar: SidebarState { collapsed: on, ..Default::default() },
+                    phase: if on { StartPhase::Chat } else { StartPhase::Start },
+                    loadout_open: on, reduced_motion: on, direct_create_revision: u64::from(on),
+                    conversation: rsx! {}, composer: rsx! {}, loadout: rsx! {}, on_intent: |_| {},
+                }
+            }
+        }
+    });
+    assert!(html.contains("id=\"frame-false\" class=\"ui-shell ui-shell-start\""));
+    assert!(html.contains(
+        "id=\"frame-true\" class=\"ui-shell ui-shell-chat ui-shell-rail ui-shell-loadout-open ui-shell-reduced ui-shell-snap\""
+    ));
 }
 
 #[test]

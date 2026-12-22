@@ -113,8 +113,10 @@ impl Actions {
             return Delivery::Rejected;
         };
         let eligible = || current() && self.rewind_revision(agent) == rewind;
-        let reserved =
-            super::dispatch::if_current(eligible, || api::reserve_priority(agent, callback)).await;
+        let reserved = crate::production::dispatch::if_current(eligible, || {
+            api::reserve_priority(agent, callback)
+        })
+        .await;
         let Some(Ok(reserved)) = reserved else {
             if self.session_current(session) {
                 self.echoes.write().finish(serial, false, false);
@@ -422,7 +424,7 @@ impl Actions {
                             .map(|node| node.title.as_str()),
                     )
                 });
-                let Some(created) = super::dispatch::if_current(
+                let Some(created) = crate::production::dispatch::if_current(
                     || {
                         self.create_current(&ticket)
                             && self.ui.peek().selected_node.is_none()
@@ -435,7 +437,7 @@ impl Actions {
                                 == Some(options)
                     },
                     || {
-                        api::create_bound_agent(
+                        api::create_agent(
                             &title,
                             options.system_prompt.as_deref(),
                             options.model.as_deref(),
@@ -460,7 +462,7 @@ impl Actions {
                         return;
                     }
                 };
-                let id = response.id;
+                let id = response.id.clone();
                 let should_select =
                     self.ui.peek().selected_node.is_none() && self.flow.peek().new_key == key;
                 // Persist the real identity BEFORE first send. A send failure never creates again.
@@ -472,21 +474,7 @@ impl Actions {
                         uploads.insert((id.clone(), local), job);
                     }
                 }
-                let mut node = AgentNode::new(
-                    id.clone(),
-                    response.title.unwrap_or(title),
-                    None,
-                    None,
-                    None,
-                );
-                node.prompt_addendum = response.system_prompt;
-                node.model = response.model;
-                node.model_tier = response.model_tier;
-                node.model_binding_edited = false;
-                node.reasoning_effort = response.reasoning_effort;
-                node.skill_scout_model = response.skill_scout_model;
-                node.skill_scout_reasoning_effort = response.skill_scout_reasoning_effort;
-                node.config_loaded = true;
+                let node = AgentNode::created(response, title);
                 // A concurrent SSE create may already have the authoritative status.
                 self.graph.write().nodes.entry(id.clone()).or_insert(node);
                 if !self.flow.write().created(&mut ticket, &id) {
@@ -535,7 +523,7 @@ impl Actions {
                 )
                 .await
             } else {
-                let Some(result) = super::dispatch::if_current(current, || {
+                let Some(result) = crate::production::dispatch::if_current(current, || {
                     api::send_message(&ticket.key, &payload, &paths)
                 })
                 .await
@@ -647,7 +635,7 @@ impl Actions {
             return;
         };
         spawn(async move {
-            let Some(response) = super::dispatch::if_current(
+            let Some(response) = crate::production::dispatch::if_current(
                 || self.upload_current(&session, &key, local, serial),
                 || api::upload_file(&file),
             )
@@ -694,8 +682,6 @@ impl Actions {
         }
     }
 }
-
-pub(super) use crate::helpers::dom::revoke_object_urls as revoke;
 
 /// SVG never gets an image preview URL.
 fn previewable(mime: &str) -> bool {

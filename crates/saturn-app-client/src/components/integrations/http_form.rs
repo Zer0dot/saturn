@@ -4,11 +4,9 @@ use std::collections::HashMap;
 
 use dioxus::prelude::*;
 
-#[cfg(not(test))]
-use crate::components::shell::ModalBackdrop;
-use crate::components::shell::{LabeledInput, LabeledTextarea};
+use crate::components::shell::{corner_brackets, LabeledInput, LabeledTextarea, ModalBackdrop};
 use crate::helpers::errors::report_api_error;
-use crate::helpers::hooks::{call_if_mounted, use_mounted};
+use crate::helpers::hooks::{call_if_mounted, set_if_mounted, use_mounted};
 use crate::models::{
     HttpAuthKind, HttpIntegrationConfig, Integration, IntegrationConfig, IntegrationsState,
     ToastKind, ToastState,
@@ -16,7 +14,7 @@ use crate::models::{
 #[cfg(not(test))]
 use crate::net::api;
 #[cfg(test)]
-use tests::{request_api as api, NativeBackdrop as ModalBackdrop};
+use tests::request_api as api;
 
 #[cfg(test)]
 mod tests;
@@ -119,30 +117,21 @@ pub fn HttpFormModal(
         saving.set(true);
         let mounted = mounted.clone();
         dioxus::core::spawn_forever(async move {
-            let result = if let Some(int_id) = existing_id.as_deref() {
-                let patch = serde_json::json!({
-                    "kind": "http",
-                    "url": u,
-                    "method": m,
-                    "headers": h_map,
-                    "body_schema": parsed_body,
-                    "tool_description": td,
-                });
-                api::update_integration(&aid, int_id, Some(&n), Some(&patch)).await
+            let mut config = serde_json::json!({
+                "kind": "http",
+                "url": u,
+                "method": m,
+                "headers": h_map,
+                "body_schema": parsed_body,
+                "tool_description": td,
+            });
+            let result: Result<Integration, _> = if let Some(int_id) = existing_id.as_deref() {
+                api::update_integration(&aid, int_id, &n, config).await
             } else {
-                api::create_http_integration(
-                    &aid,
-                    &n,
-                    &u,
-                    &m,
-                    &h_map,
-                    &parsed_body,
-                    ak,
-                    None,
-                    &n,
-                    &td,
-                )
-                .await
+                config["name"] = serde_json::json!(n);
+                config["tool_name"] = serde_json::json!(n);
+                config["auth_kind"] = serde_json::json!(ak);
+                api::create_http_integration(&aid, config).await
             };
 
             match result {
@@ -170,9 +159,7 @@ pub fn HttpFormModal(
                     }
                 }
             }
-            if let Ok(mut s) = saving.try_write() {
-                *s = false;
-            }
+            set_if_mounted(saving, false);
         });
     });
     #[cfg(test)]
@@ -200,10 +187,7 @@ pub fn HttpFormModal(
             div {
                 class: "relative shadow-2xl w-[520px] max-h-[88vh] flex flex-col",
                 style: "background-color: rgba(20,26,36,0.85); backdrop-filter: blur(8px); border: 1px solid rgba(212,168,87,0.55); border-radius: 2px;",
-                span { class: "brk tl" }
-                span { class: "brk tr" }
-                span { class: "brk bl" }
-                span { class: "brk br" }
+                {corner_brackets()}
 
                 div {
                     class: "flex items-center justify-between p-3 border-b border-gray-700",

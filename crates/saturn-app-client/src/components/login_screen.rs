@@ -57,9 +57,9 @@ pub fn LoginScreen(visible: bool) -> Element {
         let tz = crate::helpers::timezone::browser_timezone();
         wasm_bindgen_futures::spawn_local(async move {
             match api::login(&name, tz.as_deref(), existing).await {
-                Ok((user, history_sync)) => {
+                Ok(user) => {
                     let mut cu = current_user.write();
-                    cu.sign_in(user, history_sync);
+                    cu.sign_in(user);
                     cu.loading = false;
                 }
                 Err(AuthError::NameExists(taken)) => pending_existing.set(Some(taken)),

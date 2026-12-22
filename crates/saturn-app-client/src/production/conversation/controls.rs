@@ -7,21 +7,9 @@ use saturn_app_client::ui::{ActionButton, ButtonTone, DialogFrame};
 
 #[derive(Clone, Debug, PartialEq)]
 enum Action {
-    Edit {
-        message: String,
-        text: String,
-    },
-    Fork {
-        seq: i64,
-        prefill: Option<String>,
-    },
+    Edit { message: String, text: String },
+    Fork { seq: i64, prefill: Option<String> },
     ClearQueue,
-    DeleteQueued {
-        id: String,
-        epoch: crate::models::HistoryEpoch,
-        generation: u64,
-        warning: String,
-    },
 }
 #[derive(Clone, PartialEq)]
 struct Target {
@@ -67,17 +55,7 @@ pub(super) struct Controls {
 }
 
 fn current(state: Signal<State>, history: &History, target: &Target) -> bool {
-    let queued = match &target.action {
-        Action::DeleteQueued {
-            id,
-            epoch,
-            generation,
-            ..
-        } => history.queued_delete_current(id, *epoch, *generation),
-        _ => true,
-    };
-    queued
-        && history.actions.session_current(&target.session)
+    history.actions.session_current(&target.session)
         && history.actions.live()
         && history.actions.send_capable(&target.agent)
         && history
@@ -153,35 +131,8 @@ pub(super) fn use_controls(history: History) -> Controls {
         };
         let action = match intent {
             ConversationIntent::RemoveQueued(id) => {
-                let view = event_history.view.peek();
-                let own = view.inbox.iter().any(|message| {
-                    message.id == id
-                        && message.sender.as_ref().is_some_and(|sender| {
-                            sender.kind == "user" && sender.id.as_deref() == Some(&me)
-                        })
-                });
-                if own {
-                    drop(view);
-                    event_history.clone().remove_queued(id);
-                    return;
-                }
-                let Some(epoch) = view.epoch else {
-                    return;
-                };
-                let generation = view.generation;
-                drop(view);
-                let Some(warning) = event_history.queued_delete_warning(&id) else {
-                    return;
-                };
-                if !event_history.queued_delete_current(&id, epoch, generation) {
-                    return;
-                }
-                Some(Action::DeleteQueued {
-                    id,
-                    epoch,
-                    generation,
-                    warning,
-                })
+                event_history.clone().remove_queued(id);
+                return;
             }
             intent => action_for(&event_history.view.peek().snapshot.entries, &me, intent),
         };
@@ -206,15 +157,10 @@ pub(super) fn use_controls(history: History) -> Controls {
         if state.peek().pending || !current(state, &request_history, &target) {
             return;
         }
-        if let Action::DeleteQueued { id, .. } = &target.action {
-            request_history.clone().remove_queued(id.clone());
-            state.write().target = None;
-            return;
-        }
         state.write().pending = true;
         let mut history = request_history.clone();
         spawn(async move {
-            let Some(result) = super::dispatch::if_current(
+            let Some(result) = crate::production::dispatch::if_current(
                 || current(state, &history, &target) && history.stream.peek().connected,
                 || async {
                     match &target.action {
@@ -227,9 +173,6 @@ pub(super) fn use_controls(history: History) -> Controls {
                             api::duplicate_agent(&target.agent, None, Some(*seq))
                                 .await
                                 .map(Some)
-                        }
-                        Action::DeleteQueued { .. } => {
-                            unreachable!("queued deletion uses its scoped remover")
                         }
                         Action::ClearQueue => api::clear_inbox(&target.agent).await.map(|_| None),
                     }
@@ -257,7 +200,6 @@ pub(super) fn use_controls(history: History) -> Controls {
                     state.write().error = Some(match target.action {
                         Action::Edit { .. } => api::revert_error_message(&error),
                         Action::Fork { .. } => api::duplicate_error_message(&error),
-                        Action::DeleteQueued { .. } => "Could not delete the queued item.".into(),
                         Action::ClearQueue => "Could not clear the queue. Some messages may already be processing; inspect the current queue before retrying.".into(),
                     });
                 }
@@ -305,9 +247,6 @@ pub(super) fn use_controls(history: History) -> Controls {
                             history.actions.ui.write().selected_node = Some(id);
                             super::focus_composer();
                         }
-                        Action::DeleteQueued { .. } => {
-                            unreachable!("queued deletion uses its scoped remover")
-                        }
                         Action::ClearQueue => {
                             toasts
                                 .write()
@@ -327,18 +266,17 @@ pub(super) fn use_controls(history: History) -> Controls {
         overlays: rsx! {
             if let Some(target) = target {
                 DialogFrame { id: "production-history-action", title: match &target.action {
-                    Action::Edit { .. } => "Rewind to edit this message", Action::Fork { .. } => "Fork from this message", Action::ClearQueue => "Clear queued messages", Action::DeleteQueued {..} => "Delete queued message",
+                    Action::Edit { .. } => "Rewind to edit this message", Action::Fork { .. } => "Fork from this message", Action::ClearQueue => "Clear queued messages",
                 }, on_close: move |_| if !state.peek().pending { state.write().target = None; },
                     p { match &target.action {
                         Action::Edit { .. } => "This stops the current turn, removes this message and later history, and clears the queue. Your unsent text and staged files are replaced with this message. You can then edit and send; nothing reruns automatically.",
                         Action::Fork { prefill: Some(_), .. } => "Create a separate agent with history before this message and put the message in its composer. The original conversation stays unchanged.",
                         Action::Fork { .. } => "Create a separate agent including history through this message. The original conversation stays unchanged.",
-                        Action::DeleteQueued { warning, .. } => warning.as_str(),
                         Action::ClearQueue => "Remove all queued messages for this agent, including messages from agents and other people. Pending callbacks may fail. Already processing messages are unchanged.",
                     } }
                     if let Some(error) = error { p { role: "alert", "{error}" } }
                     ActionButton { label: "Cancel", disabled: pending, onclick: move |_| state.write().target = None }
-                    ActionButton { label: match &target.action { Action::Edit { .. } => "Rewind and edit", Action::Fork { .. } => "Create fork", Action::ClearQueue => "Clear queue", Action::DeleteQueued {..} => "Delete message" },
+                    ActionButton { label: match &target.action { Action::Edit { .. } => "Rewind and edit", Action::Fork { .. } => "Create fork", Action::ClearQueue => "Clear queue" },
                         tone: ButtonTone::Danger, busy: pending, onclick: move |_| execute.call(()) }
                 }
             }

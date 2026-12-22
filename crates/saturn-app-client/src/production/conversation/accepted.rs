@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use saturn_app_client::surfaces::conversation::{AttachmentDisplay, HumanMessage, TranscriptEntry};
+use saturn_app_client::surfaces::conversation::{AttachmentDisplay, HumanMessage};
 
 use crate::models::{InboxMessage, MessageType};
 use crate::net::api::AcceptedMessage;
@@ -88,10 +88,6 @@ pub(super) fn owned(message: &InboxMessage, viewer: &str) -> bool {
             .is_some_and(|sender| sender.kind == "user" && sender.id.as_deref() == Some(viewer))
 }
 
-pub(super) fn own_message(message: &InboxMessage, viewer: &str) -> TranscriptEntry {
-    TranscriptEntry::Human(human(message, viewer))
-}
-
 pub(super) fn human(message: &InboxMessage, viewer: &str) -> HumanMessage {
     HumanMessage {
         id: message.id.clone(),
@@ -99,7 +95,6 @@ pub(super) fn human(message: &InboxMessage, viewer: &str) -> HumanMessage {
         sender_name: "You".into(),
         text: message.payload.clone(),
         attachments: attachments(&message.attachments),
-        edit: None,
         can_edit: false,
     }
 }

@@ -2,18 +2,15 @@
 mod configuration;
 mod contract;
 mod conversation;
-#[cfg(target_arch = "wasm32")]
-mod listener;
+mod dispatch;
 mod management;
 mod navigation;
 mod rail;
 mod shortcuts;
 pub(crate) mod work;
 
-// Browsers opt in by query. Native desktop windows default to this shell.
-pub(crate) const ADAPTERS_READY: bool = true;
-
 use dioxus::prelude::*;
+use saturn_app_client::dom::location_search;
 use saturn_app_client::surfaces::shell::{
     use_agent_switch, AgentAction, ShellFrame, ShellIntent, SwitchSelection,
     APPROVED_PLANET_MOTION, APPROVED_PLANET_STILL,
@@ -22,21 +19,9 @@ use saturn_app_client::ui::UiTheme;
 
 /// The desktop marker only selects presentation, never authentication.
 pub(crate) fn requested() -> bool {
-    #[cfg(target_arch = "wasm32")]
-    {
-        let Some(window) = web_sys::window() else {
-            return false;
-        };
-        let Ok(search) = window.location().search() else {
-            return false;
-        };
-        shell_requested(&search, crate::bindings::platform().0)
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    false
+    shell_requested(&location_search(), crate::bindings::platform().0)
 }
 
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 fn shell_requested(search: &str, desktop: bool) -> bool {
     let mut params = search.trim_start_matches('?').split('&');
     params.clone().any(|p| p == "ui-production=1")
@@ -85,7 +70,7 @@ pub(crate) fn ProductionRoot() -> Element {
     .flatten();
     let mut creation_serial = use_signal(|| 0u64);
     use_effect(move || {
-        let owner = user.read().user.as_ref().map(|user| user.id.clone());
+        let owner = user.read().id();
         if !launcher_creation.peek().owner.is_empty()
             && owner.as_deref() != Some(launcher_creation.peek().owner.as_str())
         {
@@ -119,7 +104,6 @@ pub(crate) fn ProductionRoot() -> Element {
     }
     create_resolver.set(config.resolve_create);
     create_committed.set(config.on_create_committed);
-    nav.navigation.can_manage_agents = user.read().user.is_some();
     let menu_header = nav
         .navigation
         .agent_menu
@@ -168,7 +152,7 @@ pub(crate) fn ProductionRoot() -> Element {
             }
             ShellIntent::CreateAgentNamed(name) => {
                 let name = name.trim().to_owned();
-                let Some(owner) = user.peek().user.as_ref().map(|user| user.id.clone()) else {
+                let Some(owner) = user.peek().id() else {
                     return;
                 };
                 if name.is_empty() || launcher_creation.peek().pending {
@@ -213,7 +197,8 @@ pub(crate) fn ProductionRoot() -> Element {
                         }
                         return;
                     }
-                    let response = crate::net::api::create_agent(&name, None, None, None).await;
+                    let response =
+                        crate::net::api::create_agent(&name, None, None, None, None).await;
                     if !owner_current()
                         || !serial_current()
                         || !launcher_creation.try_peek().is_ok_and(|state| {
@@ -224,23 +209,8 @@ pub(crate) fn ProductionRoot() -> Element {
                     }
                     match response {
                         Ok(response) => {
-                            let id = response.id;
-                            let mut node = crate::models::AgentNode::new(
-                                id.clone(),
-                                response.title.unwrap_or(name),
-                                None,
-                                None,
-                                None,
-                            );
-                            node.prompt_addendum = response.system_prompt;
-                            node.model = response.model;
-                            node.model_tier = response.model_tier;
-                            node.model_binding_edited = false;
-                            node.reasoning_effort = response.reasoning_effort;
-                            node.skill_scout_model = response.skill_scout_model;
-                            node.skill_scout_reasoning_effort =
-                                response.skill_scout_reasoning_effort;
-                            node.config_loaded = true;
+                            let id = response.id.clone();
+                            let node = crate::models::AgentNode::created(response, name);
                             graph.write().nodes.entry(id.clone()).or_insert(node);
                             launcher_creation.write().pending = false;
                             if activation.1
@@ -266,7 +236,6 @@ pub(crate) fn ProductionRoot() -> Element {
                 on_chat.call(ShellIntent::NewChat);
                 on_config.call(ShellIntent::CreateAgent);
             }
-            ShellIntent::ManageAgents | ShellIntent::Files => on_config.call(intent),
             ShellIntent::AgentAction {
                 agent_id,
                 action: AgentAction::Avatar,
@@ -345,7 +314,7 @@ pub(crate) fn ProductionRoot() -> Element {
         navigate,
     });
     use_effect(move || {
-        let current_user = user.read().user.as_ref().map(|user| user.id.clone());
+        let current_user = user.read().id();
         let selected = preferences.read().selected_node.clone();
         let graph = graph.read();
         let pending = reconciled_management.read().clone();
@@ -374,7 +343,6 @@ pub(crate) fn ProductionRoot() -> Element {
     let on_unhandled_escape = shortcuts::use_shortcuts(shortcuts::Routes {
         route,
         selected: nav.navigation.selected_agent.clone(),
-        menu_open: nav.header.as_ref().is_some_and(|h| h.menu_open),
         launcher_open: nav.navigation.launcher_open,
         loadout_open: config.loadout_open,
     });
@@ -395,7 +363,7 @@ pub(crate) fn ProductionRoot() -> Element {
                 reduced_motion: config.reduced_motion, loadout_open: config.loadout_open,
                 conversation: chat.history, composer: rsx! { {work_map} {chat.composer} {config.agent_picker} }, loadout: config.loadout,
                 on_intent: route, switch,
-                keyboard_shortcuts: false, launcher_hint, show_hotkey_hints: show_hints, on_unhandled_escape,
+                launcher_hint, show_hotkey_hints: show_hints, on_unhandled_escape,
             }
             {chat.overlays}
             {nav.overlays}

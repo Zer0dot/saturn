@@ -3,6 +3,7 @@
 use dioxus::prelude::*;
 use gloo_timers::future::TimeoutFuture;
 use js_sys::{Array, Function, Reflect};
+use saturn_app_client::dom::location_search;
 use saturn_app_client::surfaces::work::{WorkMap, WorkMapModel};
 use wasm_bindgen::{closure::Closure, JsCast, JsValue};
 use web_sys::Window;
@@ -15,10 +16,7 @@ const SNAPSHOT: u32 = 2;
 type Snapshot = (WorkMapModel, Option<String>);
 
 pub(crate) fn detached() -> bool {
-    web_sys::window()
-        .and_then(|w| w.location().search().ok())
-        .as_deref()
-        == Some(QUERY)
+    location_search() == QUERY
 }
 
 struct Popup {

@@ -1,10 +1,9 @@
-use serde::Deserialize;
+use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::json;
-use std::collections::HashMap;
 use web_sys::RequestCache;
 
 use super::{delete, get, post, put, ApiError, Stage};
-use crate::models::{HttpAuthKind, Integration, IntegrationEmbed, IntegrationSummary};
+use crate::models::{IntegrationEmbed, IntegrationSummary};
 
 /// `GET /agents/{id}/integrations` — list summaries connected to this agent.
 pub async fn fetch_integrations(agent_id: &str) -> Result<Vec<IntegrationSummary>, String> {
@@ -20,43 +19,24 @@ pub async fn fetch_integration_embeds(agent_id: &str) -> Result<Vec<IntegrationE
         .await
 }
 
-/// `GET /agents/{id}/integrations/{int_id}`: full detail w/ kind config, for Edit modal.
-pub async fn fetch_integration_detail(agent_id: &str, int_id: &str) -> Result<Integration, String> {
+/// `GET /agents/{id}/integrations/{int_id}`: full detail w/ kind config, read
+/// as `Integration` or the untyped [`HttpDefinition`].
+pub async fn fetch_integration_detail<T: DeserializeOwned>(
+    agent_id: &str,
+    int_id: &str,
+) -> Result<T, String> {
     get(format!("agents/{agent_id}/integrations/{int_id}"))
         .json("fetch_integration_detail")
         .await
 }
 
-/// `POST /agents/{id}/integrations`: creates an HTTP integration (only kind
-/// Saturn accepts; others 501). credential_token write-only — response has
-/// credential_status instead.
-#[allow(clippy::too_many_arguments)]
-pub async fn create_http_integration(
+/// `POST /agents/{id}/integrations`: creates an HTTP integration (the only kind
+/// Saturn accepts; others 501). `credential_token` is write-only: the response
+/// has credential_status instead.
+pub async fn create_http_integration<T: DeserializeOwned>(
     agent_id: &str,
-    name: &str,
-    url: &str,
-    method: &str,
-    headers: &HashMap<String, String>,
-    body_schema: &serde_json::Value,
-    auth_kind: HttpAuthKind,
-    credential_token: Option<&str>,
-    tool_name: &str,
-    tool_description: &str,
-) -> Result<Integration, String> {
-    let mut body = json!({
-        "kind": "http",
-        "name": name,
-        "url": url,
-        "method": method,
-        "headers": headers,
-        "body_schema": body_schema,
-        "auth_kind": auth_kind,
-        "tool_name": tool_name,
-        "tool_description": tool_description,
-    });
-    if let Some(tok) = credential_token.filter(|tok| !tok.is_empty()) {
-        body["credential_token"] = json!(tok);
-    }
+    body: serde_json::Value,
+) -> Result<T, String> {
     post(format!("agents/{agent_id}/integrations"))
         .body(body)
         .verbose()
@@ -64,23 +44,16 @@ pub async fn create_http_integration(
         .await
 }
 
-/// `PUT /agents/{id}/integrations/{int_id}`: partial update `{name?, config_patch?}`;
-/// kind/credential fixed, config_patch merges recursively into existing config.
-pub async fn update_integration(
+/// `PUT /agents/{id}/integrations/{int_id}`: kind/credential fixed;
+/// config_patch merges recursively into existing config.
+pub async fn update_integration<T: DeserializeOwned>(
     agent_id: &str,
     int_id: &str,
-    name: Option<&str>,
-    config_patch: Option<&serde_json::Value>,
-) -> Result<Integration, String> {
-    let mut body = json!({});
-    if let Some(n) = name {
-        body["name"] = json!(n);
-    }
-    if let Some(patch) = config_patch {
-        body["config_patch"] = patch.clone();
-    }
+    name: &str,
+    config_patch: serde_json::Value,
+) -> Result<T, String> {
     put(format!("agents/{agent_id}/integrations/{int_id}"))
-        .body(body)
+        .body(json!({ "name": name, "config_patch": config_patch }))
         .verbose()
         .json("update_integration")
         .await
@@ -105,14 +78,9 @@ pub struct IntegrationTestResponse {
 pub async fn test_http_integration(
     agent_id: &str,
     int_id: &str,
-    payload: Option<&serde_json::Value>,
 ) -> Result<IntegrationTestResponse, String> {
-    let body = match payload {
-        Some(p) => json!({ "payload": p }),
-        None => json!({}),
-    };
     post(format!("agents/{agent_id}/integrations/{int_id}/test"))
-        .body(body)
+        .body(json!({}))
         .verbose()
         .json("test_http_integration")
         .await
@@ -170,42 +138,11 @@ pub async fn delete_integration_definition(id: &str) -> Result<(), String> {
 }
 
 #[cfg(feature = "ui-production")]
-pub async fn create_http_definition(
-    agent: &str,
-    body: &serde_json::Value,
-) -> Result<HttpDefinition, String> {
-    post(format!("agents/{agent}/integrations"))
-        .body(body.clone())
-        .json("create_http_definition")
-        .await
-}
-
-#[cfg(feature = "ui-production")]
 #[derive(Clone, Debug, Deserialize)]
 pub struct HttpDefinition {
     pub id: String,
     pub name: String,
     pub config: serde_json::Value,
-}
-
-#[cfg(feature = "ui-production")]
-pub async fn fetch_http_definition(agent: &str, id: &str) -> Result<HttpDefinition, String> {
-    get(format!("agents/{agent}/integrations/{id}"))
-        .json("http_definition")
-        .await
-}
-
-#[cfg(feature = "ui-production")]
-pub async fn save_http_definition(
-    agent: &str,
-    id: &str,
-    name: &str,
-    patch: &serde_json::Value,
-) -> Result<HttpDefinition, String> {
-    put(format!("agents/{agent}/integrations/{id}"))
-        .body(json!({"name":name, "config_patch":patch}))
-        .json("save_http_definition")
-        .await
 }
 
 #[cfg(feature = "ui-production")]
@@ -330,6 +267,7 @@ fn pairing_failure(status: Option<u16>, code: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::HttpAuthKind;
 
     #[test]
     fn auth_kinds_serialize_to_their_wire_names() {

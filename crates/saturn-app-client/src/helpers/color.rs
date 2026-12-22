@@ -16,11 +16,7 @@ pub fn burst_color(node: &AgentNode) -> String {
 /// Generate a deterministic HSL color from a workstream ID.
 /// Uses a hash to pick a hue, fixed saturation and lightness for dark-theme readability.
 pub fn workstream_color(workstream_id: &str) -> String {
-    let hash = workstream_id
-        .bytes()
-        .fold(0u32, |acc, b| acc.wrapping_mul(31).wrapping_add(b as u32));
-    let hue = hash % 360;
-    format!("hsl({hue}, 70%, 60%)")
+    format!("hsl({}, 70%, 60%)", id_hash(workstream_id) % 360)
 }
 
 /// Color for a message particle/badge; urgency wins (gold), then warm-toned
@@ -67,8 +63,25 @@ const USER_PALETTE: [&str; 10] = [
 
 /// Deterministic accent color for a human user, derived from their id hash.
 pub fn user_color(user_id: &str) -> &'static str {
-    let hash = user_id
-        .bytes()
-        .fold(0u32, |acc, b| acc.wrapping_mul(31).wrapping_add(b as u32));
-    USER_PALETTE[(hash as usize) % USER_PALETTE.len()]
+    USER_PALETTE[(id_hash(user_id) as usize) % USER_PALETTE.len()]
+}
+
+/// Deterministic hash behind id-derived colors and seed positions.
+pub fn id_hash(id: &str) -> u32 {
+    id.bytes()
+        .fold(0u32, |acc, b| acc.wrapping_mul(31).wrapping_add(b as u32))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Golden values: the client's hash must match the sse/graph copies.
+    #[test]
+    fn id_colors_are_stable() {
+        assert_eq!(workstream_color("ws-auth"), "hsl(193, 70%, 60%)");
+        assert_eq!(workstream_color("ws-deploy"), "hsl(120, 70%, 60%)");
+        assert_eq!(user_color("u1"), "#eab308");
+        assert_eq!(user_color("alice"), "#3b82f6");
+    }
 }

@@ -4,10 +4,10 @@ use std::rc::Rc;
 
 use dioxus::prelude::*;
 
-use crate::helpers::hooks::{use_mounted, Mounted};
+use crate::helpers::hooks::{set_if_mounted, use_mounted, Mounted};
 use crate::models::{
-    AgentNode, DraftsState, GraphState, ModelsState, NodePositions, TierModelsState, ToastState,
-    UiState,
+    AgentNode, DraftsState, GraphState, ModelsState, NodePositions, TierModelsState, TierName,
+    ToastState, UiState,
 };
 use crate::net::{api, ws};
 use saturn_app_client::surfaces::settings::providers::ladder::EFFORTS;
@@ -171,23 +171,14 @@ pub fn ConfigView(agent_id: String) -> Element {
             match api::fetch_agent(&id).await {
                 Ok(resp) => {
                     if let Some(node) = graph.write().nodes.get_mut(&id) {
-                        node.prompt_addendum = resp.system_prompt;
-                        node.model = resp.model;
-                        node.model_tier = resp.model_tier;
-                        node.model_binding_edited = false;
-                        node.reasoning_effort = resp.reasoning_effort;
-                        node.skill_scout_model = resp.skill_scout_model;
-                        node.skill_scout_reasoning_effort = resp.skill_scout_reasoning_effort;
-                        node.config_loaded = true;
+                        node.load_config(resp);
                     }
                     // Unlocking a view that moved on would open the
                     // pre-hydration window for the wrong agent.
                     if !matches!(current_config_agent.try_peek(), Ok(c) if *c == id) {
                         return;
                     }
-                    if let Ok(mut p) = prompt_loaded.try_write() {
-                        *p = true;
-                    }
+                    set_if_mounted(prompt_loaded, true);
                 }
                 Err(e) => {
                     // Suppress the toast for an agent the view already left.
@@ -269,9 +260,7 @@ pub fn ConfigView(agent_id: String) -> Element {
             if is_local_now || !crate::helpers::hooks::has_pending_save(ticket, persisted) {
                 return;
             }
-            if let Ok(mut p) = last_save_ticket.try_write() {
-                *p = ticket;
-            }
+            set_if_mounted(last_save_ticket, ticket);
             let mounted = mounted.clone();
             wasm_bindgen_futures::spawn_local(async move {
                 perform_save(
@@ -312,19 +301,11 @@ pub fn ConfigView(agent_id: String) -> Element {
     // alias → tier names; when multiple tiers share an alias (e.g.
     // Normal=Powerful=sonnet), join with `/` so none disappears behind another.
     let tiers_for_alias = |alias: &str| -> Vec<&'static str> {
-        let mut tiers = Vec::new();
-        if !alias.is_empty() {
-            if tier_state.tiers.cheap == alias {
-                tiers.push("Cheap");
-            }
-            if tier_state.tiers.normal == alias {
-                tiers.push("Normal");
-            }
-            if tier_state.tiers.powerful == alias {
-                tiers.push("Powerful");
-            }
-        }
-        tiers
+        TierName::ALL
+            .into_iter()
+            .filter(|tier| !alias.is_empty() && tier_state.tiers.model(*tier) == alias)
+            .map(TierName::label)
+            .collect()
     };
     let stored_in_registry = model.is_empty() || registry.models.iter().any(|m| m.id == model);
     // Bucket by `group` into one `<optgroup>` per provider; first-seen order
@@ -567,7 +548,7 @@ pub fn ConfigView(agent_id: String) -> Element {
                 class: "flex items-center justify-end pt-2",
 
                 {
-                    // Saturn voice: gold for primary action, --good token for "Saved".
+                    // Saturn voice: gold for primary action, green for "Saved".
                     let (label, btn_class) = match status {
                         SaveStatus::Saving => ("Saving...", "text-xs px-3 py-1 bg-gray-700 text-mute rounded cursor-wait"),
                         SaveStatus::Saved => ("Saved!", "text-xs px-3 py-1 bg-good text-bg font-semibold rounded"),
@@ -614,6 +595,7 @@ pub(crate) async fn save_agent(sig: SaveSignals, id: String) -> Result<Option<St
             &node.title,
             node.prompt_addendum.as_deref(),
             node.model.as_deref(),
+            None,
             node.reasoning_effort.as_deref(),
         )
         .await

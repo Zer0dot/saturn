@@ -60,23 +60,14 @@ const BLOCK_NUM: &str = "jev-block-at";
 
 /// Writes `value` into the input `id` when the DOM holds a rejected or clamped
 /// value the virtual DOM would not re-send.
-#[cfg(target_arch = "wasm32")]
 fn sync_input(id: &str, value: f64) {
-    use wasm_bindgen::JsCast;
-    let input = web_sys::window()
-        .and_then(|w| w.document())
-        .and_then(|d| d.get_element_by_id(id))
-        .and_then(|e| e.dyn_into::<web_sys::HtmlInputElement>().ok());
-    if let Some(input) = input {
+    if let Some(input) = crate::dom::element::<web_sys::HtmlInputElement>(id) {
         let value = value.to_string();
         if input.value() != value {
             input.set_value(&value);
         }
     }
 }
-
-#[cfg(not(target_arch = "wasm32"))]
-fn sync_input(_id: &str, _value: f64) {}
 
 #[component]
 pub fn JevThresholds(

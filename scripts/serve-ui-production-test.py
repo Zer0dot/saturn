@@ -16,7 +16,7 @@ import uuid
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import unquote, urlsplit
 
 
 USER = {"id": "test-user", "display_name": "Test operator", "created_at": 1,
@@ -72,8 +72,83 @@ def apply_tier_settings(data, body):
     return None
 
 
+def cursor(raw):
+    """An unsigned decimal string within SQLite's integer range, or None."""
+    seq = int(raw) if isinstance(raw, str) and re.fullmatch(r"[0-9]+", raw) else 2**63
+    return seq if seq < 2**63 else None
+
+
+def sync_request(body, boot):
+    """`(anchor, before, limit, receipt_ids)`, or None where the runtime answers 400."""
+    if not isinstance(body, dict) or set(body) - {"checkpoint", "before_seq", "limit", "receipt_ids"}:
+        return None
+    checkpoint, before = body.get("checkpoint"), body.get("before_seq")
+    limit, ids = body.get("limit", 50), body.get("receipt_ids", [])
+    if type(limit) is not int or not 10 <= limit <= 50 or not isinstance(ids, list) or len(ids) > 32:
+        return None
+    if not all(isinstance(i, str) and 1 <= len(i.encode()) <= 128 for i in ids) or len(set(ids)) != len(ids):
+        return None
+    if checkpoint is None:
+        return None if before is not None else (None, None, limit, ids)
+    if not isinstance(checkpoint, dict) or set(checkpoint) != {"boot", "seq"}:
+        return None
+    seq = cursor(checkpoint["seq"])
+    if seq is None or not isinstance(checkpoint["boot"], str) or not checkpoint["boot"]:
+        return None
+    if before is not None:
+        before = cursor(before)
+        if before is None or not 1 <= before <= seq:
+            return None
+    return (seq if checkpoint["boot"] == boot else None), before, limit, ids
+
+
+def sync_history(data, agent_id, anchor, before, limit, ids):
+    # Fixture histories are stored chronologically, oldest first.
+    rows = data["history"].get(agent_id, [])
+    head = max((row["seq"] for row in rows), default=0)
+    if anchor not in (None, 0, head) and all(row["seq"] != anchor for row in rows):
+        anchor = None
+    checkpoint = head
+    if anchor is None:
+        mode, page = "replace", rows
+    elif before is not None:
+        mode, checkpoint, page = "older", anchor, [row for row in rows if row["seq"] < before]
+    elif anchor == head:
+        mode, page = "same", []
+    else:
+        mode, page = "append", [row for row in rows if row["seq"] > anchor]
+    older = None
+    if len(page) > limit:
+        mode = "replace" if mode == "append" else mode
+        page = page[-limit:]
+        older = str(page[0]["seq"])
+    own = {"kind": "user", "id": data["user"]["id"]}
+    sent = {row["id"]: row for row in data["inbox"].get(agent_id, []) if row.get("sender") == own}
+    recorded = {row.get("message_id") for row in rows}
+
+    def receipt(message_id):
+        if message_id not in sent: return "unknown"
+        if message_id in recorded: return "recorded"
+        return "processed" if sent[message_id].get("processed") else "pending"
+
+    return {"mode": mode, "checkpoint": {"boot": data["boot"], "seq": str(checkpoint)},
+            "older_cursor": older, "rows": page, "receipts": {i: receipt(i) for i in ids}}
+
+
+def commit(data, name, event):
+    """Store what the runtime commits before it announces it, so sync agrees with SSE."""
+    agent_id = event.get("agent_id")
+    if name == "agent.history_updated":
+        data["history"].setdefault(agent_id, []).append(copy.deepcopy(event["entry"]))
+    elif name == "agent.history_reverted":
+        data["history"][agent_id] = [row for row in data["history"][agent_id] if row["seq"] < event["from_seq"]]
+    elif name == "message.processed":
+        for row in data["inbox"].get(agent_id, []):
+            if row["id"] == event["id"]: row["processed"] = True
+
+
 def seed():
-    return {"user": copy.deepcopy(USER), "authenticated": True,
+    return {"user": copy.deepcopy(USER), "authenticated": True, "boot": str(uuid.uuid4()),
             "agents": {"atlas": agent("atlas", "Atlas"),
                        "juniper": agent("juniper", "Juniper")},
             "history": {"atlas": [
@@ -155,11 +230,13 @@ class Handler(SimpleHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         super().end_headers()
 
-    def json(self, data, status=200):
+    def json(self, data, status=200, headers=()):
         raw = b"" if status == 204 else json.dumps(data).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(raw)))
+        for header in headers:
+            self.send_header(*header)
         self.end_headers()
         self.wfile.write(raw)
 
@@ -217,7 +294,9 @@ class Handler(SimpleHTTPRequestHandler):
                     if key in body:
                         state.data[key] = copy.deepcopy(body[key])
             for event in body.get("events", []):
-                state.emit(event["name"], event["data"])
+                with state.lock:
+                    commit(state.data, event["name"], event["data"])
+                    state.emit(event["name"], event["data"])
             return self.json({"ok": True})
         return self.api("POST", path, body)
 
@@ -253,36 +332,16 @@ class Handler(SimpleHTTPRequestHandler):
             with state.lock:
                 state.listeners.discard(listener)
 
-    def history(self, rows):
-        query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
-        order = query.get("order", ["asc"])[0]
-        if order not in ("asc", "desc"):
-            self.send_error(400, "Expected asc or desc")
-            return
-        try:
-            offset = int(query.get("offset", ["0"])[0])
-            limit = int(query.get("limit", ["50"])[0])
-            before = int(query["before_seq"][0]) if "before_seq" in query else None
-            if not 0 <= offset < 2**63 or not 0 < limit <= 500:
-                raise ValueError
-            if before is not None and (offset or not 0 < before < 2**63):
-                raise ValueError
-        except ValueError:
-            return self.json({"error": "Invalid history page", "code": "invalid_query_param"}, 400)
-
-        # Fixture histories are stored chronologically, oldest first.
-        ordered = reversed(rows) if order == "desc" else iter(rows)
-        page = []
-        for row in ordered:
-            if before is not None and row.get("seq", 0) >= before:
-                continue
-            if offset:
-                offset -= 1
-                continue
-            page.append(row)
-            if len(page) == limit:
-                break
-        return self.json(page)
+    def history_sync(self, agent_id, body):
+        data = self.server.state.data
+        if any(viewer != data["user"]["id"] for viewer in self.headers.get_all("Saturn-History-Viewer", [])):
+            return self.json({"error": "History viewer changed", "code": "viewer_changed"}, 403)
+        request = sync_request(body, data["boot"])
+        if request is None:
+            return self.json({"error": "Invalid history sync request", "code": "invalid_request"}, 400)
+        if agent_id not in data["agents"]:
+            return self.json({"error": "Agent not found", "code": "not_found"}, 404)
+        return self.json(sync_history(data, agent_id, *request))
 
     def api(self, method, path, body):
         state = self.server.state
@@ -306,10 +365,13 @@ class Handler(SimpleHTTPRequestHandler):
             return self.json(response.get("body"), response.get("status", 200))
         with state.lock:
             data = state.data
-            if route == "/me" and method == "GET":
-                return self.json(data["user"] if data["authenticated"] else {"error": "not authenticated"}, 200 if data["authenticated"] else 401)
             if not data["authenticated"]:
                 return self.json({"error": "not authenticated"}, 401)
+            if route == "/me" and method == "GET":
+                return self.json(data["user"], headers=[("Saturn-History-Sync", "1")])
+            match = re.fullmatch(r"/agents/([^/]+)/history/sync", route)
+            if method == "POST" and match:
+                return self.history_sync(unquote(match[1]), body)
             if method == "GET":
                 if route == "/skills":
                     return self.json(list(data["skills"].values()))
@@ -348,11 +410,9 @@ class Handler(SimpleHTTPRequestHandler):
                 if route == "/auth/codex/status": return self.json({"error": "capability unavailable in test"}, 404)
                 if route == "/web-search": return self.json({"providers": {}, "selected": None})
                 if route == "/integrations": return self.json([])
-                match = re.fullmatch(r"/agents/([^/]+)(?:/(history|inbox|skills|integrations|asked-questions))?", route)
+                match = re.fullmatch(r"/agents/([^/]+)(?:/(inbox|skills|integrations|asked-questions))?", route)
                 if match and match[1] in data["agents"]:
                     agent_id, section = match.groups()
-                    if section == "history":
-                        return self.history(data["history"].get(agent_id, []))
                     if section == "inbox": return self.json(data["inbox"].get(agent_id, []))
                     if section == "skills":
                         return self.json({"skills":[{**data["skills"][name],"attached_at":5,"attached_by":"user","use_count":0}

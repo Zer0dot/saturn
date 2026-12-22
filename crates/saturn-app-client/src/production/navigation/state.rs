@@ -1,18 +1,5 @@
 //! Pure request/race bookkeeping for agent actions, plus per-session favorites.
 use std::collections::{HashMap, HashSet};
-use std::future::Future;
-
-/// No await is allowed between this first-poll check and creating/polling the
-/// actual mutation. Creating this future itself never admits a request.
-pub async fn guarded_dispatch<T, F: Future<Output = T>>(
-    current: impl FnOnce() -> bool,
-    mutation: impl FnOnce() -> F,
-) -> Option<T> {
-    if !current() {
-        return None;
-    }
-    Some(mutation().await)
-}
 
 pub struct DispatchContext<'a> {
     pub user: Option<&'a str>,
@@ -131,8 +118,10 @@ pub(super) fn record_recent(recent: &mut Vec<String>, id: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::production::dispatch::if_current;
     use std::{
         cell::{Cell, RefCell},
+        future::Future,
         rc::Rc,
         task::{Context, Poll, Waker},
     };
@@ -236,7 +225,7 @@ mod tests {
                 let user = RefCell::new(Some("u".to_owned()));
                 let selected = RefCell::new(Some("a".to_owned()));
                 let network_mutations = Cell::new(0);
-                let queued = guarded_dispatch(
+                let queued = if_current(
                     || {
                         local.borrow().can_dispatch(
                             &ticket,
@@ -281,7 +270,7 @@ mod tests {
             let mut local = active();
             let ticket = local.begin("u", "a", action).unwrap();
             let network_mutations = Cell::new(0);
-            let queued = guarded_dispatch(
+            let queued = if_current(
                 || {
                     local.can_dispatch(
                         &ticket,

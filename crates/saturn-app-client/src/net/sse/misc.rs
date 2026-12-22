@@ -106,6 +106,5 @@ fn resolve_actor(
     if let Some(user) = users.read().users.get(user_id) {
         return format!("@{}", user.display_name);
     }
-    let short: String = user_id.chars().take(8).collect();
-    format!("user {short}")
+    format!("user {}", crate::helpers::format::short_id(user_id))
 }

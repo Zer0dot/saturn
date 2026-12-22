@@ -9,6 +9,7 @@ pub(super) mod routes;
 mod state;
 
 use super::contract::NavigationAdapter;
+use super::dispatch::if_current;
 use crate::models::{
     ConnectionState, CurrentUserState, GraphState, ToastKind, ToastState, UiState, UsersState,
 };
@@ -19,7 +20,7 @@ use saturn_app_client::surfaces::shell::{
     SidebarState,
 };
 use saturn_app_client::ui::{ActionButton, ButtonTone, DialogFrame};
-use state::{guarded_dispatch, Action, DispatchContext, Requests, Ticket};
+use state::{Action, DispatchContext, Requests, Ticket};
 use std::{cell::Cell, rc::Rc};
 
 #[derive(Clone, PartialEq)]
@@ -33,7 +34,6 @@ struct Presentation {
     launcher_open: bool,
     query: String,
     recent: Vec<String>,
-    menu_open: bool,
     agent_menu: Option<(String, f64, f64)>,
 }
 impl Presentation {
@@ -51,7 +51,6 @@ impl Presentation {
             launcher_open: false,
             query: String::new(),
             recent: Vec::new(),
-            menu_open: false,
             agent_menu: None,
         }
     }
@@ -115,7 +114,6 @@ pub(super) fn use_navigation(
                 launcher_epoch += 1;
                 let mut p = presentation.write();
                 p.left_widgets_seen = false;
-                p.menu_open = false;
                 p.agent_menu = None;
                 p.launcher_open = false;
                 p.query.clear();
@@ -175,12 +173,11 @@ pub(super) fn use_navigation(
             },
         );
         confirmation.set(None);
-        presentation.write().menu_open = false;
         let task_alive = alive.clone();
         spawn(async move {
             // Admission outside the task is not enough: auth can change before
             // the task's FIRST poll. Revalidate immediately before the first API.
-            let result = guarded_dispatch(
+            let result = if_current(
                 || {
                     if !task_alive.get() {
                         return false;
@@ -281,7 +278,6 @@ pub(super) fn use_navigation(
                 let mut p = presentation.write();
                 p.launcher_open ^= true;
                 p.query.clear();
-                p.menu_open = false;
             }
             ShellIntent::LauncherQuery(query) => {
                 launcher_epoch += 1;
@@ -310,7 +306,6 @@ pub(super) fn use_navigation(
                 }
             }
             ShellIntent::CloseAgentMenu => presentation.write().agent_menu = None,
-            ShellIntent::ToggleAgentMenu => presentation.write().menu_open ^= true,
             ShellIntent::AgentAction { agent_id, action } => {
                 let user = authenticated_user(&current_user.peek());
                 let selected = ui.peek().selected_node.clone();
@@ -333,7 +328,6 @@ pub(super) fn use_navigation(
                         local.favorites.insert(agent_id);
                     }
                     favorites::store(&user_id, &local.favorites);
-                    presentation.write().menu_open = false;
                     return;
                 }
                 let action = match action {
@@ -391,12 +385,11 @@ pub(super) fn use_navigation(
             }
         })
         .unwrap_or_default();
-    let header_for = |id: &str, menu_open: bool| {
+    let header_for = |id: &str| {
         let agent = agents.iter().find(|agent| agent.id == id)?.clone();
         Some(HeaderModel {
             agent,
             capabilities: projection::capabilities(graph_snapshot.nodes.get(id)?),
-            menu_open,
             busy: local.pending.contains_key(id) || !connected,
             error: local
                 .error
@@ -405,12 +398,10 @@ pub(super) fn use_navigation(
                 .map(|(_, message)| message.clone()),
         })
     };
-    let header = selected
-        .as_deref()
-        .and_then(|id| header_for(id, p.menu_open));
+    let header = selected.as_deref().and_then(header_for);
     let agent_menu = p.agent_menu.as_ref().and_then(|(id, x, y)| {
         Some(AgentMenuModel {
-            header: header_for(id, false)?,
+            header: header_for(id)?,
             x: *x,
             y: *y,
         })
@@ -419,7 +410,6 @@ pub(super) fn use_navigation(
     let adapter = NavigationAdapter {
         navigation: NavigationModel {
             agent_menu,
-            can_manage_agents: false,
             user_name,
             agents,
             needs_you,
@@ -492,7 +482,7 @@ fn use_row_inputs(
 
 pub(super) fn authenticated_user(auth: &CurrentUserState) -> Option<String> {
     (auth.bootstrap_complete && !auth.loading)
-        .then(|| auth.user.as_ref().map(|user| user.id.clone()))
+        .then(|| auth.id())
         .flatten()
 }
 
@@ -551,14 +541,7 @@ fn sidebar_collapsed(value: Option<&str>, compact: bool) -> bool {
 }
 
 fn viewport_width() -> f64 {
-    #[cfg(target_arch = "wasm32")]
-    if let Some(width) = web_sys::window()
-        .and_then(|window| window.inner_width().ok())
-        .and_then(|width| width.as_f64())
-    {
-        return width;
-    }
-    f64::INFINITY
+    saturn_app_client::dom::viewport(f64::INFINITY).0
 }
 
 fn initial_sidebar(value: Option<&str>, viewport: f64, chat_width: u32) -> bool {
@@ -568,32 +551,13 @@ fn initial_sidebar(value: Option<&str>, viewport: f64, chat_width: u32) -> bool 
 }
 
 fn read_sidebar_collapsed(chat_width: u32) -> bool {
-    #[cfg(target_arch = "wasm32")]
-    let value = web_sys::window()
-        .and_then(|window| window.local_storage().ok().flatten())
-        .and_then(|storage| {
-            storage
-                .get_item("saturn_ui_sidebar_collapsed")
-                .ok()
-                .flatten()
-        });
-    #[cfg(not(target_arch = "wasm32"))]
-    let value = None::<String>;
+    let value = saturn_app_client::dom::stored("saturn_ui_sidebar_collapsed");
     initial_sidebar(value.as_deref(), viewport_width(), chat_width)
 }
 
 fn store_sidebar_collapsed(collapsed: bool) {
-    #[cfg(target_arch = "wasm32")]
-    if let Some(storage) =
-        web_sys::window().and_then(|window| window.local_storage().ok().flatten())
-    {
-        let _ = storage.set_item(
-            "saturn_ui_sidebar_collapsed",
-            if collapsed { "true" } else { "false" },
-        );
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    let _ = collapsed;
+    let value = if collapsed { "true" } else { "false" };
+    saturn_app_client::dom::store("saturn_ui_sidebar_collapsed", value);
 }
 
 #[cfg(test)]

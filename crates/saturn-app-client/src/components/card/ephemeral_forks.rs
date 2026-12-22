@@ -7,6 +7,8 @@ use dioxus::prelude::*;
 
 use crate::helpers::color::node_fill;
 use crate::helpers::errors::report_api_error;
+use crate::helpers::format::short_id;
+use crate::helpers::hooks::set_if_mounted;
 use crate::models::{AgentNode, AgentStatus, GraphState, ToastState};
 use crate::net::api;
 
@@ -67,7 +69,7 @@ fn ForkRow(id: String, title: String, status: AgentStatus) -> Element {
     let mut terminating = use_signal(|| false);
 
     let dot_color = node_fill(&status);
-    let short_id = id.chars().take(8).collect::<String>();
+    let short_id = short_id(&id).to_string();
     let term_id = id.clone();
 
     rsx! {
@@ -103,8 +105,8 @@ fn ForkRow(id: String, title: String, status: AgentStatus) -> Element {
                                 // row (dust burst); on error, re-enable the row.
                                 if let Err(e) = api::terminate_agent(&id).await {
                                     report_api_error(&mut toasts, "Terminate fork", e);
-                                    let _ = terminating.try_write().map(|mut t| *t = false);
-                                    let _ = confirming.try_write().map(|mut c| *c = false);
+                                    set_if_mounted(terminating, false);
+                                    set_if_mounted(confirming, false);
                                 }
                             });
                         },

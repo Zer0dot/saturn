@@ -4,16 +4,13 @@
 
 use dioxus::prelude::*;
 
-use crate::models::{
-    DraftsState, GraphState, NodePositions, ParticleState, SimState, UiState, WorkstreamState,
-};
+use crate::models::{DraftsState, GraphState, NodePositions, ParticleState, SimState, UiState};
 
 /// The signals node removal touches. All `Signal`s are `Copy`.
 #[derive(Clone, Copy)]
 pub struct RemovalCtx {
     pub graph: Signal<GraphState>,
     pub positions: Signal<NodePositions>,
-    pub workstreams: Signal<WorkstreamState>,
     pub particles: Signal<ParticleState>,
     pub sim: Signal<SimState>,
     pub ui: Signal<UiState>,
@@ -26,7 +23,6 @@ impl RemovalCtx {
         Self {
             graph: use_context(),
             positions: use_context(),
-            workstreams: use_context(),
             particles: use_context(),
             sim: use_context(),
             ui: use_context(),
@@ -35,11 +31,10 @@ impl RemovalCtx {
     }
 }
 
-/// Drop a removed node's graph/position/selection state; returns its
-/// workstream for count cleanup. `permanent` (ephemerals — never restorable)
-/// also drops drafts + card state; restorable persistent agents keep both so
-/// a later restore brings the composer back intact.
-pub fn drop_node_state(ctx: RemovalCtx, id: &str, permanent: bool) -> Option<String> {
+/// Drop a removed node's graph/position/selection state. `permanent`
+/// (ephemerals — never restorable) also drops drafts + card state; restorable
+/// persistent agents keep both so a later restore brings the composer back.
+pub fn drop_node_state(ctx: RemovalCtx, id: &str, permanent: bool) {
     let RemovalCtx {
         mut graph,
         mut positions,
@@ -47,7 +42,7 @@ pub fn drop_node_state(ctx: RemovalCtx, id: &str, permanent: bool) -> Option<Str
         mut drafts,
         ..
     } = ctx;
-    let ws = graph.write().remove_node(id);
+    graph.write().remove_node(id);
     positions.write().positions.remove(id);
     if permanent {
         let files = drafts.write().remove_agent(id);
@@ -60,12 +55,11 @@ pub fn drop_node_state(ctx: RemovalCtx, id: &str, permanent: bool) -> Option<Str
     if ui_w.selected_node.as_deref() == Some(id) {
         ui_w.selected_node = None;
     }
-    ws
 }
 
 /// Remove a node with the manual-delete idiom: dust burst at its last
-/// position, workstream decrement, sim wake. A missing node no-ops (bar the
-/// sim wake), so an optimistic removal and the SSE echo can race either way.
+/// position, sim wake. A missing node no-ops (bar the sim wake), so an
+/// optimistic removal and the SSE echo can race either way.
 pub fn remove_agent_node(ctx: RemovalCtx, id: &str, permanent: bool, now_ms: f64) {
     let RemovalCtx {
         graph,
@@ -87,18 +81,10 @@ pub fn remove_agent_node(ctx: RemovalCtx, id: &str, permanent: bool, now_ms: f64
     }
 }
 
-/// `drop_node_state` plus workstream decrement and sim wake; no burst.
+/// `drop_node_state` plus sim wake; no burst.
 pub fn drop_node_and_wake(ctx: RemovalCtx, id: &str, permanent: bool) {
-    let RemovalCtx {
-        mut workstreams,
-        mut sim,
-        ..
-    } = ctx;
-    // Bind before `if let` — body writes other signals.
-    let ws = drop_node_state(ctx, id, permanent);
-    if let Some(ws_id) = ws {
-        workstreams.write().decrement(&ws_id);
-    }
+    let mut sim = ctx.sim;
+    drop_node_state(ctx, id, permanent);
     sim.write().running = true;
 }
 
@@ -136,7 +122,7 @@ pub fn delete_confirms_removal(result: &Result<(), String>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{AgentNode, Position, WorkstreamInfo};
+    use crate::models::{AgentNode, Position};
 
     #[test]
     fn delete_removal_confirmed_on_success_benign_409_and_404_only() {
@@ -163,24 +149,15 @@ mod tests {
         #[component]
         fn Root(target: String, permanent: bool) -> Element {
             let mut graph_state = GraphState::default();
-            let mut a = AgentNode::new("a".into(), "Alpha".into(), None, None, None);
-            a.workstream = Some("ws".into());
-            graph_state.nodes.insert("a".into(), a);
+            graph_state.nodes.insert(
+                "a".into(),
+                AgentNode::new("a".into(), "Alpha".into(), None, None, None),
+            );
             graph_state.nodes.insert(
                 "b".into(),
                 AgentNode::new("b".into(), "Beta".into(), None, None, None),
             );
             graph_state.ensure_edge("a".into(), "b".into());
-
-            let mut ws_state = WorkstreamState::default();
-            ws_state.workstreams.insert(
-                "ws".into(),
-                WorkstreamInfo {
-                    id: "ws".into(),
-                    agent_count: 1,
-                    color: "#fff".into(),
-                },
-            );
 
             let mut pos_state = NodePositions::default();
             pos_state
@@ -199,7 +176,6 @@ mod tests {
             let ctx = RemovalCtx {
                 graph: use_signal(move || graph_state),
                 positions: use_signal(move || pos_state),
-                workstreams: use_signal(move || ws_state),
                 particles: use_signal(ParticleState::default),
                 sim: use_signal(SimState::default),
                 ui: use_signal(move || ui_state),
@@ -209,10 +185,9 @@ mod tests {
             remove_agent_node(ctx, &target, permanent, 5.0);
 
             let outcome = format!(
-                "a={} edges={} ws={} sel={} draft={} card={} sim={} pos_only={}",
+                "a={} edges={} sel={} draft={} card={} sim={} pos_only={}",
                 ctx.graph.read().nodes.contains_key("a"),
                 ctx.graph.read().edges.len(),
-                ctx.workstreams.read().workstreams.contains_key("ws"),
                 ctx.ui.read().selected_node.is_some(),
                 ctx.drafts.read().chat.contains_key("a"),
                 ctx.ui.read().cards.contains_key("a"),
@@ -233,38 +208,34 @@ mod tests {
     }
 
     #[test]
-    fn removal_drops_node_edges_workstream_and_selection_keeps_drafts() {
-        let out = run_removal("a", false);
-        assert!(
-            out.contains("a=false edges=0 ws=false sel=false draft=true card=true sim=true"),
-            "unexpected outcome: {out}"
-        );
-    }
-
-    #[test]
-    fn permanent_removal_purges_drafts_and_card_state() {
-        let out = run_removal("a", true);
-        assert!(
-            out.contains("a=false edges=0 ws=false sel=false draft=false card=false sim=true"),
-            "unexpected outcome: {out}"
-        );
-    }
-
-    #[test]
-    fn echo_raced_removal_still_clears_the_position() {
-        // Node already gone from the graph (SSE echo won); only its position
-        // remains. No burst (nothing to snapshot), position still dropped.
-        let out = run_removal("pos-only", false);
-        assert!(out.contains("pos_only=false"), "unexpected outcome: {out}");
-        assert!(out.contains("a=true"), "unexpected outcome: {out}");
-    }
-
-    #[test]
-    fn missing_id_removal_is_a_noop_except_the_sim_wake() {
-        let out = run_removal("ghost", false);
-        assert!(
-            out.contains("a=true edges=1 ws=true sel=true draft=true card=true sim=true"),
-            "unexpected outcome: {out}"
-        );
+    fn removal_outcomes_by_target_and_permanence() {
+        for (target, permanent, expected) in [
+            (
+                "a",
+                false,
+                "a=false edges=0 sel=false draft=true card=true sim=true pos_only=true",
+            ),
+            // Permanent removal also purges drafts and card state.
+            (
+                "a",
+                true,
+                "a=false edges=0 sel=false draft=false card=false sim=true pos_only=true",
+            ),
+            // The SSE echo won: only the position remains, and it still goes.
+            (
+                "pos-only",
+                false,
+                "a=true edges=1 sel=true draft=true card=true sim=true pos_only=false",
+            ),
+            // A missing id no-ops except for the sim wake.
+            (
+                "ghost",
+                false,
+                "a=true edges=1 sel=true draft=true card=true sim=true pos_only=true",
+            ),
+        ] {
+            let out = run_removal(target, permanent);
+            assert!(out.contains(expected), "{target}: {out}");
+        }
     }
 }

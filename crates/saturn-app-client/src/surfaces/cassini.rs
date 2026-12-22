@@ -51,22 +51,18 @@ pub(super) fn CassiniOrbit(
     #[props(default = true)] active: bool,
 ) -> Element {
     let id = use_hook(|| format!("cv-cassini-{}", NEXT_ID.fetch_add(1, Ordering::Relaxed)));
-    #[cfg(target_arch = "wasm32")]
-    {
-        let running =
-            use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(None::<animation::Running>)));
-        let cleanup = running.clone();
-        use_drop(move || {
-            cleanup.borrow_mut().take();
-        });
-        use_effect(use_reactive((&id, &active), move |(id, active)| {
-            running.borrow_mut().take();
-            if active {
-                *running.borrow_mut() = animation::Running::start(&id);
-            }
-        }));
-    }
-    let _ = active;
+    let running =
+        use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(None::<animation::Running>)));
+    let cleanup = running.clone();
+    use_drop(move || {
+        cleanup.borrow_mut().take();
+    });
+    use_effect(use_reactive((&id, &active), move |(id, active)| {
+        running.borrow_mut().take();
+        if active {
+            *running.borrow_mut() = animation::Running::start(&id);
+        }
+    }));
     let planet = front.is_none();
     let class = match front {
         None => "cv-cassini-planet",
@@ -140,22 +136,19 @@ fn ring(id: &str, front: bool, planet: bool) -> Element {
     } }
 }
 
-#[cfg(target_arch = "wasm32")]
 mod animation {
     use super::Light;
+    use crate::dom;
     use std::{cell::RefCell, rc::Rc};
     use wasm_bindgen::{closure::Closure, JsCast};
-    use web_sys::{
-        Element, Event, EventTarget, HtmlElement, MediaQueryList, MutationObserver,
-        MutationObserverInit, ResizeObserver,
-    };
+    use web_sys::{Element, HtmlElement, MediaQueryList, MutationObserver, MutationObserverInit};
 
-    type Listener = (EventTarget, &'static str, Closure<dyn FnMut(Event)>);
     pub(super) struct Running {
         state: Rc<RefCell<State>>,
-        listeners: Vec<Listener>,
-        _resize: Closure<dyn FnMut()>,
+        shell_observer: MutationObserver,
         _shell_change: Closure<dyn FnMut()>,
+        _resize: dom::ResizeWatch,
+        _listeners: [dom::Listener; 2],
     }
     struct State {
         light: Element,
@@ -165,10 +158,8 @@ mod animation {
         media: MediaQueryList,
         shell: Option<Element>,
         paused: bool,
-        shell_observer: MutationObserver,
         frame: Option<Closure<dyn FnMut(f64)>>,
         request: Option<i32>,
-        observer: ResizeObserver,
     }
     impl State {
         fn measure(&mut self) {
@@ -202,7 +193,7 @@ mod animation {
                 })
         }
         fn schedule(&mut self) {
-            let Some(window) = web_sys::window() else {
+            let Some(window) = dom::window() else {
                 return;
             };
             if self.request.is_none() && !self.paused {
@@ -213,10 +204,7 @@ mod animation {
         }
         fn refresh(&mut self) {
             let static_light = self.static_light();
-            self.paused = static_light
-                || web_sys::window()
-                    .and_then(|w| w.document())
-                    .is_none_or(|d| d.hidden());
+            self.paused = static_light || dom::document().is_none_or(|d| d.hidden());
             if self.paused {
                 self.cancel();
             }
@@ -226,14 +214,14 @@ mod animation {
             self.schedule();
         }
         fn cancel(&mut self) {
-            if let (Some(window), Some(id)) = (web_sys::window(), self.request.take()) {
+            if let (Some(window), Some(id)) = (dom::window(), self.request.take()) {
                 let _ = window.cancel_animation_frame(id);
             }
         }
     }
     impl Running {
         pub(super) fn start(id: &str) -> Option<Self> {
-            let window = web_sys::window()?;
+            let window = dom::window()?;
             let document = window.document()?;
             let svg = document.get_element_by_id(id)?;
             let light = document.get_element_by_id(&format!("{id}-light"))?;
@@ -245,40 +233,19 @@ mod animation {
             let media = window
                 .match_media("(prefers-reduced-motion: reduce)")
                 .ok()??;
-            // The resize callback and RAF hold only weak references; unmount cancels them.
-            let state_slot = Rc::new(RefCell::new(std::rc::Weak::<RefCell<State>>::new()));
-            let slot = state_slot.clone();
-            let resize = Closure::wrap(Box::new(move || {
-                if let Some(state) = slot.borrow().upgrade() {
-                    let mut state = state.borrow_mut();
-                    state.measure();
-                    state.refresh();
-                }
-            }) as Box<dyn FnMut()>);
-            let observer = ResizeObserver::new(resize.as_ref().unchecked_ref()).ok()?;
-            let slot = state_slot.clone();
-            let shell_change = Closure::wrap(Box::new(move || {
-                if let Some(state) = slot.borrow().upgrade() {
-                    state.borrow_mut().refresh();
-                }
-            }) as Box<dyn FnMut()>);
-            let shell_observer =
-                MutationObserver::new(shell_change.as_ref().unchecked_ref()).ok()?;
             let shell = svg.closest(".ui-shell").ok().flatten();
             let state = Rc::new(RefCell::new(State {
                 light,
-                svg,
-                ink,
+                svg: svg.clone(),
+                ink: ink.clone(),
                 origin: (0.0, 0.0),
                 media: media.clone(),
-                shell,
+                shell: shell.clone(),
                 paused: false,
-                shell_observer,
                 frame: None,
                 request: None,
-                observer,
             }));
-            *state_slot.borrow_mut() = Rc::downgrade(&state);
+            // Observers and RAF hold only weak references; unmount cancels them.
             let weak = Rc::downgrade(&state);
             state.borrow_mut().frame = Some(Closure::wrap(Box::new(move |time: f64| {
                 if let Some(state) = weak.upgrade() {
@@ -292,54 +259,51 @@ mod animation {
                     state.schedule();
                 }
             }) as Box<dyn FnMut(f64)>));
-            let mut listeners = Vec::new();
-            for (target, name) in [
-                (document.unchecked_into::<EventTarget>(), "visibilitychange"),
-                (media.unchecked_into::<EventTarget>(), "change"),
-            ] {
+            let refresh = |moved: bool| {
                 let weak = Rc::downgrade(&state);
-                let callback = Closure::wrap(Box::new(move |_: Event| {
+                move || {
                     if let Some(state) = weak.upgrade() {
-                        state.borrow_mut().refresh();
+                        let mut state = state.borrow_mut();
+                        if moved {
+                            state.measure();
+                        }
+                        state.refresh();
                     }
-                }) as Box<dyn FnMut(Event)>);
-                let _ = target
-                    .add_event_listener_with_callback(name, callback.as_ref().unchecked_ref());
-                listeners.push((target, name, callback));
-            }
-            {
-                let mut state = state.borrow_mut();
-                if let Some(shell) = &state.shell {
-                    let options = MutationObserverInit::new();
-                    options.set_attributes(true);
-                    options.set_attribute_filter(&js_sys::Array::of1(&"class".into()));
-                    let _ = state.shell_observer.observe_with_options(shell, &options);
                 }
-                state.observer.observe(&state.svg);
-                if let Some(ink) = &state.ink {
-                    state.observer.observe(ink);
-                }
-                state.measure();
-                state.refresh();
+            };
+            let targets: Vec<&Element> = std::iter::once(&svg)
+                .chain(ink.as_ref().map(AsRef::as_ref))
+                .collect();
+            let resized = refresh(true);
+            let resize = dom::ResizeWatch::new(&targets, move |_| resized())?;
+            let shell_change = Closure::<dyn FnMut()>::new(refresh(false));
+            let shell_observer =
+                MutationObserver::new(shell_change.as_ref().unchecked_ref()).ok()?;
+            if let Some(shell) = &shell {
+                let options = MutationObserverInit::new();
+                options.set_attributes(true);
+                options.set_attribute_filter(&js_sys::Array::of1(&"class".into()));
+                let _ = shell_observer.observe_with_options(shell, &options);
             }
+            let (shown, reduced) = (refresh(false), refresh(false));
+            let listeners = [
+                dom::add_listener(&document, "visibilitychange", move |_| shown()),
+                dom::add_listener(&media, "change", move |_| reduced()),
+            ];
+            refresh(true)();
             Some(Self {
                 state,
-                listeners,
-                _resize: resize,
+                shell_observer,
                 _shell_change: shell_change,
+                _resize: resize,
+                _listeners: listeners,
             })
         }
     }
     impl Drop for Running {
         fn drop(&mut self) {
-            let mut state = self.state.borrow_mut();
-            state.cancel();
-            state.observer.disconnect();
-            state.shell_observer.disconnect();
-            for (target, name, callback) in &self.listeners {
-                let _ = target
-                    .remove_event_listener_with_callback(name, callback.as_ref().unchecked_ref());
-            }
+            self.state.borrow_mut().cancel();
+            self.shell_observer.disconnect();
         }
     }
 }

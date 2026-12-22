@@ -244,8 +244,6 @@ pub fn ToolApprovalRefresh(busy: bool, on_refresh: EventHandler<()>) -> Element 
 pub fn ToolApprovalView(
     data: ToolApprovalData,
     on_intent: EventHandler<ToolApprovalIntent>,
-    #[props(default)] readonly: bool,
-    #[props(default)] refresh_in_header: bool,
 ) -> Element {
     let busy = data.status.pending;
     // Off skips every later stage; their saved settings stay editable.
@@ -260,9 +258,6 @@ pub fn ToolApprovalView(
             if let Some(error) = data.error.clone() {
                 p { class: "ta-load-error ui-error", role: "alert", "{error}" }
             }
-            if !refresh_in_header {
-                ToolApprovalRefresh { busy, on_refresh: move |_| on_intent.call(ToolApprovalIntent::Reload) }
-            }
             div { class: "ta-layout",
                 ol { class: "ta-flow", aria_label: "Approval pipeline", "data-flow": if data.loaded && auto { "auto" },
                     li { class: "ta-stage", "data-stage": "mode",
@@ -272,7 +267,7 @@ pub fn ToolApprovalView(
                                 if data.error.is_none() { p { role: "status", "Loading tool approval…" } }
                                 else { p { class: "ui-secondary", "Unavailable. Refresh to retry." } }
                             } else {
-                                {mode_selector(&data, on_intent, readonly)}
+                                {mode_selector(&data, on_intent)}
                             }
                         }
                     }
@@ -281,23 +276,23 @@ pub fn ToolApprovalView(
                             "data-step": if auto && data.rules.is_some() { "true" },
                             Disclosure { id: "settings-tool-approval-rules", storage_key: section::RULES, title: "Rules",
                                 summary: data.rules_header(),
-                                {rules(&data, on_intent, readonly)}
+                                {rules(&data, on_intent)}
                             }
                         }
-                        {jev_stage(&data, on_intent, readonly, inactive, auto)}
-                        {layer_stage(&data, on_intent, readonly, inactive, auto)}
+                        {jev_stage(&data, on_intent, inactive, auto)}
+                        {layer_stage(&data, on_intent, inactive, auto)}
                         li { class: "ta-end", "data-stage": "decision", strong { "Decision" } }
                     }
                 }
                 div { class: "ta-side",
                     if data.loaded {
-                        {judge_instructions(&data, on_intent, readonly)}
+                        {judge_instructions(&data, on_intent)}
                     }
                     RecentDecisions { id: "settings-tool-approval-decisions", state: data.decisions.clone(),
                         on_refresh: move |_| on_intent.call(ToolApprovalIntent::RefreshDecisions) }
                 }
             }
-            if data.loaded && !readonly {
+            if data.loaded {
                 section { class: "ta-apply", id: "settings-tool-approval-apply", aria_label: "Apply tool approval",
                     FormFeedback { status: data.status.clone() }
                     ActionButton { label: "Discard changes", disabled: !data.status.dirty || busy,
@@ -311,41 +306,25 @@ pub fn ToolApprovalView(
 }
 
 /// Radio group over every real mode; an unrecognised stored mode stays listed.
-fn mode_selector(
-    data: &ToolApprovalData,
-    on_intent: EventHandler<ToolApprovalIntent>,
-    readonly: bool,
-) -> Element {
-    let disabled = data.status.pending || readonly;
+fn mode_selector(data: &ToolApprovalData, on_intent: EventHandler<ToolApprovalIntent>) -> Element {
+    let disabled = data.status.pending;
+    let mode = data.mode.as_str();
     let mut modes = vec![
-        (
-            "auto".to_string(),
-            "Auto".to_string(),
-            "Rules, then judgment",
-        ),
-        (
-            "off".to_string(),
-            "Off".to_string(),
-            "Every tool call runs unjudged",
-        ),
+        ("auto", "Auto", "Rules, then judgment"),
+        ("off", "Off", "Every tool call runs unjudged"),
     ];
-    if !modes.iter().any(|(value, ..)| *value == data.mode) {
-        modes.push((data.mode.clone(), data.mode.clone(), "Stored mode"));
+    if !modes.iter().any(|(value, ..)| *value == mode) {
+        modes.push((mode, mode, "Stored mode"));
     }
-    let options = modes.into_iter().map(|(value, label, detail)| {
-        let checked = value == data.mode;
-        let chosen = value.clone();
-        rsx! {
-            label { key: "{value}",
-                input { r#type: "radio", name: "tool-approval-mode-choice", value: value.clone(), checked, disabled,
-                    onchange: move |_| on_intent.call(ToolApprovalIntent::Mode(chosen.clone())) }
-                span { strong { "{label}" } small { "{detail}" } }
-            }
-        }
-    });
     rsx! {
         fieldset { id: "tool-approval-mode", class: "ta-modes", role: "radiogroup", aria_label: "Approval mode",
-            {options}
+            for (value, label, detail) in modes {
+                label { key: "{value}",
+                    input { r#type: "radio", name: "tool-approval-mode-choice", value, checked: value == mode, disabled,
+                        onchange: { let chosen = value.to_string(); move |_| on_intent.call(ToolApprovalIntent::Mode(chosen.clone())) } }
+                    span { strong { "{label}" } small { "{detail}" } }
+                }
+            }
         }
     }
 }
@@ -353,11 +332,10 @@ fn mode_selector(
 fn jev_stage(
     data: &ToolApprovalData,
     on_intent: EventHandler<ToolApprovalIntent>,
-    readonly: bool,
     inactive: bool,
     auto: bool,
 ) -> Element {
-    let busy = data.status.pending || readonly;
+    let busy = data.status.pending;
     let jev = if data.jev_key {
         "Jev key configured"
     } else {
@@ -383,11 +361,10 @@ fn jev_stage(
 fn layer_stage(
     data: &ToolApprovalData,
     on_intent: EventHandler<ToolApprovalIntent>,
-    readonly: bool,
     inactive: bool,
     auto: bool,
 ) -> Element {
-    let busy = data.status.pending || readonly;
+    let busy = data.status.pending;
     let readable = data.layer_note.is_none();
     // Fail-closed warnings state what happens now only while Auto is live.
     let blocked = if auto {
@@ -455,10 +432,9 @@ fn layer_stage(
 fn judge_instructions(
     data: &ToolApprovalData,
     on_intent: EventHandler<ToolApprovalIntent>,
-    readonly: bool,
 ) -> Element {
-    let busy = data.status.pending || readonly;
-    let instructions_readonly = readonly || data.judge_instructions_readonly;
+    let busy = data.status.pending;
+    let instructions_readonly = data.judge_instructions_readonly;
     if data.judge_instructions.is_none() && !data.judge_instructions_unreadable {
         return rsx! {};
     }
@@ -480,12 +456,8 @@ fn judge_instructions(
     }
 }
 
-fn rules(
-    data: &ToolApprovalData,
-    on_intent: EventHandler<ToolApprovalIntent>,
-    readonly: bool,
-) -> Element {
-    let busy = data.status.pending || readonly;
+fn rules(data: &ToolApprovalData, on_intent: EventHandler<ToolApprovalIntent>) -> Element {
+    let busy = data.status.pending;
     rsx! {
         div { class: "tool-approval-rules",
             if let Some(rows) = data.rules.clone() {
@@ -516,6 +488,7 @@ fn rules(
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::textarea;
     use super::*;
 
     fn html(data: ToolApprovalData) -> String {
@@ -553,44 +526,32 @@ mod tests {
     }
 
     #[test]
-    fn read_only_judge_instructions_are_selectable_without_save_actions() {
-        let mut data = ready();
-        data.judge_instructions = Some("Workspace policy".into());
-        let mut dom = VirtualDom::new_with_props(
-            |data: ToolApprovalData| rsx! { ToolApprovalView { data, readonly: true, on_intent: |_| {} } },
-            data,
-        );
-        dom.rebuild_in_place();
-        let output = dioxus_ssr::render(&dom);
-        let field = output
-            .split_once("<textarea")
-            .unwrap()
-            .1
-            .split_once('>')
-            .unwrap()
-            .0;
-        assert!(field.contains("readonly"));
-        assert!(!field.contains("disabled"));
-        assert!(!output.contains("Apply tool approval"));
-    }
-
-    #[test]
     fn refreshing_keeps_the_judge_draft_selectable_with_its_privacy_description() {
         let mut data = ready();
         data.judge_instructions = Some("My draft".into());
         data.status.pending = true;
         let page = html(data);
-        let (field, _) = page
-            .split_once("<textarea")
-            .unwrap()
-            .1
-            .split_once('>')
-            .unwrap();
+        let field = textarea(&page);
         assert!(field.contains("readonly"));
         assert!(!field.contains("disabled"));
         assert!(field.contains("aria-describedby=\"tool-approval-judge-privacy\""));
         assert!(page.contains("id=\"tool-approval-judge-privacy\""));
         assert!(field.contains("value=\"My draft\""));
+    }
+
+    #[test]
+    fn a_kept_judge_draft_is_read_only_and_says_how_to_save_it() {
+        let mut data = ready();
+        data.judge_instructions = Some("Draft".into());
+        data.judge_instructions_readonly = true;
+        let page = html(data);
+        let field = textarea(&page);
+        assert!(field.contains("readonly"));
+        assert!(!field.contains("disabled"));
+        assert!(field.contains("value=\"Draft\""));
+        assert!(
+            page.contains("Draft kept. Refresh tool approval before saving these instructions.")
+        );
     }
 
     #[test]
@@ -790,6 +751,7 @@ mod tests {
             ..ready()
         });
         assert!(page.contains("value=\"ask\" checked=true"));
+        assert!(page.contains("Stored mode"));
         assert!(!page.contains("value=\"auto\" checked=true"));
         assert_eq!(header(&page, "mode"), "ask");
     }

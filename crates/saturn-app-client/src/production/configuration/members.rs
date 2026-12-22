@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 
 use dioxus::prelude::*;
 use saturn_app_client::canvas;
+use saturn_app_client::dom::{confirm, copy_text};
 use saturn_app_client::surfaces::settings::Category;
 use saturn_app_client::ui::{ActionButton, ButtonTone};
 
@@ -113,10 +114,7 @@ struct Controller {
 
 impl Controller {
     fn live(&self) -> bool {
-        self.input
-            .session
-            .as_ref()
-            .is_some_and(|session| self.input.accepts(session))
+        self.input.live(self.input.session.as_ref())
             && self
                 .state
                 .try_peek()
@@ -161,7 +159,7 @@ impl Controller {
                 .zip(origin)
                 .map(|(invite, origin)| canvas::invite_url(&origin, &invite.token));
             let copied = match &link {
-                Some(link) => copy(link).await,
+                Some(link) => copy_text(link).await,
                 None => false,
             };
             if self.live() {
@@ -176,15 +174,9 @@ impl Controller {
             Label::Id(id) => format!("user {id}"),
             Label::Unknown => "this user".into(),
         };
-        let confirmed = web_sys::window()
-            .and_then(|window| {
-                window
-                    .confirm_with_message(&format!(
-                        "Remove {name} from this canvas? They lose access until invited again."
-                    ))
-                    .ok()
-            })
-            .unwrap_or(false);
+        let confirmed = confirm(&format!(
+            "Remove {name} from this canvas? They lose access until invited again."
+        ));
         if !confirmed || !self.live() || !self.state.write().begin(&member.user_id) {
             return;
         }
@@ -200,19 +192,6 @@ impl Controller {
             }
         });
     }
-}
-
-async fn copy(text: &str) -> bool {
-    let Some(window) = web_sys::window() else {
-        return false;
-    };
-    let navigator = window.navigator();
-    if !js_sys::Reflect::has(navigator.as_ref(), &"clipboard".into()).unwrap_or(false) {
-        return false;
-    }
-    wasm_bindgen_futures::JsFuture::from(navigator.clipboard().write_text(text))
-        .await
-        .is_ok()
 }
 
 fn uncopy(mut state: Signal<State>) {

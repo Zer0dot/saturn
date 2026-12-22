@@ -1,11 +1,12 @@
 use dioxus::prelude::*;
 
-use super::history::element;
 use crate::helpers::errors::report_api_error;
+use crate::helpers::hooks::set_if_mounted;
 use crate::models::{
     AgentStatus, DraftsState, GraphState, NodePositions, ToastKind, ToastState, UiState,
 };
 use crate::net::api;
+use saturn_app_client::dom::{element, on_next_frame};
 
 #[component]
 pub fn CardHeader(
@@ -333,10 +334,7 @@ pub fn CardHeader(
                                 let id = stop_id.clone();
                                 wasm_bindgen_futures::spawn_local(async move {
                                     let result = api::stop_agent(&id).await;
-                                    // try_write: unmount drops signal; toasts stay safe.
-                                    if let Ok(mut s) = stopping.try_write() {
-                                        *s = false;
-                                    }
+                                    set_if_mounted(stopping, false);
                                     match result {
                                         Ok(resp) => {
                                             let msg = if !resp.was_executing {
@@ -504,9 +502,7 @@ pub(crate) fn restore_agent_in_place(
     restoring.set(true);
     wasm_bindgen_futures::spawn_local(async move {
         if let Err(e) = api::restore_agent(&agent_id).await {
-            if let Ok(mut r) = restoring.try_write() {
-                *r = false;
-            }
+            set_if_mounted(restoring, false);
             report_api_error(&mut toasts, "Restore agent", e);
         }
     });
@@ -522,7 +518,7 @@ fn duplicate_visible(is_local: bool, is_terminated: bool, is_ephemeral: bool) ->
 /// wait a frame). `preventScroll` avoids a scroll-shift + snap-back while
 /// the drawer is mid-slide.
 fn focus_and_select(input_id: String) {
-    crate::helpers::dom::next_frame(move || {
+    on_next_frame(move || {
         if let Some(input) = element::<web_sys::HtmlInputElement>(&input_id) {
             let opts = web_sys::FocusOptions::new();
             opts.set_prevent_scroll(true);

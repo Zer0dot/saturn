@@ -68,7 +68,7 @@ impl Draft {
 #[component]
 pub fn AuthorizationSettings() -> Element {
     let user = use_context::<Signal<CurrentUserState>>();
-    let Some(id) = user.read().user.as_ref().map(|u| u.id.clone()) else {
+    let Some(id) = user.read().id() else {
         return rsx! {};
     };
     rsx! {

@@ -4,20 +4,6 @@ use crate::{net::api, production::navigation::projection::visible};
 use dioxus::prelude::*;
 use saturn_app_client::{surfaces::loadout::*, ui::EditorState};
 
-fn empty() -> HttpDraft {
-    HttpDraft {
-        name: String::new(),
-        url: String::new(),
-        method: "GET".into(),
-        headers: "{}".into(),
-        body_schema: "{}".into(),
-        tool_name: String::new(),
-        description: String::new(),
-        auth_kind: "none".into(),
-        response_mode: "inline".into(),
-        max_response_bytes: "2097152".into(),
-    }
-}
 fn draft(row: &api::HttpDefinition) -> Option<HttpDraft> {
     let config = &row.config;
     if config.get("kind").and_then(|v| v.as_str()) != Some("http") {
@@ -96,12 +82,12 @@ impl Context {
                 .find(|r| r.id == request.item_id)
                 .map(|r| r.agents.clone())
                 .unwrap_or_default();
-            let value = EditorDraft::Http(empty());
+            let value = EditorDraft::Http(HttpDraft::default());
             state.editor = Some(SharedEditorModel { instance_id:"production-shared-editor".into(), request:request.clone(), title:"HTTP integration".into(), associations,
-                baseline:value.clone(), draft:value, scope:EditScope::Shared, baseline_scope:EditScope::Shared,
+                baseline:value.clone(), draft:value,
                 mode:if creating {CommitMode::Create} else {CommitMode::Edit}, state:EditorState::Ready,
-                readonly:false, loading:!creating, confirm_discard:false, credentials:CredentialStatus::Unavailable,
-                connection_status:Some("Credential values are never accepted in this editor. Existing credentials stay unchanged; auth kind is immutable after creation.".into()), next_fire:None,
+                readonly:false, loading:!creating, credentials:CredentialStatus::Unavailable,
+                connection_status:Some("Credential values are never accepted in this editor. Existing credentials stay unchanged; auth kind is immutable after creation.".into()),
             });
             state.life.begin_read(editor_target(&request))
         };
@@ -112,9 +98,11 @@ impl Context {
             if !self.valid(&ticket, false) {
                 return;
             }
-            let response =
-                api::fetch_http_definition(request.agent_id.as_deref().unwrap(), &request.item_id)
-                    .await;
+            let response: Result<api::HttpDefinition, _> = api::fetch_integration_detail(
+                request.agent_id.as_deref().unwrap(),
+                &request.item_id,
+            )
+            .await;
             if !self.valid(&ticket, false) {
                 return;
             }
@@ -184,7 +172,8 @@ impl Context {
                 return;
             }
             if !creating {
-                let current = api::fetch_http_definition(agent, &request.item_id).await;
+                let current: Result<api::HttpDefinition, _> =
+                    api::fetch_integration_detail(agent, &request.item_id).await;
                 if !self.valid(&ticket, true) {
                     return;
                 }
@@ -217,18 +206,20 @@ impl Context {
                 self.http_failed(&ticket, "Invalid JSON or response limit. Draft retained.");
                 return;
             };
-            let write = if creating {
-                api::create_http_definition(agent, &payload).await
+            let write: Result<api::HttpDefinition, _> = if creating {
+                api::create_http_integration(agent, payload).await
             } else {
                 payload.as_object_mut().unwrap().remove("auth_kind");
                 payload.as_object_mut().unwrap().remove("name");
-                api::save_http_definition(agent, &request.item_id, &value.name, &payload).await
+                api::update_integration(agent, &request.item_id, &value.name, payload).await
             };
             if !self.valid(&ticket, true) {
                 return;
             }
             let result = match write {
-                Ok(row) => api::fetch_http_definition(agent, &row.id).await,
+                Ok(row) => {
+                    api::fetch_integration_detail::<api::HttpDefinition>(agent, &row.id).await
+                }
                 Err(error) => Err(error),
             };
             if !self.valid(&ticket, true) {
@@ -314,12 +305,9 @@ impl Context {
                 self.http_failed(&ticket, "Agent is no longer writable. Draft retained.");
                 return;
             }
-            let result = api::test_http_integration(
-                request.agent_id.as_deref().unwrap(),
-                &request.item_id,
-                None,
-            )
-            .await;
+            let result =
+                api::test_http_integration(request.agent_id.as_deref().unwrap(), &request.item_id)
+                    .await;
             if !self.valid(&ticket, true) {
                 return;
             }
@@ -352,14 +340,16 @@ mod tests {
 
     #[test]
     fn complete_http_draft_round_trips_auth_and_private_response_policy() {
-        let mut original = empty();
-        original.name = "Read private data".into();
-        original.url = "https://example.com/data".into();
-        original.tool_name = "read_private_data".into();
-        original.description = "Read a response".into();
-        original.auth_kind = "bot".into();
-        original.response_mode = "private_artifact".into();
-        original.max_response_bytes = "512".into();
+        let original = HttpDraft {
+            name: "Read private data".into(),
+            url: "https://example.com/data".into(),
+            tool_name: "read_private_data".into(),
+            description: "Read a response".into(),
+            auth_kind: "bot".into(),
+            response_mode: "private_artifact".into(),
+            max_response_bytes: "512".into(),
+            ..Default::default()
+        };
         let mut wire = body(&original).unwrap();
         let object = wire.as_object_mut().unwrap();
         object.remove("name");
@@ -378,8 +368,10 @@ mod tests {
 
     #[test]
     fn malformed_response_limits_and_missing_definition_fields_are_not_default_success() {
-        let mut original = empty();
-        original.max_response_bytes = "unknown".into();
+        let original = HttpDraft {
+            max_response_bytes: "unknown".into(),
+            ..Default::default()
+        };
         assert!(body(&original).is_none());
         let definition = api::HttpDefinition {
             id: "bad".into(),

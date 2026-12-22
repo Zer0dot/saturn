@@ -2,6 +2,8 @@ use serde::Deserialize;
 
 use serde_json::json;
 
+pub use saturn_app_client::surfaces::settings::connections::{GithubCapabilities, GithubPoolMode};
+
 use super::{delete, get, post, put};
 use crate::models::{GithubAuthMode, GithubAuthState, GithubCandidate, GithubPatState, UserRef};
 
@@ -13,18 +15,6 @@ pub struct GithubRepoItem {
     pub in_pool: bool,
 }
 
-/// Which repositories a canvas's repo pool opens to its agents.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum GithubPoolMode {
-    /// Every installed repository.
-    All,
-    /// The repositories flagged `in_pool`.
-    Selected,
-    /// None beyond each agent's own grants.
-    None,
-}
-
 /// `GET /auth/github/repositories` response.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct GithubRepoList {
@@ -33,25 +23,6 @@ pub struct GithubRepoList {
     /// What the caller may change.
     #[serde(default)]
     pub can: GithubCapabilities,
-}
-
-/// What of the GitHub setup the caller may change, one flag per action;
-/// absent flags deny except grant_repo, which can be unknown.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
-#[serde(default)]
-pub struct GithubCapabilities {
-    pub install: bool,
-    pub pool_edit: bool,
-    pub select_installation: bool,
-    pub disconnect: bool,
-    pub forget_app: bool,
-    pub pat_save: bool,
-    pub pat_remove: bool,
-    pub pat_mode: bool,
-    /// May install from the default canvas (offered as a link elsewhere).
-    pub install_default: bool,
-    /// May approve an agent's repository request.
-    pub grant_repo: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

@@ -1,4 +1,4 @@
-//! Epoch-scoped, range-coalesced REST + existing SSE buffers, projected to controlled views.
+//! Epoch-scoped history repair + existing SSE buffers, projected to controlled views.
 use std::collections::{HashMap, HashSet};
 
 use dioxus::prelude::*;
@@ -10,11 +10,10 @@ use super::flow::{ReadIdentity, Session};
 
 use super::queue::QueueLedger;
 use super::timeline::Timed;
-use crate::helpers::files::parse_file_refs;
 use crate::helpers::history_repair::{use_history_repair, Repair, Update};
 use crate::models::{
     history_now_ms, FilesState, HistoryEpoch, HistorySnapshot, HistoryStreamState, InboxMessage,
-    InboxStreamState, SimState, StreamingState,
+    InboxStreamState, StreamingState,
 };
 use crate::models::{HistoryMode, HistorySyncError};
 use crate::net::api;
@@ -22,7 +21,7 @@ use crate::net::api;
 mod inbox;
 mod transcript;
 
-use inbox::{project_accepted, project_inbox};
+use inbox::project_inbox;
 #[cfg(test)]
 pub(super) use transcript::entries_with_stream;
 #[cfg(test)]
@@ -91,7 +90,7 @@ impl View {
         session: &Session,
         epoch: HistoryEpoch,
     ) -> Option<HistorySnapshot> {
-        if !self.reconnecting(id, session, epoch) || !self.loaded || self.snapshot.sync.is_none() {
+        if !self.reconnecting(id, session, epoch) || !self.loaded {
             return None;
         }
         let mut window = std::mem::take(&mut self.snapshot);
@@ -112,10 +111,7 @@ impl View {
             self.queue_ledgers.clear();
             self.following.clear();
         }
-        let reconnect = self.reconnecting(&id, &session, epoch)
-            && cached
-                .as_ref()
-                .is_some_and(|snapshot| snapshot.sync.is_some());
+        let reconnect = self.reconnecting(&id, &session, epoch) && cached.is_some();
         *self = Self {
             unseen: if reconnect { self.unseen } else { 0 },
             generation: self.generation.wrapping_add(1),
@@ -164,7 +160,7 @@ impl View {
     }
 
     fn frontier(&self) -> f64 {
-        if self.loaded && self.snapshot.all_loaded {
+        if self.loaded && self.snapshot.all_loaded() {
             return f64::NEG_INFINITY;
         }
         self.snapshot
@@ -178,8 +174,8 @@ impl View {
             session: epoch.session,
             revision: epoch.revision,
             generation: self.generation,
-            before_seq: self.snapshot.before_seq(),
-            offset: self.snapshot.offset,
+            before_seq: self.snapshot.older_cursor(),
+            offset: 0,
         })
     }
 }
@@ -189,11 +185,9 @@ pub(super) struct History {
     pub view: Signal<View>,
     pub sync: Repair,
     pub handoff: Signal<super::handoff::Handoff>,
-    batch: Signal<SimState>,
     pub stream: Signal<HistoryStreamState>,
     pub inbox_stream: Signal<InboxStreamState>,
     pub retry: Signal<u64>,
-    pub requests: api::HistoryRequests,
     pub files: Signal<FilesState>,
     pub actions: Actions,
     identity: Memo<(String, String, String)>,
@@ -287,27 +281,6 @@ fn deletable(message: &InboxMessage) -> bool {
 }
 
 impl View {
-    fn queued_delete_warning(&self, id: &str) -> Option<String> {
-        let message = self
-            .inbox
-            .iter()
-            .find(|message| message.id == id && deletable(message))?;
-        let question = if message.msg_type == crate::models::MessageType::CallbackRequest {
-            "Delete this queued callback request? Its callback will fail, the asker will be notified, and any ephemeral respondent fork may be terminated."
-        } else if message
-            .sender
-            .as_ref()
-            .is_some_and(|sender| sender.kind == "user")
-        {
-            "Delete this queued message from another person? It will not be processed."
-        } else {
-            "Delete this queued message? It will not be processed."
-        };
-        Some(format!(
-            "{question} This affects only this item, not the rest of the queue."
-        ))
-    }
-
     /// Still a deletable inbox row that no processed/removed SSE event claimed.
     fn unclaimed(&self, stream: &InboxStreamState, agent: &str, id: &str) -> bool {
         self.inbox
@@ -323,23 +296,14 @@ impl View {
 }
 
 impl History {
-    pub fn queued_delete_warning(&self, id: &str) -> Option<String> {
-        self.view.peek().queued_delete_warning(id)
-    }
-
-    pub fn queued_delete_current(&self, id: &str, epoch: HistoryEpoch, generation: u64) -> bool {
-        let agent = self.view.peek().id.clone();
-        self.actions.live()
-            && self.actions.send_capable(&agent)
-            && self.current(&agent, epoch, generation)
-            && self.unclaimed(&agent, id)
-    }
-
-    fn unclaimed(&self, agent: &str, id: &str) -> bool {
+    fn removable(&self, agent: &str, id: &str, epoch: HistoryEpoch, generation: u64) -> bool {
         let (Ok(view), Ok(stream)) = (self.view.try_peek(), self.inbox_stream.try_peek()) else {
             return false;
         };
-        view.unclaimed(&stream, agent, id)
+        self.actions.live()
+            && self.actions.send_capable(agent)
+            && self.current(agent, epoch, generation)
+            && view.unclaimed(&stream, agent, id)
     }
 
     fn current(&self, id: &str, epoch: HistoryEpoch, generation: u64) -> bool {
@@ -400,61 +364,25 @@ impl History {
     }
 
     pub fn older(mut self) {
-        let (id, epoch, generation, before_seq, offset) = {
+        let failed = {
             let view = self.view.peek();
-            if view.loading || view.older || !view.loaded || view.snapshot.all_loaded {
+            if view.loading
+                || view.older
+                || !view.loaded
+                || view.snapshot.all_loaded()
+                || view.epoch.is_none()
+            {
                 return;
             }
-            let Some(epoch) = view.epoch else {
-                return;
-            };
-            (
-                view.id.clone(),
-                epoch,
-                view.generation,
-                view.snapshot.before_seq(),
-                view.snapshot.offset,
-            )
+            view.older_failed
         };
-        let limit = self.batch.peek().params.history_batch_size.clamp(10, 50);
         crate::render_health::desktop::page();
-        if self.view.peek().older_failed && self.sync.enabled() {
+        if failed {
             self.sync.retry();
         }
         self.view.write().older_failed = false;
         self.view.write().older = true;
-        if self.sync.enabled() {
-            self.sync.older();
-            return;
-        }
-        spawn(async move {
-            let result = self
-                .requests
-                .load(api::HistoryRequest {
-                    agent_id: id.clone(),
-                    epoch,
-                    limit,
-                    offset,
-                    before_seq,
-                })
-                .await;
-            if !self.current(&id, epoch, generation) {
-                return;
-            }
-            self.view.write().older = false;
-            match result {
-                Ok(batch) => {
-                    index_files(self.files, &id, &batch);
-                    let mut view = self.view.write();
-                    view.snapshot.prepend_older(batch, limit, offset);
-                    self.stream
-                        .write()
-                        .cache
-                        .admit(&id, &view.snapshot, history_now_ms());
-                }
-                Err(_) => self.view.write().older_failed = true,
-            }
-        });
+        self.sync.older();
     }
 
     fn delete_current(
@@ -466,15 +394,12 @@ impl History {
         generation: u64,
     ) -> bool {
         self.actions.session_current(session)
-            && self.actions.live()
-            && self.actions.send_capable(agent)
             && self.stream.try_peek().is_ok_and(|stream| stream.connected)
-            && self.current(agent, epoch, generation)
             && self
                 .view
                 .try_peek()
                 .is_ok_and(|view| view.removing.contains(id))
-            && self.unclaimed(agent, id)
+            && self.removable(agent, id, epoch, generation)
     }
 
     pub fn remove_queued(mut self, id: String) {
@@ -489,8 +414,7 @@ impl History {
             let Some(epoch) = view.epoch else {
                 return;
             };
-            if view.removing.contains(&id)
-                || !self.queued_delete_current(&id, epoch, view.generation)
+            if view.removing.contains(&id) || !self.removable(&view.id, &id, epoch, view.generation)
             {
                 return;
             }
@@ -499,7 +423,7 @@ impl History {
         self.view.write().removing.insert(id.clone());
         let session = self.actions.flow.peek().session.clone();
         spawn(async move {
-            let Some(result) = super::dispatch::if_current(
+            let Some(result) = crate::production::dispatch::if_current(
                 || self.delete_current(&session, &agent, &id, epoch, generation),
                 || api::delete_message(&agent, &id),
             )
@@ -553,9 +477,7 @@ pub(super) fn use_history(actions: Actions) -> History {
     let mut stream = use_context::<Signal<HistoryStreamState>>();
     let inbox_stream = use_context::<Signal<InboxStreamState>>();
     let retry = use_signal(|| 0);
-    let requests = use_context::<api::HistoryRequests>();
     let files = use_context::<Signal<FilesState>>();
-    let batch = use_context::<Signal<SimState>>();
     let selected = use_memo(move || actions.ui.read().selected_node.clone().unwrap_or_default());
     let request_key = use_memo(move || {
         let id = selected();
@@ -564,7 +486,7 @@ pub(super) fn use_history(actions: Actions) -> History {
             stream.epoch(&id),
             stream.connected,
             id,
-            (*retry.read(), sync.enabled()),
+            *retry.read(),
             actions.flow.read().session.clone(),
         )
     });
@@ -572,34 +494,24 @@ pub(super) fn use_history(actions: Actions) -> History {
     let mut active = use_signal(|| None);
     if active.peek().as_ref() != Some(&key) {
         active.set(Some(key.clone()));
-        let (epoch, online, id, (_, enabled), session) = key;
+        let (epoch, _, id, _, session) = key;
         // A hit includes SSE appends and indexed files. Publish it before
         // projecting the selected conversation, not after a loading render.
-        let cached = if (online || enabled)
-            && !id.is_empty()
-            && !id.starts_with("local-")
-            && actions.session_current(&session)
-        {
-            let mut stream = stream.write();
-            stream.sync_user(session.user.as_deref());
-            stream
-                .cache
-                .get(&id, history_now_ms())
-                .filter(|window| window.sync.is_some() == enabled)
-                .inspect(|_| {
-                    stream.take(&id);
-                    stream.take_lost_fresh(&id);
-                })
-                .or_else(|| {
-                    if enabled {
-                        view.write().on_reconnect(&id, &session, epoch)
-                    } else {
-                        None
-                    }
-                })
-        } else {
-            None
-        };
+        let cached =
+            if !id.is_empty() && !id.starts_with("local-") && actions.session_current(&session) {
+                let mut stream = stream.write();
+                stream.sync_user(session.user.as_deref());
+                stream
+                    .cache
+                    .get(&id, history_now_ms())
+                    .inspect(|_| {
+                        stream.take(&id);
+                        stream.take_lost_fresh(&id);
+                    })
+                    .or_else(|| view.write().on_reconnect(&id, &session, epoch))
+            } else {
+                None
+            };
         view.write().open(id, epoch, session, cached);
     }
     let identity = use_memo(move || {
@@ -611,13 +523,7 @@ pub(super) fn use_history(actions: Actions) -> History {
             .get(&id)
             .map(|node| node.title.clone())
             .unwrap_or_default();
-        let me = actions
-            .user
-            .read()
-            .user
-            .as_ref()
-            .map(|user| user.id.clone())
-            .unwrap_or_default();
+        let me = actions.user.read().id().unwrap_or_default();
         (id, name, me)
     });
     let canonical_inputs = use_canonical_inputs(view, identity);
@@ -628,11 +534,9 @@ pub(super) fn use_history(actions: Actions) -> History {
         view,
         sync,
         handoff,
-        batch,
         stream,
         inbox_stream,
         retry,
-        requests,
         files,
         actions,
         identity,
@@ -666,7 +570,7 @@ pub(super) fn use_history(actions: Actions) -> History {
     );
     let initial = history.clone();
     use_resource(move || {
-        let (epoch, online, id, (_, enabled), session) = active().unwrap();
+        let (epoch, online, id, _, session) = active().unwrap();
         let generation = view.peek().generation;
         let mut initial = initial.clone();
         async move {
@@ -676,45 +580,6 @@ pub(super) fn use_history(actions: Actions) -> History {
                 || !initial.current(&id, epoch, generation)
             {
                 return;
-            }
-            if !enabled && !initial.view.peek().loaded {
-                let limit = batch.peek().params.history_batch_size.clamp(10, 50);
-                let result = initial
-                    .requests
-                    .load(api::HistoryRequest {
-                        agent_id: id.clone(),
-                        epoch,
-                        limit,
-                        offset: 0,
-                        before_seq: None,
-                    })
-                    .await
-                    .map(|batch| HistorySnapshot::from_page(batch, limit));
-                if !actions.session_current(&session) || !initial.current(&id, epoch, generation) {
-                    return;
-                }
-                match result {
-                    Ok(mut snapshot) => {
-                        let buffered = initial.stream.write().take(&id);
-                        initial.stream.write().take_lost_fresh(&id);
-                        snapshot.merge_live(buffered);
-                        index_files(initial.files, &id, &snapshot.entries);
-                        initial
-                            .stream
-                            .write()
-                            .cache
-                            .admit(&id, &snapshot, history_now_ms());
-                        let mut view = initial.view.write();
-                        view.snapshot = snapshot;
-                        view.loaded = true;
-                        view.loading = false;
-                    }
-                    Err(_) => {
-                        let mut view = initial.view.write();
-                        view.loading = false;
-                        view.error = Some("Could not load conversation history.".into());
-                    }
-                }
             }
             let inbox = api::fetch_inbox(&id).await;
             if !actions.session_current(&session) || !initial.current(&id, epoch, generation) {
@@ -742,15 +607,13 @@ pub(super) fn use_history(actions: Actions) -> History {
         (
             view.id.clone(),
             view.epoch,
-            view.loaded,
             view.inbox_loaded,
             view.generation,
         )
     });
     use_effect(move || {
-        let (id, view_epoch, loaded, inbox_loaded, _) = ready_key();
+        let (id, view_epoch, inbox_loaded, _) = ready_key();
         let epoch = history.stream.read().epoch(&id);
-        let pending = history.stream.read().has_pending(&id);
         let inbox_pending = {
             let inbox = history.inbox_stream.read();
             inbox
@@ -761,30 +624,7 @@ pub(super) fn use_history(actions: Actions) -> History {
                     .iter()
                     .any(|held| held.get(&id).is_some_and(|ids| !ids.is_empty()))
         };
-        if (!loaded && !sync.enabled()) || view_epoch != Some(epoch) {
-            return;
-        }
-        if pending && !sync.enabled() {
-            let buffered = history
-                .stream
-                .write()
-                .take_candidates(&id, &history.view.peek().snapshot.entries);
-            let fresh = history.view.write().snapshot.merge_live(buffered);
-            if !fresh.is_empty() {
-                let following = history
-                    .view
-                    .peek()
-                    .following
-                    .get(&id)
-                    .copied()
-                    .unwrap_or(true);
-                if !following {
-                    history.view.write().unseen += fresh.len();
-                }
-                index_files(history.files, &id, &fresh);
-            }
-        }
-        if inbox_pending && inbox_loaded {
+        if inbox_pending && inbox_loaded && view_epoch == Some(epoch) {
             fold_inbox(
                 &mut history.view.write(),
                 &id,
@@ -923,14 +763,6 @@ pub(super) fn use_history(actions: Actions) -> History {
 
 mod receipts;
 
-fn index_files(mut files: Signal<FilesState>, agent: &str, rows: &[crate::models::HistoryEntry]) {
-    for row in rows {
-        for file in parse_file_refs(row, agent) {
-            files.write().insert_unique(file);
-        }
-    }
-}
-
 fn fold_inbox(
     view: &mut View,
     id: &str,
@@ -945,17 +777,15 @@ fn fold_inbox(
         .unwrap_or_default();
     let ledger = view.queue_ledgers.entry(id.to_owned()).or_default();
     let live = stream.write().take_new(id);
-    if api::history_sync_enabled(&actions.user.peek()) {
-        let accepted = actions.accepted.peek();
-        let accepted = accepted.rows(id, actions.rewind_revision(id));
-        let echoes = actions.echoes.peek();
-        for row in incoming.iter().chain(&live) {
-            if receipts::managed(row, user)
-                && (!row.processed || ledger.receipt(&row.id).is_some())
-                && receipts::matches_delivery(row, accepted, &echoes, id)
-            {
-                ledger.delivered(&row.id);
-            }
+    let accepted = actions.accepted.peek();
+    let accepted = accepted.rows(id, actions.rewind_revision(id));
+    let echoes = actions.echoes.peek();
+    for row in incoming.iter().chain(&live) {
+        if receipts::managed(row, user)
+            && (!row.processed || ledger.receipt(&row.id).is_some())
+            && receipts::matches_delivery(row, accepted, &echoes, id)
+        {
+            ledger.delivered(&row.id);
         }
     }
     incoming.extend(live);
@@ -1138,8 +968,7 @@ fn display(
         .session
         .as_ref()
         .is_some_and(|session| history.actions.session_current(session));
-    let sync = api::history_sync_enabled(&history.actions.user.read());
-    let mut queue = project_inbox(&view, me, queue_session_current, sync, &mut entries, |id| {
+    project_inbox(&view, me, &mut entries, |id| {
         history
             .actions
             .graph
@@ -1148,35 +977,12 @@ fn display(
             .get(id)
             .map(|node| node.title.clone())
     });
-    if queue_session_current {
+    let queue = if queue_session_current {
         let revision = history.stream.read().rewind_revision(&view.id);
-        if sync {
-            receipts::project(history, &view, me, revision, &mut queue);
-        } else {
-            project_accepted(
-                &view,
-                me,
-                history.actions.accepted.read().rows(&view.id, revision),
-                &mut entries,
-            );
-            if let Some(session) = &view.session {
-                for (_, echo) in history.actions.echoes.read().for_agent(&view.id) {
-                    if &echo.session != session
-                        || echo.rewind != revision
-                        || echo
-                            .reserved()
-                            .is_some_and(|id| entries.iter().any(|entry| entry.id() == id))
-                    {
-                        continue;
-                    }
-                    let evidence = echo_evidence(&view, echo, revision);
-                    if let Some(entry) = echo.entry(evidence.as_ref()) {
-                        entries.push(entry);
-                    }
-                }
-            }
-        }
-    }
+        receipts::project(history, &view, me, revision)
+    } else {
+        vec![]
+    };
     let recorded_dates = history.canonical.read().dates.clone();
     ConversationDisplay {
         older_cursor: view.older_cursor(),
@@ -1194,8 +1000,7 @@ fn display(
             HistoryState::Loading
         } else {
             HistoryState::Ready {
-                has_older: !view.snapshot.all_loaded
-                    && (!history.sync.enabled() || view.snapshot.older_cursor().is_some()),
+                has_older: view.snapshot.older_cursor().is_some(),
                 loading_older: view.older,
             }
         },
@@ -1262,22 +1067,33 @@ fn echo_evidence(view: &View, echo: &Echo, revision: u64) -> Option<Evidence> {
 #[cfg(test)]
 mod view_tests {
     use super::*;
+    use crate::models::{HistoryEntry, HistorySyncResponse};
+
+    fn committed(
+        mode: HistoryMode,
+        rows: Vec<HistoryEntry>,
+        cursor: Option<i64>,
+    ) -> HistorySnapshot {
+        let mut snapshot = HistorySnapshot::default();
+        snapshot.commit(&HistorySyncResponse::test_page(mode, 3, rows, cursor), 0);
+        snapshot
+    }
+
     #[test]
     fn repair_counts_a_missing_append_but_not_a_confirmation_or_older_page() {
         let mut view = View::default();
         view.following.insert(String::new(), false);
-        let page = |seqs: &[i64]| {
-            HistorySnapshot::from_page(
-                seqs.iter()
-                    .map(|seq| {
-                        serde_json::from_value(serde_json::json!({
-                            "seq":seq,"role":"assistant","content":"same","created_at":7
-                        }))
-                        .unwrap()
-                    })
-                    .collect(),
-                50,
-            )
+        let page = |seqs: &[i64]| HistorySnapshot {
+            entries: seqs
+                .iter()
+                .map(|seq| {
+                    serde_json::from_value(serde_json::json!({
+                        "seq":seq,"role":"assistant","content":"same","created_at":7
+                    }))
+                    .unwrap()
+                })
+                .collect(),
+            ..Default::default()
         };
         view.install(page(&[2]), Some(HistoryMode::Replace));
         view.install(page(&[2, 4]), None);
@@ -1296,13 +1112,11 @@ mod view_tests {
             user: Some("u".into()),
             revision: 1,
         };
-        let mut snapshot = HistorySnapshot::default();
-        snapshot.sync.get_or_insert_default();
         view.open(
             "a".into(),
             stream.epoch("a"),
             session.clone(),
-            Some(snapshot),
+            Some(HistorySnapshot::default()),
         );
         view.unseen = 2;
         stream.set_connected(true);
@@ -1315,7 +1129,7 @@ mod view_tests {
     }
 
     #[test]
-    fn exact_pages_hold_earlier_asks_until_exhaustion() {
+    fn pages_hold_earlier_asks_until_exhaustion() {
         let mut view = View::default();
         assert_eq!(view.frontier(), f64::INFINITY);
         let rows = serde_json::from_value(serde_json::json!([
@@ -1323,12 +1137,13 @@ mod view_tests {
             {"seq":3,"role":"user","content":"Clock adjustment","created_at":6}
         ]))
         .unwrap();
-        view.snapshot = HistorySnapshot::from_page(rows, 2);
+        view.snapshot = committed(HistoryMode::Replace, rows, Some(2));
         view.loaded = true;
         assert_eq!(view.frontier(), 7000.0);
-        view.snapshot.prepend_older(vec![], 2, 2);
+        let end = HistorySyncResponse::test_page(HistoryMode::Older, 3, vec![], None);
+        view.snapshot.commit(&end, 0);
         assert_eq!(view.frontier(), f64::NEG_INFINITY);
-        view.snapshot = HistorySnapshot::from_page(vec![], 2);
+        view.snapshot = committed(HistoryMode::Replace, vec![], None);
         assert_eq!(view.frontier(), f64::NEG_INFINITY);
     }
 
@@ -1342,7 +1157,7 @@ mod view_tests {
             user: Some("u".into()),
             revision: 1,
         };
-        let page = HistorySnapshot::from_page(vec![], 50);
+        let page = committed(HistoryMode::Replace, vec![], None);
         stream.cache.admit("a", &page, 0);
         let open = |view: &mut View, stream: &mut HistoryStreamState, id: &str, now| {
             let epoch = stream.epoch(id);
@@ -1365,29 +1180,16 @@ mod view_tests {
     }
 
     #[test]
-    fn management_deletes_all_actual_unprocessed_senders_and_unknown_metadata_but_not_claimed() {
+    fn every_unprocessed_sender_and_unknown_metadata_is_deletable_but_not_claimed() {
         use serde_json::json;
-        let plain = "Delete this queued message? It will not be processed. This affects only this item, not the rest of the queue.";
-        let person = "Delete this queued message from another person? It will not be processed. This affects only this item, not the rest of the queue.";
-        let callback = "Delete this queued callback request? Its callback will fail, the asker will be notified, and any ephemeral respondent fork may be terminated. This affects only this item, not the rest of the queue.";
         let agent = json!({"kind":"agent", "id":"other"});
-        for (sender, kind, processed, warning) in [
-            (json!(null), "standard", false, Some(plain)),
-            (agent.clone(), "standard", false, Some(plain)),
-            (agent.clone(), "callback_request", false, Some(callback)),
-            (
-                json!({"kind":"user", "id":"other"}),
-                "standard",
-                false,
-                Some(person),
-            ),
-            (
-                json!({"kind":"system", "id":"other"}),
-                "system",
-                false,
-                Some(plain),
-            ),
-            (agent, "callback_request", true, None),
+        for (sender, kind, processed) in [
+            (json!(null), "standard", false),
+            (agent.clone(), "standard", false),
+            (agent.clone(), "callback_request", false),
+            (json!({"kind":"user", "id":"other"}), "standard", false),
+            (json!({"kind":"system", "id":"other"}), "system", false),
+            (agent, "callback_request", true),
         ] {
             let message: InboxMessage = serde_json::from_value(json!({
                 "id":"canonical-id", "sender":sender, "msg_type":kind, "urgency":"normal",
@@ -1400,11 +1202,6 @@ mod view_tests {
                 inbox: vec![message],
                 ..View::default()
             };
-            assert_eq!(
-                view.queued_delete_warning("canonical-id").as_deref(),
-                warning
-            );
-            assert!(view.queued_delete_warning("missing").is_none());
             let held = |agent: &str, id: &str| HashMap::from([(agent.into(), vec![id.into()])]);
             for (processed_ids, removed_ids, claimed) in [
                 (HashMap::new(), HashMap::new(), false),

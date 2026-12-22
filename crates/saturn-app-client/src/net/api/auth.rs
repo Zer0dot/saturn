@@ -28,7 +28,7 @@ pub async fn login(
     display_name: &str,
     timezone: Option<&str>,
     existing: bool,
-) -> Result<(User, bool), AuthError> {
+) -> Result<User, AuthError> {
     let result = post("login")
         .body(login_body(display_name, timezone, existing))
         .accept(200..=200)
@@ -149,27 +149,24 @@ pub(super) fn authority_required(body: &ErrorBody) -> bool {
     body.code == "human_authority_required"
 }
 
-fn history_capability(header: Option<&str>) -> Result<bool, AuthError> {
-    match header {
-        Some("1") => Ok(true),
-        None => Ok(false),
-        Some(_) => Err(AuthError::Network("Unsupported history protocol".into())),
-    }
+/// A runtime that names another history protocol cannot serve this client.
+fn supported_history(header: Option<&str>) -> bool {
+    header.is_none_or(|version| version == "1")
 }
 
 /// `GET /me` — current user, or `Unauthorized`; used for the bootstrap probe.
-pub async fn fetch_me() -> Result<(User, bool), AuthError> {
+pub async fn fetch_me() -> Result<User, AuthError> {
     let mut allow_handoff = true;
     loop {
         let e = match get("me").accept(200..=200).send("fetch_me").await {
             Ok(resp) => {
-                let history_sync =
-                    history_capability(resp.headers().get("Saturn-History-Sync").as_deref())?;
-                let user = resp
+                if !supported_history(resp.headers().get("Saturn-History-Sync").as_deref()) {
+                    return Err(AuthError::Network("Unsupported history protocol".into()));
+                }
+                return resp
                     .json::<User>()
                     .await
-                    .map_err(|e| AuthError::Network(format!("fetch_me parse failed: {e}")))?;
-                return Ok((user, history_sync));
+                    .map_err(|e| AuthError::Network(format!("fetch_me parse failed: {e}")));
             }
             Err(e) => e,
         };
@@ -199,7 +196,7 @@ pub async fn fetch_me() -> Result<(User, bool), AuthError> {
 
 /// `fetch_me` for the bootstrap probe: retries gateway statuses (502/503/504)
 /// with backoff — the reverse proxy can be up before the runtime listens.
-pub async fn fetch_me_bootstrap() -> Result<(User, bool), AuthError> {
+pub async fn fetch_me_bootstrap() -> Result<User, AuthError> {
     for delay_ms in [500u32, 1000, 2000, 4000] {
         match fetch_me().await {
             Err(AuthError::Network(msg)) if is_transient_gateway(&msg) => {
@@ -229,10 +226,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_missing_capability_selects_legacy_history() {
-        assert!(history_capability(Some("1")).unwrap());
-        assert!(!history_capability(None).unwrap());
-        assert!(history_capability(Some("1, 0")).is_err());
+    fn only_another_history_protocol_blocks_sign_in() {
+        assert!(supported_history(Some("1")));
+        assert!(supported_history(None));
+        assert!(!supported_history(Some("1, 0")));
     }
 
     #[test]

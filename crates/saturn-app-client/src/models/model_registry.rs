@@ -72,6 +72,25 @@ impl ModelEntry {
             None => self.label.clone(),
         }
     }
+
+    /// A dispatchable, image-capable entry whose names all derive from `id`.
+    #[cfg(test)]
+    pub fn test_entry(id: &str, provider: &str) -> Self {
+        Self {
+            id: id.into(),
+            genai_name: id.into(),
+            provider: provider.into(),
+            label: id.into(),
+            group: provider.into(),
+            provider_id: None,
+            dispatchable: true,
+            supports_images: true,
+            max_input_tokens: None,
+            max_output_tokens: None,
+            reasoning_efforts: None,
+            input_modalities: None,
+        }
+    }
 }
 
 /// Human-facing transport and relative endpoint for OpenAI adapter prefixes.
@@ -223,18 +242,10 @@ mod tests {
 
     fn entry(id: &str, genai_name: &str, provider: &str, dispatchable: bool) -> ModelEntry {
         ModelEntry {
-            id: id.into(),
             genai_name: genai_name.into(),
-            provider: provider.into(),
             label: format!("{id} label"),
-            group: provider.into(),
-            provider_id: None,
             dispatchable,
-            supports_images: true,
-            max_input_tokens: None,
-            max_output_tokens: None,
-            reasoning_efforts: None,
-            input_modalities: None,
+            ..ModelEntry::test_entry(id, provider)
         }
     }
 

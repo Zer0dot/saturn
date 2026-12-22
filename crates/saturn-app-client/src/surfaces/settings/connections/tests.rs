@@ -1,16 +1,32 @@
 use super::*;
-fn render(root: fn() -> Element) -> String {
-    let mut dom = VirtualDom::new(root);
+#[component]
+fn Harness(data: ConnectionsData, initial: Option<String>) -> Element {
+    rsx! { ConnectionsView { data, initial, on_intent: |_| {} } }
+}
+fn render(data: ConnectionsData, initial: Option<&str>) -> String {
+    let props = HarnessProps {
+        data: ConnectionsData {
+            loaded: true,
+            ..data
+        },
+        initial: initial.map(Into::into),
+    };
+    let mut dom = VirtualDom::new_with_props(Harness, props);
     dom.rebuild_in_place();
     dioxus_ssr::render(&dom)
 }
 #[test]
 fn configured_deployment_search_key_is_not_removable_or_called_verified() {
-    let html = render(|| {
-        rsx! { ConnectionsView { data: ConnectionsData { loaded: true,
-            search: vec![SearchProviderView { id: "tavily".into(), configured: true, removable: false, ..Default::default() }], ..Default::default()
-        }, on_intent: |_| {} } }
-    });
+    let tavily = SearchProviderView {
+        id: "tavily".into(),
+        configured: true,
+        ..Default::default()
+    };
+    let data = ConnectionsData {
+        search: vec![tavily],
+        ..Default::default()
+    };
+    let html = render(data, None);
     assert!(html.contains("Deployment-supplied key configured; cannot remove here"));
     assert!(!html.contains("Remove stored search key…"));
     assert!(html.contains("type=\"password\""));
@@ -19,36 +35,51 @@ fn configured_deployment_search_key_is_not_removable_or_called_verified() {
 }
 #[test]
 fn invalid_organization_cannot_navigate_and_valid_setup_preserves_current_tab_drafts() {
-    let invalid = render(
-        || rsx! { ConnectionsView { data: ConnectionsData { loaded: true, github: GithubView { can_setup: true, org: "invalid/name".into(), can: every_github_change(), ..Default::default() }, ..Default::default() }, on_intent: |_| {} } },
-    );
+    let setup = |org: &str| {
+        render_github(GithubView {
+            can_setup: true,
+            org: org.into(),
+            can: every_github_change(),
+            ..Default::default()
+        })
+    };
+    let invalid = setup("invalid/name");
     assert!(!invalid.contains("href=\"/api/v1/auth/github/app/new"));
-    let valid = render(
-        || rsx! { ConnectionsView { data: ConnectionsData { loaded: true, github: GithubView { can_setup: true, org: "synthetic-org".into(), can: every_github_change(), ..Default::default() }, ..Default::default() }, on_intent: |_| {} } },
-    );
+    let valid = setup("synthetic-org");
     assert!(valid.contains("href=\"/api/v1/auth/github/app/new?owner=synthetic-org\""));
     assert!(valid.contains("target=\"_blank\""));
     assert!(valid.contains("noopener noreferrer"));
+    assert!(setup("").contains("href=\"/api/v1/auth/github/app/new\""));
 }
 #[test]
 fn an_empty_selection_cannot_be_applied() {
-    let html = render_github(|| GithubView {
+    let html = render_github(GithubView {
         repositories: vec![RepositoryView {
             id: 1,
             label: "synthetic/one".into(),
             selected: false,
         }],
-        can: every_github_change(),
-        ..unmanaged_github()
+        ..managed_github()
     });
     assert!(disabled(&html, "Apply repositories"));
     assert!(!disabled(&html, "Discard repository changes"));
 }
 #[test]
 fn host_grant_shows_actual_scope_and_revoke_is_agent_local() {
-    let html = render(
-        || rsx! { ConnectionsView { data: ConnectionsData { loaded: true, hosts: vec![HostGrantView { target: "host:a:3:nas".into(), agent_id: "a".into(), agent_label: "Synthetic agent".into(), host: "nas".into(), addresses: vec!["192.168.1.2".into()], granted: "Synthetic date".into(), ..Default::default() }], ..Default::default() }, on_intent: |_| {}, initial: "host:host:a:3:nas".to_string() } },
-    );
+    let grant = HostGrantView {
+        target: "host:a:3:nas".into(),
+        agent_id: "a".into(),
+        agent_label: "Synthetic agent".into(),
+        host: "nas".into(),
+        addresses: vec!["192.168.1.2".into()],
+        granted: "Synthetic date".into(),
+        ..Default::default()
+    };
+    let data = ConnectionsData {
+        hosts: vec![grant],
+        ..Default::default()
+    };
+    let html = render(data, Some("host:host:a:3:nas"));
     assert!(html.contains("192.168.1.2"));
     assert!(html.contains("Synthetic agent"));
     assert!(html.contains("other agents are unchanged"));
@@ -56,15 +87,29 @@ fn host_grant_shows_actual_scope_and_revoke_is_agent_local() {
 }
 #[test]
 fn connections_are_one_list_row_each_and_first_row_is_inspected() {
-    let html = render(|| {
-        rsx! { ConnectionsView { data: ConnectionsData { loaded: true,
-            search: vec![SearchProviderView { id: "tavily".into(), configured: true, removable: true, ..Default::default() },
-                SearchProviderView { id: "exa".into(), ..Default::default() }],
-            selected_search: Some("tavily".into()),
-            hosts: vec![HostGrantView { target: "host:a:3:nas".into(), host: "nas".into(), agent_label: "Synthetic agent".into(), ..Default::default() }],
-            ..Default::default()
-        }, on_intent: |_| {} } }
-    });
+    let tavily = SearchProviderView {
+        id: "tavily".into(),
+        configured: true,
+        removable: true,
+        ..Default::default()
+    };
+    let exa = SearchProviderView {
+        id: "exa".into(),
+        ..Default::default()
+    };
+    let grant = HostGrantView {
+        target: "host:a:3:nas".into(),
+        host: "nas".into(),
+        agent_label: "Synthetic agent".into(),
+        ..Default::default()
+    };
+    let data = ConnectionsData {
+        search: vec![tavily, exa],
+        selected_search: Some("tavily".into()),
+        hosts: vec![grant],
+        ..Default::default()
+    };
+    let html = render(data, None);
     assert_eq!(
         html.matches("class=\"settings-split-row\"").count(),
         5,
@@ -87,9 +132,14 @@ fn connections_are_one_list_row_each_and_first_row_is_inspected() {
 }
 #[test]
 fn github_inspector_keeps_every_github_control() {
-    let html = render(
-        || rsx! { ConnectionsView { data: ConnectionsData { loaded: true, github: GithubView { configured: true, connected: true, can_disconnect: true, can_forget: true, pool_loaded: true, ..Default::default() }, ..Default::default() }, on_intent: |_| {} } },
-    );
+    let html = render_github(GithubView {
+        configured: true,
+        connected: true,
+        can_disconnect: true,
+        can_forget: true,
+        pool_loaded: true,
+        ..Default::default()
+    });
     for label in [
         "Repository access",
         "Apply repositories",
@@ -113,9 +163,13 @@ fn github_inspector_keeps_every_github_control() {
 #[test]
 fn github_connect_links_are_offered_only_on_the_default_canvas() {
     let html = crate::canvas::with_prefix("/c/abc", || {
-        render(
-            || rsx! { ConnectionsView { data: ConnectionsData { loaded: true, github: GithubView { can_setup: true, can_install: true, org: "synthetic-org".into(), can: every_change_off_default(), ..Default::default() }, ..Default::default() }, on_intent: |_| {} } },
-        )
+        render_github(GithubView {
+            can_setup: true,
+            can_install: true,
+            org: "synthetic-org".into(),
+            can: every_change_off_default(),
+            ..Default::default()
+        })
     });
     assert!(!html.contains("/auth/github/"));
     let link = html
@@ -155,7 +209,7 @@ fn unmanaged_github() -> GithubView {
         can_disconnect: true,
         can_forget: true,
         pool_loaded: true,
-        pool_mode: PoolMode::Selected,
+        pool_mode: GithubPoolMode::Selected,
         pat: "draft".into(),
         installations: vec![InstallationView {
             id: 1,
@@ -178,13 +232,18 @@ fn unmanaged_github() -> GithubView {
         ..Default::default()
     }
 }
-fn render_github(github: fn() -> GithubView) -> String {
-    thread_local!(static VIEW: std::cell::Cell<Option<fn() -> GithubView>> = const { std::cell::Cell::new(None) });
-    VIEW.with(|view| view.set(Some(github)));
-    render(|| {
-        let github = VIEW.with(|view| view.get().unwrap())();
-        rsx! { ConnectionsView { data: ConnectionsData { loaded: true, github, ..Default::default() }, on_intent: |_| {}, initial: "github".to_string() } }
-    })
+fn managed_github() -> GithubView {
+    GithubView {
+        can: every_github_change(),
+        ..unmanaged_github()
+    }
+}
+fn render_github(github: GithubView) -> String {
+    let data = ConnectionsData {
+        github,
+        ..Default::default()
+    };
+    render(data, Some("github"))
 }
 /// Every control that changes the GitHub setup, by accessible name.
 const GITHUB_CHANGES: [&str; 7] = [
@@ -198,8 +257,8 @@ const GITHUB_CHANGES: [&str; 7] = [
 ];
 #[test]
 fn every_pool_control_is_disabled_for_whoever_did_not_connect_it() {
-    let html = render_github(|| GithubView {
-        can: GithubCan {
+    let html = render_github(GithubView {
+        can: GithubCapabilities {
             pool_edit: false,
             ..every_github_change()
         },
@@ -230,21 +289,20 @@ fn repo_rows_locked(html: &str) -> Vec<bool> {
 }
 #[test]
 fn repository_rows_dim_unless_editable_and_apply_waits_for_a_draft() {
-    fn saved(mode: PoolMode) -> GithubView {
+    fn saved(mode: GithubPoolMode) -> GithubView {
         GithubView {
             pool_mode: mode,
-            can: every_github_change(),
             pool_status: FormStatus::default(),
-            ..unmanaged_github()
+            ..managed_github()
         }
     }
-    let selected = render_github(|| saved(PoolMode::Selected));
+    let selected = render_github(saved(GithubPoolMode::Selected));
     assert_eq!(repo_rows_locked(&selected), [false]);
     assert!(disabled(&selected, "Apply repositories"));
     assert!(disabled(&selected, "Discard repository changes"));
     for html in [
-        render_github(|| saved(PoolMode::All)),
-        render_github(|| saved(PoolMode::None)),
+        render_github(saved(GithubPoolMode::All)),
+        render_github(saved(GithubPoolMode::None)),
     ] {
         assert_eq!(repo_rows_locked(&html), [true]);
         assert!(disabled(&html, "Apply repositories"));
@@ -254,7 +312,7 @@ fn repository_rows_dim_unless_editable_and_apply_waits_for_a_draft() {
 #[test]
 fn github_controls_are_disabled_for_whoever_did_not_connect_them() {
     for canvas in ["", "/c/abc"] {
-        let html = crate::canvas::with_prefix(canvas, || render_github(unmanaged_github));
+        let html = crate::canvas::with_prefix(canvas, || render_github(unmanaged_github()));
         // Off the default canvas the install slot holds the global link and
         // the PAT section has no controls.
         let elsewhere = [
@@ -284,10 +342,7 @@ fn github_controls_are_disabled_for_whoever_did_not_connect_them() {
         assert!(!html.contains("config=connections"));
     }
 
-    let html = render_github(|| GithubView {
-        can: every_github_change(),
-        ..unmanaged_github()
-    });
+    let html = render_github(managed_github());
     for label in GITHUB_CHANGES {
         if label != "Install / reconnect GitHub App" {
             assert!(!disabled(&html, label), "{label}");
@@ -298,13 +353,13 @@ fn github_controls_are_disabled_for_whoever_did_not_connect_them() {
 }
 #[test]
 fn connecting_github_is_disabled_for_whoever_may_not_install() {
-    let setup = render_github(|| GithubView {
+    let setup = render_github(GithubView {
         can_setup: true,
         ..Default::default()
     });
     assert!(disabled(&setup, "Set up GitHub App (opens GitHub)"));
     assert!(!setup.contains("/auth/github/app/new"));
-    let elsewhere = crate::canvas::with_prefix("/c/abc", || render_github(unmanaged_github));
+    let elsewhere = crate::canvas::with_prefix("/c/abc", || render_github(unmanaged_github()));
     assert!(elsewhere.contains(">Connect or change GitHub globally ↗</button>"));
     assert!(!elsewhere.contains("config=connections"));
 }
@@ -313,19 +368,12 @@ fn connecting_github_is_disabled_for_whoever_may_not_install() {
 #[test]
 fn the_global_link_follows_installing_on_the_default_canvas() {
     let link = |install_default: bool| {
-        let view = if install_default {
-            || GithubView {
-                can: every_change_off_default(),
-                ..unmanaged_github()
-            }
-        } else {
-            || GithubView {
-                can: GithubCan {
-                    install_default: false,
-                    ..every_change_off_default()
-                },
-                ..unmanaged_github()
-            }
+        let view = GithubView {
+            can: GithubCapabilities {
+                install_default,
+                ..every_change_off_default()
+            },
+            ..unmanaged_github()
         };
         crate::canvas::with_prefix("/c/abc", || render_github(view))
     };
@@ -347,15 +395,14 @@ fn the_staged_mode_decides_the_repositories_and_how_apply_confirms() {
             .map(|tag| tag.contains("checked=true"))
             .collect()
     };
-    let all = render_github(|| GithubView {
-        pool_mode: PoolMode::All,
+    let all = render_github(GithubView {
+        pool_mode: GithubPoolMode::All,
         repositories: vec![RepositoryView {
             id: 1,
             label: "synthetic/one".into(),
             selected: false,
         }],
-        can: every_github_change(),
-        ..unmanaged_github()
+        ..managed_github()
     });
     assert_eq!(checked(&all), [true]);
     assert!(inputs(&all, "checkbox", None)[0].contains("disabled=true"));
@@ -363,19 +410,15 @@ fn the_staged_mode_decides_the_repositories_and_how_apply_confirms() {
     assert!(apply.contains("ui-button-primary") && apply.contains("data-confirm-armed"));
     assert!(!apply.contains("disabled=true"));
 
-    let none = render_github(|| GithubView {
-        pool_mode: PoolMode::None,
-        can: every_github_change(),
-        ..unmanaged_github()
+    let none = render_github(GithubView {
+        pool_mode: GithubPoolMode::None,
+        ..managed_github()
     });
     assert_eq!(checked(&none), [false]);
     let apply = control(&none, "Apply repositories");
     assert!(apply.contains("ui-button-danger") && apply.contains("data-confirm-armed"));
 
-    let selected = render_github(|| GithubView {
-        can: every_github_change(),
-        ..unmanaged_github()
-    });
+    let selected = render_github(managed_github());
     assert_eq!(checked(&selected), [true]);
     assert!(!inputs(&selected, "checkbox", None)[0].contains("disabled=true"));
     let apply = control(&selected, "Apply repositories");
@@ -384,8 +427,8 @@ fn the_staged_mode_decides_the_repositories_and_how_apply_confirms() {
     assert!(modes[1].contains("checked=true") && !modes[0].contains("checked=true"));
 }
 
-fn every_github_change() -> GithubCan {
-    GithubCan {
+fn every_github_change() -> GithubCapabilities {
+    GithubCapabilities {
         install: true,
         pool_edit: true,
         select_installation: true,
@@ -395,15 +438,16 @@ fn every_github_change() -> GithubCan {
         pat_remove: true,
         pat_mode: true,
         install_default: true,
+        grant_repo: None,
     }
 }
 /// What the server reports off the default canvas to whoever may change
 /// everything: the shared setup is changed from the default canvas only.
-fn every_change_off_default() -> GithubCan {
-    GithubCan {
+fn every_change_off_default() -> GithubCapabilities {
+    GithubCapabilities {
         pool_edit: true,
         install_default: true,
-        ..GithubCan::default()
+        ..GithubCapabilities::default()
     }
 }
 /// Off the default canvas the connector edits the pool and reaches the
@@ -412,7 +456,7 @@ fn every_change_off_default() -> GithubCan {
 #[test]
 fn off_the_default_canvas_the_shared_setup_is_read_only() {
     let html = crate::canvas::with_prefix("/c/abc", || {
-        render_github(|| GithubView {
+        render_github(GithubView {
             pat_status: "Stored as octocat".into(),
             can: every_change_off_default(),
             ..unmanaged_github()
@@ -437,19 +481,13 @@ fn off_the_default_canvas_the_shared_setup_is_read_only() {
         assert!(!token.contains(absent), "{absent}");
     }
 
-    let home = render_github(|| GithubView {
-        can: every_github_change(),
-        ..unmanaged_github()
-    });
+    let home = render_github(managed_github());
     let token = home.split("id=\"github-token\"").nth(1).unwrap();
     assert!(token.contains("<input") && token.contains("Validate and apply PAT"));
 }
 #[test]
 fn github_card_is_repositories_connection_then_token_without_help_copy() {
-    let html = render_github(|| GithubView {
-        can: every_github_change(),
-        ..unmanaged_github()
-    });
+    let html = render_github(managed_github());
     let card = html.split("id=\"settings-github\"").nth(1).unwrap();
     let sections: Vec<_> = ["github-repositories", "github-connection", "github-token"]
         .iter()
@@ -469,18 +507,17 @@ fn github_card_is_repositories_connection_then_token_without_help_copy() {
 }
 #[test]
 fn repositories_appear_once_connected_and_the_menu_only_with_something_in_it() {
-    let html = render_github(|| GithubView {
+    let html = render_github(GithubView {
         can_setup: true,
         can: every_github_change(),
         ..Default::default()
     });
     assert!(!html.contains("github-repositories"));
     assert!(!html.contains("More GitHub actions"));
-    let failed = render_github(|| GithubView {
+    let failed = render_github(GithubView {
         pool_loaded: false,
         pool_error: Some("Could not load installed repositories.".into()),
-        can: every_github_change(),
-        ..unmanaged_github()
+        ..managed_github()
     });
     assert!(!disabled(&failed, "Retry loading repositories"));
 }
@@ -493,14 +530,12 @@ fn connection_status_and_actions_have_fixed_rows() {
         for can in [
             every_github_change(),
             every_change_off_default(),
-            GithubCan::default(),
+            GithubCapabilities::default(),
         ] {
             let html = crate::canvas::with_prefix(canvas, || {
-                thread_local!(static CAN: std::cell::Cell<GithubCan> = std::cell::Cell::new(GithubCan::default()));
-                CAN.with(|c| c.set(can));
-                render_github(|| GithubView {
+                render_github(GithubView {
                     app_status: "Connected to acme as saturn-acme[bot] · by Alice".into(),
-                    can: CAN.with(|c| c.get()),
+                    can,
                     ..unmanaged_github()
                 })
             });
@@ -528,13 +563,14 @@ fn pool_apply_keeps_one_width_in_every_mode() {
     assert!(connections.contains(
         "#settings-github .github-pool-actions [aria-label=\"Apply repositories\"]{min-width:7.5rem}"
     ));
-    for mode in [PoolMode::Selected, PoolMode::All, PoolMode::None] {
-        thread_local!(static MODE: std::cell::Cell<PoolMode> = const { std::cell::Cell::new(PoolMode::Selected) });
-        MODE.with(|m| m.set(mode));
-        let html = render_github(|| GithubView {
-            pool_mode: MODE.with(|m| m.get()),
-            can: every_github_change(),
-            ..unmanaged_github()
+    for mode in [
+        GithubPoolMode::Selected,
+        GithubPoolMode::All,
+        GithubPoolMode::None,
+    ] {
+        let html = render_github(GithubView {
+            pool_mode: mode,
+            ..managed_github()
         });
         let actions = html
             .split("class=\"ui-actions github-pool-actions\"")
@@ -549,15 +585,20 @@ fn pool_apply_keeps_one_width_in_every_mode() {
 }
 #[test]
 fn mcp_command_renders_path_and_remove_and_empty_placeholder() {
-    let html = render(|| {
-        rsx! { ConnectionsView { data: ConnectionsData { loaded: true, mcp_commands: vec![McpCommandView { path: "/nix/store/abc-nodejs/bin/node".into(), added: "Synthetic date".into(), ..Default::default() }], ..Default::default() }, on_intent: |_| {}, initial: "mcp:/nix/store/abc-nodejs/bin/node".to_string() } }
-    });
+    let command = McpCommandView {
+        path: "/nix/store/abc-nodejs/bin/node".into(),
+        added: "Synthetic date".into(),
+        ..Default::default()
+    };
+    let data = ConnectionsData {
+        mcp_commands: vec![command],
+        ..Default::default()
+    };
+    let html = render(data, Some("mcp:/nix/store/abc-nodejs/bin/node"));
     assert!(html.contains("/nix/store/abc-nodejs/bin/node"));
     assert!(html.contains("Remove from MCP allowlist…"));
     assert!(html.contains("MCP command · Approved"));
     assert!(!html.contains("None approved"));
-    let empty = render(|| {
-        rsx! { ConnectionsView { data: ConnectionsData { loaded: true, ..Default::default() }, on_intent: |_| {} } }
-    });
+    let empty = render(ConnectionsData::default(), None);
     assert!(empty.contains("None approved"));
 }

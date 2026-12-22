@@ -1,9 +1,11 @@
+use crate::dom::{active, add_listener, by_id, element, Listener};
 use dioxus::prelude::*;
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
     sync::atomic::{AtomicU64, Ordering},
 };
+use wasm_bindgen::JsCast;
 
 /// Optional app bridge; the UI library does not own notification models or deadlines.
 #[derive(Clone, Copy)]
@@ -18,123 +20,51 @@ fn host_token() -> String {
     format!("dialog-host-{}", NEXT.fetch_add(1, Ordering::Relaxed))
 }
 
-struct DialogCloseListener {
-    #[cfg(target_arch = "wasm32")]
-    element: web_sys::HtmlDialogElement,
-    #[cfg(target_arch = "wasm32")]
-    callback: wasm_bindgen::closure::Closure<dyn FnMut()>,
+fn dialog_element(id: &str) -> Option<web_sys::HtmlDialogElement> {
+    element(id)
 }
 
-#[cfg(target_arch = "wasm32")]
-impl Drop for DialogCloseListener {
-    fn drop(&mut self) {
-        use wasm_bindgen::JsCast;
-        let _ = self
-            .element
-            .remove_event_listener_with_callback("close", self.callback.as_ref().unchecked_ref());
-    }
+fn listen_close(id: &str, mut close: impl FnMut() + 'static) -> Option<Listener> {
+    let dialog = dialog_element(id)?;
+    Some(add_listener(&dialog, "close", move |_| close()))
 }
 
-fn listen_close(id: &str, close: impl FnMut() + 'static) -> Option<DialogCloseListener> {
-    #[cfg(target_arch = "wasm32")]
-    {
-        use wasm_bindgen::JsCast;
-        let element = web_sys::window()?
-            .document()?
-            .get_element_by_id(id)?
-            .dyn_into::<web_sys::HtmlDialogElement>()
-            .ok()?;
-        let callback = wasm_bindgen::closure::Closure::wrap(Box::new(close) as Box<dyn FnMut()>);
-        element
-            .add_event_listener_with_callback("close", callback.as_ref().unchecked_ref())
-            .ok()?;
-        Some(DialogCloseListener { element, callback })
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let _ = (id, close);
-        None
-    }
-}
-
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct DialogFocus {
-    #[cfg(target_arch = "wasm32")]
     opener: Option<web_sys::HtmlElement>,
 }
 
 impl DialogFocus {
     fn capture() -> Self {
-        #[cfg(target_arch = "wasm32")]
-        {
-            use wasm_bindgen::JsCast;
-            Self {
-                opener: web_sys::window()
-                    .and_then(|window| window.document())
-                    .and_then(|document| document.active_element())
-                    .and_then(|element| element.dyn_into().ok()),
-            }
+        Self {
+            opener: active().and_then(|element| element.dyn_into().ok()),
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        Self::default()
     }
 
     fn restore(self, id: &str) {
-        #[cfg(target_arch = "wasm32")]
-        {
-            use wasm_bindgen::JsCast;
-            if let Some(dialog) = web_sys::window()
-                .and_then(|window| window.document())
-                .and_then(|document| document.get_element_by_id(id))
-                .and_then(|element| element.dyn_into::<web_sys::HtmlDialogElement>().ok())
-            {
-                dialog.close();
-            }
-            if let Some(opener) = self.opener.filter(|element| element.is_connected()) {
-                let _ = opener.focus();
-            }
+        if let Some(dialog) = dialog_element(id) {
+            dialog.close();
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        let _ = id;
+        if let Some(opener) = self.opener.filter(|element| element.is_connected()) {
+            let _ = opener.focus();
+        }
     }
 }
 
 /// Native-dialog backdrop events target the dialog itself; bounds distinguish
 /// them from clicks on its own padding or descendants.
 fn outside_dialog(id: &str, x: f64, y: f64) -> bool {
-    #[cfg(target_arch = "wasm32")]
-    {
-        if let Some(dialog) = web_sys::window()
-            .and_then(|window| window.document())
-            .and_then(|document| document.get_element_by_id(id))
-        {
-            let rect = dialog.get_bounding_client_rect();
-            return x < rect.left() || x > rect.right() || y < rect.top() || y > rect.bottom();
-        }
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    let _ = (id, x, y);
-    false
+    let Some(dialog) = dialog_element(id) else {
+        return false;
+    };
+    let rect = dialog.get_bounding_client_rect();
+    x < rect.left() || x > rect.right() || y < rect.top() || y > rect.bottom()
 }
 
 fn show_modal(id: &str) -> bool {
-    #[cfg(target_arch = "wasm32")]
-    {
-        use wasm_bindgen::JsCast;
-        web_sys::window()
-            .and_then(|window| window.document())
-            .and_then(|document| document.get_element_by_id(id))
-            .and_then(|element| element.dyn_into::<web_sys::HtmlDialogElement>().ok())
-            .is_some_and(|dialog| dialog.show_modal().is_ok())
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let _ = id;
-        false
-    }
+    dialog_element(id).is_some_and(|dialog| dialog.show_modal().is_ok())
 }
 
-#[cfg(any(target_arch = "wasm32", test))]
 fn wrap_target(len: usize, current: Option<usize>, backwards: bool) -> Option<usize> {
     if len == 0 {
         return None;
@@ -148,47 +78,35 @@ fn wrap_target(len: usize, current: Option<usize>, backwards: bool) -> Option<us
 }
 
 fn wrap_focus(id: &str, backwards: bool) -> bool {
-    #[cfg(target_arch = "wasm32")]
-    {
-        use wasm_bindgen::JsCast;
-        let Some(document) = web_sys::window().and_then(|window| window.document()) else {
-            return false;
-        };
-        let Some(dialog) = document.get_element_by_id(id) else {
-            return false;
-        };
-        let selector = "button:not(:disabled),input:not(:disabled),select:not(:disabled),textarea:not(:disabled),a[href],summary,[tabindex]:not([tabindex='-1'])";
-        let Ok(nodes) = dialog.query_selector_all(selector) else {
-            return false;
-        };
-        let mut controls = Vec::new();
-        for index in 0..nodes.length() {
-            if let Some(control) = nodes
-                .item(index)
-                .and_then(|node| node.dyn_into::<web_sys::HtmlElement>().ok())
+    let Some(dialog) = by_id(id) else {
+        return false;
+    };
+    let selector = "button:not(:disabled),input:not(:disabled),select:not(:disabled),textarea:not(:disabled),a[href],summary,[tabindex]:not([tabindex='-1'])";
+    let Ok(nodes) = dialog.query_selector_all(selector) else {
+        return false;
+    };
+    let mut controls = Vec::new();
+    for index in 0..nodes.length() {
+        if let Some(control) = nodes
+            .item(index)
+            .and_then(|node| node.dyn_into::<web_sys::HtmlElement>().ok())
+        {
+            if control.tab_index() >= 0
+                && (control.offset_width() > 0 || control.offset_height() > 0)
             {
-                if control.tab_index() >= 0
-                    && (control.offset_width() > 0 || control.offset_height() > 0)
-                {
-                    controls.push(control);
-                }
+                controls.push(control);
             }
         }
-        let active = document.active_element();
-        let current = controls
-            .iter()
-            .position(|control| control.is_same_node(active.as_deref()));
-        if let Some(index) = wrap_target(controls.len(), current, backwards) {
-            let _ = controls[index].focus();
-            return true;
-        }
-        controls.is_empty()
     }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let _ = (id, backwards);
-        false
+    let focused = active();
+    let current = controls
+        .iter()
+        .position(|control| control.is_same_node(focused.as_deref()));
+    if let Some(index) = wrap_target(controls.len(), current, backwards) {
+        let _ = controls[index].focus();
+        return true;
     }
+    controls.is_empty()
 }
 
 #[cfg(test)]
@@ -238,7 +156,7 @@ pub fn DialogFrame(
     let notifications = use_hook(try_consume_context::<DialogNotificationHost>);
     let token = use_hook(host_token);
     let registered = use_hook(|| Rc::new(Cell::new(false)));
-    let listener = use_hook(|| Rc::new(RefCell::new(None::<DialogCloseListener>)));
+    let listener = use_hook(|| Rc::new(RefCell::new(None::<Listener>)));
     let drop_listener = listener.clone();
     let drop_id = id.clone();
     let drop_token = token.clone();

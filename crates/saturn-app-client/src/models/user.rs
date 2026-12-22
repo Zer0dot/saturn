@@ -17,7 +17,6 @@ pub struct User {
 #[derive(Default, Clone)]
 pub struct CurrentUserState {
     pub user: Option<User>,
-    pub history_sync_viewer: Option<String>,
     pub history_denied_at: Option<u64>,
     pub loading: bool,
     pub error: Option<String>,
@@ -26,6 +25,11 @@ pub struct CurrentUserState {
 }
 
 impl CurrentUserState {
+    /// The signed-in user's id.
+    pub fn id(&self) -> Option<String> {
+        self.user.as_ref().map(|user| user.id.clone())
+    }
+
     pub fn apply_rename(&mut self, user: User) {
         if self
             .user
@@ -36,8 +40,7 @@ impl CurrentUserState {
         }
     }
 
-    pub fn sign_in(&mut self, user: User, history_sync: bool) {
-        self.history_sync_viewer = history_sync.then(|| user.id.clone());
+    pub fn sign_in(&mut self, user: User) {
         self.history_denied_at = None;
         self.user = Some(user);
         self.error = None;

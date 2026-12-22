@@ -9,7 +9,7 @@ pub(super) struct SceneKey {
 }
 impl SceneKey {
     pub fn valid(&self) -> bool {
-        uuid(&self.agent_id) && uuid(&self.scene_id) && !self.user_id.is_empty()
+        is_uuid(&self.agent_id) && is_uuid(&self.scene_id) && !self.user_id.is_empty()
     }
     pub fn endpoint(&self) -> String {
         format!(
@@ -28,7 +28,7 @@ impl SceneKey {
     }
 }
 
-pub(super) fn uuid(s: &str) -> bool {
+pub fn is_uuid(s: &str) -> bool {
     s.len() == 36
         && s.bytes().enumerate().all(|(i, b)| match i {
             8 | 13 | 18 | 23 => b == b'-',

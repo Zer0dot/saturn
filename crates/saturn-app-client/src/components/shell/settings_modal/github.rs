@@ -4,8 +4,10 @@ use std::rc::Rc;
 
 use dioxus::prelude::*;
 
-use super::save_flow::{confirm, spawn_busy};
+use super::save_flow::spawn_busy;
 use super::SettingsSection;
+use crate::helpers::hooks::set_if_mounted;
+use saturn_app_client::dom::confirm;
 
 use crate::models::{
     GithubAuthMode, GithubAuthState, GithubCandidate, GithubPatState, ToastKind, ToastState,
@@ -195,9 +197,7 @@ fn GithubModeToggle(
                     ToastKind::Error,
                     format!("Couldn't switch GitHub auth: {e}"),
                 );
-                if let Ok(mut m) = mode_view.try_write() {
-                    *m = None;
-                }
+                set_if_mounted(mode_view, None);
             }
             action.refresh(false).await;
         });
@@ -250,18 +250,12 @@ fn GithubPatView(pat: GithubPatState) -> Element {
         spawn_busy(working, async move {
             match api::put_github_pat(value).await {
                 Ok(()) => {
-                    if let Ok(mut t) = token.try_write() {
-                        *t = String::new();
-                    }
-                    if let Ok(mut e) = editing.try_write() {
-                        *e = false;
-                    }
+                    set_if_mounted(token, String::new());
+                    set_if_mounted(editing, false);
                     action.refresh(false).await;
                 }
                 Err(e) => {
-                    if let Ok(mut s) = save_error.try_write() {
-                        *s = Some(e);
-                    }
+                    set_if_mounted(save_error, Some(e));
                 }
             }
         });
@@ -872,9 +866,7 @@ fn GithubRepoPool() -> Element {
                         None => break,
                     }
                 }
-                if let Ok(mut s) = saving.try_write() {
-                    *s = false;
-                }
+                set_if_mounted(saving, false);
             });
         }
     };

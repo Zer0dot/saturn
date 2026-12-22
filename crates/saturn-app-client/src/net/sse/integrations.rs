@@ -1,5 +1,6 @@
 use dioxus::prelude::*;
 
+use crate::helpers::hooks::set_if_mounted;
 use crate::models::*;
 
 use super::SseSignals;
@@ -215,7 +216,7 @@ fn tier_heal_notice(tier: &str, model: Option<&str>, set_by_user_id: &str) -> Op
 /// Start an authoritative status read. A monotonic ticket makes this the only
 /// writer if a pre-disconnect/poll request completes later.
 pub(super) fn refetch_codex_status(
-    mut status: Signal<Option<CodexStatus>>,
+    status: Signal<Option<CodexStatus>>,
     mut revision: Signal<CodexStatusRequestRevision>,
 ) {
     let ticket = revision.write().begin();
@@ -226,7 +227,7 @@ pub(super) fn refetch_codex_status(
                 .map(|r| r.is_current(ticket))
                 .unwrap_or(false);
             if current {
-                let _ = status.try_write().map(|mut w| *w = next);
+                set_if_mounted(status, next);
             }
         }
     });
@@ -235,11 +236,11 @@ pub(super) fn refetch_codex_status(
 /// `*.auth_invalidated`: the background refresh loop latched needs-relogin.
 /// Fail the shared status closed at once, then refetch to reconcile the rest.
 pub(super) fn handle_codex_auth_invalidated(mut ctx: SseSignals) {
-    let mut status = ctx.codex_status;
+    let status = ctx.codex_status;
     let current = status.try_read().map(|s| s.clone()).unwrap_or(None);
     let closed = status_after_auth_invalidation(current);
     if closed.is_some() {
-        let _ = status.try_write().map(|mut w| *w = closed);
+        set_if_mounted(status, closed);
         ctx.toasts.write().push(
             ToastKind::Info,
             "ChatGPT sign-in expired — reconnect Codex from Settings.".to_string(),

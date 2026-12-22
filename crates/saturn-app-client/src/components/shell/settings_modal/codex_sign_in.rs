@@ -6,6 +6,7 @@ use dioxus::prelude::*;
 
 use super::save_flow::spawn_busy;
 use crate::helpers::errors::report_api_error;
+use crate::helpers::hooks::set_if_mounted;
 use crate::models::{CodexStatus, ToastKind, ToastState};
 use crate::net::api;
 
@@ -24,7 +25,7 @@ const POLL_LIMIT: u32 = 240;
 /// is mounted, failing the view closed instead of leaving a stale "connected"
 /// whose Refresh button 409s on click.
 pub fn use_codex_status(reload: Signal<u32>) -> Signal<Option<CodexStatus>> {
-    let mut status = use_context::<Signal<Option<CodexStatus>>>();
+    let status = use_context::<Signal<Option<CodexStatus>>>();
     let mut revision = use_context::<Signal<crate::models::CodexStatusRequestRevision>>();
     use_effect(move || {
         let _ = reload();
@@ -39,9 +40,7 @@ pub fn use_codex_status(reload: Signal<u32>) -> Signal<Option<CodexStatus>> {
                     .map(|r| r.is_current(ticket))
                     .unwrap_or(false);
                 if current {
-                    if let Ok(mut w) = status.try_write() {
-                        *w = s;
-                    }
+                    set_if_mounted(status, s);
                 }
             }
         });
@@ -57,7 +56,7 @@ pub fn use_codex_status(reload: Signal<u32>) -> Signal<Option<CodexStatus>> {
 pub fn start_sign_in(
     status: Signal<Option<CodexStatus>>,
     status_revision: Signal<crate::models::CodexStatusRequestRevision>,
-    mut waiting: Signal<bool>,
+    waiting: Signal<bool>,
     reload: Signal<u32>,
     mut toasts: Signal<ToastState>,
 ) {
@@ -66,7 +65,7 @@ pub fn start_sign_in(
             Ok(url) => {
                 // The login is parked on the runtime whether or not the tab
                 // opened, so the paste box must be offered either way.
-                let _ = waiting.try_write().map(|mut w| *w = true);
+                set_if_mounted(waiting, true);
                 open_consent_tab(&url, &mut toasts);
                 match poll_until_connected(status, status_revision, waiting, reload).await {
                     PollOutcome::TimedOut => toasts.write().push(
@@ -91,7 +90,7 @@ pub fn start_sign_in(
 pub fn complete_sign_in(
     redirect_url: String,
     mut redirect: Signal<String>,
-    mut waiting: Signal<bool>,
+    waiting: Signal<bool>,
     mut reload: Signal<u32>,
     mut toasts: Signal<ToastState>,
 ) {
@@ -99,7 +98,7 @@ pub fn complete_sign_in(
         match api::complete_codex_login(&redirect_url).await {
             Ok(()) => {
                 let _ = redirect.try_write().map(|mut r| r.clear());
-                let _ = waiting.try_write().map(|mut w| *w = false);
+                set_if_mounted(waiting, false);
                 let _ = reload.try_write().map(|mut r| *r += 1);
             }
             Err(e) => report_api_error(&mut toasts, "Complete ChatGPT sign-in", &e),
@@ -163,7 +162,7 @@ fn open_consent_tab(url: &str, toasts: &mut Signal<ToastState>) {
 async fn poll_until_connected(
     mut status: Signal<Option<CodexStatus>>,
     mut status_revision: Signal<crate::models::CodexStatusRequestRevision>,
-    mut waiting: Signal<bool>,
+    waiting: Signal<bool>,
     mut reload: Signal<u32>,
 ) -> PollOutcome {
     for _ in 0..POLL_LIMIT {
@@ -187,19 +186,19 @@ async fn poll_until_connected(
                     if status.try_write().map(|mut w| *w = Some(s)).is_err() {
                         return PollOutcome::Abandoned;
                     }
-                    let _ = waiting.try_write().map(|mut w| *w = false);
+                    set_if_mounted(waiting, false);
                     let _ = reload.try_write().map(|mut r| *r += 1);
                     return PollOutcome::Connected;
                 }
                 Some(outcome) => {
-                    let _ = waiting.try_write().map(|mut w| *w = false);
+                    set_if_mounted(waiting, false);
                     return outcome;
                 }
                 None => {}
             }
         }
     }
-    let _ = waiting.try_write().map(|mut w| *w = false);
+    set_if_mounted(waiting, false);
     PollOutcome::TimedOut
 }
 

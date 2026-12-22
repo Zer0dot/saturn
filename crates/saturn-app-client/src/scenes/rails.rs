@@ -1,11 +1,9 @@
 use super::{geometry::use_geometry, *};
+use crate::dom::by_id;
 const MIN_RAIL: i32 = 246;
 
-fn element(id: &str) -> Option<web_sys::Element> {
-    web_sys::window()?.document()?.get_element_by_id(id)
-}
 fn capture(id: &str, e: &PointerEvent) {
-    if let Some(el) = element(id) {
+    if let Some(el) = by_id(id) {
         let _ = el.set_pointer_capture(e.pointer_id());
     }
 }
@@ -57,7 +55,7 @@ fn Rails(mut deck: Deck, dock: Option<(Place, Element)>) -> Element {
         .any(|(side, width, _)| drawer == Some(*side) && *width < MIN_RAIL && occupied(*side));
     use_effect(move || {
         if let Some(id) = (deck.reveal)() {
-            if let Some(el) = element(&widget(&id)) {
+            if let Some(el) = by_id(&widget(&id)) {
                 el.scroll_into_view_with_bool(true);
                 deck.reveal.set(None);
             }
@@ -182,24 +180,21 @@ fn Resize(owner: SceneKey, height: i32, index: usize) -> Element {
             onpointerdown:move|e:PointerEvent|{capture(&start,&e);drag.set(Some((e.pointer_id(),e.client_coordinates().y as i32)));},
             onpointermove:move|e:PointerEvent|if let Some((_,y))=drag().filter(|(i,_)|*i==e.pointer_id()){
                 let h=(height+e.client_coordinates().y as i32-y).clamp(180,1200);
-                if let Some(el)=element(&preview){let _=el.set_attribute("style",&format!("--widget-height:{h}px;order:{index}"));}
+                if let Some(el)=by_id(&preview){let _=el.set_attribute("style",&format!("--widget-height:{h}px;order:{index}"));}
             },
             onpointerup:move|e:PointerEvent|if let Some((_,y))=drag().filter(|(i,_)|*i==e.pointer_id()){
                 drag.set(None);deck.act(&owner,Action::Resize(height+e.client_coordinates().y as i32-y));
             },
-            onpointercancel:move |_|{drag.set(None);if let Some(el)=element(&id){let _=el.set_attribute("style",&format!("--widget-height:{height}px;order:{index}"));}},
+            onpointercancel:move |_|{drag.set(None);if let Some(el)=by_id(&id){let _=el.set_attribute("style",&format!("--widget-height:{height}px;order:{index}"));}},
             onkeydown:move |e|{let delta=match e.key(){Key::ArrowUp=>32,Key::ArrowDown=>-32,_=>return};e.prevent_default();deck.act(&adjust,Action::Resize(height+delta));}
         }
     }
 }
 
 fn drop_at(deck: Deck, owner: &SceneKey, x: f64, y: f64) -> (Place, usize) {
-    let width = web_sys::window()
-        .and_then(|w| w.inner_width().ok())
-        .and_then(|v| v.as_f64())
-        .unwrap_or_default();
+    let width = crate::dom::viewport(0.0).0;
     for side in [Place::Left, Place::Right] {
-        if let Some(el) = element(&format!("workspace-lane-{}", side.name())) {
+        if let Some(el) = by_id(&format!("workspace-lane-{}", side.name())) {
             let rect = el.get_bounding_client_rect();
             if x >= rect.left() && x <= rect.right() {
                 let slot = deck
@@ -207,7 +202,7 @@ fn drop_at(deck: Deck, owner: &SceneKey, x: f64, y: f64) -> (Place, usize) {
                     .peek()
                     .iter()
                     .filter(|t| t.place == side && &t.owner != owner && t.mode != Mode::Dismissed)
-                    .filter_map(|t| element(&widget(&t.owner.scene_id)))
+                    .filter_map(|t| by_id(&widget(&t.owner.scene_id)))
                     .filter(|el| {
                         let r = el.get_bounding_client_rect();
                         y > r.top() + r.height() / 2.

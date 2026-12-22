@@ -5,8 +5,11 @@ use super::import_canvas::ImportCanvas;
 use crate::models::CurrentUserState;
 use crate::net::api::{self, Canvas, CreateCanvasError, DeleteCanvasError, RenameCanvasError};
 use dioxus::prelude::*;
-use saturn_app_client::{canvas, ui::DialogFrame};
-use wasm_bindgen::JsCast;
+use saturn_app_client::{
+    canvas,
+    dom::{element, location_search},
+    ui::DialogFrame,
+};
 
 const MAX_NAME_CHARS: usize = 64;
 const SWITCH_ID: &str = "production-canvas-switch";
@@ -198,12 +201,6 @@ pub(super) struct CanvasSwitcher {
     pub title: Option<String>,
 }
 
-fn current_search() -> String {
-    web_sys::window()
-        .and_then(|window| window.location().search().ok())
-        .unwrap_or_default()
-}
-
 fn navigate(href: &str) {
     if let Some(window) = web_sys::window() {
         let _ = window.location().assign(href);
@@ -212,7 +209,7 @@ fn navigate(href: &str) {
 
 pub(super) fn use_canvases(collapsed: bool) -> CanvasSwitcher {
     let user = use_context::<Signal<CurrentUserState>>();
-    let peek_user_id = move || user.peek().user.as_ref().map(|user| user.id.clone());
+    let peek_user_id = move || user.peek().id();
     let is_signed_in_as = move |owner: &str| {
         user.peek()
             .user
@@ -224,7 +221,7 @@ pub(super) fn use_canvases(collapsed: bool) -> CanvasSwitcher {
     let mut deletion = use_signal(|| None::<Deletion>);
     let mut importing = use_signal(|| None::<String>);
     use_effect(move || {
-        let owner = user.read().user.as_ref().map(|user| user.id.clone());
+        let owner = user.read().id();
         if importing
             .read()
             .as_ref()
@@ -234,7 +231,7 @@ pub(super) fn use_canvases(collapsed: bool) -> CanvasSwitcher {
         }
     });
     let mut listed = use_resource(move || {
-        let user_id = user.read().user.as_ref().map(|user| user.id.clone());
+        let user_id = user.read().id();
         let revision = renamed.peek().as_ref().map_or(0, |rename| rename.revision);
         async move {
             let user_id = user_id?;
@@ -250,7 +247,7 @@ pub(super) fn use_canvases(collapsed: bool) -> CanvasSwitcher {
         menu.set(Menu::Pending { name, ticket });
         ticket
     };
-    let search = use_hook(current_search);
+    let search = use_hook(location_search);
     let ready_search = search.clone();
     // Navigates to a started canvas unless the menu moved on; else relists.
     let settle_pending = use_callback(
@@ -361,7 +358,7 @@ pub(super) fn use_canvases(collapsed: bool) -> CanvasSwitcher {
         });
     });
 
-    let user_id = user.read().user.as_ref().map(|user| user.id.clone());
+    let user_id = user.read().id();
     let canvases = match listed.read().as_ref().and_then(Option::as_ref) {
         Some((owner, revision, canvases)) if user_id.as_ref() == Some(owner) => {
             let mut canvases = canvases.clone();
@@ -657,11 +654,7 @@ pub(super) fn use_canvases(collapsed: bool) -> CanvasSwitcher {
 }
 
 fn focus_switch() {
-    if let Some(pill) = web_sys::window()
-        .and_then(|window| window.document())
-        .and_then(|document| document.get_element_by_id(SWITCH_ID))
-        .and_then(|element| element.dyn_into::<web_sys::HtmlElement>().ok())
-    {
+    if let Some(pill) = element::<web_sys::HtmlElement>(SWITCH_ID) {
         let _ = pill.focus();
     }
 }

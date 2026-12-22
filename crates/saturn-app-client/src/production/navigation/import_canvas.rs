@@ -2,8 +2,7 @@
 use super::canvases::canvas_name;
 use crate::{models::CurrentUserState, net::api};
 use dioxus::prelude::*;
-use saturn_app_client::ui::DialogFrame;
-use wasm_bindgen::JsCast;
+use saturn_app_client::{dom::element, ui::DialogFrame};
 
 const FILE_INPUT: &str = "production-new-canvas-archive";
 
@@ -51,11 +50,7 @@ impl Attempt {
 }
 
 fn selected_file() -> Option<web_sys::File> {
-    web_sys::window()?
-        .document()?
-        .get_element_by_id(FILE_INPUT)?
-        .dyn_into::<web_sys::HtmlInputElement>()
-        .ok()?
+    element::<web_sys::HtmlInputElement>(FILE_INPUT)?
         .files()?
         .item(0)
 }
@@ -77,7 +72,7 @@ pub(super) fn ImportCanvas(
         let Some(file) = file.peek().clone() else {
             return;
         };
-        let Some(owner) = user.peek().user.as_ref().map(|user| user.id.clone()) else {
+        let Some(owner) = user.peek().id() else {
             return;
         };
         let key = attempt.write().start(api::new_canvas_import_key);

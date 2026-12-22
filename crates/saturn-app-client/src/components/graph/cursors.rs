@@ -8,12 +8,7 @@ use crate::models::{CurrentUserState, PresenceState};
 pub fn RemoteCursors() -> Element {
     let presence = use_context::<Signal<PresenceState>>();
     let current_user = use_context::<Signal<CurrentUserState>>();
-    let my_id = current_user
-        .read()
-        .user
-        .as_ref()
-        .map(|u| u.id.clone())
-        .unwrap_or_default();
+    let my_id = current_user.read().id().unwrap_or_default();
 
     let cursors: Vec<_> = presence
         .read()

@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use saturn_app_client::surfaces::conversation::{AttachmentDisplay, HumanMessage, TranscriptEntry};
+use saturn_app_client::surfaces::conversation::{AttachmentDisplay, HumanMessage};
 
 use super::flow::Session;
 use crate::models::{HistoryEntry, HistoryOrigin, HistorySourceType, InboxMessage, MessageType};
@@ -58,7 +58,6 @@ impl Echoes {
                     sender_name: "You".into(),
                     text,
                     attachments,
-                    edit: None,
                     can_edit: false,
                 },
                 session,
@@ -215,22 +214,6 @@ impl Echo {
             history_matches(row, id, &self.message.sender_id, self.callback.is_some())
         })
     }
-
-    pub fn entry(&self, evidence: Option<&Evidence>) -> Option<TranscriptEntry> {
-        match evidence
-            .filter(|next| self.needs_observation(next))
-            .or(self.evidence.as_ref())
-        {
-            Some(Evidence::History | Evidence::ProcessedOnly | Evidence::Removed) => None,
-            Some(Evidence::Inbox(row)) => {
-                Some(super::accepted::own_message(row, &self.message.sender_id))
-            }
-            None | Some(Evidence::Delivered) => Some(TranscriptEntry::LocalHuman {
-                message: self.message.clone(),
-                unconfirmed: self.unconfirmed,
-            }),
-        }
-    }
 }
 
 pub(super) fn history_matches(row: &HistoryEntry, id: &str, user: &str, callback: bool) -> bool {
@@ -300,18 +283,12 @@ mod tests {
         start(&mut echoes, 1, Some("question"));
         assert!(echoes.bind(1, "answer".into()));
         echoes.finish(1, true, false);
-        assert!(matches!(
-            echoes.get(1).unwrap().entry(None),
-            Some(TranscriptEntry::LocalHuman {
-                unconfirmed: true,
-                ..
-            })
-        ));
+        let echo = echoes.get(1).unwrap();
+        assert!(echo.unconfirmed && echo.has_visible_echo() && !echo.confirmed());
         let confirmed = Evidence::Inbox(inbox("answer", "buyer", Some("question")));
         echoes.observe(1, confirmed.clone());
-        assert!(
-            matches!(echoes.get(1).unwrap().entry(None), Some(TranscriptEntry::Human(row)) if row.id == "answer")
-        );
+        let echo = echoes.get(1).unwrap();
+        assert!(!echo.unconfirmed && echo.has_visible_echo() && echo.confirmed());
         echoes.observe(1, Evidence::History);
         assert!(echoes.get(1).is_none());
         echoes.observe(1, confirmed);
@@ -327,15 +304,13 @@ mod tests {
         assert!(echoes.bind(2, "b".into()));
         echoes.observe(1, Evidence::Removed);
         assert!(!echoes.get(1).unwrap().confirmed());
-        assert!(echoes.get(1).unwrap().entry(None).is_none());
+        assert!(!echoes.get(1).unwrap().has_visible_echo());
         echoes.observe(2, Evidence::History);
         echoes.observe(2, Evidence::Removed);
         assert!(echoes.get(2).unwrap().confirmed());
-        assert!(echoes
-            .get(2)
-            .unwrap()
-            .entry(Some(&Evidence::Inbox(inbox("b", "buyer", None))))
-            .is_none());
+        assert!(!echoes.get(2).unwrap().has_visible_echo());
+        let late = Evidence::Inbox(inbox("b", "buyer", None));
+        assert!(!echoes.get(2).unwrap().needs_observation(&late));
         echoes.finish(1, false, false);
         echoes.finish(2, false, true);
         assert!(echoes.get(1).is_none() && echoes.get(2).is_none());

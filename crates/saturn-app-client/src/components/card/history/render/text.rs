@@ -4,11 +4,11 @@ use serde_json::Value;
 use crate::components::card::history::items::{
     get_text, get_tool_call, get_tool_response, strip_envelope,
 };
-use crate::helpers::files::{parse_file_markers, FileMarkerToken};
 use crate::helpers::format::truncate_text;
-use crate::helpers::markdown::render_markdown;
 use crate::models::PendingAttachment;
 use crate::net::api;
+use saturn_app_client::ui::file_markers::{parse_file_markers, FileMarkerToken};
+use saturn_app_client::ui::markdown::render_markdown;
 
 /// Render text, replacing `[File: filename (mime/type)]` placeholders with inline
 /// images or file chips. Each segment between markers is its own markdown block.

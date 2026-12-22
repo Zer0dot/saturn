@@ -93,13 +93,7 @@ pub(super) struct Answers {
 
 impl Answers {
     pub fn questions(&self) -> Vec<PendingQuestion> {
-        let user = self
-            .actions
-            .user
-            .read()
-            .user
-            .as_ref()
-            .map(|user| user.id.clone());
+        let user = self.actions.user.read().id();
         self.pending.read().questions_for_user(user.as_deref())
     }
 
@@ -241,7 +235,7 @@ impl Answers {
                     )
                     .await
             } else {
-                let response = super::dispatch::if_current(
+                let response = crate::production::dispatch::if_current(
                     || self.dispatch_current(&session, &question),
                     || async {
                         if decline && secure {
@@ -474,7 +468,6 @@ mod tests {
             matches!(request.content, RequestContent::ToolApproval { ref preview }
             if preview == "Tool preview: [redacted]")
         );
-        assert!(!request.can_submit());
         let rows = projection::needs_you(&[question]);
         assert_eq!(rows[0].oldest_request_id, request.id);
         assert_eq!(rows[0].safe_preview, "Tool approval");
@@ -597,7 +590,7 @@ mod tests {
         assert!(pending.claim_submit(&question.callback_id));
         assert!(!pending.claim_submit(&question.callback_id));
         let delivering = state.request(&question, &pending, GithubCanGrant::default());
-        assert!(delivering.state == RequestState::Delivering && !delivering.can_submit());
+        assert!(delivering.state == RequestState::Delivering);
         state.declining.insert(question.callback_id.clone());
         assert!(state_of(&state, &question, &pending) == RequestState::Declining);
         pending.release_submit(&question.callback_id);

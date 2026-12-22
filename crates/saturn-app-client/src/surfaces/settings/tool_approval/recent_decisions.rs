@@ -1,4 +1,5 @@
 use super::{decisions_summary, section, DecisionView, DecisionsView};
+use crate::dom::{active, by_id, document};
 use crate::ui::Disclosure;
 use dioxus::prelude::*;
 use std::collections::HashSet;
@@ -61,25 +62,16 @@ impl History {
     }
 }
 
-#[cfg(target_arch = "wasm32")]
-fn document() -> Option<web_sys::Document> {
-    web_sys::window()?.document()
-}
-
-#[cfg(target_arch = "wasm32")]
 fn is_reading(id: &str, viewport_id: &str) -> bool {
-    let Some(doc) = document() else { return false };
-    let Some(disclosure) = doc.get_element_by_id(id) else {
+    let Some(disclosure) = by_id(id) else {
         return false;
     };
     if !disclosure.has_attribute("open")
-        || doc
-            .active_element()
-            .is_some_and(|active| disclosure.contains(Some(&active)))
+        || active().is_some_and(|active| disclosure.contains(Some(&active)))
     {
         return true;
     }
-    let Some(viewport) = doc.get_element_by_id(viewport_id) else {
+    let (Some(doc), Some(viewport)) = (document(), by_id(viewport_id)) else {
         return false;
     };
     viewport.scroll_top() > 0
@@ -93,21 +85,13 @@ fn is_reading(id: &str, viewport_id: &str) -> bool {
         })
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-fn is_reading(_: &str, _: &str) -> bool {
-    false
-}
-
-#[cfg(target_arch = "wasm32")]
 fn reveal_top(viewport_id: &str, action_id: &str) {
     use wasm_bindgen::JsCast;
-    let Some(doc) = document() else { return };
-    let Some(viewport) = doc.get_element_by_id(viewport_id) else {
+    let Some(viewport) = by_id(viewport_id) else {
         return;
     };
     viewport.set_scroll_top(0);
-    if doc
-        .active_element()
+    if active()
         .is_some_and(|element| element.id() == action_id || viewport.contains(Some(&element)))
     {
         if let Ok(viewport) = viewport.dyn_into::<web_sys::HtmlElement>() {
@@ -117,9 +101,6 @@ fn reveal_top(viewport_id: &str, action_id: &str) {
         }
     }
 }
-
-#[cfg(not(target_arch = "wasm32"))]
-fn reveal_top(_: &str, _: &str) {}
 
 #[component]
 pub fn RecentDecisions(id: String, state: DecisionsView, on_refresh: EventHandler<()>) -> Element {

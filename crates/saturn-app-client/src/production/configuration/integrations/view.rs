@@ -50,7 +50,7 @@ pub(crate) fn InventoryActions(
         .map(|item| (item.id.clone(), item.name.clone()))
         .collect::<Vec<_>>();
     rsx! {
-        InventoryView { data, show_associations: true, on_intent, on_editor_request,
+        InventoryView { data, on_intent, on_editor_request,
             toolbar_extra: rsx! {
                 label { class: "settings-sr-only", r#for: "production-http-target", "New HTTP integration target" }
                 select { id: "production-http-target", class: "ui-select", value: id.clone(), aria_label: "New HTTP integration target",

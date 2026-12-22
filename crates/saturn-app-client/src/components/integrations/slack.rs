@@ -1,6 +1,6 @@
-use super::copy;
 use crate::net::api;
 use dioxus::prelude::*;
+use saturn_app_client::dom::copy_text;
 
 enum Pairing {
     Ready,
@@ -53,7 +53,7 @@ pub(crate) fn SlackPairing(agent_id: String, integration_id: String) -> Element 
                         let Pairing::Issued(code) = &*pairing.peek() else { return };
                         let text = code.clone();
                         spawn(async move {
-                            feedback.set(if copy(&text).await { "Copied" } else { "Copy failed — select the code above" });
+                            feedback.set(if copy_text(&text).await { "Copied" } else { "Copy failed — select the code above" });
                         });
                     }, "{feedback}"
                 }

@@ -21,7 +21,7 @@ pub(crate) fn use_tool_approvals() -> ToolApprovals {
 
 impl ToolApprovals {
     pub(crate) fn decide(mut self, callback_id: String, decision: ToolApprovalChoice) {
-        let Some(user_id) = self.user.peek().user.as_ref().map(|user| user.id.clone()) else {
+        let Some(user_id) = self.user.peek().id() else {
             return;
         };
         let Some((agent_id, revision)) = self

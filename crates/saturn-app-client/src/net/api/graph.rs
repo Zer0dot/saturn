@@ -2,7 +2,7 @@ use serde::Deserialize;
 use std::collections::HashMap;
 
 use super::get;
-use crate::models::{AgentNode, AgentStatus, GraphEdgeData, WorkstreamData};
+use crate::models::{AgentNode, AgentStatus, GraphEdgeData};
 
 #[derive(Debug, Deserialize)]
 pub struct GraphResponse {
@@ -29,37 +29,18 @@ pub struct GraphNodeData {
 
 impl From<GraphNodeData> for AgentNode {
     fn from(data: GraphNodeData) -> Self {
-        let status = match data.status.as_str() {
-            "idle" => AgentStatus::Idle,
-            "executing" => AgentStatus::Executing,
-            "reconnecting" => AgentStatus::Reconnecting,
-            "errored" => AgentStatus::Errored,
-            "terminated" => AgentStatus::Terminated,
-            _ => AgentStatus::Idle,
-        };
         AgentNode {
             id: data.id,
             title: data.title,
             role: data.role,
-            status,
+            status: AgentStatus::from_wire(&data.status),
             workstream: data.workstream,
             parent_id: data.parent_id,
             ephemeral_parent_id: data.ephemeral_parent_id,
-            prompt_addendum: None,
             model: data.model,
-            model_tier: None,
-            model_binding_edited: false,
-            reasoning_effort: None,
-            skill_scout_model: None,
-            skill_scout_reasoning_effort: None,
-            inbox_count: 0,
-            compacting: false,
-            compaction_tokens: None,
-            interrupted: false,
             error_message: data.error_message,
             avatar_path: data.avatar_path,
-            config_loaded: false,
-            removal_deadline: None,
+            ..Default::default()
         }
     }
 }
@@ -75,9 +56,7 @@ pub fn keep_bootstrap_edge(nodes: &HashMap<String, AgentNode>, from: &str, to: &
 /// Deterministic fallback position (no localStorage/viz-server seed) — rings
 /// nodes around the origin by id hash so they don't all stack at (0, 0).
 pub fn initial_position_for(id: &str) -> (f64, f64) {
-    let hash = id
-        .bytes()
-        .fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
+    let hash = crate::helpers::color::id_hash(id);
     let angle = (hash % 360) as f64 * std::f64::consts::PI / 180.0;
     let radius = 100.0 + (hash % 200) as f64;
     (angle.cos() * radius, angle.sin() * radius)
@@ -86,10 +65,6 @@ pub fn initial_position_for(id: &str) -> (f64, f64) {
 pub async fn fetch_graph(nodes_only: bool) -> Result<GraphResponse, String> {
     let query = if nodes_only { "?nodes_only=true" } else { "" };
     get(format!("graph{query}")).json("fetch_graph").await
-}
-
-pub async fn fetch_workstreams() -> Result<Vec<WorkstreamData>, String> {
-    get("workstreams").json("fetch_workstreams").await
 }
 
 /// Fetch a single agent's full details (includes system_prompt).

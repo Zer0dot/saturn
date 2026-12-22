@@ -24,6 +24,7 @@ use crate::models::{
 };
 use node::NODE_RADIUS;
 use position_dom::edge_position;
+use saturn_app_client::dom::document;
 
 /// Renders all graph elements: hulls, edges, particles, then nodes.
 #[component]
@@ -43,7 +44,7 @@ pub fn GraphLayer() -> Element {
         let positions_read = positions.read();
         let graph_read = graph.read();
         let asked_read = asked_edges.read();
-        if let Some(document) = web_sys::window().and_then(|window| window.document()) {
+        if let Some(document) = document() {
             position_dom::sync_document_positions(
                 &document,
                 &graph_read,

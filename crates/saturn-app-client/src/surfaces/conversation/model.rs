@@ -111,10 +111,6 @@ pub enum ScrollState {
 #[derive(Clone, PartialEq)]
 pub enum TranscriptEntry {
     Human(HumanMessage),
-    LocalHuman {
-        message: HumanMessage,
-        unconfirmed: bool,
-    },
     Assistant {
         id: String,
         text: String,
@@ -133,24 +129,28 @@ pub enum TranscriptEntry {
     },
     Ask(AskExchangeDisplay),
     Request(HumanRequest),
-    FailedSend {
-        id: String,
-        text: String,
-        error: String,
-    },
 }
 
 impl TranscriptEntry {
     pub fn id(&self) -> &str {
         match self {
-            Self::Human(message) | Self::LocalHuman { message, .. } => &message.id,
+            Self::Human(message) => &message.id,
             Self::Assistant { id, .. }
             | Self::Scene { id, .. }
-            | Self::IntegrationEmbeds { id, .. }
-            | Self::FailedSend { id, .. } => id,
+            | Self::IntegrationEmbeds { id, .. } => id,
             Self::Activity(block) => &block.id,
             Self::Ask(ask) => &ask.id,
             Self::Request(request) => &request.id,
+        }
+    }
+
+    pub(super) fn row_class(&self) -> &'static str {
+        match self {
+            Self::Human(_) | Self::Assistant { .. } => "cv-entry cv-message-entry",
+            Self::Ask(_) => "cv-entry cv-ask-entry",
+            Self::Scene { .. } => "cv-entry chat-scene-entry",
+            Self::IntegrationEmbeds { .. } => "cv-entry chat-integration-entry",
+            Self::Activity(_) | Self::Request(_) => "cv-entry",
         }
     }
 }
@@ -160,6 +160,14 @@ pub struct MessageCopyRequest {
     pub conversation_id: String,
     pub message_id: String,
     pub text: String,
+}
+
+impl MessageCopyRequest {
+    pub(super) fn phase(&self, feedback: Option<&MessageCopyFeedback>) -> MessageCopyPhase {
+        feedback
+            .filter(|feedback| feedback.request == *self)
+            .map_or_else(MessageCopyPhase::default, |feedback| feedback.phase)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -184,17 +192,13 @@ pub struct HumanMessage {
     pub sender_name: String,
     pub text: String,
     pub attachments: Vec<AttachmentDisplay>,
-    pub edit: Option<InlineEdit>,
     pub can_edit: bool,
 }
 
 #[derive(Clone, PartialEq)]
 pub struct QueuedMessage {
-    /// Operator-authorized non-human item deletion; independent of Clear all.
-    pub can_delete: bool,
     pub message: HumanMessage,
     pub state: QueueState,
-    pub can_send_now: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -218,48 +222,9 @@ impl QueueState {
     }
 }
 
-#[derive(Clone, PartialEq)]
-pub struct InlineEdit {
-    pub draft: String,
-    pub state: EditState,
-    pub sync: DraftSync,
-}
-
-#[derive(Clone, PartialEq)]
-pub enum EditState {
-    Ready,
-    Saving,
-    Failed(String),
-    RewoundRerunFailed(String),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum EditMode {
-    Queued,
-    RewindRerun,
-}
-
 impl HumanMessage {
-    pub fn editable_by(&self, viewer_id: &str) -> bool {
+    pub(super) fn editable_by(&self, viewer_id: &str) -> bool {
         self.can_edit && self.sender_id == viewer_id
-    }
-
-    pub fn save_intent(&self, mode: EditMode) -> Option<ConversationIntent> {
-        let edit = self.edit.as_ref()?;
-        if edit.state == EditState::Saving {
-            return None;
-        }
-        if edit.draft == self.text {
-            Some(ConversationIntent::CancelEdit(self.id.clone()))
-        } else if edit.draft.trim().is_empty() && self.attachments.is_empty() {
-            None
-        } else {
-            Some(ConversationIntent::SaveEdit {
-                message_id: self.id.clone(),
-                text: edit.draft.clone(),
-                mode,
-            })
-        }
     }
 }
 
@@ -276,12 +241,12 @@ pub fn ask_question(text: &str) -> Option<&str> {
         .map(str::trim)
 }
 
-pub fn slash_query(text: &str) -> Option<&str> {
+pub(super) fn slash_query(text: &str) -> Option<&str> {
     text.strip_prefix('/')
         .filter(|query| !query.contains(char::is_whitespace))
 }
 
-pub fn slash_matches(
+pub(super) fn slash_matches(
     text: &str,
     skills: &[SlashCommand],
     ask_available: bool,
@@ -297,12 +262,10 @@ pub fn slash_matches(
         });
     }
     commands.extend(skills.iter().filter(|skill| skill.name != "ask").cloned());
+    let query = query.to_lowercase();
     commands.retain(|command| {
-        command.name.to_lowercase().contains(&query.to_lowercase())
-            || command
-                .description
-                .to_lowercase()
-                .contains(&query.to_lowercase())
+        command.name.to_lowercase().contains(&query)
+            || command.description.to_lowercase().contains(&query)
     });
     commands
 }
@@ -310,15 +273,15 @@ pub fn slash_matches(
 /// Shown while the selected agent's status is errored.
 #[derive(Clone, PartialEq, Debug)]
 pub struct AgentErrorDisplay {
-    /// Server-captured cause; `None` renders [`AGENT_ERROR_UNCAPTURED`].
+    /// Server-captured cause; `None` renders a generic retry hint.
     pub message: Option<String>,
     /// Compaction halt: retrying discards the oldest history.
     pub drops_history: bool,
     pub can_retry: bool,
 }
 
-pub const AGENT_ERROR_TITLE: &str = "LLM error — agent halted";
-pub const AGENT_ERROR_UNCAPTURED: &str = "Cause not captured. Retry re-runs the queued message; if it fails again, check the agent's last inbox entry and the LLM provider's status.";
+pub(super) const AGENT_ERROR_TITLE: &str = "LLM error — agent halted";
+pub(super) const AGENT_ERROR_UNCAPTURED: &str = "Cause not captured. Retry re-runs the queued message; if it fails again, check the agent's last inbox entry and the LLM provider's status.";
 
 #[derive(Clone, PartialEq)]
 pub struct ComposerDisplay {
@@ -328,14 +291,14 @@ pub struct ComposerDisplay {
     pub text: String,
     pub attachments: Vec<AttachmentDisplay>,
     pub phase: ComposerPhase,
-    pub sync: DraftSync,
+    pub local_uploads: bool,
     pub agent_working: bool,
     pub priority: bool,
     pub readonly: bool,
 }
 
 impl ComposerDisplay {
-    pub fn can_submit_command(&self, ask_available: bool) -> bool {
+    pub(super) fn can_submit_command(&self, ask_available: bool) -> bool {
         self.can_submit()
             && ask_question(&self.text).is_none_or(|question| {
                 ask_available && !question.is_empty() && self.attachments.is_empty()
@@ -362,14 +325,6 @@ pub enum ComposerPhase {
 }
 
 #[derive(Clone, PartialEq)]
-pub enum DraftSync {
-    Synced,
-    Syncing,
-    Failed(String),
-    LocalUploads,
-}
-
-#[derive(Clone, PartialEq)]
 pub struct AttachmentDisplay {
     pub id: String,
     pub name: String,
@@ -383,7 +338,6 @@ pub enum AttachmentState {
     Uploading { percent: Option<u8> },
     Ready,
     Failed(String),
-    Unavailable,
 }
 
 #[derive(Clone, PartialEq)]
@@ -423,7 +377,6 @@ pub struct AgentAsk {
     pub respondent: String,
     pub question: String,
     pub answer: Option<String>,
-    pub delivery: AskDelivery,
     pub presentation: AskPresentation,
 }
 
@@ -475,17 +428,10 @@ pub enum AskPresentation {
     SeparateFailure,
 }
 
-#[derive(Clone, Copy, PartialEq)]
-pub enum AskDelivery {
-    Snapshot,
-    Stateful,
-}
-
 #[derive(Clone, PartialEq)]
 pub struct HumanRequest {
     pub id: String,
     pub agent_name: String,
-    pub eligible: bool,
     pub content: RequestContent,
     pub state: RequestState,
 }
@@ -513,21 +459,12 @@ impl HumanRequest {
     pub(super) fn minimized_question_count(&self) -> Option<usize> {
         match &self.content {
             RequestContent::Questions(questions)
-                if self.eligible
-                    && self.state == RequestState::Minimized
-                    && !questions.is_empty() =>
+                if self.state == RequestState::Minimized && !questions.is_empty() =>
             {
                 Some(questions.len())
             }
             _ => None,
         }
-    }
-
-    pub fn can_submit(&self) -> bool {
-        self.eligible
-            && matches!(self.state, RequestState::Pending | RequestState::Failed(_))
-            && matches!(&self.content, RequestContent::Questions(questions)
-                if !questions.is_empty() && questions.iter().all(|question| question.complete()))
     }
 }
 
@@ -561,10 +498,6 @@ pub enum RequestState {
     Submitting,
     Declining,
     Failed(String),
-    Resolved {
-        answered_by: String,
-        answers: Vec<String>,
-    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -578,16 +511,6 @@ pub enum ConversationIntent {
         following: bool,
     },
     BeginEdit(String),
-    EditDraft {
-        message_id: String,
-        text: String,
-    },
-    CancelEdit(String),
-    SaveEdit {
-        message_id: String,
-        text: String,
-        mode: EditMode,
-    },
     RemoveQueued(String),
     ClearQueue,
     ContinueAsk(String),
@@ -603,7 +526,6 @@ pub enum ConversationIntent {
     NewAsk,
     OpenAsk(String),
     ForkFrom(String),
-    SendNow(String),
     DismissFailedSend(String),
     AnswerDraft {
         request_id: String,
@@ -636,19 +558,9 @@ pub enum ComposerIntent {
     PreviewAttachment(String),
 }
 
-#[derive(Clone, Copy, PartialEq)]
-pub enum AttachmentSource {
-    Picker,
-    Drop,
-    Paste,
-}
-
 #[derive(Clone)]
 pub enum AttachmentSelection {
-    Files {
-        source: AttachmentSource,
-        files: Vec<dioxus::html::FileData>,
-    },
+    Files { files: Vec<dioxus::html::FileData> },
     Paste(ClipboardEvent),
 }
 
@@ -670,70 +582,4 @@ pub fn activity_summary(events: &[ActivityEvent]) -> String {
     let label = label.trim().trim_end_matches(['.', '…']).trim_end();
     let label: String = label.graphemes(true).take(95).collect();
     format!("{label}…")
-}
-
-#[cfg(test)]
-mod answer_shortcut_tests {
-    use super::*;
-
-    #[test]
-    fn shortcut_requires_an_unrepeated_uncomposed_control_enter() {
-        assert!(answer_shortcut(true, false, false, false));
-        for (control, modified, repeat, composing) in [
-            (false, false, false, false),
-            (true, true, false, false),
-            (true, false, true, false),
-            (true, false, false, true),
-        ] {
-            assert!(!answer_shortcut(control, modified, repeat, composing));
-        }
-    }
-
-    #[test]
-    fn submit_requires_every_answer_and_current_eligible_pending_form() {
-        let mut request = HumanRequest {
-            id: "callback-a".into(),
-            agent_name: "Agent".into(),
-            eligible: true,
-            state: RequestState::Pending,
-            content: RequestContent::Questions(vec![
-                QuestionDisplay {
-                    prompt: "First".into(),
-                    options: vec![],
-                    draft: "Answer".into(),
-                    withheld: Vec::new(),
-                },
-                QuestionDisplay {
-                    prompt: "Second".into(),
-                    options: vec![],
-                    draft: " ".into(),
-                    withheld: Vec::new(),
-                },
-            ]),
-        };
-        assert!(!request.can_submit());
-        if let RequestContent::Questions(questions) = &mut request.content {
-            questions[1].draft = "Second answer".into();
-        }
-        assert!(request.can_submit());
-        request.state = RequestState::Failed("Retry".into());
-        assert!(request.can_submit());
-        request.eligible = false;
-        assert!(!request.can_submit());
-        request.eligible = true;
-        request.state = RequestState::Submitting;
-        assert!(!request.can_submit());
-        request.state = RequestState::Resolved {
-            answered_by: "Other".into(),
-            answers: vec![],
-        };
-        assert!(!request.can_submit());
-        request.state = RequestState::Pending;
-        request.content = RequestContent::Protected {
-            label: "Protected".into(),
-        };
-        assert!(!request.can_submit());
-        request.content = RequestContent::Questions(vec![]);
-        assert!(!request.can_submit());
-    }
 }

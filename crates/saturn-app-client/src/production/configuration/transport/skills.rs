@@ -216,14 +216,7 @@ impl Context {
                     picker.available = skills
                         .into_iter()
                         .filter(|skill| !attached.contains(&skill.name))
-                        .map(|skill| AttachedItem {
-                            id: skill.name.clone(),
-                            name: skill.name,
-                            detail: skill.description,
-                            kind: EditorKind::Skill,
-                            human_pinned: false,
-                            paused: false,
-                        })
+                        .map(|skill| skill_item(skill.name, skill.description, false))
                         .collect()
                 }
                 Err(_) => {
@@ -280,13 +273,9 @@ impl Context {
                     draft.skills = result
                         .unwrap()
                         .into_iter()
-                        .map(|skill| AttachedItem {
-                            id: skill.name.clone(),
-                            name: skill.name,
-                            detail: skill.description,
-                            kind: EditorKind::Skill,
-                            human_pinned: skill.attached_by == "user",
-                            paused: false,
+                        .map(|skill| {
+                            let pinned = skill.attached_by == "user";
+                            skill_item(skill.name, skill.description, pinned)
                         })
                         .collect();
                     draft.picker = None;
@@ -326,18 +315,14 @@ impl Context {
                 associations: Vec::new(),
                 baseline: draft.clone(),
                 draft,
-                scope: EditScope::Shared,
-                baseline_scope: EditScope::Shared,
                 mode: CommitMode::Edit,
                 state: EditorState::Ready,
                 readonly: false,
                 loading: true,
-                confirm_discard: false,
                 credentials: CredentialStatus::NotRequired,
                 connection_status: Some(
                     "Shared skill body only. Supporting files are preserved.".into(),
                 ),
-                next_fire: None,
             });
             ticket
         };
@@ -455,18 +440,6 @@ impl Context {
         }
         match intent {
             EditorIntent::RequestClose => self.navigate(Destination::CloseEditor),
-            EditorIntent::KeepEditing => self.keep_editing(),
-            EditorIntent::DiscardAndClose => {
-                let target = self
-                    .state
-                    .peek()
-                    .editor
-                    .as_ref()
-                    .map(|editor| super::super::data::editor_target(&editor.request));
-                if let Some(target) = target {
-                    self.discard(target);
-                }
-            }
             EditorIntent::Apply if request.kind == EditorKind::Http => self.save_http(),
             EditorIntent::TestHttp if request.kind == EditorKind::Http => self.test_http(),
             EditorIntent::Apply => self.save_skill(),
@@ -511,7 +484,7 @@ impl Context {
             let Some(editor) = &state.editor else {
                 return;
             };
-            if !editor.can_apply() || editor.scope != EditScope::Shared {
+            if !editor.can_apply() {
                 return;
             }
             let EditorDraft::Skill(draft) = &editor.draft else {

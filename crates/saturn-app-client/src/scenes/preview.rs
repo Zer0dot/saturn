@@ -67,9 +67,7 @@ pub(super) fn Still(preview: Rc<Preview>) -> Element {
     rsx! {
         canvas { id, class:"scene-still", aria_hidden:"true", width:preview.bitmap.width(),height:preview.bitmap.height(),
             onmounted:move |_| {
-                let Some(ctx)=web_sys::window().and_then(|w|w.document())
-                    .and_then(|d|d.get_element_by_id(&target))
-                    .and_then(|e|e.dyn_into::<HtmlCanvasElement>().ok())
+                let Some(ctx)=crate::dom::element::<HtmlCanvasElement>(&target)
                     .and_then(|c|c.get_context("2d").ok().flatten())
                     .and_then(|ctx|ctx.dyn_into::<CanvasRenderingContext2d>().ok()) else{return};
                 let _=ctx.draw_image_with_image_bitmap(&preview.bitmap,0.,0.);

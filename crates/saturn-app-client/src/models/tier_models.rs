@@ -14,6 +14,26 @@ pub struct TierModels {
     pub efforts: Option<TierEfforts>,
 }
 
+impl TierModels {
+    pub fn model(&self, tier: TierName) -> &str {
+        match tier {
+            TierName::Cheap => &self.cheap,
+            TierName::Normal => &self.normal,
+            TierName::Powerful => &self.powerful,
+        }
+    }
+
+    /// `None` when the tier's model is not adjustable or `efforts` is absent.
+    pub fn effort(&self, tier: TierName) -> Option<&str> {
+        let efforts = self.efforts.as_ref()?;
+        match tier {
+            TierName::Cheap => efforts.cheap.as_deref(),
+            TierName::Normal => efforts.normal.as_deref(),
+            TierName::Powerful => efforts.powerful.as_deref(),
+        }
+    }
+}
+
 /// `efforts` in `GET /settings/tier-models`; `None` = tier model is not
 /// effort-adjustable.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -36,11 +56,21 @@ pub enum TierName {
 }
 
 impl TierName {
+    pub const ALL: [Self; 3] = [Self::Cheap, Self::Normal, Self::Powerful];
+
     pub fn as_str(&self) -> &'static str {
         match self {
             TierName::Cheap => "cheap",
             TierName::Normal => "normal",
             TierName::Powerful => "powerful",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            TierName::Cheap => "Cheap",
+            TierName::Normal => "Normal",
+            TierName::Powerful => "Powerful",
         }
     }
 }
@@ -76,11 +106,7 @@ impl TierModelsState {
     pub fn effective_model(&self, agent_model: Option<&str>) -> String {
         match agent_model {
             Some(m) if !m.is_empty() => m.to_string(),
-            _ => match self.default_tier {
-                TierName::Cheap => self.tiers.cheap.clone(),
-                TierName::Normal => self.tiers.normal.clone(),
-                TierName::Powerful => self.tiers.powerful.clone(),
-            },
+            _ => self.tiers.model(self.default_tier).to_string(),
         }
     }
 }
@@ -100,6 +126,25 @@ mod tests {
             default_tier: TierName::Cheap,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn tiers_and_efforts_read_by_name_and_absent_efforts_read_none() {
+        let mut tiers = state().tiers;
+        assert_eq!(
+            TierName::ALL.map(|tier| tiers.model(tier)),
+            ["deepseek-v4-flash", "claude-sonnet-4-6", "claude-opus-4-8"]
+        );
+        assert_eq!(TierName::ALL.map(|tier| tiers.effort(tier)), [None; 3]);
+        tiers.efforts = Some(TierEfforts {
+            cheap: None,
+            normal: Some("high".into()),
+            powerful: Some("max".into()),
+        });
+        assert_eq!(
+            TierName::ALL.map(|tier| tiers.effort(tier)),
+            [None, Some("high"), Some("max")]
+        );
     }
 
     #[test]

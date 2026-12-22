@@ -4,10 +4,11 @@
 
 use dioxus::prelude::*;
 
-use crate::components::agent_launcher::short_id;
 use crate::components::canvas::{camera_centered_on, canvas_size};
+use crate::components::shell::corner_brackets;
 use crate::helpers::camera_anim::animate_camera_to;
 use crate::helpers::color::node_fill;
+use crate::helpers::format::short_id;
 use crate::models::{
     AgentStatus, CameraState, GraphState, NodePositions, RestoreDraft, ToastKind, ToastState,
     UiState,
@@ -108,10 +109,7 @@ pub fn NodesPanel() -> Element {
                     pointer-events: {pointer_events}; \
                     background-color: rgba(20,26,36,0.72); backdrop-filter: blur(8px); \
                     border: 1px solid var(--border); border-radius: 2px;",
-            span { class: "brk tl" }
-            span { class: "brk tr" }
-            span { class: "brk bl" }
-            span { class: "brk br" }
+            {corner_brackets()}
 
             div {
                 class: "flex items-center gap-2 px-3 py-2 flex-shrink-0",

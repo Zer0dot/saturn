@@ -20,62 +20,38 @@ pub(super) fn token<'a>(
 }
 
 pub(super) fn sync_scroll(input_id: &str) {
-    #[cfg(target_arch = "wasm32")]
-    {
-        use wasm_bindgen::JsCast;
-        let Some(document) = web_sys::window().and_then(|window| window.document()) else {
-            return;
-        };
-        let input = document
-            .get_element_by_id(input_id)
-            .and_then(|element| element.dyn_into::<web_sys::HtmlElement>().ok());
-        let mirror = document
-            .get_element_by_id(&format!("{input_id}-mirror"))
-            .and_then(|element| element.dyn_into::<web_sys::HtmlElement>().ok());
-        if let (Some(input), Some(mirror)) = (input, mirror) {
-            // Match the native content width when a vertical scrollbar appears.
-            let gutter = input.offset_width() - input.client_width();
-            let _ = mirror
-                .style()
-                .set_property("--cv-scrollbar", &format!("{gutter}px"));
-            mirror.set_scroll_top(input.scroll_top());
-            mirror.set_scroll_left(input.scroll_left());
-        }
+    let input = crate::dom::element::<web_sys::HtmlElement>(input_id);
+    let mirror = crate::dom::element::<web_sys::HtmlElement>(&format!("{input_id}-mirror"));
+    if let (Some(input), Some(mirror)) = (input, mirror) {
+        // Match the native content width when a vertical scrollbar appears.
+        let gutter = input.offset_width() - input.client_width();
+        let _ = mirror
+            .style()
+            .set_property("--cv-scrollbar", &format!("{gutter}px"));
+        mirror.set_scroll_top(input.scroll_top());
+        mirror.set_scroll_left(input.scroll_left());
     }
-    #[cfg(not(target_arch = "wasm32"))]
-    let _ = input_id;
 }
 
 pub(super) fn reveal(menu_id: &str, option_id: Option<&str>) {
-    #[cfg(target_arch = "wasm32")]
-    {
-        use wasm_bindgen::JsCast;
-        let Some(document) = web_sys::window().and_then(|window| window.document()) else {
-            return;
+    let list = crate::dom::element::<web_sys::HtmlElement>(&format!("{menu_id}-options"));
+    let option = option_id.and_then(crate::dom::element::<web_sys::Element>);
+    if let (Some(list), Some(option)) = (list, option) {
+        let viewport = list.get_bounding_client_rect();
+        let item = option.get_bounding_client_rect();
+        // Nearest-edge reveal; round away from zero so fractional
+        // row offsets never leave the selection partly clipped.
+        let delta = if item.top() < viewport.top() {
+            (item.top() - viewport.top()).floor()
+        } else if item.bottom() > viewport.bottom() {
+            (item.bottom() - viewport.bottom()).ceil()
+        } else {
+            0.0
         };
-        let list = document.get_element_by_id(&format!("{menu_id}-options"));
-        let option = option_id.and_then(|id| document.get_element_by_id(id));
-        if let (Some(list), Some(option)) = (list, option) {
-            if let Ok(list) = list.dyn_into::<web_sys::HtmlElement>() {
-                let viewport = list.get_bounding_client_rect();
-                let item = option.get_bounding_client_rect();
-                // Nearest-edge reveal; round away from zero so fractional
-                // row offsets never leave the selection partly clipped.
-                let delta = if item.top() < viewport.top() {
-                    (item.top() - viewport.top()).floor()
-                } else if item.bottom() > viewport.bottom() {
-                    (item.bottom() - viewport.bottom()).ceil()
-                } else {
-                    0.0
-                };
-                if delta != 0.0 {
-                    list.set_scroll_top(list.scroll_top() + delta as i32);
-                }
-            }
+        if delta != 0.0 {
+            list.set_scroll_top(list.scroll_top() + delta as i32);
         }
     }
-    #[cfg(not(target_arch = "wasm32"))]
-    let _ = (menu_id, option_id);
 }
 
 #[cfg(test)]

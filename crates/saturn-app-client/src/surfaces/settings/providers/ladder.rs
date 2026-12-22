@@ -1,11 +1,11 @@
 //! Model tiers ladder: three fixed rows (Cheap, Normal, Powerful) with
 //! a model popover, a constant-width effort segment and a Default radio.
 //! Edits are drafts until Apply; the Apply/Discard slot is always reserved.
-use super::{FormStatus, ProviderIntent};
+use super::{mark, FormStatus, ProviderIntent};
 use dioxus::prelude::*;
 
-/// Canonical effort order and labels; xhigh and max are Anthropic-only
-/// (the runtime clamps them to high elsewhere).
+/// Canonical effort order and labels; the runtime clamps xhigh and max to
+/// high for adapters without extended effort tiers.
 pub const EFFORTS: [(&str, &str); 6] = [
     ("off", "Off"),
     ("low", "Low"),
@@ -128,20 +128,11 @@ impl LadderRow {
 pub struct LadderData {
     pub rows: Vec<LadderRow>,
     pub default_tier: String,
-    pub default_dirty: bool,
     /// Dispatchable models only (popover options).
     pub models: Vec<LadderModel>,
     pub changes: usize,
     pub status: FormStatus,
     pub can_prefill: bool,
-}
-
-fn mark(group: &str) -> String {
-    group
-        .chars()
-        .next()
-        .map(|c| c.to_uppercase().collect())
-        .unwrap_or_default()
 }
 
 fn focus(id: &str) {

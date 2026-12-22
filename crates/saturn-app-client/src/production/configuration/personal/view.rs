@@ -1,6 +1,6 @@
 use dioxus::prelude::*;
+use saturn_app_client::dom::{confirm, element};
 use saturn_app_client::ui::{ActionButton, ButtonTone};
-use wasm_bindgen::JsCast;
 
 use super::{model_id, Controller, Scout, CAP, IMPORT, NAME, PAUSE, SKILL, TOOL};
 use crate::{
@@ -159,7 +159,7 @@ pub(super) fn runtime(mut controller: Controller) -> Element {
                     let Some(input) = backup_input() else { return; };
                     let file = input.files().and_then(|files| files.get(0)); input.set_value("");
                     if !import_confirm.live() { return; }
-                    let confirmed = super::super::providers::actions::confirm("Import this canvas? This REPLACES all current agents, messages, integrations and history, then restarts Saturn. This cannot be undone.");
+                    let confirmed = confirm("Import this canvas? This REPLACES all current agents, messages, integrations and history, then restarts Saturn. This cannot be undone.");
                     if confirmed { if let Some(file) = file { import_confirm.clone().import(file); } }
                 }
             }
@@ -171,11 +171,7 @@ pub(super) fn runtime(mut controller: Controller) -> Element {
 }
 
 fn backup_input() -> Option<web_sys::HtmlInputElement> {
-    web_sys::window()?
-        .document()?
-        .get_element_by_id("production-canvas-import")?
-        .dyn_into()
-        .ok()
+    element("production-canvas-import")
 }
 
 #[component]

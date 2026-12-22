@@ -116,7 +116,6 @@ pub(super) fn request(
     HumanRequest {
         id: question.callback_id.clone(),
         agent_name: question.agent_title.clone(),
-        eligible: true,
         content,
         state: if submitting {
             RequestState::Submitting
@@ -363,7 +362,6 @@ pub(super) fn history_entries_named(
                 sender_name: sender,
                 text: body,
                 attachments: attachments(entry, agent),
-                edit: None,
                 can_edit: can_edit(entry, me),
             }));
         } else if role == "assistant" || from == Some("self:delivered") {
@@ -742,7 +740,6 @@ mod tests {
             sender_name: "You".into(),
             text: message.payload.clone(),
             attachments: vec![],
-            edit: None,
             can_edit: false,
         };
         pending_transcript_entry(message, fallback, name)

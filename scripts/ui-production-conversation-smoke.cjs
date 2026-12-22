@@ -101,10 +101,18 @@ async function checkComposerSizing(page){
    await page.route(pattern,route=>receive(route),{times:1});return {held};
   };
   const localEcho=text=>page.locator('.cv-human[data-message-id^="local-delivery-"]').filter({hasText:text});
+  // Until history records a send, its one receipt row sits in the queue section;
+  // a recorded message renders outside it.
+  const receipt=text=>page.locator('.cv-queue-item').filter({hasText:text});
+  const recorded=id=>page.locator(`.cv-transcript .cv-human[data-message-id="${id}"]:not(.cv-queue *)`);
+  const assertPending=async text=>{
+   await receipt(text).getByText('Pending',{exact:true}).waitFor();
+   assert.equal(await page.locator('.cv-human').filter({hasText:text}).count(),1,'a send renders once');
+   assert.equal(await receipt(text).getByRole('button').count(),0,'a pending receipt is not a removable queued message');
+  };
   const assertLocalEcho=async text=>{
    const row=localEcho(text);await row.waitFor();assert.equal(await row.count(),1);
-   assert.equal(await row.getByRole('button',{name:/Edit|Fork|Copy/}).count(),0,'local render ID has no mutation or copy actions');
-   assert.equal(await page.locator('.cv-queue').count(),0,'echo is never in queue');
+   await assertPending(text);
   };
   let receiveRetry;
   const heldRetry=new Promise(resolve=>{receiveRetry=resolve;});
@@ -130,13 +138,15 @@ async function checkComposerSizing(page){
   await ordinary.waitFor({state:'hidden'});
   const answerBubble=page.locator(`.cv-transcript [data-message-id="${accepted.id}"]`);
   await answerBubble.getByText('Synthetic ordinary answer',{exact:true}).waitFor();
-  assert.equal(await page.locator('.cv-queue').count(),0,'accepted answers never enter the queue');
+  await assertPending('Synthetic ordinary answer');
   await control({events:[{name:'agent.history_updated',data:{type:'agent_history_updated',agent_id:'atlas',entry:{
    role:'user',from:'user:test-user:Test operator',origin:'user',msg_type:'callback_response',seq:3,
    created_at:4,message_id:accepted.id,content:'Canonical ordinary answer',
   }}}]});
   await answerBubble.getByText('Canonical ordinary answer',{exact:true}).waitFor();
   assert.equal(await answerBubble.count(),1,'history replaces the accepted reply by id');
+  assert.equal(await recorded(accepted.id).count(),1);
+  assert.equal(await page.locator('.cv-queue').count(),0,'recorded answers leave the queue');
   assert.equal(await count('POST','/agents/atlas/priority'),2,'one failed and one explicit retry; no automatic replay');
   assert.equal(await input.inputValue(),'Unrelated Atlas draft','callback submission cannot overwrite composer draft');
 
@@ -242,8 +252,8 @@ async function checkComposerSizing(page){
    }}},
    {name:'message.processed',data:{type:'message_processed',agent_id:'atlas',id:lateReceipt.id}},
   ]});
-  await lateBubble.waitFor();
-  await control({events:[{name:'agent.history_reverted',data:{type:'history_reverted',agent_id:'atlas'}}]});
+  await recorded(lateReceipt.id).waitFor();
+  await control({events:[{name:'agent.history_reverted',data:{type:'history_reverted',agent_id:'atlas',from_seq:4,deleted:1}}]});
   await lateBubble.waitFor({state:'detached'});
   await priorityPost.fulfill({response:lateResponse});
   await until(()=>input.isEditable(),Boolean,'late success unlocks composer');
@@ -253,13 +263,13 @@ async function checkComposerSizing(page){
   const lostText='Synthetic history-first lost response';
   await input.fill(lostText);await page.locator('.cv-send').click();
   const reservedSend=await priorityReserve.held;
-  const lostEcho=localEcho(lostText);await lostEcho.waitFor();
+  await assertLocalEcho(lostText);
   assert.equal(await input.inputValue(),'','composer visually clears while the captured draft is locked');
   assert.equal(await input.isEditable(),false);
   await reservedSend.continue();
   const lost=await lostPost.held;
   const reservedId=lost.request().postDataJSON().reservation_id;
-  const historyFirst=page.locator(`.cv-transcript [data-message-id="${reservedId}"]`);
+  const historyFirst=recorded(reservedId);
   // Emulate successful commit/history publication when the POST response and
   // message.sent are both lost. Identical text from another ID cannot adopt it.
   const asHistory=(id,seq)=>({name:'agent.history_updated',data:{type:'agent_history_updated',agent_id:'atlas',entry:{
@@ -268,10 +278,10 @@ async function checkComposerSizing(page){
   }}});
   await control({events:[asHistory('unrelated-equal-text',5)]});
   await page.locator('[data-message-id="unrelated-equal-text"]').waitFor();
-  assert.equal(await lostEcho.count(),1,'equal text is not accepted as identity');
+  assert.equal(await receipt(lostText).count(),1,'equal text is not accepted as identity');
   await control({events:[asHistory(reservedId,6)]});
   await historyFirst.waitFor();
-  assert.equal(await lostEcho.count(),0,'exact history adopts echo before response');
+  assert.equal(await receipt(lostText).count(),0,'exact history adopts echo before response');
   await lost.abort('connectionreset');
   await until(()=>input.isEditable(),Boolean,'lost response with canonical delivery unlocks composer');
   assert.equal(await input.inputValue(),'','known canonical delivery clears its own draft');
@@ -281,18 +291,18 @@ async function checkComposerSizing(page){
   const lostWithoutEvidence=await hold(answerRoute);
   const uncertain='Synthetic transport loss without evidence';
   await input.fill(uncertain);await page.locator('.cv-send').click();
-  const timeout=await lostWithoutEvidence.held;await localEcho(uncertain).waitFor();
+  const timeout=await lostWithoutEvidence.held;await assertPending(uncertain);
   await timeout.abort('connectionreset');
   await page.getByText(/Delivery not confirmed/).waitFor();
   assert.equal(await input.inputValue(),uncertain,'unconfirmed delivery restores draft without replaying');
   await page.getByRole('button',{name:'Dismiss',exact:true}).click();
-  await localEcho(uncertain).waitFor({state:'detached'});
+  await receipt(uncertain).waitFor({state:'detached'});
   for (const editAfterLoss of [false,true]) {
    const staleText=`Synthetic loss before canonical ${editAfterLoss?'edited':'untouched'}`;
    const lostFirst=await hold(answerRoute);
    await input.fill(staleText);await page.locator('.cv-send').click();
    const post=await lostFirst.held;const id=post.request().postDataJSON().reservation_id;
-   await localEcho(staleText).waitFor();await post.abort('connectionreset');
+   await assertPending(staleText);await post.abort('connectionreset');
    await page.getByText(/Delivery not confirmed/).waitFor();
    assert.equal(await input.inputValue(),staleText);
    if(editAfterLoss) {
@@ -301,8 +311,8 @@ async function checkComposerSizing(page){
    }
    const event=asHistory(id,editAfterLoss?8:7);event.data.entry.content=staleText;
    await control({events:[event]});
-   await page.locator(`[data-message-id="${id}"]`).waitFor();
-   await localEcho(staleText).waitFor({state:'detached'});
+   await recorded(id).waitFor();
+   await receipt(staleText).waitFor({state:'detached'});
    if(editAfterLoss) assert.equal(await input.inputValue(),staleText,'late confirmation does not clear an ABA-edited draft');
    else await until(()=>input.inputValue(),v=>v==='','late confirmation clears the unchanged restored draft');
   }
@@ -313,7 +323,7 @@ async function checkComposerSizing(page){
   const conflict=await conflicting.held;const conflictId=conflict.request().postDataJSON().reservation_id;
   const existing=asHistory(conflictId,9);existing.data.entry.content='Existing canonical message from the same sender';
   await control({events:[existing]});
-  const existingBubble=page.locator(`[data-message-id="${conflictId}"]`);
+  const existingBubble=recorded(conflictId);
   await existingBubble.waitFor();
   await conflict.fulfill({status:409,contentType:'application/json',body:JSON.stringify({code:'reservation_collision',error:'Reserved message ID already exists'})});
   await page.getByText(/Message could not be sent/).waitFor();
@@ -325,7 +335,7 @@ async function checkComposerSizing(page){
   await input.fill(noWrite);await page.locator('.cv-send').click();
   const abandoned=await heldRewindReservation.held;await localEcho(noWrite).waitFor();
   const beforeRewindPost=await count('POST','/agents/atlas/priority');
-  await control({events:[{name:'agent.history_reverted',data:{type:'history_reverted',agent_id:'atlas'}}]});
+  await control({events:[{name:'agent.history_reverted',data:{type:'history_reverted',agent_id:'atlas',from_seq:9,deleted:1}}]});
   await localEcho(noWrite).waitFor({state:'detached'});
   await abandoned.continue();
   await until(()=>input.isEditable(),Boolean,'rewind abandons only its unclaimed reservation');
@@ -336,6 +346,8 @@ async function checkComposerSizing(page){
   await input.fill('Synthetic REST-first confirmation');await page.locator('.cv-send').click();
   const restRoute=await restFirst.held;const restId=restRoute.request().postDataJSON().reservation_id;
   const restRow={id:restId,sender:{kind:'user',id:'test-user'},to_agent:'atlas',msg_type:'standard',urgency:'priority',payload:'Synthetic REST-first confirmation',processed:false,created_at:7,attachments:[],callback_id:null};
+  // The runtime stores a send before it answers, so receipts can already see it.
+  const {inbox}=await state();await control({inbox:{...inbox,atlas:[...inbox.atlas,restRow]}});
   await restRoute.fulfill({status:201,contentType:'application/json',body:JSON.stringify(restRow)});
   const restBubble=page.locator(`.cv-human[data-message-id="${restId}"]`);
   await restBubble.waitFor();assert.equal(await localEcho(restRow.payload).count(),0);

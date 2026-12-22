@@ -1,8 +1,9 @@
+use super::views::emit;
 use super::*;
 use dioxus::prelude::*;
 
 #[component]
-pub fn InlineAsk(
+pub(super) fn InlineAsk(
     display: AskExchangeDisplay,
     conversation_id: String,
     on_intent: EventHandler<ConversationIntent>,
@@ -10,31 +11,19 @@ pub fn InlineAsk(
     #[props(default)] copy_feedback: Option<MessageCopyFeedback>,
 ) -> Element {
     let id = display.exchange_id.clone();
-    #[cfg(target_arch = "wasm32")]
-    let scroll_id = id.clone();
-    let toggle_id = id.clone();
-    let promote_id = id.clone();
-    let continue_id = id.clone();
-    let refresh_id = id.clone();
+    let scroll_id = format!("ask-card-{id}");
     let draft_id = id.clone();
     let submit_id = id.clone();
     let key_id = id.clone();
     let pending = display.pending();
-    #[cfg(target_arch = "wasm32")]
     let mut following = use_signal(|| true);
     let mut refocus = use_signal(|| false);
     use_effect(use_reactive((&id, &display.turns), move |(id, _)| {
-        #[cfg(target_arch = "wasm32")]
         if *following.peek() {
-            if let Some(element) = web_sys::window()
-                .and_then(|w| w.document())
-                .and_then(|d| d.get_element_by_id(&format!("ask-card-{id}")))
-            {
+            if let Some(element) = dom::element::<web_sys::Element>(&format!("ask-card-{id}")) {
                 element.set_scroll_top(element.scroll_height());
             }
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        let _ = id;
     }));
     use_effect(use_reactive(
         (
@@ -49,30 +38,20 @@ pub fn InlineAsk(
                 return;
             }
             refocus.set(false);
-            #[cfg(target_arch = "wasm32")]
-            {
-                use wasm_bindgen::JsCast;
-                if let Some(document) = web_sys::window().and_then(|w| w.document()) {
-                    let input_id = format!("ask-followup-{id}");
-                    let safe = document.active_element().is_none_or(|active| {
-                        active.tag_name() == "BODY"
-                            || active.id() == input_id
-                            || active.id() == format!("ask-send-{id}")
-                    });
-                    if safe {
-                        if let Some(input) = document
-                            .get_element_by_id(&input_id)
-                            .and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok())
-                        {
-                            let options = web_sys::FocusOptions::new();
-                            options.set_prevent_scroll(true);
-                            let _ = input.focus_with_options(&options);
-                        }
-                    }
-                }
+            let Some(document) = dom::document() else {
+                return;
+            };
+            let input_id = format!("ask-followup-{id}");
+            let safe = document.active_element().is_none_or(|active| {
+                active.tag_name() == "BODY"
+                    || active.id() == input_id
+                    || active.id() == format!("ask-send-{id}")
+            });
+            if let Some(input) = dom::element::<web_sys::HtmlElement>(&input_id).filter(|_| safe) {
+                let options = web_sys::FocusOptions::new();
+                options.set_prevent_scroll(true);
+                let _ = input.focus_with_options(&options);
             }
-            #[cfg(not(target_arch = "wasm32"))]
-            let _ = id;
         },
     ));
     let ready = display.can_continue();
@@ -84,25 +63,14 @@ pub fn InlineAsk(
             text: answer.clone(),
         })
     });
-    let copied = latest_answer.as_ref().is_some_and(|request| {
-        copy_feedback.as_ref().is_some_and(|feedback| {
-            &feedback.request == request && feedback.phase == MessageCopyPhase::Copied
-        })
-    });
-    let copy_failed = latest_answer.as_ref().is_some_and(|request| {
-        copy_feedback.as_ref().is_some_and(|feedback| {
-            &feedback.request == request && feedback.phase == MessageCopyPhase::Failed
-        })
-    });
+    let copy_phase = latest_answer
+        .as_ref()
+        .map(|request| request.phase(copy_feedback.as_ref()));
     rsx! {
-        document::Stylesheet { href: asset!("/assets/ui-conversation.css") }
         article { class: if display.collapsed { "cv-inline-ask cv-ask-collapsed" } else { "cv-inline-ask" },
             id: format!("ask-card-{id}"), tabindex: "-1", "data-exchange-id": id.clone(),
-            onscroll: move |event| {
-                let _ = event;
-                #[cfg(target_arch = "wasm32")]
-                if let Some(element) = web_sys::window().and_then(|w| w.document())
-                    .and_then(|d| d.get_element_by_id(&format!("ask-card-{}", scroll_id))) {
+            onscroll: move |_| {
+                if let Some(element) = dom::element::<web_sys::Element>(&scroll_id) {
                     following.set(element.scroll_height() - element.scroll_top() - element.client_height() < 24);
                 }
             },
@@ -110,7 +78,7 @@ pub fn InlineAsk(
                 strong { "Ask {display.respondent}" }
                 button { r#type: "button", class: "cv-ask-collapse", aria_expanded: !display.collapsed,
                     aria_label: if display.collapsed { "Expand side question" } else { "Minimize side question" },
-                    onclick: move |_| on_intent.call(ConversationIntent::ToggleAsk(toggle_id.clone())),
+                    onclick: emit(on_intent, ConversationIntent::ToggleAsk, &id),
                     span { class: if display.collapsed { "" } else { "cv-ask-chevron-open" }, aria_hidden: true, "›" }
                 }
             }
@@ -133,30 +101,29 @@ pub fn InlineAsk(
                 if let Some(error) = &display.error {
                     div { class: "cv-ask-failure", role: "alert", "{error}" }
                     button { r#type: "button", class: "cv-ask-quiet", disabled: display.busy,
-                        onclick: move |_| on_intent.call(ConversationIntent::RefreshAsk(refresh_id.clone())), "Refresh Ask"
+                        onclick: emit(on_intent, ConversationIntent::RefreshAsk, &id), "Refresh Ask"
                     }
                 }
                 div { class: "cv-ask-actions cv-ask-result-actions",
                     if let (Some(request), Some(on_copy)) = (latest_answer, on_copy) {
                         button { r#type: "button", class: "cv-ask-quiet", onclick: move |_| on_copy.call(request.clone()),
-                            if copied { "Copied" } else { "Copy answer" }
+                            if copy_phase == Some(MessageCopyPhase::Copied) { "Copied" } else { "Copy answer" }
                         }
                     }
                     if let Some(promoted) = &display.promoted {
-                        button { r#type: "button", class: "cv-ask-quiet cv-ask-continued-link", onclick: {
-                            let id = promoted.id.clone(); move |_| on_intent.call(ConversationIntent::OpenAskPromotion(id.clone()))
-                        }, "Continued as {promoted.title} ↗" }
+                        button { r#type: "button", class: "cv-ask-quiet cv-ask-continued-link",
+                            onclick: emit(on_intent, ConversationIntent::OpenAskPromotion, &promoted.id), "Continued as {promoted.title} ↗" }
                     } else if !pending {
                         button { r#type: "button", class: "cv-ask-quiet cv-ask-continue", disabled: !ready,
-                            onclick: move |_| on_intent.call(ConversationIntent::ContinueAsk(promote_id.clone())), "Continue in new agent" }
+                            onclick: emit(on_intent, ConversationIntent::ContinueAsk, &id), "Continue in new agent" }
                         if !display.continuing {
                             button { r#type: "button", class: "cv-ask-quiet cv-ask-continue", disabled: !ready,
-                                onclick: move |_| on_intent.call(ConversationIntent::ContinueAskHere(continue_id.clone())), "Continue here" }
+                                onclick: emit(on_intent, ConversationIntent::ContinueAskHere, &id), "Continue here" }
                         }
                     }
                     button { r#type: "button", class: "cv-ask-quiet cv-ask-new", onclick: move |_| on_intent.call(ConversationIntent::NewAsk), "New question" }
                 }
-                if copy_failed { p { class: "cv-ask-note", role: "alert", "Copy failed. Select the answer text to copy." } }
+                if copy_phase == Some(MessageCopyPhase::Failed) { p { class: "cv-ask-note", role: "alert", "Copy failed. Select the answer text to copy." } }
                 if display.promoted.is_some() {
                     div { class: "cv-ask-note", "Same-level agent created · conversation retained · fresh workspace." br {} "{display.respondent}’s conversation remains untouched." }
                 } else if display.continuing {

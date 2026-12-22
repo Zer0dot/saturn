@@ -43,7 +43,6 @@ enum Side {
 }
 
 /// Choose the edge that leaves more room for scrolling.
-#[cfg(any(target_arch = "wasm32", test))]
 fn vertical_anchor(side: Side, top: f64, bottom: f64, height: f64) -> (&'static str, f64) {
     let (from_top, from_bottom) = match side {
         Side::Trigger => (bottom + 6., height - top + 6.),
@@ -58,52 +57,38 @@ fn vertical_anchor(side: Side, top: f64, bottom: f64, height: f64) -> (&'static 
 
 /// Top-layer popovers ignore positioned ancestors, so anchor them by rect.
 fn place(anchor: &str, popover: &str, side: Side) {
-    #[cfg(target_arch = "wasm32")]
-    {
-        let Some(window) = web_sys::window() else {
-            return;
-        };
-        let Some(document) = window.document() else {
-            return;
-        };
-        let (Some(anchor), Some(popover)) = (
-            document.get_element_by_id(anchor),
-            document.get_element_by_id(popover),
-        ) else {
-            return;
-        };
-        let size = |value: Result<wasm_bindgen::JsValue, _>| {
-            value.ok().and_then(|value| value.as_f64()).unwrap_or(0.)
-        };
-        let (width, height) = (size(window.inner_width()), size(window.inner_height()));
-        let rect = anchor.get_bounding_client_rect();
-        let (edge, inset) = vertical_anchor(side, rect.top(), rect.bottom(), height);
-        let (horizontal, offset) = match side {
-            Side::Trigger => ("right", width - rect.right()),
-            Side::Submenu => {
-                let menu = anchor
-                    .closest("[popover]")
-                    .ok()
-                    .flatten()
-                    .map(|menu| menu.get_bounding_client_rect())
-                    .unwrap_or_else(|| rect.clone());
-                let space = width - menu.right();
-                if space >= 240. + 4. + 8. || space > menu.left() {
-                    ("left", menu.right() + 4.)
-                } else {
-                    ("right", width - menu.left() + 4.)
-                }
+    use crate::dom::element;
+    let (Some(anchor), Some(popover)) = (
+        element::<web_sys::Element>(anchor),
+        element::<web_sys::Element>(popover),
+    ) else {
+        return;
+    };
+    let (width, height) = crate::dom::viewport(0.);
+    let rect = anchor.get_bounding_client_rect();
+    let (edge, inset) = vertical_anchor(side, rect.top(), rect.bottom(), height);
+    let (horizontal, offset) = match side {
+        Side::Trigger => ("right", width - rect.right()),
+        Side::Submenu => {
+            let menu = anchor
+                .closest("[popover]")
+                .ok()
+                .flatten()
+                .map(|menu| menu.get_bounding_client_rect())
+                .unwrap_or_else(|| rect.clone());
+            let space = width - menu.right();
+            if space >= 240. + 4. + 8. || space > menu.left() {
+                ("left", menu.right() + 4.)
+            } else {
+                ("right", width - menu.left() + 4.)
             }
-        };
-        let style = format!("--cv-x:{offset}px;--cv-y:{inset}px;{horizontal}:var(--cv-horizontal);{edge}:var(--cv-vertical)");
-        let _ = popover.set_attribute("style", &style);
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    let _ = (anchor, popover, side);
+        }
+    };
+    let style = format!("--cv-x:{offset}px;--cv-y:{inset}px;{horizontal}:var(--cv-horizontal);{edge}:var(--cv-vertical)");
+    let _ = popover.set_attribute("style", &style);
 }
 
 /// Style revealing `overflow` hidden px at a constant speed; None if it fits.
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 fn marquee_style(overflow: f64) -> Option<String> {
     /// Speed in px/s; the keyframes move during 76% of each cycle.
     const MARQUEE_SPEED: f64 = 35.;
@@ -116,7 +101,6 @@ fn marquee_style(overflow: f64) -> Option<String> {
 }
 
 /// Tooltip `(left, top)` below the row, or above when the viewport ends.
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 fn tip_position(row: [f64; 4], tip: (f64, f64), viewport: (f64, f64)) -> (f64, f64) {
     const TIP_GAP: f64 = 4.;
     const VIEWPORT_MARGIN: f64 = 8.;
@@ -134,62 +118,52 @@ fn tip_position(row: [f64; 4], tip: (f64, f64), viewport: (f64, f64)) -> (f64, f
 
 /// Measures each truncated name and anchors the row's full-name tooltip.
 fn reveal(row: &MountedData) {
-    #[cfg(target_arch = "wasm32")]
-    {
-        use wasm_bindgen::JsCast;
-        let Some(row) = row.downcast::<web_sys::Element>() else {
-            return;
+    use wasm_bindgen::JsCast;
+    let Some(row) = row.downcast::<web_sys::Element>() else {
+        return;
+    };
+    let Ok(names) = row.query_selector_all(".cv-marquee") else {
+        return;
+    };
+    let mut truncated = false;
+    for index in 0..names.length() {
+        let Some(name) = names
+            .item(index)
+            .and_then(|node| node.dyn_into::<web_sys::Element>().ok())
+        else {
+            continue;
         };
-        let Ok(names) = row.query_selector_all(".cv-marquee") else {
-            return;
-        };
-        let mut truncated = false;
-        for index in 0..names.length() {
-            let Some(name) = names
-                .item(index)
-                .and_then(|node| node.dyn_into::<web_sys::Element>().ok())
-            else {
-                continue;
-            };
-            let visible = name
-                .parent_element()
-                .map_or(0, |parent| parent.client_width());
-            match marquee_style(f64::from(name.scroll_width() - visible)) {
-                Some(style) => {
-                    let _ = name.set_attribute("style", &style);
-                    let _ = name.set_attribute("data-overflow", "");
-                    truncated = true;
-                }
-                None => {
-                    let _ = name.remove_attribute("style");
-                    let _ = name.remove_attribute("data-overflow");
-                }
+        let visible = name
+            .parent_element()
+            .map_or(0, |parent| parent.client_width());
+        match marquee_style(f64::from(name.scroll_width() - visible)) {
+            Some(style) => {
+                let _ = name.set_attribute("style", &style);
+                let _ = name.set_attribute("data-overflow", "");
+                truncated = true;
+            }
+            None => {
+                let _ = name.remove_attribute("style");
+                let _ = name.remove_attribute("data-overflow");
             }
         }
-        if !truncated {
-            let _ = row.remove_attribute("data-overflow");
-            return;
-        }
-        let _ = row.set_attribute("data-overflow", "");
-        let (Some(window), Ok(Some(tip))) =
-            (web_sys::window(), row.query_selector(".cv-model-tip"))
-        else {
-            return;
-        };
-        let size = |value: Result<wasm_bindgen::JsValue, _>| {
-            value.ok().and_then(|value| value.as_f64()).unwrap_or(0.)
-        };
-        let rect = row.get_bounding_client_rect();
-        let tip_rect = tip.get_bounding_client_rect();
-        let (x, y) = tip_position(
-            [rect.left(), rect.top(), rect.right(), rect.bottom()],
-            (tip_rect.width(), tip_rect.height()),
-            (size(window.inner_width()), size(window.inner_height())),
-        );
-        let _ = tip.set_attribute("style", &format!("left:{x}px;top:{y}px"));
     }
-    #[cfg(not(target_arch = "wasm32"))]
-    let _ = row;
+    if !truncated {
+        let _ = row.remove_attribute("data-overflow");
+        return;
+    }
+    let _ = row.set_attribute("data-overflow", "");
+    let Ok(Some(tip)) = row.query_selector(".cv-model-tip") else {
+        return;
+    };
+    let rect = row.get_bounding_client_rect();
+    let tip_rect = tip.get_bounding_client_rect();
+    let (x, y) = tip_position(
+        [rect.left(), rect.top(), rect.right(), rect.bottom()],
+        (tip_rect.width(), tip_rect.height()),
+        crate::dom::viewport(0.),
+    );
+    let _ = tip.set_attribute("style", &format!("left:{x}px;top:{y}px"));
 }
 
 #[derive(Clone, Debug, PartialEq)]

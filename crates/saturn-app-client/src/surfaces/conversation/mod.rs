@@ -1,6 +1,5 @@
 //! Controlled conversation views; submission and authority belong to adapters.
 mod asks;
-#[cfg(any(target_arch = "wasm32", test))]
 mod caret;
 mod commands;
 mod content;
@@ -14,7 +13,8 @@ mod scroll;
 mod sizing;
 mod views;
 
-pub use asks::InlineAsk;
+use crate::dom;
+use asks::InlineAsk;
 pub use model::*;
 pub use model_picker::{
     ModelPicker, ModelPickerDisplay, ModelPickerGroup, ModelPickerIntent, ModelPickerRow,
@@ -22,11 +22,7 @@ pub use model_picker::{
 pub use scene::{ScenePublication, SceneRow};
 pub use views::{
     ActivityView, AgentErrorNotice, AttachmentPreview, Composer, Conversation, MinimizedRequestTab,
-    RequestView,
 };
 
 #[cfg(test)]
 mod tests;
-
-#[cfg(test)]
-mod request_markdown_tests;

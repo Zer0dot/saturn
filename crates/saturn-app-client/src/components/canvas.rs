@@ -13,9 +13,7 @@ use crate::net::ws;
 
 /// Rendered `#canvas` size; 1000×700 before first paint.
 pub(crate) fn canvas_size() -> (f64, f64) {
-    web_sys::window()
-        .and_then(|w| w.document())
-        .and_then(|d| d.get_element_by_id("canvas"))
+    saturn_app_client::dom::by_id("canvas")
         .map(|el| {
             let rect = el.get_bounding_client_rect();
             (rect.width(), rect.height())

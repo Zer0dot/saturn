@@ -3,6 +3,7 @@
 use dioxus::prelude::*;
 
 use crate::components::canvas::canvas_size;
+use crate::components::shell::corner_brackets;
 use crate::models::{CameraState, UiState};
 
 #[component]
@@ -25,10 +26,7 @@ pub fn CameraHud() -> Element {
                     border: 1px solid var(--border); border-radius: 2px; \
                     font-family: 'JetBrains Mono', monospace; font-size: 10px; \
                     letter-spacing: 0.12em;",
-            span { class: "brk tl" }
-            span { class: "brk tr" }
-            span { class: "brk bl" }
-            span { class: "brk br" }
+            {corner_brackets()}
 
             HudPair { label: "ZOOM", value: format!("{:.2}×", cam.zoom) }
             span { class: "text-mute opacity-40", "·" }

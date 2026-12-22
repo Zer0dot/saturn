@@ -1,6 +1,7 @@
 use dioxus::prelude::*;
 
 use crate::components::shell::settings_modal::save_flow::{self, flash_saved, SaveMark};
+use crate::helpers::hooks::set_if_mounted;
 use crate::models::{
     parse_override_inputs, GlobalContextConfig, ModelContextOverride, ModelContextState, ToastState,
 };
@@ -84,9 +85,7 @@ pub fn ModelRowEditor(
         wasm_bindgen_futures::spawn_local(async move {
             let res = api::delete_model_context(&model).await;
             let ok = finish_write(res, &mut model_context, &mut toasts).await;
-            if let Ok(mut s) = saving.try_write() {
-                *s = false;
-            }
+            set_if_mounted(saving, false);
             if ok {
                 flash_saved(just_saved);
             }
@@ -264,13 +263,13 @@ struct Editor {
 async fn save_loop(model: String, has_override: bool, ed: Editor) {
     let Editor {
         inputs,
-        mut synced,
+        synced,
         mut model_context,
         mut toasts,
-        mut saving,
+        saving,
         mut dirty,
         just_saved,
-        mut error_msg,
+        error_msg,
     } = ed;
     // Tracks server truth across coalesced re-runs so a clear that lands after
     // a create in the same loop still DELETEs instead of taking the skip branch.
@@ -329,9 +328,7 @@ async fn save_loop(model: String, has_override: bool, ed: Editor) {
             }
             Err(msg) => {
                 decrement_pending(&mut model_context);
-                if let Ok(mut e) = error_msg.try_write() {
-                    *e = Some(msg);
-                }
+                set_if_mounted(error_msg, Some(msg));
             }
         }
         let rerun = dirty
@@ -345,9 +342,9 @@ async fn save_loop(model: String, has_override: bool, ed: Editor) {
     // Advance the resync baseline so a later Clear/edit diffs against what we
     // actually persisted — otherwise an add-then-Clear resurrects the override.
     if let Some(c) = committed {
-        let _ = synced.try_write().map(|mut s| *s = Some((model, c)));
+        set_if_mounted(synced, Some((model, c)));
     }
-    let _ = saving.try_write().map(|mut s| *s = false);
+    set_if_mounted(saving, false);
 }
 
 fn opt_to_string(v: Option<u64>) -> String {

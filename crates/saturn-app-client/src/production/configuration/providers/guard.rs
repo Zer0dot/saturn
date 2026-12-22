@@ -1,3 +1,5 @@
+use super::super::sections::SectionTarget;
+use saturn_app_client::surfaces::settings::providers::FormStatus;
 use std::collections::BTreeMap;
 
 #[derive(Clone, Default, Debug)]
@@ -27,6 +29,28 @@ impl Guards {
     }
     pub fn busy(&self) -> bool {
         self.targets.values().any(|target| target.pending)
+    }
+    pub fn status(&self, id: &str, loading: bool) -> FormStatus {
+        let target = self.targets.get(id).cloned().unwrap_or_default();
+        FormStatus {
+            pending: self.busy() || loading,
+            dirty: target.dirty,
+            error: target.error,
+            note: target.note,
+        }
+    }
+    pub fn section_targets(&self, label: fn(&str) -> String) -> Vec<SectionTarget> {
+        self.targets
+            .iter()
+            .map(|(id, target)| SectionTarget {
+                id: id.clone(),
+                label: label(id),
+                dirty: target.dirty,
+                pending: target.pending,
+                needs_guard: target.unknown,
+                error: target.error.clone(),
+            })
+            .collect()
     }
     pub fn begin(&mut self, id: &str) -> Option<u64> {
         if self.busy() {

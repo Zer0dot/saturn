@@ -1,5 +1,5 @@
 use super::*;
-use crate::ui::markdown::render_markdown;
+use crate::ui::markdown::{markdown_to_plain, render_markdown};
 use crate::ui::{ActionButton, ButtonTone};
 use dioxus::prelude::*;
 use std::collections::HashMap;
@@ -35,8 +35,7 @@ impl QuestionNavigation {
 fn batch(entry: &TranscriptEntry) -> Option<&str> {
     match entry {
         TranscriptEntry::Request(request)
-            if matches!(request.content, RequestContent::Questions(_))
-                && !matches!(request.state, RequestState::Resolved { .. }) =>
+            if matches!(request.content, RequestContent::Questions(_)) =>
         {
             Some(&request.id)
         }
@@ -59,7 +58,7 @@ pub(super) fn use_batches(
     let conversation = display.id.clone();
     let index = navigation.read().active(&conversation, &ids, restored);
     let active = ids.get(index).cloned();
-    let rendered = use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(None)));
+    let rendered = super::views::use_cell(|| None);
     let before = rendered.replace(active.clone());
     let focus = before
         .as_deref()
@@ -133,19 +132,9 @@ fn answer_enter(next: Option<usize>, modifiers: Modifiers, repeat: bool, composi
 }
 
 fn focus_control(id: &str) {
-    #[cfg(target_arch = "wasm32")]
-    {
-        use wasm_bindgen::JsCast;
-        if let Some(element) = web_sys::window()
-            .and_then(|w| w.document())
-            .and_then(|d| d.get_element_by_id(id))
-            .and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok())
-        {
-            let _ = element.focus();
-        }
+    if let Some(element) = crate::dom::element::<web_sys::HtmlElement>(id) {
+        let _ = element.focus();
     }
-    #[cfg(not(target_arch = "wasm32"))]
-    let _ = id;
 }
 
 #[component]
@@ -165,7 +154,10 @@ pub(super) fn Questions(
         .unwrap_or_default()
         .min(questions.len().saturating_sub(1));
     let question = questions.get(index);
-    let answered = matches!(state, RequestState::Resolved { .. });
+    let prompts: Vec<_> = questions
+        .iter()
+        .map(|item| markdown_to_plain(&item.prompt))
+        .collect();
     let count = questions.len();
     let next = next_open(&questions, index);
     let ready = !blocked && question.is_some_and(QuestionDisplay::complete);
@@ -210,82 +202,78 @@ pub(super) fn Questions(
         if count > 1 {
             div { class: "cv-question-tabs", role: "group", aria_label: "Questions",
                 onkeydown: move |event| navigate.call(event),
-                for (i, item) in questions.iter().enumerate() {
+                for (i, (item, prompt)) in questions.iter().zip(&prompts).enumerate() {
                     button { key: "{i}", r#type: "button", id: "{id}-tab-{i}", aria_pressed: (index == i).to_string(),
-                        aria_label: format!("Question {} of {count}: {}", i+1, crate::ui::markdown::markdown_to_plain(&item.prompt)),
-                        class: if item.complete() || answered { "cv-complete" } else { "" },
+                        aria_label: format!("Question {} of {count}: {prompt}", i+1),
+                        class: if item.complete() { "cv-complete" } else { "" },
                         onclick: move |_| select.call(i),
-                        if item.complete() || answered { "✓" } else { "{i + 1}" }
-                        span { "{crate::ui::markdown::markdown_to_plain(&item.prompt)}" }
+                        if item.complete() { "✓" } else { "{i + 1}" }
+                        span { "{prompt}" }
                     }
                 }
             }
         }
         for question in question.into_iter() {
             fieldset { key: "{id}-{index}", class: "cv-question", disabled: blocked,
-                legend { class: "cv-sr-only", "{crate::ui::markdown::markdown_to_plain(&question.prompt)}" }
+                legend { class: "cv-sr-only", "{prompts[index]}" }
                 div { class: "cv-request-markdown cv-question-prompt", {render_markdown(&question.prompt)} }
-                if let RequestState::Resolved { answers, .. } = &state {
-                    p { class: "cv-answer", "{answers.get(index).cloned().unwrap_or_default()}" }
-                } else {
-                    div { class: "cv-options", onkeydown: move |event| navigate.call(event),
-                        for (oi, option) in question.options.iter().enumerate() {
-                            div { class: "cv-option",
-                                div { class: "cv-request-markdown cv-option-content", {render_markdown(option)} }
-                                // A sibling selection target keeps Markdown links and code-copy
-                                // controls out of a nested button and preserves the raw answer.
-                                button { r#type: "button", class: "cv-option-select", id: "{id}-option-{index}-{oi}",
-                                    aria_label: crate::ui::markdown::markdown_to_plain(option),
-                                    aria_pressed: (question.draft == *option).to_string(),
-                                    disabled: question.withholds(option),
-                                    onkeydown: {
-                                        let id = id.clone();
-                                        move |event: KeyboardEvent| {
-                                            if count < 2 || !event.modifiers().is_empty() { return; }
-                                            let to = match event.key() {
-                                                Key::ArrowUp => oi.saturating_sub(1),
-                                                Key::ArrowDown => oi + 1,
-                                                Key::Enter if event.is_auto_repeating() => { event.prevent_default(); return; }
-                                                _ => return,
-                                            };
-                                            event.prevent_default(); event.stop_propagation();
-                                            if to == options { focus_control(&format!("{id}-answer-{index}")); }
-                                            else { focus_control(&format!("{id}-option-{index}-{to}")); }
-                                        }
-                                    },
-                                    onclick: {
-                                        let id = id.clone();
-                                        let option = option.clone();
-                                        move |_| {
-                                            on_intent.call(ConversationIntent::AnswerDraft { request_id: id.clone(), question: index, text: option.clone() });
-                                            if let Some(i) = next.filter(|_| !option.trim().is_empty()) { select.call(i); }
-                                        }
-                                    },
-                                }
+                div { class: "cv-options", onkeydown: move |event| navigate.call(event),
+                    for (oi, option) in question.options.iter().enumerate() {
+                        div { class: "cv-option",
+                            div { class: "cv-request-markdown cv-option-content", {render_markdown(option)} }
+                            // A sibling selection target keeps Markdown links and code-copy
+                            // controls out of a nested button and preserves the raw answer.
+                            button { r#type: "button", class: "cv-option-select", id: "{id}-option-{index}-{oi}",
+                                aria_label: markdown_to_plain(option),
+                                aria_pressed: (question.draft == *option).to_string(),
+                                disabled: question.withholds(option),
+                                onkeydown: {
+                                    let id = id.clone();
+                                    move |event: KeyboardEvent| {
+                                        if count < 2 || !event.modifiers().is_empty() { return; }
+                                        let to = match event.key() {
+                                            Key::ArrowUp => oi.saturating_sub(1),
+                                            Key::ArrowDown => oi + 1,
+                                            Key::Enter if event.is_auto_repeating() => { event.prevent_default(); return; }
+                                            _ => return,
+                                        };
+                                        event.prevent_default(); event.stop_propagation();
+                                        if to == options { focus_control(&format!("{id}-answer-{index}")); }
+                                        else { focus_control(&format!("{id}-option-{index}-{to}")); }
+                                    }
+                                },
+                                onclick: {
+                                    let id = id.clone();
+                                    let option = option.clone();
+                                    move |_| {
+                                        on_intent.call(ConversationIntent::AnswerDraft { request_id: id.clone(), question: index, text: option.clone() });
+                                        if let Some(i) = next.filter(|_| !option.trim().is_empty()) { select.call(i); }
+                                    }
+                                },
                             }
                         }
                     }
-                    label { class: "cv-sr-only", r#for: format!("{id}-answer-{index}"), "Answer: {crate::ui::markdown::markdown_to_plain(&question.prompt)}" }
-                    textarea { id: format!("{id}-answer-{index}"), class: "cv-input cv-answer-input", placeholder: "Your answer…", value: question.draft.clone(),
-                        onkeydown: move |event: KeyboardEvent| {
-                            let shortcut = answer_enter(
-                                next, event.modifiers(),
-                                event.is_auto_repeating(), event.is_composing(),
-                            );
-                            if event.key() == Key::Enter && shortcut {
-                                event.prevent_default(); event.stop_propagation();
-                                if ready { advance.call(()); }
-                            }
-                        },
-                        oninput: {
-                            let id = id.clone();
-                            move |event| on_intent.call(ConversationIntent::AnswerDraft { request_id: id.clone(), question: index, text: event.value() })
+                }
+                label { class: "cv-sr-only", r#for: format!("{id}-answer-{index}"), "Answer: {prompts[index]}" }
+                textarea { id: format!("{id}-answer-{index}"), class: "cv-input cv-answer-input", placeholder: "Your answer…", value: question.draft.clone(),
+                    onkeydown: move |event: KeyboardEvent| {
+                        let shortcut = answer_enter(
+                            next, event.modifiers(),
+                            event.is_auto_repeating(), event.is_composing(),
+                        );
+                        if event.key() == Key::Enter && shortcut {
+                            event.prevent_default(); event.stop_propagation();
+                            if ready { advance.call(()); }
                         }
+                    },
+                    oninput: {
+                        let id = id.clone();
+                        move |event| on_intent.call(ConversationIntent::AnswerDraft { request_id: id.clone(), question: index, text: event.value() })
                     }
                 }
             }
         }
-        if !answered && count > 0 {
+        if count > 0 {
             div { class: "cv-actions",
                 ActionButton { label: if next.is_some() { "Next" } else if count > 1 { "Submit answers" } else { "Submit answer" }, tone: ButtonTone::Primary,
                     disabled: !ready,

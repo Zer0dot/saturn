@@ -1,18 +1,14 @@
 //! Ctrl+E palette: filters agents by name and centers the camera on a pick.
 
 use dioxus::prelude::*;
-use wasm_bindgen::JsCast;
+use saturn_app_client::dom::{element, on_next_frame};
 
 use crate::components::canvas::{camera_centered_on, canvas_size};
-use crate::components::shell::ModalBackdrop;
+use crate::components::shell::{corner_brackets, ModalBackdrop};
+use crate::helpers::format::short_id;
 use crate::models::{CameraState, GraphState, NodePositions, UiState};
 
 const LAUNCHER_INPUT_ID: &str = "agent-launcher-input";
-
-/// First 8 bytes of an id (ids are ASCII UUIDs).
-pub(crate) fn short_id(id: &str) -> &str {
-    &id[..8.min(id.len())]
-}
 
 /// Mounts `LauncherInner` only while open so its hooks reset on each open.
 #[component]
@@ -38,14 +34,9 @@ fn LauncherInner() -> Element {
     let mut selected_idx = use_signal(|| 0usize);
 
     use_hook(|| {
-        crate::helpers::dom::next_frame(|| {
-            if let Some(el) = web_sys::window()
-                .and_then(|w| w.document())
-                .and_then(|d| d.get_element_by_id(LAUNCHER_INPUT_ID))
-            {
-                if let Ok(input) = el.dyn_into::<web_sys::HtmlInputElement>() {
-                    let _ = input.focus();
-                }
+        on_next_frame(|| {
+            if let Some(input) = element::<web_sys::HtmlInputElement>(LAUNCHER_INPUT_ID) {
+                let _ = input.focus();
             }
         });
     });
@@ -87,10 +78,7 @@ fn LauncherInner() -> Element {
             div {
                 class: "relative shadow-2xl w-[400px] max-h-[60vh] flex flex-col overflow-hidden",
                 style: "background-color: rgba(20,26,36,0.85); backdrop-filter: blur(8px); border: 1px solid rgba(212,168,87,0.55); border-radius: 2px;",
-                span { class: "brk tl" }
-                span { class: "brk tr" }
-                span { class: "brk bl" }
-                span { class: "brk br" }
+                {corner_brackets()}
 
                 input {
                     id: LAUNCHER_INPUT_ID,

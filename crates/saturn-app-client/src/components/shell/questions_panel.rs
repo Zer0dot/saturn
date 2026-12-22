@@ -2,17 +2,16 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use dioxus::prelude::*;
-use wasm_bindgen::JsCast;
 
 use super::question_answer::{
     focus_element, is_credential_purpose, submit_user_answer, BatchedQuestionForm,
     QuestionAnswerControls, QuestionText, UserAnswer,
 };
-use super::{tool_approval::ToolApprovalControls, QUESTIONS_PANEL_ANCHOR_ID};
-use crate::helpers::dom::{add_listener, next_frame, ListenerHandle};
+use super::{corner_brackets, tool_approval::ToolApprovalControls, QUESTIONS_PANEL_ANCHOR_ID};
 use crate::models::{
     AskUserState, CurrentUserState, PendingSendsState, ToastState, UiState, TOOL_APPROVAL_PURPOSE,
 };
+use saturn_app_client::dom::{active, add_listener, by_id, on_next_frame, set_popover, Listener};
 
 const PANEL_ID: &str = "questions-panel";
 
@@ -21,10 +20,7 @@ const PANEL_ID: &str = "questions-panel";
 /// option. Scoped to one card so a later batch can't outrank it;
 /// `.answer-option` excludes header chrome (Dismiss).
 fn focus_first_answer() {
-    let Some(panel) = web_sys::window()
-        .and_then(|w| w.document())
-        .and_then(|d| d.get_element_by_id(PANEL_ID))
-    else {
+    let Some(panel) = by_id(PANEL_ID) else {
         return;
     };
     let scope = panel
@@ -49,68 +45,47 @@ fn focus_first_answer() {
 #[component]
 pub fn QuestionsPanel() -> Element {
     let mut ui = use_context::<Signal<UiState>>();
-    let listener = use_hook(|| Rc::new(RefCell::new(None::<ListenerHandle>)));
+    let listener = use_hook(|| Rc::new(RefCell::new(None::<Listener>)));
 
     // A show branch would race light-dismiss (mousedown may desync signal from popover).
     use_effect(move || {
-        if ui.read().questions_panel_open {
+        let open = ui.read().questions_panel_open;
+        if open || !set_popover(PANEL_ID, false) {
             return;
         }
-        let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
-            return;
-        };
-        let Some(elem) = doc.get_element_by_id(PANEL_ID) else {
-            return;
-        };
-        if !elem.matches(":popover-open").unwrap_or(false) {
-            return;
-        }
-        let _ = js_sys::Reflect::get(&elem, &"hidePopover".into())
-            .and_then(|f| f.dyn_into::<js_sys::Function>())
-            .and_then(|f| f.call0(&elem));
         // Restores focus to the anchor only on programmatic close; clicks already moved it.
-        let focus_in_panel = doc
-            .active_element()
+        let focus_in_panel = active()
             .is_some_and(|active| matches!(active.closest(&format!("#{PANEL_ID}")), Ok(Some(_))));
         if focus_in_panel {
-            focus_element(doc.get_element_by_id(QUESTIONS_PANEL_ANCHOR_ID));
+            focus_element(by_id(QUESTIONS_PANEL_ANCHOR_ID));
         }
     });
 
     // Deferred a frame so the popover element exists.
-    use_hook({
-        let listener = listener.clone();
-        move || {
-            next_frame(move || {
-                let Some(elem) = web_sys::window()
-                    .and_then(|w| w.document())
-                    .and_then(|d| d.get_element_by_id(PANEL_ID))
-                else {
+    use_hook(move || {
+        on_next_frame(move || {
+            let Some(elem) = by_id(PANEL_ID) else {
+                return;
+            };
+            let handle = add_listener(&elem.into(), "toggle", move |evt| {
+                let new_state = js_sys::Reflect::get(&evt, &"newState".into())
+                    .ok()
+                    .and_then(|v| v.as_string())
+                    .unwrap_or_default();
+                let open = new_state == "open";
+                if !open && new_state != "closed" {
                     return;
-                };
-                let handle = add_listener(&elem.into(), "toggle", move |evt| {
-                    let new_state = js_sys::Reflect::get(&evt, &"newState".into())
-                        .ok()
-                        .and_then(|v| v.as_string())
-                        .unwrap_or_default();
-                    let open = new_state == "open";
-                    if !open && new_state != "closed" {
-                        return;
-                    }
-                    if ui.peek().questions_panel_open != open {
-                        ui.write().questions_panel_open = open;
-                    }
-                    if open {
-                        // After the popover paints, focus the first answer control.
-                        next_frame(focus_first_answer);
-                    }
-                });
-                *listener.borrow_mut() = Some(handle);
+                }
+                if ui.peek().questions_panel_open != open {
+                    ui.write().questions_panel_open = open;
+                }
+                if open {
+                    // After the popover paints, focus the first answer control.
+                    on_next_frame(focus_first_answer);
+                }
             });
-        }
-    });
-    use_drop(move || {
-        listener.borrow_mut().take();
+            *listener.borrow_mut() = Some(handle);
+        });
     });
 
     // Same agent_panel_font_scale knob as AgentPanel; applied to an inner wrapper so
@@ -124,10 +99,7 @@ pub fn QuestionsPanel() -> Element {
             class: "fixed top-14 right-4 z-50 shadow-2xl m-0 overflow-hidden",
             // bottom/left cleared: UA `inset:0` else left:0 beats right:1rem (top-left).
             style: "width: 400px; max-width: calc(100vw - 2rem); max-height: calc(100vh - 6rem); bottom: auto; left: auto; background-color: rgba(20,26,36,0.85); backdrop-filter: blur(8px); border: 1px solid rgba(212,168,87,0.55); border-radius: 2px;",
-            span { class: "brk tl" }
-            span { class: "brk tr" }
-            span { class: "brk bl" }
-            span { class: "brk br" }
+            {corner_brackets()}
 
             QuestionsContent { font_scale }
         }
@@ -138,11 +110,7 @@ pub fn QuestionsPanel() -> Element {
 fn QuestionsContent(font_scale: f64) -> Element {
     let ask_user = use_context::<Signal<AskUserState>>();
     let current_user = use_context::<Signal<CurrentUserState>>();
-    let my_id = current_user
-        .read()
-        .user
-        .as_ref()
-        .map(|user| user.id.clone());
+    let my_id = current_user.read().id();
     let pending = ask_user.read().questions_for_user(my_id.as_deref());
 
     rsx! {

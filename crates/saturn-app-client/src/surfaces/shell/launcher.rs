@@ -50,9 +50,6 @@ fn pointer_moved(previous: &mut Option<(f64, f64)>, point: (f64, f64)) -> bool {
     *previous = Some(point);
     moved
 }
-fn short_id(id: &str) -> String {
-    id.chars().take(8).collect()
-}
 
 #[component]
 fn Highlight(name: String, query: String) -> Element {
@@ -177,7 +174,7 @@ pub(super) fn AgentLauncher(
                             onclick: { let agent_id=agent.id.clone(); move |_| on_intent.call(ShellIntent::SelectAgent(agent_id.clone())) },
                             span { class: "ui-shell-launcher-avatar", aria_hidden: "true", AgentAvatar { agent: agent.clone() } }
                             span { class: "ui-shell-launcher-name", Highlight { name: agent.name.clone(), query: query.clone() } }
-                            span { class: "ui-shell-launcher-id", title: agent.id.clone(), Highlight { name: short_id(&agent.id), query: query.clone() } }
+                            span { class: "ui-shell-launcher-id", title: agent.id.clone(), Highlight { name: agent.id.chars().take(8).collect::<String>(), query: query.clone() } }
                             span { class: "ui-shell-launcher-enter", aria_hidden: "true", "↵" }
                         }
                     }
@@ -193,42 +190,31 @@ pub(super) fn AgentLauncher(
     }
 }
 fn scroll_result(id: &str) {
-    #[cfg(target_arch = "wasm32")]
-    if let Some(element) = web_sys::window()
-        .and_then(|window| window.document())
-        .and_then(|document| document.get_element_by_id(id))
-    {
-        if let Some(parent) = element.parent_element() {
-            let target = element.get_bounding_client_rect();
-            let bounds = parent.get_bounding_client_rect();
-            let delta = if target.top() < bounds.top() {
-                target.top() - bounds.top()
-            } else if target.bottom() > bounds.bottom() {
-                target.bottom() - bounds.bottom()
-            } else {
-                0.
-            };
-            parent.set_scroll_top(parent.scroll_top() + delta.round() as i32);
-        }
+    let Some(element) = crate::dom::by_id(id) else {
+        return;
+    };
+    if let Some(parent) = element.parent_element() {
+        let target = element.get_bounding_client_rect();
+        let bounds = parent.get_bounding_client_rect();
+        let delta = if target.top() < bounds.top() {
+            target.top() - bounds.top()
+        } else if target.bottom() > bounds.bottom() {
+            target.bottom() - bounds.bottom()
+        } else {
+            0.
+        };
+        parent.set_scroll_top(parent.scroll_top() + delta.round() as i32);
     }
-    #[cfg(not(target_arch = "wasm32"))]
-    let _ = id;
 }
 #[cfg(test)]
 mod tests {
     use super::*;
     fn agent(id: &str, name: &str) -> AgentRow {
         AgentRow {
-            avatar_src: None,
             id: id.into(),
             name: name.into(),
-            role: String::new(),
             initial: "A".into(),
-            shape: super::super::AvatarShape::Circle,
-            depth: 0,
-            status: super::super::AgentStatus::Idle,
-            stale: false,
-            favorite: false,
+            ..Default::default()
         }
     }
     #[test]

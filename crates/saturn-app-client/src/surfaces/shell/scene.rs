@@ -1,7 +1,6 @@
 use super::{StartOperation, StartPhase};
 use dioxus::prelude::*;
 
-// Exact approved v39 line breaks and per-glyph timeline.
 const LINES: [&str; 3] = [
     "Living is worthwhile if one can",
     "contribute in some small way to this",

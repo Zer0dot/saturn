@@ -1,34 +1,17 @@
-//! Render a watcher integration as a single human-readable line for the
-//! Integrations row + detail modal. Cadence + most-relevant-status mix:
-//! "Continuous, last fired 2m ago" / "Every 30s, never fired" /
-//! "Every 30s (paused)" / "Every 30s (errors: 3)".
+//! One-line watcher summary: cadence plus the most relevant status.
 
 use crate::helpers::format::relative_time;
 use crate::models::{Integration, IntegrationConfig};
 
-/// Convert `interval_seconds` to a human cadence; `0` = continuous mode
-/// (re-issue immediately on exit, for long-poll APIs).
+/// Human cadence for `interval_seconds`; `0` is continuous (long-poll) mode.
 pub fn humanize_interval(seconds: u32) -> String {
-    if seconds == 0 {
-        return "Continuous".to_string();
-    }
-    if seconds < 60 {
-        return format!("Every {seconds}s");
-    }
-    if seconds < 3600 {
-        let m = seconds / 60;
-        let s = seconds % 60;
-        if s == 0 {
-            return format!("Every {m}m");
-        }
-        return format!("Every {m}m {s}s");
-    }
-    let h = seconds / 3600;
-    let m = (seconds % 3600) / 60;
-    if m == 0 {
-        format!("Every {h}h")
-    } else {
-        format!("Every {h}h {m}m")
+    match (seconds / 3600, seconds % 3600 / 60, seconds % 60) {
+        (0, 0, 0) => "Continuous".to_string(),
+        (0, 0, s) => format!("Every {s}s"),
+        (0, m, 0) => format!("Every {m}m"),
+        (0, m, s) => format!("Every {m}m {s}s"),
+        (h, 0, _) => format!("Every {h}h"),
+        (h, m, _) => format!("Every {h}h {m}m"),
     }
 }
 
@@ -47,7 +30,6 @@ pub fn human_readable_watcher(integration: &Integration) -> String {
         return format!("{cadence} (errors: {})", cfg.consecutive_errors);
     }
 
-    // Prefer envelope-side last_fire_at; fall back to nothing if absent.
     if let Some(last_fire) = integration.last_fire_at {
         return format!("{cadence}, last fired {}", relative_time(last_fire as f64));
     }
@@ -58,4 +40,22 @@ pub fn human_readable_watcher(integration: &Integration) -> String {
         );
     }
     format!("{cadence}, never fired")
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn intervals_render_as_the_largest_two_units() {
+        for (seconds, cadence) in [
+            (0, "Continuous"),
+            (45, "Every 45s"),
+            (60, "Every 1m"),
+            (90, "Every 1m 30s"),
+            (3600, "Every 1h"),
+            (3659, "Every 1h"),
+            (3725, "Every 1h 2m"),
+        ] {
+            assert_eq!(super::humanize_interval(seconds), cadence);
+        }
+    }
 }

@@ -285,7 +285,7 @@ impl Asks {
         };
         self.state.write().errors.remove(&target);
         spawn(async move {
-            let Some(response) = super::dispatch::if_current(
+            let Some(response) = crate::production::dispatch::if_current(
                 || self.dispatch_current(&ticket, &target),
                 || api::ask_agent(&target, &text, &[]),
             )
@@ -532,7 +532,7 @@ impl Asks {
             request_id
         };
         spawn(async move {
-            let result = super::dispatch::if_current(
+            let result = crate::production::dispatch::if_current(
                 || self.dispatch_current(&ticket, &target),
                 || api::follow_up_ask(&exchange.latest_fork_id, &text, &request_id),
             )
@@ -578,7 +578,7 @@ impl Asks {
         };
         self.state.write().exchange_errors.remove(&exchange_id);
         spawn(async move {
-            let result = super::dispatch::if_current(
+            let result = crate::production::dispatch::if_current(
                 || self.dispatch_current(&ticket, &target),
                 || api::continue_conversation(&exchange.latest_fork_id, None),
             )
@@ -976,7 +976,6 @@ fn project_ask_activity(
         respondent: respondent.clone(),
         question: question.question.clone(),
         answer: None,
-        delivery: AskDelivery::Snapshot,
         presentation: AskPresentation::SeparateQuestion {
             answer_follows: resolved,
         },
@@ -1719,7 +1718,7 @@ pub(super) mod ask_view_tests {
             assert!(!asks.read_current(&read));
             rsx! {}
         }
-        VirtualDom::new(check).rebuild_in_place();
+        crate::helpers::testing::check_component(check);
     }
 
     fn root() -> Element {
@@ -1748,6 +1747,6 @@ pub(super) mod ask_view_tests {
 
     #[test]
     fn user_skill_dispatch_precedes_inline_ask_grouping_even_for_same_exchange() {
-        VirtualDom::new(root).rebuild_in_place();
+        crate::helpers::testing::check_component(root);
     }
 }

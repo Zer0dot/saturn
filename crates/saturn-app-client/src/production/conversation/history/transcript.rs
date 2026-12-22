@@ -41,7 +41,6 @@ pub(in super::super) fn entries_with_stream(
     rows: &[crate::models::HistoryEntry],
     asks: Vec<Timed<TranscriptEntry>>,
     agent: &str,
-    _name: &str,
     me: &str,
     stream: Option<&str>,
 ) -> Vec<TranscriptEntry> {
@@ -209,7 +208,9 @@ fn coalesce_activities(entries: Vec<TranscriptEntry>) -> Vec<TranscriptEntry> {
 mod timeline_projection_tests {
     use super::super::{event_ids, HistoryEpoch, View};
     use super::*;
-    use crate::models::{AskedQuestion, AskedQuestionStatus, Asker, HistoryEntry};
+    use crate::models::{
+        AskedQuestion, AskedQuestionStatus, Asker, HistoryEntry, HistoryMode, HistorySyncResponse,
+    };
     use crate::production::conversation::asks::project_ask;
 
     #[test]
@@ -222,7 +223,7 @@ mod timeline_projection_tests {
             {"role":"Tool","created_at":4,"seq":4,"content":[{"ToolResponse":{"call_id":"second","content":{"scene_id":scene["scene_id"],"title":"Sketch","revision":2}}}]}
         ])).unwrap();
         for owner in ["a", "b"] {
-            let entries = entries_with_stream(&rows, vec![], owner, "Artist", "me", None);
+            let entries = entries_with_stream(&rows, vec![], owner, "me", None);
             assert!(
                 matches!(&entries[..], [TranscriptEntry::Assistant { .. }, TranscriptEntry::Activity(call), TranscriptEntry::Scene { agent_id, scene: card, .. }, TranscriptEntry::Activity(result), TranscriptEntry::Scene { scene: update, .. }]
                 if call.events.len() == 1 && result.events.len() == 1 && agent_id == owner && !card.reference && card.revision == 2 && update.reference)
@@ -386,10 +387,12 @@ mod timeline_projection_tests {
             generation: 3,
             ..Default::default()
         };
+        let page =
+            |rows, cursor| HistorySyncResponse::test_page(HistoryMode::Older, 40, rows, cursor);
         let mut previous = None;
         for seq in [40, 30, 20] {
-            view.snapshot.entries = vec![row(seq, seq as f64)];
-            view.snapshot.offset += 10;
+            view.snapshot
+                .commit(&page(vec![row(seq, seq as f64)], Some(seq)), 0);
             let entries = project(&view.snapshot.entries, ask(false), None);
             assert_eq!(entries[0].id(), "ask-cb");
             let cursor = view.older_cursor().unwrap();
@@ -397,11 +400,11 @@ mod timeline_projection_tests {
             assert_ne!(previous, Some(cursor.clone()));
             previous = Some(cursor);
         }
-        view.snapshot.entries = vec![];
-        assert!(view.older_cursor().unwrap().before_seq.is_none());
-        assert_eq!(view.older_cursor().unwrap().offset, 30);
+        view.snapshot.commit(&page(vec![], None), 0);
+        let exhausted = view.older_cursor();
+        assert!(exhausted.as_ref().unwrap().before_seq.is_none());
         view.generation += 1;
-        assert_ne!(view.older_cursor(), previous);
+        assert_ne!(view.older_cursor(), exhausted);
     }
     #[test]
     fn actual_projectors_merge_history_ask_human_and_later_snapshot_answer() {
@@ -418,7 +421,6 @@ mod timeline_projection_tests {
             panic!("ask")
         };
         assert!(question.answer.is_none());
-        assert!(question.delivery == AskDelivery::Snapshot);
         let TranscriptEntry::Activity(answer) = &entries[3] else {
             panic!("answer")
         };
@@ -427,7 +429,6 @@ mod timeline_projection_tests {
         };
         assert_eq!(answer.answer.as_deref(), Some("answer"));
         assert_eq!(answer.presentation, AskPresentation::SeparateAnswer);
-        assert!(answer.delivery == AskDelivery::Snapshot);
     }
     #[test]
     fn old_ask_does_not_append_after_current_history_or_stream() {
@@ -453,7 +454,7 @@ mod timeline_projection_tests {
         asks: Vec<Timed<TranscriptEntry>>,
         stream: Option<&str>,
     ) -> Vec<TranscriptEntry> {
-        entries_with_stream(rows, asks, "agent", "Agent", "u", stream)
+        entries_with_stream(rows, asks, "agent", "u", stream)
     }
     fn replaced(
         rows: &[HistoryEntry],

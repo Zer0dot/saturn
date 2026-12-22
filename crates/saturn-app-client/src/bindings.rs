@@ -1,11 +1,12 @@
 //! Shared settings controller for both shells. Only local edits write storage:
 //! echoing another window's unordered JSON map can cause a storage event loop.
 use crate::{
-    helpers::{dom, storage},
+    helpers::storage,
     models::{Action, KeyBinding, Keymap},
     settings::KEYMAP_SETTINGS_KEY,
 };
 use dioxus::prelude::*;
+use saturn_app_client::dom;
 use std::rc::Rc;
 use wasm_bindgen::JsCast;
 
@@ -141,11 +142,11 @@ pub fn use_editor() -> Editor {
             let _ = html.toggle_attribute_with_force("data-saturn-key-capture", action.is_some());
         }
         if let (Some(action), Some(window)) = (action, web_sys::window()) {
-            *listener.borrow_mut() = Some(dom::add_listener_with_capture(
-                window.unchecked_ref(),
+            *listener.borrow_mut() = Some(dom::Listener::new(
+                &window,
                 "keydown",
                 true,
-                move |event| editor.key(action, event),
+                move |event: web_sys::Event| editor.key(action, event),
             ));
         }
     });

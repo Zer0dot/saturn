@@ -7,43 +7,6 @@ static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
 
 const VIEW_BOX: &str = "-70 -50 140 100";
 
-/// One chat chip; `press` is its travel into the pill, `delay` its stagger.
-struct Chip {
-    x: &'static str,
-    y: &'static str,
-    width: &'static str,
-    side: &'static str,
-    press: &'static str,
-    delay: &'static str,
-}
-
-const CHIPS: [Chip; 3] = [
-    Chip {
-        x: "-46",
-        y: "-30",
-        width: "62",
-        side: "far",
-        press: "21.5px",
-        delay: "0s",
-    },
-    Chip {
-        x: "-10",
-        y: "-8.5",
-        width: "56",
-        side: "near",
-        press: "0px",
-        delay: ".12s",
-    },
-    Chip {
-        x: "-46",
-        y: "13",
-        width: "76",
-        side: "far",
-        press: "-21.5px",
-        delay: ".24s",
-    },
-];
-
 #[component]
 pub(super) fn CompactingGlyph() -> Element {
     let id = use_hook(|| format!("cv-compacting-{}", NEXT_ID.fetch_add(1, Ordering::Relaxed)));
@@ -79,10 +42,12 @@ pub(super) fn CompactingGlyph() -> Element {
                     }
                     clipPath { id: "{id}-clip", rect { x: "-38", y: "-10", width: "76", height: "20", rx: "10" } }
                 }
-                for chip in CHIPS {
-                    rect { class: "cv-compacting-chip", x: chip.x, y: chip.y, width: chip.width, height: "17", rx: "8.5",
-                        fill: "url(#{id}-{chip.side})", style: "--cv-press:{chip.press};--cv-delay:{chip.delay}" }
-                }
+                rect { class: "cv-compacting-chip", x: "-46", y: "-30", width: "62", height: "17", rx: "8.5",
+                    fill: "url(#{id}-far)", style: "--cv-press:21.5px;--cv-delay:0s" }
+                rect { class: "cv-compacting-chip", x: "-10", y: "-8.5", width: "56", height: "17", rx: "8.5",
+                    fill: "url(#{id}-near)", style: "--cv-press:0px;--cv-delay:.12s" }
+                rect { class: "cv-compacting-chip", x: "-46", y: "13", width: "76", height: "17", rx: "8.5",
+                    fill: "url(#{id}-far)", style: "--cv-press:-21.5px;--cv-delay:.24s" }
                 g { class: "cv-compacting-pill",
                     rect { x: "-38", y: "-10", width: "76", height: "20", rx: "10", fill: "url(#{id}-pill)" }
                     g { clip_path: "url(#{id}-clip)",

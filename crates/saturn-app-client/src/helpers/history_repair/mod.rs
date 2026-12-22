@@ -8,9 +8,10 @@ use dioxus::prelude::*;
 use gloo_timers::future::TimeoutFuture;
 use schedule::Schedule;
 
-use crate::helpers::{dom::add_listener, files::parse_file_refs};
+use crate::helpers::files::parse_file_refs;
 use crate::models::*;
 use crate::net::api;
+use saturn_app_client::dom::{add_listener, document};
 
 #[derive(Clone, Copy)]
 pub struct Repair {
@@ -33,10 +34,24 @@ pub enum Update {
     Failed(HistorySyncError),
 }
 
+/// Rows to scan for file refs: the whole window when rebuilding the index.
+fn file_index_rows<'a>(
+    mode: HistoryMode,
+    rebuild_files: bool,
+    window: &'a [HistoryEntry],
+    response: &'a [HistoryEntry],
+) -> &'a [HistoryEntry] {
+    if rebuild_files {
+        window
+    } else if mode != HistoryMode::Same {
+        response
+    } else {
+        &[]
+    }
+}
+
 fn visible() -> bool {
-    web_sys::window()
-        .and_then(|w| w.document())
-        .is_some_and(|d| !d.hidden())
+    document().is_some_and(|d| !d.hidden())
 }
 
 pub fn use_history_repair() -> Repair {
@@ -67,9 +82,6 @@ pub fn use_history_repair() -> Repair {
 }
 
 impl Repair {
-    pub fn enabled(self) -> bool {
-        api::history_sync_enabled(&self.user.read())
-    }
     pub fn trigger(mut self) {
         self.schedule.write().trigger(history_now_ms());
     }
@@ -94,7 +106,7 @@ impl Repair {
         let mut files = use_context::<Signal<FilesState>>();
         let scope = use_memo(move || {
             let (agent, generation) = selected();
-            if agent.is_empty() || agent.starts_with("local-") || !self.enabled() {
+            if agent.is_empty() || agent.starts_with("local-") {
                 return None;
             }
             Some(Scope {
@@ -225,20 +237,24 @@ impl Repair {
                         {
                             stream.write().cache.admit(id, &window, now);
                         }
-                        if response.mode != HistoryMode::Same || rebuild_files {
+                        let rows = file_index_rows(
+                            response.mode,
+                            rebuild_files,
+                            &window.entries,
+                            &response.rows,
+                        );
+                        let refs: Vec<_> = rows
+                            .iter()
+                            .flat_map(|row| parse_file_refs(row, id))
+                            .collect();
+                        // Skip the FilesState write when there is nothing to purge or insert.
+                        if rebuild_files || !refs.is_empty() {
                             let mut index = files.write();
                             if rebuild_files {
                                 index.files.retain(|file| file.agent_id != *id);
                             }
-                            let rows = if rebuild_files {
-                                &window.entries
-                            } else {
-                                &response.rows
-                            };
-                            for row in rows {
-                                for file in parse_file_refs(row, id) {
-                                    index.insert_unique(file);
-                                }
+                            for file in refs {
+                                index.insert_unique(file);
                             }
                         }
                         update(Update::Synced(response.mode, window, live));
@@ -264,6 +280,28 @@ impl Repair {
         Self {
             user,
             schedule: use_signal(Schedule::default),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_index_rescans_window_on_rebuild_and_skips_same() {
+        let window = [1, 2].map(|seq| HistoryEntry::test_row(seq, "user", "user"));
+        let response = [HistoryEntry::test_row(3, "user", "user")];
+        for (mode, rebuild, expected) in [
+            (HistoryMode::Same, false, &[][..]),
+            (HistoryMode::Same, true, &[1, 2][..]),
+            (HistoryMode::Replace, true, &[1, 2][..]),
+            (HistoryMode::Append, false, &[3][..]),
+            (HistoryMode::Older, false, &[3][..]),
+        ] {
+            let rows = file_index_rows(mode, rebuild, &window, &response);
+            let seqs: Vec<_> = rows.iter().filter_map(|row| row.seq).collect();
+            assert_eq!(seqs, expected, "{mode:?} rebuild={rebuild}");
         }
     }
 }

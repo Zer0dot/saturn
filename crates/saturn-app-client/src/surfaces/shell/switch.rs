@@ -9,7 +9,10 @@
 //! is never dropped. `AgentSwitch` is provided as context; `target()` is the
 //! agent to highlight while the old one is still under the glass.
 use super::switch_motion::GlassMotion;
+use crate::dom;
 use dioxus::prelude::*;
+use std::rc::Rc;
+use wasm_bindgen::JsCast;
 
 /// Pending selection: agent id and whether it was a direct user selection.
 pub type SwitchSelection = (String, bool);
@@ -92,8 +95,8 @@ impl AgentSwitch {
             return false;
         }
         let shell = self.shell_id.peek().clone();
-        dom::release_focus(&shell);
-        let hole = current.and_then(|current| dom::map_hole(&shell, Some((current, &id))));
+        release_focus(&shell);
+        let hole = current.and_then(|current| map_hole(&shell, Some((current, &id))));
         let mut motion = self.motion;
         motion
             .write()
@@ -130,7 +133,7 @@ pub fn use_agent_switch(shell_id: &str, on_swap: Callback<SwitchSelection>) -> A
     let mut level = use_signal(|| 0.);
     let mut target = use_signal(|| None::<String>);
     let mut hole = use_signal(|| None::<GlassHole>);
-    let refract = use_hook(dom::chromium);
+    let refract = use_hook(chromium);
     let wake = use_coroutine(move |mut rx: UnboundedReceiver<()>| async move {
         use futures_util::StreamExt;
         while rx.next().await.is_some() {
@@ -141,16 +144,19 @@ pub fn use_agent_switch(shell_id: &str, on_swap: Callback<SwitchSelection>) -> A
                 level.set(frame.level);
                 // The incoming composer can move the dock during reveal.
                 if hole.peek().is_some() && target.peek().is_none() {
-                    hole.set(dom::map_hole(&shell_id.peek(), None));
+                    hole.set(map_hole(&shell_id.peek(), None));
                 }
                 if let Some(selection) = frame.swap {
                     let shell = shell_id.peek().clone();
-                    let scroll = dom::drawer_scroll(&shell);
+                    let view = drawer_view(&shell);
+                    let scroll = view.as_ref().map(|view| view.scroll_top());
                     target.set(None);
                     on_swap.call(selection);
                     if let Some(scroll) = scroll {
                         dom::next_frame().await;
-                        dom::restore_drawer_scroll(&shell, scroll);
+                        if let Some(view) = drawer_view(&shell) {
+                            view.set_scroll_top(scroll);
+                        }
                     }
                 }
             }
@@ -167,7 +173,7 @@ pub fn use_agent_switch(shell_id: &str, on_swap: Callback<SwitchSelection>) -> A
         work_map: use_hook(|| CopyValue::new(false)),
         wake,
     };
-    dom::use_input_shield(switch);
+    use_hook(move || Rc::new(shield(switch)));
     use_context_provider(|| switch);
     switch
 }
@@ -219,7 +225,6 @@ pub fn SwitchGlass(switch: AgentSwitch) -> Element {
 
 /// Is `target` inside the region the glass covers (the old agent's content),
 /// excluding the live map? Pure on class/attr chains for testability.
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub(super) fn drops_input(ancestors: &[(&str, bool)]) -> bool {
     let mut covered = false;
     for (class, live) in ancestors {
@@ -236,254 +241,124 @@ pub(super) fn drops_input(ancestors: &[(&str, bool)]) -> bool {
     covered
 }
 
-#[cfg(any(target_arch = "wasm32", test))]
 fn shares_map(members: &str, current: &str, next: &str) -> bool {
     [current, next]
         .iter()
         .all(|id| members.split_whitespace().any(|member| member == *id))
 }
 
-mod dom {
-    use super::*;
+/// `navigator.userAgentData.brands` names Chromium; refraction is Chromium-only.
+fn chromium() -> bool {
+    use wasm_bindgen::JsValue;
+    let get =
+        |value: &JsValue, key: &str| js_sys::Reflect::get(value, &JsValue::from_str(key)).ok();
+    dom::window()
+        .and_then(|window| get(&window.navigator(), "userAgentData"))
+        .and_then(|data| get(&data, "brands"))
+        .filter(|brands| brands.is_object())
+        .is_some_and(|brands| {
+            js_sys::Array::from(&brands).iter().any(|brand| {
+                get(&brand, "brand")
+                    .and_then(|name| name.as_string())
+                    .is_some_and(|name| name.contains("Chromium"))
+            })
+        })
+}
 
-    #[cfg(target_arch = "wasm32")]
-    fn document() -> Option<web_sys::Document> {
-        web_sys::window()?.document()
-    }
-
-    pub fn now() -> f64 {
-        #[cfg(target_arch = "wasm32")]
-        {
-            web_sys::window()
-                .and_then(|window| window.performance())
-                .map(|performance| performance.now())
-                .unwrap_or(0.)
+fn covered(shell: &str, element: &web_sys::Element) -> bool {
+    let mut chain = Vec::new();
+    let mut node = Some(element.clone());
+    while let Some(current) = node {
+        if current.id() == shell {
+            break;
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        0.
+        chain.push((
+            current.class_name(),
+            current.has_attribute("data-switch-members"),
+        ));
+        node = current.parent_element();
     }
+    let chain: Vec<_> = chain.iter().map(|(c, l)| (c.as_str(), *l)).collect();
+    drops_input(&chain)
+}
 
-    /// Resolves with the rAF timestamp (same clock as `now`).
-    pub async fn next_frame() -> f64 {
-        #[cfg(target_arch = "wasm32")]
-        {
-            let promise = js_sys::Promise::new(&mut |resolve, _| {
-                if let Some(window) = web_sys::window() {
-                    let _ = window.request_animation_frame(&resolve);
-                }
-            });
-            wasm_bindgen_futures::JsFuture::from(promise)
-                .await
-                .ok()
-                .and_then(|value| value.as_f64())
-                .unwrap_or_else(now)
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        f64::INFINITY
-    }
-
-    /// `navigator.userAgentData.brands` names Chromium; refraction is Chromium-only.
-    pub fn chromium() -> bool {
-        #[cfg(target_arch = "wasm32")]
-        {
-            use wasm_bindgen::JsValue;
-            let get = |value: &JsValue, key: &str| {
-                js_sys::Reflect::get(value, &JsValue::from_str(key)).ok()
-            };
-            web_sys::window()
-                .and_then(|window| get(&window.navigator(), "userAgentData"))
-                .and_then(|data| get(&data, "brands"))
-                .filter(|brands| brands.is_object())
-                .is_some_and(|brands| {
-                    js_sys::Array::from(&brands).iter().any(|brand| {
-                        get(&brand, "brand")
-                            .and_then(|name| name.as_string())
-                            .is_some_and(|name| name.contains("Chromium"))
-                    })
-                })
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        false
-    }
-
-    #[cfg(target_arch = "wasm32")]
-    fn covered(shell: &str, element: &web_sys::Element) -> bool {
-        let mut chain = Vec::new();
-        let mut node = Some(element.clone());
-        while let Some(current) = node {
-            if current.id() == shell {
-                break;
-            }
-            chain.push((
-                current.class_name(),
-                current.has_attribute("data-switch-members"),
-            ));
-            node = current.parent_element();
-        }
-        let chain: Vec<_> = chain.iter().map(|(c, l)| (c.as_str(), *l)).collect();
-        drops_input(&chain)
-    }
-
-    /// Focus leaves the old agent's controls; rail/map focus is kept.
-    pub fn release_focus(shell: &str) {
-        #[cfg(target_arch = "wasm32")]
-        {
-            use wasm_bindgen::JsCast;
-            if let Some(active) = document().and_then(|d| d.active_element()) {
-                if covered(shell, &active) {
-                    if let Ok(active) = active.dyn_into::<web_sys::HtmlElement>() {
-                        let _ = active.blur();
-                    }
-                }
-            }
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        let _ = shell;
-    }
-
-    pub fn map_hole(shell: &str, pair: Option<(&str, &str)>) -> Option<GlassHole> {
-        #[cfg(target_arch = "wasm32")]
-        {
-            let document = document()?;
-            let map = document
-                .get_element_by_id(shell)?
-                .query_selector(".ui-shell-composer [data-switch-members]")
-                .ok()??;
-            if let Some((current, next)) = pair {
-                let members = map.get_attribute("data-switch-members")?;
-                if !shares_map(&members, current, next) {
-                    return None;
-                }
-            }
-            let glass = document
-                .get_element_by_id(&glass_id(shell))?
-                .get_bounding_client_rect();
-            let map = map.get_bounding_client_rect();
-            clip_hole(
-                (map.left(), map.top(), map.right(), map.bottom()),
-                (glass.left(), glass.top(), glass.right(), glass.bottom()),
-                (glass.left(), glass.top()),
-            )
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let _ = (shell, pair);
-            None
-        }
-    }
-
-    pub fn drawer_scroll(shell: &str) -> Option<f64> {
-        #[cfg(target_arch = "wasm32")]
-        {
-            let view = document()?
-                .query_selector(&format!("#{shell}-loadout .ui-shell-loadout-scroll"))
-                .ok()??;
-            Some(f64::from(view.scroll_top()))
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let _ = shell;
-            None
-        }
-    }
-
-    pub fn restore_drawer_scroll(shell: &str, top: f64) {
-        #[cfg(target_arch = "wasm32")]
-        if let Some(view) = document().and_then(|d| {
-            d.query_selector(&format!("#{shell}-loadout .ui-shell-loadout-scroll"))
-                .ok()
-                .flatten()
-        }) {
-            view.set_scroll_top(top as i32);
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        let _ = (shell, top);
-    }
-
-    /// While a switch is covering, input aimed at the old agent (main + drawer,
-    /// outside the live map) is dropped in the capture phase; Tab still moves.
-    pub fn use_input_shield(switch: AgentSwitch) {
-        #[cfg(target_arch = "wasm32")]
-        use_hook(move || std::rc::Rc::new(Shield::new(switch)));
-        #[cfg(not(target_arch = "wasm32"))]
-        let _ = switch;
-    }
-
-    #[cfg(target_arch = "wasm32")]
-    const SHIELDED: [&str; 12] = [
-        "pointerdown",
-        "mousedown",
-        "click",
-        "dblclick",
-        "contextmenu",
-        "keydown",
-        "keypress",
-        "beforeinput",
-        "input",
-        "paste",
-        "drop",
-        "submit",
-    ];
-
-    #[cfg(target_arch = "wasm32")]
-    struct Shield(wasm_bindgen::closure::Closure<dyn FnMut(web_sys::Event)>);
-
-    #[cfg(target_arch = "wasm32")]
-    impl Shield {
-        fn new(switch: AgentSwitch) -> Self {
-            use wasm_bindgen::JsCast;
-            let listener = wasm_bindgen::closure::Closure::new(move |event: web_sys::Event| {
-                if switch.target.try_peek().ok().is_none_or(|t| t.is_none()) {
-                    return;
-                }
-                if event.type_() == "keydown"
-                    && event
-                        .dyn_ref::<web_sys::KeyboardEvent>()
-                        .is_some_and(|key| key.key() == "Tab")
-                {
-                    return;
-                }
-                let shell = switch.shell_id.peek().clone();
-                let target = event
-                    .target()
-                    .and_then(|t| t.dyn_into::<web_sys::Element>().ok());
-                if target.is_some_and(|target| covered(&shell, &target)) {
-                    event.prevent_default();
-                    event.stop_immediate_propagation();
-                }
-            });
-            if let Some(window) = web_sys::window() {
-                for kind in SHIELDED {
-                    let _ = window.add_event_listener_with_callback_and_bool(
-                        kind,
-                        listener.as_ref().unchecked_ref(),
-                        true,
-                    );
-                }
-            }
-            Self(listener)
-        }
-    }
-
-    #[cfg(target_arch = "wasm32")]
-    impl Drop for Shield {
-        fn drop(&mut self) {
-            use wasm_bindgen::JsCast;
-            if let Some(window) = web_sys::window() {
-                for kind in SHIELDED {
-                    let _ = window.remove_event_listener_with_callback_and_bool(
-                        kind,
-                        self.0.as_ref().unchecked_ref(),
-                        true,
-                    );
-                }
-            }
+/// Focus leaves the old agent's controls; rail/map focus is kept.
+fn release_focus(shell: &str) {
+    if let Some(active) = dom::active().filter(|active| covered(shell, active)) {
+        if let Ok(active) = active.dyn_into::<web_sys::HtmlElement>() {
+            let _ = active.blur();
         }
     }
 }
 
+fn map_hole(shell: &str, pair: Option<(&str, &str)>) -> Option<GlassHole> {
+    let map = dom::by_id(shell)?
+        .query_selector(".ui-shell-composer [data-switch-members]")
+        .ok()??;
+    if let Some((current, next)) = pair {
+        let members = map.get_attribute("data-switch-members")?;
+        if !shares_map(&members, current, next) {
+            return None;
+        }
+    }
+    let glass = dom::by_id(&glass_id(shell))?.get_bounding_client_rect();
+    let map = map.get_bounding_client_rect();
+    clip_hole(
+        (map.left(), map.top(), map.right(), map.bottom()),
+        (glass.left(), glass.top(), glass.right(), glass.bottom()),
+        (glass.left(), glass.top()),
+    )
+}
+
+fn drawer_view(shell: &str) -> Option<web_sys::Element> {
+    dom::document()?
+        .query_selector(&format!("#{shell}-loadout .ui-shell-loadout-scroll"))
+        .ok()?
+}
+
+const SHIELDED: [&str; 12] = [
+    "pointerdown",
+    "mousedown",
+    "click",
+    "dblclick",
+    "contextmenu",
+    "keydown",
+    "keypress",
+    "beforeinput",
+    "input",
+    "paste",
+    "drop",
+    "submit",
+];
+
+/// While a switch is covering, input aimed at the old agent (main + drawer,
+/// outside the live map) is dropped in the capture phase; Tab still moves.
+fn shield(switch: AgentSwitch) -> Option<[dom::Listener; SHIELDED.len()]> {
+    let window = dom::window()?;
+    let guard = move |event: web_sys::Event| {
+        if switch.target.try_peek().ok().is_none_or(|t| t.is_none()) {
+            return;
+        }
+        if event.type_() == "keydown"
+            && event
+                .dyn_ref::<web_sys::KeyboardEvent>()
+                .is_some_and(|key| key.key() == "Tab")
+        {
+            return;
+        }
+        let shell = switch.shell_id.peek().clone();
+        let target = event
+            .target()
+            .and_then(|t| t.dyn_into::<web_sys::Element>().ok());
+        if target.is_some_and(|target| covered(&shell, &target)) {
+            event.prevent_default();
+            event.stop_immediate_propagation();
+        }
+    };
+    Some(SHIELDED.map(|kind| dom::Listener::new(&window, kind, true, guard)))
+}
+
 /// Intersect the map with the glass viewport, in glass coordinates.
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub(super) fn clip_hole(
     map: (f64, f64, f64, f64),
     view: (f64, f64, f64, f64),

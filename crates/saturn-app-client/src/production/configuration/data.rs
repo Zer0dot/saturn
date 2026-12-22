@@ -183,7 +183,6 @@ impl AgentDraft {
             instance_id: format!("production-loadout-{id}"),
             agent_id: id.into(),
             name: self.values.name.clone(),
-            role: String::new(),
             model,
             scouts,
             instructions: self.values.instructions.clone(),
@@ -195,8 +194,6 @@ impl AgentDraft {
             },
             skills: self.skills.clone(),
             integrations: self.integrations.clone(),
-            keep_workspace: false,
-            workspace_status: String::new(),
             readonly: !self.hydrated,
             saving: busy,
             loading: self.loading,
@@ -248,6 +245,17 @@ pub fn attached_integration(
     }
 }
 
+pub(super) fn skill_item(name: String, detail: String, human_pinned: bool) -> AttachedItem {
+    AttachedItem {
+        id: name.clone(),
+        name,
+        detail,
+        kind: EditorKind::Skill,
+        human_pinned,
+        paused: false,
+    }
+}
+
 fn model_controls(
     model: &Option<String>,
     model_tier: Option<&str>,
@@ -296,7 +304,7 @@ fn model_controls(
             .collect(),
         configurations,
         effective: match tier.and_then(model_pick::tier_name) {
-            Some(tier) => model_pick::tier_model(tiers, tier).into(),
+            Some(tier) => tiers.tiers.model(tier).into(),
             None => tiers.effective_model(
                 model
                     .as_deref()
@@ -322,24 +330,21 @@ fn model_controls(
                 EffortSelection::Inherit => "Model default".into(),
             }
         } else if let Some(tier) = model_tier {
-            match tiers.tiers.efforts.as_ref() {
-                Some(efforts) => match tier {
-                    "cheap" => efforts.cheap.as_ref(),
-                    "normal" => efforts.normal.as_ref(),
-                    "powerful" => efforts.powerful.as_ref(),
-                    _ => None,
-                }
-                .cloned()
-                .unwrap_or_else(|| "Not adjustable".into()),
-                None => "Tier default".into(),
+            if tiers.tiers.efforts.is_none() {
+                "Tier default".into()
+            } else {
+                model_pick::tier_name(tier)
+                    .and_then(|tier| tiers.tiers.effort(tier))
+                    .unwrap_or("Not adjustable")
+                    .into()
             }
         } else {
             tiers.default_reasoning_effort.clone()
         },
-        fallback: FallbackSelection::CanvasDefault,
     }
 }
 
+#[derive(Default)]
 pub struct ConfigurationState {
     pub life: Lifecycle,
     pub user: Option<String>,
@@ -400,28 +405,6 @@ pub enum Destination {
     ExternalNavigation(saturn_app_client::surfaces::shell::ShellIntent),
 }
 
-impl Default for ConfigurationState {
-    fn default() -> Self {
-        Self {
-            life: Lifecycle::default(),
-            user: None,
-            settings: settings_data(),
-            agents: BTreeMap::new(),
-            loadout: false,
-            editor: None,
-            deferred: None,
-            section_guard: None,
-            signing_out: false,
-            integration_inventory: Vec::new(),
-            integration_confirmation: None,
-            integration_error: None,
-            integration_confirm_loading: false,
-            communication_grant: None,
-            skill_fork: None,
-        }
-    }
-}
-
 pub fn editor_target(request: &saturn_app_client::surfaces::EditorRequest) -> Target {
     if request.kind == saturn_app_client::surfaces::EditorKind::Skill {
         Target::Skill(request.item_id.clone())
@@ -450,10 +433,8 @@ impl ConfigurationState {
             Ok(skills) => {
                 draft.skills = skills
                     .into_iter()
-                    .map(|skill| AttachedItem {
-                        id: skill.name.clone(),
-                        name: skill.name,
-                        detail: format!(
+                    .map(|skill| {
+                        let detail = format!(
                             "{} · attached by {} · uses {} · last {}",
                             skill.description,
                             skill.attached_by,
@@ -462,10 +443,9 @@ impl ConfigurationState {
                                 .attachment_last_used_at
                                 .map(|v| v.to_string())
                                 .unwrap_or_else(|| "never".into())
-                        ),
-                        kind: EditorKind::Skill,
-                        human_pinned: skill.attached_by == "user",
-                        paused: false,
+                        );
+                        let pinned = skill.attached_by == "user";
+                        skill_item(skill.name, detail, pinned)
                     })
                     .collect()
             }
@@ -525,7 +505,8 @@ impl ConfigurationState {
     }
 
     pub fn sync_dirty(&mut self) {
-        self.life.set_dirty(Target::Settings, self.settings.dirty());
+        self.life
+            .set_dirty(Target::Settings, self.settings.instructions.dirty());
         for (id, agent) in &self.agents {
             self.life
                 .set_dirty(Target::Agent(id.clone()), agent.dirty());
@@ -537,11 +518,7 @@ impl ConfigurationState {
         let has_error =
             |state: &EditorState| matches!(state, EditorState::Failed(_) | EditorState::Conflict);
         let guarded_error = self.life.guard.as_ref().is_some_and(|target| match target {
-            Target::Settings => self
-                .settings
-                .forms
-                .values()
-                .any(|form| has_error(&form.state)),
+            Target::Settings => has_error(&self.settings.instructions.state),
             Target::Agent(id) => self
                 .agents
                 .get(id)
@@ -559,11 +536,7 @@ impl ConfigurationState {
 
     pub fn reset_target(&mut self, target: &Target) {
         match target {
-            Target::Settings => {
-                for form in self.settings.forms.values_mut() {
-                    form.reset();
-                }
-            }
+            Target::Settings => self.settings.instructions.reset(),
             Target::Agent(id) => {
                 if let Some(agent) = self.agents.get_mut(id) {
                     agent.values = agent.baseline.clone();
@@ -581,66 +554,6 @@ impl ConfigurationState {
             }
         }
         self.sync_dirty();
-    }
-}
-
-fn settings_data() -> SettingsData {
-    SettingsData {
-        open: false,
-        category: Category::Instructions,
-        // View editability only; authenticated routes remain the authority.
-        role: Role::Admin,
-        query: String::new(),
-        highlight: None,
-        load: LoadState::Loading,
-        forms: BTreeMap::new(),
-        close_guard: false,
-        feedback: FeedbackState::Idle,
-        notice: None,
-        reduce_motion: false,
-        desktop_alerts: false,
-        alert_permission: String::new(),
-        email: String::new(),
-        verification: String::new(),
-        timezone: String::new(),
-        identity: String::new(),
-        sign_in_methods: Vec::new(),
-        shortcuts: Vec::new(),
-        shortcut_conflict: None,
-        users: Vec::new(),
-        invitation: None,
-        providers: Vec::new(),
-        configurations: Vec::new(),
-        model_efforts: Vec::new(),
-        search_credentials: Vec::new(),
-        repository_grants: Vec::new(),
-        tiers: Vec::new(),
-        hosts: Vec::new(),
-        inventories: [Category::Skills, Category::Integrations]
-            .into_iter()
-            .map(|category| Inventory {
-                category,
-                state: LoadState::Loading,
-                query: String::new(),
-                kind: String::new(),
-                association: String::new(),
-                origin: String::new(),
-                status: String::new(),
-                selected: None,
-                items: Vec::new(),
-            })
-            .collect(),
-        base_instructions: "Base instructions are not returned by this settings endpoint.".into(),
-        paused: false,
-        concurrency: String::new(),
-        cleanup: false,
-        cleanup_days: String::new(),
-        browser_connection: String::new(),
-        rtk_estimate: None,
-        deleted_agents: Vec::new(),
-        confirmation: None,
-        protected_request: None,
-        tool_approval: Default::default(),
     }
 }
 
@@ -690,29 +603,20 @@ mod tests {
             associations: Vec::new(),
             baseline: draft.clone(),
             draft,
-            scope: EditScope::Shared,
-            baseline_scope: EditScope::Shared,
             mode: CommitMode::Edit,
             state: EditorState::Ready,
             readonly: false,
             loading: false,
-            confirm_discard: false,
             credentials: CredentialStatus::NotRequired,
             connection_status: None,
-            next_fire: None,
         }
     }
 
     fn guarded_settings() -> ConfigurationState {
-        let mut settings = settings_data();
-        settings.open = true;
-        let mut form = FormDraft::new(&[("text", "saved")]);
-        form.edit("text".into(), "draft".into());
-        settings.forms.insert(FormId::Instructions, form);
-        let mut state = ConfigurationState {
-            settings,
-            ..Default::default()
-        };
+        let mut state = ConfigurationState::default();
+        state.settings.open = true;
+        state.settings.instructions = FormDraft::new("saved");
+        state.settings.instructions.edit("draft".into());
         state.sync_dirty();
         assert!(!state.life.request_close(Target::Settings));
         state.deferred = Some(Destination::CloseSettings);
@@ -723,9 +627,8 @@ mod tests {
     fn saved_guard_consumes_close_intent_without_closing_settings() {
         let mut state = guarded_settings();
         let save = state.life.begin_write(Target::Settings).unwrap();
-        let form = state.settings.forms.get_mut(&FormId::Instructions).unwrap();
-        *form = FormDraft::new(&[("text", "draft")]);
-        form.state = EditorState::Saved;
+        state.settings.instructions = FormDraft::new("draft");
+        state.settings.instructions.state = EditorState::Saved;
         assert!(state.life.finish_write(&save, true));
         state.sync_dirty();
         assert!(state.settings.open);
@@ -736,12 +639,7 @@ mod tests {
     #[test]
     fn manually_reverted_guard_consumes_close_intent_without_closing_settings() {
         let mut state = guarded_settings();
-        state
-            .settings
-            .forms
-            .get_mut(&FormId::Instructions)
-            .unwrap()
-            .edit("text".into(), "saved".into());
+        state.settings.instructions.edit("saved".into());
         state.sync_dirty();
         assert!(state.settings.open);
         assert!(state.life.guard.is_none());
@@ -755,32 +653,17 @@ mod tests {
             .life
             .begin_write(Target::Agent("other".into()))
             .unwrap();
-        state
-            .settings
-            .forms
-            .get_mut(&FormId::Instructions)
-            .unwrap()
-            .reset();
+        state.settings.instructions.reset();
         state.sync_dirty();
         assert_eq!(state.life.guard, Some(Target::Settings));
         assert!(state.deferred.is_some());
         assert!(state.life.discard().is_none());
         assert!(state.life.finish_write(&other, true));
-        state
-            .settings
-            .forms
-            .get_mut(&FormId::Instructions)
-            .unwrap()
-            .state = EditorState::Failed("failed".into());
+        state.settings.instructions.state = EditorState::Failed("failed".into());
         state.sync_dirty();
         assert_eq!(state.life.guard, Some(Target::Settings));
         assert!(state.deferred.is_some());
-        state
-            .settings
-            .forms
-            .get_mut(&FormId::Instructions)
-            .unwrap()
-            .state = EditorState::Ready;
+        state.settings.instructions.state = EditorState::Ready;
         state.sync_dirty();
         assert!(state.settings.open);
         assert!(state.life.guard.is_none());
@@ -877,6 +760,26 @@ mod tests {
         let view = project(&agent);
         assert_eq!(view.scouts.approval.inherited_effort, "Tier default");
         assert_eq!(view.scouts.tool.inherited_effort, "Chat effort");
+    }
+
+    #[test]
+    fn inherited_tier_effort_tells_an_old_server_from_a_fixed_effort_model() {
+        let mut agent = canonical_agent("high", "low");
+        agent.values.model_tier = Some("powerful".into());
+        let mut tiers = TierModelsState::default();
+        let powerful = |effort: Option<&str>| crate::models::TierEfforts {
+            powerful: effort.map(Into::into),
+            ..Default::default()
+        };
+        for (efforts, label) in [
+            (None, "Tier default"),
+            (Some(powerful(None)), "Not adjustable"),
+            (Some(powerful(Some("max"))), "max"),
+        ] {
+            tiers.tiers.efforts = efforts;
+            let view = agent.project("atlas", &ModelsState::default(), &tiers, false, None);
+            assert_eq!(view.model.inherited_effort, label);
+        }
     }
 
     #[test]

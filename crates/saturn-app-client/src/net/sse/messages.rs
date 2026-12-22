@@ -3,6 +3,7 @@ use dioxus::prelude::*;
 use crate::models::*;
 
 use super::SseSignals;
+use saturn_app_client::dom::document;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn handle_message_sent(
@@ -71,10 +72,7 @@ pub(super) fn handle_message_sent(
     drop(g);
 
     // Skip particles while tab hidden (avoids a refocus flurry); state's already updated.
-    let tab_hidden = web_sys::window()
-        .and_then(|w| w.document())
-        .map(|d| d.hidden())
-        .unwrap_or(false);
+    let tab_hidden = document().is_some_and(|d| d.hidden());
     if !tab_hidden && !particles.peek().disabled {
         // Anchor particles to an ephemeral fork's parent — the fork's position
         // vanishes mid-flight on dissolve (~1s). Purely visual; routing unchanged.

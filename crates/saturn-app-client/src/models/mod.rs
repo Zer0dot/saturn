@@ -21,7 +21,6 @@ mod tool_approval;
 mod tutorial;
 mod user;
 mod web_search;
-mod workstream;
 
 pub use agent::*;
 pub use camera::*;
@@ -46,4 +45,3 @@ pub use tool_approval::*;
 pub use tutorial::*;
 pub use user::*;
 pub use web_search::*;
-pub use workstream::*;

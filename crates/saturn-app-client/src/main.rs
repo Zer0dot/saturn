@@ -25,10 +25,7 @@ use components::login_screen::LoginScreen;
 use components::overlays::OverlayLayer;
 use components::shell::{use_dialog_notification_host, DevPanel, Toasts, Toolbar};
 use components::sim_loop::SimLoop;
-use models::{
-    resolve_agent_panel_toggle, resolve_create_agent, resolve_escape, AgentPanelToggle,
-    CreateAgentOutcome,
-};
+use models::{resolve_agent_panel_toggle, resolve_escape, AgentPanelToggle};
 use models::{
     Action, AgentNode, AgentPanelWidth, AskUserState, AskedEdgesState, AskedQuestionsState,
     AvatarModalState, BoxSelectState, CameraState, ConnectionState, CurrentUserState,
@@ -38,9 +35,9 @@ use models::{
     NodePositions, OverlayFlags, ParticleState, PendingBuiltinKeysState, PendingSendsState,
     PointerState, Position, PresenceState, ProviderKeysState, SimState, StreamingState,
     TierModelsState, ToastKind, ToastState, TutorialState, UiState, UsersState, WebSearchState,
-    WorkstreamInfo, WorkstreamState,
 };
 use net::{api::AuthError, github_grant::GithubGrantStatus};
+use saturn_app_client::dom::{active, add_listener};
 use settings::{DraftSettings, SimSettings, UiSettings, SIM_SETTINGS_KEY, UI_SETTINGS_KEY};
 
 /// Retry cadence/cap for auto-fit while `#canvas` has no laid-out area yet
@@ -82,7 +79,7 @@ fn App() -> Element {
     let mut authorization_ready = use_signal(|| false);
     let mut graph = use_context_provider(|| Signal::new(GraphState::default()));
     let mut positions = use_context_provider(|| Signal::new(NodePositions::default()));
-    let pointer = use_context_provider(|| Signal::new(PointerState::default()));
+    let mut pointer = use_context_provider(|| Signal::new(PointerState::default()));
     let mut ui = use_context_provider(|| Signal::new(UiState::default()));
     let mut camera = use_context_provider(|| Signal::new(CameraState::default()));
     let mut box_select = use_context_provider(|| Signal::new(BoxSelectState::default()));
@@ -96,10 +93,9 @@ fn App() -> Element {
     let mut sim = use_context_provider(|| Signal::new(SimState::default()));
     use_context_provider(|| Signal::new(ConnectionState::default()));
     use_context_provider(|| Signal::new(DispatcherState::default()));
-    let mut workstreams = use_context_provider(|| Signal::new(WorkstreamState::default()));
     // The production root uses these same providers/bootstrap, never a second App.
     #[cfg(feature = "ui-production")]
-    let production_ui_on = use_hook(production::requested) && production::ADAPTERS_READY;
+    let production_ui_on = use_hook(production::requested);
     #[cfg(not(feature = "ui-production"))]
     let production_ui_on = false;
 
@@ -110,9 +106,8 @@ fn App() -> Element {
             ..Default::default()
         })
     });
-    let _history_scroll = use_context_provider(HistoryScrollState::default);
+    use_context_provider(HistoryScrollState::default);
     use_context_provider(|| Signal::new(HistoryStreamState::default()));
-    let _history_requests = use_context_provider(net::api::HistoryRequests::default);
     use_context_provider(|| Signal::new(InboxStreamState::default()));
     use_context_provider(|| Signal::new(StreamingState::default()));
     let mut ask_user = use_context_provider(|| Signal::new(AskUserState::default()));
@@ -128,18 +123,17 @@ fn App() -> Element {
     let mut toasts = use_context_provider(|| Signal::new(ToastState::default()));
     use_dialog_notification_host();
     let mut lightbox = use_context_provider(|| Signal::new(LightboxState::default()));
-    let _avatar_modal = use_context_provider(|| Signal::new(AvatarModalState::default()));
+    use_context_provider(|| Signal::new(AvatarModalState::default()));
     use_context_provider(|| Signal::new(IntegrationsState::default()));
-    let provider_keys = use_context_provider(|| Signal::new(ProviderKeysState::default()));
-    let _pending_builtin_keys =
-        use_context_provider(|| Signal::new(PendingBuiltinKeysState::default()));
-    let tier_models = use_context_provider(|| Signal::new(TierModelsState::default()));
-    let models_registry = use_context_provider(|| Signal::new(ModelsState::default()));
+    let mut provider_keys = use_context_provider(|| Signal::new(ProviderKeysState::default()));
+    use_context_provider(|| Signal::new(PendingBuiltinKeysState::default()));
+    let mut tier_models = use_context_provider(|| Signal::new(TierModelsState::default()));
+    let mut models_registry = use_context_provider(|| Signal::new(ModelsState::default()));
     // Self-host Codex sign-in status, shared so `codex.auth_invalidated` can
     // fail a mounted Settings closed. None until loaded / on hosted builds.
     use_context_provider(|| Signal::new(None::<models::CodexStatus>));
     use_context_provider(|| Signal::new(models::CodexStatusRequestRevision::default()));
-    let model_context = use_context_provider(|| Signal::new(ModelContextState::default()));
+    let mut model_context = use_context_provider(|| Signal::new(ModelContextState::default()));
     use_context_provider(|| Signal::new(WebSearchState::default()));
     let presence = use_context_provider(|| Signal::new(PresenceState::default()));
     // Seeded from localStorage: draft text survives reloads (files/priority don't).
@@ -159,7 +153,9 @@ fn App() -> Element {
         use_context_provider(|| Signal::new(None::<web_sys::WebSocket>));
     let sse_signals = net::sse::SseSignals::from_context();
 
-    let dev_panel_open = ui.read().dev_panel_open;
+    // Memos keep `App` from re-rendering on every `UiState` write.
+    let dev_panel_open = use_memo(move || ui.read().dev_panel_open);
+    let selected_node = use_memo(move || ui.read().selected_node.clone());
     // Ensures the main bootstrap (SSE + REST hydration) runs once per session.
     let mut bootstrapped = use_signal(|| false);
 
@@ -171,33 +167,7 @@ fn App() -> Element {
         }
 
         if let Some(stored) = helpers::storage::get_json::<UiSettings>(UI_SETTINGS_KEY) {
-            let mut ui_w = ui.write();
-            ui_w.agent_panel_font_scale = stored.font_scale.clamp(0.5, 2.0);
-            ui_w.chat_width =
-                settings::chat_width(stored.chat_width.unwrap_or(settings::CHAT_WIDTH_DEFAULT));
-            ui_w.sidebar_open = stored.sidebar_open;
-            ui_w.agent_panel_open = stored.agent_panel_open;
-            if let Some(v) = stored.typewriter_enabled {
-                ui_w.typewriter_enabled = v;
-            }
-            if let Some(v) = stored.typewriter_rate_cps {
-                ui_w.typewriter_rate_cps = v.clamp(30.0, 1500.0);
-            }
-            if let Some(v) = stored.typewriter_drain_multiplier {
-                ui_w.typewriter_drain_multiplier = v.clamp(1.0, 10.0);
-            }
-            if let Some(v) = stored.show_hotkey_hints {
-                ui_w.show_hotkey_hints = v;
-            }
-            if let Some(v) = stored.show_xyzoom {
-                ui_w.show_xyzoom = v;
-            }
-            if let Some(v) = stored.show_minimap {
-                ui_w.show_minimap = v;
-            }
-            if let Some(v) = stored.terminated_linger_secs {
-                ui_w.terminated_linger_secs = v.clamp(1.0, 3600.0);
-            }
+            stored.apply(&mut ui.write());
         }
 
         settings_loaded.set(true);
@@ -211,7 +181,7 @@ fn App() -> Element {
     });
     use_effect(move || {
         if let Some(settings) = ui_settings() {
-            helpers::storage::set_json(UI_SETTINGS_KEY, &settings.into_settings());
+            helpers::storage::set_json(UI_SETTINGS_KEY, &settings);
         }
     });
 
@@ -226,14 +196,13 @@ fn App() -> Element {
     use_hook(|| {
         let window = web_sys::window().unwrap();
         let target: &web_sys::EventTarget = window.unchecked_ref();
-        let handle = helpers::dom::add_listener(target, "keydown", move |evt| {
+        let handle = add_listener(target, "keydown", move |evt| {
             // Do not run legacy canvas/overlay actions under the new view tree.
             if production_ui_on {
                 return;
             }
-            let kb: web_sys::KeyboardEvent = match evt.dyn_into() {
-                Ok(k) => k,
-                Err(_) => return,
+            let Ok(kb) = evt.dyn_into::<web_sys::KeyboardEvent>() else {
+                return;
             };
             // A claimed key (default prevented) is dead: a mid-dispatch
             // re-render can replay the press that committed an answer.
@@ -244,10 +213,7 @@ fn App() -> Element {
                 .target()
                 .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
                 .map(|el| el.tag_name());
-            let focus_tag = web_sys::window()
-                .and_then(|w| w.document())
-                .and_then(|d| d.active_element())
-                .map(|el| el.tag_name());
+            let focus_tag = active().map(|el| el.tag_name());
             if components::shell::question_answer::editable_key_origin(
                 target_tag.as_deref(),
                 focus_tag.as_deref(),
@@ -268,14 +234,8 @@ fn App() -> Element {
                 | Action::ZoomIn
                 | Action::ZoomOut
                 | Action::ResetZoom => (),
-                Action::ToggleDevPanel => {
-                    let current = ui.read().dev_panel_open;
-                    ui.write().dev_panel_open = !current;
-                }
-                Action::ToggleNodesSidebar => {
-                    let current = ui.read().sidebar_open;
-                    ui.write().sidebar_open = !current;
-                }
+                Action::ToggleDevPanel => ui.with_mut(|u| u.dev_panel_open = !u.dev_panel_open),
+                Action::ToggleNodesSidebar => ui.with_mut(|u| u.sidebar_open = !u.sidebar_open),
                 Action::ToggleAgentPanel => {
                     // Panel needs a selected agent; toast instead of no-opping silently.
                     let (current, has_agent) = {
@@ -290,9 +250,7 @@ fn App() -> Element {
                         AgentPanelToggle::NeedsAgent => toasts
                             .write()
                             .push(ToastKind::Info, "Select an agent to open the agent panel"),
-                        AgentPanelToggle::Toggle => {
-                            ui.write().agent_panel_open = !current;
-                        }
+                        AgentPanelToggle::Toggle => ui.write().agent_panel_open = !current,
                     }
                 }
                 Action::FitToViewport => {
@@ -308,38 +266,13 @@ fn App() -> Element {
                 }
                 Action::ToggleAgentLauncher => {
                     kb.prevent_default();
-                    let current = ui.read().agent_launcher_open;
-                    ui.write().agent_launcher_open = !current;
+                    ui.with_mut(|u| u.agent_launcher_open = !u.agent_launcher_open);
                 }
                 Action::CreateAgent => {
                     // Fails open mid-fetch only; fails closed once loaded.
                     let has_keys =
                         models::can_spawn_agents(&provider_keys.read(), &models_registry.read());
-                    let ui_r = ui.read();
-                    let modal_already_open = ui_r.settings_modal_open;
-                    let placing = ui_r.creating_node.is_some();
-                    drop(ui_r);
-                    match resolve_create_agent(has_keys, modal_already_open, placing) {
-                        CreateAgentOutcome::OpenByokGate { toast } => {
-                            let mut ui_w = ui.write();
-                            // Cancel armed placement to avoid stuck ghost-preview mode.
-                            ui_w.creating_node = None;
-                            ui_w.settings_modal_open = true;
-                            drop(ui_w);
-                            if toast {
-                                toasts.write().push(
-                                    ToastKind::Info,
-                                    "Add an LLM API key to spawn agents".to_string(),
-                                );
-                            }
-                        }
-                        CreateAgentOutcome::CancelPlacement => ui.write().creating_node = None,
-                        CreateAgentOutcome::ArmPlacement => {
-                            let mut ui_w = ui.write();
-                            ui_w.restoring_agent = None;
-                            ui_w.creating_node = Some("agent");
-                        }
-                    }
+                    models::request_create_agent(has_keys, ui, toasts);
                 }
                 Action::EscapeOrSettings => {
                     // Snapshot from one ui read + sibling signals, drop guards, then write.
@@ -380,16 +313,18 @@ fn App() -> Element {
                 }
             }
         });
-        // Leak the handle — listener lives for app lifetime
         std::mem::forget(handle);
     });
 
     // Avoids ghost-paint at a stale last_mouse_* before first move; pan/drag keeps it live.
     use_hook(|| {
+        // Only the legacy canvas reads PointerState.
+        if production_ui_on {
+            return;
+        }
         let window = web_sys::window().unwrap();
         let target: &web_sys::EventTarget = window.unchecked_ref();
-        let mut pointer = pointer;
-        let handle = helpers::dom::add_listener(target, "mousemove", move |evt| {
+        let handle = add_listener(target, "mousemove", move |evt| {
             let panning = camera.try_read().map(|c| c.panning).unwrap_or(true);
             let skip = panning
                 || ui
@@ -412,7 +347,6 @@ fn App() -> Element {
                 p.last_mouse_y = y;
             }
         });
-        // Leak the handle — listener lives for app lifetime
         std::mem::forget(handle);
     });
 
@@ -508,7 +442,7 @@ fn App() -> Element {
                 None => {}
             }
             match net::api::fetch_me_bootstrap().await {
-                Ok((user, history_sync)) => {
+                Ok(user) => {
                     // Sync stored timezone to browser's; failures are silent.
                     if let Some(browser_tz) = helpers::timezone::browser_timezone() {
                         if user.timezone.as_deref() != Some(browser_tz.as_str()) {
@@ -522,7 +456,7 @@ fn App() -> Element {
                         }
                     }
                     let mut cu = current_user.write();
-                    cu.sign_in(user, history_sync);
+                    cu.sign_in(user);
                 }
                 Err(AuthError::Unauthorized) => {} // expected on first visit
                 Err(e) => current_user.write().error = Some(format!("{e}")),
@@ -535,11 +469,7 @@ fn App() -> Element {
 
     let mut owner = use_signal(|| None::<String>);
     let mut signed_in = use_signal(|| None::<String>);
-    let viewer = current_user
-        .read()
-        .user
-        .as_ref()
-        .map(|user| user.id.clone());
+    let viewer = current_user.read().id();
     if *signed_in.peek() != viewer {
         if viewer.is_some() {
             if owner.peek().is_some() && *owner.peek() != viewer {
@@ -559,11 +489,7 @@ fn App() -> Element {
 
     // User-facing asks must never survive an authenticated identity change.
     use_effect(move || {
-        let user_id = current_user
-            .read()
-            .user
-            .as_ref()
-            .map(|user| user.id.clone());
+        let user_id = current_user.read().id();
         if github_can_grant.sync_user(user_id.as_deref()) && user_id.is_some() {
             wasm_bindgen_futures::spawn_local(async move {
                 if let Ok(state) = github_can_grant.fetch(false).await {
@@ -592,11 +518,9 @@ fn App() -> Element {
         }
         bootstrapped.set(true);
 
-        // Sibling task to the graph fetch (not nested in its Ok arm), so it still
-        // runs on fetch failure; `loaded=true` on every outcome closes the spawn
-        // gate's fail-open bootstrap window (keys AND dispatchable models).
+        // Runs even if the graph fetch fails: `loaded` closes the spawn gate.
         wasm_bindgen_futures::spawn_local(async move {
-            let (pk_res, tm_res, dt_res, re_res, models_res) = futures_util::future::join5(
+            let (keys, tiers, tier, effort, models) = futures_util::future::join5(
                 net::api::fetch_provider_keys(),
                 net::api::fetch_tier_models(),
                 net::api::fetch_default_tier(),
@@ -604,71 +528,47 @@ fn App() -> Element {
                 net::api::fetch_models(),
             )
             .await;
-
             {
-                let mut provider_keys = provider_keys;
                 let mut st = provider_keys.write();
-                match pk_res {
-                    Ok(summary) => st.summary = summary,
-                    Err(e) => {
-                        helpers::errors::report_api_error(&mut toasts, "Fetch provider keys", &e)
-                    }
+                if let Some(summary) = reported(&mut toasts, "Fetch provider keys", keys) {
+                    st.summary = summary;
                 }
                 st.loaded = true;
             }
-
             {
-                let mut tier_models = tier_models;
                 let mut st = tier_models.write();
-                match tm_res {
-                    Ok(tiers) => st.tiers = tiers,
-                    Err(e) => {
-                        helpers::errors::report_api_error(&mut toasts, "Fetch tier models", &e)
-                    }
+                if let Some(tiers) = reported(&mut toasts, "Fetch tier models", tiers) {
+                    st.tiers = tiers;
                 }
-                match dt_res {
-                    Ok(tier) => st.default_tier = tier,
-                    Err(e) => {
-                        helpers::errors::report_api_error(&mut toasts, "Fetch default tier", &e)
-                    }
+                if let Some(tier) = reported(&mut toasts, "Fetch default tier", tier) {
+                    st.default_tier = tier;
                 }
-                match re_res {
-                    Ok(value) => st.default_reasoning_effort = value,
-                    Err(e) => helpers::errors::report_api_error(
-                        &mut toasts,
-                        "Fetch default reasoning effort",
-                        &e,
-                    ),
+                let effort = reported(&mut toasts, "Fetch default reasoning effort", effort);
+                if let Some(effort) = effort {
+                    st.default_reasoning_effort = effort;
                 }
                 st.loaded = true;
             }
-
-            {
-                let mut models_registry = models_registry;
-                let mut st = models_registry.write();
-                match models_res {
-                    Ok(models) => st.models = models,
-                    Err(e) => helpers::errors::report_api_error(&mut toasts, "Fetch models", &e),
-                }
-                st.loaded = true;
+            let mut st = models_registry.write();
+            if let Some(models) = reported(&mut toasts, "Fetch models", models) {
+                st.models = models;
             }
+            st.loaded = true;
         });
 
         wasm_bindgen_futures::spawn_local(async move {
-            let mut model_context = model_context;
-            match net::api::fetch_model_context().await {
-                Ok(resp) => {
-                    let mut st = model_context.write();
-                    st.overrides = resp.overrides;
-                    st.global = resp.global;
-                    st.discovered = resp.discovered;
-                    st.loaded = true;
-                }
-                Err(e) => {
-                    helpers::errors::report_api_error(&mut toasts, "Fetch model context", &e);
-                    model_context.write().loaded = true;
-                }
+            let resp = reported(
+                &mut toasts,
+                "Fetch model context",
+                net::api::fetch_model_context().await,
+            );
+            let mut st = model_context.write();
+            if let Some(resp) = resp {
+                st.overrides = resp.overrides;
+                st.global = resp.global;
+                st.discovered = resp.discovered;
             }
+            st.loaded = true;
         });
 
         wasm_bindgen_futures::spawn_local(async move {
@@ -704,14 +604,12 @@ fn App() -> Element {
 
                     *graph.write() = GraphState { nodes, edges };
 
-                    match net::api::fetch_users().await {
-                        Ok(user_list) => {
-                            let mut us = users.write();
-                            for u in user_list {
-                                us.users.insert(u.id.clone(), u);
-                            }
+                    let user_list = net::api::fetch_users().await;
+                    if let Some(user_list) = reported(&mut toasts, "Fetch users", user_list) {
+                        let mut us = users.write();
+                        for u in user_list {
+                            us.users.insert(u.id.clone(), u);
                         }
-                        Err(e) => helpers::errors::report_api_error(&mut toasts, "Fetch users", &e),
                     }
 
                     // Must run after fetch_users() (Welcome resolves display names)
@@ -729,41 +627,15 @@ fn App() -> Element {
                         ws_socket,
                     );
 
-                    match net::api::fetch_workstreams().await {
-                        Ok(ws_data) => {
-                            let mut ws = WorkstreamState::default();
-                            for wd in ws_data {
-                                ws.workstreams.insert(
-                                    wd.id.clone(),
-                                    WorkstreamInfo {
-                                        color: helpers::color::workstream_color(&wd.id),
-                                        id: wd.id,
-                                        agent_count: wd.agent_count,
-                                    },
-                                );
-                            }
-                            *workstreams.write() = ws;
-                        }
-                        Err(e) => {
-                            helpers::errors::report_api_error(&mut toasts, "Fetch workstreams", &e)
-                        }
-                    }
-
                     // Reconcile after the graph exists so asks route to named chats.
-                    if let Err(e) = net::sse::refresh_pending_questions(
+                    let refreshed = net::sse::refresh_pending_questions(
                         ask_user,
                         graph,
                         current_user,
                         github_can_grant,
                     )
-                    .await
-                    {
-                        helpers::errors::report_api_error(
-                            &mut toasts,
-                            "Fetch pending callbacks",
-                            &e,
-                        );
-                    }
+                    .await;
+                    reported(&mut toasts, "Fetch pending callbacks", refreshed);
                 }
                 Err(e) => {
                     // 401 here means the session cookie expired between /me and bootstrap.
@@ -787,11 +659,8 @@ fn App() -> Element {
                     }
                 }
             }
-            // Flips authoritative at 1.5s if no Welcome yet, unblocking auto-fit
-            // and the sim gate; runs on both fetch arms so a failed fetch (mock
-            // graph) doesn't leave the layout gated forever. Ring seeds aren't a
-            // settled layout, so the fallback also wakes the sim to relax them;
-            // when the Welcome won the race the restored layout stays asleep.
+            // No Welcome within 1.5s: seeds become authoritative and the sim
+            // relaxes them; a restored Welcome layout stays asleep.
             {
                 let mut positions = positions;
                 let mut sim = sim;
@@ -818,9 +687,7 @@ fn App() -> Element {
         net::ws::send_message(&ws_socket, &net::ws::ClientMessage::Focus { agent_id });
     });
 
-    // Auto-fits on first load; latches only after a valid fit (canvas laid
-    // out), and a fallback fit re-arms once when the first Welcome restores
-    // the stored layout. Flips display_ready same tick for atomic render.
+    // Latches only after a valid fit; a fallback fit re-arms once on Welcome.
     let mut auto_fit: Signal<Option<bool>> = use_signal(|| None);
     let mut auto_fit_retry = use_signal(|| 0u32);
     let mut auto_fit_retry_scheduled = use_signal(|| false);
@@ -832,24 +699,21 @@ fn App() -> Element {
         if !should_auto_fit(auto_fit(), authoritative, empty, seeded) {
             return;
         }
-        // No positions write may ever come again, so a failed fit re-arms on
-        // a timer; the cap force-latches so display_ready can't stall false.
-        // Peeks (not reads): drawer state must not re-trigger this effect.
+        // Peeks: drawer state must not re-trigger this effect.
         let inset = components::agent_panel::drawer_inset(
             &ui.peek(),
             &graph.peek(),
             panel_width.peek().0,
             components::agent_panel::viewport_width(),
         );
+        // No later positions write may come: the cap latches display_ready.
         if fit_to_viewport(&positions, &mut camera, inset) || attempts >= AUTO_FIT_MAX_RETRIES {
             auto_fit.set(Some(seeded));
             if let Ok(mut p) = positions.try_write() {
                 p.display_ready = true;
             }
         } else if !*auto_fit_retry_scheduled.peek() {
-            // One timer chain: positions writes rerun this effect far faster
-            // than the retry cadence; a spawn per rerun would burn the cap in
-            // well under AUTO_FIT_MAX_RETRIES * AUTO_FIT_RETRY_MS of realtime.
+            // One timer chain, or position churn would burn the retry cap.
             auto_fit_retry_scheduled.set(true);
             wasm_bindgen_futures::spawn_local(async move {
                 gloo_timers::future::TimeoutFuture::new(AUTO_FIT_RETRY_MS).await;
@@ -861,8 +725,8 @@ fn App() -> Element {
 
     let cu = current_user.read();
     let logged_in = cu.user.is_some();
-    let viewer = cu.user.as_ref().map(|u| u.id.clone());
-    let deck = saturn_app_client::scenes::use_deck(viewer, ui.read().selected_node.clone());
+    let viewer = cu.id();
+    let deck = saturn_app_client::scenes::use_deck(viewer, selected_node());
     let bootstrap_complete = cu.bootstrap_complete;
     drop(cu);
     // Hide both LoginScreen and app shell until the initial /me probe resolves.
@@ -887,7 +751,7 @@ fn App() -> Element {
         // Always rendered; avoids Dioxus VDOM error on conditional insert/remove.
         LoginScreen { visible: show_login }
         if !production_ui_on {
-            LegacyRoot { visible: show_app, dev_panel_open }
+            LegacyRoot { visible: show_app, dev_panel_open: dev_panel_open() }
             SimLoop {}
         }
         {production_layer}
@@ -949,64 +813,23 @@ fn LegacyRoot(visible: bool, dev_panel_open: bool) -> Element {
     }
 }
 
-#[derive(Clone, PartialEq)]
-struct PersistedUi {
-    chat_width: u32,
-    font_scale: f64,
-    sidebar_open: bool,
-    agent_panel_open: bool,
-    typewriter_enabled: bool,
-    typewriter_rate_cps: f64,
-    typewriter_drain_multiplier: f64,
-    show_hotkey_hints: bool,
-    show_xyzoom: bool,
-    show_minimap: bool,
-    terminated_linger_secs: f64,
-}
-
-impl From<&UiState> for PersistedUi {
-    fn from(ui: &UiState) -> Self {
-        Self {
-            chat_width: settings::chat_width(ui.chat_width),
-            font_scale: ui.agent_panel_font_scale,
-            sidebar_open: ui.sidebar_open,
-            agent_panel_open: ui.agent_panel_open,
-            typewriter_enabled: ui.typewriter_enabled,
-            typewriter_rate_cps: ui.typewriter_rate_cps,
-            typewriter_drain_multiplier: ui.typewriter_drain_multiplier,
-            show_hotkey_hints: ui.show_hotkey_hints,
-            show_xyzoom: ui.show_xyzoom,
-            show_minimap: ui.show_minimap,
-            terminated_linger_secs: ui.terminated_linger_secs,
-        }
-    }
-}
-
-impl PersistedUi {
-    fn into_settings(self) -> UiSettings {
-        UiSettings {
-            chat_width: Some(self.chat_width),
-            font_scale: self.font_scale,
-            sidebar_open: self.sidebar_open,
-            agent_panel_open: self.agent_panel_open,
-            typewriter_enabled: Some(self.typewriter_enabled),
-            typewriter_rate_cps: Some(self.typewriter_rate_cps),
-            typewriter_drain_multiplier: Some(self.typewriter_drain_multiplier),
-            show_hotkey_hints: Some(self.show_hotkey_hints),
-            show_xyzoom: Some(self.show_xyzoom),
-            show_minimap: Some(self.show_minimap),
-            terminated_linger_secs: Some(self.terminated_linger_secs),
-        }
-    }
+fn reported<T, E: std::fmt::Display>(
+    toasts: &mut Signal<ToastState>,
+    context: &str,
+    result: Result<T, E>,
+) -> Option<T> {
+    result
+        .map_err(|e| helpers::errors::report_api_error(toasts, context, e))
+        .ok()
 }
 
 fn settings_projections(
     sim: Signal<SimState>,
     ui: Signal<UiState>,
     loaded: Signal<bool>,
-) -> (Memo<Option<models::SimParams>>, Memo<Option<PersistedUi>>) {
+) -> (Memo<Option<models::SimParams>>, Memo<Option<UiSettings>>) {
     let sim = use_memo(move || loaded().then(|| sim.read().params.clone()));
-    let ui = use_memo(move || loaded().then(|| PersistedUi::from(&*ui.read())));
+    let ui = use_memo(move || loaded().then(|| UiSettings::from(&*ui.read())));
     (sim, ui)
 }
 

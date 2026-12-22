@@ -552,7 +552,7 @@ fn live_capabilities_and_operation_identity_are_rechecked_without_mutating_graph
         assert_eq!(ui.peek().selected_node.as_deref(), Some("b"));
         rsx! {}
     }
-    VirtualDom::new(root).rebuild_in_place();
+    crate::helpers::testing::check_component(root);
 }
 
 #[test]

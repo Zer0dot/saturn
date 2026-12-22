@@ -63,7 +63,7 @@ fn rows(container: &web_sys::Element) -> impl Iterator<Item = (web_sys::Element,
 
 impl Anchor {
     pub(super) fn capture(sid: &str) -> Option<Self> {
-        let container = super::element::<web_sys::Element>(sid)?;
+        let container = saturn_app_client::dom::element::<web_sys::Element>(sid)?;
         let bounds = container.get_bounding_client_rect();
         rows(&container).find_map(|(row, ids)| {
             let rect = row.get_bounding_client_rect();

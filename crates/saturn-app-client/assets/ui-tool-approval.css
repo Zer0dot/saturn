@@ -56,8 +56,6 @@
 }
 
 .saturn-ui.settings-lane .settings-page-head[data-category=tool-approval]{margin-bottom:8px}
-.saturn-ui.settings-lane .settings-page-head[data-category=tool-approval]+.settings-scope{margin-top:0}
-.tool-approval-settings>.ta-refresh{justify-self:end}
 .ta-refresh[aria-disabled=true]{opacity:.55;cursor:default}
 .ta-load-error{margin:0;overflow-wrap:anywhere}
 

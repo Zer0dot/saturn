@@ -2,9 +2,9 @@
 //! Drag pans, modified wheel or pinch zooms, arrows/+/-/0 drive it from the
 //! keyboard. Clicking a node only selects; it never relayouts.
 
-use super::{layout, node_dims, Camera, MapLayout, Viewport, PAN_STEP};
+use super::{layout, node_dims, Bounds, Camera, MapLayout, Viewport, PAN_STEP};
+use crate::dom;
 use crate::surfaces::shell::{AgentAvatar, AgentRow};
-use crate::work_graph::{WorkAgent, WorkGraph};
 use dioxus::prelude::*;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -23,41 +23,8 @@ pub struct WorkMapModel {
 }
 
 impl WorkMapModel {
-    /// The selected agent's wait group; `None` unless it waits or is awaited.
-    pub fn project(
-        graph: &WorkGraph,
-        selected: &str,
-        instance: &str,
-        row: impl Fn(&WorkAgent) -> AgentRow,
-    ) -> Option<Self> {
-        let members = graph.wait_group(selected);
-        if members.len() < 2 {
-            return None;
-        }
-        let agents = members
-            .iter()
-            .filter_map(|id| graph.agent(id).map(&row))
-            .collect();
-        let pairs = graph
-            .pairs()
-            .into_iter()
-            .filter(|(f, t)| members.contains(*f) && members.contains(*t))
-            .map(|(f, t)| (f.to_owned(), t.to_owned()))
-            .collect();
-        Some(Self {
-            instance: instance.to_owned(),
-            agents,
-            pairs,
-            selected: selected.to_owned(),
-        })
-    }
-
     pub fn members(&self) -> BTreeSet<String> {
         self.agents.iter().map(|a| a.id.clone()).collect()
-    }
-
-    pub fn layout(&self) -> MapLayout {
-        layout(&self.members(), &self.pairs, None)
     }
 }
 
@@ -172,13 +139,21 @@ pub fn WorkMap(
     let canvas_id = format!("{}-work-map", model.instance);
     let highlight = highlight.unwrap_or_else(|| model.selected.clone());
     let viewport = use_signal(Viewport::default);
-    #[cfg(target_arch = "wasm32")]
-    {
-        let observer = use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(None::<SizeObserver>)));
-        use_effect(use_reactive!(|canvas_id| {
-            *observer.borrow_mut() = SizeObserver::new(&canvas_id, viewport);
-        }));
-    }
+    dom::use_resize_watch(canvas_id.clone(), move |id| {
+        let element = dom::by_id(id)?;
+        let measure = move |el: &web_sys::Element| {
+            let size = Viewport {
+                width: el.client_width().into(),
+                height: el.client_height().into(),
+            };
+            if size.width > 0. && size.height > 0. {
+                dom::set_if_changed(viewport, size);
+            }
+        };
+        measure(&element);
+        let el = element.clone();
+        dom::ResizeWatch::new(&[&element], move |_| measure(&el))
+    });
     let map = lay.bounds();
     let view = viewport();
     let fit = Camera::fit(
@@ -203,6 +178,13 @@ pub fn WorkMap(
     let mut pinch = use_signal(|| None::<(f64, f64)>);
     let mut swallow = use_signal(|| false);
     let mut pressing = use_signal(|| false);
+    let gesture = Gesture {
+        pointers,
+        drag,
+        pinch,
+        swallow,
+        pressing,
+    };
     let mut preview = use_signal(|| None::<String>);
     let mut hint = use_signal(|| Hint::Off);
     let mut hint_gen = use_signal(|| 0u64);
@@ -236,13 +218,13 @@ pub fn WorkMap(
         let generation = hint_gen() + 1;
         hint_gen.set(generation);
         spawn(async move {
-            sleep(delay).await;
+            dom::sleep(delay).await;
             if hint_gen() != generation {
                 return;
             }
             hint.set(kind);
             if let Some(hold) = hold {
-                sleep(hold).await;
+                dom::sleep(hold).await;
                 if hint_gen() == generation {
                     hint.set(Hint::Off);
                 }
@@ -524,7 +506,7 @@ pub fn WorkMap(
                             }
                             d.moved = true;
                             drag.set(Some(d));
-                            capture(&cap_id, id);
+                            dom::capture(&cap_id, id, true);
                         }
                         let next = Camera {
                             x: d.camera.x,
@@ -535,24 +517,8 @@ pub fn WorkMap(
                         set_camera(next, false);
                     }
                 },
-                onpointerup: move |e| end_pointer(
-                    e.data().pointer_id(),
-                    camera,
-                    &mut pointers,
-                    &mut drag,
-                    &mut pinch,
-                    &mut swallow,
-                    &mut pressing,
-                ),
-                onpointercancel: move |e| end_pointer(
-                    e.data().pointer_id(),
-                    camera,
-                    &mut pointers,
-                    &mut drag,
-                    &mut pinch,
-                    &mut swallow,
-                    &mut pressing,
-                ),
+                onpointerup: move |e| gesture.end(e.data().pointer_id(), camera),
+                onpointercancel: move |e| gesture.end(e.data().pointer_id(), camera),
                 onwheel: {
                     let mut set_camera = set_camera.clone();
                     let rect_of = rect_of.clone();
@@ -584,45 +550,18 @@ pub fn WorkMap(
                 },
                 onkeydown: {
                     let mut set_camera = set_camera.clone();
-
                     move |e: KeyboardEvent| {
                         let m = e.modifiers();
                         if desktop && (m.ctrl() || m.meta() || m.alt()) {
                             return;
                         }
-                        let step = match e.key() {
-                            Key::ArrowLeft => Some((PAN_STEP, 0.)),
-                            Key::ArrowRight => Some((-PAN_STEP, 0.)),
-                            Key::ArrowUp => Some((0., PAN_STEP)),
-                            Key::ArrowDown => Some((0., -PAN_STEP)),
-                            _ => None,
+                        let Some((next, arrow)) = key_camera(&e.key(), camera, fit, map, view) else {
+                            return;
                         };
-                        let centre = (view.width / 2., view.height / 2.);
-                        if let Some((dx, dy)) = step {
+                        if arrow {
                             e.prevent_default();
-                            set_camera(camera.pan(dx, dy, map, view), true);
-                        } else if let Key::Character(c) = e.key() {
-                            match c.as_str() {
-                                "+" | "=" => {
-                                    set_camera(
-                                        camera
-                                            .zoom_at(centre.0, centre.1, camera.zoom * 1.1, map, view),
-                                        true,
-                                    )
-                                }
-                                "-" => {
-                                    set_camera(
-                                        camera
-                                            .zoom_at(centre.0, centre.1, camera.zoom * 0.9, map, view),
-                                        true,
-                                    )
-                                }
-                                "0" => {
-                                    set_camera(fit, true);
-                                }
-                                _ => {}
-                            }
                         }
+                        set_camera(next, true);
                     }
                 },
                 div {
@@ -689,7 +628,7 @@ pub fn WorkMap(
                                 top: node.y,
                                 current: node.id == highlight,
                                 cycle: cycle.contains(node.id.as_str()),
-                                relation: if outgoing.contains(&agent) { "to" } else if incoming.contains(&agent) { "from" } else if agents.len() > 14 && node.id != focused && node.id != highlight { "muted" } else { "" },
+                                relation: if outgoing.iter().any(|a| a.id == node.id) { "to" } else if incoming.iter().any(|a| a.id == node.id) { "from" } else if agents.len() > 14 && node.id != focused && node.id != highlight { "muted" } else { "" },
                                 on_click: move |id: String| {
                                     if swallow() {
                                         swallow.set(false);
@@ -838,151 +777,100 @@ fn MapNode(
     }
 }
 
-// Native selects change before guarded navigation can reject or defer a pick.
-fn restore_selection(id: &str, current: &str) {
-    #[cfg(target_arch = "wasm32")]
-    {
-        use wasm_bindgen::JsCast;
-        if let Some(select) = web_sys::window()
-            .and_then(|w| w.document())
-            .and_then(|d| d.get_element_by_id(id))
-            .and_then(|e| e.dyn_into::<web_sys::HtmlSelectElement>().ok())
-        {
-            select.set_value(current);
-        }
+/// Camera for a map key, and whether it is an arrow (which must not scroll).
+fn key_camera(
+    key: &Key,
+    camera: Camera,
+    fit: Camera,
+    map: Bounds,
+    view: Viewport,
+) -> Option<(Camera, bool)> {
+    let pan = |dx, dy| Some((camera.pan(dx, dy, map, view), true));
+    let zoom = |factor| {
+        let (x, y) = (view.width / 2., view.height / 2.);
+        Some((camera.zoom_at(x, y, camera.zoom * factor, map, view), false))
+    };
+    match key {
+        Key::ArrowLeft => pan(PAN_STEP, 0.),
+        Key::ArrowRight => pan(-PAN_STEP, 0.),
+        Key::ArrowUp => pan(0., PAN_STEP),
+        Key::ArrowDown => pan(0., -PAN_STEP),
+        Key::Character(c) if c == "+" || c == "=" => zoom(1.1),
+        Key::Character(c) if c == "-" => zoom(0.9),
+        Key::Character(c) if c == "0" => Some((fit, false)),
+        _ => None,
     }
-    #[cfg(not(target_arch = "wasm32"))]
-    let _ = (id, current);
 }
 
-fn end_pointer(
-    id: i32,
-    camera: Camera,
-    pointers: &mut Signal<BTreeMap<i32, (f64, f64)>>,
-    drag: &mut Signal<Option<Drag>>,
-    pinch: &mut Signal<Option<(f64, f64)>>,
-    swallow: &mut Signal<bool>,
-    pressing: &mut Signal<bool>,
-) {
-    if pointers.write().remove(&id).is_none() {
-        return;
-    }
-    if drag().is_some_and(|d| d.moved) {
-        swallow.set(true);
-    }
-    pinch.set(None);
-    let rest: Vec<(i32, (f64, f64))> = pointers.read().iter().map(|(k, v)| (*k, *v)).collect();
-    match rest.as_slice() {
-        [] => {
-            drag.set(None);
-            pressing.set(false);
+/// Signals a pointer release reads and resets.
+#[derive(Clone, Copy)]
+struct Gesture {
+    pointers: Signal<BTreeMap<i32, (f64, f64)>>,
+    drag: Signal<Option<Drag>>,
+    pinch: Signal<Option<(f64, f64)>>,
+    swallow: Signal<bool>,
+    pressing: Signal<bool>,
+}
+
+impl Gesture {
+    fn end(mut self, id: i32, camera: Camera) {
+        if self.pointers.write().remove(&id).is_none() {
+            return;
         }
-        // Pinch ended with one finger down: pan continues from here, no jump.
-        [(id, start)] => drag.set(Some(Drag {
-            id: *id,
-            start: *start,
-            camera,
-            moved: true,
-        })),
-        _ => {}
+        if (self.drag)().is_some_and(|d| d.moved) {
+            self.swallow.set(true);
+        }
+        self.pinch.set(None);
+        let rest: Vec<(i32, (f64, f64))> =
+            self.pointers.read().iter().map(|(k, v)| (*k, *v)).collect();
+        match rest.as_slice() {
+            [] => {
+                self.drag.set(None);
+                self.pressing.set(false);
+            }
+            // Pinch ended with one finger down: pan continues from here, no jump.
+            [(id, start)] => self.drag.set(Some(Drag {
+                id: *id,
+                start: *start,
+                camera,
+                moved: true,
+            })),
+            _ => {}
+        }
+    }
+}
+
+// Native selects change before guarded navigation can reject or defer a pick.
+fn restore_selection(id: &str, current: &str) {
+    use wasm_bindgen::JsCast;
+    if let Some(select) =
+        dom::by_id(id).and_then(|e| e.dyn_into::<web_sys::HtmlSelectElement>().ok())
+    {
+        select.set_value(current);
     }
 }
 
 fn modifier_label() -> &'static str {
-    #[cfg(target_arch = "wasm32")]
-    if web_sys::window()
+    let apple = dom::window()
         .and_then(|w| w.navigator().platform().ok())
-        .is_some_and(|p| p.contains("Mac") || p.contains("iPhone") || p.contains("iPad"))
-    {
-        return "⌘";
+        .is_some_and(|p| p.contains("Mac") || p.contains("iPhone") || p.contains("iPad"));
+    if apple {
+        "⌘"
+    } else {
+        "Ctrl"
     }
-    "Ctrl"
-}
-
-async fn sleep(ms: u32) {
-    #[cfg(target_arch = "wasm32")]
-    gloo_timers::future::TimeoutFuture::new(ms).await;
-    #[cfg(not(target_arch = "wasm32"))]
-    let _ = ms;
 }
 
 /// Canvas top-left in client px.
 fn canvas_origin(id: &str) -> Option<(f64, f64)> {
-    #[cfg(target_arch = "wasm32")]
-    {
-        let rect = web_sys::window()?
-            .document()?
-            .get_element_by_id(id)?
-            .get_bounding_client_rect();
-        Some((rect.left(), rect.top()))
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let _ = id;
-        None
-    }
-}
-
-fn capture(id: &str, pointer: i32) {
-    #[cfg(target_arch = "wasm32")]
-    if let Some(el) = web_sys::window()
-        .and_then(|w| w.document())
-        .and_then(|d| d.get_element_by_id(id))
-    {
-        let _ = el.set_pointer_capture(pointer);
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    let _ = (id, pointer);
-}
-
-#[cfg(target_arch = "wasm32")]
-struct SizeObserver {
-    observer: web_sys::ResizeObserver,
-    _callback: wasm_bindgen::closure::Closure<dyn FnMut(js_sys::Array, web_sys::ResizeObserver)>,
-}
-
-#[cfg(target_arch = "wasm32")]
-impl SizeObserver {
-    fn new(id: &str, width: Signal<Viewport>) -> Option<Self> {
-        use wasm_bindgen::JsCast;
-        let element = web_sys::window()?.document()?.get_element_by_id(id)?;
-        let measure = move |el: &web_sys::Element, mut width: Signal<Viewport>| {
-            let w = Viewport {
-                width: el.client_width().into(),
-                height: el.client_height().into(),
-            };
-            if w.width <= 0. || w.height <= 0. {
-                return;
-            }
-            if width.try_peek().is_ok_and(|c| *c != w) {
-                width.set(w);
-            }
-        };
-        measure(&element, width);
-        let el = element.clone();
-        let callback = wasm_bindgen::closure::Closure::new(
-            move |_: js_sys::Array, _: web_sys::ResizeObserver| measure(&el, width),
-        );
-        let observer = web_sys::ResizeObserver::new(callback.as_ref().unchecked_ref()).ok()?;
-        observer.observe(&element);
-        Some(Self {
-            observer,
-            _callback: callback,
-        })
-    }
-}
-
-#[cfg(target_arch = "wasm32")]
-impl Drop for SizeObserver {
-    fn drop(&mut self) {
-        self.observer.disconnect();
-    }
+    let rect = dom::by_id(id)?.get_bounding_client_rect();
+    Some((rect.left(), rect.top()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::surfaces::shell::{AgentStatus, AvatarShape};
+    use crate::surfaces::shell::AgentStatus;
     use dioxus::dioxus_core::NoOpMutations;
     use std::cell::{Cell, RefCell};
 
@@ -998,14 +886,8 @@ mod tests {
                 .map(|id| AgentRow {
                     id: id.into(),
                     name: id.into(),
-                    role: String::new(),
                     initial: id.to_uppercase(),
-                    avatar_src: None,
-                    shape: AvatarShape::Circle,
-                    depth: 0,
-                    status: AgentStatus::Idle,
-                    stale: false,
-                    favorite: false,
+                    ..Default::default()
                 })
                 .to_vec(),
             pairs: [("a".into(), "b".into())].into(),
@@ -1041,5 +923,82 @@ mod tests {
         });
         dom.render_immediate(&mut NoOpMutations);
         assert_eq!(LAYOUT_RUNS.with(Cell::get), 2);
+    }
+
+    #[test]
+    fn only_map_keys_move_the_camera_and_only_arrows_claim_the_key() {
+        let members = ["a", "b", "c"].map(String::from).into();
+        let pairs = [("a".into(), "b".into()), ("a".into(), "c".into())].into();
+        let map = layout(&members, &pairs, None).bounds();
+        let view = Viewport {
+            width: 310.,
+            height: 154.,
+        };
+        let fit = Camera::fit(map, view);
+        let camera = fit.zoom_at(155., 77., fit.zoom * 2., map, view);
+        let pan = |dx, dy| Some((camera.pan(dx, dy, map, view), true));
+        let zoom = |f: f64| Some((camera.zoom_at(155., 77., camera.zoom * f, map, view), false));
+        let ch = |c: &str| Key::Character(c.into());
+        let cases = [
+            (Key::ArrowLeft, pan(PAN_STEP, 0.)),
+            (Key::ArrowRight, pan(-PAN_STEP, 0.)),
+            (Key::ArrowUp, pan(0., PAN_STEP)),
+            (Key::ArrowDown, pan(0., -PAN_STEP)),
+            (ch("+"), zoom(1.1)),
+            (ch("="), zoom(1.1)),
+            (ch("-"), zoom(0.9)),
+            (ch("0"), Some((fit, false))),
+            (ch("a"), None),
+            (Key::Enter, None),
+        ];
+        for (key, expected) in cases {
+            let next = key_camera(&key, camera, fit, map, view);
+            assert_eq!(next, expected, "{key:?}");
+            assert!(next.is_none_or(|(next, _)| next != camera), "{key:?}");
+        }
+    }
+
+    thread_local! {
+        static GESTURE: RefCell<Option<Gesture>> = const { RefCell::new(None) };
+    }
+
+    #[test]
+    fn lifting_one_pinch_finger_hands_off_to_a_moved_pan_from_the_other() {
+        fn root() -> Element {
+            let gesture = Gesture {
+                pointers: use_signal(|| BTreeMap::from([(1, (0., 0.)), (2, (40., 0.))])),
+                drag: use_signal(|| None),
+                pinch: use_signal(|| Some((40., 1.))),
+                swallow: use_signal(|| false),
+                pressing: use_signal(|| true),
+            };
+            GESTURE.with(|slot| *slot.borrow_mut() = Some(gesture));
+            rsx! {}
+        }
+        let mut dom = VirtualDom::new(root);
+        dom.rebuild_in_place();
+        let gesture = GESTURE.with(|slot| slot.borrow().unwrap());
+        let camera = Camera {
+            x: 3.,
+            y: 4.,
+            zoom: 1.5,
+        };
+        dom.in_runtime(|| {
+            gesture.end(9, camera);
+            assert_eq!(*gesture.pinch.peek(), Some((40., 1.)));
+            gesture.end(2, camera);
+            let handoff = Drag {
+                id: 1,
+                start: (0., 0.),
+                camera,
+                moved: true,
+            };
+            assert!(*gesture.drag.peek() == Some(handoff));
+            assert_eq!(*gesture.pinch.peek(), None);
+            assert!(*gesture.pressing.peek() && !*gesture.swallow.peek());
+            gesture.end(1, camera);
+            assert!(gesture.drag.peek().is_none());
+            assert!(!*gesture.pressing.peek() && *gesture.swallow.peek());
+        });
     }
 }

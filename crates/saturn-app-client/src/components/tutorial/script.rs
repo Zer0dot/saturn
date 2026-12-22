@@ -4,9 +4,7 @@
 //!
 //! A step = a Spotlight config + body + advance rule, in Spotlight's own types.
 
-use crate::components::shell::spotlight::{
-    ActionStyle, Anchor, Backdrop, Corner, DismissMode, SpotlightKind,
-};
+use crate::components::shell::spotlight::{ActionStyle, Backdrop, DismissMode, SpotlightKind};
 
 /// Orchestrator's spawn-time system prompt: drives a bounded peer-debate
 /// via `send_message` + callbacks, using existing primitives only.
@@ -129,9 +127,7 @@ pub const STEPS: &[Step] = &[
         body: Body::Text(
             "Your agent is building a team to handle this — spinning up collaborators of its own.\n\nWatch them appear and start talking.",
         ),
-        placement: SpotlightKind::Corner {
-            corner: Corner::BottomRight,
-        },
+        placement: SpotlightKind::Corner,
         backdrop: Backdrop::None,
         dismiss: DismissMode::EscOnly,
         advance: Advance::Auto {
@@ -147,9 +143,6 @@ pub const STEPS: &[Step] = &[
         ),
         placement: SpotlightKind::Anchored {
             target_dom_id: "tutorial-create-button",
-            // RightTop, not Right: the + sits top-left, so a vertically-centered
-            // card would clip under the top bar; top-aligned hangs it downward.
-            anchor: Anchor::RightTop,
             pad: 12.0,
         },
         backdrop: Backdrop::Dim { intensity: 0.45 },

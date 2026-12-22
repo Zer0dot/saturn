@@ -1,15 +1,13 @@
 //! Controlled composer sizing. The adapter owns per-conversation manual height;
 //! the browser only measures content/viewport and tracks one bounded drag.
-#[cfg(target_arch = "wasm32")]
-use super::scroll::element;
+use crate::dom::{add_listener, element, window, Listener};
 use dioxus::prelude::*;
+use std::{cell::RefCell, rc::Rc};
+use wasm_bindgen::JsCast;
 
-#[cfg(any(target_arch = "wasm32", test))]
 pub(super) const MIN_HEIGHT: f64 = 24.0;
-#[cfg(any(target_arch = "wasm32", test))]
 pub(super) const MAX_HEIGHT: f64 = 360.0;
 
-#[cfg(any(target_arch = "wasm32", test))]
 pub(super) fn bounded(height: f64, viewport: f64) -> f64 {
     let maximum = (viewport * 0.45).clamp(MIN_HEIGHT, MAX_HEIGHT);
     if height.is_finite() {
@@ -19,7 +17,6 @@ pub(super) fn bounded(height: f64, viewport: f64) -> f64 {
     }
 }
 
-#[cfg(any(target_arch = "wasm32", test))]
 #[derive(Debug, PartialEq)]
 enum Height {
     Css,
@@ -27,7 +24,6 @@ enum Height {
     Manual(f64),
 }
 
-#[cfg(any(target_arch = "wasm32", test))]
 fn height(empty: bool, manual: Option<f64>) -> Height {
     match manual {
         Some(height) => Height::Manual(height),
@@ -38,8 +34,7 @@ fn height(empty: bool, manual: Option<f64>) -> Height {
 
 #[derive(Clone, Default)]
 pub(super) struct Sizing {
-    #[cfg(target_arch = "wasm32")]
-    memory: std::rc::Rc<std::cell::RefCell<Memory>>,
+    memory: Rc<RefCell<Memory>>,
 }
 
 pub(super) fn use_sizing(
@@ -51,7 +46,6 @@ pub(super) fn use_sizing(
     on_intent: EventHandler<super::ComposerIntent>,
 ) -> Sizing {
     let sizing = use_hook(Sizing::default);
-    #[cfg(target_arch = "wasm32")]
     {
         let mut memory = sizing.memory.borrow_mut();
         if memory.owner != owner || locked {
@@ -68,13 +62,10 @@ pub(super) fn use_sizing(
     use_effect(use_reactive((&text, &manual, &owner), move |_| {
         effect_sizing.apply();
     }));
-    #[cfg(target_arch = "wasm32")]
     let _listeners = use_hook({
         let sizing = sizing.clone();
-        move || std::rc::Rc::new(Listeners::new(sizing))
+        move || Rc::new(listeners(&sizing))
     });
-    #[cfg(not(target_arch = "wasm32"))]
-    let _ = (input, owner, locked, on_intent);
     sizing
 }
 
@@ -83,9 +74,7 @@ pub(super) fn use_sizing(
 // Hold only the wrapper at the last settled height; the textarea remains
 // free to shrink and reports real line removals before paint.
 pub(super) fn resized(input: &str) {
-    #[cfg(target_arch = "wasm32")]
-    if let Some(textarea) = element(input) {
-        use wasm_bindgen::JsCast;
+    if let Some(textarea) = element::<web_sys::HtmlElement>(input) {
         if let Some(wrapper) = textarea
             .parent_element()
             .and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok())
@@ -101,91 +90,82 @@ pub(super) fn resized(input: &str) {
 
 impl Sizing {
     pub fn start(&self, y: f64) {
-        #[cfg(target_arch = "wasm32")]
-        {
-            let mut memory = self.memory.borrow_mut();
-            if memory.locked {
-                return;
-            }
-            if let Some(element) = element(&memory.input) {
-                memory.drag = Some((y, f64::from(element.offset_height())));
-            }
+        let mut memory = self.memory.borrow_mut();
+        if memory.locked {
+            return;
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        let _ = y;
+        if let Some(element) = element::<web_sys::HtmlElement>(&memory.input) {
+            memory.drag = Some((y, f64::from(element.offset_height())));
+        }
     }
+
     pub fn keyboard(&self, key: &Key) -> bool {
         let delta = match key {
             Key::ArrowUp => 24.0,
             Key::ArrowDown => -24.0,
             _ => return false,
         };
-        #[cfg(target_arch = "wasm32")]
-        {
-            let memory = self.memory.borrow();
-            if memory.locked {
-                return false;
-            }
-            if let (Some(element), Some(on_intent)) = (element(&memory.input), memory.on_intent) {
-                on_intent.call(super::ComposerIntent::SetHeight(Some(bounded(
-                    f64::from(element.offset_height()) + delta,
-                    viewport(),
-                ))));
-            }
+        let memory = self.memory.borrow();
+        if memory.locked {
+            return false;
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        let _ = delta;
+        let input = element::<web_sys::HtmlElement>(&memory.input);
+        if let (Some(element), Some(on_intent)) = (input, memory.on_intent) {
+            on_intent.call(super::ComposerIntent::SetHeight(Some(bounded(
+                f64::from(element.offset_height()) + delta,
+                viewport_height(),
+            ))));
+        }
         true
     }
+
     fn apply(&self) {
-        #[cfg(target_arch = "wasm32")]
-        {
-            let memory = self.memory.borrow();
-            let Some(element) = element(&memory.input) else {
+        let memory = self.memory.borrow();
+        let Some(element) = element::<web_sys::HtmlElement>(&memory.input) else {
+            return;
+        };
+        let style = element.style();
+        let mode = height(memory.empty, memory.manual);
+        // Native content sizing tracks wrapping, font loads and available width
+        // without cloning the draft and forcing layout on every keystroke.
+        // The composer CSS already sets the responsive min/max-height.
+        if mode == Height::Content {
+            if style.get_property_value("field-sizing").as_deref() == Ok("content") {
                 return;
-            };
-            let style = element.style();
-            let mode = height(memory.empty, memory.manual);
-            // Native content sizing tracks wrapping, font loads and available width
-            // without cloning the draft and forcing layout on every keystroke.
-            // The composer CSS already sets the responsive min/max-height.
-            if mode == Height::Content {
-                if style.get_property_value("field-sizing").as_deref() == Ok("content") {
-                    return;
-                }
-                let _ = style.set_property("field-sizing", "content");
-                // Unsupported CSS properties are silently ignored by setProperty.
-                if style.get_property_value("field-sizing").as_deref() == Ok("content") {
-                    let _ = style.set_property("height", "auto");
-                    super::commands::sync_scroll(&memory.input);
-                    return;
-                }
-            } else {
-                let _ = style.remove_property("field-sizing");
             }
-            let height = match mode {
-                Height::Css => {
-                    // Empty inputs follow loaded responsive CSS, not early font metrics.
-                    let _ = style.remove_property("height");
-                    return;
-                }
-                Height::Manual(height) => height,
-                Height::Content => {
-                    let Some(height) = content_height(&element) else {
-                        return;
-                    };
-                    height
-                }
-            };
-            let _ = style.set_property("height", &format!("{}px", bounded(height, viewport())));
-            super::commands::sync_scroll(&memory.input);
+            let _ = style.set_property("field-sizing", "content");
+            // Unsupported CSS properties are silently ignored by setProperty.
+            if style.get_property_value("field-sizing").as_deref() == Ok("content") {
+                let _ = style.set_property("height", "auto");
+                super::commands::sync_scroll(&memory.input);
+                return;
+            }
+        } else {
+            let _ = style.remove_property("field-sizing");
         }
+        let height = match mode {
+            Height::Css => {
+                // Empty inputs follow loaded responsive CSS, not early font metrics.
+                let _ = style.remove_property("height");
+                return;
+            }
+            Height::Manual(height) => height,
+            Height::Content => {
+                let Some(height) = content_height(&element) else {
+                    return;
+                };
+                height
+            }
+        };
+        let _ = style.set_property(
+            "height",
+            &format!("{}px", bounded(height, viewport_height())),
+        );
+        super::commands::sync_scroll(&memory.input);
     }
 }
 
-#[cfg(target_arch = "wasm32")]
 fn content_height(element: &web_sys::HtmlElement) -> Option<f64> {
-    use wasm_bindgen::JsCast;
     let input = element.dyn_ref::<web_sys::HtmlTextAreaElement>()?;
     let probe = element
         .clone_node_with_deep(true)
@@ -215,7 +195,6 @@ fn content_height(element: &web_sys::HtmlElement) -> Option<f64> {
     Some(height)
 }
 
-#[cfg(target_arch = "wasm32")]
 #[derive(Default)]
 struct Memory {
     input: String,
@@ -226,79 +205,45 @@ struct Memory {
     drag: Option<(f64, f64)>,
     on_intent: Option<EventHandler<super::ComposerIntent>>,
 }
-#[cfg(target_arch = "wasm32")]
-fn viewport() -> f64 {
-    web_sys::window()
-        .and_then(|window| window.inner_height().ok()?.as_f64())
-        .unwrap_or(800.0)
+
+fn viewport_height() -> f64 {
+    crate::dom::viewport(800.0).1
 }
-#[cfg(target_arch = "wasm32")]
-type BrowserListener = (
-    &'static str,
-    wasm_bindgen::closure::Closure<dyn FnMut(web_sys::Event)>,
-);
-#[cfg(target_arch = "wasm32")]
-struct Listeners(Vec<BrowserListener>);
-#[cfg(target_arch = "wasm32")]
-impl Listeners {
-    fn new(sizing: Sizing) -> Self {
-        use wasm_bindgen::JsCast;
-        let mut listeners = Vec::new();
-        for name in ["mousemove", "mouseup", "resize"] {
-            let sizing = sizing.clone();
-            let callback = wasm_bindgen::closure::Closure::<dyn FnMut(web_sys::Event)>::new(
-                move |event: web_sys::Event| {
-                    if name == "resize" {
-                        sizing.apply();
-                        return;
-                    }
-                    if name == "mouseup" {
-                        sizing.memory.borrow_mut().drag = None;
-                        return;
-                    }
-                    let change = {
-                        let memory = sizing.memory.borrow();
-                        if memory.locked {
-                            return;
-                        }
-                        let Some((start_y, height)) = memory.drag else {
-                            return;
-                        };
-                        let Some(mouse) = event.dyn_ref::<web_sys::MouseEvent>() else {
-                            return;
-                        };
-                        memory.on_intent.map(|on_intent| {
-                            (
-                                on_intent,
-                                bounded(height + start_y - f64::from(mouse.client_y()), viewport()),
-                            )
-                        })
-                    };
-                    if let Some((on_intent, height)) = change {
-                        on_intent.call(super::ComposerIntent::SetHeight(Some(height)));
-                    }
-                },
-            );
-            if let Some(window) = web_sys::window() {
-                let _ = window
-                    .add_event_listener_with_callback(name, callback.as_ref().unchecked_ref());
+
+fn listeners(sizing: &Sizing) -> Vec<Listener> {
+    let Some(window) = window() else {
+        return Vec::new();
+    };
+    let resize = sizing.clone();
+    let release = sizing.clone();
+    let drag = sizing.clone();
+    vec![
+        add_listener(&window, "mousemove", move |event| {
+            let change = {
+                let memory = drag.memory.borrow();
+                if memory.locked {
+                    return;
+                }
+                let Some((start_y, height)) = memory.drag else {
+                    return;
+                };
+                let Some(mouse) = event.dyn_ref::<web_sys::MouseEvent>() else {
+                    return;
+                };
+                memory.on_intent.map(|on_intent| {
+                    let y = f64::from(mouse.client_y());
+                    (on_intent, bounded(height + start_y - y, viewport_height()))
+                })
+            };
+            if let Some((on_intent, height)) = change {
+                on_intent.call(super::ComposerIntent::SetHeight(Some(height)));
             }
-            listeners.push((name, callback));
-        }
-        Self(listeners)
-    }
-}
-#[cfg(target_arch = "wasm32")]
-impl Drop for Listeners {
-    fn drop(&mut self) {
-        use wasm_bindgen::JsCast;
-        if let Some(window) = web_sys::window() {
-            for (name, callback) in &self.0 {
-                let _ = window
-                    .remove_event_listener_with_callback(name, callback.as_ref().unchecked_ref());
-            }
-        }
-    }
+        }),
+        add_listener(&window, "mouseup", move |_| {
+            release.memory.borrow_mut().drag = None;
+        }),
+        add_listener(&window, "resize", move |_| resize.apply()),
+    ]
 }
 
 #[cfg(test)]

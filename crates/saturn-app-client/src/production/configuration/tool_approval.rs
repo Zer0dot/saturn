@@ -1,4 +1,6 @@
-use super::sections::{SectionGuardCommand, SectionSession, SectionTarget, SectionsInput};
+use super::sections::{
+    use_latest_input, use_section, Section, SectionSession, SectionTarget, SectionsInput,
+};
 use crate::models::{
     clean_rules, judgment_summary, save_error_message, JevCutoffs, ModelsState,
     SecondLayerSettings, TierModelsState, ToolApprovalDecision, ToolApprovalRevision,
@@ -387,12 +389,7 @@ struct Context {
 
 impl Context {
     fn live(&self) -> bool {
-        let input = self.input.peek();
-        self.state
-            .peek()
-            .session
-            .as_ref()
-            .is_some_and(|session| input.accepts(session))
+        self.input.peek().live(self.state.peek().session.as_ref())
     }
     fn accepts(&self, expected: &SectionSession) -> bool {
         self.state.peek().session.as_ref() == Some(expected) && self.input.peek().accepts(expected)
@@ -498,16 +495,11 @@ impl Context {
 pub(super) struct ToolApprovalOutput {
     pub data: ToolApprovalData,
     pub on_intent: Callback<ToolApprovalIntent>,
-    pub targets: Vec<SectionTarget>,
-    pub read_targets: Callback<(), Vec<SectionTarget>>,
-    pub on_guard: Callback<SectionGuardCommand, bool>,
+    pub section: Section,
 }
 
 pub(super) fn use_tool_approval(input: SectionsInput) -> ToolApprovalOutput {
-    let mut latest = use_signal(|| input.clone());
-    if *latest.peek() != input {
-        latest.set(input.clone());
-    }
+    let latest = use_latest_input(&input);
     let mut state = use_signal(State::default);
     let context = Context {
         state,
@@ -538,7 +530,7 @@ pub(super) fn use_tool_approval(input: SectionsInput) -> ToolApprovalOutput {
     let data = if active && context.live() {
         let current = state.read();
         let now = if matches!(current.decisions, Some(Ok(_))) {
-            (js_sys::Date::now() / 1000.0) as i64
+            crate::helpers::format::now_secs()
         } else {
             0
         };
@@ -546,31 +538,16 @@ pub(super) fn use_tool_approval(input: SectionsInput) -> ToolApprovalOutput {
     } else {
         ToolApprovalData::default()
     };
-    let targets = if state.peek().session == input.session {
-        state.read().targets()
-    } else {
-        Vec::new()
-    };
     ToolApprovalOutput {
         data,
         on_intent: use_callback(move |intent| context.intent(intent)),
-        targets,
-        read_targets: use_callback(move |_| {
-            if context.live() {
-                state.peek().targets()
-            } else {
-                Vec::new()
-            }
-        }),
-        on_guard: use_callback(move |command: SectionGuardCommand| {
-            if !context.live() {
-                return false;
-            }
-            match command {
-                SectionGuardCommand::Discard(id) if id == TARGET => state.write().discard(),
-                _ => false,
-            }
-        }),
+        section: use_section(
+            state,
+            latest,
+            |state| state.session.as_ref(),
+            State::targets,
+            |state, target| target == TARGET && state.discard(),
+        ),
     }
 }
 

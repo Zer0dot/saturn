@@ -1,11 +1,10 @@
 use dioxus::prelude::*;
 
-use super::save_flow::confirm;
 use super::SettingsSection;
-use wasm_bindgen::JsCast;
-
+use crate::helpers::hooks::set_if_mounted;
 use crate::models::{ToastKind, ToastState};
 use crate::net::api::{self, BASE_URL};
+use saturn_app_client::dom::{confirm, element};
 
 const IMPORT_INPUT_ID: &str = "canvas-import-input";
 
@@ -51,11 +50,7 @@ pub fn BackupSection() -> Element {
                     toasts
                         .write()
                         .push(ToastKind::Error, format!("Import failed: {e}"));
-                    // `importing`'s storage may be gone if the modal closed
-                    // mid-upload; `try_write` avoids the post-await unmount panic.
-                    if let Ok(mut flag) = importing.try_write() {
-                        *flag = false;
-                    }
+                    set_if_mounted(importing, false);
                     clear_input();
                 }
             }
@@ -96,11 +91,7 @@ pub fn BackupSection() -> Element {
 }
 
 fn import_input() -> Option<web_sys::HtmlInputElement> {
-    web_sys::window()?
-        .document()?
-        .get_element_by_id(IMPORT_INPUT_ID)?
-        .dyn_into()
-        .ok()
+    element(IMPORT_INPUT_ID)
 }
 
 fn trigger_input() {

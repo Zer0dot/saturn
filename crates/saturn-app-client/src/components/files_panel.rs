@@ -2,18 +2,17 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use dioxus::prelude::*;
-use wasm_bindgen::closure::Closure;
-use wasm_bindgen::JsCast;
 
 use crate::components::agent_panel::{effective_panel_width, viewport_height, viewport_width};
 use crate::components::canvas::camera_centered_on;
+use crate::components::shell::corner_brackets;
 use crate::helpers::camera_anim::animate_camera_to;
-use crate::helpers::dom::{add_listener, ListenerHandle};
 use crate::helpers::format::{relative_time, truncate_text};
 use crate::models::{
     AgentPanelWidth, CameraState, FileRef, FilesState, GraphState, NodePositions, UiState,
 };
 use crate::net::api::BASE_URL;
+use saturn_app_client::dom::{add_listener, by_id, on_next_frame, set_popover, Listener};
 
 const PANEL_ID: &str = "files-panel";
 
@@ -27,64 +26,27 @@ pub fn FilesPanel() -> Element {
     // Hiding only an open popover avoids the SVG canvas-click dismiss race.
     use_effect(move || {
         let open = ui.read().files_panel_open;
-        let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
-            return;
-        };
-        let Some(elem) = doc.get_element_by_id(PANEL_ID) else {
-            return;
-        };
-        let Ok(html) = elem.clone().dyn_into::<web_sys::HtmlElement>() else {
-            return;
-        };
-        let popover_open = elem.matches(":popover-open").unwrap_or(false);
-        let fn_name = if open && !popover_open {
-            "showPopover"
-        } else if !open && popover_open {
-            "hidePopover"
-        } else {
-            return;
-        };
-        let _ = js_sys::Reflect::get(&html, &fn_name.into())
-            .and_then(|f| f.dyn_into::<js_sys::Function>())
-            .and_then(|f| f.call0(&html));
+        set_popover(PANEL_ID, open);
     });
 
     // Mirror browser-driven dismiss (light-dismiss/Esc) back into the Signal.
-    let listeners: Rc<RefCell<Vec<ListenerHandle>>> =
-        use_hook(|| Rc::new(RefCell::new(Vec::new())));
-    let listeners_for_drop = listeners.clone();
+    let listener = use_hook(|| Rc::new(RefCell::new(None::<Listener>)));
     use_hook(move || {
-        let Some(window) = web_sys::window() else {
-            return;
-        };
-        let listeners_clone = listeners.clone();
-        let cb = Closure::wrap(Box::new(move || {
-            let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
+        on_next_frame(move || {
+            let Some(elem) = by_id(PANEL_ID) else {
                 return;
             };
-            let Some(elem) = doc.get_element_by_id(PANEL_ID) else {
-                return;
-            };
-            let target: web_sys::EventTarget = elem.into();
-            let handle = add_listener(&target, "toggle", move |evt| {
+            let handle = add_listener(&elem.into(), "toggle", move |evt| {
                 let new_state = js_sys::Reflect::get(&evt, &"newState".into())
                     .ok()
                     .and_then(|v| v.as_string())
                     .unwrap_or_default();
-                if new_state == "closed" {
-                    let mut u = ui.write();
-                    if u.files_panel_open {
-                        u.files_panel_open = false;
-                    }
+                if new_state == "closed" && ui.peek().files_panel_open {
+                    ui.write().files_panel_open = false;
                 }
             });
-            listeners_clone.borrow_mut().push(handle);
-        }) as Box<dyn FnMut()>);
-        let _ = window.request_animation_frame(cb.as_ref().unchecked_ref());
-        cb.forget();
-    });
-    use_drop(move || {
-        listeners_for_drop.borrow_mut().clear();
+            *listener.borrow_mut() = Some(handle);
+        });
     });
 
     // Newest first.
@@ -104,10 +66,7 @@ pub fn FilesPanel() -> Element {
             // `bottom/left:auto` clears the popover UA `inset:0`.
             style: "width: 400px; max-width: calc(100vw - 2rem); max-height: calc(100vh - 6rem); z-index: 50; bottom: auto; left: auto; background-color: rgba(20,26,36,0.85); backdrop-filter: blur(8px); border: 1px solid rgba(212,168,87,0.55); border-radius: 2px;",
 
-            span { class: "brk tl" }
-            span { class: "brk tr" }
-            span { class: "brk bl" }
-            span { class: "brk br" }
+            {corner_brackets()}
 
             div {
                 class: "flex flex-col h-full max-h-[inherit]",

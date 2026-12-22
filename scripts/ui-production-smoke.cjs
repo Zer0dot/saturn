@@ -92,18 +92,24 @@ async function until(read, check, label) {
     assert.ok(await input.evaluate((node, original)=>node===original,inputNode),'selection retains composer DOM');
     assert.equal(await page.locator('.cv-composer-text').count(),1);
 
-    // A late history response for the previous selection cannot replace the
+    // A late history page for the previous selection cannot replace the
     // current agent's history or steal its retained composer draft.
-    const staleRows=[{role:'assistant',content:'Stale Juniper reply',created_at:3,seq:1,from:'juniper'}];
-    await control({responses:{'GET /agents/juniper/history':{body:staleRows}},
-      delays:{'GET /agents/juniper/history':350}});
+    const juniperSync='/agents/juniper/history/sync';
+    const stalePage={mode:'replace',checkpoint:{boot:'stale-boot',seq:'1'},older_cursor:null,receipts:{},
+      rows:[{role:'assistant',content:'Stale Juniper reply',created_at:3,seq:1,from:'juniper'}]};
+    await control({responses:{[`POST ${juniperSync}`]:{body:stalePage}},delays:{[`POST ${juniperSync}`]:1000}});
     // Use a fresh page for an uncached Juniper history request.
     await page.reload();await page.locator('[data-production-ui="opt-in"]').waitFor();
-    const lateHistory=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/v1/agents/juniper/history');
+    const admitted=(await requests('POST',juniperSync)).length;
+    // Leaving a conversation may cancel its read instead of ignoring the page.
+    let lateSettled=false;
+    for(const event of ['requestfinished','requestfailed'])
+      page.on(event,r=>{lateSettled||=new URL(r.url()).pathname==='/api/v1'+juniperSync;});
     await select('Juniper');
-    await until(()=>requests('GET','/agents/juniper/history'),r=>r.length>=2,'delayed history request admitted');
+    await until(()=>requests('POST',juniperSync),r=>r.length>admitted,'delayed history sync admitted');
+    assert.equal(lateSettled,false,'the page is still in flight when the selection moves');
     await select('Atlas');await input.fill('Atlas draft survives stale history');
-    await lateHistory;
+    await until(()=>lateSettled,Boolean,'late history sync settles');
     await page.locator('.cv-transcript').getByText('A real adapter renders this history.',{exact:false}).waitFor();
     assert.equal(await page.locator('.cv-transcript').getByText('Stale Juniper reply',{exact:true}).count(),0);
     assert.equal(await input.inputValue(),'Atlas draft survives stale history');

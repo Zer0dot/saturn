@@ -70,27 +70,10 @@ impl State {
         };
     }
     pub fn status(&self, id: &str) -> FormStatus {
-        let target = self.guards.targets.get(id).cloned().unwrap_or_default();
-        FormStatus {
-            pending: self.guards.busy() || self.loading,
-            dirty: target.dirty,
-            error: target.error,
-            note: target.note,
-        }
+        self.guards.status(id, self.loading)
     }
     pub fn targets(&self) -> Vec<SectionTarget> {
-        self.guards
-            .targets
-            .iter()
-            .map(|(id, target)| SectionTarget {
-                id: id.clone(),
-                label: label(id),
-                dirty: target.dirty,
-                pending: target.pending,
-                needs_guard: target.unknown,
-                error: target.error.clone(),
-            })
-            .collect()
+        self.guards.section_targets(label)
     }
     pub fn discard(&mut self, id: &str) -> bool {
         if !self.guards.discard(id) {

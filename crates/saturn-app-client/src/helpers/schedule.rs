@@ -1,7 +1,5 @@
-//! Render a schedule integration as a single human-readable line for the
-//! Integrations row + detail modal. Recurring → cron→English + countdown;
-//! one-shot → "Once, in 2h 14m". Falls back to raw cron when the parser
-//! doesn't recognize the pattern.
+//! One-line schedule summary: cron in English plus a countdown, or a
+//! one-shot's "Once, in 2h 14m"; raw cron when the pattern is unrecognized.
 
 use crate::helpers::cron::human_readable_cron;
 use crate::helpers::format::relative_future;

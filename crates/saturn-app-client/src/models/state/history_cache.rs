@@ -2,10 +2,9 @@ use std::mem::size_of;
 
 use serde_json::Value;
 
-use super::history_snapshot::{drain_candidates, merge_history_entries, HistorySnapshot};
+use super::history_snapshot::HistorySnapshot;
 use crate::models::HistoryEntry;
 
-pub const HISTORY_PAGE_SIZE: u32 = 50;
 const MAX_AGENTS: usize = 8;
 const MAX_ROWS: usize = 1_000;
 const MAX_WEIGHT: usize = 4 * 1024 * 1024;
@@ -63,8 +62,6 @@ impl HistoryCache {
     pub fn admit(&mut self, agent_id: &str, snapshot: &HistorySnapshot, now: u64) {
         self.expire(now);
         if snapshot.entries.len() > MAX_ROWS
-            || snapshot.entries.iter().any(|entry| entry.seq.is_none())
-            || !snapshot.entries.is_sorted_by_key(|entry| entry.seq)
             || retained_weight(agent_id.len(), snapshot)
                 .saturating_add(MAX_AGENTS * size_of::<RetainedHistory>())
                 > MAX_WEIGHT
@@ -72,26 +69,10 @@ impl HistoryCache {
             self.remove(agent_id);
             return;
         }
-        let mut snapshot = snapshot.clone();
-        if let Some(retained) = self
-            .peek(agent_id)
-            .filter(|held| held.sync.is_none() && snapshot.sync.is_none())
-        {
-            let missing = drain_candidates(Vec::new(), &retained.entries, &snapshot.entries);
-            let fresh = merge_history_entries(&mut snapshot.entries, missing);
-            snapshot.offset = snapshot
-                .offset
-                .saturating_add(fresh.len() as u32)
-                .max(retained.offset);
-            snapshot.all_loaded |= retained.all_loaded;
-        }
         self.remove(agent_id);
-        if snapshot.entries.len() > MAX_ROWS {
-            return;
-        }
         let mut slot = RetainedHistory {
             agent_id: agent_id.to_string(),
-            snapshot,
+            snapshot: snapshot.clone(),
             accessed_at: now,
             weight: 0,
         };
@@ -120,43 +101,14 @@ impl HistoryCache {
         else {
             return;
         };
-        let Some(seq) = entry.seq else {
+        if entry.seq.is_none() {
             self.retained.remove(index);
             return;
-        };
+        }
         let slot = &mut self.retained[index];
-        let snapshot = &mut slot.snapshot;
-        if snapshot.sync.is_some() {
-            snapshot.provisional(entry, serial);
-            slot.weight = snapshot_weight(slot);
-            if slot.snapshot.entries.len() > MAX_ROWS || slot.weight > MAX_WEIGHT {
-                self.retained.remove(index);
-            }
-            while self.weight() > MAX_WEIGHT && !self.retained.is_empty() {
-                self.retained.remove(0);
-            }
-            return;
-        }
-        let entries = &mut snapshot.entries;
-        let Err(pos) = entries.binary_search_by_key(&Some(seq), |row| row.seq) else {
-            return;
-        };
-        if pos == 0 && !snapshot.all_loaded && !entries.is_empty() {
-            return;
-        }
-        if entries.len() >= MAX_ROWS {
-            self.retained.remove(index);
-            return;
-        }
-        let capacity = entries.capacity();
-        entries.insert(pos, entry.clone());
-        snapshot.offset = snapshot.offset.saturating_add(1);
-        // Charge the retained clone, whose string capacities can differ from SSE.
-        slot.weight = slot
-            .weight
-            .saturating_add((entries.capacity() - capacity) * size_of::<HistoryEntry>())
-            .saturating_add(entry_weight(&entries[pos]));
-        if slot.weight > MAX_WEIGHT {
+        slot.snapshot.provisional(entry, serial);
+        slot.weight = snapshot_weight(slot);
+        if slot.snapshot.entries.len() > MAX_ROWS || slot.weight > MAX_WEIGHT {
             self.retained.remove(index);
         }
         while self.weight() > MAX_WEIGHT && !self.retained.is_empty() {
@@ -251,18 +203,28 @@ pub fn history_now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::{HistoryMode, HistorySyncResponse, HISTORY_BUFFER_HIGH};
 
     fn row(seq: i64) -> HistoryEntry {
         HistoryEntry::test_row(seq, "assistant", "self")
     }
 
+    fn page(seqs: &[i64], older_cursor: Option<i64>) -> HistorySnapshot {
+        let mut view = HistorySnapshot::default();
+        let rows = seqs.iter().copied().map(row).collect();
+        view.commit(
+            &HistorySyncResponse::test_page(HistoryMode::Replace, 20, rows, older_cursor),
+            0,
+        );
+        view
+    }
+
     fn snapshot() -> HistorySnapshot {
-        HistorySnapshot {
-            entries: vec![row(10), row(20)],
-            all_loaded: false,
-            offset: 2,
-            ..Default::default()
-        }
+        page(&[10, 20], Some(10))
+    }
+
+    fn seqs(view: &HistorySnapshot) -> Vec<i64> {
+        view.entries.iter().map(|row| row.seq.unwrap()).collect()
     }
 
     #[test]
@@ -273,16 +235,9 @@ mod tests {
         cache.append("a", &row(30), 1, 2);
         cache.append("a", &row(5), 1, 3);
         let hit = cache.get("a", 4).unwrap();
-        assert_eq!(
-            hit.entries
-                .iter()
-                .map(|row| row.seq.unwrap())
-                .collect::<Vec<_>>(),
-            [10, 20, 30]
-        );
-        assert_eq!(hit.before_seq(), Some(10));
-        assert_eq!(hit.offset, 3);
-        assert!(!hit.all_loaded);
+        assert_eq!(seqs(&hit), [10, 20, 30]);
+        assert_eq!(hit.older_cursor(), Some(10));
+        assert!(!hit.all_loaded());
         assert!(cache.get("b", 4).is_none());
     }
 
@@ -331,12 +286,9 @@ mod tests {
     }
 
     #[test]
-    fn incremental_cache_matches_full_merge_and_weight_after_reallocations() {
-        for all_loaded in [false, true] {
-            let mut view = HistorySnapshot {
-                all_loaded,
-                ..snapshot()
-            };
+    fn incremental_cache_matches_the_live_view_and_weight_after_reallocations() {
+        for older_cursor in [Some(10), None] {
+            let mut view = page(&[10, 20], older_cursor);
             let mut cache = HistoryCache::default();
             cache.admit("a", &view, 0);
             for seq in [5, 10, 15, 25, 24, 24].into_iter().chain(30..100) {
@@ -345,7 +297,7 @@ mod tests {
                 entry.integration_ids = vec!["integration".into()];
                 entry.message_id = Some(seq.to_string());
                 cache.append("a", &entry, 1, 1);
-                view.merge_live(vec![entry]);
+                view.provisional(&entry, 1);
                 let held = cache.peek("a").unwrap();
                 assert_eq!(held, &view);
                 assert_eq!(
@@ -353,22 +305,33 @@ mod tests {
                     MAX_AGENTS * size_of::<RetainedHistory>() + retained_weight(1, held)
                 );
             }
+            let expected: Vec<i64> = [10, 20, 24, 25].into_iter().chain(30..100).collect();
+            assert_eq!(seqs(cache.peek("a").unwrap()), expected);
         }
     }
 
     #[test]
-    fn streaming_growth_stays_bounded_and_does_not_truncate_view() {
+    fn streaming_growth_stays_bounded_and_then_requires_a_replacement() {
         let mut cache = HistoryCache::default();
-        let mut view = snapshot();
-        cache.admit("a", &view, 0);
+        cache.admit("a", &snapshot(), 0);
         for seq in 21..=1_100 {
-            let entry = row(seq);
-            cache.append("a", &entry, 1, 1);
-            view.merge_live(vec![entry]);
+            cache.append("a", &row(seq), 1, 1);
         }
-        assert!(cache.peek("a").is_none());
-        assert_eq!(view.entries.len(), 1_082);
+        let held = cache.peek("a").unwrap();
+        assert_eq!(held.entries.len(), 2 + HISTORY_BUFFER_HIGH);
+        assert!(held.checkpoint().is_none());
         assert!(cache.weight() <= MAX_WEIGHT);
+    }
+
+    #[test]
+    fn append_past_the_row_limit_evicts_the_agent() {
+        let mut cache = HistoryCache::default();
+        let rows: Vec<i64> = (1..MAX_ROWS as i64).collect();
+        cache.admit("a", &page(&rows, None), 0);
+        cache.append("a", &row(MAX_ROWS as i64), 1, 1);
+        assert_eq!(cache.peek("a").unwrap().entries.len(), MAX_ROWS);
+        cache.append("a", &row(MAX_ROWS as i64 + 1), 2, 1);
+        assert!(cache.peek("a").is_none());
     }
 
     #[test]
@@ -390,15 +353,8 @@ mod tests {
         cache.admit("b", &large, 1);
         assert!(cache.peek("a").is_none());
         assert!(cache.peek("b").is_some());
-        cache.admit(
-            "empty",
-            &HistorySnapshot {
-                all_loaded: true,
-                ..Default::default()
-            },
-            2,
-        );
-        assert!(cache.get("empty", 3).unwrap().all_loaded);
+        cache.admit("empty", &page(&[], None), 2);
+        assert!(cache.get("empty", 3).unwrap().all_loaded());
         assert!(cache.weight() <= MAX_WEIGHT);
     }
 }
@@ -411,11 +367,10 @@ mod origin_retention_tests {
         let row: HistoryEntry = serde_json::from_value(serde_json::json!({"role":"User", "from":"system", "origin":"schedule", "content":"scheduled body", "seq":10, "message_id":"m", "created_at":1.0})).unwrap();
         let mut snapshot = HistorySnapshot {
             entries: vec![row.clone()],
-            all_loaded: true,
-            offset: 1,
             ..Default::default()
         };
-        assert!(snapshot.merge_live(vec![row.clone()]).is_empty());
+        assert!(!snapshot.provisional(&row, 1));
+        assert!(!snapshot.conflict());
         let mut cache = HistoryCache::default();
         cache.admit("a", &snapshot, 0);
         let restored = cache.get("a", 0).unwrap();

@@ -1,86 +1,50 @@
 use super::fields::{choices, SelectField, TextField};
 use super::*;
+use crate::surfaces::EditorKind;
 use crate::ui::{ActionButton, ButtonTone, DialogFrame, EditorState, Feedback, FeedbackState};
 use dioxus::prelude::*;
 
 #[component]
-pub fn SharedEditor(
-    model: SharedEditorModel,
-    on_intent: EventHandler<EditorIntent>,
-    #[props(default = true)] allow_agent_variant: bool,
-    #[props(default = true)] allow_response_settings: bool,
-    #[props(default = true)] allow_supporting_file_edit: bool,
-    #[props(default)] http_auth_kinds: Option<Vec<String>>,
-    #[props(default)] allow_http_test: bool,
-    #[props(default = true)] allow_credential_management: bool,
-) -> Element {
+pub fn SharedEditor(model: SharedEditorModel, on_intent: EventHandler<EditorIntent>) -> Element {
     let prefix = model.instance_id.clone();
     let blocked = model.blocked();
     let issues = model.draft.validate();
     let feedback = match &model.state {
-        EditorState::Ready => FeedbackState::Idle,
-        EditorState::Saving => FeedbackState::Saving,
-        EditorState::Saved => FeedbackState::Saved,
-        EditorState::Failed(error) => FeedbackState::Error(error.clone()),
         EditorState::Conflict => FeedbackState::Error(
             "Changed elsewhere. Draft kept. Reset to load current content.".into(),
         ),
+        state => state.feedback(),
     };
-    let is_skill = model.draft.kind() == crate::surfaces::EditorKind::Skill;
+    let is_skill = model.draft.kind() == EditorKind::Skill;
     let associations = model.associations.join(", ");
-    let title = format!(
-        "{} {}",
-        if model.mode == CommitMode::Create {
-            "Create"
-        } else {
-            "Edit"
-        },
-        model.title
-    );
+    let create = model.mode == CommitMode::Create;
+    let title = format!("{} {}", if create { "Create" } else { "Edit" }, model.title);
     rsx! {
         document::Stylesheet { href: asset!("/assets/ui-loadout.css") }
         DialogFrame { id: format!("{prefix}-dialog"), title, class: "loadout-dialog",
             on_close: move |_| on_intent.call(EditorIntent::RequestClose),
             div { class: "loadout-editor-body", aria_busy: model.loading.to_string(),
                 div { class: "loadout-editor-context",
-                    span { class: "loadout-badge", if is_skill { "Shared skill" } else if model.scope == EditScope::Shared { "Shared integration" } else { "Independent agent variant" } }
+                    span { class: "loadout-badge", if is_skill { "Shared skill" } else { "Shared integration" } }
                     if model.readonly { span { class: "loadout-badge", "Read only" } }
                     if !model.associations.is_empty() { p { class: "ui-secondary", "Attached to {associations}" } }
                 }
                 if model.loading { p { role: "status", "Loading editor…" } }
                 else {
-                    if allow_agent_variant && !is_skill && model.mode == CommitMode::Edit && model.request.agent_id.is_some() && model.baseline_scope != EditScope::AgentVariant {
-                        SelectField { id: format!("{prefix}-scope"), label: "Apply changes to",
-                            value: if model.scope == EditScope::Shared { "shared" } else { "agent" }, disabled: blocked,
-                            options: choices(&[("shared", "Shared definition · all attached agents"), ("agent", "This agent · independent variant")]),
-                            onchange: move |v: String| on_intent.call(EditorIntent::Scope(if v == "agent" { EditScope::AgentVariant } else { EditScope::Shared })), }
-                        if model.scope == EditScope::AgentVariant {
-                            p { class: "ui-secondary", "Replaces this agent’s attachment. Later shared edits won’t affect it." }
-                            if model.credentials != CredentialStatus::NotRequired { p { class: "ui-secondary", "Credential access is verified separately; secrets aren’t copied." } }
-                        }
-                    }
-                    if model.request.kind == crate::surfaces::EditorKind::Webhook {
-                        p { class: "ui-secondary", "Webhook details are read only. Use the integrations inventory to inspect or remove this definition." }
-                    } else if model.request.kind != model.draft.kind() {
-                        p { role: "alert", class: "ui-error", "Editor destination does not match this draft." }
-                    } else {
-                        match model.draft.clone() {
-                            EditorDraft::Skill(draft) => rsx! { SkillForm { prefix: prefix.clone(), draft, disabled: blocked, allow_supporting_file_edit, on_intent } },
-                            EditorDraft::Http(draft) => rsx! { HttpForm { prefix: prefix.clone(), draft, disabled: blocked, editing: model.mode == CommitMode::Edit, allow_response_settings, http_auth_kinds: http_auth_kinds.clone(), on_intent } },
-                        }
+                    match model.draft.clone() {
+                        EditorDraft::Skill(draft) => rsx! { SkillForm { prefix: prefix.clone(), draft, disabled: blocked, on_intent } },
+                        EditorDraft::Http(draft) => rsx! { HttpForm { prefix: prefix.clone(), draft, disabled: blocked, editing: !create, on_intent } },
                     }
                     if !is_skill {
                         section { class: "loadout-credentials", aria_label: "Protected credentials",
                             h3 { "Protected credentials" }
                             p { "{model.credentials.label()}" }
                             if model.credentials != CredentialStatus::NotRequired {
-                                ActionButton { label: "Manage protected credentials", disabled: blocked || !allow_credential_management || model.credentials == CredentialStatus::Unavailable,
-                                    onclick: move |_| on_intent.call(EditorIntent::RequestProtectedCredentials), }
+                                ActionButton { label: "Manage protected credentials", disabled: true, onclick: |_| {} }
                             }
                         }
                     }
                     if let Some(status) = &model.connection_status { p { class: "ui-secondary", "{status}" } }
-                    if let Some(next) = &model.next_fire { p { class: "ui-secondary", "Next fire: {next}" } }
                     if !issues.is_empty() {
                         section { class: "loadout-validation", aria_label: "Validation", aria_live: "polite",
                             ul { for issue in issues { li { "{issue.field}: {issue.message}" } } }
@@ -89,26 +53,16 @@ pub fn SharedEditor(
                 }
             }
             footer { class: "loadout-editor-footer",
-                if model.confirm_discard {
-                    div { class: "loadout-close-guard", role: "alert",
-                        strong { "Discard unapplied changes?" }
-                        div { class: "ui-actions",
-                            ActionButton { label: "Keep editing", onclick: move |_| on_intent.call(EditorIntent::KeepEditing) }
-                            ActionButton { label: "Discard changes", tone: ButtonTone::Danger, onclick: move |_| on_intent.call(EditorIntent::DiscardAndClose) }
-                        }
+                Feedback { state: feedback }
+                div { class: "ui-actions",
+                    if !is_skill && !create {
+                        ActionButton { label: "Test saved HTTP definition", disabled: blocked || model.dirty(), onclick: move |_| on_intent.call(EditorIntent::TestHttp) }
                     }
-                } else {
-                    Feedback { state: feedback }
-                    div { class: "ui-actions",
-                        if allow_http_test && model.request.kind == crate::surfaces::EditorKind::Http && model.mode == CommitMode::Edit {
-                            ActionButton { label: "Test saved HTTP definition", disabled: blocked || model.dirty(), onclick: move |_| on_intent.call(EditorIntent::TestHttp) }
-                        }
-                        ActionButton { label: "Cancel", disabled: model.state.is_busy(), onclick: move |_| on_intent.call(EditorIntent::RequestClose) }
-                        ActionButton { label: "Reset", disabled: (!model.dirty() && model.state != EditorState::Conflict) || blocked, onclick: move |_| on_intent.call(EditorIntent::Reset) }
-                        ActionButton { label: if model.state.is_busy() { "Applying…" } else if model.mode == CommitMode::Create { "Create" } else { "Apply" },
-                            tone: ButtonTone::Primary, busy: model.state.is_busy(), disabled: !model.can_apply(),
-                            onclick: move |_| on_intent.call(EditorIntent::Apply) }
-                    }
+                    ActionButton { label: "Cancel", disabled: model.state.is_busy(), onclick: move |_| on_intent.call(EditorIntent::RequestClose) }
+                    ActionButton { label: "Reset", disabled: (!model.dirty() && model.state != EditorState::Conflict) || blocked, onclick: move |_| on_intent.call(EditorIntent::Reset) }
+                    ActionButton { label: if model.state.is_busy() { "Applying…" } else if create { "Create" } else { "Apply" },
+                        tone: ButtonTone::Primary, busy: model.state.is_busy(), disabled: !model.can_apply(),
+                        onclick: move |_| on_intent.call(EditorIntent::Apply) }
                 }
             }
         }
@@ -125,7 +79,6 @@ fn EditField(
     #[props(default)] multiline: bool,
     #[props(default = "text".into())] input_type: String,
     on_intent: EventHandler<EditorIntent>,
-    #[props(default = true)] allow_agent_variant: bool,
 ) -> Element {
     rsx! { TextField { id: format!("{prefix}-{field:?}"), label, value, disabled, multiline, input_type,
     on_input: move |v| on_intent.call(EditorIntent::Field(field, v)), } }
@@ -150,30 +103,16 @@ fn SkillForm(
     prefix: String,
     draft: SkillDraft,
     disabled: bool,
-    allow_supporting_file_edit: bool,
     on_intent: EventHandler<EditorIntent>,
 ) -> Element {
     rsx! {
-        EditField { prefix: prefix.clone(), field: EditorField::Body, label: "Main instructions", value: draft.body, disabled, multiline: true, on_intent }
+        EditField { prefix, field: EditorField::Body, label: "Main instructions", value: draft.body, disabled, multiline: true, on_intent }
         section { class: "loadout-support-files", aria_label: "Supporting files",
-            div { class: "loadout-section-heading", h3 { "Supporting files" }
-                if allow_supporting_file_edit {
-                    ActionButton { label: "Add supporting file", disabled, onclick: move |_| on_intent.call(EditorIntent::AddFile) }
-                }
-            }
+            div { class: "loadout-section-heading", h3 { "Supporting files" } }
             for (index, file) in draft.files.into_iter().enumerate() {
                 div { class: "loadout-file", key: "{index}",
-                    if allow_supporting_file_edit {
-                    TextField { id: format!("{prefix}-file-{index}-path"), label: format!("File {} path", index + 1), value: file.path, disabled,
-                        on_input: move |v| on_intent.call(EditorIntent::FilePath(index, v)), }
-                    TextField { id: format!("{prefix}-file-{index}-content"), label: format!("File {} content", index + 1), value: file.content, disabled, multiline: true,
-                        on_input: move |v| on_intent.call(EditorIntent::FileContent(index, v)), }
-                    ActionButton { label: format!("Remove file {}", index + 1), disabled,
-                        onclick: move |_| on_intent.call(EditorIntent::RemoveFile(index)), }
-                    } else {
-                        h4 { "{file.path}" }
-                        pre { "{file.content}" }
-                    }
+                    h4 { "{file.path}" }
+                    pre { "{file.content}" }
                 }
             }
         }
@@ -186,25 +125,19 @@ fn HttpForm(
     draft: HttpDraft,
     disabled: bool,
     editing: bool,
-    allow_response_settings: bool,
-    http_auth_kinds: Option<Vec<String>>,
     on_intent: EventHandler<EditorIntent>,
 ) -> Element {
-    let auth_kinds = choices(&[
+    let mut auth_kinds = choices(&[
         ("none", "None"),
         ("bearer", "Bearer"),
         ("bot", "Bot"),
         ("api_key", "API key"),
         ("basic", "Basic"),
         ("url_inline", "URL inline · existing credential"),
-    ])
-    .into_iter()
-    .filter(|kind| {
-        http_auth_kinds
-            .as_ref()
-            .is_none_or(|allowed| allowed.contains(&kind.id))
-    })
-    .collect();
+    ]);
+    if !editing {
+        auth_kinds.pop();
+    }
     rsx! {
         EditField { prefix: prefix.clone(), field: EditorField::Name, label: "Name", value: draft.name, disabled, on_intent }
         EditField { prefix: prefix.clone(), field: EditorField::Url, label: "URL", value: draft.url, disabled, input_type: "url", on_intent }
@@ -217,10 +150,10 @@ fn HttpForm(
         EditSelect { prefix: prefix.clone(), field: EditorField::AuthKind, label: "Authentication", value: draft.auth_kind,
             options: auth_kinds, disabled: disabled || editing, on_intent }
         if editing { p { class: "ui-secondary", "Authentication kind is fixed for this definition." } }
-        if allow_response_settings { details { class: "loadout-advanced", summary { "Response policy" }
+        details { class: "loadout-advanced", summary { "Response policy" }
             EditSelect { prefix: prefix.clone(), field: EditorField::ResponseMode, label: "Response mode", value: draft.response_mode,
                 options: choices(&[("inline", "Inline"), ("private_artifact", "Private artifact · owner-bound")]), disabled, on_intent }
             EditField { prefix, field: EditorField::MaxResponseBytes, label: "Response limit (bytes)", value: draft.max_response_bytes, disabled, input_type: "number", on_intent }
-        } }
+        }
     }
 }

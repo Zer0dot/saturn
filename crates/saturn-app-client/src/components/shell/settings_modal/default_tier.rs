@@ -1,8 +1,8 @@
 use dioxus::prelude::*;
 
 use super::save_flow::{finish_write, flash_saved};
-use super::tier_models::{tier_label, tier_model};
 use super::SettingsSection;
+use crate::helpers::hooks::set_if_mounted;
 use crate::models::{TierModelsState, TierName, ToastState};
 use crate::net::api;
 use saturn_app_client::surfaces::settings::providers::ladder::{effort_label, EFFORTS};
@@ -35,12 +35,12 @@ pub fn DefaultTierSection() -> Element {
                 class: "sl-seg",
                 role: "group",
                 aria_label: "Default tier",
-                for tier in [TierName::Cheap, TierName::Normal, TierName::Powerful] {
+                for tier in TierName::ALL {
                     DefaultButton {
                         choice: Choice::Tier(tier),
-                        label: match tier_model(&st.tiers, tier) {
-                            "" => tier_label(tier).to_string(),
-                            alias => format!("{} ({alias})", tier_label(tier)),
+                        label: match st.tiers.model(tier) {
+                            "" => tier.label().to_string(),
+                            alias => format!("{} ({alias})", tier.label()),
                         },
                         is_current: tier == st.default_tier,
                     }
@@ -134,9 +134,7 @@ fn DefaultButton(choice: Choice, label: String, is_current: bool) -> Element {
                 let choice = choice.clone();
                 wasm_bindgen_futures::spawn_local(async move {
                     let ok = save_default(choice, tier_models, toasts).await;
-                    if let Ok(mut s) = saving.try_write() {
-                        *s = false;
-                    }
+                    set_if_mounted(saving, false);
                     if ok {
                         flash_saved(just_saved);
                     }

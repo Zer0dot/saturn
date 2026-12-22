@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 
-use super::history_snapshot::drain_candidates;
 use crate::models::{
     history_now_ms, HistoryCache, HistoryEntry, HistoryEpoch, HistorySnapshot, InboxMessage,
 };
@@ -135,18 +134,6 @@ impl HistoryStreamState {
             .collect()
     }
 
-    pub fn take_candidates(
-        &mut self,
-        agent_id: &str,
-        current: &[HistoryEntry],
-    ) -> Vec<HistoryEntry> {
-        let pending = self.take(agent_id);
-        match self.cache.peek(agent_id) {
-            Some(cached) => drain_candidates(pending, &cached.entries, current),
-            None => pending,
-        }
-    }
-
     pub fn has_pending(&self, agent_id: &str) -> bool {
         self.buffers.get(agent_id).is_some_and(|v| !v.is_empty())
     }
@@ -259,8 +246,6 @@ mod tests {
             "a",
             &HistorySnapshot {
                 entries: vec![row(1)],
-                all_loaded: true,
-                offset: 1,
                 ..Default::default()
             },
             history_now_ms(),
@@ -297,32 +282,33 @@ mod tests {
     }
 
     #[test]
-    fn retained_snapshot_survives_closed_agent_buffer_eviction_without_holes() {
+    fn closed_agent_buffer_eviction_keeps_the_snapshot_but_requires_a_replacement() {
         let mut stream = admitted();
         let epoch = stream.epoch("a");
         for seq in 2..=350 {
             stream.push("a".into(), row(seq));
         }
         assert!(stream.buffers["a"].len() < 350);
-        assert_eq!(
-            seqs(&stream.cache.peek("a").unwrap().entries),
-            (1..=350).collect::<Vec<_>>()
-        );
+        let held = stream.cache.peek("a").unwrap();
+        let mut expected = vec![1];
+        expected.extend(351 - HISTORY_BUFFER_HIGH as i64..=350);
+        assert_eq!(seqs(&held.entries), expected);
+        assert!(held.checkpoint().is_none() && held.needs_check());
         assert_eq!(stream.epoch("a"), epoch);
     }
 
     #[test]
-    fn drain_recovers_evicted_rows_without_replaying_held_or_buffered_entries() {
+    fn a_row_without_a_seq_is_never_shown_and_asks_for_a_check() {
         let mut stream = admitted();
-        let mut view = stream.cache.peek("a").unwrap().clone();
-        for seq in 2..=350 {
-            stream.push("a".into(), row(seq));
-        }
-        let candidates = stream.take_candidates("a", &view.entries);
-        assert_eq!(candidates.len(), 349);
-        assert!(!stream.has_pending("a"));
-        view.merge_live(candidates);
-        assert_eq!(view, *stream.cache.peek("a").unwrap());
+        let mut view = stream.cache.get("a", history_now_ms()).unwrap();
+        let mut unplaced = row(2);
+        unplaced.seq = None;
+        stream.push("a".into(), unplaced);
+        assert!(stream.cache.peek("a").is_none());
+        assert!(!view.needs_check());
+        assert!(stream.drain_live("a", &mut view).is_empty());
+        assert_eq!(view.entries, [row(1)]);
+        assert!(view.needs_check());
     }
 
     #[test]
@@ -365,31 +351,6 @@ mod tests {
         assert_eq!(stream.lost_fresh["a"].len(), 1);
         stream.sync_user(None);
         assert!(stream.lost_fresh.is_empty());
-    }
-
-    #[test]
-    fn older_page_admission_preserves_undrained_live_rows_after_buffer_overflow() {
-        let snapshot = |first: i64, last: i64| HistorySnapshot {
-            entries: (first..=last).map(row).collect(),
-            all_loaded: false,
-            offset: (last - first + 1) as u32,
-            ..Default::default()
-        };
-        let mut stream = HistoryStreamState::default();
-        let mut held = snapshot(191, 240);
-        stream.cache.admit("a", &held, history_now_ms());
-        let epoch = stream.epoch("a");
-        stream.push("a".into(), row(241));
-        held.prepend_older(snapshot(141, 190).entries, 50, 50);
-        stream.cache.admit("a", &held, history_now_ms());
-        for seq in 242..=450 {
-            stream.push("a".into(), row(seq));
-        }
-        let mut reopened = stream.cache.get("a", history_now_ms()).unwrap();
-        reopened.merge_live(stream.take("a"));
-        assert_eq!(seqs(&reopened.entries), (141..=450).collect::<Vec<_>>());
-        assert_eq!(reopened.offset, 310);
-        assert_eq!(stream.epoch("a"), epoch);
     }
 
     #[test]

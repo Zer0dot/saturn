@@ -7,26 +7,27 @@ pub const ORBIT_RADIUS: f64 = 45.0;
 /// Radians added to `SimCache.orbit_angle` per frame (~6s revolution at 60 FPS).
 pub const ORBIT_ANGULAR_VEL_PER_TICK: f64 = std::f64::consts::TAU / (60.0 * 6.0);
 
-/// Node-node repulsion (inverse-square falloff). Operates over agent ids only.
-pub fn apply_repulsion(
-    agent_ids: &[String],
-    positions: &mut HashMap<String, Position>,
-    params: &SimParams,
-) {
-    let len = agent_ids.len();
-    for i in 0..len {
-        for j in (i + 1)..len {
-            let (p1_x, p1_y, p1_pinned, p1_mass) = match positions.get(&agent_ids[i]) {
-                Some(p) => (p.x, p.y, p.pinned, p.mass),
-                None => continue,
-            };
-            let (p2_x, p2_y, p2_pinned, p2_mass) = match positions.get(&agent_ids[j]) {
-                Some(p) => (p.x, p.y, p.pinned, p.mass),
-                None => continue,
-            };
+/// Dense per-agent snapshot, so the O(n²) pair passes never hash an id.
+pub(super) struct Body<'a> {
+    /// Index into `agent_ids`; seeds the coincident-node nudge.
+    pub index: usize,
+    pub x: f64,
+    pub y: f64,
+    pub vx: f64,
+    pub vy: f64,
+    pub mass: f64,
+    pub pinned: bool,
+    pub workstream: Option<&'a str>,
+}
 
-            let dx = p2_x - p1_x;
-            let dy = p2_y - p1_y;
+/// Node-node repulsion (inverse-square falloff).
+pub(super) fn apply_repulsion(bodies: &mut [Body], params: &SimParams) {
+    for a in 0..bodies.len() {
+        for b in (a + 1)..bodies.len() {
+            let (p1, p2) = (&bodies[a], &bodies[b]);
+            let (i, j, m1, m2) = (p1.index, p2.index, p1.mass, p2.mass);
+            let dx = p2.x - p1.x;
+            let dy = p2.y - p1.y;
 
             // Break symmetry for coincident nodes — deterministic nudge from indices
             let (dx, dy) = if dx.abs() < 0.01 && dy.abs() < 0.01 {
@@ -38,27 +39,40 @@ pub fn apply_repulsion(
                 (dx, dy)
             };
 
-            let dist_sq = dx * dx + dy * dy;
-            let min_dist_sq = 100.0;
-            let dist_sq = dist_sq.max(min_dist_sq);
+            let dist_sq = (dx * dx + dy * dy).max(100.0);
             let force = params.repulsion_strength / dist_sq;
             let dist = dist_sq.sqrt();
             let fx = force * dx / dist;
             let fy = force * dy / dist;
-
-            if !p1_pinned {
-                if let Some(p) = positions.get_mut(&agent_ids[i]) {
-                    p.vx -= fx / p1_mass;
-                    p.vy -= fy / p1_mass;
-                }
-            }
-            if !p2_pinned {
-                if let Some(p) = positions.get_mut(&agent_ids[j]) {
-                    p.vx += fx / p2_mass;
-                    p.vy += fy / p2_mass;
-                }
-            }
+            push(&mut bodies[a], -fx / m1, -fy / m1);
+            push(&mut bodies[b], fx / m2, fy / m2);
         }
+    }
+}
+
+/// Workstream clustering — same-workstream agents attract each other.
+pub(super) fn apply_workstream_clustering(bodies: &mut [Body], params: &SimParams) {
+    for a in 0..bodies.len() {
+        for b in (a + 1)..bodies.len() {
+            let (p1, p2) = (&bodies[a], &bodies[b]);
+            if p1.workstream.is_none() || p1.workstream != p2.workstream {
+                continue;
+            }
+            let dx = p2.x - p1.x;
+            let dy = p2.y - p1.y;
+            let dist = (dx * dx + dy * dy).sqrt().max(1.0);
+            let fx = params.workstream_attraction * dx / dist;
+            let fy = params.workstream_attraction * dy / dist;
+            push(&mut bodies[a], fx, fy);
+            push(&mut bodies[b], -fx, -fy);
+        }
+    }
+}
+
+fn push(body: &mut Body, dvx: f64, dvy: f64) {
+    if !body.pinned {
+        body.vx += dvx;
+        body.vy += dvy;
     }
 }
 
@@ -150,62 +164,6 @@ pub fn update_orbits(
                 p.y = py + ORBIT_RADIUS * angle.sin();
                 p.vx = 0.0;
                 p.vy = 0.0;
-            }
-        }
-    }
-}
-
-/// Workstream clustering — same-workstream agents attract each other.
-pub fn apply_workstream_clustering(
-    agent_ids: &[String],
-    nodes: &HashMap<String, AgentNode>,
-    positions: &mut HashMap<String, Position>,
-    params: &SimParams,
-) {
-    let len = agent_ids.len();
-    for i in 0..len {
-        for j in (i + 1)..len {
-            let n_i = match nodes.get(&agent_ids[i]) {
-                Some(n) => n,
-                None => continue,
-            };
-            let n_j = match nodes.get(&agent_ids[j]) {
-                Some(n) => n,
-                None => continue,
-            };
-            let same_ws = matches!(
-                (&n_i.workstream, &n_j.workstream),
-                (Some(a), Some(b)) if a == b
-            );
-            if !same_ws {
-                continue;
-            }
-
-            let (x1, y1, p1) = match positions.get(&agent_ids[i]) {
-                Some(p) => (p.x, p.y, p.pinned),
-                None => continue,
-            };
-            let (x2, y2, p2) = match positions.get(&agent_ids[j]) {
-                Some(p) => (p.x, p.y, p.pinned),
-                None => continue,
-            };
-            let dx = x2 - x1;
-            let dy = y2 - y1;
-            let dist = (dx * dx + dy * dy).sqrt().max(1.0);
-            let fx = params.workstream_attraction * dx / dist;
-            let fy = params.workstream_attraction * dy / dist;
-
-            if !p1 {
-                if let Some(p) = positions.get_mut(&agent_ids[i]) {
-                    p.vx += fx;
-                    p.vy += fy;
-                }
-            }
-            if !p2 {
-                if let Some(p) = positions.get_mut(&agent_ids[j]) {
-                    p.vx -= fx;
-                    p.vy -= fy;
-                }
             }
         }
     }

@@ -5,7 +5,7 @@ use crate::models::{GraphState, UiState, WorkState};
 use crate::production::navigation::projection;
 use dioxus::prelude::*;
 use saturn_app_client::scenes::{Deck, Place, WorkspaceRails};
-use saturn_app_client::surfaces::shell::{AgentRow, AgentStatus, AgentSwitch, AvatarShape};
+use saturn_app_client::surfaces::shell::{AgentRow, AgentSwitch};
 use saturn_app_client::surfaces::work::{WorkMap, WorkMapModel};
 use saturn_app_client::work_graph::WorkAgent;
 use std::collections::BTreeSet;
@@ -86,15 +86,10 @@ fn member_row(graph: &GraphState, agent: &WorkAgent) -> AgentRow {
         .get(&agent.id)
         .filter(|node| projection::visible(node));
     let name = node.map_or(agent.name.as_str(), |node| &node.title);
-    let status = node.map_or_else(
-        || match agent.status.as_str() {
-            "executing" => AgentStatus::Working,
-            "errored" => AgentStatus::Error,
-            "reconnecting" => AgentStatus::Reconnecting,
-            _ => AgentStatus::Idle,
-        },
-        |node| projection::status(&node.status),
-    );
+    let status = projection::status(&node.map_or_else(
+        || crate::models::AgentStatus::from_wire(&agent.status),
+        |node| node.status.clone(),
+    ));
     AgentRow {
         id: agent.id.clone(),
         name: name.to_owned(),
@@ -103,7 +98,6 @@ fn member_row(graph: &GraphState, agent: &WorkAgent) -> AgentRow {
         avatar_src: node
             .and_then(|node| node.avatar_path.as_deref())
             .map(crate::helpers::files::upload_url),
-        shape: AvatarShape::Circle,
         depth: 0,
         status,
         stale: false,
@@ -188,6 +182,7 @@ mod tests {
     use super::*;
     use crate::models::{AgentNode, AgentStatus as RuntimeStatus};
     use dioxus::dioxus_core::NoOpMutations;
+    use saturn_app_client::surfaces::shell::AgentStatus;
     use saturn_app_client::work_graph::{WorkEdge, WorkGraph, WorkSnapshot};
     use std::cell::{Cell, RefCell};
     use std::thread::LocalKey;
@@ -365,5 +360,22 @@ mod tests {
             assert!(work.write().graph.remove_callback("3"))
         });
         assert_eq!(output(), None);
+    }
+
+    #[test]
+    fn graphless_member_status_falls_back_to_the_wire_status() {
+        for (wire, shown) in [
+            ("executing", AgentStatus::Working),
+            ("errored", AgentStatus::Error),
+            ("terminated", AgentStatus::Idle),
+            ("bogus", AgentStatus::Idle),
+        ] {
+            let agent = WorkAgent {
+                id: "gone".into(),
+                name: "Gone".into(),
+                status: wire.into(),
+            };
+            assert_eq!(member_row(&GraphState::default(), &agent).status, shown);
+        }
     }
 }

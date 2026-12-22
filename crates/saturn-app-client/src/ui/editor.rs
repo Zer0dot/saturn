@@ -16,7 +16,7 @@ impl EditorState {
         matches!(self, Self::Saving)
     }
 
-    fn feedback(&self) -> FeedbackState {
+    pub(crate) fn feedback(&self) -> FeedbackState {
         match self {
             Self::Ready => FeedbackState::Idle,
             Self::Saving => FeedbackState::Saving,

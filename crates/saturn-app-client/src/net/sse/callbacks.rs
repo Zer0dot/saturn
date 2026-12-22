@@ -33,11 +33,7 @@ pub(crate) async fn refresh_pending_questions(
     current_user: Signal<CurrentUserState>,
     github_grant: GithubGrantStatus,
 ) -> Result<(), String> {
-    let my_id = current_user
-        .read()
-        .user
-        .as_ref()
-        .map(|user| user.id.clone());
+    let my_id = current_user.read().id();
     let refresh = ask_user.write().begin_refresh(my_id.as_deref());
     let callbacks = crate::net::api::fetch_pending_callbacks().await?;
     if current_user.read().user.as_ref().map(|user| &user.id) != my_id.as_ref() {
@@ -52,7 +48,7 @@ pub(crate) async fn refresh_pending_questions(
                 .nodes
                 .get(agent_id)
                 .map(|node| node.title.clone())
-                .unwrap_or_else(|| agent_id[..8.min(agent_id.len())].to_string());
+                .unwrap_or_else(|| crate::helpers::format::short_id(agent_id).to_string());
             callback.into_question(title)
         })
         .collect();
@@ -90,7 +86,7 @@ pub(super) fn handle_ask_user(
         ..
     } = ctx;
     let now = js_sys::Date::now() / 1000.0;
-    let my_id = current_user.read().user.as_ref().map(|u| u.id.clone());
+    let my_id = current_user.read().id();
     let pending = PendingQuestion {
         agent_id,
         agent_title,

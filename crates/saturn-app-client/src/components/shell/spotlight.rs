@@ -5,53 +5,26 @@
 //! `Modal`/`Corner` float with no target; `Anchored` pins beside
 //! `target_dom_id` with a rAF-polled hole tracking pan/resize/scroll.
 
-// Reusable overlay API: not every variant or builder has a caller yet.
-#![allow(dead_code)]
-
-use std::cell::{Cell, RefCell};
-use std::rc::Rc;
-
 use dioxus::prelude::*;
-use wasm_bindgen::prelude::*;
-use wasm_bindgen::JsCast;
 
-use crate::helpers::dom::{add_listener, ListenerHandle};
+use super::corner_brackets;
+use crate::helpers::hooks::{use_frame_loop, use_window_listener};
+use saturn_app_client::dom::{by_id, viewport};
 
 /// Where the card sits relative to its (optional) target.
 #[derive(Clone, PartialEq)]
 pub enum SpotlightKind {
     /// Centered in the viewport, no DOM target.
     Modal,
-    /// Floating corner card, no target — for non-blocking "watch" steps.
-    Corner { corner: Corner },
-    /// Pinned beside a DOM element, which is cut out of the dim layer.
+    /// Floating bottom-right card, no target — for non-blocking "watch" steps.
+    Corner,
+    /// Pinned right of a DOM element, which is cut out of the dim layer. Tops
+    /// align, so a target near the viewport top doesn't clip the card.
     Anchored {
         target_dom_id: &'static str,
-        anchor: Anchor,
         /// px of breathing room around the target when cutting the hole.
         pad: f64,
     },
-}
-
-/// Side of the target the card floats on.
-#[derive(Clone, Copy, PartialEq)]
-pub enum Anchor {
-    Above,
-    Below,
-    Left,
-    Right,
-    /// Right of target but top-aligned (not vertically centered); target's
-    /// top lands at the card's top-left. Use near the viewport top edge.
-    RightTop,
-}
-
-/// Viewport corner for a `Corner` spotlight.
-#[derive(Clone, Copy, PartialEq)]
-pub enum Corner {
-    TopLeft,
-    TopRight,
-    BottomLeft,
-    BottomRight,
 }
 
 /// How the rest of the UI is treated behind the card.
@@ -66,23 +39,10 @@ pub enum Backdrop {
 /// What dismisses the spotlight.
 #[derive(Clone, Copy, PartialEq)]
 pub enum DismissMode {
-    /// Top-right ✕ only.
-    XButton,
     /// Esc key only.
     EscOnly,
-    /// Neither — an action button must be taken to move on.
+    /// Nothing — an action button must be taken to move on.
     Required,
-    /// ✕ and Esc both dismiss.
-    Both,
-}
-
-impl DismissMode {
-    fn has_x(self) -> bool {
-        matches!(self, DismissMode::XButton | DismissMode::Both)
-    }
-    fn has_esc(self) -> bool {
-        matches!(self, DismissMode::EscOnly | DismissMode::Both)
-    }
 }
 
 /// Visual weight of an action button.
@@ -98,33 +58,7 @@ pub enum ActionStyle {
 pub struct SpotlightAction {
     pub label: &'static str,
     pub style: ActionStyle,
-    /// Greyed + non-interactive when true (e.g. a Save gated on a filled field).
-    pub disabled: bool,
     pub on_click: Callback<()>,
-}
-
-impl SpotlightAction {
-    pub fn new(label: &'static str, style: ActionStyle, on_click: Callback<()>) -> Self {
-        Self {
-            label,
-            style,
-            disabled: false,
-            on_click,
-        }
-    }
-    pub fn primary(label: &'static str, on_click: Callback<()>) -> Self {
-        Self::new(label, ActionStyle::Primary, on_click)
-    }
-    pub fn secondary(label: &'static str, on_click: Callback<()>) -> Self {
-        Self::new(label, ActionStyle::Secondary, on_click)
-    }
-    pub fn ghost(label: &'static str, on_click: Callback<()>) -> Self {
-        Self::new(label, ActionStyle::Ghost, on_click)
-    }
-    pub fn disabled(mut self, disabled: bool) -> Self {
-        self.disabled = disabled;
-        self
-    }
 }
 
 /// Viewport-space geometry of an anchored target + viewport. PartialEq so
@@ -139,8 +73,6 @@ struct Geom {
     vh: f64,
 }
 
-type RafCallback = Rc<RefCell<Option<Closure<dyn FnMut()>>>>;
-
 #[component]
 pub fn Spotlight(
     kind: SpotlightKind,
@@ -150,61 +82,24 @@ pub fn Spotlight(
     #[props(default)] actions: Vec<SpotlightAction>,
     children: Element,
 ) -> Element {
-    // Esc-to-dismiss, RAII'd through ListenerHandle (see ModalBackdrop).
-    let listeners: Rc<RefCell<Vec<ListenerHandle>>> =
-        use_hook(|| Rc::new(RefCell::new(Vec::new())));
-    {
-        let listeners_for_effect = listeners.clone();
-        use_effect(move || {
-            // Clear the old listener first so reruns stay idempotent and a
-            // dismiss-mode change that drops Esc also removes its handler.
-            listeners_for_effect.borrow_mut().clear();
-            if !dismiss.has_esc() {
-                return;
+    // The handler keeps the `dismiss` of the first render; later props miss it.
+    use_window_listener("keydown", move |event: web_sys::KeyboardEvent| {
+        if dismiss == DismissMode::EscOnly && event.key() == "Escape" {
+            if let Some(cb) = on_dismiss {
+                cb.call(());
             }
-            let Some(window) = web_sys::window() else {
-                return;
-            };
-            let target: web_sys::EventTarget = window.into();
-            let handle = add_listener(&target, "keydown", move |evt| {
-                if let Ok(kev) = evt.dyn_into::<web_sys::KeyboardEvent>() {
-                    if kev.key() == "Escape" {
-                        if let Some(cb) = on_dismiss {
-                            cb.call(());
-                        }
-                    }
-                }
-            });
-            // Vec was cleared at the top of the effect, so this stays length 1.
-            listeners_for_effect.borrow_mut().push(handle);
-        });
-    }
-    use_drop({
-        let listeners = listeners.clone();
-        move || listeners.borrow_mut().clear()
+        }
     });
 
     let layout = match &kind {
         SpotlightKind::Modal => "items-center justify-center",
-        SpotlightKind::Corner { corner } => match corner {
-            Corner::TopLeft => "items-start justify-start p-6",
-            Corner::TopRight => "items-start justify-end p-6",
-            Corner::BottomLeft => "items-end justify-start p-6",
-            Corner::BottomRight => "items-end justify-end p-6",
-        },
-        SpotlightKind::Anchored {
-            target_dom_id,
-            anchor,
-            pad,
-        } => {
+        SpotlightKind::Corner => "items-end justify-end p-6",
+        SpotlightKind::Anchored { target_dom_id, pad } => {
             return rsx! {
                 AnchoredSpotlight {
                     target_dom_id: *target_dom_id,
-                    anchor: *anchor,
                     pad: *pad,
                     backdrop,
-                    dismiss,
-                    on_dismiss,
                     actions,
                     {children}
                 }
@@ -225,21 +120,18 @@ pub fn Spotlight(
                     style: "background-color: rgba(0,0,0,{intensity.clamp(0.0, 1.0)}); pointer-events: auto;",
                 }
             }
-            SpotlightCard { dismiss, on_dismiss, actions, {children} }
+            SpotlightCard { actions, {children} }
         }
     }
 }
 
 /// Anchored variant: tracks the target rect per frame, renders the four-rect
-/// cutout dim around it, and pins the card to the chosen side.
+/// cutout dim around it, and pins the card beside it.
 #[component]
 fn AnchoredSpotlight(
     target_dom_id: &'static str,
-    anchor: Anchor,
     pad: f64,
     backdrop: Backdrop,
-    dismiss: DismissMode,
-    on_dismiss: Option<Callback<()>>,
     actions: Vec<SpotlightAction>,
     children: Element,
 ) -> Element {
@@ -247,64 +139,28 @@ fn AnchoredSpotlight(
 
     // rAF-poll the target rect (covers pan/sim/resize/scroll, no subscriptions).
     // Writes only on change (Geom: PartialEq), so a static target is free.
-    let cb: RafCallback = use_hook(|| Rc::new(RefCell::new(None)));
-    let raf_id = use_hook(|| Rc::new(Cell::new(0i32)));
-    use_drop({
-        let cb = cb.clone();
-        let raf_id = raf_id.clone();
-        move || {
-            if let Some(window) = web_sys::window() {
-                let _ = window.cancel_animation_frame(raf_id.get());
+    use_frame_loop(move || {
+        let next = by_id(target_dom_id).map(|el| {
+            let r = el.get_bounding_client_rect();
+            let (vw, vh) = viewport(0.0);
+            Geom {
+                x: r.x(),
+                y: r.y(),
+                w: r.width(),
+                h: r.height(),
+                vw,
+                vh,
             }
-            *cb.borrow_mut() = None;
-        }
-    });
-    use_effect({
-        let cb = cb.clone();
-        let raf_id = raf_id.clone();
-        move || {
-            let cb_clone = cb.clone();
-            let raf_id_clone = raf_id.clone();
-            *cb.borrow_mut() = Some(Closure::new(move || {
-                if let Some(window) = web_sys::window() {
-                    let next = window
-                        .document()
-                        .and_then(|d| d.get_element_by_id(target_dom_id))
-                        .map(|el| {
-                            let r = el.get_bounding_client_rect();
-                            let vw = window
-                                .inner_width()
-                                .ok()
-                                .and_then(|v| v.as_f64())
-                                .unwrap_or(0.0);
-                            let vh = window
-                                .inner_height()
-                                .ok()
-                                .and_then(|v| v.as_f64())
-                                .unwrap_or(0.0);
-                            Geom {
-                                x: r.x(),
-                                y: r.y(),
-                                w: r.width(),
-                                h: r.height(),
-                                vw,
-                                vh,
-                            }
-                        });
-                    if let Ok(mut g) = geom.try_write() {
-                        if *g != next {
-                            *g = next;
-                        }
-                    }
-                }
-                schedule_next_frame(&cb_clone, &raf_id_clone);
-            }));
-            schedule_next_frame(&cb, &raf_id);
+        });
+        if let Ok(mut g) = geom.try_write() {
+            if *g != next {
+                *g = next;
+            }
         }
     });
 
     let g = geom();
-    let card_style = g.map(|g| card_position_style(&g, anchor, pad));
+    let card_style = g.map(|g| card_position_style(&g, pad));
 
     rsx! {
         div {
@@ -324,21 +180,16 @@ fn AnchoredSpotlight(
                 div {
                     class: "absolute",
                     style: "{style} pointer-events: auto;",
-                    SpotlightCard { dismiss, on_dismiss, actions, {children} }
+                    SpotlightCard { actions, {children} }
                 }
             }
         }
     }
 }
 
-/// Shared glass card chrome: corner brackets, optional ✕, body, action row.
+/// Shared glass card chrome: corner brackets, body, action row.
 #[component]
-fn SpotlightCard(
-    dismiss: DismissMode,
-    on_dismiss: Option<Callback<()>>,
-    actions: Vec<SpotlightAction>,
-    children: Element,
-) -> Element {
+fn SpotlightCard(actions: Vec<SpotlightAction>, children: Element) -> Element {
     rsx! {
         div {
             // max-h + scrolling body keeps the action row on-screen;
@@ -346,21 +197,7 @@ fn SpotlightCard(
             class: "relative shadow-2xl max-w-[440px] max-h-[85vh] flex flex-col",
             style: "background-color: rgba(20,26,36,0.92); backdrop-filter: blur(10px); \
                     border: 1px solid rgba(212,168,87,0.55); border-radius: 2px; pointer-events: auto;",
-            span { class: "brk tl" }
-            span { class: "brk tr" }
-            span { class: "brk bl" }
-            span { class: "brk br" }
-            if dismiss.has_x() {
-                button {
-                    class: "absolute top-2 right-2 text-mute hover:text-cream text-lg leading-none z-10",
-                    onclick: move |_| {
-                        if let Some(cb) = on_dismiss {
-                            cb.call(());
-                        }
-                    },
-                    "\u{00d7}"
-                }
-            }
+            {corner_brackets()}
             div {
                 // overflow-y-auto alone forces x from `visible` to `auto` (CSS
                 // spec) → stray horizontal scrollbars; clip x instead.
@@ -389,17 +226,11 @@ fn SpotlightActionButton(action: SpotlightAction) -> Element {
         }
         ActionStyle::Ghost => "text-mute hover:text-cream",
     };
-    let disabled_cls = if action.disabled {
-        "opacity-40 cursor-not-allowed pointer-events-none"
-    } else {
-        ""
-    };
     let cb = action.on_click;
     rsx! {
         button {
             r#type: "button",
-            class: "{base} {variant} {disabled_cls}",
-            disabled: action.disabled,
+            class: "{base} {variant}",
             onclick: move |_| cb.call(()),
             "{action.label}"
         }
@@ -492,51 +323,9 @@ fn ring(g: &Geom, pad: f64) -> Element {
     }
 }
 
-/// Inline `left/top/transform` pinning the card beside the target, 12px gap.
-fn card_position_style(g: &Geom, anchor: Anchor, pad: f64) -> String {
-    let gap = 12.0 + pad;
-    let cx = g.x + g.w / 2.0;
-    let cy = g.y + g.h / 2.0;
-    match anchor {
-        Anchor::Below => {
-            format!(
-                "left:{cx}px; top:{}px; transform: translate(-50%, 0);",
-                g.y + g.h + gap
-            )
-        }
-        Anchor::Above => {
-            format!(
-                "left:{cx}px; top:{}px; transform: translate(-50%, -100%);",
-                g.y - gap
-            )
-        }
-        Anchor::Right => {
-            format!(
-                "left:{}px; top:{cy}px; transform: translate(0, -50%);",
-                g.x + g.w + gap
-            )
-        }
-        Anchor::Left => {
-            format!(
-                "left:{}px; top:{cy}px; transform: translate(-100%, -50%);",
-                g.x - gap
-            )
-        }
-        // Top-aligned (no vertical translate) so top-edge targets don't push
-        // the card off the top of the viewport.
-        Anchor::RightTop => format!("left:{}px; top:{}px;", g.x + g.w + gap, g.y),
-    }
-}
-
-fn schedule_next_frame(cb: &RafCallback, raf_id: &Rc<Cell<i32>>) {
-    if let Some(window) = web_sys::window() {
-        let cb_ref = cb.borrow();
-        if let Some(ref closure) = *cb_ref {
-            if let Ok(id) = window.request_animation_frame(closure.as_ref().unchecked_ref()) {
-                raf_id.set(id);
-            }
-        }
-    }
+/// Inline `left/top` pinning the card right of the target, 12px gap.
+fn card_position_style(g: &Geom, pad: f64) -> String {
+    format!("left:{}px; top:{}px;", g.x + g.w + 12.0 + pad, g.y)
 }
 
 #[cfg(test)]
@@ -548,18 +337,7 @@ mod tests {
         let base = "fixed inset-0 z-[60] flex";
         for (kind, layout) in [
             (SpotlightKind::Modal, "items-center justify-center\""),
-            (
-                SpotlightKind::Corner {
-                    corner: Corner::TopLeft,
-                },
-                "items-start justify-start p-6\"",
-            ),
-            (
-                SpotlightKind::Corner {
-                    corner: Corner::BottomRight,
-                },
-                "items-end justify-end p-6\"",
-            ),
+            (SpotlightKind::Corner, "items-end justify-end p-6\""),
         ] {
             let props = SpotlightProps {
                 kind,

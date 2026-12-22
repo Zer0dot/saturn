@@ -1,6 +1,7 @@
 use dioxus::prelude::*;
 
 use super::SettingsSection;
+use crate::helpers::hooks::set_if_mounted;
 use std::collections::BTreeMap;
 
 use crate::models::{HostGrantEntry, HostGrantsRevision, ToastKind, ToastState};
@@ -83,10 +84,7 @@ pub fn HostGrantsSection() -> Element {
                                                 .push(ToastKind::Error, format!("Revoke failed: {e}"));
                                         }
                                     }
-                                    // Storage may be gone if the modal closed mid-request.
-                                    if let Ok(mut b) = revoking.try_write() {
-                                        *b = None;
-                                    }
+                                    set_if_mounted(revoking, None);
                                 });
                             },
                         }

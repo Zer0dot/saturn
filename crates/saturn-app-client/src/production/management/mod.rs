@@ -9,9 +9,7 @@ mod view;
 use crate::net::api;
 use crate::{
     models::{AvatarModalState, GraphState, UiState},
-    production::configuration::sections::{
-        SectionGuardCommand, SectionSession, SectionTarget, SectionsInput,
-    },
+    production::configuration::sections::{Section, SectionSession, SectionTarget, SectionsInput},
 };
 pub(super) use contract::{ManagementCommitted, ManagementIntent};
 use dioxus::prelude::*;
@@ -201,11 +199,8 @@ impl Controller {
 }
 pub(super) struct ManagementOutput {
     pub content: Element,
-    pub overlays: Element,
     pub on_intent: EventHandler<ManagementIntent>,
-    pub targets: Vec<SectionTarget>,
-    pub read_targets: Callback<(), Vec<SectionTarget>>,
-    pub on_guard: Callback<SectionGuardCommand, bool>,
+    pub section: Section,
 }
 pub(super) fn use_management(
     input: SectionsInput,
@@ -288,19 +283,19 @@ pub(super) fn use_management(
     let on_intent = use_callback(move |intent| controller.request(intent));
     let targets = vec![operation_target(&state.read())];
     let read_targets = use_callback(move |_| vec![operation_target(&state.peek())]);
-    let on_guard = use_callback(move |command| {
-        let SectionGuardCommand::Discard(id) = command;
+    let on_discard = use_callback(move |id: String| {
         id == "management:operation"
             && controller.session().is_some()
             && !operation_target(&state.peek()).pending
     });
     ManagementOutput {
         content: rsx! {view::ManagementBody{controller}},
-        overlays: rsx! {},
         on_intent,
-        targets,
-        read_targets,
-        on_guard,
+        section: Section {
+            targets,
+            read_targets,
+            on_discard,
+        },
     }
 }
 

@@ -7,7 +7,7 @@ mod tests;
 
 use crate::components::shell::LabeledTextarea;
 use crate::helpers::errors::report_api_error;
-use crate::helpers::hooks::{call_if_mounted, use_mounted};
+use crate::helpers::hooks::{call_if_mounted, set_if_mounted, use_mounted};
 use crate::models::ToastState;
 #[cfg(not(test))]
 use crate::net::api;
@@ -49,9 +49,7 @@ pub fn SystemPromptSection(on_close: EventHandler) -> Element {
         let mounted = mounted.clone();
         dioxus::core::spawn_forever(async move {
             let res = api::set_system_prompt(&text).await;
-            if let Ok(mut s) = saving.try_write() {
-                *s = false;
-            }
+            set_if_mounted(saving, false);
             match res {
                 Ok(()) => call_if_mounted(&mounted, on_close, ()),
                 Err(e) => match error_msg.try_write() {

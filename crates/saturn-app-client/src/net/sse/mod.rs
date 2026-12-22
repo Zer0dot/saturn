@@ -43,100 +43,82 @@ use workstream::*;
 const BASE_DELAY_MS: u32 = 1_000;
 const MAX_BACKOFF_MS: u32 = 30_000;
 
-/// All context signals needed by SSE event handlers.
-#[derive(Clone, Copy)]
-pub struct SseSignals {
-    pub graph: Signal<GraphState>,
-    pub positions: Signal<NodePositions>,
-    pub sim: Signal<SimState>,
-    pub conn: Signal<ConnectionState>,
-    pub dispatcher: Signal<DispatcherState>,
-    pub workstreams: Signal<WorkstreamState>,
-    pub ui: Signal<UiState>,
-    pub particles: Signal<ParticleState>,
-    pub history_stream: Signal<HistoryStreamState>,
-    pub inbox_stream: Signal<InboxStreamState>,
-    pub streaming: Signal<StreamingState>,
-    pub ask_user: Signal<AskUserState>,
-    pub asked_edges: Signal<AskedEdgesState>,
-    pub asked_questions: Signal<AskedQuestionsState>,
-    pub files: Signal<FilesState>,
-    pub github_auth: Signal<GithubAuthState>,
-    pub github_pat: Signal<GithubPatState>,
-    pub github_can_grant: GithubGrantStatus,
-    pub toasts: Signal<ToastState>,
-    pub users: Signal<UsersState>,
-    pub current_user: Signal<CurrentUserState>,
-    pub integrations: Signal<IntegrationsState>,
-    pub provider_keys: Signal<ProviderKeysState>,
-    pub tier_models: Signal<TierModelsState>,
-    pub models_registry: Signal<ModelsState>,
+/// Declares the handler signals once: the struct, its lookup, and test providers.
+macro_rules! sse_signals {
+    ($($(#[$doc:meta])* $field:ident: $state:ty,)*) => {
+        /// All context signals needed by SSE event handlers.
+        #[derive(Clone, Copy)]
+        pub struct SseSignals {
+            $($(#[$doc])* pub $field: Signal<$state>,)*
+            pub github_can_grant: GithubGrantStatus,
+        }
+
+        impl SseSignals {
+            /// Gathers every handler signal from the providers installed by `App`.
+            pub fn from_context() -> Self {
+                Self {
+                    $($field: use_context(),)*
+                    github_can_grant: use_context(),
+                }
+            }
+
+            #[cfg(test)]
+            fn provide_defaults() -> Self {
+                $(use_context_provider(|| Signal::new(<$state>::default()));)*
+                let user = use_context();
+                use_context_provider(|| GithubGrantStatus::new(user));
+                Self::from_context()
+            }
+        }
+    };
+}
+
+sse_signals! {
+    graph: GraphState,
+    positions: NodePositions,
+    sim: SimState,
+    conn: ConnectionState,
+    dispatcher: DispatcherState,
+    ui: UiState,
+    particles: ParticleState,
+    history_stream: HistoryStreamState,
+    inbox_stream: InboxStreamState,
+    streaming: StreamingState,
+    ask_user: AskUserState,
+    asked_edges: AskedEdgesState,
+    asked_questions: AskedQuestionsState,
+    files: FilesState,
+    github_auth: GithubAuthState,
+    github_pat: GithubPatState,
+    toasts: ToastState,
+    users: UsersState,
+    current_user: CurrentUserState,
+    integrations: IntegrationsState,
+    provider_keys: ProviderKeysState,
+    tier_models: TierModelsState,
+    models_registry: ModelsState,
     /// Self-host Codex sign-in status; `None` until loaded or on hosted builds.
-    pub codex_status: Signal<Option<CodexStatus>>,
-    pub codex_status_revision: Signal<CodexStatusRequestRevision>,
-    pub model_context: Signal<ModelContextState>,
-    pub web_search: Signal<WebSearchState>,
-    pub presence: Signal<PresenceState>,
-    pub ws_socket: Signal<Option<web_sys::WebSocket>>,
-    pub drafts: Signal<DraftsState>,
-    pub host_grants_rev: Signal<HostGrantsRevision>,
-    pub skill_loadout_rev: Signal<SkillLoadoutRevision>,
-    pub tool_approval_rev: Signal<ToolApprovalRevision>,
+    codex_status: Option<CodexStatus>,
+    codex_status_revision: CodexStatusRequestRevision,
+    model_context: ModelContextState,
+    web_search: WebSearchState,
+    presence: PresenceState,
+    ws_socket: Option<web_sys::WebSocket>,
+    drafts: DraftsState,
+    host_grants_rev: HostGrantsRevision,
+    skill_loadout_rev: SkillLoadoutRevision,
+    tool_approval_rev: ToolApprovalRevision,
     /// Production rail: canvas wait graph and the user's send-ordered Recent.
-    pub work: Signal<WorkState>,
-    pub recent_sends: Signal<RecentSendsState>,
+    work: WorkState,
+    recent_sends: RecentSendsState,
 }
 
 impl SseSignals {
-    /// Gathers every handler signal from the providers installed by `App`.
-    pub fn from_context() -> Self {
-        Self {
-            graph: use_context::<Signal<GraphState>>(),
-            positions: use_context::<Signal<NodePositions>>(),
-            sim: use_context::<Signal<SimState>>(),
-            conn: use_context::<Signal<ConnectionState>>(),
-            dispatcher: use_context::<Signal<DispatcherState>>(),
-            workstreams: use_context::<Signal<WorkstreamState>>(),
-            ui: use_context::<Signal<UiState>>(),
-            particles: use_context::<Signal<ParticleState>>(),
-            history_stream: use_context::<Signal<HistoryStreamState>>(),
-            inbox_stream: use_context::<Signal<InboxStreamState>>(),
-            streaming: use_context::<Signal<StreamingState>>(),
-            ask_user: use_context::<Signal<AskUserState>>(),
-            asked_edges: use_context::<Signal<AskedEdgesState>>(),
-            asked_questions: use_context::<Signal<AskedQuestionsState>>(),
-            files: use_context::<Signal<FilesState>>(),
-            github_auth: use_context::<Signal<GithubAuthState>>(),
-            github_pat: use_context::<Signal<GithubPatState>>(),
-            github_can_grant: use_context::<GithubGrantStatus>(),
-            toasts: use_context::<Signal<ToastState>>(),
-            users: use_context::<Signal<UsersState>>(),
-            current_user: use_context::<Signal<CurrentUserState>>(),
-            integrations: use_context::<Signal<IntegrationsState>>(),
-            provider_keys: use_context::<Signal<ProviderKeysState>>(),
-            tier_models: use_context::<Signal<TierModelsState>>(),
-            models_registry: use_context::<Signal<ModelsState>>(),
-            codex_status: use_context::<Signal<Option<CodexStatus>>>(),
-            codex_status_revision: use_context::<Signal<CodexStatusRequestRevision>>(),
-            model_context: use_context::<Signal<ModelContextState>>(),
-            web_search: use_context::<Signal<WebSearchState>>(),
-            presence: use_context::<Signal<PresenceState>>(),
-            ws_socket: use_context::<Signal<Option<web_sys::WebSocket>>>(),
-            drafts: use_context::<Signal<DraftsState>>(),
-            host_grants_rev: use_context::<Signal<HostGrantsRevision>>(),
-            skill_loadout_rev: use_context::<Signal<SkillLoadoutRevision>>(),
-            tool_approval_rev: use_context::<Signal<ToolApprovalRevision>>(),
-            work: use_context::<Signal<WorkState>>(),
-            recent_sends: use_context::<Signal<RecentSendsState>>(),
-        }
-    }
-
     /// The slice of signals the shared node-removal path touches.
     pub(super) fn removal(&self) -> crate::helpers::removal::RemovalCtx {
         crate::helpers::removal::RemovalCtx {
             graph: self.graph,
             positions: self.positions,
-            workstreams: self.workstreams,
             particles: self.particles,
             sim: self.sim,
             ui: self.ui,
@@ -426,11 +408,9 @@ fn dispatch(event: SseEvent, ctx: SseSignals) {
             avatar_path,
         } => handle_agent_restored(ctx, id, title, role, avatar_path),
         SseEvent::AgentWorkstreamEntered { id, workstream } => {
-            handle_workstream_entered(ctx, id, workstream)
+            handle_workstream_changed(ctx, id, Some(workstream))
         }
-        SseEvent::AgentWorkstreamExited { id, workstream } => {
-            handle_workstream_exited(ctx, id, workstream)
-        }
+        SseEvent::AgentWorkstreamExited { id, .. } => handle_workstream_changed(ctx, id, None),
         SseEvent::MessageSent {
             id,
             sender,
@@ -514,9 +494,7 @@ fn dispatch(event: SseEvent, ctx: SseSignals) {
             detail,
             retrying,
         } => handle_provider_error(ctx, id, detail, retrying),
-        SseEvent::WorkstreamDissolved { workstream } => {
-            handle_workstream_dissolved(ctx, workstream)
-        }
+        SseEvent::WorkstreamDissolved { .. } => {}
         SseEvent::AgentCompactionStarted {
             agent_id,
             token_count,
@@ -860,51 +838,10 @@ mod tests {
         }
     }
 
-    fn use_test_signals() -> SseSignals {
-        use_context_provider(|| Signal::new(GraphState::default()));
-        use_context_provider(|| Signal::new(NodePositions::default()));
-        use_context_provider(|| Signal::new(SimState::default()));
-        use_context_provider(|| Signal::new(ConnectionState::default()));
-        use_context_provider(|| Signal::new(DispatcherState::default()));
-        use_context_provider(|| Signal::new(WorkstreamState::default()));
-        use_context_provider(|| Signal::new(UiState::default()));
-        use_context_provider(|| Signal::new(ParticleState::default()));
-        use_context_provider(|| Signal::new(HistoryStreamState::default()));
-        use_context_provider(|| Signal::new(InboxStreamState::default()));
-        use_context_provider(|| Signal::new(StreamingState::default()));
-        use_context_provider(|| Signal::new(AskUserState::default()));
-        use_context_provider(|| Signal::new(AskedEdgesState::default()));
-        use_context_provider(|| Signal::new(AskedQuestionsState::default()));
-        use_context_provider(|| Signal::new(FilesState::default()));
-        use_context_provider(|| Signal::new(GithubAuthState::default()));
-        use_context_provider(|| Signal::new(GithubPatState::default()));
-        let user = use_context_provider(|| Signal::new(CurrentUserState::default()));
-        use_context_provider(|| GithubGrantStatus::new(user));
-        use_context_provider(|| Signal::new(ToastState::default()));
-        use_context_provider(|| Signal::new(UsersState::default()));
-        use_context_provider(|| Signal::new(IntegrationsState::default()));
-        use_context_provider(|| Signal::new(ProviderKeysState::default()));
-        use_context_provider(|| Signal::new(TierModelsState::default()));
-        use_context_provider(|| Signal::new(ModelsState::default()));
-        use_context_provider(|| Signal::new(None::<CodexStatus>));
-        use_context_provider(|| Signal::new(CodexStatusRequestRevision::default()));
-        use_context_provider(|| Signal::new(ModelContextState::default()));
-        use_context_provider(|| Signal::new(WebSearchState::default()));
-        use_context_provider(|| Signal::new(PresenceState::default()));
-        use_context_provider(|| Signal::new(None::<web_sys::WebSocket>));
-        use_context_provider(|| Signal::new(DraftsState::default()));
-        use_context_provider(|| Signal::new(HostGrantsRevision::default()));
-        use_context_provider(|| Signal::new(SkillLoadoutRevision::default()));
-        use_context_provider(|| Signal::new(ToolApprovalRevision::default()));
-        use_context_provider(|| Signal::new(WorkState::default()));
-        use_context_provider(|| Signal::new(RecentSendsState::default()));
-        SseSignals::from_context()
-    }
-
     #[test]
     fn lost_stream_end_does_not_join_two_turns_across_reconnect() {
         fn root() -> Element {
-            let mut ctx = use_test_signals();
+            let mut ctx = SseSignals::provide_defaults();
             ctx.history_stream.write().set_connected(true);
             handle_stream_chunk(ctx, "a".into(), "partial".into());
             handle_reasoning_chunk(ctx, "a".into(), "thinking".into());
@@ -915,13 +852,13 @@ mod tests {
             assert_eq!(ctx.streaming.peek().streams["a"], "fresh");
             rsx! {}
         }
-        VirtualDom::new(root).rebuild_in_place();
+        crate::helpers::testing::check_component(root);
     }
 
     #[test]
     fn signing_out_retires_old_transport_and_discards_scoped_history() {
         fn root() -> Element {
-            let mut ctx = use_test_signals();
+            let mut ctx = SseSignals::provide_defaults();
             ctx.history_stream.write().sync_user(Some("alice"));
             ctx.history_stream.write().set_connected(true);
             ctx.streaming
@@ -941,13 +878,13 @@ mod tests {
             assert!(ctx.inbox_stream.peek().removed_ids.is_empty());
             rsx! {}
         }
-        VirtualDom::new(root).rebuild_in_place();
+        crate::helpers::testing::check_component(root);
     }
 
     #[test]
     fn history_decode_preserves_order_and_repairs_bad_frames() {
         fn root() -> Element {
-            let ctx = use_test_signals();
+            let ctx = SseSignals::provide_defaults();
             let stream = ctx.history_stream;
             let frame = r#"{"type":"agent_history_updated","agent_id":"a","entry":{"role":"Assistant","created_at":1.0,"content":"ok","seq":9223372036854775807}}"#;
             dispatch_data("agent.history_updated", frame, ctx);
@@ -961,13 +898,41 @@ mod tests {
             assert_eq!(stream.peek().buffers["a"].len(), 1);
             rsx! {}
         }
-        VirtualDom::new(root).rebuild_in_place();
+        crate::helpers::testing::check_component(root);
+    }
+
+    #[test]
+    fn workstream_frames_set_and_clear_the_node_membership() {
+        fn root() -> Element {
+            let mut ctx = SseSignals::provide_defaults();
+            ctx.graph.write().nodes.insert(
+                "a".into(),
+                AgentNode::new("a".into(), "Atlas".into(), None, None, None),
+            );
+            for (name, kind, workstream) in [
+                (
+                    "agent.workstream_entered",
+                    "agent_workstream_entered",
+                    Some("ws"),
+                ),
+                ("agent.workstream_exited", "agent_workstream_exited", None),
+            ] {
+                let frame = format!(r#"{{"type":"{kind}","id":"a","workstream":"ws"}}"#);
+                dispatch_data(name, &frame, ctx);
+                assert_eq!(
+                    ctx.graph.peek().nodes["a"].workstream.as_deref(),
+                    workstream
+                );
+            }
+            rsx! {}
+        }
+        crate::helpers::testing::check_component(root);
     }
 
     #[test]
     fn agent_errors_link_by_id_without_repeating_details_or_paired_events() {
         fn root() -> Element {
-            let mut ctx = use_test_signals();
+            let mut ctx = SseSignals::provide_defaults();
             for id in ["a", "b"] {
                 ctx.graph.write().nodes.insert(
                     id.into(),
@@ -1002,13 +967,13 @@ mod tests {
             }
             rsx! {}
         }
-        VirtualDom::new(root).rebuild_in_place();
+        crate::helpers::testing::check_component(root);
     }
 
     #[test]
     fn tool_blocked_refreshes_decisions_without_a_toast() {
         fn root() -> Element {
-            let ctx = use_test_signals();
+            let ctx = SseSignals::provide_defaults();
             let toasts = ctx.toasts;
             let rev = ctx.tool_approval_rev;
             let event: SseEvent = serde_json::from_str(
@@ -1020,6 +985,6 @@ mod tests {
             assert_eq!(rev.peek().0, 1);
             rsx! {}
         }
-        VirtualDom::new(root).rebuild_in_place();
+        crate::helpers::testing::check_component(root);
     }
 }

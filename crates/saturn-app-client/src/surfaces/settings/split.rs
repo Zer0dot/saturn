@@ -15,6 +15,15 @@ pub struct ListRow {
     pub checked: Option<bool>,
 }
 
+/// Uppercased first character of a label, as a row or option mark.
+pub(super) fn mark(label: &str) -> String {
+    label
+        .chars()
+        .next()
+        .map(|c| c.to_uppercase().collect())
+        .unwrap_or_default()
+}
+
 /// The row the inspector shows: the caller's selection while it is still
 /// listed, otherwise the first row (desktop never shows an empty inspector).
 pub fn effective_selection(rows: &[ListRow], selected: Option<&str>) -> Option<String> {

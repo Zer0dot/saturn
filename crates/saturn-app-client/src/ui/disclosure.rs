@@ -5,21 +5,7 @@ use dioxus::prelude::*;
 const STORAGE_PREFIX: &str = "saturn_ui_disclosure_";
 
 #[cfg(target_arch = "wasm32")]
-fn storage() -> Option<web_sys::Storage> {
-    web_sys::window().and_then(|window| window.local_storage().ok().flatten())
-}
-
-#[cfg(target_arch = "wasm32")]
-fn read(key: &str) -> Option<String> {
-    storage()?.get_item(key).ok().flatten()
-}
-
-#[cfg(target_arch = "wasm32")]
-fn write(key: &str, value: &str) {
-    if let Some(storage) = storage() {
-        let _ = storage.set_item(key, value);
-    }
-}
+use crate::dom::{store, stored};
 
 #[cfg(not(target_arch = "wasm32"))]
 thread_local! {
@@ -28,18 +14,18 @@ thread_local! {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn read(key: &str) -> Option<String> {
+fn stored(key: &str) -> Option<String> {
     MEMORY.with(|memory| memory.borrow().get(key).cloned())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn write(key: &str, value: &str) {
+fn store(key: &str, value: &str) {
     MEMORY.with(|memory| memory.borrow_mut().insert(key.into(), value.into()));
 }
 
 /// The remembered open state for `key`, if one was stored and is valid.
-pub fn stored_open(key: &str) -> Option<bool> {
-    match read(&format!("{STORAGE_PREFIX}{key}"))?.as_str() {
+fn stored_open(key: &str) -> Option<bool> {
+    match stored(&format!("{STORAGE_PREFIX}{key}"))?.as_str() {
         "1" => Some(true),
         "0" => Some(false),
         _ => None,
@@ -47,7 +33,7 @@ pub fn stored_open(key: &str) -> Option<bool> {
 }
 
 pub fn store_open(key: &str, open: bool) {
-    write(
+    store(
         &format!("{STORAGE_PREFIX}{key}"),
         if open { "1" } else { "0" },
     );

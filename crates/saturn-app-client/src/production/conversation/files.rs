@@ -66,7 +66,7 @@ pub(super) fn use_files(
         }
         let agent = file.agent_id.clone();
         let entry = find_origin(&view.snapshot.entries, &file).map(projection::stable_id);
-        let older = !view.snapshot.all_loaded;
+        let older = !view.snapshot.all_loaded();
         drop(view);
         if let Some(entry) = entry {
             jump_history
@@ -179,37 +179,29 @@ fn FileRow(
 }
 
 fn scroll_origin(agent: &str, entry: &str) {
-    #[cfg(target_arch = "wasm32")]
-    {
-        let Some(document) = web_sys::window().and_then(|window| window.document()) else {
-            return;
-        };
-        let Some(history) = document.get_element_by_id(&format!("production-history-{agent}"))
+    use saturn_app_client::dom::by_id;
+    use wasm_bindgen::JsCast;
+    let Some(history) = by_id(&format!("production-history-{agent}")) else {
+        return;
+    };
+    let Ok(entries) = history.query_selector_all("[data-entry-id]") else {
+        return;
+    };
+    for index in 0..entries.length() {
+        let Some(element) = entries
+            .item(index)
+            .and_then(|node| node.dyn_into::<web_sys::HtmlElement>().ok())
         else {
-            return;
+            continue;
         };
-        let Ok(entries) = history.query_selector_all("[data-entry-id]") else {
-            return;
-        };
-        use wasm_bindgen::JsCast;
-        for index in 0..entries.length() {
-            let Some(element) = entries
-                .item(index)
-                .and_then(|node| node.dyn_into::<web_sys::HtmlElement>().ok())
-            else {
-                continue;
-            };
-            let id = element.get_attribute("data-entry-id").unwrap_or_default();
-            if id == entry || id.starts_with(&format!("activity-{entry}-")) {
-                element.scroll_into_view_with_bool(false);
-                let _ = element.set_attribute("tabindex", "-1");
-                let _ = element.focus();
-                break;
-            }
+        let id = element.get_attribute("data-entry-id").unwrap_or_default();
+        if id == entry || id.starts_with(&format!("activity-{entry}-")) {
+            element.scroll_into_view_with_bool(false);
+            let _ = element.set_attribute("tabindex", "-1");
+            let _ = element.focus();
+            break;
         }
     }
-    #[cfg(not(target_arch = "wasm32"))]
-    let _ = (agent, entry);
 }
 
 #[cfg(test)]

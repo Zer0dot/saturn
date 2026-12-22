@@ -12,6 +12,17 @@ pub enum AgentStatus {
 }
 
 impl AgentStatus {
+    /// Unknown wire states read as Idle.
+    pub fn from_wire(status: &str) -> Self {
+        match status {
+            "executing" => Self::Executing,
+            "reconnecting" => Self::Reconnecting,
+            "errored" => Self::Errored,
+            "terminated" => Self::Terminated,
+            _ => Self::Idle,
+        }
+    }
+
     pub fn label(&self) -> &'static str {
         match self {
             Self::Idle => "idle",
@@ -99,5 +110,24 @@ impl AgentNode {
 
     pub fn is_ephemeral(&self) -> bool {
         self.ephemeral_parent_id.is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AgentStatus;
+
+    #[test]
+    fn wire_status_round_trips_and_unknown_reads_idle() {
+        for status in [
+            AgentStatus::Idle,
+            AgentStatus::Executing,
+            AgentStatus::Reconnecting,
+            AgentStatus::Errored,
+            AgentStatus::Terminated,
+        ] {
+            assert_eq!(AgentStatus::from_wire(status.label()), status);
+        }
+        assert_eq!(AgentStatus::from_wire("bogus"), AgentStatus::Idle);
     }
 }

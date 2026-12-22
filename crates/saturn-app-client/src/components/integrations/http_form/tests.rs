@@ -14,34 +14,20 @@ pub(super) struct Controls {
     pub save: EventHandler<()>,
 }
 
+/// One request the form sent: the edited row (`None` = create) and its fields.
 #[derive(Debug, PartialEq)]
-struct Create {
+struct Submission {
     agent: String,
-    name: String,
-    url: String,
-    method: String,
-    headers: HashMap<String, String>,
-    body_schema: serde_json::Value,
-    auth: HttpAuthKind,
-    credential: Option<String>,
-    tool_name: String,
-    description: String,
-}
-
-#[derive(Debug, PartialEq)]
-struct Update {
-    agent: String,
-    id: String,
+    id: Option<String>,
     name: Option<String>,
-    patch: Option<serde_json::Value>,
+    config: serde_json::Value,
 }
 
 thread_local! {
     static ACTIVE: Cell<bool> = const { Cell::new(false) };
     static CONTROLS: Cell<Option<Controls>> = const { Cell::new(None) };
     static EXISTING: RefCell<Option<Integration>> = const { RefCell::new(None) };
-    static CREATES: RefCell<Vec<Create>> = const { RefCell::new(Vec::new()) };
-    static UPDATES: RefCell<Vec<Update>> = const { RefCell::new(Vec::new()) };
+    static SUBMITTED: RefCell<Vec<Submission>> = const { RefCell::new(Vec::new()) };
 }
 
 pub(super) fn capture(controls: Controls) {
@@ -51,84 +37,43 @@ pub(super) fn capture(controls: Controls) {
 pub(super) mod request_api {
     use super::*;
 
-    #[allow(clippy::too_many_arguments)]
-    pub async fn create_http_integration(
+    fn submit(
         agent: &str,
-        name: &str,
-        url: &str,
-        method: &str,
-        headers: &HashMap<String, String>,
-        body_schema: &serde_json::Value,
-        auth: HttpAuthKind,
-        credential: Option<&str>,
-        tool_name: &str,
-        description: &str,
+        id: Option<&str>,
+        name: Option<&str>,
+        config: serde_json::Value,
     ) -> Result<Integration, String> {
-        if !ACTIVE.with(Cell::get) {
-            return crate::net::api::create_http_integration(
-                agent,
-                name,
-                url,
-                method,
-                headers,
-                body_schema,
-                auth,
-                credential,
-                tool_name,
-                description,
-            )
-            .await;
-        }
-        CREATES.with(|calls| {
-            calls.borrow_mut().push(Create {
+        SUBMITTED.with(|calls| {
+            calls.borrow_mut().push(Submission {
                 agent: agent.into(),
-                name: name.into(),
-                url: url.into(),
-                method: method.into(),
-                headers: headers.clone(),
-                body_schema: body_schema.clone(),
-                auth,
-                credential: credential.map(str::to_string),
-                tool_name: tool_name.into(),
-                description: description.into(),
+                id: id.map(Into::into),
+                name: name.map(Into::into),
+                config,
             });
         });
         Err("response withheld".into())
+    }
+
+    pub async fn create_http_integration(
+        agent: &str,
+        body: serde_json::Value,
+    ) -> Result<Integration, String> {
+        if ACTIVE.with(Cell::get) {
+            return submit(agent, None, None, body);
+        }
+        crate::net::api::create_http_integration(agent, body).await
     }
 
     pub async fn update_integration(
         agent: &str,
         id: &str,
-        name: Option<&str>,
-        patch: Option<&serde_json::Value>,
+        name: &str,
+        patch: serde_json::Value,
     ) -> Result<Integration, String> {
-        if !ACTIVE.with(Cell::get) {
-            return crate::net::api::update_integration(agent, id, name, patch).await;
+        if ACTIVE.with(Cell::get) {
+            return submit(agent, Some(id), Some(name), patch);
         }
-        UPDATES.with(|calls| {
-            calls.borrow_mut().push(Update {
-                agent: agent.into(),
-                id: id.into(),
-                name: name.map(str::to_string),
-                patch: patch.cloned(),
-            });
-        });
-        Err("response withheld".into())
-    }
-}
-
-#[component]
-pub(super) fn NativeBackdrop(
-    on_close: EventHandler<()>,
-    children: Element,
-    backdrop_class: Option<String>,
-) -> Element {
-    if ACTIVE.with(Cell::get) {
-        children
-    } else {
-        rsx! {
-            crate::components::shell::ModalBackdrop { on_close, children, backdrop_class }
-        }
+        crate::net::api::update_integration(agent, id, name, patch).await
     }
 }
 
@@ -143,8 +88,7 @@ fn form() -> Element {
 
 fn start(existing: Option<Integration>) -> VirtualDom {
     EXISTING.with(|slot| *slot.borrow_mut() = existing);
-    CREATES.with(|calls| calls.borrow_mut().clear());
-    UPDATES.with(|calls| calls.borrow_mut().clear());
+    SUBMITTED.with(|calls| calls.borrow_mut().clear());
     let mut dom = VirtualDom::new(form);
     dom.rebuild_in_place();
     dom
@@ -157,6 +101,10 @@ fn controls() -> Controls {
 fn save(dom: &mut VirtualDom) {
     dom.in_runtime(|| controls().save.call(()));
     dom.render_immediate(&mut NoOpMutations);
+}
+
+fn submitted() -> Vec<Submission> {
+    SUBMITTED.with(RefCell::take)
 }
 
 fn existing(auth: HttpAuthKind) -> Integration {
@@ -194,22 +142,19 @@ fn actual_edit_submission_matches_http_whitelist_without_renaming_tool_or_auth()
             controls.description.set("Updated description".into());
         });
         save(&mut dom);
-        UPDATES.with(|calls| {
-            assert_eq!(
-                *calls.borrow(),
-                [Update {
-                    agent: "agent".into(),
-                    id: "integration".into(),
-                    name: Some("New display name".into()),
-                    patch: Some(serde_json::json!({
-                        "kind": "http", "url": "https://example.com/new", "method": "PATCH",
-                        "headers": {"X-Custom": "value"}, "body_schema": {"type": "object"},
-                        "tool_description": "Updated description"
-                    })),
-                }]
-            );
-        });
-        CREATES.with(|calls| assert!(calls.borrow().is_empty()));
+        assert_eq!(
+            submitted(),
+            [Submission {
+                agent: "agent".into(),
+                id: Some("integration".into()),
+                name: Some("New display name".into()),
+                config: serde_json::json!({
+                    "kind": "http", "url": "https://example.com/new", "method": "PATCH",
+                    "headers": {"X-Custom": "value"}, "body_schema": {"type": "object"},
+                    "tool_description": "Updated description"
+                }),
+            }]
+        );
         assert_eq!(*controls().auth.read(), auth);
     }
 }
@@ -230,24 +175,19 @@ fn actual_create_submission_remains_tokenless_for_supported_auth_choices() {
             controls.auth.set(auth);
         });
         save(&mut dom);
-        CREATES.with(|calls| {
-            assert_eq!(
-                *calls.borrow(),
-                [Create {
-                    agent: "agent".into(),
-                    name: "post_thing".into(),
-                    url: "https://example.com/api".into(),
-                    method: "POST".into(),
-                    headers: HashMap::new(),
-                    body_schema: serde_json::json!({}),
-                    auth,
-                    credential: None,
-                    tool_name: "post_thing".into(),
-                    description: String::new(),
-                }]
-            );
-        });
-        UPDATES.with(|calls| assert!(calls.borrow().is_empty()));
+        assert_eq!(
+            submitted(),
+            [Submission {
+                agent: "agent".into(),
+                id: None,
+                name: None,
+                config: serde_json::json!({
+                    "kind": "http", "name": "post_thing", "url": "https://example.com/api",
+                    "method": "POST", "headers": {}, "body_schema": {}, "auth_kind": auth,
+                    "tool_name": "post_thing", "tool_description": ""
+                }),
+            }]
+        );
     }
 }
 
@@ -263,8 +203,7 @@ fn invalid_form_input_never_reaches_http_dispatch() {
         controls.body.set("invalid JSON".into());
     });
     save(&mut dom);
-    CREATES.with(|calls| assert!(calls.borrow().is_empty()));
-    UPDATES.with(|calls| assert!(calls.borrow().is_empty()));
+    assert!(submitted().is_empty());
 }
 
 #[test]

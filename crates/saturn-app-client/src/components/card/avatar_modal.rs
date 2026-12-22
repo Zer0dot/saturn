@@ -2,25 +2,21 @@
 //! cutout; drag positions the image, wheel/slider zoom about the circle
 //! center, SAVE bakes the circle content to a 512px square via canvas.
 
-use std::cell::RefCell;
-use std::rc::Rc;
-
 use dioxus::prelude::*;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 
-use super::history::element;
 use crate::components::shell::ModalBackdrop;
 use crate::helpers::avatar_crop::{
     clamp_offset, crop_rect, default_offset, offset_from_transform, scale, zoom_offset, BAKE_SIZE,
     MAX_ZOOM, MIN_ZOOM,
 };
-use crate::helpers::dom::{add_listener, ListenerHandle};
 use crate::helpers::errors::report_api_error;
 use crate::helpers::files::upload_url;
-use crate::helpers::hooks::{call_if_mounted, use_mounted};
+use crate::helpers::hooks::{call_if_mounted, set_if_mounted, use_mounted, use_window_listener};
 use crate::models::{AvatarModalState, AvatarWriteGuard, GraphState, ToastState};
 use crate::net::api;
+use saturn_app_client::dom::element;
 
 /// Viewport side (CSS px); the cutout circle is centered in it.
 const VIEW: f64 = 420.0;
@@ -112,54 +108,29 @@ pub fn AvatarModal(
         }
     });
 
-    // Window-level drag tracking; RAII-cleared on unmount.
-    let drag_handles: Rc<RefCell<Vec<ListenerHandle>>> =
-        use_hook(|| Rc::new(RefCell::new(Vec::new())));
-    {
-        let drag_handles = drag_handles.clone();
-        use_effect(move || {
-            drag_handles.borrow_mut().clear();
-            let window = web_sys::window().unwrap();
-            let target: &web_sys::EventTarget = window.unchecked_ref();
-            let mut h = drag_handles.borrow_mut();
-
-            h.push(add_listener(target, "mousemove", move |evt| {
-                let Some((sx, sy, ox0, oy0)) = drag.try_read().ok().and_then(|d| *d) else {
-                    return;
-                };
-                let Some((w, hgt)) = nat_dims.try_read().ok().and_then(|d| *d) else {
-                    return;
-                };
-                let mouse: web_sys::MouseEvent = evt.unchecked_into();
-                let z = zoom.try_read().map(|z| *z).unwrap_or(MIN_ZOOM);
-                let dx = mouse.client_x() as f64 - sx;
-                let dy = mouse.client_y() as f64 - sy;
-                if let Ok(mut o) = offset.try_write() {
-                    *o = clamp_offset(ox0 + dx, oy0 + dy, w, hgt, RADIUS, z);
-                }
-            }));
-            h.push(add_listener(target, "mouseup", move |_| {
-                if let Ok(mut d) = drag.try_write() {
-                    *d = None;
-                }
-            }));
-            // Mouseup outside the browser window never fires; blur does.
-            h.push(add_listener(target, "blur", move |_| {
-                if let Ok(mut d) = drag.try_write() {
-                    *d = None;
-                }
-            }));
-        });
-    }
-    {
-        let drag_handles = drag_handles.clone();
-        use_drop(move || {
-            drag_handles.borrow_mut().clear();
-            if let Some(url) = object_url.peek().as_deref() {
-                web_sys::Url::revoke_object_url(url).ok();
-            }
-        });
-    }
+    use_window_listener("mousemove", move |event: web_sys::MouseEvent| {
+        let Some((sx, sy, ox0, oy0)) = drag.try_read().ok().and_then(|d| *d) else {
+            return;
+        };
+        let Some((w, hgt)) = nat_dims.try_read().ok().and_then(|d| *d) else {
+            return;
+        };
+        let z = zoom.try_read().map(|z| *z).unwrap_or(MIN_ZOOM);
+        let dx = event.client_x() as f64 - sx;
+        let dy = event.client_y() as f64 - sy;
+        set_if_mounted(offset, clamp_offset(ox0 + dx, oy0 + dy, w, hgt, RADIUS, z));
+    });
+    let end_drag = move || {
+        set_if_mounted(drag, None);
+    };
+    use_window_listener("mouseup", move |_: web_sys::MouseEvent| end_drag());
+    // Mouseup outside the browser window never fires; blur does.
+    use_window_listener("blur", move |_: web_sys::Event| end_drag());
+    use_drop(move || {
+        if let Some(url) = object_url.peek().as_deref() {
+            web_sys::Url::revoke_object_url(url).ok();
+        }
+    });
 
     let mut apply_zoom = move |new_zoom: f64| {
         let Some((w, h)) = *nat_dims.read() else {
@@ -283,9 +254,7 @@ pub fn AvatarModal(
                 }
                 Err(e) => {
                     report_api_error(&mut toasts, "Avatar save failed", e);
-                    if let Ok(mut s) = saving.try_write() {
-                        *s = false;
-                    }
+                    set_if_mounted(saving, false);
                 }
             }
         });
@@ -321,9 +290,7 @@ pub fn AvatarModal(
                 }
                 Err(e) => {
                     report_api_error(&mut toasts, "Avatar remove failed", e);
-                    if let Ok(mut s) = saving.try_write() {
-                        *s = false;
-                    }
+                    set_if_mounted(saving, false);
                 }
             }
         });
@@ -645,7 +612,8 @@ where
 mod tests {
     use super::*;
     use futures_util::FutureExt;
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
 
     #[test]
     fn guarded_request_rechecks_first_poll_between_stages_and_reopened_modal_identity() {
@@ -686,7 +654,7 @@ mod tests {
             assert!(guard_check(&None).is_ok());
             rsx! {}
         }
-        VirtualDom::new(root).rebuild_in_place();
+        crate::helpers::testing::check_component(root);
     }
     #[test]
     fn dropped_production_owner_never_calls_released_guard_callback() {

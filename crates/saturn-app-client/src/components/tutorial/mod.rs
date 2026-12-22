@@ -16,7 +16,10 @@ use gloo_timers::callback::Timeout;
 
 use crate::components::shell::spotlight::{Spotlight, SpotlightAction};
 use crate::helpers::errors::report_api_error;
-use crate::models::{CurrentUserState, GraphState, ToastKind, ToastState, TutorialState, UiState};
+use crate::helpers::hooks::set_if_mounted;
+use crate::models::{
+    CurrentUserState, GraphState, TierName, ToastKind, ToastState, TutorialState, UiState,
+};
 use crate::net::api;
 use goal_picker::{GoalPicker, SpawnRequest};
 use script::{ActionKind, Advance, Body, StepAction, STEPS};
@@ -132,7 +135,7 @@ pub fn TutorialOverlay() -> Element {
                         u.selected_node = Some(id);
                         u.agent_panel_open = true;
                     }
-                    let _ = spawning.try_write().map(|mut s| *s = false);
+                    set_if_mounted(spawning, false);
                 });
             };
             rsx! {
@@ -167,12 +170,12 @@ async fn spawn_orchestrator(
 ) -> Option<String> {
     // Pinned first so tier-default sub-agents resolve to it; best-effort.
     if let Some(m) = model {
-        if let Err(e) = api::set_tier_models(Some(m), Some(m), Some(m)).await {
+        if let Err(e) = api::set_tier_models(TierName::ALL.map(|tier| (tier, m))).await {
             report_api_error(&mut toasts, "Set model", e);
         }
     }
     let system_prompt = Some(script::ORCHESTRATOR_SYSTEM_PROMPT);
-    let id = match api::create_agent(title, system_prompt, model, None).await {
+    let id = match api::create_agent(title, system_prompt, model, None, None).await {
         Ok(resp) => resp.id,
         Err(e) => {
             report_api_error(&mut toasts, "Spawn agent", e);
@@ -211,10 +214,10 @@ fn unique_orchestrator_title(graph: &GraphState) -> String {
 /// Map a script `StepAction` onto a `SpotlightAction` with its dispatch wired.
 fn make_action(a: &'static StepAction, mut tutorial: Signal<TutorialState>) -> SpotlightAction {
     let kind = a.kind;
-    SpotlightAction::new(
-        a.label,
-        a.style,
-        Callback::new(move |_| match kind {
+    SpotlightAction {
+        label: a.label,
+        style: a.style,
+        on_click: Callback::new(move |_| match kind {
             ActionKind::Next => tutorial.write().next(),
             ActionKind::Complete => tutorial.write().complete(),
             ActionKind::Url(url) => {
@@ -223,5 +226,5 @@ fn make_action(a: &'static StepAction, mut tutorial: Signal<TutorialState>) -> S
                 }
             }
         }),
-    )
+    }
 }

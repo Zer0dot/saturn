@@ -1,9 +1,11 @@
 use super::*;
 use crate::models::AgentStatus;
 use crate::production::navigation::projection::persistent;
+use saturn_app_client::dom::{active, by_id, document, on_next_frame};
 use saturn_app_client::surfaces::settings::split::{effective_selection, ListInspector, ListRow};
 use saturn_app_client::surfaces::shell::DelayedConfirmButton;
 use saturn_app_client::ui::ActionButton;
+use wasm_bindgen::JsCast;
 
 #[component]
 pub(super) fn ManagementBody(mut controller: Controller) -> Element {
@@ -153,7 +155,6 @@ struct AvatarReturn {
     identity: u64,
 }
 impl AvatarReturn {
-    #[cfg(any(target_arch = "wasm32", test))]
     fn current(&self, state: &State, avatar_open: bool) -> bool {
         state.session.as_ref() == Some(&self.session)
             && state.avatar_identity == self.identity
@@ -164,78 +165,52 @@ impl AvatarReturn {
 }
 
 fn defer_avatar_focus(controller: Controller, target: AvatarReturn) {
-    #[cfg(target_arch = "wasm32")]
-    {
-        use wasm_bindgen::{closure::Closure, JsCast};
-        let Some(window) = web_sys::window() else {
+    on_next_frame(move || {
+        if !controller.live(&target.session)
+            || !controller.avatar_capable(&target.id)
+            || !controller.state.try_peek().is_ok_and(|state| {
+                controller
+                    .avatar
+                    .try_peek()
+                    .is_ok_and(|avatar| target.current(&state, avatar.agent_id.is_some()))
+            })
+        {
+            return;
+        }
+        if active().is_some_and(|active| !matches!(active.tag_name().as_str(), "BODY" | "HTML")) {
+            return;
+        }
+        let Some(Ok(modals)) = document().map(|page| page.query_selector_all("dialog:modal"))
+        else {
             return;
         };
-        let callback = Closure::once(move || {
-            if !controller.live(&target.session)
-                || !controller.avatar_capable(&target.id)
-                || !controller.state.try_peek().is_ok_and(|state| {
-                    controller
-                        .avatar
-                        .try_peek()
-                        .is_ok_and(|avatar| target.current(&state, avatar.agent_id.is_some()))
-                })
-            {
-                return;
-            }
-            let Some(document) = web_sys::window().and_then(|window| window.document()) else {
-                return;
-            };
-            if document
-                .active_element()
-                .is_some_and(|active| !matches!(active.tag_name().as_str(), "BODY" | "HTML"))
-            {
-                return;
-            }
-            let Ok(modals) = document.query_selector_all("dialog:modal") else {
-                return;
-            };
-            if modals.length() != 1
-                || !modals.item(0).is_some_and(|modal| {
-                    modal.is_same_node(
-                        document
-                            .get_element_by_id("settings-lane-dialog")
-                            .as_ref()
-                            .map(|element| element.as_ref()),
-                    )
-                })
-            {
-                return;
-            }
-            // The inspector renders one agent; focus its enabled Edit avatar button.
-            let Some(button) = document
-                .get_element_by_id("settings-agent-management")
-                .and_then(|root| {
-                    root.query_selector("[data-management-agent]")
-                        .ok()
-                        .flatten()
-                })
-                .filter(|row| {
-                    row.get_attribute("data-management-agent").as_deref() == Some(&target.id)
-                })
-                .and_then(|row| row.query_selector("button:not(:disabled)").ok().flatten())
-                .filter(|button| button.text_content().as_deref() == Some("Edit avatar"))
-                .and_then(|button| button.dyn_into::<web_sys::HtmlElement>().ok())
-            else {
-                return;
-            };
-            let _ = button.focus();
-        });
-        if window
-            .request_animation_frame(callback.as_ref().unchecked_ref())
-            .is_ok()
+        if modals.length() != 1
+            || !modals.item(0).is_some_and(|modal| {
+                modal.is_same_node(
+                    by_id("settings-lane-dialog")
+                        .as_ref()
+                        .map(|element| element.as_ref()),
+                )
+            })
         {
-            callback.forget();
+            return;
         }
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let _ = (controller, target);
-    }
+        // The inspector renders one agent; focus its enabled Edit avatar button.
+        let Some(button) = by_id("settings-agent-management")
+            .and_then(|root| {
+                root.query_selector("[data-management-agent]")
+                    .ok()
+                    .flatten()
+            })
+            .filter(|row| row.get_attribute("data-management-agent").as_deref() == Some(&target.id))
+            .and_then(|row| row.query_selector("button:not(:disabled)").ok().flatten())
+            .filter(|button| button.text_content().as_deref() == Some("Edit avatar"))
+            .and_then(|button| button.dyn_into::<web_sys::HtmlElement>().ok())
+        else {
+            return;
+        };
+        let _ = button.focus();
+    });
 }
 
 #[cfg(test)]

@@ -4,8 +4,9 @@ mod project;
 pub(super) mod state;
 pub(super) use guard::Guards;
 
-use super::sections::{SectionGuardCommand, SectionSession, SectionsInput, SectionsOutput};
-use crate::helpers::provider_models::{is_builtin, supports_discovery};
+use super::sections::{use_latest_input, use_section, Section, SectionSession, SectionsInput};
+use crate::helpers::provider_models::{is_builtin, prefill_tiers, supports_discovery};
+use crate::models::TierName;
 use crate::net::api;
 use dioxus::prelude::*;
 use saturn_app_client::surfaces::settings::{
@@ -21,16 +22,10 @@ struct Context {
 }
 impl Context {
     fn live(&self) -> bool {
-        let input = self.input.peek();
-        self.state
-            .peek()
-            .session
-            .as_ref()
-            .is_some_and(|session| input.accepts(session))
+        self.input.peek().live(self.state.peek().session.as_ref())
     }
     fn accepts(&self, expected: &SectionSession) -> bool {
-        state::same_session(&self.state.peek().session, expected)
-            && self.input.peek().accepts(expected)
+        self.state.peek().session.as_ref() == Some(expected) && self.input.peek().accepts(expected)
     }
     fn current(&self, expected: &SectionSession, target: &str, ticket: u64) -> bool {
         self.accepts(expected) && self.state.peek().guards.current(target, ticket)
@@ -100,7 +95,7 @@ impl Context {
                 }
             }
             LadderEffort(tier, level) => {
-                let Some(index) = state::TIER_ORDER.iter().position(|t| t.as_str() == tier) else {
+                let Some(index) = TierName::ALL.iter().position(|t| t.as_str() == tier) else {
                     return;
                 };
                 self.state.write().edit_ladder(|draft, snapshot| {
@@ -117,16 +112,15 @@ impl Context {
                 }
             }
             Prefill => {
-                let Some(keys) = self.state.peek().snapshot.as_ref().map(|s| s.keys.clone()) else {
+                let state = self.state.peek();
+                let snapshot = state.snapshot.as_ref();
+                let Some(models) = snapshot.and_then(|s| prefill_tiers(&s.keys)) else {
                     return;
                 };
-                let (cheap, normal, powerful) =
-                    crate::helpers::provider_models::prefill_tiers(&keys);
+                drop(state);
                 let mut state = self.state.write();
-                for (tier, model) in state::TIER_ORDER.into_iter().zip([cheap, normal, powerful]) {
-                    if let Some(model) = model {
-                        state.set_tier_model(tier, model);
-                    }
+                for (tier, model) in TierName::ALL.into_iter().zip(models) {
+                    state.set_tier_model(tier, model);
                 }
             }
             Discard(target) => {
@@ -279,11 +273,15 @@ async fn fetch() -> Result<Snapshot, String> {
     })
 }
 
-pub fn use_sections(input: SectionsInput) -> SectionsOutput {
-    let mut latest = use_signal(|| input.clone());
-    if *latest.peek() != input {
-        latest.set(input.clone());
-    }
+pub struct ModelsOutput {
+    pub content: Element,
+    /// Models-wide actions shown beside the category title.
+    pub actions: Element,
+    pub section: Section,
+}
+
+pub fn use_models(input: SectionsInput) -> ModelsOutput {
+    let latest = use_latest_input(&input);
     let mut state = use_signal(State::default);
     let context = Context {
         state,
@@ -302,51 +300,20 @@ pub fn use_sections(input: SectionsInput) -> SectionsOutput {
             context.reload();
         }
     });
-    let connections = super::connections::use_connections(input.clone());
-    let model_guard = use_callback(move |command: SectionGuardCommand| {
-        if !context.live() {
-            return false;
-        }
-        let SectionGuardCommand::Discard(target) = command;
-        context.discard(&target)
-    });
-    let connection_guard = connections.on_guard;
-    let on_guard = use_callback(move |command: SectionGuardCommand| {
-        let SectionGuardCommand::Discard(target) = &command;
-        if state::is_model_target(target) {
-            model_guard.call(command)
-        } else {
-            connection_guard.call(command)
-        }
-    });
-    let connection_targets = connections.read_targets;
-    let read_targets = use_callback(move |_| {
-        let mut targets = if context.live() {
-            context.state.peek().targets()
-        } else {
-            Vec::new()
-        };
-        targets.extend(connection_targets.call(()));
-        targets
-    });
-    let mut targets = if state.peek().session == input.session {
-        state.read().targets()
-    } else {
-        Vec::new()
-    };
-    targets.extend(connections.targets);
     let data = if context.live() && input.active == Some(Category::Models) {
         project::project(&state.read())
     } else {
         Default::default()
     };
-    SectionsOutput {
-        models: rsx! { ModelsProvidersView { data, external_refresh: true, on_intent: move |intent| context.intent(intent) } },
-        models_actions: rsx! { RefreshProviders { on_intent: move |intent| context.intent(intent) } },
-        connections: connections.connections,
-        overlays: connections.overlays,
-        targets,
-        on_guard,
-        read_targets,
+    ModelsOutput {
+        content: rsx! { ModelsProvidersView { data, on_intent: move |intent| context.intent(intent) } },
+        actions: rsx! { RefreshProviders { on_intent: move |intent| context.intent(intent) } },
+        section: use_section(
+            state,
+            latest,
+            |state| state.session.as_ref(),
+            State::targets,
+            |state, target| state::is_model_target(target) && state.discard(target),
+        ),
     }
 }

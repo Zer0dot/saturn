@@ -1,16 +1,11 @@
 .saturn-ui .loadout-panel {
-    width: 100%; min-width: 0; height: 100%; overflow: auto;
-    padding: 20px; background: var(--ui-panel); color: var(--ui-text);
-    scrollbar-gutter: stable;
+    width: 100%; min-width: 0; background: var(--ui-panel); color: var(--ui-text);
 }
 .saturn-ui .loadout-heading, .saturn-ui .loadout-section-heading,
 .saturn-ui .loadout-item, .saturn-ui .loadout-editor-context,
 .saturn-ui .loadout-editor-footer { display: flex; align-items: center; gap: 12px; }
 .saturn-ui .loadout-heading, .saturn-ui .loadout-section-heading { justify-content: space-between; }
-.saturn-ui .loadout-heading h2 { margin: 0; font-size: 17px; font-weight: 600; }
 .saturn-ui .loadout-panel h3, .saturn-ui .loadout-dialog h3 { margin: 0; font-size: 13px; font-weight: 600; }
-.saturn-ui .loadout-section { padding: 22px 0; border-bottom: 1px solid var(--ui-divider); }
-.saturn-ui .loadout-section:last-of-type { border-bottom: 0; }
 .saturn-ui .loadout-field { min-width: 0; margin: 14px 0; }
 .saturn-ui .loadout-field > label { display: block; margin-bottom: 7px; color: var(--ui-text); font-weight: 500; }
 .saturn-ui .loadout-field :is(input, select, textarea) { width: 100%; max-width: 100%; }
@@ -41,20 +36,15 @@
 .saturn-ui .loadout-support-files { margin-top: 24px; }
 .saturn-ui .loadout-file { margin: 16px 0; padding: 16px; background: var(--ui-surface); border: 1px solid var(--ui-border); border-radius: var(--ui-radius-control); }
 .saturn-ui .loadout-editor-footer { flex-shrink: 0; padding: 16px 24px; border-top: 1px solid var(--ui-divider); flex-wrap: wrap; }
-.saturn-ui .loadout-close-guard { width: 100%; display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
 .saturn-ui .loadout-credentials { border-top: 1px solid var(--ui-divider); margin-top: 22px; padding-top: 18px; }
 .saturn-ui .loadout-credentials p { color: var(--ui-muted); }
 .saturn-ui .loadout-validation { color: var(--ui-danger); font-size: 12px; }
 .saturn-ui .loadout-validation ul { padding-left: 18px; }
 @media (max-width: 600px) {
-    .saturn-ui .loadout-panel { padding: 16px; }
     .saturn-ui .loadout-dialog { width: calc(100vw - 24px); max-height: calc(100dvh - 24px); }
     .saturn-ui .loadout-editor-body, .saturn-ui .loadout-editor-footer { padding: 16px; }
     .saturn-ui .loadout-editor-footer .ui-actions { flex-wrap: wrap; }
-    .saturn-ui .loadout-close-guard .ui-actions { margin-left: 0; }
 }
-
-.saturn-ui .loadout-panel.loadout-embedded { height: auto; overflow: visible; padding: 0; scrollbar-gutter: auto; }
 
 .saturn-ui .loadout-name-field { display: flex; align-items: center; gap: 8px; }
 .saturn-ui .loadout-name-field > .loadout-field { flex: 1; min-width: 0; }

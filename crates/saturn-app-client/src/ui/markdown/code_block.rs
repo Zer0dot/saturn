@@ -1,5 +1,4 @@
 use dioxus::prelude::*;
-use wasm_bindgen::JsCast;
 
 #[derive(Clone, Copy, Default, PartialEq)]
 enum CopyState {
@@ -34,14 +33,6 @@ impl CopyFeedback {
             };
         }
     }
-}
-
-fn write_clipboard(code: &str) -> Result<js_sys::Promise, wasm_bindgen::JsValue> {
-    let window = web_sys::window().ok_or(wasm_bindgen::JsValue::NULL)?;
-    // Clipboard is absent on insecure origins and in some browsers.
-    let clipboard = js_sys::Reflect::get(window.navigator().as_ref(), &"clipboard".into())?
-        .dyn_into::<web_sys::Clipboard>()?;
-    Ok(clipboard.write_text(code))
 }
 
 #[component]
@@ -87,9 +78,8 @@ pub(crate) fn CopyButton(code: ReadSignal<String>, label: &'static str) -> Eleme
                 event.stop_propagation();
                 let text = code();
                 feedback.set(CopyFeedback { source: text.clone(), state: CopyState::Copying });
-                // Start the write in the click handler to retain user activation.
-                match write_clipboard(&text) {
-                    Ok(promise) => {
+                match crate::dom::write_clipboard(&text) {
+                    Some(promise) => {
                         spawn(async move {
                             let succeeded = wasm_bindgen_futures::JsFuture::from(promise).await.is_ok();
                             if let Ok(mut feedback) = feedback.try_write() {
@@ -97,7 +87,7 @@ pub(crate) fn CopyButton(code: ReadSignal<String>, label: &'static str) -> Eleme
                             }
                         });
                     }
-                    Err(_) => feedback.write().finish(&text, false),
+                    None => feedback.write().finish(&text, false),
                 }
             },
             svg {

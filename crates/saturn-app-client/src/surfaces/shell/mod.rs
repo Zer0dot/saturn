@@ -14,11 +14,13 @@ mod switch_motion;
 
 pub use confirmation::DelayedConfirmButton;
 pub use model::*;
-pub use navigation::{AgentAvatar, AgentStatusView, ShellHeader, ShellNavigation};
+pub use navigation::{AgentAvatar, ShellHeader, ShellNavigation};
 pub use scene::{StartQuote, StartScene};
 pub use switch::{use_agent_switch, AgentSwitch, GlassHole, SwitchGlass, SwitchSelection};
 
-/// Byte-exact approved v39 art; motion and reduced-motion fallback are separate.
+use crate::dom;
+
+/// Byte-exact planet art; motion and reduced-motion fallback are separate.
 /// Uppercase extensions make Dioxus CLI byte-copy; lowercase ones are
 /// re-encoded, which flattens the animated WebP.
 pub const APPROVED_PLANET_MOTION: Asset = asset!("/src/surfaces/shell/art/planet-motion.WEBP");
@@ -46,7 +48,6 @@ pub fn ShellFrame(
     #[props(default)] operation: StartOperation,
     #[props(default)] loadout_open: bool,
     #[props(default)] reduced_motion: bool,
-    #[props(default = true)] keyboard_shortcuts: bool,
     #[props(default)] direct_create_revision: u64,
     #[props(default = "Ctrl+E".to_owned())] launcher_hint: String,
     #[props(default = true)] show_hotkey_hints: bool,
@@ -65,17 +66,19 @@ pub fn ShellFrame(
     let drawer_resize_id = format!("{id}-loadout-resize");
     let mut drawer_width = drawer::use_width();
     let mut drawer_pointer = use_signal(|| None::<i32>);
-    let drawer_capture_id = drawer_resize_id.clone();
-    let drawer_release_id = drawer_resize_id.clone();
-    let drawer_cancel_id = drawer_resize_id.clone();
-    let drawer_root_id = id.clone();
-    let drawer_closed_id = drawer_resize_id.clone();
-    use_effect(use_reactive!(|loadout_open| {
-        if !loadout_open {
-            if let Some(pointer) = *drawer_pointer.peek() {
-                platform::capture(&drawer_closed_id, pointer, false);
+    let end_drawer_resize = use_callback({
+        let drawer_resize_id = drawer_resize_id.clone();
+        move |release: Option<i32>| {
+            if let Some(pointer) = release {
+                dom::capture(&drawer_resize_id, pointer, false);
             }
             drawer_pointer.set(None);
+        }
+    });
+    use_effect(use_reactive!(|loadout_open| {
+        if !loadout_open {
+            let pointer = *drawer_pointer.peek();
+            end_drawer_resize.call(pointer);
         }
     }));
     let narrow = platform::use_narrow();
@@ -91,7 +94,8 @@ pub fn ShellFrame(
     use_effect(use_reactive!(|phase, direct_create_revision| {
         if phase == StartPhase::Chat && direct_create_revision > *painted_creation.peek() {
             spawn(async move {
-                let _ = document::eval("await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))); return true;").await;
+                dom::next_frame().await;
+                dom::next_frame().await;
                 if direct_create_revision > *painted_creation.peek() {
                     painted_creation.set(direct_create_revision);
                 }
@@ -114,6 +118,20 @@ pub fn ShellFrame(
         }
         on_intent.call(intent);
     });
+    let mut pointer = use_signal(|| None::<i32>);
+    let end_resize = use_callback({
+        let resize_id = resize_id.clone();
+        move |release: Option<i32>| {
+            pointer.set(None);
+            if let Some(pointer) = release {
+                dom::capture(&resize_id, pointer, false);
+            }
+            on_intent.call(ShellIntent::SidebarChanged(SidebarState {
+                dragging: false,
+                ..sidebar
+            }));
+        }
+    });
     let drawer_paint = drawer::use_drawer_paint(drawer_id.clone());
     platform::use_drawer_focus(
         drawer_id.clone(),
@@ -123,28 +141,17 @@ pub fn ShellFrame(
         drawer_paint.visible,
     );
     let focus_id = drawer_id.clone();
-    let launcher_id = format!("{id}-launcher");
-    let mut pointer = use_signal(|| None::<i32>);
-    let class = format!(
-        "ui-shell ui-shell-{}{}{}{}{}",
-        phase.class(),
-        if sidebar.collapsed {
-            " ui-shell-rail"
-        } else {
-            ""
-        },
-        if loadout_open {
-            " ui-shell-loadout-open"
-        } else {
-            ""
-        },
-        if reduced_motion {
-            " ui-shell-reduced"
-        } else {
-            ""
-        },
-        if direct_create { " ui-shell-snap" } else { "" },
-    );
+    let mut class = format!("ui-shell ui-shell-{}", phase.class());
+    for (on, modifier) in [
+        (sidebar.collapsed, " ui-shell-rail"),
+        (loadout_open, " ui-shell-loadout-open"),
+        (reduced_motion, " ui-shell-reduced"),
+        (direct_create, " ui-shell-snap"),
+    ] {
+        if on {
+            class.push_str(modifier);
+        }
+    }
     let style = format!(
         "--ui-shell-expanded:{}px;--ui-shell-rail:{}px;--ui-shell-inspector-width:{}px;",
         sidebar.open_width(),
@@ -152,9 +159,7 @@ pub fn ShellFrame(
         drawer_width(),
     );
     let capture_id = resize_id.clone();
-    let release_id = resize_id.clone();
-    let lost_id = resize_id.clone();
-    let keyboard_header = header.clone();
+    let drawer_root_id = id.clone();
     let menu_open = navigation.agent_menu.is_some();
     let drawer_header = header.clone();
     rsx! {
@@ -175,23 +180,6 @@ pub fn ShellFrame(
                     else if loadout_open { on_intent.call(ShellIntent::CloseLoadout); }
                     else if compact && !sidebar.collapsed { on_intent.call(ShellIntent::ToggleSidebar); }
                     else if let Some(on_escape) = on_unhandled_escape { on_escape.call(()); }
-                    return;
-                }
-                if event.is_composing() || platform::editing() || !keyboard_shortcuts { return; }
-                let modifiers = event.modifiers();
-                if (modifiers.ctrl() || modifiers.meta()) && event.key() == Key::Character("e".into()) {
-                    event.prevent_default(); on_intent.call(ShellIntent::ToggleLauncher);
-                } else if modifiers.is_empty() {
-                    match event.key() {
-                        Key::Character(key) if key.eq_ignore_ascii_case("g") => on_intent.call(ShellIntent::NewChat),
-                        Key::Character(key) if key.eq_ignore_ascii_case("c") => on_intent.call(ShellIntent::CreateAgent),
-                        Key::Character(key) if key.eq_ignore_ascii_case("m") => {
-                            if let Some(header) = keyboard_header.as_ref().filter(|header| header.capabilities.loadout) {
-                                on_intent.call(ShellIntent::AgentAction { agent_id: header.agent.id.clone(), action: AgentAction::Loadout });
-                            }
-                        },
-                        _ => {}
-                    }
                 }
             },
             div { class: "ui-shell-product", inert: (loadout_open && narrow).then_some("true"), aria_hidden: (loadout_open && narrow).to_string(),
@@ -207,7 +195,7 @@ pub fn ShellFrame(
                     if sidebar.collapsed { return; }
                     event.prevent_default();
                     pointer.set(Some(event.pointer_id()));
-                    platform::capture(&capture_id, event.pointer_id(), true);
+                    dom::capture(&capture_id, event.pointer_id(), true);
                     on_intent.call(ShellIntent::SidebarChanged(SidebarState { dragging: true, ..sidebar }));
                 },
                 onpointermove: move |event: PointerEvent| {
@@ -216,24 +204,13 @@ pub fn ShellFrame(
                     }
                 },
                 onpointerup: move |event: PointerEvent| {
-                    if pointer() == Some(event.pointer_id()) {
-                        pointer.set(None);
-                        platform::capture(&release_id, event.pointer_id(), false);
-                        on_intent.call(ShellIntent::SidebarChanged(SidebarState { dragging: false, ..sidebar }));
-                    }
+                    if pointer() == Some(event.pointer_id()) { end_resize.call(Some(event.pointer_id())); }
                 },
                 onpointercancel: move |event: PointerEvent| {
-                    if pointer() == Some(event.pointer_id()) {
-                        pointer.set(None);
-                        platform::capture(&lost_id, event.pointer_id(), false);
-                        on_intent.call(ShellIntent::SidebarChanged(SidebarState { dragging: false, ..sidebar }));
-                    }
+                    if pointer() == Some(event.pointer_id()) { end_resize.call(Some(event.pointer_id())); }
                 },
                 onlostpointercapture: move |_| {
-                    if pointer().is_some() {
-                        pointer.set(None);
-                        on_intent.call(ShellIntent::SidebarChanged(SidebarState { dragging: false, ..sidebar }));
-                    }
+                    if pointer().is_some() { end_resize.call(None); }
                 },
                 onkeydown: move |event: KeyboardEvent| {
                     let delta = match event.key() { Key::ArrowLeft => -20., Key::ArrowRight => 20., _ => 0. };
@@ -271,12 +248,12 @@ pub fn ShellFrame(
             aside { id: drawer_id, class: "ui-shell-loadout", "data-open": loadout_open.to_string(), inert: (!loadout_open).then_some("true"), aria_hidden: (!loadout_open).to_string(), aria_label: "Loadout",
                 role: if loadout_open && narrow { "dialog" } else { "complementary" },
                 aria_modal: if loadout_open && narrow { Some("true") } else { None }, tabindex: "-1",
-                div { id: drawer_resize_id, class: "ui-shell-loadout-resize", role: "separator", tabindex: "0",
+                div { id: drawer_resize_id.clone(), class: "ui-shell-loadout-resize", role: "separator", tabindex: "0",
                     aria_label: "Resize Loadout", aria_orientation: "vertical", aria_valuemin: "340", aria_valuemax: "620", aria_valuenow: drawer_width().to_string(),
                     onpointerdown: move |event: PointerEvent| {
                         event.prevent_default();
                         drawer_pointer.set(Some(event.pointer_id()));
-                        platform::capture(&drawer_capture_id, event.pointer_id(), true);
+                        dom::capture(&drawer_resize_id, event.pointer_id(), true);
                     },
                     onpointermove: move |event: PointerEvent| {
                         if drawer_pointer() == Some(event.pointer_id()) {
@@ -286,16 +263,10 @@ pub fn ShellFrame(
                         }
                     },
                     onpointerup: move |event: PointerEvent| {
-                        if drawer_pointer() == Some(event.pointer_id()) {
-                            drawer_pointer.set(None);
-                            platform::capture(&drawer_release_id, event.pointer_id(), false);
-                        }
+                        if drawer_pointer() == Some(event.pointer_id()) { end_drawer_resize.call(Some(event.pointer_id())); }
                     },
                     onpointercancel: move |event: PointerEvent| {
-                        if drawer_pointer() == Some(event.pointer_id()) {
-                            drawer_pointer.set(None);
-                            platform::capture(&drawer_cancel_id, event.pointer_id(), false);
-                        }
+                        if drawer_pointer() == Some(event.pointer_id()) { end_drawer_resize.call(Some(event.pointer_id())); }
                     },
                     onlostpointercapture: move |_| { drawer_pointer.set(None); },
                     onkeydown: move |event: KeyboardEvent| {
@@ -322,8 +293,7 @@ pub fn ShellFrame(
                 SwitchGlass { switch }
             }
             if navigation.launcher_open {
-                launcher::AgentLauncher { id: launcher_id, navigation: navigation.clone(), on_intent }
-
+                launcher::AgentLauncher { id: format!("{id}-launcher"), navigation: navigation.clone(), on_intent }
             }
         }
     }

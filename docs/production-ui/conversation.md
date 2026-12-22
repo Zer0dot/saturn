@@ -12,7 +12,7 @@
 
 - Uploads retain the existing 10 MB limit. Draft identity and upload serials reject removed/replaced jobs. Cancelling an upload-waiting send does not cancel the upload; removing a draft file sends no delete request.
 - Queue Remove requires an unprocessed message with canonical user sender matching the authenticated user. Confirmed Clear queue removes pending messages, including other senders; already-processing messages are unchanged and pending callbacks may fail.
-- Sent-message rewind/edit, Fork and eligible Ask continuation use guarded confirmation flows and canonical runtime endpoints. Human-message forks copy the preceding history and prefill that message; assistant-message forks include the selected reply. Queue Edit/Send now and Regenerate remain unavailable.
+- Sent-message rewind/edit, Fork and eligible Ask continuation use guarded confirmation flows and canonical runtime endpoints. Human-message forks copy the preceding history and prefill that message; assistant-message forks include the selected reply. Regenerate remains unavailable.
 - Needs You comes from canonical eligible callbacks. Ordinary answers use the priority route with `callback_id`; submit claims and canonical refresh preserve first-answer-wins behavior.
 - Protected answers use a keyed password overlay, never ordinary drafts, transcript, clipboard or logs. Values clear on accepted local submission; retry requires re-entry. Purpose, eligibility and session are rechecked before transport dispatch.
 - Agent Ask uses the existing read-only-context Ask endpoint and canonical Asked state; it is not a fabricated target-agent conversation turn.

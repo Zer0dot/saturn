@@ -19,13 +19,10 @@ impl ConversationFocusScope {
 
 #[derive(Clone, Default, PartialEq)]
 pub(super) struct FocusSnapshot {
-    #[cfg(target_arch = "wasm32")]
     active: Option<web_sys::HtmlElement>,
-    #[cfg(target_arch = "wasm32")]
     scope: Option<FocusScope>,
 }
 
-#[cfg(target_arch = "wasm32")]
 #[derive(Clone, PartialEq)]
 struct FocusScope {
     element: web_sys::Element,
@@ -39,122 +36,87 @@ impl FocusSnapshot {
     }
 
     pub fn within_scope(id: &str, owner_id: Option<&str>) -> Self {
-        #[cfg(target_arch = "wasm32")]
-        {
-            use wasm_bindgen::JsCast;
-            let Some(document) = document() else {
+        use wasm_bindgen::JsCast;
+        let Some(container) = crate::dom::by_id(id) else {
+            return Self::default();
+        };
+        let active = crate::dom::active()
+            .filter(|active| container.contains(Some(active)))
+            .and_then(|active| active.dyn_into().ok());
+        let owner = if let Some(id) = owner_id {
+            let Some(owner) = crate::dom::by_id(id) else {
                 return Self::default();
             };
-            let Some(container) = document.get_element_by_id(id) else {
-                return Self::default();
-            };
-            let active = document
-                .active_element()
-                .filter(|active| container.contains(Some(active)))
-                .and_then(|active| active.dyn_into().ok());
-            let owner = if let Some(id) = owner_id {
-                let Some(owner) = document.get_element_by_id(id) else {
-                    return Self::default();
-                };
-                owner
-            } else {
-                container
-            };
-            let scope_element = owner
-                .closest("[data-conversation-id]")
-                .ok()
-                .flatten()
-                .unwrap_or(owner);
-            let attribute = if scope_element.has_attribute("data-conversation-id") {
-                "data-conversation-focus-scope"
-            } else {
-                "id"
-            };
-            let scope = scope_element
-                .get_attribute(attribute)
-                .map(|identity| FocusScope {
-                    element: scope_element,
-                    attribute,
-                    identity,
-                });
-            Self { active, scope }
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let _ = (id, owner_id);
-            Self::default()
-        }
+            owner
+        } else {
+            container
+        };
+        let scope_element = owner
+            .closest("[data-conversation-id]")
+            .ok()
+            .flatten()
+            .unwrap_or(owner);
+        let attribute = if scope_element.has_attribute("data-conversation-id") {
+            "data-conversation-focus-scope"
+        } else {
+            "id"
+        };
+        let scope = scope_element
+            .get_attribute(attribute)
+            .map(|identity| FocusScope {
+                element: scope_element,
+                attribute,
+                identity,
+            });
+        Self { active, scope }
     }
 
     pub fn was_focused(&self) -> bool {
-        #[cfg(target_arch = "wasm32")]
-        return self.active.is_some();
-        #[cfg(not(target_arch = "wasm32"))]
-        false
+        self.active.is_some()
     }
 
     pub fn reveal(&self, targets: &[String]) {
         self.restore_focus(targets, None, false);
     }
 
-    pub fn restore(&self, targets: &[String], composer_focus_id: Option<&str>) {
-        self.restore_focus(targets, composer_focus_id, true);
+    pub fn restore(&self, targets: &[String], outside_scope: Option<&str>) {
+        self.restore_focus(targets, outside_scope, true);
     }
 
-    fn restore_focus(
-        &self,
-        targets: &[String],
-        composer_focus_id: Option<&str>,
-        prevent_scroll: bool,
-    ) {
-        #[cfg(target_arch = "wasm32")]
-        {
-            use wasm_bindgen::JsCast;
-            let Some(active) = &self.active else { return };
-            let Some(document) = document() else { return };
-            let Some(scope) = &self.scope else { return };
-            let current_identity = scope.element.get_attribute(scope.attribute);
-            if !scope_matches(
-                &scope.identity,
-                current_identity.as_deref(),
-                scope.element.is_connected(),
-            ) {
-                return;
+    fn restore_focus(&self, targets: &[String], outside_scope: Option<&str>, prevent_scroll: bool) {
+        let (Some(active), Some(scope)) = (&self.active, &self.scope) else {
+            return;
+        };
+        let current = scope.element.get_attribute(scope.attribute);
+        let removed_or_disabled =
+            !active.is_connected() || active.matches(":disabled").unwrap_or(false);
+        let body_active = crate::dom::active().is_some_and(|element| element.tag_name() == "BODY");
+        if !may_restore(
+            scope.element.is_connected(),
+            current.as_deref(),
+            &scope.identity,
+            removed_or_disabled,
+            body_active,
+        ) {
+            return;
+        }
+        let options = web_sys::FocusOptions::new();
+        options.set_prevent_scroll(prevent_scroll);
+        for id in targets {
+            let Some(target) = crate::dom::element::<web_sys::HtmlElement>(id) else {
+                continue;
+            };
+            let in_scope = scope.element.contains(Some(&target));
+            if (!in_scope && outside_scope != Some(id.as_str()))
+                || target.matches(":disabled").unwrap_or(false)
+            {
+                continue;
             }
-            let removed_or_disabled =
-                !active.is_connected() || active.matches(":disabled").unwrap_or(false);
-            let body_active = document
-                .active_element()
-                .is_some_and(|element| element.tag_name() == "BODY");
-            if !should_restore(removed_or_disabled, body_active) {
-                return;
-            }
-            let options = web_sys::FocusOptions::new();
-            options.set_prevent_scroll(prevent_scroll);
-            for id in targets {
-                if let Some(target) = document
-                    .get_element_by_id(id)
-                    .and_then(|element| element.dyn_into::<web_sys::HtmlElement>().ok())
-                {
-                    let in_scope = scope.element.contains(Some(&target));
-                    let explicit_composer = composer_focus_id == Some(id.as_str());
-                    if (!in_scope && !explicit_composer)
-                        || target.matches(":disabled").unwrap_or(false)
-                    {
-                        continue;
-                    }
-                    let _ = target.focus_with_options(&options);
-                    if document
-                        .active_element()
-                        .is_some_and(|element| target.is_same_node(Some(&element)))
-                    {
-                        break;
-                    }
-                }
+            let _ = target.focus_with_options(&options);
+            if crate::dom::active().is_some_and(|element| target.is_same_node(Some(&element))) {
+                break;
             }
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        let _ = (targets, composer_focus_id, prevent_scroll);
     }
 }
 
@@ -167,54 +129,39 @@ pub(super) struct QueueFocus {
 
 impl QueueFocus {
     pub fn capture(queue_id: &str) -> Self {
-        #[cfg(target_arch = "wasm32")]
-        {
-            let Some(document) = document() else {
-                return Self::default();
+        use wasm_bindgen::JsCast;
+        let Some(queue) = crate::dom::by_id(queue_id) else {
+            return Self::default();
+        };
+        let active = crate::dom::active();
+        let mut capture = Self {
+            snapshot: FocusSnapshot::within(queue_id),
+            ..Self::default()
+        };
+        let Ok(rows) = queue.query_selector_all("[data-queue-id]") else {
+            return capture;
+        };
+        for index in 0..rows.length() {
+            let Some(row) = rows
+                .item(index)
+                .and_then(|node| node.dyn_into::<web_sys::Element>().ok())
+            else {
+                continue;
             };
-            let Some(queue) = document.get_element_by_id(queue_id) else {
-                return Self::default();
-            };
-            let active = document.active_element();
-            let mut capture = Self {
-                snapshot: FocusSnapshot::within(queue_id),
-                ..Self::default()
-            };
-            if let Ok(rows) = queue.query_selector_all("[data-queue-id]") {
-                use wasm_bindgen::JsCast;
-                for index in 0..rows.length() {
-                    if let Some(row) = rows
-                        .item(index)
-                        .and_then(|node| node.dyn_into::<web_sys::Element>().ok())
-                    {
-                        if let Some(id) = row.get_attribute("data-queue-id") {
-                            if active
-                                .as_ref()
-                                .is_some_and(|active| row.contains(Some(active)))
-                            {
-                                capture.focused = Some(id.clone());
-                            }
-                            capture.before.push(id);
-                        }
-                    }
+            if let Some(id) = row.get_attribute("data-queue-id") {
+                if active
+                    .as_ref()
+                    .is_some_and(|active| row.contains(Some(active)))
+                {
+                    capture.focused = Some(id.clone());
                 }
+                capture.before.push(id);
             }
-            capture
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let _ = queue_id;
-            Self::default()
-        }
+        capture
     }
 
-    pub fn restore(
-        &self,
-        after: &[String],
-        queue_id: &str,
-        composer_focus_id: Option<&str>,
-        history_id: &str,
-    ) {
+    pub fn restore(&self, after: &[String], queue_id: &str, history_id: &str) {
         let successor = self
             .focused
             .as_ref()
@@ -223,27 +170,20 @@ impl QueueFocus {
         if let Some(successor) = successor {
             targets.push(format!("{queue_id}-{successor}"));
         }
-        if let Some(composer_focus_id) = composer_focus_id {
-            targets.push(composer_focus_id.into());
-        }
         targets.push(history_id.into());
-        self.snapshot.restore(&targets, composer_focus_id);
+        self.snapshot.restore(&targets, None);
     }
 }
 
-#[cfg(target_arch = "wasm32")]
-fn document() -> Option<web_sys::Document> {
-    web_sys::window()?.document()
-}
-
-#[cfg(any(target_arch = "wasm32", test))]
-fn scope_matches(expected: &str, current: Option<&str>, connected: bool) -> bool {
-    connected && current == Some(expected)
-}
-
-#[cfg(any(target_arch = "wasm32", test))]
-fn should_restore(removed_or_disabled: bool, body_active: bool) -> bool {
-    removed_or_disabled && body_active
+/// Recover only in the same live scope, after the patch lost focus to BODY.
+fn may_restore(
+    connected: bool,
+    current: Option<&str>,
+    expected: &str,
+    removed_or_disabled: bool,
+    body_active: bool,
+) -> bool {
+    connected && current == Some(expected) && removed_or_disabled && body_active
 }
 
 fn queue_successor<'a>(before: &[String], after: &'a [String], focused: &str) -> Option<&'a str> {
@@ -294,17 +234,7 @@ impl QueueAnnouncement {
 
 /// Snapshot a native disclosure before an append changes its body structure.
 pub(super) fn activity_open(id: &str) -> bool {
-    #[cfg(target_arch = "wasm32")]
-    {
-        document()
-            .and_then(|document| document.get_element_by_id(id))
-            .is_some_and(|element| element.has_attribute("open"))
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let _ = id;
-        false
-    }
+    crate::dom::element::<web_sys::Element>(id).is_some_and(|element| element.has_attribute("open"))
 }
 
 #[cfg(test)]
@@ -315,7 +245,7 @@ mod tests {
     }
 
     #[test]
-    fn queue_removal_prefers_next_then_previous_then_composer_fallback() {
+    fn queue_removal_prefers_next_then_previous_then_none() {
         let before = ids(&["first", "middle", "last"]);
         assert_eq!(
             queue_successor(&before, &ids(&["middle", "last"]), "first"),
@@ -334,19 +264,7 @@ mod tests {
     }
 
     #[test]
-    fn focus_recovery_requires_lost_control_and_body_not_focus_elsewhere() {
-        assert!(should_restore(true, true));
-        assert!(!should_restore(false, true));
-        assert!(!should_restore(true, false));
-        assert!(!should_restore(false, false));
-    }
-
-    #[test]
     fn navigation_invalidates_old_focus_even_if_the_dom_scope_is_reused() {
-        assert!(scope_matches("agent-a", Some("agent-a"), true));
-        assert!(!scope_matches("agent-a", Some("agent-b"), true));
-        assert!(!scope_matches("agent-a", Some("agent-a"), false));
-        assert!(!scope_matches("agent-a", None, true));
         let mut scope = ConversationFocusScope::default();
         let first_a = scope.key("agent-a");
         assert_eq!(
@@ -360,7 +278,28 @@ mod tests {
             first_a, returned_a,
             "returning to the same agent cannot revive an old focus token"
         );
-        assert!(!scope_matches(&first_a, Some(&returned_a), true));
+        assert!(!may_restore(true, Some(&returned_a), &first_a, true, true));
+    }
+
+    #[test]
+    fn focus_recovers_only_in_the_same_live_scope_after_losing_to_body() {
+        let a = Some("agent-a");
+        let cases = [
+            (true, a, true, true, true),
+            (true, Some("agent-b"), true, true, false),
+            (false, a, true, true, false),
+            (true, None, true, true, false),
+            (true, a, false, true, false),
+            (true, a, true, false, false),
+            (true, a, false, false, false),
+        ];
+        for (connected, current, lost, body, expected) in cases {
+            assert_eq!(
+                may_restore(connected, current, "agent-a", lost, body),
+                expected,
+                "connected={connected} current={current:?} lost={lost} body={body}"
+            );
+        }
     }
 
     #[test]

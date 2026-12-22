@@ -2,6 +2,8 @@ use dioxus::prelude::*;
 
 use super::SettingsSection;
 use crate::helpers::errors::report_api_error;
+use crate::helpers::format::now_secs;
+use crate::helpers::hooks::set_if_mounted;
 use crate::models::{
     clean_rules as clean, save_error_message as parse_api_error, JevCutoffs, ModelsState,
     ProviderKeysState, SecondLayerSettings, TierModelsState, ToastKind, ToastState,
@@ -15,10 +17,6 @@ use saturn_app_client::surfaces::settings::tool_approval::{
     JUDGE_INSTRUCTIONS_UNREADABLE,
 };
 use saturn_app_client::ui::Disclosure;
-
-fn now_secs() -> i64 {
-    (js_sys::Date::now() / 1000.0) as i64
-}
 
 /// The editable form plus the settings it was loaded from.
 #[derive(Clone, Copy)]
@@ -68,15 +66,9 @@ impl Form {
                 l.clone_from(layer);
             }
         }
-        if let Ok(mut c) = self.cutoffs.try_write() {
-            *c = s.cutoffs();
-        }
-        if let Ok(mut draft) = self.judge_instructions.try_write() {
-            *draft = None;
-        }
-        if let Ok(mut stored) = self.stored.try_write() {
-            *stored = Some(s);
-        }
+        set_if_mounted(self.cutoffs, s.cutoffs());
+        set_if_mounted(self.judge_instructions, None);
+        set_if_mounted(self.stored, Some(s));
     }
 
     fn update(&self, loaded: &ToolApprovalSettings) -> Result<ToolApprovalUpdate, String> {
@@ -139,9 +131,7 @@ pub fn ToolApprovalSection() -> Element {
             match api::fetch_tool_approval().await {
                 Ok(s) => form.apply(s),
                 Err(e) => {
-                    if let Ok(mut failed) = load_error.try_write() {
-                        *failed = true;
-                    }
+                    set_if_mounted(load_error, true);
                     report_api_error(&mut toasts, "Fetch tool approval settings", &e);
                 }
             }
@@ -183,14 +173,10 @@ pub fn ToolApprovalSection() -> Element {
                         .push(ToastKind::Success, "Tool approval saved");
                 }
                 Err(e) => {
-                    if let Ok(mut em) = error_msg.try_write() {
-                        *em = Some(parse_api_error(&e));
-                    }
+                    set_if_mounted(error_msg, Some(parse_api_error(&e)));
                 }
             }
-            if let Ok(mut s) = saving.try_write() {
-                *s = false;
-            }
+            set_if_mounted(saving, false);
         });
     };
 
@@ -588,7 +574,7 @@ mod tests {
             );
             rsx! {}
         }
-        VirtualDom::new(fixture).rebuild_in_place();
+        crate::helpers::testing::check_component(fixture);
     }
 
     #[test]

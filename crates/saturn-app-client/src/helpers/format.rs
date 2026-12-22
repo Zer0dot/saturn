@@ -1,3 +1,13 @@
+/// Unix seconds now.
+pub fn now_secs() -> i64 {
+    (crate::models::history_now_ms() / 1000) as i64
+}
+
+/// First 8 chars of an id, enough to tell UUIDs apart.
+pub fn short_id(id: &str) -> &str {
+    id.char_indices().nth(8).map_or(id, |(end, _)| &id[..end])
+}
+
 /// Format a timestamp as relative time ("2s ago", "5m ago", etc.)
 pub fn relative_time(timestamp: f64) -> String {
     let now = js_sys::Date::now() / 1000.0;
@@ -99,7 +109,7 @@ pub fn connection_status_label(connected: bool, reconnecting: bool) -> &'static 
     }
 }
 
-/// Saturn semantic dot color for SSE state: --good/--amber/--hot.
+/// Saturn semantic dot color for SSE state: green/amber/orange.
 pub fn connection_dot_color(connected: bool, reconnecting: bool) -> &'static str {
     if connected {
         "#5ec27a"
@@ -120,15 +130,9 @@ pub fn last_event_label(last_event_at: Option<f64>) -> String {
 
 /// Truncate text to max_len characters, appending "..." if truncated.
 pub fn truncate_text(text: &str, max_len: usize) -> String {
-    if text.chars().count() <= max_len {
-        text.to_string()
-    } else {
-        let end = text
-            .char_indices()
-            .nth(max_len)
-            .map(|(i, _)| i)
-            .unwrap_or(text.len());
-        format!("{}...", &text[..end])
+    match text.char_indices().nth(max_len) {
+        Some((end, _)) => format!("{}...", &text[..end]),
+        None => text.to_string(),
     }
 }
 
@@ -137,26 +141,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn connected_label_and_color() {
-        assert_eq!(connection_status_label(true, false), "SSE OK");
-        assert_eq!(connection_status_label(true, true), "SSE OK");
-        assert_eq!(connection_dot_color(true, false), "#5ec27a");
+    fn short_id_takes_up_to_eight_chars() {
+        assert_eq!(short_id("d1d9ac76-572b-4042-ba8d-234a84c53767"), "d1d9ac76");
+        assert_eq!(short_id("abc"), "abc");
+        assert_eq!(short_id(""), "");
+        assert_eq!(short_id("ééééééééé"), "éééééééé");
     }
 
     #[test]
-    fn reconnecting_label_and_color() {
-        assert_eq!(connection_status_label(false, true), "RECONNECTING");
-        assert_eq!(connection_dot_color(false, true), "#e89a3c");
-    }
-
-    #[test]
-    fn disconnected_label_and_color() {
-        assert_eq!(connection_status_label(false, false), "DISCONNECTED");
-        assert_eq!(connection_dot_color(false, false), "#ff9a3c");
+    fn connection_label_and_color() {
+        for (connected, reconnecting, label, color) in [
+            (true, false, "SSE OK", "#5ec27a"),
+            (true, true, "SSE OK", "#5ec27a"),
+            (false, true, "RECONNECTING", "#e89a3c"),
+            (false, false, "DISCONNECTED", "#ff9a3c"),
+        ] {
+            assert_eq!(connection_status_label(connected, reconnecting), label);
+            assert_eq!(connection_dot_color(connected, reconnecting), color);
+        }
     }
 
     #[test]
     fn last_event_label_never_is_lowercase() {
         assert_eq!(last_event_label(None), "never");
+    }
+
+    #[test]
+    fn truncate_text_cuts_on_char_boundaries() {
+        for (text, max, expected) in [
+            ("abc", 3, "abc"),
+            ("abcd", 3, "abc..."),
+            ("héllo wörld", 7, "héllo w..."),
+            ("日本語テキスト", 2, "日本..."),
+            ("abc", 0, "..."),
+            ("", 0, ""),
+        ] {
+            assert_eq!(truncate_text(text, max), expected, "{text:?} {max}");
+        }
     }
 }

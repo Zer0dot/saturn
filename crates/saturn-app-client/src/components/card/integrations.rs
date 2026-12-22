@@ -14,8 +14,8 @@ use crate::components::integrations::row_menu::RowKebabMenu;
 use crate::components::integrations::schedule_form::ScheduleDetailModal;
 use crate::components::integrations::watcher_form::WatcherDetailModal;
 use crate::helpers::color::user_color;
-use crate::helpers::format::{relative_time, truncate_text};
-use crate::helpers::hooks::{call_if_mounted, use_mounted, use_tick};
+use crate::helpers::format::{relative_time, short_id, truncate_text};
+use crate::helpers::hooks::{call_if_mounted, set_if_mounted, use_mounted, use_tick};
 use crate::helpers::schedule::human_readable_schedule;
 use crate::helpers::watcher::human_readable_watcher;
 use crate::models::{
@@ -23,6 +23,7 @@ use crate::models::{
     IntegrationSummary, IntegrationsState, ToastKind, ToastState, UsersState,
 };
 use crate::net::api;
+use saturn_app_client::dom::confirm;
 
 #[component]
 pub fn IntegrationsView(agent_id: String) -> Element {
@@ -342,7 +343,7 @@ fn IntegrationRow(
         let id = id_edit.clone();
         let mounted = mounted.clone();
         wasm_bindgen_futures::spawn_local(async move {
-            match api::fetch_integration_detail(&aid, &id).await {
+            match api::fetch_integration_detail::<Integration>(&aid, &id).await {
                 Ok(detail) => {
                     integrations.write().put_detail(detail.clone());
                     call_if_mounted(&mounted, on_edit_click, detail);
@@ -360,15 +361,9 @@ fn IntegrationRow(
     let id_remove = summary.id.clone();
     let name_remove = summary.name.clone();
     let on_remove = move |_| {
-        let confirmed = web_sys::window()
-            .and_then(|w| {
-                w.confirm_with_message(&format!(
-                    "Remove integration \u{201C}{name_remove}\u{201D}? This cannot be undone."
-                ))
-                .ok()
-            })
-            .unwrap_or(false);
-        if !confirmed {
+        if !confirm(&format!(
+            "Remove integration \u{201C}{name_remove}\u{201D}? This cannot be undone."
+        )) {
             return;
         }
         let aid = aid_remove.clone();
@@ -400,7 +395,7 @@ fn IntegrationRow(
         let aid = aid_test.clone();
         let id = id_test.clone();
         wasm_bindgen_futures::spawn_local(async move {
-            let pill = match api::test_http_integration(&aid, &id, None).await {
+            let pill = match api::test_http_integration(&aid, &id).await {
                 Ok(resp) if resp.ok => TestPill::Ok(resp.status.unwrap_or(0)),
                 Ok(resp) => TestPill::Err(
                     resp.error
@@ -409,9 +404,7 @@ fn IntegrationRow(
                 ),
                 Err(e) => TestPill::Err(e),
             };
-            if let Ok(mut s) = test_status.try_write() {
-                *s = Some(pill);
-            }
+            set_if_mounted(test_status, Some(pill));
         });
     };
 
@@ -616,22 +609,10 @@ fn provenance(
     (label, None)
 }
 
-/// First 8 chars of an integration UUID, enough to match a runtime log line.
-fn short_id(id: &str) -> String {
-    id.chars().take(8).collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
-
-    #[test]
-    fn short_id_takes_up_to_eight_chars() {
-        assert_eq!(short_id("d1d9ac76-572b-4042-ba8d-234a84c53767"), "d1d9ac76");
-        assert_eq!(short_id("abc"), "abc");
-        assert_eq!(short_id(""), "");
-    }
 
     #[test]
     fn a_remote_server_awaiting_a_grant_shows_an_authorize_badge() {

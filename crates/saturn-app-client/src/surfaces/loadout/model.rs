@@ -22,13 +22,6 @@ pub enum EffortSelection {
     Explicit(String),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum FallbackSelection {
-    CanvasDefault,
-    Tier(String),
-    Disabled,
-}
-
 #[derive(Clone, PartialEq)]
 pub struct ModelControls {
     pub selection: ModelSelection,
@@ -38,7 +31,6 @@ pub struct ModelControls {
     pub effort: EffortSelection,
     pub efforts: Vec<Choice>,
     pub inherited_effort: String,
-    pub fallback: FallbackSelection,
 }
 
 #[derive(Clone, PartialEq)]
@@ -65,15 +57,6 @@ pub struct AttachmentPicker {
     pub available: Vec<AttachedItem>,
     pub loading: bool,
     pub error: Option<String>,
-}
-
-impl AttachmentPicker {
-    pub fn matches(&self, item: &AttachedItem) -> bool {
-        let query = self.query.trim().to_lowercase();
-        format!("{} {}", item.name, item.detail)
-            .to_lowercase()
-            .contains(&query)
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -152,7 +135,6 @@ pub struct LoadoutModel {
     pub instance_id: String,
     pub agent_id: String,
     pub name: String,
-    pub role: String,
     pub model: ModelControls,
     pub scouts: Scouts<ModelControls>,
     pub instructions: String,
@@ -160,8 +142,6 @@ pub struct LoadoutModel {
     pub instruction_state: EditorState,
     pub skills: Vec<AttachedItem>,
     pub integrations: Vec<AttachedItem>,
-    pub keep_workspace: bool,
-    pub workspace_status: String,
     pub readonly: bool,
     pub saving: bool,
     pub loading: bool,
@@ -175,29 +155,19 @@ pub struct LoadoutModel {
 #[derive(Clone, PartialEq)]
 pub enum LoadoutIntent {
     Name(String),
-    Role(String),
     Model(ModelSelection),
     Effort(EffortSelection),
-    Fallback(FallbackSelection),
     ScoutModel(Scout, ModelSelection),
     ScoutEffort(Scout, EffortSelection),
-    ScoutFallback(Scout, FallbackSelection),
     Instructions(String),
     ApplyInstructions,
     ResetInstructions,
-    KeepWorkspace(bool),
     OpenPicker(PickerKind),
     SearchPicker(String),
     ClosePicker,
     Attach(String),
     Remove { kind: EditorKind, item_id: String },
     Edit(EditorRequest),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EditScope {
-    Shared,
-    AgentVariant,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -249,6 +219,23 @@ pub struct HttpDraft {
     pub auth_kind: String,
     pub response_mode: String,
     pub max_response_bytes: String,
+}
+
+impl Default for HttpDraft {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            url: String::new(),
+            method: "GET".into(),
+            headers: "{}".into(),
+            body_schema: "{}".into(),
+            tool_name: String::new(),
+            description: String::new(),
+            auth_kind: "none".into(),
+            response_mode: "inline".into(),
+            max_response_bytes: "2097152".into(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -436,21 +423,17 @@ pub struct SharedEditorModel {
     pub associations: Vec<String>,
     pub baseline: EditorDraft,
     pub draft: EditorDraft,
-    pub scope: EditScope,
-    pub baseline_scope: EditScope,
     pub mode: CommitMode,
     pub state: EditorState,
     pub readonly: bool,
     pub loading: bool,
-    pub confirm_discard: bool,
     pub credentials: CredentialStatus,
     pub connection_status: Option<String>,
-    pub next_fire: Option<String>,
 }
 
 impl SharedEditorModel {
     pub fn dirty(&self) -> bool {
-        self.draft != self.baseline || self.scope != self.baseline_scope
+        self.draft != self.baseline
     }
 
     pub fn can_apply(&self) -> bool {
@@ -458,12 +441,7 @@ impl SharedEditorModel {
         if self.blocked() || self.state == EditorState::Conflict || self.request.kind != kind {
             return false;
         }
-        if kind == EditorKind::Skill
-            && (self.mode == CommitMode::Create || self.scope == EditScope::AgentVariant)
-        {
-            return false;
-        }
-        if self.scope == EditScope::AgentVariant && self.request.agent_id.is_none() {
+        if kind == EditorKind::Skill && self.mode == CommitMode::Create {
             return false;
         }
         if matches!((&self.baseline, &self.draft), (EditorDraft::Http(old), EditorDraft::Http(new))
@@ -482,47 +460,8 @@ impl SharedEditorModel {
 #[derive(Clone, PartialEq)]
 pub enum EditorIntent {
     Field(EditorField, String),
-    Scope(EditScope),
-    FilePath(usize, String),
-    FileContent(usize, String),
-    AddFile,
-    RemoveFile(usize),
     Apply,
     Reset,
     RequestClose,
-    KeepEditing,
-    DiscardAndClose,
-    RequestProtectedCredentials,
     TestHttp,
-}
-
-/// Verified action availability, not a permission claim or mutation policy.
-#[derive(Clone, Debug, PartialEq)]
-pub struct LoadoutCapabilities {
-    pub role: bool,
-    pub fallback: bool,
-    pub keep_workspace: bool,
-    pub skill_attach: bool,
-    pub skill_remove: bool,
-    pub skill_edit: bool,
-    pub integration_attach: bool,
-    pub integration_remove: bool,
-    pub integration_edit: bool,
-    pub edit_kinds: Option<Vec<EditorKind>>,
-}
-impl Default for LoadoutCapabilities {
-    fn default() -> Self {
-        Self {
-            role: true,
-            fallback: true,
-            keep_workspace: true,
-            skill_attach: true,
-            skill_remove: true,
-            skill_edit: true,
-            integration_attach: true,
-            integration_remove: true,
-            integration_edit: true,
-            edit_kinds: None,
-        }
-    }
 }

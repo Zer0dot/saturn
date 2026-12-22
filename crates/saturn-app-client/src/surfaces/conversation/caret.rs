@@ -36,14 +36,11 @@ impl Carets {
     }
 }
 
-#[cfg(target_arch = "wasm32")]
 fn textarea(id: &str, owner: &str) -> Option<web_sys::HtmlTextAreaElement> {
-    use wasm_bindgen::JsCast;
-    let input = super::scroll::element(id)?;
-    (input.get_attribute("data-composer-owner")? == owner).then(|| input.dyn_into().ok())?
+    let input = crate::dom::element::<web_sys::HtmlTextAreaElement>(id)?;
+    (input.get_attribute("data-composer-owner")? == owner).then_some(input)
 }
 
-#[cfg(target_arch = "wasm32")]
 pub(super) fn use_caret(id: String, display: &super::ComposerDisplay) {
     use dioxus::prelude::*;
     // A priority echo temporarily hides the draft until delivery is confirmed.

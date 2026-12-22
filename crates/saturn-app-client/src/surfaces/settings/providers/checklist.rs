@@ -712,8 +712,9 @@ pub fn ModelChecklist(
             div { class: "provider-models-head",
                 h4 { "Models" }
                 if view.can_discover {
-                    DiscoverButton { label: "Rediscover models", busy: view.rediscovering, disabled: pending,
-                        onclick: { let row = row_id.clone(); move |_| on_intent.call(ProviderIntent::Rediscover(row.clone())) } }
+                    button { r#type: "button", class: "ui-button provider-models-discover", disabled: pending || view.rediscovering,
+                        aria_busy: view.rediscovering.to_string(),
+                        onclick: { let row = row_id.clone(); move |_| on_intent.call(ProviderIntent::Rediscover(row.clone())) }, "Rediscover models" }
                 }
             }
             div { class: "provider-models-discovery", role: "status", aria_live: "polite",
@@ -811,19 +812,6 @@ pub fn ModelChecklist(
                     onclick: { let row = row_id.clone(); move |_| on_intent.call(ProviderIntent::SaveModels(row.clone())) }, "Save models" }
             }
         }
-    }
-}
-
-#[component]
-fn DiscoverButton(
-    label: String,
-    #[props(default)] busy: bool,
-    #[props(default)] disabled: bool,
-    onclick: EventHandler<MouseEvent>,
-) -> Element {
-    rsx! {
-        button { r#type: "button", class: "ui-button provider-models-discover", disabled: disabled || busy,
-            aria_busy: busy.to_string(), onclick, "{label}" }
     }
 }
 

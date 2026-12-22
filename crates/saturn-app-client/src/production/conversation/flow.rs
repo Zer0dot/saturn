@@ -1,4 +1,5 @@
 //! Transport-independent admission and identity rules.
+use saturn_app_client::surfaces::shell::StartOperation;
 use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -27,23 +28,13 @@ pub(super) struct Ticket {
     pub serial: u64,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum Operation {
-    #[default]
-    Ready,
-    Creating,
-    CreateFailed,
-    Sending,
-    SendFailed,
-}
-
 #[derive(Default)]
 pub(super) struct Flow {
     pub session: Session,
     pub new_key: String,
     next: u64,
     flights: HashMap<String, u64>,
-    pub operations: HashMap<String, Operation>,
+    pub operations: HashMap<String, StartOperation>,
     pub errors: HashMap<String, String>,
     pub waiting: HashSet<String>,
 }
@@ -83,9 +74,9 @@ impl Flow {
         self.operations.insert(
             key.to_owned(),
             if create {
-                Operation::Creating
+                StartOperation::Creating
             } else {
-                Operation::Sending
+                StartOperation::Sending
             },
         );
         Some(Ticket {
@@ -109,7 +100,7 @@ impl Flow {
         ticket.key = id.to_owned();
         self.flights.insert(ticket.key.clone(), ticket.serial);
         self.operations
-            .insert(ticket.key.clone(), Operation::Sending);
+            .insert(ticket.key.clone(), StartOperation::Sending);
         true
     }
 
@@ -122,12 +113,12 @@ impl Flow {
             Some(error) => {
                 self.errors.insert(ticket.key.clone(), error);
                 if create_failed {
-                    Operation::CreateFailed
+                    StartOperation::CreateFailed
                 } else {
-                    Operation::SendFailed
+                    StartOperation::SendFailed
                 }
             }
-            None => Operation::Ready,
+            None => StartOperation::Ready,
         };
         self.operations.insert(ticket.key.clone(), operation);
         true
@@ -178,7 +169,7 @@ mod tests {
         assert!(flow.finish(&ticket, Some("send failed".into()), false));
         let retry = flow.begin("created", false).unwrap();
         assert_eq!(retry.key, "created");
-        assert_eq!(flow.operations["created"], Operation::Sending);
+        assert_eq!(flow.operations["created"], StartOperation::Sending);
     }
 
     #[test]
@@ -205,8 +196,8 @@ mod tests {
         assert!(flow.finish(&b, None, false));
         assert!(flow.busy("a"));
         assert!(flow.finish(&a, Some("offline".into()), false));
-        assert_eq!(flow.operations["a"], Operation::SendFailed);
-        assert_eq!(flow.operations["b"], Operation::Ready);
+        assert_eq!(flow.operations["a"], StartOperation::SendFailed);
+        assert_eq!(flow.operations["b"], StartOperation::Ready);
     }
     #[test]
     fn stable_start_draft_is_user_scoped_and_survives_new_root() {
@@ -255,7 +246,7 @@ mod tests {
         let mut ticket = flow.begin(&key, true).unwrap();
         flow.finish(&ticket, Some("creation failed".into()), true);
         assert!(!flow.created(&mut ticket, "unexpected"));
-        assert_eq!(flow.operations[&key], Operation::CreateFailed);
+        assert_eq!(flow.operations[&key], StartOperation::CreateFailed);
     }
 
     #[test]

@@ -4,12 +4,13 @@
 pub mod operator;
 
 use dioxus::prelude::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use crate::models::{
-    AgentNode, AgentStatus, Camera, CameraState, Edge, EdgeKey, GraphState, NodePositions,
-    Position, ToastKind,
+    AgentNode, AgentStatus, Camera, CameraState, Edge, GraphState, NodePositions, Position,
+    ToastKind,
 };
+use saturn_app_client::dom::{by_id, window};
 
 /// Map a Saturn GitHub App error code (arriving via `?github_auth=error&code=...`)
 /// to a user-facing toast message. Falls back to showing the raw code.
@@ -60,7 +61,7 @@ pub fn fit_to_viewport(
     let Some((vw, vh)) = canvas_viewport() else {
         return false;
     };
-    let Some(camera) = fit_camera_inset(bounds, vw, vh, right_inset) else {
+    let Some(camera) = fit_camera(bounds, vw, vh, right_inset) else {
         return false;
     };
     cam.write().jump_to(camera);
@@ -68,9 +69,8 @@ pub fn fit_to_viewport(
 }
 
 fn canvas_viewport() -> Option<(f64, f64)> {
-    let window = web_sys::window()?;
-    let el = window.document()?.get_element_by_id("canvas")?;
-    let flex_grow = window
+    let el = by_id("canvas")?;
+    let flex_grow = window()?
         .get_computed_style(&el)
         .ok()??
         .get_property_value("flex-grow")
@@ -82,7 +82,7 @@ fn canvas_viewport() -> Option<(f64, f64)> {
 /// Viewport gated on the canvas svg's `flex-1` having applied: before the
 /// stylesheet parses, the svg sits at the UA-default 300×150 — a nonzero
 /// rect that would fit (and latch) a garbage camera.
-pub fn settled_viewport(flex_grow: &str, w: f64, h: f64) -> Option<(f64, f64)> {
+fn settled_viewport(flex_grow: &str, w: f64, h: f64) -> Option<(f64, f64)> {
     (flex_grow == "1").then_some((w, h))
 }
 
@@ -91,33 +91,17 @@ fn layout_bounds(positions: &HashMap<String, Position>) -> Option<(f64, f64, f64
     if positions.is_empty() {
         return None;
     }
-    let mut min_x = f64::MAX;
-    let mut min_y = f64::MAX;
-    let mut max_x = f64::MIN;
-    let mut max_y = f64::MIN;
-    for pos in positions.values() {
-        min_x = min_x.min(pos.x);
-        min_y = min_y.min(pos.y);
-        max_x = max_x.max(pos.x);
-        max_y = max_y.max(pos.y);
-    }
-    Some((min_x, min_y, max_x, max_y))
+    let init = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+    Some(positions.values().fold(init, |(x0, y0, x1, y1), p| {
+        (x0.min(p.x), y0.min(p.y), x1.max(p.x), y1.max(p.y))
+    }))
 }
 
-/// Fit into the viewport width left of `right_inset` (span the drawer covers).
-pub fn fit_camera_inset(
-    bounds: (f64, f64, f64, f64),
-    vw: f64,
-    vh: f64,
-    right_inset: f64,
-) -> Option<Camera> {
-    fit_camera(bounds, vw - right_inset, vh)
-}
-
-/// Camera centering the padded `bounds` in a `vw`×`vh` viewport, zoom clamped
-/// to 0.5–3×. `None` for a degenerate viewport (0×0 hidden/unmeasured canvas):
-/// fitting against it would produce a garbage camera that must not latch.
-pub fn fit_camera(bounds: (f64, f64, f64, f64), vw: f64, vh: f64) -> Option<Camera> {
+/// Camera centering the padded `bounds` in the `vw`×`vh` viewport left of
+/// `right_inset`, zoom clamped to 0.5–3×. `None` for a degenerate viewport
+/// (0×0 hidden/unmeasured canvas): its garbage camera must not latch.
+fn fit_camera(bounds: (f64, f64, f64, f64), vw: f64, vh: f64, right_inset: f64) -> Option<Camera> {
+    let vw = vw - right_inset;
     if vw <= 0.0 || vh <= 0.0 {
         return None;
     }
@@ -152,133 +136,64 @@ pub fn should_auto_fit(fit: Option<bool>, authoritative: bool, empty: bool, seed
 }
 
 pub fn mock_graph() -> (GraphState, NodePositions) {
+    let agent = |id: &str, title: &str, role: &str, parent: Option<&str>| {
+        AgentNode::new(
+            id.into(),
+            title.into(),
+            Some(role.into()),
+            parent.map(Into::into),
+            None,
+        )
+    };
+    let mut a1 = agent("a1", "orchestrator", "coordinator", None);
+    a1.status = AgentStatus::Executing;
+    a1.inbox_count = 3;
+    let mut a2 = agent("a2", "researcher", "code_review", Some("a1"));
+    a2.workstream = Some("ws-auth".into());
+    let mut a3 = agent("a3", "writer", "documentation", Some("a1"));
+    a3.workstream = Some("ws-auth".into());
+    a3.inbox_count = 1;
+    let mut a4 = agent("a4", "reviewer", "qa", Some("a2"));
+    a4.status = AgentStatus::Terminated;
+    let mut a5 = agent("a5", "deployer", "ops", Some("a1"));
+    a5.status = AgentStatus::Executing;
+    a5.workstream = Some("ws-deploy".into());
     let mut nodes = HashMap::new();
-    let mut pos_map: HashMap<String, Position> = HashMap::new();
+    let mut positions = HashMap::new();
+    for (node, x, y) in [
+        (a1, 0.0, 0.0),
+        (a2, 150.0, -120.0),
+        (a3, 150.0, 120.0),
+        (a4, 300.0, -60.0),
+        (a5, 300.0, 60.0),
+    ] {
+        positions.insert(node.id.clone(), Position::at(x, y));
+        nodes.insert(node.id.clone(), node);
+    }
 
-    let mut orch = AgentNode::new(
-        "a1".into(),
-        "orchestrator".into(),
-        Some("coordinator".into()),
-        None,
-        None,
-    );
-    orch.status = AgentStatus::Executing;
-    orch.inbox_count = 3;
-    nodes.insert("a1".into(), orch);
-    pos_map.insert("a1".into(), Position::at(0.0, 0.0));
-
-    let researcher = AgentNode::new(
-        "a2".into(),
-        "researcher".into(),
-        Some("code_review".into()),
-        Some("a1".into()),
-        None,
-    );
-    nodes.insert(
-        "a2".into(),
-        AgentNode {
-            workstream: Some("ws-auth".into()),
-            ..researcher
-        },
-    );
-    pos_map.insert("a2".into(), Position::at(150.0, -120.0));
-
-    let mut writer = AgentNode::new(
-        "a3".into(),
-        "writer".into(),
-        Some("documentation".into()),
-        Some("a1".into()),
-        None,
-    );
-    writer.workstream = Some("ws-auth".into());
-    writer.inbox_count = 1;
-    nodes.insert("a3".into(), writer);
-    pos_map.insert("a3".into(), Position::at(150.0, 120.0));
-
-    let mut reviewer = AgentNode::new(
-        "a4".into(),
-        "reviewer".into(),
-        Some("qa".into()),
-        Some("a2".into()),
-        None,
-    );
-    reviewer.status = AgentStatus::Terminated;
-    nodes.insert("a4".into(), reviewer);
-    pos_map.insert("a4".into(), Position::at(300.0, -60.0));
-
-    let mut deployer = AgentNode::new(
-        "a5".into(),
-        "deployer".into(),
-        Some("ops".into()),
-        Some("a1".into()),
-        None,
-    );
-    deployer.status = AgentStatus::Executing;
-    deployer.workstream = Some("ws-deploy".into());
-    nodes.insert("a5".into(), deployer);
-    pos_map.insert("a5".into(), Position::at(300.0, 60.0));
-
-    let edge_list = vec![
-        Edge {
-            from: "a1".into(),
-            to: "a2".into(),
-            message_count: 12,
-            last_message_at: None,
-            pending_callbacks: HashSet::new(),
-            is_spawn: true,
-            unprocessed_count: 0,
-            pending_callback_count: 0,
-        },
-        Edge {
-            from: "a1".into(),
-            to: "a3".into(),
-            message_count: 8,
-            last_message_at: None,
-            pending_callbacks: HashSet::new(),
-            is_spawn: true,
-            unprocessed_count: 0,
-            pending_callback_count: 0,
-        },
-        Edge {
-            from: "a2".into(),
-            to: "a4".into(),
-            message_count: 3,
-            last_message_at: None,
-            pending_callbacks: HashSet::from(["mock-cb-1".into()]),
-            is_spawn: false,
-            unprocessed_count: 0,
-            pending_callback_count: 1,
-        },
-        Edge {
-            from: "a1".into(),
-            to: "a5".into(),
-            message_count: 2,
-            last_message_at: None,
-            pending_callbacks: HashSet::new(),
-            is_spawn: true,
-            unprocessed_count: 0,
-            pending_callback_count: 0,
-        },
-        Edge {
-            from: "a2".into(),
-            to: "a3".into(),
-            message_count: 1,
-            last_message_at: None,
-            pending_callbacks: HashSet::new(),
-            is_spawn: false,
-            unprocessed_count: 0,
-            pending_callback_count: 0,
-        },
-    ];
-    let edges: HashMap<EdgeKey, Edge> = edge_list
-        .into_iter()
-        .map(|e| ((e.from.clone(), e.to.clone()), e))
-        .collect();
+    let edge = |from: &str, to: &str, message_count, is_spawn| Edge {
+        message_count,
+        is_spawn,
+        ..Edge::new(from.into(), to.into())
+    };
+    let mut asked = edge("a2", "a4", 3, false);
+    asked.pending_callbacks.insert("mock-cb-1".into());
+    asked.pending_callback_count = 1;
+    let edges = [
+        edge("a1", "a2", 12, true),
+        edge("a1", "a3", 8, true),
+        asked,
+        edge("a1", "a5", 2, true),
+        edge("a2", "a3", 1, false),
+    ]
+    .into_iter()
+    .map(|e| ((e.from.clone(), e.to.clone()), e))
+    .collect();
 
     (
         GraphState { nodes, edges },
         NodePositions {
-            positions: pos_map,
+            positions,
             // Offline-only fallback: these positions are canonical, render immediately.
             authoritative: true,
             seeded: false,
@@ -289,10 +204,52 @@ pub fn mock_graph() -> (GraphState, NodePositions) {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        fit_camera, fit_camera_inset, github_error_toast, settled_viewport, should_auto_fit,
-    };
-    use crate::models::ToastKind;
+    use super::{fit_camera, github_error_toast, mock_graph, settled_viewport, should_auto_fit};
+    use crate::models::{AgentStatus, ToastKind};
+
+    #[test]
+    fn mock_graph_matches_the_offline_fixture() {
+        let (graph, positions) = mock_graph();
+        for (id, status, inbox, workstream, at) in [
+            ("a1", AgentStatus::Executing, 3, None, (0.0, 0.0)),
+            ("a2", AgentStatus::Idle, 0, Some("ws-auth"), (150.0, -120.0)),
+            ("a3", AgentStatus::Idle, 1, Some("ws-auth"), (150.0, 120.0)),
+            ("a4", AgentStatus::Terminated, 0, None, (300.0, -60.0)),
+            (
+                "a5",
+                AgentStatus::Executing,
+                0,
+                Some("ws-deploy"),
+                (300.0, 60.0),
+            ),
+        ] {
+            let node = &graph.nodes[id];
+            assert_eq!(node.status, status, "{id}");
+            assert_eq!(node.inbox_count, inbox, "{id}");
+            assert_eq!(node.workstream.as_deref(), workstream, "{id}");
+            let p = &positions.positions[id];
+            assert_eq!((p.x, p.y), at, "{id}");
+        }
+        assert_eq!(graph.nodes.len(), 5);
+        assert_eq!(graph.edges.len(), 5);
+        for (from, to, count, spawn, callbacks) in [
+            ("a1", "a2", 12, true, 0),
+            ("a1", "a3", 8, true, 0),
+            ("a2", "a4", 3, false, 1),
+            ("a1", "a5", 2, true, 0),
+            ("a2", "a3", 1, false, 0),
+        ] {
+            let edge = &graph.edges[&(from.to_string(), to.to_string())];
+            assert_eq!(edge.message_count, count, "{from}->{to}");
+            assert_eq!(edge.is_spawn, spawn, "{from}->{to}");
+            assert_eq!(edge.pending_callback_count, callbacks, "{from}->{to}");
+            assert_eq!(edge.pending_callbacks.len(), callbacks as usize);
+        }
+        assert!(graph.edges[&("a2".into(), "a4".into())]
+            .pending_callbacks
+            .contains("mock-cb-1"));
+        assert!(positions.authoritative && positions.display_ready && !positions.seeded);
+    }
 
     #[test]
     fn viewport_rejected_until_flex_grow_applies() {
@@ -306,7 +263,7 @@ mod tests {
     #[test]
     fn fit_camera_centers_and_zooms_known_bounds() {
         // Bounds 400×300 pad to 560×460; a 1120×920 viewport zooms exactly 2×.
-        let cam = fit_camera((0.0, 0.0, 400.0, 300.0), 1120.0, 920.0).unwrap();
+        let cam = fit_camera((0.0, 0.0, 400.0, 300.0), 1120.0, 920.0, 0.0).unwrap();
         assert_eq!(cam.zoom, 2.0);
         // Graph center (200,150) lands at viewport center.
         assert_eq!(cam.x, 1120.0 / 2.0 - 200.0 * 2.0);
@@ -317,53 +274,55 @@ mod tests {
     fn drawer_inset_centers_fit_in_uncovered_width() {
         // A 560px chat drawer leaves 560×920: zoom drops to 1× and the graph
         // center lands mid-uncovered-area, not mid-window.
-        let cam = fit_camera_inset((0.0, 0.0, 400.0, 300.0), 1120.0, 920.0, 560.0).unwrap();
+        let cam = fit_camera((0.0, 0.0, 400.0, 300.0), 1120.0, 920.0, 560.0).unwrap();
         assert_eq!(cam.zoom, 1.0);
         assert_eq!(cam.x, (1120.0 - 560.0) / 2.0 - 200.0);
-        // Zero inset must reduce to the plain full-viewport fit.
-        let full = fit_camera_inset((0.0, 0.0, 400.0, 300.0), 1120.0, 920.0, 0.0).unwrap();
-        assert_eq!(full.zoom, 2.0);
-        assert!(cam.x < full.x);
+        // A drawer covering the whole width leaves nothing to fit into.
+        assert_eq!(
+            fit_camera((0.0, 0.0, 400.0, 300.0), 560.0, 920.0, 560.0),
+            None
+        );
     }
 
     #[test]
     fn fit_camera_clamps_zoom_range() {
         // Single point pads to 160×160 → raw zoom 7.5 clamps to the 3× ceiling.
-        let cam = fit_camera((0.0, 0.0, 0.0, 0.0), 1200.0, 1200.0).unwrap();
+        let cam = fit_camera((0.0, 0.0, 0.0, 0.0), 1200.0, 1200.0, 0.0).unwrap();
         assert_eq!(cam.zoom, 3.0);
         // Huge graph clamps to the 0.5× floor instead of vanishing.
-        let cam = fit_camera((0.0, 0.0, 100_000.0, 100_000.0), 1200.0, 700.0).unwrap();
+        let cam = fit_camera((0.0, 0.0, 100_000.0, 100_000.0), 1200.0, 700.0, 0.0).unwrap();
         assert_eq!(cam.zoom, 0.5);
     }
 
     #[test]
     fn fit_camera_rejects_unlaid_out_viewport() {
         // A 0×0 rect (hidden/unstyled canvas) must never produce a fit to latch.
-        assert_eq!(fit_camera((0.0, 0.0, 100.0, 100.0), 0.0, 0.0), None);
-        assert_eq!(fit_camera((0.0, 0.0, 100.0, 100.0), 0.0, 700.0), None);
-        assert_eq!(fit_camera((0.0, 0.0, 100.0, 100.0), 1200.0, 0.0), None);
+        for (vw, vh) in [(0.0, 0.0), (0.0, 700.0), (1200.0, 0.0)] {
+            assert_eq!(fit_camera((0.0, 0.0, 100.0, 100.0), vw, vh, 0.0), None);
+        }
     }
 
     #[test]
-    fn auto_fit_waits_for_authoritative_nonempty_layout() {
-        assert!(!should_auto_fit(None, false, false, false));
-        assert!(!should_auto_fit(None, true, true, false));
-        assert!(should_auto_fit(None, true, false, false));
-        assert!(should_auto_fit(None, true, false, true));
-    }
-
-    #[test]
-    fn fallback_fit_refits_once_on_first_seeded_welcome() {
-        // The latched fit ran on fallback positions; the Welcome restore may
-        // sit outside that viewport, so it earns exactly one refit.
-        assert!(should_auto_fit(Some(false), true, false, true));
-        assert!(!should_auto_fit(Some(false), true, false, false));
-    }
-
-    #[test]
-    fn seeded_fit_is_final() {
-        assert!(!should_auto_fit(Some(true), true, false, true));
-        assert!(!should_auto_fit(Some(true), true, false, false));
+    fn auto_fit_latch_table() {
+        // (latched fit, authoritative, empty, seeded) → refit?
+        for (fit, authoritative, empty, seeded, expected) in [
+            (None, false, false, false, false),
+            (None, true, true, false, false),
+            (None, true, false, false, true),
+            (None, true, false, true, true),
+            // A fallback fit earns exactly one refit on the first seeded Welcome.
+            (Some(false), true, false, true, true),
+            (Some(false), true, false, false, false),
+            // A seeded fit is final.
+            (Some(true), true, false, true, false),
+            (Some(true), true, false, false, false),
+        ] {
+            assert_eq!(
+                should_auto_fit(fit, authoritative, empty, seeded),
+                expected,
+                "{fit:?} {authoritative} {empty} {seeded}"
+            );
+        }
     }
 
     #[test]
@@ -375,7 +334,6 @@ mod tests {
                 "{label} should be Info"
             );
         }
-        // Real failures (both flows) surface as errors.
         for label in [
             "invalid_state",
             "missing_installation",
@@ -387,21 +345,10 @@ mod tests {
             "installation_fetch_failed",
             "db_error",
         ] {
-            assert!(
-                matches!(github_error_toast(label), (ToastKind::Error, _)),
-                "{label} should be Error"
-            );
-            // Check the friendly message, not fallback (same Error kind either way).
-            let (_, msg) = github_error_toast(label);
-            assert!(
-                !msg.contains(label),
-                "{label} fell through to the code-echoing fallback"
-            );
+            let (kind, msg) = github_error_toast(label);
+            assert!(matches!(kind, ToastKind::Error), "{label} should be Error");
+            assert!(!msg.contains(label), "{label} fell through to the fallback");
         }
-    }
-
-    #[test]
-    fn github_error_toast_unknown_code_falls_back_without_panicking() {
         let (kind, msg) = github_error_toast("some_unmapped_code");
         assert!(matches!(kind, ToastKind::Error));
         assert!(

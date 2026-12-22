@@ -5,23 +5,20 @@ use dioxus::prelude::*;
 
 use super::script::GoalChip;
 use crate::components::shell::question_answer::focus_element;
-use crate::helpers::dom::next_frame;
+use crate::helpers::hooks::set_if_mounted;
 use crate::helpers::provider_models::{label_for, PROVIDERS};
 use crate::models::{
     can_spawn_agents, ModelEntry, ModelsState, ProviderKeysState, TierModelsState,
 };
 use crate::net::api;
+use saturn_app_client::dom::{by_id, on_next_frame};
 
 const CUSTOM_GOAL_ID: &str = "tutorial-goal-custom";
 
 /// The box mounts on the Other-select render, so focus waits a frame.
 fn focus_custom_goal() {
-    next_frame(|| {
-        focus_element(
-            web_sys::window()
-                .and_then(|w| w.document())
-                .and_then(|d| d.get_element_by_id(CUSTOM_GOAL_ID)),
-        );
+    on_next_frame(|| {
+        focus_element(by_id(CUSTOM_GOAL_ID));
     });
 }
 
@@ -216,9 +213,7 @@ fn KeyModelGate(
         wasm_bindgen_futures::spawn_local(async move {
             match api::set_provider_key(&prov, &value).await {
                 Ok(()) => {
-                    if let Ok(mut k) = key_input.try_write() {
-                        *k = String::new();
-                    }
+                    set_if_mounted(key_input, String::new());
                     // SSE flips any_set + refetches registry; picker re-renders reactively.
                 }
                 Err(e) => {
@@ -229,9 +224,7 @@ fn KeyModelGate(
                     }
                 }
             }
-            if let Ok(mut s) = saving.try_write() {
-                *s = false;
-            }
+            set_if_mounted(saving, false);
         });
     };
 
@@ -416,18 +409,8 @@ mod tests {
 
     fn entry(id: &str, provider: &str) -> ModelEntry {
         ModelEntry {
-            id: id.into(),
             genai_name: format!("{provider}::{id}"),
-            provider: provider.into(),
-            label: id.into(),
-            group: provider.into(),
-            provider_id: None,
-            dispatchable: true,
-            supports_images: true,
-            max_input_tokens: None,
-            max_output_tokens: None,
-            reasoning_efforts: None,
-            input_modalities: None,
+            ..ModelEntry::test_entry(id, provider)
         }
     }
 

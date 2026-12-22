@@ -1,13 +1,10 @@
-//! Client model of the canvas wait graph served by `GET /api/v1/work`.
-//!
-//! Pure state: no I/O, no signals. The runtime feeds it REST snapshots and
-//! SSE removals. Edges are open async obligations, not blocked turns.
-//!
-//! Live-update contract (see `docs/api/sse.md`): `callback.fulfilled` /
-//! `callback.failed` call [`WorkGraph::remove_callback`]; `callback.created`,
-//! `agent.ask_agent` and terminations trigger a debounced refetch, applied
-//! through [`WorkGraph::begin_fetch`] + [`WorkGraph::apply_snapshot`] so a
-//! response that raced a removal can't resurrect a resolved edge.
+//! Client model of the `GET /api/v1/work` wait graph: pure state fed by REST
+//! snapshots and SSE removals. Edges are open async obligations, not blocked
+//! turns. Refetches go through [`WorkGraph::begin_fetch`] and
+//! [`WorkGraph::apply_snapshot`] so a racing response can't resurrect a
+//! resolved edge.
+//! `callback.fulfilled`/`failed` call [`WorkGraph::remove_callback`];
+//! creations, `agent.ask_agent` and terminations refetch.
 
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -142,17 +139,8 @@ impl WorkGraph {
         self.agents.retain(|id, _| live.contains(id.as_str()));
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.edges.is_empty()
-    }
-
     pub fn agent(&self, id: &str) -> Option<&WorkAgent> {
         self.agents.get(id)
-    }
-
-    /// Every endpoint of an open wait, by id.
-    pub fn agents(&self) -> impl Iterator<Item = &WorkAgent> {
-        self.agents.values()
     }
 
     /// Raw edges, one per callback, oldest first (ties by callback id).
@@ -170,51 +158,6 @@ impl WorkGraph {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect()
-    }
-
-    /// Agents `id` is waiting on, sorted and deduplicated.
-    pub fn waits_on(&self, id: &str) -> Vec<&str> {
-        self.neighbours(id, true)
-    }
-
-    /// Agents waiting on `id`, sorted and deduplicated.
-    pub fn waited_on_by(&self, id: &str) -> Vec<&str> {
-        self.neighbours(id, false)
-    }
-
-    fn neighbours(&self, id: &str, outgoing: bool) -> Vec<&str> {
-        self.edges
-            .values()
-            .filter_map(|edge| match outgoing {
-                true if edge.from == id => Some(edge.to.as_str()),
-                false if edge.to == id => Some(edge.from.as_str()),
-                _ => None,
-            })
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect()
-    }
-
-    /// Topological cycles, not evidence of a deadlock: strongly connected
-    /// components with ≥ 2 agents, sorted by member and first member.
-    pub fn cycles(&self) -> Vec<Vec<String>> {
-        let mut cycles: Vec<Vec<String>> = strongly_connected(&self.adjacency())
-            .into_iter()
-            .filter(|component| component.len() >= 2)
-            .map(|component| component.into_iter().map(str::to_owned).collect())
-            .collect();
-        for cycle in &mut cycles {
-            cycle.sort();
-        }
-        cycles.sort();
-        cycles
-    }
-
-    /// Both endpoints belong to the same topological cycle.
-    pub fn is_cycle_edge(&self, edge: &WorkEdge) -> bool {
-        self.cycles()
-            .iter()
-            .any(|cycle| cycle.contains(&edge.from) && cycle.contains(&edge.to))
     }
 
     /// The wait group containing `id`: agents connected to it through waits in
@@ -239,33 +182,6 @@ impl WorkGraph {
             }
         }
         group
-    }
-
-    /// All wait groups (weak components), each sorted, ordered by first member.
-    pub fn wait_groups(&self) -> Vec<BTreeSet<String>> {
-        let mut seen = HashSet::new();
-        let mut groups = Vec::new();
-        for id in self.agents.keys() {
-            if seen.contains(id) {
-                continue;
-            }
-            let group = self.wait_group(id);
-            seen.extend(group.iter().cloned());
-            groups.push(group);
-        }
-        groups
-    }
-
-    fn adjacency(&self) -> BTreeMap<&str, BTreeSet<&str>> {
-        let mut adjacency: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-        for edge in self.edges.values() {
-            adjacency
-                .entry(edge.from.as_str())
-                .or_default()
-                .insert(edge.to.as_str());
-            adjacency.entry(edge.to.as_str()).or_default();
-        }
-        adjacency
     }
 }
 
@@ -382,40 +298,48 @@ mod tests {
     }
 
     #[test]
-    fn chains_have_no_cycles_and_tails_are_not_cycle_members() {
-        let graph = WorkGraph::from_snapshot(snapshot(&[("c1", "a", "b"), ("c2", "b", "c")]));
-        assert!(graph.cycles().is_empty());
-
-        // a→b→c→a plus a tail d→a: only the ring forms a cycle.
-        let graph = WorkGraph::from_snapshot(snapshot(&[
-            ("c1", "a", "b"),
-            ("c2", "b", "c"),
-            ("c3", "c", "a"),
-            ("c4", "d", "a"),
-        ]));
-        assert_eq!(graph.cycles(), [vec!["a", "b", "c"]]);
-        assert!(graph.is_cycle_edge(&edge("c3", "c", "a")));
-        assert!(!graph.is_cycle_edge(&edge("c4", "d", "a")));
-    }
-
-    #[test]
-    fn mutual_wait_and_separate_cycles() {
-        let graph = WorkGraph::from_snapshot(snapshot(&[
-            ("c1", "a", "b"),
-            ("c2", "b", "a"),
-            ("c3", "x", "y"),
-            ("c4", "y", "x"),
-            ("c5", "b", "x"),
-        ]));
-        assert_eq!(graph.cycles(), [vec!["a", "b"], vec!["x", "y"]]);
-        assert!(!graph.is_cycle_edge(&edge("c5", "b", "x")));
-        assert_eq!(graph.wait_groups(), [set(&["a", "b", "x", "y"])]);
+    fn strongly_connected_groups_only_rings() {
+        type Adjacency<'a> = &'a [(&'a str, &'a [&'a str])];
+        let cases: [(Adjacency, &[&[&str]]); 3] = [
+            (
+                &[("a", &["b"]), ("b", &["c"]), ("c", &[])],
+                &[&["a"], &["b"], &["c"]],
+            ),
+            (
+                &[("a", &["b"]), ("b", &["c"]), ("c", &["a"]), ("d", &["a"])],
+                &[&["a", "b", "c"], &["d"]],
+            ),
+            (
+                &[
+                    ("a", &["b"]),
+                    ("b", &["a", "x"]),
+                    ("x", &["y"]),
+                    ("y", &["x"]),
+                ],
+                &[&["a", "b"], &["x", "y"]],
+            ),
+        ];
+        for (adjacency, expected) in cases {
+            let adjacency: BTreeMap<&str, BTreeSet<&str>> = adjacency
+                .iter()
+                .map(|(node, succ)| (*node, succ.iter().copied().collect()))
+                .collect();
+            let got: BTreeSet<BTreeSet<&str>> = strongly_connected(&adjacency)
+                .into_iter()
+                .map(|component| component.into_iter().collect())
+                .collect();
+            let want: BTreeSet<BTreeSet<&str>> = expected
+                .iter()
+                .map(|component| component.iter().copied().collect())
+                .collect();
+            assert_eq!(got, want, "{adjacency:?}");
+        }
     }
 
     #[test]
     fn self_edges_are_ignored() {
         let graph = WorkGraph::from_snapshot(snapshot(&[("c1", "a", "a")]));
-        assert!(graph.is_empty());
+        assert!(graph.pairs().is_empty());
         assert!(graph.agent("a").is_none());
     }
 
@@ -427,19 +351,9 @@ mod tests {
         assert!(graph.remove_callback("c1"));
         assert_eq!(graph.pairs(), [("a", "b")], "pair survives while c2 open");
         assert!(graph.remove_callback("c2"));
-        assert!(graph.is_empty());
+        assert!(graph.pairs().is_empty());
         assert!(graph.agent("a").is_none(), "orphaned endpoints pruned");
         assert!(!graph.remove_callback("c2"));
-    }
-
-    #[test]
-    fn resolving_a_callback_breaks_the_cycle() {
-        let mut graph = WorkGraph::from_snapshot(snapshot(&[("c1", "a", "b"), ("c2", "b", "a")]));
-        assert_eq!(graph.cycles(), [vec!["a", "b"]]);
-        graph.remove_callback("c2");
-        assert!(graph.cycles().is_empty());
-        assert_eq!(graph.waits_on("a"), ["b"]);
-        assert_eq!(graph.waited_on_by("b"), ["a"]);
     }
 
     #[test]
@@ -450,7 +364,7 @@ mod tests {
             ("c3", "c", "a"),
         ]));
         assert!(graph.remove_agent("a"));
-        assert!(graph.is_empty());
+        assert!(graph.pairs().is_empty());
         assert!(!graph.remove_agent("a"));
     }
 
@@ -464,10 +378,14 @@ mod tests {
         assert_eq!(graph.wait_group("c"), set(&["a", "b", "c"]));
         assert_eq!(graph.wait_group("y"), set(&["x", "y"]));
         assert!(graph.wait_group("nobody").is_empty());
-        assert_eq!(
-            graph.wait_groups(),
-            [set(&["a", "b", "c"]), set(&["x", "y"])]
-        );
+        let mutual = WorkGraph::from_snapshot(snapshot(&[
+            ("c1", "a", "b"),
+            ("c2", "b", "a"),
+            ("c3", "x", "y"),
+            ("c4", "y", "x"),
+            ("c5", "b", "x"),
+        ]));
+        assert_eq!(mutual.wait_group("a"), set(&["a", "b", "x", "y"]));
     }
 
     #[test]
@@ -549,20 +467,12 @@ mod tests {
 
     #[test]
     fn long_chains_do_not_overflow() {
-        let edges: Vec<(String, String, String)> = (0..5000)
-            .map(|i| {
-                (
-                    format!("c{i}"),
-                    format!("n{i}"),
-                    format!("n{}", (i + 1) % 5000),
-                )
-            })
-            .collect();
-        let refs: Vec<(&str, &str, &str)> = edges
-            .iter()
-            .map(|(a, b, c)| (a.as_str(), b.as_str(), c.as_str()))
-            .collect();
-        let graph = WorkGraph::from_snapshot(snapshot(&refs));
-        assert_eq!(graph.cycles()[0].len(), 5000);
+        let ids: Vec<String> = (0..5000).map(|i| format!("n{i}")).collect();
+        let mut adjacency: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        for (i, id) in ids.iter().enumerate() {
+            let next = ids[(i + 1) % ids.len()].as_str();
+            adjacency.entry(id).or_default().insert(next);
+        }
+        assert_eq!(strongly_connected(&adjacency)[0].len(), 5000);
     }
 }

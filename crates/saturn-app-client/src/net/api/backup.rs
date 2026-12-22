@@ -1,5 +1,7 @@
 //! Import a canvas export archive as a new canvas.
 
+use saturn_app_client::scenes::{is_uuid, uuid_v4};
+
 use super::{post, wire_code};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,37 +60,9 @@ pub fn new_canvas_import_key() -> Result<String, ImportNewCanvasError> {
         .map_err(|_| ImportNewCanvasError::Unconfirmed)?;
     let mut bytes = [0; 16];
     values.copy_to(&mut bytes);
-    Ok(import_key_from_entropy(bytes))
-}
-
-fn import_key_from_entropy(mut bytes: [u8; 16]) -> String {
     // UUIDv4 from cryptographic bytes, including on HTTP selfhost where
     // randomUUID is unavailable. Never fall back to Math.random.
-    bytes[6] = (bytes[6] & 0x0f) | 0x40;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    let hex = bytes
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
-    format!(
-        "{}-{}-{}-{}-{}",
-        &hex[..8],
-        &hex[8..12],
-        &hex[12..16],
-        &hex[16..20],
-        &hex[20..]
-    )
-}
-
-fn valid_import_key(key: &str) -> bool {
-    key.len() == 36
-        && key.bytes().enumerate().all(|(i, byte)| {
-            if [8, 13, 18, 23].contains(&i) {
-                byte == b'-'
-            } else {
-                byte.is_ascii_hexdigit()
-            }
-        })
+    Ok(uuid_v4(bytes))
 }
 
 fn validated_import_canvas(row: super::Canvas) -> Result<super::Canvas, ImportNewCanvasError> {
@@ -136,7 +110,7 @@ pub async fn import_as_new_canvas(
     idempotency_key: &str,
 ) -> Result<super::Canvas, ImportNewCanvasError> {
     use ImportNewCanvasError::Unconfirmed;
-    if !valid_import_key(idempotency_key) {
+    if !is_uuid(idempotency_key) {
         return Err(Unconfirmed);
     }
     let form = web_sys::FormData::new().map_err(|_| Unconfirmed)?;
@@ -167,8 +141,8 @@ mod new_canvas_tests {
     proptest::proptest! {
         #[test]
         fn import_entropy_is_formatted_as_uuid_v4(bytes in proptest::prelude::any::<[u8; 16]>()) {
-            let key = import_key_from_entropy(bytes);
-            proptest::prop_assert!(valid_import_key(&key));
+            let key = uuid_v4(bytes);
+            proptest::prop_assert!(is_uuid(&key));
             proptest::prop_assert_eq!(key.as_bytes()[14], b'4');
             proptest::prop_assert!(matches!(key.as_bytes()[19], b'8' | b'9' | b'a' | b'b'));
         }
@@ -274,17 +248,11 @@ mod new_canvas_tests {
 
     #[test]
     fn import_keys_are_uuid_v4_shaped() {
-        assert!(valid_import_key("19e6c219-80cd-4810-b1c0-87f87d78df08"));
-        assert_eq!(
-            import_key_from_entropy([0; 16]),
-            "00000000-0000-4000-8000-000000000000"
-        );
-        assert_eq!(
-            import_key_from_entropy([255; 16]),
-            "ffffffff-ffff-4fff-bfff-ffffffffffff"
-        );
+        assert!(is_uuid("19e6c219-80cd-4810-b1c0-87f87d78df08"));
+        assert_eq!(uuid_v4([0; 16]), "00000000-0000-4000-8000-000000000000");
+        assert_eq!(uuid_v4([255; 16]), "ffffffff-ffff-4fff-bfff-ffffffffffff");
         for key in ["", "../../../", "19e6c219-80cd-4810-b1c0-87f87d78df0g"] {
-            assert!(!valid_import_key(key));
+            assert!(!is_uuid(key));
         }
     }
 }

@@ -1,5 +1,3 @@
-use std::collections::HashSet;
-
 use crate::models::{
     HistoryCheckpoint, HistoryEntry, HistoryMode, HistorySyncResponse, HISTORY_BUFFER_HIGH,
 };
@@ -7,9 +5,7 @@ use crate::models::{
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct HistorySnapshot {
     pub entries: Vec<HistoryEntry>,
-    pub all_loaded: bool,
-    pub offset: u32,
-    pub sync: Option<HistoryWindow>,
+    pub sync: HistoryWindow,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -25,56 +21,51 @@ pub struct HistoryWindow {
 
 impl HistorySnapshot {
     pub fn checkpoint(&self) -> Option<HistoryCheckpoint> {
-        let sync = self.sync.as_ref()?;
-        if sync.overflow.is_some() {
+        if self.sync.overflow.is_some() {
             return None;
         }
-        sync.checkpoint.clone()
+        self.sync.checkpoint.clone()
     }
 
     pub fn older_cursor(&self) -> Option<i64> {
-        let sync = self.sync.as_ref()?;
-        sync.cursor.filter(|_| sync.overflow.is_none())
+        self.sync.cursor.filter(|_| self.sync.overflow.is_none())
+    }
+
+    /// A verified window that reaches the first row.
+    pub fn all_loaded(&self) -> bool {
+        self.sync.checkpoint.is_some() && self.sync.cursor.is_none()
     }
 
     pub fn needs_check(&self) -> bool {
-        self.conflict() || self.sync.as_ref().is_some_and(|sync| sync.leftover)
+        self.conflict() || self.sync.leftover
     }
 
     pub fn has_overlay(&self) -> bool {
-        self.conflict()
-            || self
-                .sync
-                .as_ref()
-                .is_some_and(|sync| !sync.arrivals.is_empty())
+        self.conflict() || !self.sync.arrivals.is_empty()
     }
 
     pub fn conflict(&self) -> bool {
-        self.sync
-            .as_ref()
-            .is_some_and(|sync| sync.conflict.is_some() || sync.overflow.is_some())
+        self.sync.conflict.is_some() || self.sync.overflow.is_some()
     }
 
     pub fn retire(&mut self) {
-        if let Some(sync) = &mut self.sync {
-            self.entries
-                .truncate(self.entries.len() - sync.arrivals.len());
-            sync.arrivals.clear();
-            sync.conflict = None;
-            sync.leftover = false;
-            // Preserve verified paging and any actual overflow across reconnects.
-        }
+        // Preserve verified paging and any actual overflow across reconnects.
+        let sync = &mut self.sync;
+        self.entries
+            .truncate(self.entries.len() - sync.arrivals.len());
+        sync.arrivals.clear();
+        sync.conflict = None;
+        sync.leftover = false;
     }
 
     pub(super) fn sync_weight(&self) -> usize {
-        self.sync.as_ref().map_or(0, |sync| {
-            (sync.arrivals.capacity() * size_of::<u64>())
-                .saturating_add(sync.checkpoint.as_ref().map_or(0, |c| c.boot.capacity()))
-        })
+        let boot = self.sync.checkpoint.as_ref();
+        (self.sync.arrivals.capacity() * size_of::<u64>())
+            .saturating_add(boot.map_or(0, |c| c.boot.capacity()))
     }
 
     pub(super) fn provisional(&mut self, row: &HistoryEntry, serial: u64) -> bool {
-        let sync = self.sync.get_or_insert_default();
+        let sync = &mut self.sync;
         let Some(seq) = row.seq.filter(|s| *s > 0) else {
             sync.conflict = Some(serial);
             return false;
@@ -112,12 +103,11 @@ impl HistorySnapshot {
 
     /// Commit a validated response; return whether displayed rows or paging changed.
     pub fn commit(&mut self, response: &HistorySyncResponse, mark: u64) -> bool {
-        let sync = self.sync.get_or_insert_default();
+        let all_loaded = self.all_loaded();
+        let sync = &mut self.sync;
         let old_cursor = sync.cursor;
-        let all_loaded = self.all_loaded;
         if response.mode == HistoryMode::Older {
             sync.cursor = response.older_cursor;
-            self.all_loaded = sync.cursor.is_none();
             self.entries.splice(..0, response.rows.iter().cloned());
             return old_cursor != sync.cursor || !response.rows.is_empty();
         }
@@ -134,7 +124,6 @@ impl HistorySnapshot {
                 sync.overflow = None;
             }
         }
-        self.all_loaded = sync.cursor.is_none();
         sync.conflict = sync.conflict.filter(|&s| !boot_changed && s > mark);
         sync.checkpoint = Some(response.checkpoint.clone());
         let old = if response.mode == HistoryMode::Replace {
@@ -152,284 +141,12 @@ impl HistorySnapshot {
             }
         }
         sync.leftover = !sync.arrivals.is_empty();
-        all_loaded != self.all_loaded
-            || old_cursor != sync.cursor
+        old_cursor != sync.cursor
+            || all_loaded != self.all_loaded()
             || match old {
                 Some(verified) => verified.iter().chain(&overlay).ne(&self.entries),
                 None => overlay != self.entries[base..],
             }
-    }
-}
-
-impl HistorySnapshot {
-    pub fn from_page(entries: Vec<HistoryEntry>, limit: u32) -> Self {
-        Self {
-            all_loaded: entries.len() < limit as usize,
-            offset: entries.len() as u32,
-            entries,
-            sync: None,
-        }
-    }
-
-    pub fn prepend_older(
-        &mut self,
-        mut page: Vec<HistoryEntry>,
-        limit: u32,
-        requested_offset: u32,
-    ) {
-        self.all_loaded = page.len() < limit as usize;
-        if page.is_empty() {
-            return;
-        }
-        // Offset pages can overlap when SSE rows arrive during the request.
-        let page_end = requested_offset.saturating_add(page.len() as u32);
-        retain_new(&self.entries, &mut page);
-        self.offset = self.offset.saturating_add(page.len() as u32);
-        // Legacy offset paging must advance even for a full page of repeats.
-        if self.before_seq().is_none() {
-            self.offset = self.offset.max(page_end);
-        }
-        page.append(&mut self.entries);
-        self.entries = page;
-    }
-
-    pub fn before_seq(&self) -> Option<i64> {
-        if self.sync.is_some() {
-            return self.older_cursor();
-        }
-        self.entries.first().and_then(|entry| entry.seq)
-    }
-
-    pub fn merge_live(&mut self, mut incoming: Vec<HistoryEntry>) -> Vec<HistoryEntry> {
-        if !self.all_loaded {
-            if let Some(first) = self.before_seq() {
-                incoming.retain(|entry| entry.seq.is_none_or(|seq| seq >= first));
-            }
-        }
-        let fresh = merge_history_entries(&mut self.entries, incoming);
-        self.offset = self.offset.saturating_add(fresh.len() as u32);
-        fresh
-    }
-}
-
-fn retain_new(current: &[HistoryEntry], incoming: &mut Vec<HistoryEntry>) {
-    let mut known: HashSet<i64> = current.iter().filter_map(|e| e.seq).collect();
-    incoming.retain(|entry| match entry.seq {
-        Some(seq) => known.insert(seq),
-        // Compare only to pre-merge rows: identical legacy siblings both survive.
-        None => !current.contains(entry),
-    });
-}
-
-pub(super) fn merge_history_entries(
-    current: &mut Vec<HistoryEntry>,
-    mut incoming: Vec<HistoryEntry>,
-) -> Vec<HistoryEntry> {
-    if incoming.is_empty() {
-        return incoming;
-    }
-    retain_new(current, &mut incoming);
-    for entry in &incoming {
-        let mut pos = current.len();
-        if let Some(seq) = entry.seq {
-            // Never move across a legacy row whose order is unknown.
-            while pos > 0 && current[pos - 1].seq.is_some_and(|held| held > seq) {
-                pos -= 1;
-            }
-        }
-        current.insert(pos, entry.clone());
-    }
-    incoming
-}
-
-/// Buffered rows followed by cached rows the view doesn't already hold.
-/// `None`-seq cached rows pass through for the merge's struct-equality dedup.
-pub(super) fn drain_candidates(
-    mut pending: Vec<HistoryEntry>,
-    cached: &[HistoryEntry],
-    current: &[HistoryEntry],
-) -> Vec<HistoryEntry> {
-    let mut known: HashSet<i64> = current
-        .iter()
-        .chain(pending.iter())
-        .filter_map(|e| e.seq)
-        .collect();
-    for entry in cached {
-        if entry.seq.is_none_or(|seq| known.insert(seq)) {
-            pending.push(entry.clone());
-        }
-    }
-    pending
-}
-
-#[cfg(test)]
-mod merge_history_tests {
-    use super::{merge_history_entries, HistorySnapshot};
-    use crate::models::HistoryEntry;
-
-    fn entry(seq: Option<i64>, content: &str, ts: f64) -> HistoryEntry {
-        HistoryEntry {
-            content: content.into(),
-            created_at: ts,
-            seq,
-            ..HistoryEntry::test_row(0, "user", "user:u1:User")
-        }
-    }
-
-    fn contents(v: &[HistoryEntry]) -> Vec<&str> {
-        v.iter().map(|e| e.content.as_str().unwrap()).collect()
-    }
-
-    fn rows(spec: &[(Option<i64>, &str)]) -> Vec<HistoryEntry> {
-        spec.iter()
-            .map(|&(seq, content)| entry(seq, content, 100.0))
-            .collect()
-    }
-
-    #[test]
-    fn merge_dedups_by_seq_and_orders_without_crossing_legacy_rows() {
-        type Rows<'a> = &'a [(Option<i64>, &'a str)];
-        // (case, current, incoming, inserted, merged)
-        let cases: &[(&str, Rows, Rows, Rows, Rows)] = &[
-            (
-                "a re-delivered seq is a duplicate",
-                &[(Some(5), "hello")],
-                &[(Some(5), "hello")],
-                &[],
-                &[(Some(5), "hello")],
-            ),
-            (
-                "identical same-second rows with distinct seqs both stay",
-                &[(Some(5), "same")],
-                &[(Some(6), "same")],
-                &[(Some(6), "same")],
-                &[(Some(5), "same"), (Some(6), "same")],
-            ),
-            (
-                "out-of-order arrivals end sorted",
-                &[(Some(5), "a")],
-                &[(Some(7), "c"), (Some(6), "b")],
-                &[(Some(7), "c"), (Some(6), "b")],
-                &[(Some(5), "a"), (Some(6), "b"), (Some(7), "c")],
-            ),
-            (
-                "the earlier duplicate in one batch wins",
-                &[],
-                &[(Some(3), "x"), (Some(3), "x")],
-                &[(Some(3), "x")],
-                &[(Some(3), "x")],
-            ),
-            (
-                "seq-less rows dedup by equality and append",
-                &[(None, "legacy"), (Some(9), "new")],
-                &[(None, "legacy"), (None, "fresh")],
-                &[(None, "fresh")],
-                &[(None, "legacy"), (Some(9), "new"), (None, "fresh")],
-            ),
-            (
-                "existing legacy rows never reorder",
-                &[(Some(1), "a"), (None, "b"), (Some(4), "c")],
-                &[(Some(8), "d"), (Some(1), "a")],
-                &[(Some(8), "d")],
-                &[(Some(1), "a"), (None, "b"), (Some(4), "c"), (Some(8), "d")],
-            ),
-            (
-                "a low straggler lands after a trailing legacy row",
-                &[(Some(1), "a"), (None, "legacy")],
-                &[(Some(0), "straggler")],
-                &[(Some(0), "straggler")],
-                &[(Some(1), "a"), (None, "legacy"), (Some(0), "straggler")],
-            ),
-        ];
-        for &(case, current, incoming, inserted, merged) in cases {
-            let mut cur = rows(current);
-            assert_eq!(
-                merge_history_entries(&mut cur, rows(incoming)),
-                rows(inserted),
-                "{case}"
-            );
-            assert_eq!(cur, rows(merged), "{case}");
-        }
-    }
-
-    #[test]
-    fn drain_candidates_skips_cached_rows_already_held_or_buffered() {
-        let current = vec![entry(Some(1), "a", 100.0), entry(Some(2), "b", 100.0)];
-        let pending = vec![entry(Some(4), "d", 100.0)];
-        let cached = vec![
-            entry(Some(1), "a", 100.0),
-            entry(Some(3), "c", 100.0),
-            entry(Some(4), "d", 100.0),
-            entry(None, "legacy", 100.0),
-        ];
-        let out = super::drain_candidates(pending, &cached, &current);
-        assert_eq!(contents(&out), vec!["d", "c", "legacy"]);
-    }
-
-    #[test]
-    fn low_straggler_lands_after_trailing_none_not_ahead_of_it() {
-        // A trailing `None`-seq row is a barrier: a straggler whose seq is below
-        // the seq-bearing rows must NOT jump ahead of a legacy row whose true
-        // order is unknown. It appends after it, deterministically.
-        let mut cur = vec![entry(Some(1), "a", 100.0), entry(None, "legacy", 100.0)];
-        let inserted = merge_history_entries(&mut cur, vec![entry(Some(0), "straggler", 100.0)]);
-        assert_eq!(inserted.len(), 1);
-        assert_eq!(
-            cur.iter().map(|e| e.seq).collect::<Vec<_>>(),
-            vec![Some(1), None, Some(0)],
-            "straggler lands after the trailing None; the None keeps its position"
-        );
-    }
-
-    #[test]
-    fn prepend_older_page_dedups_offset_shift_overlap() {
-        let older_page = vec![
-            entry(Some(5), "e5", 100.0),
-            entry(Some(6), "e6", 100.0),
-            entry(Some(7), "e7", 100.0),
-        ];
-        let existing = vec![entry(Some(7), "e7", 100.0), entry(Some(8), "e8", 100.0)];
-        let mut snapshot = HistorySnapshot::from_page(existing, 2);
-        snapshot.prepend_older(older_page, 3, 2);
-        assert_eq!(snapshot.offset, 4);
-        assert!(!snapshot.all_loaded);
-        assert_eq!(
-            snapshot.entries.iter().map(|e| e.seq).collect::<Vec<_>>(),
-            vec![Some(5), Some(6), Some(7), Some(8)],
-            "overlapping seq appears once, order preserved older→newer"
-        );
-    }
-
-    #[test]
-    fn older_legacy_page_precedes_current_rows_and_preserves_live_offset() {
-        let overlap = entry(None, "held", 100.0);
-        let mut snapshot = HistorySnapshot::from_page(vec![overlap.clone()], 1);
-        snapshot.merge_live(vec![entry(None, "live", 101.0)]);
-        let old = entry(None, "old", 99.0);
-        snapshot.prepend_older(vec![old.clone(), old, overlap], 4, 1);
-        assert_eq!(contents(&snapshot.entries), ["old", "old", "held", "live"]);
-        assert_eq!(snapshot.offset, 4);
-        assert!(snapshot.all_loaded);
-        assert_eq!(snapshot.before_seq(), None);
-    }
-
-    #[test]
-    fn live_rows_arriving_after_page_fetch_still_count_towards_next_offset() {
-        let mut snapshot = HistorySnapshot::from_page(vec![entry(None, "held", 100.0)], 1);
-        snapshot.merge_live(vec![entry(None, "live", 101.0)]);
-        snapshot.prepend_older(vec![entry(None, "old", 99.0)], 1, 1);
-        assert_eq!(snapshot.offset, 3);
-        assert_eq!(contents(&snapshot.entries), ["old", "held", "live"]);
-    }
-
-    #[test]
-    fn repeated_legacy_page_advances_offset() {
-        let row = entry(None, "same", 100.0);
-        let mut snapshot = HistorySnapshot::from_page(vec![row.clone()], 1);
-        snapshot.prepend_older(vec![row], 1, 1);
-        assert_eq!(snapshot.offset, 2);
-        assert!(!snapshot.all_loaded);
-        assert_eq!(contents(&snapshot.entries), ["same"]);
     }
 }
 
@@ -452,16 +169,8 @@ mod sync_tests {
         rows: &[i64],
         older_cursor: Option<i64>,
     ) -> HistorySyncResponse {
-        HistorySyncResponse {
-            mode,
-            checkpoint: HistoryCheckpoint {
-                boot: "first".into(),
-                seq: head,
-            },
-            rows: rows.iter().copied().map(row).collect(),
-            older_cursor,
-            receipts: Default::default(),
-        }
+        let rows = rows.iter().copied().map(row).collect();
+        HistorySyncResponse::test_page(mode, head, rows, older_cursor)
     }
 
     fn seqs(view: &HistorySnapshot) -> Vec<i64> {
@@ -472,7 +181,7 @@ mod sync_tests {
     fn ordinary_events_do_not_trigger_checks_until_they_outlive_a_validation() {
         let mut view = HistorySnapshot::default();
         view.provisional(&row(7), 1);
-        assert!(!view.all_loaded);
+        assert!(!view.all_loaded());
         assert!(!view.needs_check());
         view.commit(&page(Replace, 2, &[2], None), 0);
         assert!(!view.conflict());
@@ -486,14 +195,16 @@ mod sync_tests {
     #[test]
     fn corrupt_pages_advance_raw_cursor_without_consuming_live_rows() {
         let mut view = HistorySnapshot::default();
+        assert_eq!(view.older_cursor(), None);
         view.commit(&page(Replace, 91, &[], Some(52)), 0);
         view.provisional(&row(100), 1);
         assert!(view.commit(&page(Older, 91, &[], Some(27)), 1));
-        assert_eq!(view.before_seq(), Some(27));
+        assert_eq!(view.older_cursor(), Some(27));
         view.commit(&page(Older, 91, &[1, 12], None), 1);
         assert_eq!(seqs(&view), [1, 12, 100]);
         assert_eq!(view.checkpoint().unwrap().seq, 91);
-        assert!(view.all_loaded);
+        assert!(view.all_loaded());
+        assert_eq!(view.older_cursor(), None);
         assert!(!view.commit(&page(Append, 100, &[100], None), 1));
         assert!(!view.needs_check());
         assert!(!view.commit(&page(Same, 100, &[], None), 1));

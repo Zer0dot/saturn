@@ -9,7 +9,7 @@ pub fn ease_out_quad(p: f64) -> f64 {
     1. - (1. - p).powi(2)
 }
 
-/// The production branch easing, `cubic-bezier(.2,.75,.2,1)`.
+/// Reveal easing, `cubic-bezier(.2,.75,.2,1)`.
 pub fn branch_ease(p: f64) -> f64 {
     cubic_bezier(0.2, 0.75, 0.2, 1., p)
 }
@@ -139,7 +139,7 @@ mod tests {
     }
 
     #[test]
-    fn glass_plays_in_210ms_twice_as_fast_as_before() {
+    fn glass_plays_cover_and_reveal_in_210ms() {
         assert_eq!((COVER_MS, REVEAL_MS), (70., 140.));
     }
 

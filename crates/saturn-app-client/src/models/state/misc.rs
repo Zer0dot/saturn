@@ -1,55 +1,5 @@
 use std::collections::{HashMap, HashSet};
 
-use crate::models::WorkstreamInfo;
-
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct WorkstreamState {
-    pub workstreams: HashMap<String, WorkstreamInfo>,
-}
-
-impl WorkstreamState {
-    /// One agent left the workstream; the last member dissolves the entry.
-    pub fn decrement(&mut self, ws_id: &str) {
-        if let Some(info) = self.workstreams.get_mut(ws_id) {
-            info.agent_count = info.agent_count.saturating_sub(1);
-            if info.agent_count == 0 {
-                self.workstreams.remove(ws_id);
-            }
-        }
-    }
-}
-
-#[cfg(test)]
-mod workstream_state_tests {
-    use super::*;
-
-    fn state(count: u32) -> WorkstreamState {
-        let mut s = WorkstreamState::default();
-        s.workstreams.insert(
-            "ws".into(),
-            WorkstreamInfo {
-                id: "ws".into(),
-                agent_count: count,
-                color: "#fff".into(),
-            },
-        );
-        s
-    }
-
-    #[test]
-    fn decrement_counts_down_and_dissolves_at_zero() {
-        let mut s = state(2);
-        s.decrement("ws");
-        assert_eq!(s.workstreams["ws"].agent_count, 1);
-        s.decrement("ws");
-        assert!(!s.workstreams.contains_key("ws"));
-        let mut s = state(0);
-        s.decrement("ws");
-        s.decrement("ghost");
-        assert!(s.workstreams.is_empty());
-    }
-}
-
 pub const TOOL_APPROVAL_PURPOSE: &str = "tool_approval";
 
 /// A pending request from an agent that needs a user response.
@@ -724,7 +674,7 @@ mod toast_state_tests {
     }
 }
 
-/// Per-agent integration summaries plus lazily fetched details.
+/// Per-agent integration summaries plus the details fetched so far.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct IntegrationsState {
     pub summaries: HashMap<String, Vec<crate::models::IntegrationSummary>>,

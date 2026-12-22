@@ -1,7 +1,7 @@
 use dioxus::prelude::*;
 
-use crate::components::shell::ModalBackdrop;
-use crate::helpers::hooks::{call_if_mounted, use_mounted};
+use crate::components::shell::{corner_brackets, ModalBackdrop};
+use crate::helpers::hooks::{call_if_mounted, set_if_mounted, use_mounted};
 use crate::models::{ToastKind, ToastState};
 use crate::net::api;
 
@@ -32,7 +32,7 @@ pub fn AddProviderModal(
 
     let mut testing = use_signal(|| false);
     let mut test_msg = use_signal(|| None::<(bool, String)>); // (ok, message)
-    let mut discovered = use_signal(Vec::<String>::new);
+    let discovered = use_signal(Vec::<String>::new);
     // (model_id, display_label) pairs; label defaults to model_id, editable below.
     let mut chosen = use_signal(Vec::<(String, String)>::new);
     let mut manual_id = use_signal(String::new);
@@ -65,22 +65,14 @@ pub fn AddProviderModal(
                             "No model list returned — add models manually".into()
                         })
                     };
-                    if let Ok(mut d) = discovered.try_write() {
-                        *d = res.models.clone();
-                    }
-                    if let Ok(mut t) = test_msg.try_write() {
-                        *t = Some((res.ok, msg));
-                    }
+                    set_if_mounted(discovered, res.models.clone());
+                    set_if_mounted(test_msg, Some((res.ok, msg)));
                 }
                 Err(e) => {
-                    if let Ok(mut t) = test_msg.try_write() {
-                        *t = Some((false, e));
-                    }
+                    set_if_mounted(test_msg, Some((false, e)));
                 }
             }
-            if let Ok(mut s) = testing.try_write() {
-                *s = false;
-            }
+            set_if_mounted(testing, false);
         });
     };
 
@@ -109,9 +101,7 @@ pub fn AddProviderModal(
                             format!("Add provider “{name}”: {friendly}"),
                         ),
                     }
-                    if let Ok(mut s) = saving.try_write() {
-                        *s = false;
-                    }
+                    set_if_mounted(saving, false);
                     return;
                 }
             };
@@ -164,10 +154,7 @@ pub fn AddProviderModal(
             div {
                 class: "relative shadow-2xl w-[460px] max-h-[88vh] flex flex-col",
                 style: "background-color: rgba(20,26,36,0.92); backdrop-filter: blur(8px); border: 1px solid rgba(212,168,87,0.55); border-radius: 2px;",
-                span { class: "brk tl" }
-                span { class: "brk tr" }
-                span { class: "brk bl" }
-                span { class: "brk br" }
+                {corner_brackets()}
                 div {
                     class: "flex items-center justify-between p-4 border-b border-gray-700",
                     div {

@@ -2,16 +2,14 @@
 //! the toolbar `QuestionsPanel` and the in-chat composer takeover. Each surface
 //! wraps its own chrome; the submit path, masking, and reset live here.
 
-use std::cell::RefCell;
-use std::rc::Rc;
-
 use dioxus::prelude::*;
 use wasm_bindgen::JsCast;
 
-use crate::helpers::dom::{add_listener, ListenerHandle};
 use crate::helpers::format::truncate_text;
-use crate::helpers::markdown::{markdown_to_plain, render_markdown, render_markdown_inert};
+use crate::helpers::hooks::{set_if_mounted, use_window_listener};
 use crate::models::{AskUserState, GithubCanGrant, PendingSendsState, SubQuestion, ToastState};
+use saturn_app_client::dom::{active, document};
+use saturn_app_client::ui::markdown::{markdown_to_plain, render_markdown, render_markdown_inert};
 
 mod stepper;
 pub(crate) use stepper::*;
@@ -110,13 +108,6 @@ pub(crate) fn is_withheld(answer: &str, withheld: &[String]) -> bool {
         .any(|option| option.trim().eq_ignore_ascii_case(answer.trim()))
 }
 
-/// The focused element, or None when focus rests nowhere.
-fn active_element() -> Option<web_sys::Element> {
-    web_sys::window()
-        .and_then(|w| w.document())
-        .and_then(|d| d.active_element())
-}
-
 pub(crate) fn focus_element(el: Option<web_sys::Element>) {
     if let Some(el) = el.and_then(|el| el.dyn_into::<web_sys::HtmlElement>().ok()) {
         let _ = el.focus();
@@ -132,7 +123,7 @@ fn is_body(el: &web_sys::Element) -> bool {
 /// How many mounted batch steppers are currently on screen. Single-question
 /// cards carry no marker and never contend for a keypress.
 fn visible_stepper_count() -> usize {
-    let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
+    let Some(doc) = document() else {
         return 0;
     };
     let Ok(roots) = doc.query_selector_all("[data-stepper-root]") else {
@@ -172,7 +163,7 @@ fn send_callback_reply(
     mut ask_user: Signal<AskUserState>,
     mut pending_sends: Signal<PendingSendsState>,
     mut toasts: Signal<ToastState>,
-    mut sending: Signal<bool>,
+    sending: Signal<bool>,
     agent_id: String,
     callback_id: String,
     bubble: String,
@@ -189,9 +180,7 @@ fn send_callback_reply(
                 crate::helpers::errors::report_api_error(&mut toasts, "Send reply", e);
                 // `sending` belongs to the parent card: closing it mid-send
                 // drops the storage while this task still resolves.
-                if let Ok(mut s) = sending.try_write() {
-                    *s = false;
-                }
+                set_if_mounted(sending, false);
             }
         }
     });
@@ -495,7 +484,7 @@ fn submit_batched_answer(
 /// `try_*` so a window listener firing mid-unmount returns `None`.
 fn user_step<R>(
     mut batch: Signal<Batch>,
-    mut focus: Signal<bool>,
+    focus: Signal<bool>,
     step: impl FnOnce(&mut Batch) -> R,
 ) -> Option<R> {
     let mut b = batch.try_write().ok()?;
@@ -503,9 +492,7 @@ fn user_step<R>(
     let wants_focus = std::mem::take(&mut b.focus_pending);
     drop(b);
     if wants_focus {
-        if let Ok(mut f) = focus.try_write() {
-            *f = true;
-        }
+        set_if_mounted(focus, true);
     }
     Some(out)
 }
@@ -642,73 +629,54 @@ pub(crate) fn BatchedQuestionForm(
     // Window-level keydown (not onkeydown) so it fires even after focus leaves
     // the subtree. On unmount the storage drops while a queued browser
     // callback can still fire, hence `try_*` throughout.
-    let listener = use_hook(|| Rc::new(RefCell::new(None::<ListenerHandle>)));
-    use_effect({
-        let listener = listener.clone();
-        move || {
-            if listener.borrow().is_some() {
-                return;
-            }
-            let Some(window) = web_sys::window() else {
-                return;
-            };
-            let handle = add_listener(&window.into(), "keydown", move |evt| {
-                let Ok(kev) = evt.dyn_into::<web_sys::KeyboardEvent>() else {
-                    return;
-                };
-                let focus = active_element();
-                let target_tag = kev
-                    .target()
-                    .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
-                    .map(|el| el.tag_name());
-                let focus_tag = focus.as_ref().map(|el| el.tag_name());
-                let editable = editable_key_origin(target_tag.as_deref(), focus_tag.as_deref());
-                let Ok(is_option) = batch.try_read().map(|b| !b.options().is_empty()) else {
-                    return;
-                };
-                let focus_at_body = focus.as_ref().map(is_body).unwrap_or(true);
-                // Enter belongs to a focused chip/Next/Dismiss, not the stepper.
-                let enter_targets_slot = focus_at_body
-                    || focus
-                        .as_ref()
-                        .is_some_and(|el| matches!(el.closest("[data-batch-slot]"), Ok(Some(_))));
-                // Decided before measuring anything: most keydowns in the app
-                // are not ours, and the gates below cost layout.
-                let Some(key) = stepper_key_outcome(
-                    &kev.key(),
-                    editable,
-                    is_option,
-                    enter_targets_slot,
-                    kev.default_prevented(),
-                ) else {
-                    return;
-                };
-                let Ok(Some(root)) = root_el.try_read().map(|g| (*g).clone()) else {
-                    return;
-                };
-                let focus_inside = focus.as_ref().is_some_and(|el| root.contains(Some(el)));
-                let outcome = stepper_key_gate(
-                    kev.repeat(),
-                    surface_on_screen(&root),
-                    focus_at_body,
-                    focus_inside,
-                    visible_stepper_count,
-                );
-                if outcome.prevent {
-                    kev.prevent_default();
-                }
-                if !outcome.act {
-                    return;
-                }
-                if let Some(Some(slot)) = user_step(batch, focus_pending, |b| b.on_key(key)) {
-                    select(slot, true);
-                }
-            });
-            *listener.borrow_mut() = Some(handle);
+    use_window_listener("keydown", move |kev: web_sys::KeyboardEvent| {
+        let focus = active();
+        let target_tag = kev
+            .target()
+            .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+            .map(|el| el.tag_name());
+        let focus_tag = focus.as_ref().map(|el| el.tag_name());
+        let editable = editable_key_origin(target_tag.as_deref(), focus_tag.as_deref());
+        let Ok(is_option) = batch.try_read().map(|b| !b.options().is_empty()) else {
+            return;
+        };
+        let focus_at_body = focus.as_ref().map(is_body).unwrap_or(true);
+        // Enter belongs to a focused chip/Next/Dismiss, not the stepper.
+        let enter_targets_slot = focus_at_body
+            || focus
+                .as_ref()
+                .is_some_and(|el| matches!(el.closest("[data-batch-slot]"), Ok(Some(_))));
+        // Decided before measuring anything: most keydowns in the app
+        // are not ours, and the gates below cost layout.
+        let Some(key) = stepper_key_outcome(
+            &kev.key(),
+            editable,
+            is_option,
+            enter_targets_slot,
+            kev.default_prevented(),
+        ) else {
+            return;
+        };
+        let Ok(Some(root)) = root_el.try_read().map(|g| (*g).clone()) else {
+            return;
+        };
+        let focus_inside = focus.as_ref().is_some_and(|el| root.contains(Some(el)));
+        let outcome = stepper_key_gate(
+            kev.repeat(),
+            surface_on_screen(&root),
+            focus_at_body,
+            focus_inside,
+            visible_stepper_count,
+        );
+        if outcome.prevent {
+            kev.prevent_default();
         }
-    });
-    use_drop(move || {
-        listener.borrow_mut().take();
+        if !outcome.act {
+            return;
+        }
+        if let Some(Some(slot)) = user_step(batch, focus_pending, |b| b.on_key(key)) {
+            select(slot, true);
+        }
     });
 
     // Real DOM focus follows the highlight, so the ring is never painted while

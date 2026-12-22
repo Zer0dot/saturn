@@ -2,9 +2,9 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use dioxus::prelude::*;
-use wasm_bindgen::JsCast;
 
-use crate::helpers::dom::{add_listener, ListenerHandle};
+use saturn_app_client::dom::{add_listener, run_frames, window, Listener};
+use wasm_bindgen::JsCast;
 
 /// Returns a counter that increments every `interval_ms` ms, forcing a
 /// re-render so time-dependent values (e.g. `relative_time`) recompute.
@@ -29,7 +29,7 @@ pub fn has_pending_save(latest: u32, persisted: u32) -> bool {
 
 /// Claim the one-time unmount flush: `true` for the first caller only —
 /// collapses multiple in-flight debounce timers to a single save POST.
-pub fn claim_unmount_flush(flushed: &std::cell::Cell<bool>) -> bool {
+pub fn claim_unmount_flush(flushed: &Cell<bool>) -> bool {
     !flushed.replace(true)
 }
 
@@ -51,6 +51,47 @@ pub fn use_mounted() -> Mounted {
     Mounted(flag)
 }
 
+/// Sets a signal unless the component that owns it has unmounted.
+pub fn set_if_mounted<T: 'static>(mut signal: Signal<T>, value: T) {
+    if let Ok(mut current) = signal.try_write() {
+        *current = value;
+    }
+}
+
+/// Listens on the window from mount to unmount, ignoring events that are not an
+/// `E` (autofill sends key events that are not `KeyboardEvent`s). `handler` is
+/// registered once, so it MUST read live signal state.
+pub fn use_window_listener<E: JsCast + 'static>(
+    kind: &'static str,
+    mut handler: impl FnMut(E) + 'static,
+) {
+    let slot = use_hook(|| Rc::new(RefCell::new(None::<Listener>)));
+    let mut handle = Some(move |event: web_sys::Event| {
+        if let Ok(event) = event.dyn_into::<E>() {
+            handler(event);
+        }
+    });
+    use_effect(move || {
+        if let (Some(window), Some(handle)) = (window(), handle.take()) {
+            *slot.borrow_mut() = Some(add_listener(&window, kind, handle));
+        }
+    });
+}
+
+/// Runs `frame` on every animation frame until the component unmounts.
+pub fn use_frame_loop(mut frame: impl FnMut() + 'static) {
+    let mounted = use_mounted();
+    use_hook(move || {
+        run_frames(move || {
+            let live = mounted.get();
+            if live {
+                frame();
+            }
+            live
+        })
+    });
+}
+
 /// Calls `cb` only while `mounted`'s component is mounted. Teardown is
 /// depth-first, so this covers any handler owned by an ancestor (a prop).
 pub fn call_if_mounted<A: 'static>(mounted: &Mounted, cb: EventHandler<A>, arg: A) {
@@ -64,47 +105,28 @@ pub fn call_if_mounted<A: 'static>(mounted: &Mounted, cb: EventHandler<A>, arg: 
 /// live signal state at fire time — per-render captures go stale on
 /// component reuse. Listeners removed on unmount.
 pub fn use_flush_on_hide(flush: impl FnMut() + 'static) {
-    let handles: Rc<RefCell<Vec<ListenerHandle>>> = use_hook(|| Rc::new(RefCell::new(Vec::new())));
-
-    {
-        let handles = handles.clone();
-        use_hook(move || {
-            let flush: Rc<RefCell<dyn FnMut()>> = Rc::new(RefCell::new(flush));
-            let window = web_sys::window().expect("no window");
-            let document = window.document().expect("no document");
-            let win_target: &web_sys::EventTarget = window.unchecked_ref();
-            let doc_target: &web_sys::EventTarget = document.unchecked_ref();
-            let mut h = handles.borrow_mut();
-
-            // Flush only on the hidden transition, not when becoming visible.
-            {
-                let flush = flush.clone();
-                let document = document.clone();
-                h.push(add_listener(doc_target, "visibilitychange", move |_| {
-                    if document.hidden() {
-                        if let Ok(mut f) = flush.try_borrow_mut() {
-                            f();
-                        }
-                    }
-                }));
+    use_hook(move || {
+        let flush: Rc<RefCell<dyn FnMut()>> = Rc::new(RefCell::new(flush));
+        let fire = move || {
+            if let Ok(mut f) = flush.try_borrow_mut() {
+                f();
             }
-            // Unload/bfcache path, not beforeunload: that disables bfcache in
-            // some browsers and can't complete an async POST on hard close.
-            {
-                let flush = flush.clone();
-                h.push(add_listener(win_target, "pagehide", move |_| {
-                    if let Ok(mut f) = flush.try_borrow_mut() {
-                        f();
-                    }
-                }));
+        };
+        let window = web_sys::window().expect("no window");
+        let document = window.document().expect("no document");
+        let on_hidden = fire.clone();
+        let doc = document.clone();
+        // Flush only on the hidden transition, not when becoming visible.
+        let visibility = add_listener(&document, "visibilitychange", move |_| {
+            if doc.hidden() {
+                on_hidden();
             }
         });
-    }
-
-    {
-        let handles = handles.clone();
-        use_drop(move || handles.borrow_mut().clear());
-    }
+        // Unload/bfcache path, not beforeunload: that disables bfcache in
+        // some browsers and can't complete an async POST on hard close.
+        let pagehide = add_listener(&window, "pagehide", move |_| fire());
+        Rc::new([visibility, pagehide])
+    });
 }
 
 #[cfg(test)]
@@ -182,30 +204,23 @@ mod tests {
     }
 
     #[test]
-    fn no_edits_nothing_to_flush() {
+    fn pending_save_needs_an_edit_past_the_persisted_ticket() {
         // Ticket 0 = no edit has ever happened.
-        assert!(!has_pending_save(0, 0));
-    }
-
-    #[test]
-    fn fresh_edit_is_pending() {
-        assert!(has_pending_save(3, 0));
-    }
-
-    #[test]
-    fn edit_past_last_save_is_pending() {
-        assert!(has_pending_save(3, 2));
-    }
-
-    #[test]
-    fn already_persisted_is_not_pending() {
-        assert!(!has_pending_save(3, 3));
+        for (latest, persisted, pending) in
+            [(0, 0, false), (3, 0, true), (3, 2, true), (3, 3, false)]
+        {
+            assert_eq!(
+                has_pending_save(latest, persisted),
+                pending,
+                "{latest} {persisted}"
+            );
+        }
     }
 
     #[test]
     fn unmount_flush_claimed_exactly_once() {
         // First timer flushes; the rest no-op — one POST per unmount.
-        let flushed = std::cell::Cell::new(false);
+        let flushed = Cell::new(false);
         assert!(claim_unmount_flush(&flushed));
         assert!(!claim_unmount_flush(&flushed));
         assert!(!claim_unmount_flush(&flushed));

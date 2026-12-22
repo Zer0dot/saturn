@@ -10,7 +10,6 @@ use std::{cell::RefCell, rc::Rc};
 pub(super) struct Routes {
     pub route: EventHandler<ShellIntent>,
     pub selected: Option<String>,
-    pub menu_open: bool,
     pub launcher_open: bool,
     pub loadout_open: bool,
 }
@@ -18,7 +17,6 @@ pub(super) struct Routes {
 impl Routes {
     fn escape(&self) {
         self.route.call(escape_intent(
-            self.menu_open,
             self.launcher_open,
             self.loadout_open,
             self.selected.is_some(),
@@ -59,10 +57,10 @@ pub(super) fn use_shortcuts(routes: Routes) -> EventHandler<()> {
     let _listener = use_hook(move || {
         #[cfg(target_arch = "wasm32")]
         {
-            use super::listener::Listener;
+            use saturn_app_client::dom::Listener;
             use wasm_bindgen::JsCast;
             let window = web_sys::window()?;
-            let handle = Listener::new(window.unchecked_into(), "keydown", true, move |event| {
+            let handle = Listener::new(&window, "keydown", true, move |event: web_sys::Event| {
                 let Ok(key) = event.dyn_into::<web_sys::KeyboardEvent>() else {
                     return;
                 };
@@ -122,10 +120,8 @@ pub(super) fn use_shortcuts(routes: Routes) -> EventHandler<()> {
     })
 }
 
-fn escape_intent(menu: bool, launcher: bool, loadout: bool, selected: bool) -> ShellIntent {
-    if menu {
-        ShellIntent::ToggleAgentMenu
-    } else if launcher {
+fn escape_intent(launcher: bool, loadout: bool, selected: bool) -> ShellIntent {
+    if launcher {
         ShellIntent::ToggleLauncher
     } else if loadout {
         ShellIntent::CloseLoadout
@@ -156,16 +152,14 @@ fn allows_shortcut(action: Option<Action>, target: FocusTarget) -> bool {
 
 #[cfg(target_arch = "wasm32")]
 fn shell_has_focus() -> bool {
-    web_sys::window()
-        .and_then(|window| window.document())
-        .and_then(|document| document.active_element())
+    saturn_app_client::dom::active()
         .and_then(|element| element.closest(".ui-shell").ok().flatten())
         .is_some()
 }
 
 #[cfg(target_arch = "wasm32")]
 fn focus_target() -> FocusTarget {
-    let Some(document) = web_sys::window().and_then(|window| window.document()) else {
+    let Some(document) = saturn_app_client::dom::document() else {
         return FocusTarget::Dialog;
     };
     if document
@@ -238,13 +232,12 @@ mod tests {
     #[test]
     fn escape_dismisses_overlays_before_returning_to_new_chat() {
         for (state, intent) in [
-            ((true, true, true, true), ShellIntent::ToggleAgentMenu),
-            ((false, true, true, true), ShellIntent::ToggleLauncher),
-            ((false, false, true, true), ShellIntent::CloseLoadout),
-            ((false, false, false, true), ShellIntent::NewChat),
-            ((false, false, false, false), ShellIntent::Settings),
+            ((true, true, true), ShellIntent::ToggleLauncher),
+            ((false, true, true), ShellIntent::CloseLoadout),
+            ((false, false, true), ShellIntent::NewChat),
+            ((false, false, false), ShellIntent::Settings),
         ] {
-            assert_eq!(escape_intent(state.0, state.1, state.2, state.3), intent);
+            assert_eq!(escape_intent(state.0, state.1, state.2), intent);
         }
     }
 

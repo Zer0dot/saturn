@@ -20,34 +20,16 @@ pub fn AgentAvatar(agent: AgentRow) -> Element {
 }
 // Keep the rings only through their exit fade. Reactivation cancels the pending drop.
 fn use_orbit(working: bool) -> bool {
-    #[cfg(target_arch = "wasm32")]
-    {
-        let mut mounted = use_signal(|| working);
-        let _exit = use_resource(use_reactive((&working,), move |(working,)| async move {
-            if working {
-                mounted.set(true);
-            } else if *mounted.peek() {
-                gloo_timers::future::TimeoutFuture::new(300).await;
-                mounted.set(false);
-            }
-        }));
-        working || mounted()
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    working
-}
-
-#[component]
-pub fn AgentStatusView(status: AgentStatus, #[props(default)] stale: bool) -> Element {
-    let label = if stale {
-        format!("{} · stale", status.label())
-    } else {
-        status.label().into()
-    };
-    rsx! { span { class: "ui-shell-status ui-shell-status-{status.class()}", "data-stale": stale.to_string(),
-        span { class: "ui-shell-status-dot", aria_hidden: "true" }
-        "{label}"
-    } }
+    let mut mounted = use_signal(|| working);
+    let _exit = use_resource(use_reactive((&working,), move |(working,)| async move {
+        if working {
+            mounted.set(true);
+        } else if *mounted.peek() {
+            crate::dom::sleep(300).await;
+            mounted.set(false);
+        }
+    }));
+    working || mounted()
 }
 
 #[component]
@@ -161,7 +143,7 @@ pub fn ShellNavigation(
                         }
                         scroll_edges::ScrollBoundary { id: favorites_id.clone(), class: "ui-shell-favorites-scroll-frame", viewport_class: "ui-shell-favorites-list", hidden: !navigation.favorites_open,
                             for agent in navigation.agents.iter().filter(|agent| agent.favorite) {
-                                FavoriteNavRow { key: "fav-{agent.id}", prefix: id.clone(), agent: agent.clone(), selected: navigation.selected_agent.as_ref() == Some(&agent.id), on_intent }
+                                AgentNavRow { key: "fav-{agent.id}", prefix: id.clone(), favorite: true, agent: agent.clone(), selected: navigation.selected_agent.as_ref() == Some(&agent.id), on_intent }
                             }
                         }
                     }
@@ -271,54 +253,6 @@ fn descendant_label(count: usize) -> String {
 }
 
 #[component]
-fn FavoriteNavRow(
-    prefix: String,
-    agent: AgentRow,
-    selected: bool,
-    on_intent: EventHandler<ShellIntent>,
-) -> Element {
-    let class = if selected {
-        "ui-shell-favorite-row ui-shell-selected"
-    } else {
-        "ui-shell-favorite-row"
-    };
-    let agent_id = agent.id.clone();
-    let context_id = agent.id.clone();
-    let keyboard_id = agent.id.clone();
-    let label = format!(
-        "{} · {}{}",
-        agent.name,
-        agent.status.label(),
-        if agent.stale { " · stale" } else { "" }
-    );
-    rsx! {
-        button { class, r#type: "button", "data-agent-id": agent.id.clone(), title: label.clone(), aria_label: label, aria_haspopup: "menu", aria_current: if selected { "page" } else { "false" },
-            onclick: move |_| on_intent.call(ShellIntent::SelectAgent(agent_id.clone())),
-            oncontextmenu: move |event: MouseEvent| {
-                event.prevent_default(); event.stop_propagation();
-                let point = event.client_coordinates();
-                on_intent.call(ShellIntent::OpenAgentMenu { agent_id: context_id.clone(), x: point.x, y: point.y });
-            },
-            onkeydown: move |event: KeyboardEvent| {
-                if context_key(&event.key(), event.modifiers().shift()) {
-                    event.prevent_default(); event.stop_propagation();
-                    let (x,y) = platform::active_menu_point();
-                    on_intent.call(ShellIntent::OpenAgentMenu { agent_id: keyboard_id.clone(), x, y });
-                }
-            },
-            AgentAvatar { agent: agent.clone() }
-            span { class: "ui-shell-label ui-shell-favorite-copy",
-                span { class: "ui-shell-favorite-line",
-                    names::AgentName { id: format!("{prefix}-favorite-name-{}", agent.id), name: agent.name.clone() }
-                    span { class: "ui-shell-favorite-star", aria_hidden: "true", "★" }
-                }
-                names::AgentName { id: format!("{prefix}-favorite-role-{}", agent.id), name: agent.role.clone(), detail: true, class: "ui-shell-favorite-role" }
-            }
-        }
-    }
-}
-
-#[component]
 fn AgentNavRow(
     prefix: String,
     agent: AgentRow,
@@ -326,13 +260,19 @@ fn AgentNavRow(
     /// Id namespace so the same agent can appear in several sections.
     #[props(default = "tree")]
     section: &'static str,
+    /// Favorites layout: name over role, a star, and no status dot.
+    #[props(default)]
+    favorite: bool,
     on_intent: EventHandler<ShellIntent>,
 ) -> Element {
-    let depth = agent.depth.min(2);
-    let class = format!(
-        "ui-shell-agent-row ui-shell-depth-{depth}{}",
-        if selected { " ui-shell-selected" } else { "" }
-    );
+    let mut class = if favorite {
+        "ui-shell-favorite-row".to_owned()
+    } else {
+        format!("ui-shell-agent-row ui-shell-depth-{}", agent.depth.min(2))
+    };
+    if selected {
+        class.push_str(" ui-shell-selected");
+    }
     let agent_id = agent.id.clone();
     let context_id = agent.id.clone();
     let keyboard_id = agent.id.clone();
@@ -358,10 +298,20 @@ fn AgentNavRow(
                 }
             },
             AgentAvatar { agent: agent.clone() }
-            span { class: "ui-shell-label ui-shell-agent-text",
-                names::AgentName { id: format!("{prefix}-{section}-name-{}", agent.id), name: agent.name.clone() }
+            if favorite {
+                span { class: "ui-shell-label ui-shell-favorite-copy",
+                    span { class: "ui-shell-favorite-line",
+                        names::AgentName { id: format!("{prefix}-favorite-name-{}", agent.id), name: agent.name.clone() }
+                        span { class: "ui-shell-favorite-star", aria_hidden: "true", "★" }
+                    }
+                    names::AgentName { id: format!("{prefix}-favorite-role-{}", agent.id), name: agent.role.clone(), detail: true, class: "ui-shell-favorite-role" }
+                }
+            } else {
+                span { class: "ui-shell-label ui-shell-agent-text",
+                    names::AgentName { id: format!("{prefix}-{section}-name-{}", agent.id), name: agent.name.clone() }
+                }
+                span { class: "ui-shell-row-status ui-shell-status-{agent.status.class()}", "data-stale": agent.stale.to_string(), aria_hidden: "true" }
             }
-            span { class: "ui-shell-row-status ui-shell-status-{agent.status.class()}", "data-stale": agent.stale.to_string(), aria_hidden: "true" }
         }
     }
 }
@@ -418,19 +368,19 @@ pub(super) fn AgentContextMenu(
                 }
             },
             div { class: "ui-shell-menu-agent", "{header.agent.name}" }
-            MenuAction { label: "Open conversation", onclick: move |_| {
+            MenuAction { label: "Open conversation", icon: "↗", onclick: move |_| {
                 on_intent.call(ShellIntent::CloseAgentMenu);
                 on_intent.call(ShellIntent::SelectAgent(conversation_id.clone()));
             } }
-            if capabilities.favorite { MenuAction { label: if header.agent.favorite { "Remove favorite" } else { "Favorite" }, disabled: header.busy, onclick: move |_| act.call(AgentAction::ToggleFavorite) } }
-            if capabilities.loadout { MenuAction { label: "Loadout", disabled: header.busy, onclick: move |_| act.call(AgentAction::Loadout) } }
+            if capabilities.favorite { MenuAction { label: if header.agent.favorite { "Remove favorite" } else { "Favorite" }, icon: if header.agent.favorite { "★" } else { "☆" }, disabled: header.busy, onclick: move |_| act.call(AgentAction::ToggleFavorite) } }
+            if capabilities.loadout { MenuAction { label: "Loadout", icon: "ⓘ", disabled: header.busy, onclick: move |_| act.call(AgentAction::Loadout) } }
             if capabilities.ask || capabilities.duplicate || capabilities.avatar { div { class: "ui-shell-menu-separator", role: "separator" } }
-            if capabilities.ask { MenuAction { label: "Ask agent", disabled: header.busy, onclick: move |_| act.call(AgentAction::Ask) } }
+            if capabilities.ask { MenuAction { label: "Ask agent", icon: "?", disabled: header.busy, onclick: move |_| act.call(AgentAction::Ask) } }
             if capabilities.stop || capabilities.retry || capabilities.delete { div { class: "ui-shell-menu-separator", role: "separator" } }
-            if capabilities.stop { MenuAction { label: "Stop", disabled: header.busy, onclick: move |_| act.call(AgentAction::Stop) } }
-            if capabilities.retry && header.agent.status == AgentStatus::Error { MenuAction { label: "Retry", disabled: header.busy, onclick: move |_| act.call(AgentAction::Retry) } }
-            if capabilities.duplicate { MenuAction { label: "Duplicate", disabled: header.busy, onclick: move |_| act.call(AgentAction::Duplicate) } }
-            if capabilities.avatar { MenuAction { label: "Edit avatar", disabled: header.busy, onclick: move |_| act.call(AgentAction::Avatar) } }
+            if capabilities.stop { MenuAction { label: "Stop", icon: "■", danger: true, disabled: header.busy, onclick: move |_| act.call(AgentAction::Stop) } }
+            if capabilities.retry && header.agent.status == AgentStatus::Error { MenuAction { label: "Retry", icon: "↻", disabled: header.busy, onclick: move |_| act.call(AgentAction::Retry) } }
+            if capabilities.duplicate { MenuAction { label: "Duplicate", icon: "⑂", disabled: header.busy, onclick: move |_| act.call(AgentAction::Duplicate) } }
+            if capabilities.avatar { MenuAction { label: "Edit avatar", icon: "◉", disabled: header.busy, onclick: move |_| act.call(AgentAction::Avatar) } }
             if capabilities.delete {
                 super::DelayedConfirmButton { identity: format!("terminate:{}", header.agent.id), label: "Terminate", menu: true, disabled: header.busy,
                     description: "Stop work, clear queued callbacks and remove the workspace. History is retained.",
@@ -443,23 +393,12 @@ pub(super) fn AgentContextMenu(
 #[component]
 fn MenuAction(
     label: String,
+    icon: String,
     #[props(default)] disabled: bool,
+    #[props(default)] danger: bool,
     onclick: EventHandler<MouseEvent>,
 ) -> Element {
-    let icon = match label.as_str() {
-        "Open conversation" => "↗",
-        "Loadout" => "ⓘ",
-        "Ask agent" => "?",
-        "Favorite" => "☆",
-        "Remove favorite" => "★",
-        "Duplicate" => "⑂",
-        "Edit avatar" => "◉",
-        "Stop" => "■",
-        "Retry" => "↻",
-        "Terminate" => "×",
-        _ => "",
-    };
-    rsx! { button { class: "ui-shell-menu-action", "data-danger": (label == "Terminate" || label == "Stop").to_string(), role: "menuitem", r#type: "button", disabled, onclick,
+    rsx! { button { class: "ui-shell-menu-action", "data-danger": danger.to_string(), role: "menuitem", r#type: "button", disabled, onclick,
         span { class: "ui-shell-menu-icon", "aria-hidden": "true", "{icon}" } span { "{label}" }
     } }
 }
@@ -542,16 +481,14 @@ mod tests {
         ]
         .into_iter()
         .map(|(id, name, role, depth, status, favorite)| AgentRow {
-            avatar_src: None,
             id: id.into(),
             name: name.into(),
             role: role.into(),
             initial: name[..1].into(),
             depth,
-            shape: AvatarShape::Circle,
             status,
-            stale: false,
             favorite,
+            ..Default::default()
         })
         .collect()
     }
@@ -626,26 +563,26 @@ mod tests {
         assert_eq!(html.matches("ui-shell-branch-inner").count(), 1);
     }
 
+    const STATUSES: [AgentStatus; 4] = [
+        AgentStatus::Working,
+        AgentStatus::Idle,
+        AgentStatus::Reconnecting,
+        AgentStatus::Error,
+    ];
+
     #[test]
     fn only_working_avatars_mount_execution_orbits() {
         let html = render(|| {
             let agent = agents().remove(0);
             rsx! {
-                for status in [AgentStatus::Working, AgentStatus::Idle, AgentStatus::Reconnecting, AgentStatus::Error, AgentStatus::Paused] {
+                for status in STATUSES {
                     div { "data-case": status.class(),
                         AgentAvatar { agent: AgentRow { status, ..agent.clone() } }
-                        AgentStatusView { status }
                     }
                 }
             }
         });
-        for status in [
-            AgentStatus::Working,
-            AgentStatus::Idle,
-            AgentStatus::Reconnecting,
-            AgentStatus::Error,
-            AgentStatus::Paused,
-        ] {
+        for status in STATUSES {
             let marker = format!("data-case=\"{}\"", status.class());
             let section = html
                 .split(&marker)
@@ -659,7 +596,6 @@ mod tests {
                 if status == AgentStatus::Working { 2 } else { 0 }
             );
             assert!(section.contains(&format!("ui-shell-avatar-{}", status.class())));
-            assert!(section.contains(status.label()));
         }
     }
     #[test]
@@ -674,8 +610,68 @@ mod tests {
         assert!(html.contains("src=\"/api/v1/files/photo.png\""));
         assert!(html.contains("alt=\"\""));
         assert!(html.contains("ui-shell-avatar-working"));
+        assert!(html.contains("ui-shell-avatar-image"));
+        assert!(html.contains("ui-shell-orbit-front") && html.contains("ui-shell-orbit-back"));
         assert_eq!(html.matches("viewBox=\"0 0 72 60\"").count(), 2);
         assert!(html.contains("ui-shell-agent-name-copy"));
         assert!(!html.contains("ui-shell-avatar-glyph"));
+    }
+
+    #[test]
+    fn disconnected_row_says_stale_without_claiming_another_state() {
+        let html = render(|| {
+            let agent = AgentRow {
+                stale: true,
+                ..agents().remove(0)
+            };
+            rsx! { AgentNavRow { prefix: "test", agent, selected: false, on_intent: |_| {} } }
+        });
+        assert!(html.contains("aria-label=\"Atlas · Working · stale\""));
+        assert!(html.contains("data-stale=\"true\""));
+        for claim in ["Paused", "Blocked", "Finished"] {
+            assert!(!html.contains(claim), "{claim}");
+        }
+    }
+
+    #[test]
+    fn every_menu_action_keeps_its_icon_and_only_stop_is_dangerous() {
+        let html = render(|| {
+            rsx! {
+                for favorite in [false, true] {
+                    AgentContextMenu { id: "menu-{favorite}", on_intent: |_| {},
+                        model: AgentMenuModel { x: 20., y: 80., header: HeaderModel {
+                            agent: AgentRow { status: AgentStatus::Error, favorite, ..agents().remove(0) },
+                            capabilities: AgentCapabilities { loadout: true, ask: true, stop: true, duplicate: true, delete: true, retry: true, favorite: true, avatar: true },
+                            busy: false, error: None,
+                        } },
+                    }
+                }
+            }
+        });
+        let actions = [
+            ("Open conversation", "↗", false),
+            ("Favorite", "☆", false),
+            ("Remove favorite", "★", false),
+            ("Loadout", "ⓘ", false),
+            ("Ask agent", "?", false),
+            ("Stop", "■", true),
+            ("Retry", "↻", false),
+            ("Duplicate", "⑂", false),
+            ("Edit avatar", "◉", false),
+        ];
+        for (label, icon, danger) in actions {
+            let item = html
+                .split("<button")
+                .find(|button| button.contains(&format!("<span>{label}</span>")))
+                .unwrap_or_else(|| panic!("{label} missing"));
+            assert!(
+                item.contains(&format!("data-danger=\"{danger}\"")),
+                "{label}"
+            );
+            assert!(
+                item.contains(&format!("aria-hidden=\"true\">{icon}</span>")),
+                "{label}"
+            );
+        }
     }
 }

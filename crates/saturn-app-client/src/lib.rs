@@ -1,4 +1,5 @@
 pub mod canvas;
+pub mod dom;
 pub mod scenes;
 pub mod surfaces;
 pub mod ui;

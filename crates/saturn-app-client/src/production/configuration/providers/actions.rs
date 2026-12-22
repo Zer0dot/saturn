@@ -1,11 +1,7 @@
 use super::*;
-use crate::models::parse_override_inputs;
+use crate::models::{parse_override_inputs, TierName};
+use saturn_app_client::{dom::confirm, surfaces::settings::providers::WIRE_PROTOCOLS};
 
-pub(crate) fn confirm(message: &str) -> bool {
-    web_sys::window()
-        .and_then(|window| window.confirm_with_message(message).ok())
-        .unwrap_or(false)
-}
 fn target(action: &ProviderIntent) -> Option<String> {
     use ProviderIntent::*;
     Some(match action {
@@ -238,7 +234,7 @@ impl Context {
                 } else {
                     &custom.protocol
                 };
-                if !["openai", "openai_resp", "anthropic", "gemini"].contains(&protocol) {
+                if !WIRE_PROTOCOLS.iter().any(|(id, _)| *id == protocol) {
                     return Err("Choose a supported protocol.".into());
                 }
                 let id = api::create_custom_provider(&custom.name, &custom.url, protocol, &custom.key).await.map_err(|e| server_reason(&e, "Provider could not be saved; draft retained. No successful connection test is implied."))?;
@@ -448,7 +444,7 @@ impl Context {
         (!key.trim().is_empty()).then(|| key.clone())
     }
     fn cancel_test(mut self, expected: &SectionSession, ticket: u64) {
-        let owns_session = state::same_session(&self.state.peek().session, expected);
+        let owns_session = self.state.peek().session.as_ref() == Some(expected);
         if owns_session {
             self.state.write().cancel_test(ticket);
         }
@@ -502,7 +498,7 @@ pub(super) fn ladder_body(
     let base = fresh.ladder();
     let mut body = serde_json::Map::new();
     let mut efforts = serde_json::Map::new();
-    for (index, tier) in state::TIER_ORDER.iter().enumerate() {
+    for (index, tier) in TierName::ALL.iter().enumerate() {
         let name = tier.as_str();
         let model_changed = draft.models[index] != base.models[index];
         if model_changed {

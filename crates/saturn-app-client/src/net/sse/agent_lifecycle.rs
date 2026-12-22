@@ -115,9 +115,7 @@ fn spawn_seed_xy(
     parent_id: Option<&str>,
     ephemeral_parent_id: Option<String>,
 ) -> (f64, f64) {
-    let hash = id
-        .bytes()
-        .fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
+    let hash = crate::helpers::color::id_hash(id);
     let angle = (hash % 360) as f64 * std::f64::consts::PI / 180.0;
     let offset = 30.0 + (hash % 40) as f64;
 
@@ -365,7 +363,6 @@ pub(super) fn handle_agent_terminated(ctx: SseSignals, id: String, reason: Optio
     let SseSignals {
         mut graph,
         positions,
-        mut workstreams,
         mut ui,
         mut asked_edges,
         mut streaming,
@@ -394,8 +391,7 @@ pub(super) fn handle_agent_terminated(ctx: SseSignals, id: String, reason: Optio
         Some((true, pos)) => {
             // Ephemeral fork: remove the node (no dead dot); orbit step's
             // `sync_agent_ids` drops the stale id next tick. Node is gone for
-            // good (no restore for ephemerals) — drop its drafts too. Forks
-            // never carry a workstream, so the decrement inside is a no-op.
+            // good (no restore for ephemerals) — drop its drafts too.
             crate::trace!(
                 "[status] terminate id={} path=ephemeral pos={:?} (remove node)",
                 id,
@@ -431,11 +427,7 @@ pub(super) fn handle_agent_terminated(ctx: SseSignals, id: String, reason: Optio
                     let linger_ms =
                         (ui.peek().terminated_linger_secs * 1000.0).clamp(0.0, u32::MAX as f64);
                     let deadline = js_sys::Date::now() + linger_ms;
-                    // Bind before the `if let` — its body writes another signal.
-                    let ws = graph.write().mark_terminated(&id, deadline);
-                    if let Some(ws_id) = ws {
-                        workstreams.write().decrement(&ws_id);
-                    }
+                    graph.write().mark_terminated(&id, deadline);
                     crate::trace!(
                         "[status] terminate id={} path=persistent -> Terminated, sweep in {}ms",
                         id,
@@ -509,14 +501,7 @@ pub(super) fn handle_status_changed(ctx: SseSignals, id: String, status: String)
         mut streaming,
         ..
     } = ctx;
-    let new_status = match status.as_str() {
-        "executing" => AgentStatus::Executing,
-        "reconnecting" => AgentStatus::Reconnecting,
-        "idle" => AgentStatus::Idle,
-        "errored" => AgentStatus::Errored,
-        "terminated" => AgentStatus::Terminated,
-        _ => AgentStatus::Idle,
-    };
+    let new_status = AgentStatus::from_wire(&status);
     // Leaving Executing means no more chunks arrive — drop stale preview.
     let leaves_executing = new_status != AgentStatus::Executing;
 

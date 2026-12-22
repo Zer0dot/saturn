@@ -1,4 +1,5 @@
 //! Checks ownership at first poll, before the transport future is built.
+//! No await is allowed between this check and creating the mutation.
 use std::future::Future;
 
 pub(super) async fn if_current<T, F: Future<Output = T>>(

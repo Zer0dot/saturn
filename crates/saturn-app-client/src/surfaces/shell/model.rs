@@ -57,14 +57,13 @@ impl SidebarState {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum AgentStatus {
+    #[default]
     Idle,
     Working,
     Reconnecting,
     Error,
-    /// Only supply this when an adapter has an actual per-agent paused state.
-    Paused,
 }
 impl AgentStatus {
     pub fn label(self) -> &'static str {
@@ -73,7 +72,6 @@ impl AgentStatus {
             Self::Working => "Working",
             Self::Reconnecting => "Reconnecting",
             Self::Error => "Error",
-            Self::Paused => "Paused",
         }
     }
     pub fn class(self) -> &'static str {
@@ -82,22 +80,16 @@ impl AgentStatus {
             Self::Working => "working",
             Self::Reconnecting => "reconnecting",
             Self::Error => "error",
-            Self::Paused => "paused",
         }
     }
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum AvatarShape {
-    Circle,
-}
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AgentRow {
     pub id: String,
     pub name: String,
     pub role: String,
     pub initial: String,
     pub avatar_src: Option<String>,
-    pub shape: AvatarShape,
     pub depth: u8,
     pub status: AgentStatus,
     pub stale: bool,
@@ -120,7 +112,6 @@ pub const RECENT_VISIBLE: usize = 5;
 #[derive(Clone, Debug, PartialEq)]
 pub struct NavigationModel {
     pub agent_menu: Option<AgentMenuModel>,
-    pub can_manage_agents: bool,
     pub user_name: String,
     pub agents: Vec<AgentRow>,
     pub needs_you: Vec<NeedsYouRow>,
@@ -173,7 +164,6 @@ impl Default for NavigationModel {
     fn default() -> Self {
         Self {
             agent_menu: None,
-            can_manage_agents: false,
             user_name: String::new(),
             agents: Vec::new(),
             needs_you: Vec::new(),
@@ -197,7 +187,6 @@ pub struct AgentCapabilities {
     pub loadout: bool,
     pub ask: bool,
     pub stop: bool,
-    pub resume: bool,
     pub duplicate: bool,
     pub delete: bool,
     pub retry: bool,
@@ -208,7 +197,6 @@ pub struct AgentCapabilities {
 pub struct HeaderModel {
     pub agent: AgentRow,
     pub capabilities: AgentCapabilities,
-    pub menu_open: bool,
     pub busy: bool,
     pub error: Option<String>,
 }
@@ -225,7 +213,6 @@ pub enum AgentAction {
     Loadout,
     Ask,
     Stop,
-    Resume,
     Duplicate,
     Delete,
     Retry,
@@ -239,9 +226,7 @@ pub enum ShellIntent {
         y: f64,
     },
     CloseAgentMenu,
-    ManageAgents,
     NewChat,
-    Files,
     FilesGoToMessage {
         agent_id: String,
         filename: String,
@@ -263,7 +248,6 @@ pub enum ShellIntent {
     ToggleSwarm,
     ToggleLauncher,
     LauncherQuery(String),
-    ToggleAgentMenu,
     AgentAction {
         agent_id: String,
         action: AgentAction,
@@ -278,8 +262,6 @@ impl ShellIntent {
             self,
             Self::NewChat
                 | Self::CreateAgentNamed(_)
-                | Self::ManageAgents
-                | Self::Files
                 | Self::FilesGoToMessage { .. }
                 | Self::SelectAgent(_)
                 | Self::OpenRequest { .. }
@@ -340,7 +322,9 @@ mod tests {
         assert_eq!(reopened.dragged(322.).width(), 322.);
     }
     #[test]
-    fn desktop_sidebar_keeps_its_width_until_collapsed() {
+    fn sidebar_starts_at_280_and_keeps_its_width_until_collapsed() {
+        let sidebar = SidebarState::default();
+        assert_eq!((sidebar.width(), sidebar.collapsed), (280., false));
         let desktop = SidebarState {
             expanded_width: 480.,
             collapsed: false,
@@ -362,22 +346,12 @@ mod tests {
         );
         assert!(!ShellIntent::ToggleSidebar.closes_compact_navigation());
     }
-    fn row(id: &str) -> AgentRow {
-        AgentRow {
-            id: id.into(),
-            name: id.to_uppercase(),
-            role: String::new(),
-            initial: id[..1].to_uppercase(),
-            avatar_src: None,
-            shape: AvatarShape::Circle,
-            depth: 0,
-            status: AgentStatus::Idle,
-            stale: false,
-            favorite: false,
-        }
-    }
     #[test]
     fn recent_keeps_send_order_skips_unknown_and_caps_at_five() {
+        let row = |id: &str| AgentRow {
+            id: id.into(),
+            ..Default::default()
+        };
         let model = NavigationModel {
             agents: ["a", "b", "c", "d", "e", "f", "g"].map(row).to_vec(),
             recent_sent: ["g", "x", "a", "g", "b", "c", "d", "e", "f"]
@@ -390,25 +364,14 @@ mod tests {
         assert_eq!(recent, ["g", "a", "b", "c", "d"]);
     }
     #[test]
-    fn needs_you_sums_requests_and_opens_agent_request_not_generic_dialog() {
-        let rows = vec![NeedsYouRow {
+    fn needs_you_sums_pending_requests() {
+        let row = |pending_requests| NeedsYouRow {
             agent_id: "atlas".into(),
             agent_name: "Atlas".into(),
-            pending_requests: 3,
+            pending_requests,
             oldest_request_id: "first".into(),
             safe_preview: "Choose source".into(),
-        }];
-        assert_eq!(needs_you_total(&rows), 3);
-        let intent = ShellIntent::OpenRequest {
-            agent_id: rows[0].agent_id.clone(),
-            request_id: rows[0].oldest_request_id.clone(),
         };
-        assert_eq!(
-            intent,
-            ShellIntent::OpenRequest {
-                agent_id: "atlas".into(),
-                request_id: "first".into()
-            }
-        );
+        assert_eq!(needs_you_total(&[row(3), row(0), row(2)]), 5);
     }
 }
