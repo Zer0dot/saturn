@@ -105,35 +105,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn park_guard_inserts_then_removes_on_drop() {
-        let set = new_parked();
-        {
-            let _g = ParkGuard::new(set.clone(), "cb-1".into());
-            assert!(set.lock().unwrap().contains("cb-1"));
-            assert_eq!(set.lock().unwrap().len(), 1);
-        }
-        assert!(!set.lock().unwrap().contains("cb-1"));
-        assert!(set.lock().unwrap().is_empty());
-    }
-
-    #[test]
-    fn park_guard_len_counts_distinct_parked_callers() {
-        let set = new_parked();
-        let _a = ParkGuard::new(set.clone(), "cb-a".into());
-        let _b = ParkGuard::new(set.clone(), "cb-b".into());
-        // Two parked callers → two entries → the dispatcher frees two slots.
-        assert_eq!(set.lock().unwrap().len(), 2);
-    }
-
-    #[test]
-    fn is_awaited_tracks_park_membership() {
-        // The exact gate send_message uses to suppress the inbox response.
+    fn park_guard_membership_drives_is_awaited() {
         let set = new_parked();
         assert!(!is_awaited(&set, "cb-1"));
-        let g = ParkGuard::new(set.clone(), "cb-1".into());
-        assert!(is_awaited(&set, "cb-1")); // parked → suppress inbox
-        assert!(!is_awaited(&set, "cb-2")); // unrelated callback → never suppressed
-        drop(g);
-        assert!(!is_awaited(&set, "cb-1")); // un-parked → deliver normally
+        let a = ParkGuard::new(set.clone(), "cb-1".into());
+        let b = ParkGuard::new(set.clone(), "cb-2".into());
+        // One entry per parked caller: the dispatcher frees that many slots.
+        assert_eq!(set.lock().unwrap().len(), 2);
+        assert!(is_awaited(&set, "cb-1"));
+        assert!(!is_awaited(&set, "cb-3"));
+        drop(a);
+        assert!(!is_awaited(&set, "cb-1"));
+        drop(b);
+        assert!(set.lock().unwrap().is_empty());
     }
 }

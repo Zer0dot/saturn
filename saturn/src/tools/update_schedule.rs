@@ -3,13 +3,10 @@
 //! Mutates a schedule's `cron`/`message`/`enabled`; cron is validated up
 //! front and `next_fire_at` recomputed. Auth: creator or attached target.
 
-use super::integration_auth::{
-    integration_target_for_event, parse_integration_id_arg, require_integration_owner_or_attached,
-    require_kind,
-};
-use super::{ToolContext, ToolResult};
+use super::integration_auth::require_integration_owner_or_attached;
+use super::integration_update::{apply_fields, emit_updated, fetch};
+use super::{Args, ToolContext, ToolOut};
 use crate::db;
-use crate::events::{self, IntegrationActor, SystemEvent};
 use crate::scheduler::{self, ScheduleView};
 use genai::chat::Tool;
 use serde_json::{json, Value};
@@ -56,122 +53,60 @@ pub fn tool() -> Tool {
         }))
 }
 
-pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
-    let integration_id = match parse_integration_id_arg(args) {
-        Ok(id) => id,
-        Err(e) => return e,
-    };
-    let new_cron = args.get("cron").and_then(|v| v.as_str());
-    let new_message = args.get("message").and_then(|v| v.as_str());
-    let new_enabled = args.get("enabled").and_then(|v| v.as_bool());
-    let new_ephemeral = args.get("ephemeral").and_then(|v| v.as_bool());
-
-    if new_cron.is_none()
-        && new_message.is_none()
-        && new_enabled.is_none()
-        && new_ephemeral.is_none()
-    {
-        return ToolResult::Error(
+pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolOut {
+    let integration_id = args.nonempty_str("integration_id")?;
+    let cron = args.opt_str("cron");
+    let fields = [
+        ("cron", cron.map(Value::from)),
+        ("message", args.opt_str("message").map(Value::from)),
+        ("enabled", args.opt_bool("enabled").map(Value::from)),
+        ("ephemeral", args.opt_bool("ephemeral").map(Value::from)),
+    ];
+    if fields.iter().all(|(_, value)| value.is_none()) {
+        return Err(
             "Nothing to update: pass at least one of cron, message, enabled, ephemeral".into(),
         );
     }
 
-    let integration = match db::get_integration(ctx.pool, integration_id).await {
-        Ok(Some(i)) => i,
-        Ok(None) => return ToolResult::Error(format!("Schedule '{}' not found", integration_id)),
-        Err(e) => return ToolResult::Error(format!("DB error: {}", e)),
-    };
-    if let Err(e) = require_kind(&integration, "schedule") {
-        return e;
-    }
-
+    let integration = fetch(ctx, integration_id, "schedule", "Schedule").await?;
     // One-shot schedules are immutable — the clean path is delete + recreate.
     if is_oneshot_schedule(&integration) {
-        return ToolResult::Error(format!(
+        return Err(format!(
             "Schedule '{}' is one-shot — it fires once and is auto-deleted, so it can't be updated. \
              Call delete_schedule then create_schedule to change it.",
             integration_id
-        ));
+        )
+        .into());
     }
+    require_integration_owner_or_attached(ctx.pool, ctx.agent_id, &integration).await?;
 
-    if let Err(msg) =
-        require_integration_owner_or_attached(ctx.pool, ctx.agent_id, &integration).await
-    {
-        return ToolResult::Error(msg);
-    }
-
-    let now_secs = chrono::Utc::now().timestamp();
-    let next_fire_at = if let Some(c) = new_cron {
-        match scheduler::compute_next_fire_at(c, now_secs) {
-            Ok(t) => Some(t),
-            Err(e) => return ToolResult::Error(format!("Invalid cron expression: {}", e)),
-        }
-    } else {
-        None
-    };
+    let now = chrono::Utc::now().timestamp();
+    let next_fire_at = cron
+        .map(|cron| scheduler::compute_next_fire_at(cron, now))
+        .transpose()
+        .map_err(|e| format!("Invalid cron expression: {}", e))?;
 
     let mut config = integration.config.clone();
-    let obj = match config.as_object_mut() {
-        Some(o) => o,
-        None => {
-            return ToolResult::Error(
-                "Existing schedule config is not a JSON object — cannot update".into(),
-            )
-        }
-    };
-    let mut fields_changed: Vec<String> = Vec::new();
-    if let Some(c) = new_cron {
-        obj.insert("cron".into(), json!(c));
-        fields_changed.push("cron".into());
-    }
-    if let Some(m) = new_message {
-        obj.insert("message".into(), json!(m));
-        fields_changed.push("message".into());
-    }
-    if let Some(e) = new_enabled {
-        obj.insert("enabled".into(), json!(e));
-        fields_changed.push("enabled".into());
-    }
-    if let Some(e) = new_ephemeral {
-        obj.insert("ephemeral".into(), json!(e));
-        fields_changed.push("ephemeral".into());
-    }
-
-    let config_str = match serde_json::to_string(&config) {
-        Ok(s) => s,
-        Err(e) => return ToolResult::Error(format!("Failed to serialize config: {}", e)),
-    };
-
-    if let Err(e) =
-        db::update_integration(ctx.pool, integration_id, None, Some(&config_str), None).await
-    {
-        return ToolResult::Error(format!("Failed to update schedule: {}", e));
-    }
+    let obj = config
+        .as_object_mut()
+        .ok_or("Existing schedule config is not a JSON object — cannot update")?;
+    let fields_changed = apply_fields(obj, fields);
+    let config_str =
+        serde_json::to_string(&config).map_err(|e| format!("Failed to serialize config: {}", e))?;
+    db::update_integration(ctx.pool, integration_id, None, Some(&config_str), None)
+        .await
+        .map_err(|e| format!("Failed to update schedule: {}", e))?;
 
     // Separate UPDATE, not a transaction: scheduler re-reads every tick, so a
     // brief config/next_fire_at mismatch window is harmless.
     if let Some(t) = next_fire_at {
-        if let Err(e) = db::set_integration_next_fire_at(ctx.pool, integration_id, t).await {
-            return ToolResult::Error(format!(
-                "Config updated but failed to reseed next_fire_at: {}",
-                e
-            ));
-        }
+        db::set_integration_next_fire_at(ctx.pool, integration_id, t)
+            .await
+            .map_err(|e| format!("Config updated but failed to reseed next_fire_at: {}", e))?;
     }
 
-    let target_agent_id = integration_target_for_event(ctx.pool, ctx.agent_id, &integration).await;
-    events::emit(
-        ctx.events,
-        SystemEvent::IntegrationUpdated {
-            id: integration_id.to_string(),
-            agent_id: target_agent_id,
-            kind: "schedule".to_string(),
-            fields_changed: fields_changed.clone(),
-            by: IntegrationActor::Agent(ctx.agent_id.to_string()),
-        },
-    );
-
-    ToolResult::Success(json!({
+    emit_updated(ctx, &integration, &fields_changed).await;
+    Ok(json!({
         "status": "updated",
         "integration_id": integration_id,
         "fields_changed": fields_changed,
@@ -181,7 +116,5 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
 
 /// True if the integration is a one-shot schedule (`config.oneshot == true`).
 pub fn is_oneshot_schedule(integration: &db::Integration) -> bool {
-    ScheduleView::from_config(&integration.config)
-        .map(|v| v.oneshot)
-        .unwrap_or(false)
+    ScheduleView::from_config(&integration.config).is_ok_and(|v| v.oneshot)
 }

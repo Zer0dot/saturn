@@ -1,7 +1,7 @@
 //! read_skill tool — inspect a skill's full procedure (SKILL.md body,
 //! frontmatter, files, owner) before invoking. Read-only; ephemeral-safe.
 
-use super::{ToolContext, ToolResult};
+use super::{Args, ToolContext, ToolOut};
 use crate::skills::{self, load::LoadError};
 use genai::chat::Tool;
 use serde_json::{json, Value};
@@ -26,33 +26,24 @@ pub fn tool() -> Tool {
         }))
 }
 
-pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
+pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolOut {
     if !ctx.skills.enabled {
-        return ToolResult::Error("Skill system is disabled on this canvas.".into());
+        return Err("Skill system is disabled on this canvas.".into());
     }
-    let Some(name) = args.get("name").and_then(|v| v.as_str()) else {
-        return ToolResult::Error("Missing 'name' (the skill to read).".into());
-    };
-
+    let name = args
+        .opt_str("name")
+        .ok_or("Missing 'name' (the skill to read).")?;
     let root = Path::new(&ctx.skills.dir);
-    let (skill, parsed) = match skills::load::load_parsed(ctx.pool, root, name).await {
-        Ok(pair) => pair,
-        Err(LoadError::NotFound) => {
-            return ToolResult::Error(format!(
-                "No skill named '{}'. Use `browse_skills` to see what's available.",
-                name
-            ));
-        }
-        Err(LoadError::Db(e)) => {
-            return ToolResult::Error(format!("DB error looking up skill: {}", e))
-        }
-        Err(LoadError::Read(e)) => {
-            return ToolResult::Error(format!("Failed to read skill '{}': {}", name, e))
-        }
-        Err(LoadError::Malformed(e)) => {
-            return ToolResult::Error(format!("Skill '{}' is malformed: {}", name, e))
-        }
-    };
+    let (skill, parsed) = skills::load::load_parsed(ctx.pool, root, name)
+        .await
+        .map_err(|error| match error {
+            LoadError::NotFound => {
+                format!("No skill named '{name}'. Use `browse_skills` to see what's available.")
+            }
+            LoadError::Db(e) => format!("DB error looking up skill: {e}"),
+            LoadError::Read(e) => format!("Failed to read skill '{name}': {e}"),
+            LoadError::Malformed(e) => format!("Skill '{name}' is malformed: {e}"),
+        })?;
 
     let files: Vec<Value> = skills::storage::list_supporting_files(root, name)
         .unwrap_or_default()
@@ -63,7 +54,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     let frontmatter = serde_json::to_value(&parsed.frontmatter).unwrap_or(Value::Null);
     let owner = super::browse_skills::resolve_owner(ctx, &skill).await;
 
-    ToolResult::Success(json!({
+    Ok(json!({
         "name": skill.name,
         "description": skill.description,
         "when_to_use": skill.when_to_use,

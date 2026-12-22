@@ -1,60 +1,21 @@
-use genai::chat::ChatMessage;
-use serde_json::{json, Value};
-use std::sync::{
-    atomic::{AtomicUsize, Ordering},
-    Arc,
+use crate::common::{
+    anthropic_sse, create_test_agent, create_test_message, llm_requests, mock_llm, run_turn,
+    sse_events, test_app_with_config_and_state, test_config, test_executor,
 };
-use wiremock::{matchers::method, Mock, MockServer, Request, Respond, ResponseTemplate};
+use genai::chat::{ChatMessage, ChatRole};
+use saturn::api::AppState;
+use saturn::db::{self, Agent};
+use saturn::executor::ExecutorContext;
+use saturn::provider_keys::{ProviderKeys, ProviderName};
+use serde_json::{json, Value};
+use std::sync::Arc;
+use wiremock::MockServer;
 
 const MODEL: &str = "claude-opus-4-8";
 
-fn event(value: Value) -> String {
-    format!(
-        "event: {}\ndata: {value}\n\n",
-        value["type"].as_str().unwrap()
-    )
-}
-
+/// Anthropic stream of `blocks`, ending on `tool_use` when one is present.
 pub(super) fn anthropic(blocks: &[Value]) -> String {
-    let mut s = event(
-        json!({"type":"message_start", "message":{"id":"fixture", "type":"message",
-        "role":"assistant", "model":MODEL, "content":[], "usage":{"input_tokens":3,"output_tokens":0}}}),
-    );
-    for (index, block) in blocks.iter().enumerate() {
-        let typ = block["type"].as_str().unwrap();
-        let start = match typ {
-            "thinking" => json!({"type":typ,"thinking":""}),
-            "text" => json!({"type":typ,"text":""}),
-            "tool_use" => json!({"type":typ,"id":block["id"],"name":block["name"],"input":{}}),
-            _ => block.clone(),
-        };
-        s += &event(json!({"type":"content_block_start","index":index,"content_block":start}));
-        let deltas = match typ {
-            "thinking" => vec![
-                json!({"type":"thinking_delta","thinking":block["thinking"]}),
-                json!({"type":"signature_delta","signature":block["signature"]}),
-            ],
-            "text" => vec![json!({"type":"text_delta","text":block["text"]})],
-            "tool_use" => {
-                vec![json!({"type":"input_json_delta","partial_json":block["input"].to_string()})]
-            }
-            _ => vec![],
-        };
-        for delta in deltas {
-            s += &event(json!({"type":"content_block_delta","index":index,"delta":delta}));
-        }
-        s += &event(json!({"type":"content_block_stop","index":index}));
-    }
-    let stop = if blocks.iter().any(|b| b["type"] == "tool_use") {
-        "tool_use"
-    } else {
-        "end_turn"
-    };
-    s += &event(
-        json!({"type":"message_delta","delta":{"stop_reason":stop},"usage":{"output_tokens":5}}),
-    );
-    s += &event(json!({"type":"message_stop"}));
-    s
+    anthropic_sse(blocks, None)
 }
 
 fn signed(text: &str, signature: &str) -> Value {
@@ -69,49 +30,21 @@ fn tool(id: &str) -> Value {
     json!({"type":"tool_use","id":id,"name":"search_agents","input":{"query":"continuity"}})
 }
 
-#[derive(Clone)]
-struct Script {
-    responses: Vec<String>,
-    next: Arc<AtomicUsize>,
+/// A provider scripted with `bodies` and a fresh app with one agent.
+async fn fixture(bodies: Vec<String>) -> (MockServer, AppState, Agent) {
+    let server = mock_llm(bodies).await;
+    let (_, state) = test_app_with_config_and_state(test_config()).await;
+    let agent = create_test_agent(&state.pool, "continuity", None).await;
+    (server, state, agent)
 }
 
-impl Respond for Script {
-    fn respond(&self, _: &Request) -> ResponseTemplate {
-        let index = self.next.fetch_add(1, Ordering::SeqCst);
-        ResponseTemplate::new(200)
-            .insert_header("content-type", "text/event-stream")
-            .set_body_string(
-                self.responses
-                    .get(index)
-                    .expect("unexpected provider request"),
-            )
-    }
+fn executor(state: &AppState, server: &MockServer, model: &str) -> ExecutorContext {
+    test_executor(state, model, &format!("{}/", server.uri()))
 }
 
-async fn server(responses: Vec<String>) -> MockServer {
-    let server = MockServer::start().await;
-    let count = responses.len() as u64;
-    Mock::given(method("POST"))
-        .respond_with(Script {
-            responses,
-            next: Arc::new(AtomicUsize::new(0)),
-        })
-        .expect(count)
-        .mount(&server)
-        .await;
-    server
-}
-
-async fn execute(ctx: &saturn::executor::ExecutorContext, agent: &saturn::db::Agent) {
-    crate::common::create_test_message(&ctx.pool, &agent.id, "continue fixture").await;
-    let (_tx, rx) = tokio::sync::watch::channel(None);
-    tokio::time::timeout(
-        std::time::Duration::from_secs(20),
-        ctx.execute(agent.clone(), rx),
-    )
-    .await
-    .unwrap()
-    .unwrap();
+async fn execute(ctx: &ExecutorContext, agent: &Agent) {
+    create_test_message(&ctx.pool, &agent.id, "continue fixture").await;
+    run_turn(ctx, agent).await;
 }
 
 fn assistant_contents(body: &Value) -> Vec<Value> {
@@ -188,28 +121,19 @@ async fn claude_blocks_survive_executor_sqlite_reload_and_parallel_sequential_co
                 json!({"type":"text","text":"done"}),
             ]
         };
-        let server = server(vec![
+        let (server, state, agent) = fixture(vec![
             anthropic(&first),
             anthropic(&second),
             anthropic(&final_blocks),
             anthropic(&[json!({"type":"text","text":"reloaded"})]),
         ])
         .await;
-        let (_, state) =
-            crate::common::test_app_with_config_and_state(crate::common::test_config()).await;
-        let agent = crate::common::create_test_agent(&state.pool, "continuity", None).await;
-        let client = super::tool_argument_stream::client_builder(format!("{}/", server.uri()))
-            .build()
-            .unwrap();
-        let mut ctx = super::tool_argument_stream::executor(&state, client);
-        ctx.model = Arc::new(MODEL.into());
-        ctx.reasoning_effort = Arc::new("high".into());
-        ctx.provider_keys.write().unwrap().set(
-            saturn::provider_keys::ProviderName::Anthropic,
-            "fixture-key".into(),
-        );
+        let ctx = ExecutorContext {
+            reasoning_effort: Arc::new("high".into()),
+            ..executor(&state, &server, MODEL)
+        };
         execute(&ctx, &agent).await;
-        let history = saturn::db::get_history_messages(&state.pool, &agent.id)
+        let history = db::get_history_messages(&state.pool, &agent.id)
             .await
             .unwrap();
         assert_eq!(
@@ -235,8 +159,7 @@ async fn claude_blocks_survive_executor_sqlite_reload_and_parallel_sequential_co
             serde_json::to_value(&history).unwrap()
         );
         execute(&ctx, &agent).await;
-        let requests = server.received_requests().await.unwrap();
-        let bodies: Vec<Value> = requests.iter().map(|r| r.body_json().unwrap()).collect();
+        let bodies = llm_requests(&server).await;
         assert_eq!(assistant_contents(&bodies[1]), vec![json!(first)]);
         assert_eq!(
             assistant_contents(&bodies[2]),
@@ -276,37 +199,17 @@ async fn claude_opaque_state_is_not_reinterpreted_by_responses_or_gemini() {
         redacted("ANTHROPIC_REDACTED_SENTINEL"),
         json!({"type":"text","text":"done"}),
     ];
-    let responses = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"switched\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"fixture\",\"status\":\"completed\"}}\n\n";
-    let gemini = "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"switched\"}]},\"finishReason\":\"STOP\"}]}\n\n";
-    let server = server(vec![anthropic(&blocks), responses.into(), gemini.into()]).await;
-    let (_, state) =
-        crate::common::test_app_with_config_and_state(crate::common::test_config()).await;
-    let agent = crate::common::create_test_agent(&state.pool, "continuity", None).await;
-    let client = super::tool_argument_stream::client_builder(format!("{}/", server.uri()))
-        .build()
-        .unwrap();
-    let mut ctx = super::tool_argument_stream::executor(&state, client);
-    for (model, provider) in [
-        (MODEL, saturn::provider_keys::ProviderName::Anthropic),
-        (
-            "openai_resp::gpt-5.6",
-            saturn::provider_keys::ProviderName::OpenAI,
-        ),
-        (
-            "gemini-3.1-pro-preview",
-            saturn::provider_keys::ProviderName::Gemini,
-        ),
-    ] {
-        ctx.model = Arc::new(model.into());
-        ctx.provider_keys
-            .write()
-            .unwrap()
-            .set(provider, "fixture-key".into());
-        execute(&ctx, &agent).await;
+    let responses = sse_events(&[
+        json!({"type":"response.output_text.delta","delta":"switched"}),
+        json!({"type":"response.completed","response":{"id":"fixture","status":"completed"}}),
+    ]);
+    let switched = gemini(json!([{"text":"switched"}]));
+    let (server, state, agent) = fixture(vec![anthropic(&blocks), responses, switched]).await;
+    for model in [MODEL, "openai_resp::gpt-5.6", "gemini-3.1-pro-preview"] {
+        execute(&executor(&state, &server, model), &agent).await;
     }
-    let requests = server.received_requests().await.unwrap();
-    for request in &requests[1..] {
-        let body = String::from_utf8(request.body.clone()).unwrap();
+    for body in &llm_requests(&server).await[1..] {
+        let body = body.to_string();
         for sentinel in [
             "ANTHROPIC_SIGNATURE_SENTINEL",
             "ANTHROPIC_REDACTED_SENTINEL",
@@ -320,7 +223,7 @@ async fn claude_opaque_state_is_not_reinterpreted_by_responses_or_gemini() {
         }
         assert!(body.contains("done"));
     }
-    let history = saturn::db::get_history_messages(&state.pool, &agent.id)
+    let history = db::get_history_messages(&state.pool, &agent.id)
         .await
         .unwrap();
     let persisted = serde_json::to_string(&history).unwrap();
@@ -339,42 +242,28 @@ async fn opaque_only_final_state_survives_without_inventing_answer_text() {
         vec![redacted("opaque-final")],
         vec![],
     ] {
-        let server = server(vec![
+        let (server, state, agent) = fixture(vec![
             anthropic(&blocks),
             anthropic(&[json!({"type":"text","text":"next"})]),
         ])
         .await;
-        let (_, state) =
-            crate::common::test_app_with_config_and_state(crate::common::test_config()).await;
-        let agent = crate::common::create_test_agent(&state.pool, "continuity", None).await;
-        let client = super::tool_argument_stream::client_builder(format!("{}/", server.uri()))
-            .build()
-            .unwrap();
-        let mut ctx = super::tool_argument_stream::executor(&state, client);
-        ctx.model = Arc::new(MODEL.into());
-        ctx.provider_keys.write().unwrap().set(
-            saturn::provider_keys::ProviderName::Anthropic,
-            "fixture-key".into(),
-        );
+        let ctx = executor(&state, &server, MODEL);
         execute(&ctx, &agent).await;
-        let history = saturn::db::get_history_messages(&state.pool, &agent.id)
+        let history = db::get_history_messages(&state.pool, &agent.id)
             .await
             .unwrap();
         assert!(history
             .iter()
-            .filter(|m| m.role == genai::chat::ChatRole::Assistant)
+            .filter(|m| m.role == ChatRole::Assistant)
             .all(|m| m.content.first_text().is_none_or(str::is_empty)));
         execute(&ctx, &agent).await;
-        let requests = server.received_requests().await.unwrap();
         let expected = if blocks.is_empty() {
             vec![]
         } else {
             vec![json!(blocks)]
         };
-        assert_eq!(
-            assistant_contents(&requests[1].body_json().unwrap()),
-            expected
-        );
+        let requests = llm_requests(&server).await;
+        assert_eq!(assistant_contents(&requests[1]), expected, "{blocks:?}");
     }
 }
 
@@ -382,13 +271,14 @@ fn responses_tool() -> String {
     let reasoning = json!({"type":"reasoning","id":"rs_fixture","summary":[],"encrypted_content":"RESPONSES_OPAQUE"});
     let call = json!({"type":"function_call","id":"fc_fixture","call_id":"response_call",
         "name":"search_agents","arguments":"{}","status":"completed"});
-    event(json!({"type":"response.output_item.added","output_index":0,"item":reasoning}))
-        + &event(json!({"type":"response.output_item.done","output_index":0,"item":reasoning}))
-        + &event(json!({"type":"response.output_item.added","output_index":1,"item":call}))
-        + &event(json!({"type":"response.output_item.done","output_index":1,"item":call}))
-        + &event(
-            json!({"type":"response.completed","response":{"id":"fixture","status":"completed","model":"gpt-5.6","output":[reasoning,call]}}),
-        )
+    sse_events(&[
+        json!({"type":"response.output_item.added","output_index":0,"item":reasoning}),
+        json!({"type":"response.output_item.done","output_index":0,"item":reasoning}),
+        json!({"type":"response.output_item.added","output_index":1,"item":call}),
+        json!({"type":"response.output_item.done","output_index":1,"item":call}),
+        json!({"type":"response.completed","response":{"id":"fixture","status":"completed",
+            "model":"gpt-5.6","output":[reasoning,call]}}),
+    ])
 }
 
 fn gemini(parts: Value) -> String {
@@ -414,16 +304,16 @@ fn compatible(tool: bool) -> String {
 
 #[tokio::test]
 async fn native_responses_gemini_and_compatible_continuations_keep_their_own_state() {
-    use saturn::provider_keys::ProviderName;
     for (model, provider, first, last, sentinel) in [
         (
             "openai_resp::gpt-5.6",
             ProviderName::OpenAI,
             responses_tool(),
-            event(json!({"type":"response.output_text.delta","delta":"done"}))
-                + &event(
-                    json!({"type":"response.completed","response":{"id":"fixture","status":"completed","model":"gpt-5.6"}}),
-                ),
+            sse_events(&[
+                json!({"type":"response.output_text.delta","delta":"done"}),
+                json!({"type":"response.completed","response":{"id":"fixture",
+                    "status":"completed","model":"gpt-5.6"}}),
+            ]),
             "RESPONSES_OPAQUE",
         ),
         (
@@ -450,34 +340,24 @@ async fn native_responses_gemini_and_compatible_continuations_keep_their_own_sta
             "COMPATIBLE_REASONING",
         ),
     ] {
-        let server = server(vec![first, last]).await;
-        let (_, state) =
-            crate::common::test_app_with_config_and_state(crate::common::test_config()).await;
-        let agent = crate::common::create_test_agent(&state.pool, "continuity", None).await;
-        let client = super::tool_argument_stream::client_builder(format!("{}/", server.uri()))
-            .build()
-            .unwrap();
-        let mut ctx = super::tool_argument_stream::executor(&state, client);
-        ctx.model = Arc::new(model.into());
-        ctx.provider_keys
-            .write()
-            .unwrap()
-            .set(provider, "fixture-key".into());
+        let (server, state, agent) = fixture(vec![first, last]).await;
+        let ctx = executor(&state, &server, model);
+        // Only `provider` holds a key: `openai::kimi-*` must use Moonshot's slot.
+        let mut keys = ProviderKeys::empty();
+        keys.set(provider, "test-key".into());
+        *ctx.provider_keys.write().unwrap() = keys;
         execute(&ctx, &agent).await;
-        let requests = server.received_requests().await.unwrap();
+        let requests = llm_requests(&server).await;
         assert_eq!(
             requests.len(),
             2,
-            "{model}: agent={:?} history={}",
-            saturn::db::get_agent(&state.pool, &agent.id).await.unwrap(),
-            serde_json::to_string(
-                &saturn::db::get_history_messages(&state.pool, &agent.id)
-                    .await
-                    .unwrap()
-            )
-            .unwrap()
+            "{model}: agent={:?} history={:?}",
+            db::get_agent(&state.pool, &agent.id).await.unwrap(),
+            db::get_history_messages(&state.pool, &agent.id)
+                .await
+                .unwrap()
         );
-        let body: Value = requests[1].body_json().unwrap();
+        let body = &requests[1];
         let serialized = body.to_string();
         assert_eq!(
             serialized.matches(sentinel).count(),

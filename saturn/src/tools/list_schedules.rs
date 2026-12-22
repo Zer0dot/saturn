@@ -3,7 +3,7 @@
 //! Lists schedules visible to the caller (created or targeted); used to audit
 //! upcoming cron triggers or pick the right `integration_id` for updates.
 
-use super::{ToolContext, ToolResult};
+use super::{integration_auth::visible_integrations, ToolContext, ToolOut};
 use crate::db;
 use crate::scheduler::ScheduleView;
 use genai::chat::Tool;
@@ -29,38 +29,20 @@ pub fn tool() -> Tool {
         }))
 }
 
-pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
-    let creator_only = args
-        .get("creator_only")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-
-    let schedules =
-        match db::list_integrations_of_kind_visible_to_agent(ctx.pool, "schedule", ctx.agent_id)
-            .await
-        {
-            Ok(s) => s,
-            Err(e) => return ToolResult::Error(format!("DB error: {}", e)),
-        };
-
-    // Batched query for all target agent IDs, avoiding one query per schedule.
-    let ids: Vec<String> = schedules.iter().map(|s| s.id.clone()).collect();
+pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolOut {
+    let schedules = visible_integrations(ctx, "schedule", args).await?;
+    let ids: Vec<String> = schedules.iter().map(|(s, _)| s.id.clone()).collect();
     let mut agents_by_integration = db::list_agents_for_integrations(ctx.pool, &ids)
         .await
         .unwrap_or_default();
-
-    let mut out = Vec::with_capacity(schedules.len());
-    for s in &schedules {
-        let is_creator = s.created_by_kind == "agent" && s.created_by_id == ctx.agent_id;
-        if creator_only && !is_creator {
-            continue;
-        }
-
-        let target_agent_ids = agents_by_integration.remove(&s.id).unwrap_or_default();
-        out.push(schedule_summary(s, target_agent_ids, is_creator));
-    }
-
-    ToolResult::Success(json!({ "schedules": out, "count": out.len() }))
+    let out: Vec<Value> = schedules
+        .iter()
+        .map(|(s, is_creator)| {
+            let target_agent_ids = agents_by_integration.remove(&s.id).unwrap_or_default();
+            schedule_summary(s, target_agent_ids, *is_creator)
+        })
+        .collect();
+    Ok(json!({ "schedules": out, "count": out.len() }))
 }
 
 /// Per-schedule JSON. A config parse failure yields an explicit error row,

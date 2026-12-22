@@ -10,8 +10,7 @@ pub async fn upsert_file_read(
     file_path: &str,
     file_hash: &str,
 ) -> Result<FileRead, sqlx::Error> {
-    let ts = now();
-
+    let read_at = now();
     sqlx::query(
         "INSERT OR REPLACE INTO file_reads (agent_id, file_path, file_hash, read_at)
          VALUES (?, ?, ?, ?)",
@@ -19,15 +18,14 @@ pub async fn upsert_file_read(
     .bind(agent_id)
     .bind(file_path)
     .bind(file_hash)
-    .bind(ts)
+    .bind(read_at)
     .execute(pool)
     .await?;
-
     Ok(FileRead {
         agent_id: agent_id.to_string(),
         file_path: file_path.to_string(),
         file_hash: file_hash.to_string(),
-        read_at: ts,
+        read_at,
     })
 }
 
@@ -37,7 +35,7 @@ pub async fn get_file_read(
     agent_id: &str,
     file_path: &str,
 ) -> Result<Option<FileRead>, sqlx::Error> {
-    sqlx::query_as::<_, FileReadRow>(
+    sqlx::query_as(
         "SELECT agent_id, file_path, file_hash, read_at
          FROM file_reads
          WHERE agent_id = ? AND file_path = ?",
@@ -46,12 +44,4 @@ pub async fn get_file_read(
     .bind(file_path)
     .fetch_optional(pool)
     .await
-    .map(|opt| {
-        opt.map(|row| FileRead {
-            agent_id: row.agent_id,
-            file_path: row.file_path,
-            file_hash: row.file_hash,
-            read_at: row.read_at,
-        })
-    })
 }

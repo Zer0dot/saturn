@@ -1,4 +1,5 @@
 use crate::db::models::*;
+use sqlx::sqlite::SqliteRow;
 use sqlx::SqlitePool;
 
 use super::agents::{row_to_agent, AGENT_COLUMNS_A};
@@ -11,34 +12,93 @@ pub(super) const INTEGRATION_COLUMNS: &str = "id, kind, node_type, title, config
 
 const INTEGRATION_COLUMNS_I: &str = "i.id, i.kind, i.node_type, i.title, i.config, i.discoverable, i.scope, i.created_by_kind, i.created_by_id, i.credential_id, i.next_fire_at, i.last_fire_at, i.created_at, i.updated_at";
 
-pub(super) fn row_to_integration(r: IntegrationRow) -> Integration {
-    let config = match serde_json::from_str(&r.config) {
-        Ok(v) => v,
-        Err(e) => {
-            tracing::warn!(
-                integration_id = %r.id,
-                error = %e,
-                "Integration config JSON failed to parse; falling back to empty object"
-            );
-            serde_json::Value::default()
-        }
-    };
-    Integration {
-        id: r.id,
-        kind: r.kind,
-        node_type: r.node_type,
-        title: r.title,
-        config,
-        discoverable: r.discoverable != 0,
-        scope: r.scope,
-        created_by_kind: r.created_by_kind,
-        created_by_id: r.created_by_id,
-        credential_id: r.credential_id,
-        next_fire_at: r.next_fire_at,
-        last_fire_at: r.last_fire_at,
-        created_at: r.created_at,
-        updated_at: r.updated_at,
+fn parse_config(integration_id: &str, config: &str) -> serde_json::Value {
+    serde_json::from_str(config).unwrap_or_else(|error| {
+        tracing::warn!(
+            integration_id,
+            %error,
+            "Integration config JSON failed to parse; falling back to empty object"
+        );
+        serde_json::Value::default()
+    })
+}
+
+impl<'r> sqlx::FromRow<'r, SqliteRow> for Integration {
+    fn from_row(row: &'r SqliteRow) -> Result<Self, sqlx::Error> {
+        let r = IntegrationRow::from_row(row)?;
+        Ok(Self {
+            config: parse_config(&r.id, &r.config),
+            id: r.id,
+            kind: r.kind,
+            node_type: r.node_type,
+            title: r.title,
+            discoverable: r.discoverable != 0,
+            scope: r.scope,
+            created_by_kind: r.created_by_kind,
+            created_by_id: r.created_by_id,
+            credential_id: r.credential_id,
+            next_fire_at: r.next_fire_at,
+            last_fire_at: r.last_fire_at,
+            created_at: r.created_at,
+            updated_at: r.updated_at,
+        })
     }
+}
+
+struct NewIntegration<'a> {
+    kind: &'a str,
+    node_type: &'a str,
+    title: &'a str,
+    config: &'a str,
+    discoverable: bool,
+    scope: &'a str,
+    created_by_kind: &'a str,
+    created_by_id: &'a str,
+    next_fire_at: Option<i64>,
+    webhook_token: Option<&'a str>,
+}
+
+async fn insert_integration<'e>(
+    executor: impl sqlx::SqliteExecutor<'e>,
+    new: NewIntegration<'_>,
+) -> Result<Integration, sqlx::Error> {
+    let id = new_id();
+    let ts = now();
+    sqlx::query(
+        "INSERT INTO integrations (id, kind, node_type, title, config, discoverable, scope, created_by_kind, created_by_id, credential_id, next_fire_at, last_fire_at, webhook_token, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, ?, ?, ?)",
+    )
+    .bind(&id)
+    .bind(new.kind)
+    .bind(new.node_type)
+    .bind(new.title)
+    .bind(new.config)
+    .bind(new.discoverable as i64)
+    .bind(new.scope)
+    .bind(new.created_by_kind)
+    .bind(new.created_by_id)
+    .bind(new.next_fire_at)
+    .bind(new.webhook_token)
+    .bind(ts)
+    .bind(ts)
+    .execute(executor)
+    .await?;
+    Ok(Integration {
+        config: parse_config(&id, new.config),
+        id,
+        kind: new.kind.to_string(),
+        node_type: new.node_type.to_string(),
+        title: new.title.to_string(),
+        discoverable: new.discoverable,
+        scope: new.scope.to_string(),
+        created_by_kind: new.created_by_kind.to_string(),
+        created_by_id: new.created_by_id.to_string(),
+        credential_id: None,
+        next_fire_at: new.next_fire_at,
+        last_fire_at: None,
+        created_at: ts,
+        updated_at: ts,
+    })
 }
 
 pub async fn create_integration(
@@ -52,54 +112,19 @@ pub async fn create_integration(
     created_by_kind: &str,
     created_by_id: &str,
 ) -> Result<Integration, sqlx::Error> {
-    let id = new_id();
-    let ts = now();
-
-    sqlx::query(
-        "INSERT INTO integrations (id, kind, node_type, title, config, discoverable, scope, created_by_kind, created_by_id, credential_id, next_fire_at, last_fire_at, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?)",
-    )
-    .bind(&id)
-    .bind(kind)
-    .bind(node_type)
-    .bind(title)
-    .bind(config)
-    .bind(discoverable as i64)
-    .bind(scope)
-    .bind(created_by_kind)
-    .bind(created_by_id)
-    .bind(ts)
-    .bind(ts)
-    .execute(pool)
-    .await?;
-
-    Ok(Integration {
-        config: parse_new_config(&id, config),
-        id,
-        kind: kind.to_string(),
-        node_type: node_type.to_string(),
-        title: title.to_string(),
+    let new = NewIntegration {
+        kind,
+        node_type,
+        title,
+        config,
         discoverable,
-        scope: scope.to_string(),
-        created_by_kind: created_by_kind.to_string(),
-        created_by_id: created_by_id.to_string(),
-        credential_id: None,
+        scope,
+        created_by_kind,
+        created_by_id,
         next_fire_at: None,
-        last_fire_at: None,
-        created_at: ts,
-        updated_at: ts,
-    })
-}
-
-fn parse_new_config(id: &str, config: &str) -> serde_json::Value {
-    serde_json::from_str(config).unwrap_or_else(|e| {
-        tracing::warn!(
-            integration_id = %id,
-            error = %e,
-            "Integration created with unparseable config JSON; returning empty object"
-        );
-        serde_json::Value::default()
-    })
+        webhook_token: None,
+    };
+    insert_integration(pool, new).await
 }
 
 /// A discoverable `self_only` integration plus its first agent attachment.
@@ -137,25 +162,22 @@ pub async fn create_attached_integration(
     pool: &SqlitePool,
     new: &NewAttachedIntegration<'_>,
 ) -> Result<Integration, sqlx::Error> {
-    let id = new_id();
-    let ts = now();
     let mut tx = pool.begin().await?;
-    sqlx::query(
-        "INSERT INTO integrations (id, kind, node_type, title, config, discoverable, scope, created_by_kind, created_by_id, credential_id, next_fire_at, last_fire_at, webhook_token, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, 1, 'self_only', ?, ?, NULL, ?, NULL, ?, ?, ?)",
+    let row = insert_integration(
+        &mut *tx,
+        NewIntegration {
+            kind: new.kind,
+            node_type: new.kind,
+            title: new.title,
+            config: new.config,
+            discoverable: true,
+            scope: "self_only",
+            created_by_kind: new.created_by_kind,
+            created_by_id: new.created_by_id,
+            next_fire_at: new.next_fire_at,
+            webhook_token: new.webhook_token,
+        },
     )
-    .bind(&id)
-    .bind(new.kind)
-    .bind(new.kind)
-    .bind(new.title)
-    .bind(new.config)
-    .bind(new.created_by_kind)
-    .bind(new.created_by_id)
-    .bind(new.next_fire_at)
-    .bind(new.webhook_token)
-    .bind(ts)
-    .bind(ts)
-    .execute(&mut *tx)
     .await?;
     sqlx::query(
         "INSERT INTO agent_integrations (id, agent_id, integration_id, created_at)
@@ -163,28 +185,12 @@ pub async fn create_attached_integration(
     )
     .bind(new_id())
     .bind(new.agent_id)
-    .bind(&id)
-    .bind(ts)
+    .bind(&row.id)
+    .bind(row.created_at)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-
-    Ok(Integration {
-        config: parse_new_config(&id, new.config),
-        id,
-        kind: new.kind.to_string(),
-        node_type: new.kind.to_string(),
-        title: new.title.to_string(),
-        discoverable: true,
-        scope: "self_only".to_string(),
-        created_by_kind: new.created_by_kind.to_string(),
-        created_by_id: new.created_by_id.to_string(),
-        credential_id: None,
-        next_fire_at: new.next_fire_at,
-        last_fire_at: None,
-        created_at: ts,
-        updated_at: ts,
-    })
+    Ok(row)
 }
 
 pub async fn get_integration(
@@ -192,11 +198,7 @@ pub async fn get_integration(
     id: &str,
 ) -> Result<Option<Integration>, sqlx::Error> {
     let sql = format!("SELECT {INTEGRATION_COLUMNS} FROM integrations WHERE id = ?");
-    sqlx::query_as::<_, IntegrationRow>(&sql)
-        .bind(id)
-        .fetch_optional(pool)
-        .await
-        .map(|opt| opt.map(row_to_integration))
+    sqlx::query_as(&sql).bind(id).fetch_optional(pool).await
 }
 
 /// Whether `agent_id` created `int_id` or has it attached — the same reach
@@ -224,10 +226,7 @@ pub async fn agent_can_reach_integration(
 
 pub async fn list_integrations(pool: &SqlitePool) -> Result<Vec<Integration>, sqlx::Error> {
     let sql = format!("SELECT {INTEGRATION_COLUMNS} FROM integrations ORDER BY created_at");
-    sqlx::query_as::<_, IntegrationRow>(&sql)
-        .fetch_all(pool)
-        .await
-        .map(|rows| rows.into_iter().map(row_to_integration).collect())
+    sqlx::query_as(&sql).fetch_all(pool).await
 }
 
 pub async fn update_integration(
@@ -237,32 +236,17 @@ pub async fn update_integration(
     config: Option<&str>,
     discoverable: Option<bool>,
 ) -> Result<Option<Integration>, sqlx::Error> {
-    let ts = now();
-    let mut sets = vec!["updated_at = ?"];
-    if title.is_some() {
-        sets.push("title = ?");
-    }
-    if config.is_some() {
-        sets.push("config = ?");
-    }
-    if discoverable.is_some() {
-        sets.push("discoverable = ?");
-    }
-
-    let sql = format!("UPDATE integrations SET {} WHERE id = ?", sets.join(", "));
-    let mut query = sqlx::query(&sql).bind(ts);
-    if let Some(t) = title {
-        query = query.bind(t);
-    }
-    if let Some(c) = config {
-        query = query.bind(c);
-    }
-    if let Some(d) = discoverable {
-        query = query.bind(d as i64);
-    }
-    query = query.bind(id);
-
-    let result = query.execute(pool).await?;
+    let result = sqlx::query(
+        "UPDATE integrations SET updated_at = ?, title = COALESCE(?, title), \
+         config = COALESCE(?, config), discoverable = COALESCE(?, discoverable) WHERE id = ?",
+    )
+    .bind(now())
+    .bind(title)
+    .bind(config)
+    .bind(discoverable.map(i64::from))
+    .bind(id)
+    .execute(pool)
+    .await?;
     if result.rows_affected() == 0 {
         return Ok(None);
     }
@@ -349,31 +333,23 @@ pub async fn search_integrations(
     node_type: Option<&str>,
     limit: i64,
 ) -> Result<Vec<Integration>, sqlx::Error> {
-    let mut sql = format!(
+    let sql = format!(
         "SELECT {INTEGRATION_COLUMNS} FROM integrations \
          WHERE discoverable = 1 \
-           AND (scope = 'shared' OR (created_by_kind = 'agent' AND created_by_id = ?))"
+           AND (scope = 'shared' OR (created_by_kind = 'agent' AND created_by_id = ?)) \
+           AND (? IS NULL OR title LIKE '%' || ? || '%') \
+           AND (? IS NULL OR node_type = ?) \
+         ORDER BY created_at LIMIT ?"
     );
-    if query.is_some() {
-        sql.push_str(" AND title LIKE '%' || ? || '%'");
-    }
-    if node_type.is_some() {
-        sql.push_str(" AND node_type = ?");
-    }
-    sql.push_str(" ORDER BY created_at LIMIT ?");
-
-    let mut q = sqlx::query_as::<_, IntegrationRow>(&sql).bind(caller_agent_id);
-    if let Some(qry) = query {
-        q = q.bind(qry);
-    }
-    if let Some(nt) = node_type {
-        q = q.bind(nt);
-    }
-    q = q.bind(limit);
-
-    q.fetch_all(pool)
+    sqlx::query_as(&sql)
+        .bind(caller_agent_id)
+        .bind(query)
+        .bind(query)
+        .bind(node_type)
+        .bind(node_type)
+        .bind(limit)
+        .fetch_all(pool)
         .await
-        .map(|rows| rows.into_iter().map(row_to_integration).collect())
 }
 
 /// Integrations of `kind` visible to the caller: created by the caller, or
@@ -393,13 +369,12 @@ pub async fn list_integrations_of_kind_visible_to_agent(
            ) \
          ORDER BY created_at"
     );
-    sqlx::query_as::<_, IntegrationRow>(&sql)
+    sqlx::query_as(&sql)
         .bind(kind)
         .bind(agent_id)
         .bind(agent_id)
         .fetch_all(pool)
         .await
-        .map(|rows| rows.into_iter().map(row_to_integration).collect())
 }
 
 /// Detach the caller from an integration; deletes the row too if no agents
@@ -451,21 +426,7 @@ pub async fn detach_or_delete_integration(
 }
 
 pub async fn delete_integration(pool: &SqlitePool, id: &str) -> Result<bool, sqlx::Error> {
-    // Atomic: a crash mid-way would otherwise orphan agent_integrations rows.
-    let mut tx = pool.begin().await?;
-
-    sqlx::query("DELETE FROM agent_integrations WHERE integration_id = ?")
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
-
-    let result = sqlx::query("DELETE FROM integrations WHERE id = ?")
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
-
-    tx.commit().await?;
-    Ok(result.rows_affected() > 0)
+    Ok(delete_integrations_atomic(pool, &[id.to_string()]).await? > 0)
 }
 
 /// Delete several integrations (+ links) in one transaction — a partial
@@ -523,7 +484,7 @@ pub async fn get_integrations_for_agent(
     pool: &SqlitePool,
     agent_id: &str,
 ) -> Result<Vec<Integration>, sqlx::Error> {
-    sqlx::query_as::<_, IntegrationRow>(&format!(
+    sqlx::query_as(&format!(
         "SELECT {INTEGRATION_COLUMNS_I} \
          FROM integrations i \
          JOIN agent_integrations ai ON ai.integration_id = i.id \
@@ -532,27 +493,13 @@ pub async fn get_integrations_for_agent(
     .bind(agent_id)
     .fetch_all(pool)
     .await
-    .map(|rows| rows.into_iter().map(row_to_integration).collect())
 }
 
-/// Row for `get_integrations_with_creators_for_agent`: integration columns
-/// plus creator display_name (None for agent creators or deleted users).
+/// Creator display_name is None for agent creators or deleted users.
 #[derive(sqlx::FromRow)]
 struct IntegrationWithCreatorRow {
-    id: String,
-    kind: String,
-    node_type: String,
-    title: String,
-    config: String,
-    discoverable: i64,
-    scope: String,
-    created_by_kind: String,
-    created_by_id: String,
-    credential_id: Option<String>,
-    next_fire_at: Option<i64>,
-    last_fire_at: Option<i64>,
-    created_at: i64,
-    updated_at: i64,
+    #[sqlx(flatten)]
+    integration: Integration,
     creator_display_name: Option<String>,
 }
 
@@ -570,28 +517,9 @@ pub async fn get_integrations_with_creators_for_agent(
     .bind(agent_id)
     .fetch_all(pool)
     .await?;
-
     Ok(rows
         .into_iter()
-        .map(|r| {
-            let integration_row = IntegrationRow {
-                id: r.id,
-                kind: r.kind,
-                node_type: r.node_type,
-                title: r.title,
-                config: r.config,
-                discoverable: r.discoverable,
-                scope: r.scope,
-                created_by_kind: r.created_by_kind,
-                created_by_id: r.created_by_id,
-                credential_id: r.credential_id,
-                next_fire_at: r.next_fire_at,
-                last_fire_at: r.last_fire_at,
-                created_at: r.created_at,
-                updated_at: r.updated_at,
-            };
-            (row_to_integration(integration_row), r.creator_display_name)
-        })
+        .map(|r| (r.integration, r.creator_display_name))
         .collect())
 }
 
@@ -647,85 +575,140 @@ pub async fn list_agents_for_integrations(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+    use std::collections::HashSet;
 
-    async fn test_pool() -> SqlitePool {
-        let options = SqliteConnectOptions::new()
-            .filename(":memory:")
-            .create_if_missing(true)
-            .foreign_keys(true);
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(options)
+    #[tokio::test]
+    async fn search_filters_and_hides_other_agents_private_rows() {
+        let pool = crate::test_support::pool().await;
+        let me = crate::test_support::agent(&pool, "me").await.id;
+        let other = crate::test_support::agent(&pool, "other").await.id;
+        for (kind, title, discoverable, scope, creator) in [
+            ("http", "deploy api", true, "shared", &other),
+            ("mcp", "deploy tools", true, "shared", &other),
+            ("mcp", "notes", true, "shared", &other),
+            ("http", "deploy mine", true, "self_only", &me),
+            ("http", "deploy theirs", true, "self_only", &other),
+            ("mcp", "deploy pending", true, "pending_review", &other),
+            ("mcp", "deploy unlisted", false, "shared", &other),
+        ] {
+            create_integration(
+                &pool,
+                kind,
+                kind,
+                title,
+                "{}",
+                discoverable,
+                scope,
+                "agent",
+                creator,
+            )
             .await
-            .expect("test pool");
-        crate::db::run_migrations(&pool).await.expect("migrations");
-        pool
+            .unwrap();
+        }
+        // A user sharing the caller's id is not the caller.
+        create_integration(
+            &pool,
+            "http",
+            "http",
+            "deploy user",
+            "{}",
+            true,
+            "self_only",
+            "user",
+            &me,
+        )
+        .await
+        .unwrap();
+
+        let all = ["deploy api", "deploy tools", "notes", "deploy mine"];
+        for (query, node_type, limit, expected) in [
+            (None, None, 10, &all[..]),
+            (Some("DEPLOY"), None, 10, &[all[0], all[1], all[3]]),
+            (None, Some("mcp"), 10, &all[1..3]),
+            (Some("deploy"), Some("mcp"), 10, &all[1..2]),
+            (Some("mcp"), None, 10, &[]),
+            (None, None, 1, &all[..1]),
+        ] {
+            let found = search_integrations(&pool, &me, query, node_type, limit)
+                .await
+                .unwrap();
+            let titles: Vec<&str> = found.iter().map(|i| i.title.as_str()).collect();
+            assert_eq!(titles, expected, "{query:?} {node_type:?} {limit}");
+        }
+    }
+
+    #[tokio::test]
+    async fn creator_name_is_joined_for_users_only() {
+        let pool = crate::test_support::pool().await;
+        let agent = crate::test_support::agent(&pool, "worker").await.id;
+        let alice = crate::db::create_user(&pool, "alice").await.unwrap().id;
+        for (kind, id) in [("user", &alice), ("user", &agent), ("agent", &alice)] {
+            let row = create_integration(
+                &pool,
+                "http",
+                "http",
+                "t",
+                "{\"a\":1}",
+                true,
+                "shared",
+                kind,
+                id,
+            )
+            .await
+            .unwrap();
+            create_agent_integration(&pool, &agent, &row.id)
+                .await
+                .unwrap();
+        }
+        let rows = get_integrations_with_creators_for_agent(&pool, &agent)
+            .await
+            .unwrap();
+        let creators: Vec<_> = rows.iter().map(|(_, name)| name.as_deref()).collect();
+        assert_eq!(creators, [Some("alice"), None, None]);
+        assert_eq!(rows[0].0.created_by_id, alice);
+        assert_eq!(rows[0].0.config, serde_json::json!({"a": 1}));
     }
 
     /// Batched lookup must match per-id `get_agents_for_integration` results.
     #[tokio::test]
     async fn batched_lookup_matches_per_integration_lookup() {
-        let pool = test_pool().await;
-        let a1 = crate::db::create_agent(&pool, crate::db::NewAgent::new("agent-one"))
+        let pool = crate::test_support::pool().await;
+        let a1 = crate::test_support::agent(&pool, "agent-one").await;
+        let a2 = crate::test_support::agent(&pool, "agent-two").await;
+        let mut ids = Vec::new();
+        for title in ["int-a", "int-b", "int-c"] {
+            let row = create_integration(
+                &pool, "http", "http", title, "{}", true, "shared", "agent", &a1.id,
+            )
             .await
-            .expect("agent one");
-        let a2 = crate::db::create_agent(&pool, crate::db::NewAgent::new("agent-two"))
-            .await
-            .expect("agent two");
+            .expect("create integration");
+            ids.push(row.id);
+        }
+        for (agent, int_id) in [(&a1, &ids[0]), (&a1, &ids[1]), (&a2, &ids[1])] {
+            create_agent_integration(&pool, &agent.id, int_id)
+                .await
+                .expect("attach");
+        }
 
-        let int_a = create_integration(
-            &pool, "http", "http", "int-a", "{}", true, "shared", "agent", &a1.id,
-        )
-        .await
-        .expect("int a");
-        let int_b = create_integration(
-            &pool, "http", "http", "int-b", "{}", true, "shared", "agent", &a1.id,
-        )
-        .await
-        .expect("int b");
-        let int_c = create_integration(
-            &pool, "http", "http", "int-c", "{}", true, "shared", "agent", &a1.id,
-        )
-        .await
-        .expect("int c");
-
-        create_agent_integration(&pool, &a1.id, &int_a.id)
-            .await
-            .expect("attach a1-intA");
-        create_agent_integration(&pool, &a1.id, &int_b.id)
-            .await
-            .expect("attach a1-intB");
-        create_agent_integration(&pool, &a2.id, &int_b.id)
-            .await
-            .expect("attach a2-intB");
-
-        let ids = vec![int_a.id.clone(), int_b.id.clone(), int_c.id.clone()];
         let batched = list_agents_for_integrations(&pool, &ids)
             .await
             .expect("batched lookup");
-
         for int_id in &ids {
-            let per_id: std::collections::HashSet<String> =
-                get_agents_for_integration(&pool, int_id)
-                    .await
-                    .expect("per-id lookup")
-                    .into_iter()
-                    .map(|a| a.id)
-                    .collect();
-            let from_batch: std::collections::HashSet<String> = batched
-                .get(int_id)
-                .cloned()
-                .unwrap_or_default()
+            let per_id: HashSet<String> = get_agents_for_integration(&pool, int_id)
+                .await
+                .expect("per-id lookup")
                 .into_iter()
+                .map(|a| a.id)
                 .collect();
+            let from_batch: HashSet<String> =
+                batched.get(int_id).into_iter().flatten().cloned().collect();
             assert_eq!(from_batch, per_id, "agent set mismatch for {int_id}");
         }
         assert!(
-            !batched.contains_key(&int_c.id),
+            !batched.contains_key(&ids[2]),
             "unattached integration must be absent from the map"
         );
-        assert_eq!(batched.get(&int_b.id).map(Vec::len), Some(2));
+        assert_eq!(batched.get(&ids[1]).map(Vec::len), Some(2));
 
         let empty = list_agents_for_integrations(&pool, &[])
             .await

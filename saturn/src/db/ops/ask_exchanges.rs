@@ -1,9 +1,7 @@
 //! Durable side conversations. A round's hidden execution, frozen context,
 //! callback, inbox message and deduplication key become visible in one commit.
 use super::{agents, callbacks, history, messages, new_id, now};
-use crate::db::{
-    Agent, Callback, CallbackRow, CallbackStatus, Message, MessageSender, MessageType,
-};
+use crate::db::{Agent, Callback, CallbackStatus, Message, MessageSender, MessageType};
 use genai::chat::{ChatMessage, ChatRole};
 use sqlx::{SqliteConnection, SqlitePool};
 
@@ -125,14 +123,13 @@ pub async fn get_ask_exchange(
 ) -> Result<AskExchange, AskExchangeError> {
     let mut tx = pool.begin().await?;
     let state = exchange_on(&mut tx, fork_id).await?;
-    let rows = sqlx::query_as::<_, CallbackRow>(&format!(
+    let mut turns: Vec<Callback> = sqlx::query_as(&format!(
         "{} JOIN ask_rounds r ON r.callback_id = c.id WHERE r.exchange_id = ? ORDER BY r.round ASC",
         callbacks::CALLBACK_SELECT_WITH_TARGET,
     ))
     .bind(&state.exchange_id)
     .fetch_all(&mut *tx)
     .await?;
-    let mut turns: Vec<_> = rows.into_iter().map(callbacks::row_to_callback).collect();
     if turns.is_empty() {
         turns.push(
             callbacks::get_callback(&mut *tx, &state.exchange_id)
@@ -251,21 +248,7 @@ pub async fn create_ask_follow_up(
     if state.promoted_agent_id.is_some() {
         return Err(AskExchangeError::Promoted);
     }
-    let latest = agents::get_agent(&mut *tx, &state.latest_fork_id)
-        .await?
-        .ok_or(AskExchangeError::NotAsk)?;
-    let callback = callbacks::get_callback(
-        &mut *tx,
-        latest
-            .spawn_callback_id
-            .as_deref()
-            .ok_or(AskExchangeError::NotAsk)?,
-    )
-    .await?
-    .ok_or(AskExchangeError::NotAsk)?;
-    if callback.status == CallbackStatus::Pending {
-        return Err(AskExchangeError::Pending);
-    }
+    let (latest, callback) = settled_latest_round(&mut tx, &state).await?;
     let rows = history::load_history_snapshot_on(&mut tx, &latest.id)
         .await?
         .ok_or(AskExchangeError::NotAsk)?
@@ -289,6 +272,27 @@ pub async fn create_ask_follow_up(
     .await?;
     tx.commit().await?;
     Ok(round)
+}
+
+/// The exchange's latest fork and its spawn callback, once that has settled.
+async fn settled_latest_round(
+    conn: &mut SqliteConnection,
+    state: &AskExchangeState,
+) -> Result<(Agent, Callback), AskExchangeError> {
+    let latest = agents::get_agent(&mut *conn, &state.latest_fork_id)
+        .await?
+        .ok_or(AskExchangeError::NotAsk)?;
+    let callback_id = latest
+        .spawn_callback_id
+        .as_deref()
+        .ok_or(AskExchangeError::NotAsk)?;
+    let callback = callbacks::get_callback(&mut *conn, callback_id)
+        .await?
+        .ok_or(AskExchangeError::NotAsk)?;
+    if callback.status == CallbackStatus::Pending {
+        return Err(AskExchangeError::Pending);
+    }
+    Ok((latest, callback))
 }
 
 // Failure can precede inbox/history assembly; retain its canonical question.
@@ -365,11 +369,7 @@ async fn insert_round_on(
         },
     )
     .await?;
-    sqlx::query("UPDATE agents SET spawn_callback_id = ? WHERE id = ?")
-        .bind(&callback.id)
-        .bind(&fork.id)
-        .execute(&mut *conn)
-        .await?;
+    agents::set_agent_spawn_callback_id(&mut *conn, &fork.id, &callback.id).await?;
     fork.spawn_callback_id = Some(callback.id.clone());
     let exchange_id = continuation
         .map(|(id, _, _)| id)
@@ -436,24 +436,11 @@ pub async fn promote_ask_exchange(
         tx.commit().await?;
         return Ok((agent, false));
     }
-    let latest = agents::get_agent(&mut *tx, &state.latest_fork_id)
-        .await?
-        .ok_or(AskExchangeError::NotAsk)?;
-    let callback = callbacks::get_callback(
-        &mut *tx,
-        latest
-            .spawn_callback_id
-            .as_deref()
-            .ok_or(AskExchangeError::NotAsk)?,
-    )
-    .await?
-    .ok_or(AskExchangeError::NotAsk)?;
-    if callback.status == CallbackStatus::Pending {
-        return Err(AskExchangeError::Pending);
-    }
+    let (latest, callback) = settled_latest_round(&mut tx, &state).await?;
     if let Some(max) = cap {
-        let current: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM agents WHERE ephemeral_parent_id IS NULL AND status != 'terminated'")
-            .fetch_one(&mut *tx).await?;
+        let current: i64 = sqlx::query_scalar(agents::COUNT_PERSISTENT_AGENTS)
+            .fetch_one(&mut *tx)
+            .await?;
         if current as usize >= max {
             return Err(AskExchangeError::CapReached {
                 current: current as usize,
@@ -464,8 +451,7 @@ pub async fn promote_ask_exchange(
     register_exchange_on(&mut tx, &state).await?;
     let title = match title {
         Some(title) => title.to_owned(),
-        None => {
-            let mut free = None;
+        None => 'free: {
             for n in 1..=99 {
                 let suffix = if n == 1 {
                     " (continued)".to_string()
@@ -476,11 +462,10 @@ pub async fn promote_ask_exchange(
                 if agents::validate_agent_title(&candidate).is_ok()
                     && agents::agent_name_available_on(&mut tx, &candidate, None).await?
                 {
-                    free = Some(candidate);
-                    break;
+                    break 'free candidate;
                 }
             }
-            free.ok_or(AskExchangeError::NameCollision)?
+            return Err(AskExchangeError::NameCollision);
         }
     };
     let agent = agents::materialize_fork_on(&mut tx, &latest, &title, true).await?;
@@ -496,4 +481,41 @@ pub async fn promote_ask_exchange(
         .await?;
     tx.commit().await?;
     Ok((agent, true))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn promotion_reports_a_collision_once_every_derived_title_is_taken() {
+        let pool = crate::test_support::pool().await;
+        let target = crate::test_support::agent(&pool, "target").await;
+        let asker = MessageSender::User("system".into());
+        let ask = create_initial_ask(&pool, &target, &asker, "why?", &[], 0, None)
+            .await
+            .unwrap();
+        callbacks::fulfill_callback(&pool, &ask.callback.id)
+            .await
+            .unwrap();
+        for n in 1..=99 {
+            let suffix = match n {
+                1 => " (continued)".to_string(),
+                n => format!(" (continued {n})"),
+            };
+            let title = agents::suffixed_agent_title(&ask.fork.title, &suffix);
+            crate::test_support::agent(&pool, &title).await;
+        }
+        let promoted = promote_ask_exchange(&pool, &ask.fork.id, None, None).await;
+        assert!(matches!(promoted, Err(AskExchangeError::NameCollision)));
+
+        sqlx::query("UPDATE agents SET status = 'terminated' WHERE title LIKE '% (continued 99)'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let (agent, created) = promote_ask_exchange(&pool, &ask.fork.id, None, None)
+            .await
+            .unwrap();
+        assert!(created && agent.title.ends_with(" (continued 99)"));
+    }
 }

@@ -5,7 +5,7 @@
 //! tick. Unlike HTTP integrations, schedules trigger inbound messages on a
 //! cadence rather than exposing a callable tool — no `tool_name`.
 
-use super::{integration_auth::create_attached_integration, ToolContext, ToolResult};
+use super::{integration_auth::create_attached_integration, Args, ToolContext, ToolOut};
 use crate::db;
 use crate::events::IntegrationActor;
 use crate::scheduler;
@@ -101,19 +101,11 @@ pub enum FireSpec {
 /// Parses and validates the cron / fire_at / fire_at_local+timezone args.
 /// fire_at_local+timezone spares the LLM epoch math: chrono-tz converts here.
 pub fn parse_fire_spec(args: &Value, now_secs: i64) -> Result<FireSpec, String> {
-    let cron = args
-        .get("cron")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty());
-    let fire_at = args.get("fire_at").and_then(|v| v.as_i64());
-    let fire_at_local = args
-        .get("fire_at_local")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty());
-    let timezone = args
-        .get("timezone")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty());
+    let nonempty = |key: &str| args.opt_str(key).filter(|s| !s.is_empty());
+    let cron = nonempty("cron");
+    let fire_at = args.opt_i64("fire_at");
+    let fire_at_local = nonempty("fire_at_local");
+    let timezone = nonempty("timezone");
 
     match (fire_at_local, timezone) {
         (Some(_), None) => {
@@ -133,8 +125,8 @@ pub fn parse_fire_spec(args: &Value, now_secs: i64) -> Result<FireSpec, String> 
     let local_pair = fire_at_local.zip(timezone);
 
     let mode_count = [cron.is_some(), fire_at.is_some(), local_pair.is_some()]
-        .iter()
-        .filter(|&&b| b)
+        .into_iter()
+        .filter(|&set| set)
         .count();
     if mode_count == 0 {
         return Err(
@@ -228,51 +220,30 @@ fn local_to_utc_epoch(local_str: &str, tz_str: &str) -> Result<i64, String> {
     }
 }
 
-pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
-    let name = match args.get("name").and_then(|v| v.as_str()) {
-        Some(n) if !n.is_empty() => n,
-        _ => return ToolResult::Error("Missing or empty 'name'".into()),
-    };
-    let message = match args.get("message").and_then(|v| v.as_str()) {
-        Some(m) if !m.is_empty() => m,
-        _ => return ToolResult::Error("Missing or empty 'message'".into()),
-    };
-
-    let now_secs = chrono::Utc::now().timestamp();
-    let fire_spec = match parse_fire_spec(args, now_secs) {
-        Ok(s) => s,
-        Err(e) => return ToolResult::Error(e),
-    };
-    let next_fire_at = match &fire_spec {
-        FireSpec::Recurring { next_fire_at, .. } => *next_fire_at,
-        FireSpec::Oneshot { fire_at, .. } => *fire_at,
+pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolOut {
+    let name = args.nonempty_str("name")?;
+    let message = args.nonempty_str("message")?;
+    let fire_spec = parse_fire_spec(args, chrono::Utc::now().timestamp())?;
+    let (oneshot, next_fire_at) = match &fire_spec {
+        FireSpec::Recurring { next_fire_at, .. } => (false, *next_fire_at),
+        FireSpec::Oneshot { fire_at, .. } => (true, *fire_at),
     };
 
     // Default target to caller; validate it exists and isn't terminated.
-    let target_agent_id = args
-        .get("target_agent_id")
-        .and_then(|v| v.as_str())
-        .unwrap_or(ctx.agent_id);
-    match db::get_agent(ctx.pool, target_agent_id).await {
-        Ok(Some(a)) => {
-            if matches!(a.status, db::AgentStatus::Terminated) {
-                return ToolResult::Error(format!(
-                    "Target agent '{}' is terminated; schedule would never deliver",
-                    target_agent_id
-                ));
-            }
-        }
-        Ok(None) => {
-            return ToolResult::Error(format!("Target agent '{}' not found", target_agent_id));
-        }
-        Err(e) => return ToolResult::Error(format!("DB error resolving target: {}", e)),
+    let target_agent_id = args.opt_str("target_agent_id").unwrap_or(ctx.agent_id);
+    let target = db::get_agent(ctx.pool, target_agent_id)
+        .await
+        .map_err(|e| format!("DB error resolving target: {}", e))?
+        .ok_or_else(|| format!("Target agent '{}' not found", target_agent_id))?;
+    if matches!(target.status, db::AgentStatus::Terminated) {
+        return Err(format!(
+            "Target agent '{}' is terminated; schedule would never deliver",
+            target_agent_id
+        )
+        .into());
     }
 
-    let ephemeral = args
-        .get("ephemeral")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true);
-
+    let ephemeral = args.bool_or("ephemeral", true);
     let config = match &fire_spec {
         FireSpec::Recurring { cron, .. } => json!({
             "kind": "schedule",
@@ -290,13 +261,10 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
             "ephemeral": ephemeral,
         }),
     };
-    let config_str = match serde_json::to_string(&config) {
-        Ok(s) => s,
-        Err(e) => return ToolResult::Error(format!("Failed to serialize config: {}", e)),
-    };
+    let config_str = config.to_string();
 
     // Attached to the target so the scheduler tick finds the recipient.
-    let integration = match create_attached_integration(
+    let integration = create_attached_integration(
         ctx.pool,
         ctx.events,
         db::NewAttachedIntegration {
@@ -307,12 +275,8 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         IntegrationActor::Agent(ctx.agent_id.to_string()),
     )
     .await
-    {
-        Ok(i) => i,
-        Err(e) => return ToolResult::Error(format!("Failed to create schedule: {}", e)),
-    };
+    .map_err(|e| format!("Failed to create schedule: {}", e))?;
 
-    let oneshot = matches!(fire_spec, FireSpec::Oneshot { .. });
     info!(
         agent_id = %ctx.agent_id,
         integration_id = %integration.id,
@@ -324,35 +288,25 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
 
     // Round-trip the local form when fire_at_local+timezone was used so the
     // agent can self-verify; raw-`fire_at` callers get a UTC-only note instead.
-    let local_form = if let FireSpec::Oneshot {
-        local: Some((local_str, tz_str)),
-        ..
-    } = &fire_spec
-    {
-        Some((local_str.clone(), tz_str.clone()))
-    } else {
-        None
-    };
-
-    let note = if oneshot {
-        match &local_form {
-            Some((local_str, tz_str)) => format!(
-                "One-shot schedule '{}' registered. Fires once at {} in {} (epoch {} UTC), then deleted. Verify this matches the time you intended — if it's off, you computed the timezone wrong.",
-                name, local_str, tz_str, next_fire_at
-            ),
-            None => format!(
-                "One-shot schedule '{}' registered. Fires once at epoch {} (UTC) and is then deleted.",
-                name, next_fire_at
-            ),
-        }
-    } else {
-        format!(
+    let note = match &fire_spec {
+        FireSpec::Oneshot {
+            local: Some((local_str, tz_str)),
+            ..
+        } => format!(
+            "One-shot schedule '{}' registered. Fires once at {} in {} (epoch {} UTC), then deleted. Verify this matches the time you intended — if it's off, you computed the timezone wrong.",
+            name, local_str, tz_str, next_fire_at
+        ),
+        FireSpec::Oneshot { local: None, .. } => format!(
+            "One-shot schedule '{}' registered. Fires once at epoch {} (UTC) and is then deleted.",
+            name, next_fire_at
+        ),
+        FireSpec::Recurring { .. } => format!(
             "Schedule '{}' registered. First fire at epoch {} (UTC). The target agent will receive the message automatically.",
             name, next_fire_at
-        )
+        ),
     };
 
-    ToolResult::Success(json!({
+    Ok(json!({
         "status": "scheduled",
         "integration_id": integration.id,
         "target_agent_id": target_agent_id,
@@ -360,4 +314,77 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         "next_fire_at": next_fire_at,
         "note": note,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{agent, pool};
+    use crate::tools::test_rig::Rig;
+
+    #[tokio::test]
+    async fn schedules_attach_to_a_live_target_and_default_to_forks() {
+        let pool = pool().await;
+        let caller = agent(&pool, "Caller").await;
+        let (target, gone) = (agent(&pool, "Target").await, agent(&pool, "Gone").await);
+        assert!(db::force_terminate_agent(&pool, &gone.id).await.unwrap());
+        let rig = Rig::new(&pool);
+        let schedule = |extra: Value| {
+            let mut args = json!({"name": "s", "message": "wake"});
+            let fields = extra.as_object().unwrap().clone();
+            args.as_object_mut().unwrap().extend(fields);
+            args
+        };
+        for (id, expected) in [
+            ("nobody", "Target agent 'nobody' not found".to_string()),
+            (
+                &gone.id,
+                format!(
+                    "Target agent '{}' is terminated; schedule would never deliver",
+                    gone.id
+                ),
+            ),
+        ] {
+            let args = schedule(json!({"cron": "0 0 9 * * *", "target_agent_id": id}));
+            let refused = rig.run(&caller.id, "create_schedule", &args).await;
+            assert_eq!(refused.unwrap_err().0, expected);
+        }
+
+        let recurring = json!({"cron": "0 0 9 * * *", "target_agent_id": target.id});
+        let epoch = json!({"fire_at": 4_102_444_800i64, "ephemeral": false});
+        let local = json!({"fire_at_local": "2100-01-01 00:00", "timezone": "UTC"});
+        for (extra, recipient, ephemeral, oneshot, note) in [
+            (recurring, &target.id, true, false, "First fire at epoch"),
+            (
+                epoch,
+                &caller.id,
+                false,
+                true,
+                "Fires once at epoch 4102444800 (UTC)",
+            ),
+            (
+                local,
+                &caller.id,
+                true,
+                true,
+                "Fires once at 2100-01-01 00:00 in UTC (epoch 4102444800 UTC)",
+            ),
+        ] {
+            let args = schedule(extra);
+            let made = rig.run(&caller.id, "create_schedule", &args).await.unwrap();
+            assert_eq!(made["status"], "scheduled");
+            assert_eq!(made["target_agent_id"], json!(recipient));
+            assert_eq!(made["oneshot"], oneshot);
+            assert!(made["note"].as_str().unwrap().contains(note), "{made}");
+            let attached = db::get_integrations_for_agent(&pool, recipient)
+                .await
+                .unwrap();
+            let row = attached
+                .iter()
+                .find(|row| made["integration_id"] == json!(row.id));
+            let row = row.expect("attached to the recipient");
+            assert_eq!(row.config["ephemeral"], ephemeral);
+            assert_eq!(json!(row.next_fire_at), made["next_fire_at"]);
+        }
+    }
 }

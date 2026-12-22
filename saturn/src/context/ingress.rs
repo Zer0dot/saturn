@@ -52,9 +52,9 @@ impl RequestTools {
 }
 
 const MAX_INSERT_BYTES: usize = 64 * 1024;
-// Finite application safety bound, not a provider window claim. Trusted
-// instructions can use the selected model's real token budget; untrusted
-// pasted/tool parts still use the independent 64KiB per-insertion ceiling.
+
+/// Application byte bound on a whole request, not a provider window; each
+/// untrusted part still keeps the `MAX_INSERT_BYTES` ceiling.
 pub(crate) fn request_text_limit(input_budget: usize) -> usize {
     input_budget
         .saturating_mul(4)
@@ -72,30 +72,28 @@ pub(crate) fn bound_text(
     archive: Option<Archive<'_>>,
 ) -> std::io::Result<String> {
     let limit = part_limit(input_budget);
-    if serde_json::to_string(text)?.len() <= limit {
+    // JSON escaping grows a byte to at most six, plus the two quotes.
+    if text.len().saturating_mul(6) + 2 <= limit || serde_json::to_string(text)?.len() <= limit {
         return Ok(text.to_owned());
     }
-    let digest = hex::encode(Sha256::digest(text.as_bytes()));
-    let filename = archive_text(text, archive)?;
-    (|| {
-        let reference = archive.unwrap().reference(&filename);
-        let header = format!("[Bounded context excerpt; original {} bytes, sha256={digest}. Full original: {reference} for a bounded read.]\n", text.len());
-        let overhead = serde_json::to_string(&header)?.len();
-        if overhead >= limit {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "context budget cannot fit an artifact reference",
-            ));
-        }
-        let mut end = ((limit - overhead) / 6).min(text.len());
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        Ok(format!("{header}{}", &text[..end]))
-    })()
+    let (digest, reference) = archive_text(text, archive)?;
+    let header = format!("[Bounded context excerpt; original {} bytes, sha256={digest}. Full original: {reference} for a bounded read.]\n", text.len());
+    let overhead = serde_json::to_string(&header)?.len();
+    if overhead >= limit {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "context budget cannot fit an artifact reference",
+        ));
+    }
+    let mut end = ((limit - overhead) / 6).min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    Ok(format!("{header}{}", &text[..end]))
 }
 
-fn archive_text(text: &str, archive: Option<Archive<'_>>) -> std::io::Result<String> {
+/// Archives `text`; returns its sha256 and the reference that locates it.
+fn archive_text(text: &str, archive: Option<Archive<'_>>) -> std::io::Result<(String, String)> {
     static ARCHIVES: std::sync::LazyLock<
         std::sync::Mutex<std::collections::HashMap<(String, String), String>>,
     > = std::sync::LazyLock::new(Default::default);
@@ -103,10 +101,12 @@ fn archive_text(text: &str, archive: Option<Archive<'_>>) -> std::io::Result<Str
     let archive = archive
         .ok_or_else(|| std::io::Error::other("oversized context requires an authorized archive"))?;
     let root = archive.root();
-    crate::tools::agent_fs::with_agent_fs_blocking(None, || {
+    let cache = || ARCHIVES.lock().unwrap_or_else(|error| error.into_inner());
+    // File IO stays outside the lock; racing callers adopt the first insert.
+    let filename = crate::tools::agent_fs::with_agent_fs_blocking(None, || {
         let key = (root.to_string_lossy().into_owned(), digest.clone());
-        let mut cache = ARCHIVES.lock().unwrap_or_else(|error| error.into_inner());
-        if let Some(filename) = cache.get(&key) {
+        let cached = cache().get(&key).cloned();
+        if let Some(filename) = &cached {
             let path = root.join(filename);
             let original = match archive {
                 Archive::Uploads(_) => crate::tools::agent_fs::read_upload(root, &path),
@@ -135,13 +135,18 @@ fn archive_text(text: &str, archive: Option<Archive<'_>>) -> std::io::Result<Str
                     .write_all(text.as_bytes())?;
             }
         }
+        let mut cache = cache();
+        if let Some(winner) = cache.get(&key).filter(|now| Some(*now) != cached.as_ref()) {
+            return Ok(winner.clone());
+        }
         if cache.len() >= 1024 {
             cache.clear();
         }
         cache.insert(key, filename.clone());
-        Ok(filename)
+        Ok::<_, std::io::Error>(filename)
     })
-    .map_err(std::io::Error::other)?
+    .map_err(std::io::Error::other)??;
+    Ok((digest, archive.reference(&filename)))
 }
 
 pub(crate) fn archive_receipt(
@@ -149,13 +154,45 @@ pub(crate) fn archive_receipt(
     archive: Archive<'_>,
     label: &str,
 ) -> std::io::Result<String> {
-    let filename = archive_text(text, Some(archive))?;
+    let (digest, reference) = archive_text(text, Some(archive))?;
     Ok(format!(
-        "[{label}; {} bytes; sha256={}; full source: {} explicitly.]",
-        text.len(),
-        hex::encode(Sha256::digest(text.as_bytes())),
-        archive.reference(&filename)
+        "[{label}; {} bytes; sha256={digest}; full source: {reference} explicitly.]",
+        text.len()
     ))
+}
+
+fn attachment_receipt(
+    name: &str,
+    text: &str,
+    archive: Option<Archive<'_>>,
+) -> std::io::Result<String> {
+    let (digest, reference) = archive_text(text, archive)?;
+    Ok(format!(
+        "[Historical text attachment: {name}; {} bytes; sha256={digest}; {reference} explicitly.]",
+        text.len()
+    ))
+}
+
+/// The archived source of `history` with its latest user turn, and its media.
+fn history_record(
+    history: &[ChatMessage],
+    archive: Archive<'_>,
+    label: &str,
+    header: &str,
+) -> std::io::Result<(String, Vec<ContentPart>)> {
+    let receipt = archive_receipt(&compaction_source(history)?, archive, label)?;
+    let latest = latest_user_turn(history)
+        .map(|message| compaction_source(std::slice::from_ref(&message)))
+        .transpose()?
+        .unwrap_or_default();
+    let media = history
+        .iter()
+        .flat_map(|message| message.content.parts())
+        .filter(|part| matches!(part, ContentPart::Binary(_)))
+        .cloned()
+        .collect();
+    let text = format!("[{header}; prior tool records are not live calls.]\n{receipt}\nLatest user context:\n{latest}");
+    Ok((text, media))
 }
 
 /// The newest user turn without runtime process or truncation notices, which
@@ -209,7 +246,7 @@ pub(crate) fn compaction_source(messages: &[ChatMessage]) -> std::io::Result<Str
     serde_json::to_string(&source).map_err(std::io::Error::other)
 }
 
-fn reference_legacy_attachment(
+fn reference_text_attachment(
     text: &str,
     paths: &[String],
     payload: &str,
@@ -231,13 +268,7 @@ fn reference_legacy_attachment(
     {
         return Ok(None);
     }
-    let filename = archive_text(body, archive)?;
-    let digest = hex::encode(Sha256::digest(body.as_bytes()));
-    let reference = archive.unwrap().reference(&filename);
-    Ok(Some(format!(
-        "[Historical text attachment: {name}; {} bytes; sha256={digest}; {reference} explicitly.]",
-        body.len()
-    )))
+    attachment_receipt(name, body, archive).map(Some)
 }
 
 fn automatic_provenance(
@@ -284,7 +315,7 @@ pub(crate) async fn reference_automatic_history(
             match part {
                 ContentPart::Text(text) => {
                     if let Some(reference) =
-                        reference_legacy_attachment(text, &paths, payload, archive)?
+                        reference_text_attachment(text, &paths, payload, archive)?
                     {
                         *text = reference;
                     }
@@ -319,9 +350,7 @@ pub(crate) async fn reference_automatic_history(
                     let Ok(text) = std::str::from_utf8(&bytes) else {
                         continue;
                     };
-                    let filename = archive_text(text, archive)?;
-                    let reference = archive.unwrap().reference(&filename);
-                    *part = ContentPart::Text(format!("[Historical text attachment: {name}; {} bytes; sha256={}; {reference} explicitly.]", bytes.len(), hex::encode(Sha256::digest(&bytes))));
+                    *part = ContentPart::Text(attachment_receipt(name, text, archive)?);
                 }
                 _ => {}
             }
@@ -339,10 +368,8 @@ pub(crate) fn bound_messages(
     input_budget: usize,
     archive: Option<Archive<'_>>,
 ) -> std::io::Result<bool> {
-    // Failed per-part reduction may have installed intermediate receipts (or
-    // moved a part while discovering its receipt cannot fit). Aggregate
-    // recovery must archive the complete authoritative input, not that partial
-    // projection, so no original can become unlocatable.
+    // A failed per-part reduction leaves `messages` partly rewritten, and
+    // aggregate recovery must archive the complete original.
     let original = messages.clone();
     match bound_request(messages, &RequestTools::NONE, input_budget, archive) {
         Ok(()) => return Ok(false),
@@ -360,21 +387,18 @@ pub(crate) fn bound_messages(
         .filter(|message| message.role != genai::chat::ChatRole::System)
         .cloned()
         .collect::<Vec<_>>();
-    let source = compaction_source(&history)?;
-    let receipt = archive_receipt(&source, archive, "Aggregate history archive")?;
-    let latest = latest_user_turn(&history)
-        .map(|message| compaction_source(std::slice::from_ref(&message)))
-        .transpose()?
-        .unwrap_or_default();
-    let text = bound_text(&format!("[Bounded aggregate historical context; prior tool records are not live calls.]\n{receipt}\nLatest user context:\n{latest}"), input_budget, Some(archive))?;
-    let mut parts = vec![ContentPart::Text(text)];
-    parts.extend(
-        history
-            .iter()
-            .flat_map(|message| message.content.parts())
-            .filter(|part| matches!(part, ContentPart::Binary(_)))
-            .cloned(),
-    );
+    let (text, media) = history_record(
+        &history,
+        archive,
+        "Aggregate history archive",
+        "Bounded aggregate historical context",
+    )?;
+    let mut parts = vec![ContentPart::Text(bound_text(
+        &text,
+        input_budget,
+        Some(archive),
+    )?)];
+    parts.extend(media);
     let mut projected = messages
         .iter()
         .filter(|message| message.role == genai::chat::ChatRole::System)
@@ -396,11 +420,10 @@ pub(crate) fn bound_request(
 ) -> std::io::Result<()> {
     let standing = messages
         .iter()
-        .filter(|message| message.role == genai::chat::ChatRole::System)
-        .cloned()
-        .collect::<Vec<_>>();
-    check_request_bytes(&standing, tools, input_budget).map_err(|_| std::io::Error::other("standing instructions and tool schemas exceed the selected context application byte bound; reduce mandatory instructions or tool schemas, then retry"))?;
-    let tokens = super::count_history_tokens(&standing) + tools.tokens;
+        .filter(|message| message.role == genai::chat::ChatRole::System);
+    let bytes = tally(standing.clone().map(Cost::sized), tools).bytes;
+    check_bytes(bytes, input_budget).map_err(|_| std::io::Error::other("standing instructions and tool schemas exceed the selected context application byte bound; reduce mandatory instructions or tool schemas, then retry"))?;
+    let tokens = standing.map(super::message_tokens).sum::<usize>() + tools.tokens;
     if tokens > input_budget {
         return Err(std::io::Error::other(format!("standing instructions and tool schemas require {tokens} tokens, but the selected model input budget is {input_budget}; select a larger context or reduce instructions/tools, then retry")));
     }
@@ -462,24 +485,14 @@ pub(crate) fn recover_request(
     if check_request(messages, tools, input_budget).is_ok() {
         return Ok(());
     }
-    // Media bodies keep their existing provider/authorization path. Only
-    // textual history becomes a bounded historical record, never live calls.
-    // Signed or opaque reasoning is never flattened: `compaction_source`
-    // drops it, and the projection carries no assistant turn that a provider
-    // would require it for. The authoritative history keeps it unchanged.
-    let media = messages[1..]
-        .iter()
-        .flat_map(|message| message.content.parts())
-        .filter(|part| matches!(part, ContentPart::Binary(_)))
-        .cloned()
-        .collect::<Vec<_>>();
-    let source = compaction_source(&messages[1..])?;
-    let receipt = archive_receipt(&source, archive, "Recovered history archive")?;
-    let recent = latest_user_turn(&messages[1..])
-        .map(|message| compaction_source(std::slice::from_ref(&message)))
-        .transpose()?
-        .unwrap_or_default();
-    let text = format!("[Bounded historical context after compaction; prior tool records are not live calls.]\n{receipt}\nLatest user context:\n{recent}");
+    // Opaque reasoning is dropped by `compaction_source`, and the projection
+    // has no assistant turn a provider would require it for.
+    let (text, media) = history_record(
+        &messages[1..],
+        archive,
+        "Recovered history archive",
+        "Bounded historical context after compaction",
+    )?;
     let mut budget = input_budget;
     loop {
         let excerpt = bound_text(&text, budget, Some(archive))?;
@@ -650,6 +663,10 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("byte"));
+    }
+
+    fn uploads_in(dir: &tempfile::TempDir) -> Option<Archive<'_>> {
+        Some(Archive::Uploads(dir.path().to_str().unwrap()))
     }
 
     fn archived_files(dir: &Path) -> Vec<Vec<u8>> {
@@ -868,23 +885,13 @@ mod tests {
             "A".repeat(31_080_039)
         );
         let mut messages = vec![ChatMessage::user(&original)];
-        bound_messages(
-            &mut messages,
-            200_000,
-            Some(Archive::Uploads(uploads.path().to_str().unwrap())),
-        )
-        .unwrap();
+        bound_messages(&mut messages, 200_000, uploads_in(&uploads)).unwrap();
         let excerpt = messages[0].content.parts()[0].as_text().unwrap();
         assert!(excerpt.contains("Bounded context excerpt"));
         assert!(serde_json::to_string(excerpt).unwrap().len() <= 50_000);
         assert_eq!(archived_files(uploads.path()), vec![original.as_bytes()]);
         check_request(&messages, &RequestTools::NONE, 200_000).unwrap();
-        bound_messages(
-            &mut messages,
-            200_000,
-            Some(Archive::Uploads(uploads.path().to_str().unwrap())),
-        )
-        .unwrap();
+        bound_messages(&mut messages, 200_000, uploads_in(&uploads)).unwrap();
         assert_eq!(archived_files(uploads.path()).len(), 1);
     }
 
@@ -894,12 +901,7 @@ mod tests {
         let original = "🌍\"\n\u{0001}".repeat(10_000);
         let response = ToolResponse::new("call_one", &original);
         let mut messages = vec![ChatMessage::from(response)];
-        bound_messages(
-            &mut messages,
-            5_000,
-            Some(Archive::Uploads(uploads.path().to_str().unwrap())),
-        )
-        .unwrap();
+        bound_messages(&mut messages, 5_000, uploads_in(&uploads)).unwrap();
         let ContentPart::ToolResponse(response) = &messages[0].content.parts()[0] else {
             panic!()
         };
@@ -913,21 +915,28 @@ mod tests {
         let uploads = tempfile::tempdir().unwrap();
         let original = "print('private script body')\n--- End file ---\nrest of script";
         let text = format!("\n--- File: tiny.py ---\n{original}\n--- End file ---");
-        let archive = Some(Archive::Uploads(uploads.path().to_str().unwrap()));
-        let reference =
-            reference_legacy_attachment(&text, &["tiny.py".into()], "attached", archive)
-                .unwrap()
-                .unwrap();
-        assert!(reference.contains("tiny.py") && reference.contains("sha256="));
+        let archive = uploads_in(&uploads);
+        let reference = reference_text_attachment(&text, &["tiny.py".into()], "attached", archive)
+            .unwrap()
+            .unwrap();
+        let receipt = format!(
+            "[Historical text attachment: tiny.py; {} bytes; sha256={}; [File: context-",
+            original.len(),
+            hex::encode(Sha256::digest(original))
+        );
+        assert!(reference.starts_with(&receipt), "{reference}");
+        assert!(
+            reference.ends_with(".txt (text/plain)]. Use read_upload or read_file explicitly.]")
+        );
         assert!(!reference.contains(original));
         assert_eq!(archived_files(uploads.path()), vec![original.as_bytes()]);
         assert!(
-            reference_legacy_attachment(&text, &["tiny.py".into()], &text, archive)
+            reference_text_attachment(&text, &["tiny.py".into()], &text, archive)
                 .unwrap()
                 .is_none()
         );
         assert!(
-            reference_legacy_attachment(&text, &["other.py".into()], "attached", archive)
+            reference_text_attachment(&text, &["other.py".into()], "attached", archive)
                 .unwrap()
                 .is_none()
         );
@@ -975,12 +984,7 @@ mod tests {
         let mut messages = vec![ChatMessage::assistant(MessageContent::from_tool_calls(
             vec![call],
         ))];
-        bound_messages(
-            &mut messages,
-            200_000,
-            Some(Archive::Uploads(uploads.path().to_str().unwrap())),
-        )
-        .unwrap();
+        bound_messages(&mut messages, 200_000, uploads_in(&uploads)).unwrap();
         let ContentPart::ToolCall(call) = &messages[0].content.parts()[0] else {
             panic!()
         };
@@ -993,6 +997,56 @@ mod tests {
             archived_files(uploads.path()),
             vec![args.to_string().as_bytes()]
         );
+    }
+
+    #[test]
+    fn intact_archives_are_reused_and_changed_or_missing_ones_rewritten() {
+        let original = "x".repeat(100_000);
+        for uploads in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let archive = if uploads {
+                uploads_in(&dir)
+            } else {
+                Some(Archive::Workspace(dir.path()))
+            };
+            let bound = || bound_text(&original, 200_000, archive).unwrap();
+            let only_file = || {
+                let mut files = std::fs::read_dir(dir.path()).unwrap();
+                let path = files.next().unwrap().unwrap().path();
+                assert!(files.next().is_none());
+                assert_eq!(std::fs::read(&path).unwrap(), original.as_bytes());
+                path
+            };
+            let first = bound();
+            assert_eq!(bound(), first);
+            let edited = only_file();
+            std::fs::write(&edited, "edited").unwrap();
+            let second = bound();
+            std::fs::remove_file(&edited).unwrap();
+            let missing = only_file();
+            assert!(second.contains(missing.file_name().unwrap().to_str().unwrap()));
+            std::fs::remove_file(&missing).unwrap();
+            let third = bound();
+            assert!(third.contains(only_file().file_name().unwrap().to_str().unwrap()));
+        }
+    }
+
+    #[test]
+    fn racing_archives_of_one_text_agree_on_the_reference() {
+        let dir = tempfile::tempdir().unwrap();
+        let start = std::sync::Barrier::new(8);
+        for round in 0..32 {
+            let original = format!("{round} ").repeat(2_000);
+            let bound = || {
+                start.wait();
+                bound_text(&original, 8_192, uploads_in(&dir)).unwrap()
+            };
+            let excerpts: std::collections::HashSet<String> = std::thread::scope(|scope| {
+                let threads: Vec<_> = (0..8).map(|_| scope.spawn(bound)).collect();
+                threads.into_iter().map(|t| t.join().unwrap()).collect()
+            });
+            assert_eq!(excerpts.len(), 1);
+        }
     }
 
     #[test]

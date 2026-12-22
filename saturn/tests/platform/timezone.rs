@@ -1,179 +1,92 @@
-//! Tests for user timezone awareness — `users.timezone` column, REST surface
+//! User timezone awareness: the `users.timezone` column, its REST surface
 //! (`POST /login` optional `timezone`, `PUT /me/timezone`), and the
-//! `get_timezone` tool's resolution + DST behavior.
+//! `get_timezone` tool's registration.
 
-use axum::body::Body;
-use axum::http::{Method, Request, StatusCode};
+use crate::common::{test_app, test_app_authed, test_pool, Api};
+use axum::http::StatusCode;
 use saturn::db;
-use tower::ServiceExt;
+use serde_json::{json, Value};
 
 #[tokio::test]
-async fn users_timezone_round_trip_and_invalid_rejected() {
-    let pool = crate::common::test_pool().await;
-
+async fn users_timezone_column_round_trips_and_clears() {
+    let pool = test_pool().await;
     let alice = db::create_user(&pool, "alice").await.unwrap();
     assert!(
         alice.timezone.is_none(),
         "newly-created user should have NULL timezone"
     );
 
-    db::set_user_timezone(&pool, &alice.id, Some("America/New_York"))
-        .await
-        .unwrap();
-    let reloaded = db::get_user(&pool, &alice.id).await.unwrap().unwrap();
-    assert_eq!(reloaded.timezone.as_deref(), Some("America/New_York"));
-
-    db::set_user_timezone(&pool, &alice.id, None).await.unwrap();
-    let cleared = db::get_user(&pool, &alice.id).await.unwrap().unwrap();
-    assert!(cleared.timezone.is_none());
+    for tz in [Some("America/New_York"), None] {
+        db::set_user_timezone(&pool, &alice.id, tz).await.unwrap();
+        let reloaded = db::get_user(&pool, &alice.id).await.unwrap().unwrap();
+        assert_eq!(reloaded.timezone.as_deref(), tz);
+    }
 }
 
 #[tokio::test]
-async fn login_accepts_optional_timezone() {
-    let (app, pool) = crate::common::test_app().await;
-
-    let body = serde_json::json!({
-        "display_name": "alice",
-        "timezone": "Europe/Berlin"
-    });
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/api/v1/login")
-                .header("content-type", "application/json")
-                .body(Body::from(body.to_string()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-
-    let user = db::get_user_by_name(&pool, "alice").await.unwrap().unwrap();
-    assert_eq!(user.timezone.as_deref(), Some("Europe/Berlin"));
+async fn login_validates_optional_timezone() {
+    let (app, pool) = test_app().await;
+    for (name, tz, status, stored) in [
+        (
+            "alice",
+            "Europe/Berlin",
+            StatusCode::OK,
+            Some("Europe/Berlin"),
+        ),
+        ("bob", "Atlantis/MiddleEarth", StatusCode::BAD_REQUEST, None),
+    ] {
+        let body = json!({ "display_name": name, "timezone": tz });
+        Api::anon(&app).post("/api/v1/login", body).await.is(status);
+        if let Some(stored) = stored {
+            let user = db::get_user_by_name(&pool, name).await.unwrap().unwrap();
+            assert_eq!(user.timezone.as_deref(), Some(stored), "{tz}");
+        }
+    }
 }
 
 #[tokio::test]
-async fn login_rejects_invalid_timezone() {
-    let (app, _pool) = crate::common::test_app().await;
-
-    let body = serde_json::json!({
-        "display_name": "alice",
-        "timezone": "Atlantis/MiddleEarth"
-    });
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/api/v1/login")
-                .header("content-type", "application/json")
-                .body(Body::from(body.to_string()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-}
-
-#[tokio::test]
-async fn put_me_timezone_happy_invalid_unauth() {
-    let (app, pool, cookie) = crate::common::test_app_authed().await;
-    let alice_id = db::get_user_by_name(&pool, "test_user")
+async fn put_me_timezone_sets_rejects_invalid_requires_auth_and_clears() {
+    let (app, pool, cookie) = test_app_authed().await;
+    let user = db::get_user_by_name(&pool, "test_user")
         .await
         .unwrap()
-        .unwrap()
-        .id;
-
-    let body = serde_json::json!({ "timezone": "Asia/Tokyo" });
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::PUT)
-                .uri("/api/v1/me/timezone")
-                .header("content-type", "application/json")
-                .header("Cookie", &cookie)
-                .body(Body::from(body.to_string()))
-                .unwrap(),
-        )
-        .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
-    let after = db::get_user(&pool, &alice_id).await.unwrap().unwrap();
-    assert_eq!(after.timezone.as_deref(), Some("Asia/Tokyo"));
+    let authed = Api::new(&app, &cookie);
+    let anon = Api::anon(&app);
 
-    let body = serde_json::json!({ "timezone": "Mars/Olympus" });
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::PUT)
-                .uri("/api/v1/me/timezone")
-                .header("content-type", "application/json")
-                .header("Cookie", &cookie)
-                .body(Body::from(body.to_string()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-    let still = db::get_user(&pool, &alice_id).await.unwrap().unwrap();
-    assert_eq!(still.timezone.as_deref(), Some("Asia/Tokyo"));
-
-    let body = serde_json::json!({ "timezone": "America/Los_Angeles" });
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::PUT)
-                .uri("/api/v1/me/timezone")
-                .header("content-type", "application/json")
-                .body(Body::from(body.to_string()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
-}
-
-#[tokio::test]
-async fn put_me_timezone_clears_when_null() {
-    let (app, pool, cookie) = crate::common::test_app_authed().await;
-    let alice_id = db::get_user_by_name(&pool, "test_user")
-        .await
-        .unwrap()
-        .unwrap()
-        .id;
-    db::set_user_timezone(&pool, &alice_id, Some("UTC"))
-        .await
-        .unwrap();
-
-    let body = serde_json::json!({ "timezone": null });
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::PUT)
-                .uri("/api/v1/me/timezone")
-                .header("content-type", "application/json")
-                .header("Cookie", &cookie)
-                .body(Body::from(body.to_string()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
-    let cleared = db::get_user(&pool, &alice_id).await.unwrap().unwrap();
-    assert!(cleared.timezone.is_none());
+    for (api, tz, status, stored) in [
+        (
+            &authed,
+            json!("Asia/Tokyo"),
+            StatusCode::NO_CONTENT,
+            Some("Asia/Tokyo"),
+        ),
+        (
+            &authed,
+            json!("Mars/Olympus"),
+            StatusCode::BAD_REQUEST,
+            Some("Asia/Tokyo"),
+        ),
+        (
+            &anon,
+            json!("America/Los_Angeles"),
+            StatusCode::UNAUTHORIZED,
+            Some("Asia/Tokyo"),
+        ),
+        (&authed, Value::Null, StatusCode::NO_CONTENT, None),
+    ] {
+        api.put("/api/v1/me/timezone", json!({ "timezone": tz }))
+            .await
+            .is(status);
+        let after = db::get_user(&pool, &user.id).await.unwrap().unwrap();
+        assert_eq!(after.timezone.as_deref(), stored, "after PUT {tz}");
+    }
 }
 
 #[test]
-fn get_timezone_tool_is_registered() {
-    let names = saturn::tools::builtin_tool_names();
+fn get_timezone_is_registered_and_schedule_tools_point_at_it() {
     assert!(
-        names.contains(&"get_timezone"),
+        saturn::tools::builtin_tool_names().contains(&"get_timezone"),
         "get_timezone must appear in builtin_tool_names()"
     );
     let defs = saturn::tools::get_tool_definitions();
@@ -181,41 +94,29 @@ fn get_timezone_tool_is_registered() {
         defs.iter().any(|t| t.name.as_str() == "get_timezone"),
         "get_timezone must appear in get_tool_definitions()"
     );
-}
-
-#[test]
-fn schedule_tool_descriptions_point_at_get_timezone() {
-    let defs = saturn::tools::get_tool_definitions();
     for tool_name in ["create_schedule", "update_schedule"] {
-        let t = defs
+        let tool = defs
             .iter()
             .find(|t| t.name.as_str() == tool_name)
-            .unwrap_or_else(|| panic!("{} must be registered", tool_name));
-        let schema_str = serde_json::to_string(&t.schema).unwrap_or_default();
+            .unwrap_or_else(|| panic!("{tool_name} must be registered"));
+        let schema = serde_json::to_string(&tool.schema).unwrap();
         assert!(
-            schema_str.contains("get_timezone"),
-            "{} cron-param description must point at get_timezone for local-time conversion",
-            tool_name
+            schema.contains("get_timezone"),
+            "{tool_name} cron-param description must point at get_timezone"
         );
     }
 }
 
-/// Pins chrono-tz DST: NY must be UTC-5 in winter, UTC-4 in summer (60min swing).
+/// Pins chrono-tz DST: NY must be UTC-5 in winter, UTC-4 in summer.
 #[test]
 fn chrono_tz_dst_offset_changes_across_spring_forward() {
     use chrono::{Offset, TimeZone};
     use chrono_tz::America::New_York;
 
-    let winter = New_York.with_ymd_and_hms(2024, 1, 15, 12, 0, 0).unwrap();
-    let summer = New_York.with_ymd_and_hms(2024, 7, 15, 12, 0, 0).unwrap();
-    let winter_off = winter.offset().fix().local_minus_utc();
-    let summer_off = summer.offset().fix().local_minus_utc();
-
-    assert_eq!(winter_off, -5 * 3600, "Jan 15 NY = UTC-5");
-    assert_eq!(summer_off, -4 * 3600, "Jul 15 NY = UTC-4");
-    assert_eq!(
-        summer_off - winter_off,
-        3600,
-        "DST shift should be exactly +1h"
-    );
+    let offset = |month| {
+        let local = New_York.with_ymd_and_hms(2024, month, 15, 12, 0, 0);
+        local.unwrap().offset().fix().local_minus_utc()
+    };
+    assert_eq!(offset(1), -5 * 3600, "Jan 15 NY = UTC-5");
+    assert_eq!(offset(7), -4 * 3600, "Jul 15 NY = UTC-4");
 }

@@ -98,6 +98,7 @@ pub async fn insert_mcp_oauth_state(
 }
 
 /// A pending authorization state.
+#[derive(sqlx::FromRow)]
 pub struct McpOAuthState {
     pub integration_id: String,
     pub nonce_hash: String,
@@ -105,32 +106,18 @@ pub struct McpOAuthState {
     pub expires_at: i64,
 }
 
-type StateRow = (String, String, Vec<u8>, i64);
-
-fn state_from(row: Option<StateRow>) -> Option<McpOAuthState> {
-    row.map(
-        |(integration_id, nonce_hash, encrypted_verifier, expires_at)| McpOAuthState {
-            integration_id,
-            nonce_hash,
-            encrypted_verifier,
-            expires_at,
-        },
-    )
-}
-
 /// Reads a state without consuming it.
 pub async fn peek_mcp_oauth_state(
     pool: &SqlitePool,
     state_hash: &str,
 ) -> Result<Option<McpOAuthState>, sqlx::Error> {
-    let row: Option<StateRow> = sqlx::query_as(
+    sqlx::query_as(
         "SELECT integration_id, nonce_hash, encrypted_verifier, expires_at \
          FROM mcp_oauth_states WHERE state_hash = ?",
     )
     .bind(state_hash)
     .fetch_optional(pool)
-    .await?;
-    Ok(state_from(row))
+    .await
 }
 
 /// Atomically removes the state so a callback can be replayed at most once.
@@ -138,12 +125,11 @@ pub async fn take_mcp_oauth_state(
     pool: &SqlitePool,
     state_hash: &str,
 ) -> Result<Option<McpOAuthState>, sqlx::Error> {
-    let row: Option<StateRow> = sqlx::query_as(
+    sqlx::query_as(
         "DELETE FROM mcp_oauth_states WHERE state_hash = ? \
          RETURNING integration_id, nonce_hash, encrypted_verifier, expires_at",
     )
     .bind(state_hash)
     .fetch_optional(pool)
-    .await?;
-    Ok(state_from(row))
+    .await
 }

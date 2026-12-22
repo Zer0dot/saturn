@@ -16,15 +16,17 @@ impl Config {
         models
     }
 
-    /// Resolve a model id to a genai model string: namespaced built-ins and
-    /// operator `[models.*]` entries → `adapter::model_name`; else verbatim.
+    /// Resolve a model id to a genai model string: operator `[models.*]`
+    /// entries win, then built-in ids; anything else passes through verbatim.
     pub fn resolve_model(&self, alias: &str) -> String {
-        if let Some(model_config) = self.merged_models().get(alias) {
+        if let Some(model_config) = self.models.get(alias) {
             return format!("{}::{}", model_config.adapter, model_config.model_name);
         }
-
-        // Pass through verbatim (bare built-in ids ARE genai native names).
-        alias.to_string()
+        BUILTIN_MODELS
+            .iter()
+            .find(|m| m.id == alias)
+            .map_or(alias, |m| m.genai_name)
+            .to_string()
     }
 
     /// Whether `<adapter>::<model>` is already minted by a built-in or
@@ -34,7 +36,7 @@ impl Config {
     pub fn genai_name_is_reserved(&self, genai_name: &str) -> bool {
         BUILTIN_MODELS.iter().any(|m| m.genai_name == genai_name)
             || self
-                .merged_models()
+                .models
                 .values()
                 .any(|mc| format!("{}::{}", mc.adapter, mc.model_name) == genai_name)
     }
@@ -57,41 +59,32 @@ impl Config {
             || crate::model_discovery::find_discovered(discovered, &model).is_some()
     }
 
-    /// True if `value` is a known built-in id/genai_name, operator `[models.*]`
-    /// entry, or namespaced genai name — catches typos before dispatch.
+    /// True if `value` is a built-in id/genai_name, an operator `[models.*]`
+    /// key, or a namespaced genai name — catches typos before dispatch.
     pub fn is_valid_model_value(&self, value: &str) -> bool {
-        // Also match genai_name so pinning a concrete version validates.
-        if BUILTIN_MODELS
+        BUILTIN_MODELS
             .iter()
             .any(|m| m.id == value || m.genai_name == value)
-        {
-            return true;
-        }
-        if self.merged_models().contains_key(value) {
-            return true;
-        }
-        // Namespaced names pass through verbatim — valid by construction.
-        value.contains("::")
+            || self.models.contains_key(value)
+            || value.contains("::")
     }
 }
 
-/// Registry's max output tokens for a resolved model, `None` if unknown.
-/// Static fallback for the `max_tokens` reservation when discovery hasn't
-/// landed; matches on `genai_name` or the bare `id`.
-pub fn builtin_max_output_tokens(genai_name: &str) -> Option<u32> {
-    // Rows carry either spelling (`claude-opus-4-8`, `gemini::gemini-3.7-flash`)
-    // and operator pins add their own, so match the full name before the bare
-    // one — same order the discovery lookup uses.
+/// Registry row for a resolved model: the full name, then the bare id (the
+/// discovery lookup's order).
+pub(super) fn builtin_row(genai_name: &str) -> Option<&'static BuiltinModel> {
     let bare = genai_name.rsplit("::").next().unwrap_or(genai_name);
-    BUILTIN_MODELS
-        .iter()
-        .find(|m| m.genai_name == genai_name || m.id == genai_name)
-        .or_else(|| {
-            BUILTIN_MODELS
-                .iter()
-                .find(|m| m.genai_name == bare || m.id == bare)
-        })
-        .and_then(|m| m.max_output_tokens)
+    let find = |name: &str| {
+        BUILTIN_MODELS
+            .iter()
+            .find(|m| m.genai_name == name || m.id == name)
+    };
+    find(genai_name).or_else(|| find(bare))
+}
+
+/// Registry's max output tokens for a resolved model; `None` if unknown.
+pub fn builtin_max_output_tokens(genai_name: &str) -> Option<u32> {
+    builtin_row(genai_name).and_then(|m| m.max_output_tokens)
 }
 
 /// Context windows for model families, matched on the bare id (`adapter::`
@@ -107,8 +100,7 @@ pub fn builtin_context_window(genai_name: &str) -> Option<usize> {
         .map(|&(_, window)| window)
 }
 
-/// Whether a resolved model honors thinking-disable; looks up `genai_name` in
-/// `BUILTIN_MODELS`, defaults `true` if unknown. Only used on Moonshot's off-path.
+/// Whether a resolved model honors thinking-disable; `true` if unknown.
 pub fn model_supports_thinking_disable(genai_name: &str) -> bool {
     BUILTIN_MODELS
         .iter()
@@ -124,8 +116,7 @@ pub struct ModelOverride {
     pub endpoint: Option<String>,
     pub api_key_env: Option<String>,
     pub byok_provider: Option<ProviderName>,
-    /// Decrypted key for a DB-backed custom-provider model; in-memory only,
-    /// takes precedence over every other auth branch.
+    /// Decrypted custom-provider key; in-memory only, beats every auth branch.
     pub resolved_key: Option<String>,
     /// Registered but unusable: never fall through to the native BYOK slot.
     pub deny: bool,
@@ -225,8 +216,7 @@ impl std::fmt::Debug for ModelOverride {
     }
 }
 
-/// Namespaced genai name → override entry; merges built-ins, operator
-/// overrides, DB custom models. `Arc<RwLock<…>>` at app layer — no restart needed.
+/// Namespaced genai name → override: built-ins, operator entries, custom models.
 pub type ModelOverridesMap = HashMap<String, ModelOverride>;
 
 /// One row in the built-in registry. Every id is a provider-recognized model
@@ -239,205 +229,170 @@ pub struct BuiltinModel {
     pub label: &'static str,
     /// Custom endpoint for OpenAI-compatible providers; `None` for native genai adapters.
     pub endpoint: Option<&'static str>,
-    /// Picker grouping hint, surfaced as `tier_hint`; also tier-heal preference.
+    /// Picker grouping hint; also tier-heal preference.
     pub tier_hint: Option<&'static str>,
     /// Featured in the picker's "Recommended" section.
     pub recommended: bool,
-    /// Whether the provider honors thinking-disable; only used on Moonshot's
-    /// `reasoning_effort=off` path.
+    /// Whether the provider accepts an explicit thinking-disable; only read on
+    /// Moonshot's `reasoning_effort=off` path.
     pub supports_thinking_disable: bool,
-    /// Provider's own max output tokens. Caps the `max_tokens` reservation
-    /// without waiting on discovery, which is async, Anthropic-only, and can
-    /// fail. Every current row sits above both reservation ceilings, so it
-    /// binds only if a future row drops under one or a ceiling rises.
-    /// `None` where we don't send a reservation anyway (non-Anthropic).
+    /// Caps the `max_tokens` reservation before discovery lands; `None` where
+    /// no reservation is sent (non-Anthropic).
     pub max_output_tokens: Option<u32>,
 }
 
+/// Row templates: the provider's fields plus the common flag defaults.
+const ANTHROPIC: BuiltinModel = BuiltinModel {
+    id: "",
+    genai_name: "",
+    provider: ProviderName::Anthropic,
+    label: "",
+    endpoint: None,
+    tier_hint: None,
+    recommended: false,
+    supports_thinking_disable: true,
+    max_output_tokens: None,
+};
+const MOONSHOT: BuiltinModel = BuiltinModel {
+    provider: ProviderName::Moonshot,
+    // The international endpoint (`.cn` needs a Chinese phone).
+    endpoint: Some("https://api.moonshot.ai/v1/"),
+    ..ANTHROPIC
+};
+const DEEPSEEK: BuiltinModel = BuiltinModel {
+    provider: ProviderName::DeepSeek,
+    ..ANTHROPIC
+};
+const GEMINI: BuiltinModel = BuiltinModel {
+    provider: ProviderName::Gemini,
+    ..ANTHROPIC
+};
+
 /// Compiled-in registry; order is API-stable (`GET /models`) and doubles as
 /// tier-heal preference — first row matching a tier hint wins the heal.
+/// DeepSeek and Gemini rows are namespaced: a bare Google id other than
+/// `gemini*` would route to Ollama, and genai's `deepseek-` prefix is unpinned.
 pub const BUILTIN_MODELS: &[BuiltinModel] = &[
     BuiltinModel {
         id: "claude-haiku-4-5",
         genai_name: "claude-haiku-4-5",
-        provider: ProviderName::Anthropic,
         label: "Claude Haiku 4.5",
-        endpoint: None,
         tier_hint: Some("cheap"),
-        recommended: false,
-        supports_thinking_disable: true,
         max_output_tokens: Some(64_000),
+        ..ANTHROPIC
     },
     BuiltinModel {
         id: "claude-sonnet-4-6",
         genai_name: "claude-sonnet-4-6",
-        provider: ProviderName::Anthropic,
         label: "Claude Sonnet 4.6",
-        endpoint: None,
         tier_hint: Some("normal"),
-        recommended: false,
-        supports_thinking_disable: true,
         max_output_tokens: Some(128_000),
+        ..ANTHROPIC
     },
     // 4-8 before 4-7 so a powerful-tier heal lands on the newer opus.
     BuiltinModel {
         id: "claude-opus-4-8",
         genai_name: "claude-opus-4-8",
-        provider: ProviderName::Anthropic,
         label: "Claude Opus 4.8",
-        endpoint: None,
         tier_hint: Some("powerful"),
         recommended: true,
-        supports_thinking_disable: true,
         max_output_tokens: Some(128_000),
+        ..ANTHROPIC
     },
     BuiltinModel {
         id: "claude-opus-4-7",
         genai_name: "claude-opus-4-7",
-        provider: ProviderName::Anthropic,
         label: "Claude Opus 4.7",
-        endpoint: None,
         tier_hint: Some("powerful"),
-        recommended: false,
-        supports_thinking_disable: true,
         max_output_tokens: Some(128_000),
+        ..ANTHROPIC
     },
-    // `.ai` (international) Moonshot endpoint, not `.cn` (needs Chinese phone).
     BuiltinModel {
         id: "kimi-k2.6",
         genai_name: "openai::kimi-k2.6",
-        provider: ProviderName::Moonshot,
         label: "Kimi K2.6 (Moonshot)",
-        endpoint: Some("https://api.moonshot.ai/v1/"),
         tier_hint: Some("normal"),
-        recommended: false,
-        supports_thinking_disable: true,
-        max_output_tokens: None,
+        ..MOONSHOT
     },
-    // K3 always thinks — Moonshot rejects an explicit thinking-disable.
     BuiltinModel {
         id: "kimi-k3",
         genai_name: "openai::kimi-k3",
-        provider: ProviderName::Moonshot,
         label: "Kimi K3 (Moonshot)",
-        endpoint: Some("https://api.moonshot.ai/v1/"),
         tier_hint: Some("powerful"),
         recommended: true,
         supports_thinking_disable: false,
-        max_output_tokens: None,
+        ..MOONSHOT
     },
-    // Moonshot rejects thinking-disable here too.
     BuiltinModel {
         id: "kimi-k2.7-code",
         genai_name: "openai::kimi-k2.7-code",
-        provider: ProviderName::Moonshot,
         label: "Kimi K2.7 Code (Moonshot)",
-        endpoint: Some("https://api.moonshot.ai/v1/"),
         tier_hint: Some("normal"),
-        recommended: false,
         supports_thinking_disable: false,
-        max_output_tokens: None,
+        ..MOONSHOT
     },
-    // Namespaced unlike the bare Anthropic rows: genai's own docs disagree on
-    // whether the `deepseek-` prefix is contractual, so pin the adapter.
     BuiltinModel {
         id: "deepseek-flash",
         genai_name: "deepseek::deepseek-flash",
-        provider: ProviderName::DeepSeek,
         label: "DeepSeek V4.1 Flash",
-        endpoint: None,
         tier_hint: Some("cheap"),
-        recommended: false,
-        supports_thinking_disable: true,
-        max_output_tokens: None,
+        ..DEEPSEEK
     },
     BuiltinModel {
         id: "deepseek-v4-flash",
         genai_name: "deepseek::deepseek-v4-flash",
-        provider: ProviderName::DeepSeek,
         label: "DeepSeek V4 Flash",
-        endpoint: None,
         tier_hint: Some("cheap"),
-        recommended: false,
-        supports_thinking_disable: true,
-        max_output_tokens: None,
+        ..DEEPSEEK
     },
     BuiltinModel {
         id: "deepseek-v4-pro",
         genai_name: "deepseek::deepseek-v4-pro",
-        provider: ProviderName::DeepSeek,
         label: "DeepSeek V4 Pro",
-        endpoint: None,
         tier_hint: Some("powerful"),
-        recommended: false,
-        supports_thinking_disable: true,
-        max_output_tokens: None,
+        ..DEEPSEEK
     },
-    // Namespaced: a bare name reaches Gemini only on a `gemini` prefix, so
-    // any other Google id (gemma) would route to the Ollama fallback.
     BuiltinModel {
         id: "gemini-3.7-flash",
         genai_name: "gemini::gemini-3.7-flash",
-        provider: ProviderName::Gemini,
         label: "Gemini 3.7 Flash",
-        endpoint: None,
         tier_hint: Some("powerful"),
         recommended: true,
-        supports_thinking_disable: true,
-        max_output_tokens: None,
+        ..GEMINI
     },
     BuiltinModel {
         id: "gemini-3.6-flash",
         genai_name: "gemini::gemini-3.6-flash",
-        provider: ProviderName::Gemini,
         label: "Gemini 3.6 Flash",
-        endpoint: None,
         tier_hint: Some("normal"),
-        recommended: false,
-        supports_thinking_disable: true,
-        max_output_tokens: None,
+        ..GEMINI
     },
     BuiltinModel {
         id: "gemini-3.5-flash",
         genai_name: "gemini::gemini-3.5-flash",
-        provider: ProviderName::Gemini,
         label: "Gemini 3.5 Flash",
-        endpoint: None,
         tier_hint: Some("normal"),
-        recommended: false,
-        supports_thinking_disable: true,
-        max_output_tokens: None,
+        ..GEMINI
     },
     BuiltinModel {
         id: "gemini-3.5-flash-lite",
         genai_name: "gemini::gemini-3.5-flash-lite",
-        provider: ProviderName::Gemini,
         label: "Gemini 3.5 Flash-Lite",
-        endpoint: None,
         tier_hint: Some("cheap"),
-        recommended: false,
-        supports_thinking_disable: true,
-        max_output_tokens: None,
+        ..GEMINI
     },
     BuiltinModel {
         id: "gemini-3.1-flash-lite",
         genai_name: "gemini::gemini-3.1-flash-lite",
-        provider: ProviderName::Gemini,
         label: "Gemini 3.1 Flash-Lite",
-        endpoint: None,
         tier_hint: Some("cheap"),
-        recommended: false,
-        supports_thinking_disable: true,
-        max_output_tokens: None,
+        ..GEMINI
     },
 ];
 
-/// Whether a model's endpoint speaks DeepSeek's reasoning-echo contract
-/// (thinking mode 400s unless replayed `reasoning_content` is passed back).
-/// Matches the family on any route — native adapter or an OpenAI-wire
-/// gateway slug (`openai::deepseek/deepseek-v4-pro`, OpenRouter-style).
-/// `distill` remixes are excluded: their hosts (e.g. Cerebras) speak plain
-/// OpenAI wire and reject the field instead.
+/// Whether the endpoint 400s thinking mode unless `reasoning_content` is
+/// replayed: the DeepSeek family on any route, except `distill` remixes whose
+/// hosts (e.g. Cerebras) reject the field.
 pub fn model_wants_deepseek_reasoning_echo(genai_name: &str) -> bool {
     if matches!(
         genai::adapter::AdapterKind::from_model(genai_name),
@@ -456,12 +411,10 @@ pub fn model_wants_deepseek_reasoning_echo(genai_name: &str) -> bool {
     leaf.starts_with("deepseek") && !leaf.split(['-', '_', '.']).any(|seg| seg == "distill")
 }
 
-/// Built-in rows as `ModelConfig` for `merged_models()` overlay; only
-/// namespaced entries needing endpoint/BYOK override materialize here.
+/// Namespaced built-in rows as `ModelConfig`; genai routes bare names itself.
 fn builtin_models() -> HashMap<String, ModelConfig> {
     let mut m = HashMap::new();
     for entry in BUILTIN_MODELS {
-        // Bare genai names need no ModelConfig; genai routes by model name.
         let Some((adapter, model_name)) = entry.genai_name.split_once("::") else {
             continue;
         };
@@ -492,8 +445,7 @@ pub fn validate_model_config(alias: &str, mc: &ModelConfig) -> Result<(), String
     Ok(())
 }
 
-/// Build the per-dispatch overrides map from merged models, keyed by full
-/// namespaced genai name. Used by genai dispatch + the executor's provider-key gate.
+/// Per-dispatch overrides map from merged models, keyed by namespaced genai name.
 pub fn build_models_overrides(models: &HashMap<String, ModelConfig>) -> ModelOverridesMap {
     models
         .values()
@@ -525,9 +477,7 @@ pub fn overlay_custom_models(base: &mut ModelOverridesMap, custom: Vec<(String, 
             continue;
         }
         match base.get(&genai_name) {
-            // An incumbent naming no key source at all would dispatch on the
-            // adapter's BYOK slot — the wrong account pays for a model only
-            // the custom row can authenticate.
+            // A keyless incumbent would bill the adapter's BYOK slot instead.
             Some(held)
                 if held.resolved_key.is_none()
                     && held.api_key_env.is_none()
@@ -545,8 +495,7 @@ pub fn overlay_custom_models(base: &mut ModelOverridesMap, custom: Vec<(String, 
     }
 }
 
-/// Shared detail fragment for "unknown model value" API errors — single
-/// copy so wording can't drift across surfaces.
+/// Shared detail fragment for "unknown model value" API errors.
 pub const UNKNOWN_MODEL_VALUE_DETAIL: &str =
     "is not a built-in model, an operator-configured one, or a model of a \
      registered custom provider";
@@ -663,8 +612,6 @@ mod tests {
         assert!(BUILTIN_MODELS
             .iter()
             .any(|model| model.id == id && model.genai_name == genai_name));
-        assert!(cfg.is_valid_model_value(id));
-        assert!(cfg.is_valid_model_value(genai_name));
         assert_eq!(cfg.resolve_model(id), genai_name);
         assert_eq!(cfg.resolve_model(genai_name), genai_name);
     }
@@ -822,113 +769,75 @@ mod tests {
         assert!(map["openai::by-slot"].resolved_key.is_none());
     }
 
+    /// Only provider-recognized ids, operator keys and `<adapter>::<model>`
+    /// (the only pin form for BYOK providers without registry rows) validate.
     #[test]
-    fn is_valid_model_value_accepts_every_builtin_id() {
-        let cfg = Config::default();
+    fn is_valid_model_value_accepts_builtins_and_namespaced_names_only() {
+        let mut cfg = Config::default();
+        cfg.models.insert(
+            "my-local".into(),
+            ModelConfig {
+                adapter: "ollama".into(),
+                model_name: "llama3".into(),
+                endpoint: None,
+                api_key_env: None,
+                byok_provider: None,
+            },
+        );
         for m in BUILTIN_MODELS {
-            assert!(
-                cfg.is_valid_model_value(m.id),
-                "built-in id `{}` should validate",
-                m.id
-            );
+            assert!(cfg.is_valid_model_value(m.id), "built-in id `{}`", m.id);
+            assert!(cfg.is_valid_model_value(m.genai_name), "{}", m.genai_name);
+        }
+        for value in ["openai::gpt-4o", "groq::llama-3.3-70b", "my-local"] {
+            assert!(cfg.is_valid_model_value(value), "{value}");
+        }
+        for value in ["haiku", "sonnet", "opus", "kimi", "totally-fake-alias", ""] {
+            assert!(!cfg.is_valid_model_value(value), "{value:?}");
         }
     }
 
+    /// Raw kimi ids mis-route to Ollama in genai, so they resolve namespaced.
     #[test]
-    fn floating_alias_ids_are_gone() {
-        // Aliases left the registry; only provider-recognized ids validate.
-        let cfg = Config::default();
-        for alias in ["haiku", "sonnet", "opus", "kimi"] {
-            assert!(
-                !cfg.is_valid_model_value(alias),
-                "removed alias `{}` must no longer validate",
-                alias
-            );
+    fn resolve_model_maps_builtin_ids_and_passes_the_rest_through() {
+        let mut cfg = Config::default();
+        cfg.models.insert(
+            "kimi-k3".into(),
+            ModelConfig {
+                adapter: "openai".into(),
+                model_name: "operator-kimi".into(),
+                endpoint: None,
+                api_key_env: None,
+                byok_provider: None,
+            },
+        );
+        for (id, want) in [
+            ("kimi-k2.6", "openai::kimi-k2.6"),
+            ("kimi-k3", "openai::operator-kimi"),
+            ("claude-haiku-4-5", "claude-haiku-4-5"),
+            ("claude-opus-4-7", "claude-opus-4-7"),
+            ("claude-opus-4-8", "claude-opus-4-8"),
+            ("openai::gpt-4o", "openai::gpt-4o"),
+            ("unknown-model", "unknown-model"),
+        ] {
+            assert_eq!(cfg.resolve_model(id), want, "{id}");
         }
-    }
-
-    /// `<adapter>::<model>` is the only reachable pin form for BYOK providers
-    /// with no built-in registry rows (OpenAI, Groq, Gemini, …), and it is
-    /// documented as such — it must stay valid on its own.
-    #[test]
-    fn is_valid_model_value_accepts_a_bare_namespaced_name() {
-        let cfg = Config::default();
-        assert!(cfg.is_valid_model_value("openai::gpt-4o"));
-        assert!(cfg.is_valid_model_value("groq::llama-3.3-70b"));
-        assert!(
-            cfg.is_valid_model_value("openai::kimi-k3"),
-            "a built-in namespaced genai_name stays pinnable"
+        assert_eq!(
+            Config::default().resolve_model("kimi-k3"),
+            "openai::kimi-k3"
         );
     }
 
     #[test]
-    fn is_valid_model_value_rejects_unknown_alias() {
-        let cfg = Config::default();
-        assert!(!cfg.is_valid_model_value("totally-fake-alias"));
-    }
-
-    #[test]
-    fn is_valid_model_value_rejects_empty_string() {
-        let cfg = Config::default();
-        assert!(!cfg.is_valid_model_value(""));
-    }
-
-    #[test]
-    fn resolve_model_kimi_returns_namespaced_genai_name() {
-        // Raw kimi ids mis-route to Ollama in genai; must resolve namespaced.
-        let cfg = Config::default();
-        assert_eq!(cfg.resolve_model("kimi-k2.6"), "openai::kimi-k2.6");
-        assert_eq!(cfg.resolve_model("kimi-k3"), "openai::kimi-k3");
-    }
-
-    #[test]
-    fn resolve_model_bare_builtin_returns_bare_genai_name() {
-        let cfg = Config::default();
-        assert_eq!(cfg.resolve_model("claude-haiku-4-5"), "claude-haiku-4-5");
-    }
-
-    #[test]
-    fn resolve_model_namespaced_passes_through() {
-        let cfg = Config::default();
-        assert_eq!(cfg.resolve_model("openai::gpt-4o"), "openai::gpt-4o");
-    }
-
-    #[test]
-    fn is_valid_model_value_accepts_pinned_concrete_versions() {
-        // Bare concrete ids must validate so agents can pin any family version.
-        let cfg = Config::default();
-        for value in [
-            "claude-opus-4-7", // old
-            "claude-opus-4-8", // new
-            "claude-haiku-4-5",
-            "claude-sonnet-4-6",
-            "kimi-k2.6",
-            "kimi-k3",
-            "kimi-k2.7-code",
-        ] {
-            assert!(
-                cfg.is_valid_model_value(value),
-                "pinned version `{}` should validate",
-                value
-            );
-        }
-    }
-
-    #[test]
     fn thinking_disable_support_is_per_model() {
-        // kimi-k3/k2.7-code force thinking on; unknown models default to true.
-        assert!(!model_supports_thinking_disable("openai::kimi-k2.7-code"));
-        assert!(!model_supports_thinking_disable("openai::kimi-k3"));
-        assert!(model_supports_thinking_disable("openai::kimi-k2.6"));
-        assert!(model_supports_thinking_disable("claude-opus-4-8"));
-        assert!(model_supports_thinking_disable("openai::some-custom-model"));
-    }
-
-    #[test]
-    fn concrete_versions_resolve_without_drift() {
-        let cfg = Config::default();
-        assert_eq!(cfg.resolve_model("claude-opus-4-7"), "claude-opus-4-7");
-        assert_eq!(cfg.resolve_model("claude-opus-4-8"), "claude-opus-4-8");
+        for (model, supported) in [
+            ("openai::kimi-k2.7-code", false),
+            ("openai::kimi-k3", false),
+            ("openai::kimi-k2.6", true),
+            ("claude-opus-4-8", true),
+            ("openai::some-custom-model", true),
+        ] {
+            assert_eq!(model_supports_thinking_disable(model), supported, "{model}");
+        }
     }
 
     #[tokio::test]
@@ -1011,45 +920,65 @@ mod tests {
         // Hermetic transport proof only; live acceptance requires an API account.
     }
 
+    /// A family prefix, not a version list, on native and gateway routes;
+    /// distill remixes live on hosts that reject the echo.
     #[test]
     fn deepseek_reasoning_echo_detection_spans_routes() {
-        // Native adapter and OpenAI-wire gateway slugs both count.
-        assert!(model_wants_deepseek_reasoning_echo(
-            "deepseek::deepseek-v4-pro"
-        ));
-        assert!(model_wants_deepseek_reasoning_echo(
-            "deepseek::deepseek-flash"
-        ));
-        assert!(model_wants_deepseek_reasoning_echo(
-            "openai::deepseek/deepseek-v4-pro"
-        ));
-        assert!(model_wants_deepseek_reasoning_echo(
-            "openai::deepseek/deepseek-flash"
-        ));
-        assert!(model_wants_deepseek_reasoning_echo("openai::deepseek-chat"));
-        assert!(model_wants_deepseek_reasoning_echo("openai::DeepSeek-V3"));
-        assert!(model_wants_deepseek_reasoning_echo(
-            "fireworks::accounts/fireworks/models/deepseek-v3"
-        ));
-        // Family prefix, not a version list — future models match unedited.
-        assert!(model_wants_deepseek_reasoning_echo("deepseek::deepseek-v5"));
-        assert!(model_wants_deepseek_reasoning_echo(
-            "openai::deepseek/deepseek-v5"
-        ));
-        assert!(model_wants_deepseek_reasoning_echo(
-            "openai::deepseek-v5-ultra"
-        ));
+        for model in [
+            "deepseek::deepseek-v4-pro",
+            "deepseek::deepseek-flash",
+            "openai::deepseek/deepseek-v4-pro",
+            "openai::deepseek/deepseek-flash",
+            "openai::deepseek-chat",
+            "openai::DeepSeek-V3",
+            "fireworks::accounts/fireworks/models/deepseek-v3",
+            "deepseek::deepseek-v5",
+            "openai::deepseek/deepseek-v5",
+            "openai::deepseek-v5-ultra",
+        ] {
+            assert!(model_wants_deepseek_reasoning_echo(model), "{model}");
+        }
+        for model in [
+            "openai::deepseek-r1-distill-llama-70b",
+            "gpt-4o",
+            "openai::kimi-k3",
+            "claude-opus-4-8",
+        ] {
+            assert!(!model_wants_deepseek_reasoning_echo(model), "{model}");
+        }
     }
 
     #[test]
-    fn deepseek_reasoning_echo_detection_excludes_distills_and_foreign_models() {
-        // Distill remixes live on hosts that reject the reasoning echo.
-        assert!(!model_wants_deepseek_reasoning_echo(
-            "openai::deepseek-r1-distill-llama-70b"
-        ));
-        assert!(!model_wants_deepseek_reasoning_echo("gpt-4o"));
-        assert!(!model_wants_deepseek_reasoning_echo("openai::kimi-k3"));
-        assert!(!model_wants_deepseek_reasoning_echo("claude-opus-4-8"));
+    fn builtin_rows_keep_their_tier_cap_and_recommendation() {
+        let rows: Vec<_> = BUILTIN_MODELS
+            .iter()
+            .map(|m| {
+                (
+                    m.id,
+                    m.tier_hint.unwrap(),
+                    m.max_output_tokens,
+                    m.recommended,
+                )
+            })
+            .collect();
+        let want = [
+            ("claude-haiku-4-5", "cheap", Some(64_000), false),
+            ("claude-sonnet-4-6", "normal", Some(128_000), false),
+            ("claude-opus-4-8", "powerful", Some(128_000), true),
+            ("claude-opus-4-7", "powerful", Some(128_000), false),
+            ("kimi-k2.6", "normal", None, false),
+            ("kimi-k3", "powerful", None, true),
+            ("kimi-k2.7-code", "normal", None, false),
+            ("deepseek-flash", "cheap", None, false),
+            ("deepseek-v4-flash", "cheap", None, false),
+            ("deepseek-v4-pro", "powerful", None, false),
+            ("gemini-3.7-flash", "powerful", None, true),
+            ("gemini-3.6-flash", "normal", None, false),
+            ("gemini-3.5-flash", "normal", None, false),
+            ("gemini-3.5-flash-lite", "cheap", None, false),
+            ("gemini-3.1-flash-lite", "cheap", None, false),
+        ];
+        assert_eq!(rows, want);
     }
 
     #[test]
@@ -1063,11 +992,6 @@ mod tests {
             );
         }
     }
-}
-
-#[cfg(test)]
-mod output_cap_tests {
-    use super::*;
 
     #[test]
     fn family_window_matches_the_bare_id_of_any_opus_spelling() {

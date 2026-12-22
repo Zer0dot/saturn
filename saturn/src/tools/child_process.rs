@@ -51,7 +51,7 @@ impl OwnedProcess {
         self.child.as_mut()?.stderr.take()
     }
 
-    /// A readiness observation, never a reap on Unix. ECHILD/unknown identity
+    /// A readiness observation, never a reap. ECHILD/unknown identity
     /// refuses future signals, rather than falling back to numeric liveness.
     pub(crate) fn try_exited(&mut self) -> io::Result<bool> {
         let result = self.observe_exit();
@@ -61,7 +61,6 @@ impl OwnedProcess {
         result
     }
 
-    #[cfg(unix)]
     fn observe_exit(&mut self) -> io::Result<bool> {
         let pid = self
             .group
@@ -92,16 +91,6 @@ impl OwnedProcess {
         }
     }
 
-    #[cfg(not(unix))]
-    fn observe_exit(&mut self) -> io::Result<bool> {
-        // No numeric group signal on non-Unix; Tokio uses the native handle.
-        self.child
-            .as_mut()
-            .ok_or_else(|| io::Error::other("missing child"))?
-            .try_wait()
-            .map(|status| status.is_some())
-    }
-
     pub(crate) async fn wait_exited(&mut self) -> io::Result<()> {
         while !self.try_exited()? {
             tokio::time::sleep(EXIT_POLL).await;
@@ -113,36 +102,26 @@ impl OwnedProcess {
     /// absent or indeterminate. Checking an owned unreaped Child is not a
     /// kill(0)/proc/PID-reuse check: its lifetime itself reserves the identifier.
     pub(crate) fn terminate(&mut self) {
-        #[cfg(unix)]
-        {
-            if self.group.is_none() || self.try_exited().is_err() {
-                self.group = None;
-                return;
-            }
-            let pid = self.group.take().expect("validated owned leader");
-            #[cfg(test)]
-            let result = match self.signal_override.as_mut() {
-                Some(signal) => signal(pid as i32),
-                None => signal_group(pid as i32),
-            };
-            #[cfg(not(test))]
-            let result = signal_group(pid as i32);
-            if let Err(error) = result {
-                tracing::warn!(%error, "owned process group termination failed");
-            }
-            // The direct leader is still owned/unreaped, even if it left its
-            // initial group. Kill it as well; no group retry or numeric fallback
-            // after ownership loss. No await/reap occurred between these effects.
-            if let Some(child) = self.child.as_mut() {
-                let _ = child.start_kill();
-            }
-        }
-        #[cfg(not(unix))]
-        {
+        if self.group.is_none() || self.try_exited().is_err() {
             self.group = None;
-            if let Some(child) = self.child.as_mut() {
-                let _ = child.start_kill();
-            }
+            return;
+        }
+        let pid = self.group.take().expect("validated owned leader");
+        #[cfg(test)]
+        let result = match self.signal_override.as_mut() {
+            Some(signal) => signal(pid as i32),
+            None => signal_group(pid as i32),
+        };
+        #[cfg(not(test))]
+        let result = signal_group(pid as i32);
+        if let Err(error) = result {
+            tracing::warn!(%error, "owned process group termination failed");
+        }
+        // The direct leader is still owned/unreaped, even if it left its
+        // initial group. Kill it as well; no group retry or numeric fallback
+        // after ownership loss. No await/reap occurred between these effects.
+        if let Some(child) = self.child.as_mut() {
+            let _ = child.start_kill();
         }
     }
 
@@ -202,7 +181,6 @@ impl OwnedProcess {
     }
 }
 
-#[cfg(unix)]
 fn signal_group(pid: i32) -> io::Result<()> {
     // SAFETY: only called with our private, still-unreaped leader's group.
     if unsafe { libc::kill(-pid, libc::SIGKILL) } == 0 {
@@ -231,7 +209,20 @@ async fn reap(mut child: Child) {
     }
 }
 
-#[cfg(all(test, unix))]
+impl Drop for OwnedProcess {
+    fn drop(&mut self) {
+        self.terminate();
+        if let Some(child) = self.child.take() {
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                runtime.spawn(reap(child));
+            }
+            // Outside a runtime, Tokio's Child drop hands zombie collection to
+            // its orphan reaper. kill_on_drop is false; no stale signal follows.
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::process::Stdio;
@@ -431,18 +422,5 @@ mod tests {
         assert!(process.id().is_none());
         drop(process);
         assert!(signals.lock().unwrap().is_empty());
-    }
-}
-
-impl Drop for OwnedProcess {
-    fn drop(&mut self) {
-        self.terminate();
-        if let Some(child) = self.child.take() {
-            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                runtime.spawn(reap(child));
-            }
-            // Outside a runtime, Tokio's Child drop hands zombie collection to
-            // its orphan reaper. kill_on_drop is false; no stale signal follows.
-        }
     }
 }

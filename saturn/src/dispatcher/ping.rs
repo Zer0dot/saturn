@@ -2,7 +2,6 @@
 
 use crate::db::OutboundPendingCallback;
 
-/// Inbound obligation details used to build one callback reminder.
 pub type InboundObligation = (String, String, String); // (callback_id, requester, original_message)
 
 /// Snapshot guidance for reconciling an owned, unfinished callback.
@@ -88,71 +87,51 @@ mod tests {
     }
 
     #[test]
-    fn inbound_only_reconciles_without_spawning_or_status_pressure() {
-        let p = build_ping_payload(
-            &[inbound("cb-1", "parent", "please review the PR")],
-            &[],
-            1000,
-        );
-        assert!(p.contains("Inbound (you owe these responses):"));
-        assert!(p.contains("Callback ID: cb-1"));
-        assert!(p.contains("Requested by: parent"));
-        assert!(p.contains("original callback_id"));
-        assert!(p.contains("never fulfill unfinished work"));
-        assert!(p.contains("end this turn quietly"));
-        assert!(!p.contains("spawn a child"));
-        assert!(!p.contains("Outbound"));
-        // Wording intentionally avoids "MUST".
-        assert!(!p.contains("MUST"));
-    }
-
-    #[test]
-    fn dependent_wait_stays_open_without_a_liveness_relay() {
-        let inbound_list = vec![inbound("cb-in", "parent", "please review the PR")];
-        let outbound_list = vec![outbound("cb-out", Some("reviewer"), Some("idle"), 800)];
-        let p = build_ping_payload(&inbound_list, &outbound_list, 1000);
-
-        assert!(p.contains("Inbound (you owe these responses):"));
-        assert!(p.contains("Outbound (you are waiting on these):"));
-        assert!(p.contains("Callback ID: cb-out → reviewer (idle, age 200s)"));
-        assert!(p.contains("action-needed decision"));
-        assert!(p.contains("Do not send unchanged waiting-status"));
-        assert!(!p.contains("MUST"));
-    }
-
-    #[test]
-    fn outbound_to_user_renders_as_the_user() {
-        let outbound_list = vec![outbound("cb-user", None, None, 500)];
-        let p = build_ping_payload(&[inbound("cb-in", "parent", "q")], &outbound_list, 1000);
-        assert!(p.contains("Callback ID: cb-user → the user (?, age 500s)"));
-    }
-
-    #[test]
-    fn queued_response_is_distinct_from_waiting_and_never_retry_guidance() {
+    fn reminder_lists_exact_obligations_then_reconcile_guidance() {
         let mut queued = outbound("reply", Some("reviewer"), Some("idle"), 800);
         queued.response_queued = true;
-        let p = build_ping_payload(&[inbound("owed", "parent", "review")], &[queued], 1000);
-        assert!(p.contains("response already queued in your inbox"));
-        assert!(p.contains("not a reason to respawn, retry, or duplicate work"));
-    }
-
-    #[test]
-    fn failure_or_needed_decision_is_actionable_without_fulfilling() {
-        let p = build_ping_payload(
-            &[inbound("owed", "parent", "validation")],
-            &[outbound("blocked", Some("worker"), Some("errored"), 800)],
-            1000,
+        let owed = [inbound("cb-in", "parent", "please review the PR")];
+        let waits = [
+            outbound("cb-out", Some("reviewer"), Some("idle"), 800),
+            outbound("cb-user", None, None, 500),
+            queued,
+            outbound("blocked", Some("worker"), Some("errored"), 800),
+        ];
+        let header = "SYSTEM REMINDER: You have unfulfilled callbacks.\n\n\
+            Inbound (you owe these responses):\n\
+            --- Callback ID: cb-in\nRequested by: parent\n\
+            Original request: please review the PR\n\n";
+        let p = build_ping_payload(&owed, &waits, 1000);
+        let expected = format!(
+            "{header}Outbound (you are waiting on these):\n\
+            --- Callback ID: cb-out → reviewer (idle, age 200s)\n\
+            --- Callback ID: cb-user → the user (?, age 500s)\n\
+            --- Callback ID: reply → reviewer (idle, age 200s) — response already queued in your inbox\n\
+            --- Callback ID: blocked → worker (errored, age 200s)\n\
+            \nReconcile these exact callback IDs"
         );
-        assert!(p.contains("worker (errored"));
-        assert!(p.contains("real blocker"));
-        assert!(p.contains("without callback_id"));
-        assert!(p.contains("never fulfill unfinished work"));
-        assert!(p.contains("one measured diagnosis/replan"));
-    }
-
-    #[test]
-    fn empty_inbound_is_silent() {
-        let p = build_ping_payload(&[], &[], 0);
-        assert!(p.is_empty());
+        assert!(p.starts_with(&expected), "{p}");
+        let inbound_only = build_ping_payload(&owed, &[], 1000);
+        assert!(
+            inbound_only.starts_with(&format!("{header}\nReconcile these exact")),
+            "{inbound_only}"
+        );
+        for phrase in [
+            "original callback_id",
+            "never fulfill unfinished work",
+            "end this turn quietly",
+            "not a reason to respawn, retry, or duplicate work",
+            "without callback_id",
+            "action-needed decision",
+            "real blocker",
+            "one measured diagnosis/replan",
+            "Do not send unchanged waiting-status",
+        ] {
+            assert!(inbound_only.contains(phrase), "{phrase}");
+        }
+        for phrase in ["MUST", "spawn a child"] {
+            assert!(!p.contains(phrase), "{phrase}");
+        }
+        assert!(build_ping_payload(&[], &[], 0).is_empty());
     }
 }

@@ -6,96 +6,34 @@ use super::*;
 #[tokio::test]
 async fn stage_import_scrubs_private_host_grants() {
     let tmp = tempfile::TempDir::new().unwrap();
-    let db = tmp.path().join("saturn.db");
-    let db_str = db.to_str().unwrap();
-    let pool = seed_runtime_db(db_str).await;
-
-    // Snapshot + pack directly, deliberately skipping `export_bundle`'s
-    // scrub so the archive carries live grants the way an old build's would.
-    let snap_dir = tempfile::TempDir::new().unwrap();
-    let snap = snap_dir.path().join("runtime.db");
-    vacuum_into(&pool, &snap).await.unwrap();
-    pool.close().await;
-    let grants_in_bundle: i64 = {
-        let c = open_readonly(&snap).await.unwrap();
-        let n = sqlx::query_scalar("SELECT COUNT(*) FROM agent_host_grant")
-            .fetch_one(&c)
-            .await
-            .unwrap();
-        c.close().await;
-        n
-    };
-    assert_eq!(grants_in_bundle, 1, "bundle must actually carry a grant");
-    let bytes = pack_tar_gz(&[(&snap, RUNTIME_DB_MEMBER)]).unwrap();
-
-    let dest_dir = tempfile::TempDir::new().unwrap();
-    let dest = dest_dir.path().join("saturn.db");
-    let dest_str = dest.to_str().unwrap();
-    stage_import(bytes, dest_str, None, 64 * 1024 * 1024)
-        .await
-        .unwrap();
-    apply_staged(dest_str).unwrap();
-
-    let cfg = DatabaseConfig {
-        path: dest_str.to_string(),
-        ..Default::default()
-    };
-    let reopened = crate::create_pool(&cfg).await.unwrap();
+    let pool = seed_runtime_db(tmp.path().join("saturn.db").to_str().unwrap()).await;
+    let (bytes, snapshot) = raw_bundle(pool, tmp.path()).await;
+    let packed = open_readonly(&snapshot).await;
+    for table in AUTHORITY_TABLES {
+        assert!(
+            authority_rows(&packed, table).await > 0,
+            "bundle must carry {table}"
+        );
+    }
+    packed.close().await;
+    let (_dir, reopened) = restore(bytes).await;
     assert_no_communication_authority(&reopened).await;
-    let grants: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM agent_host_grant")
-        .fetch_one(&reopened)
-        .await
-        .unwrap();
-    assert_eq!(
-        grants, 0,
-        "import must drop grants the importer never approved"
-    );
-    let agents: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM agents")
-        .fetch_one(&reopened)
-        .await
-        .unwrap();
-    assert_eq!(agents, 1, "the rest of the canvas must survive");
+    assert_eq!(count(&reopened, "SELECT COUNT(*) FROM agents").await, 1);
     reopened.close().await;
 }
 
 /// A bundle predating migration 020 has no `agent_host_grant` table; the
-/// scrub must treat that as success. Nothing else exercises the tolerant
-/// error match, so a sqlx change could silently break every old import.
+/// scrub must treat a missing table as success.
 #[tokio::test]
 async fn stage_import_accepts_a_bundle_predating_the_grants_table() {
     let tmp = tempfile::TempDir::new().unwrap();
-    let db = tmp.path().join("saturn.db");
-    let db_str = db.to_str().unwrap();
-    let pool = seed_runtime_db(db_str).await;
+    let pool = seed_runtime_db(tmp.path().join("saturn.db").to_str().unwrap()).await;
     sqlx::query("DROP TABLE agent_host_grant")
         .execute(&pool)
         .await
         .unwrap();
-
-    let snap_dir = tempfile::TempDir::new().unwrap();
-    let snap = snap_dir.path().join("runtime.db");
-    vacuum_into(&pool, &snap).await.unwrap();
-    pool.close().await;
-    let bytes = pack_tar_gz(&[(&snap, RUNTIME_DB_MEMBER)]).unwrap();
-
-    let dest_dir = tempfile::TempDir::new().unwrap();
-    let dest = dest_dir.path().join("saturn.db");
-    let dest_str = dest.to_str().unwrap();
-    stage_import(bytes, dest_str, None, 64 * 1024 * 1024)
-        .await
-        .expect("a pre-020 bundle must import, not error on the missing table");
-    assert!(apply_staged(dest_str).unwrap());
-
-    let cfg = DatabaseConfig {
-        path: dest_str.to_string(),
-        ..Default::default()
-    };
-    let reopened = crate::create_pool(&cfg).await.unwrap();
-    let agents: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM agents")
-        .fetch_one(&reopened)
-        .await
-        .unwrap();
-    assert_eq!(agents, 1);
+    let (_dir, reopened) = restore(raw_bundle(pool, tmp.path()).await.0).await;
+    assert_eq!(count(&reopened, "SELECT COUNT(*) FROM agents").await, 1);
     reopened.close().await;
 }
 
@@ -112,20 +50,10 @@ async fn stage_import_rejects_garbage() {
 
 #[tokio::test]
 async fn stage_import_rejects_archive_without_runtime_db() {
-    let mut buf = Vec::new();
-    {
-        use flate2::write::GzEncoder;
-        use flate2::Compression;
-        let enc = GzEncoder::new(&mut buf, Compression::default());
-        let mut tb = tar::Builder::new(enc);
-        let data = b"hi";
-        let mut h = tar::Header::new_gnu();
-        h.set_size(data.len() as u64);
-        h.set_cksum();
-        tb.append_data(&mut h, VIZ_DB_MEMBER, &data[..]).unwrap();
-        tb.into_inner().unwrap().finish().unwrap();
-    }
     let tmp = tempfile::TempDir::new().unwrap();
+    let viz = tmp.path().join("viz.db");
+    std::fs::write(&viz, b"hi").unwrap();
+    let buf = pack_tar_gz(&[(&viz, VIZ_DB_MEMBER)]).unwrap();
     let dest = tmp.path().join("saturn.db");
     let err = stage_import(buf, dest.to_str().unwrap(), None, 1 << 20)
         .await
@@ -137,19 +65,13 @@ async fn stage_import_rejects_archive_without_runtime_db() {
 async fn stage_import_rejects_unknown_and_duplicate_members() {
     let tmp = tempfile::TempDir::new().unwrap();
     let db = tmp.path().join("live.db");
-    let pool = crate::db::create_pool(&crate::config::DatabaseConfig {
-        path: db.display().to_string(),
-        ..Default::default()
-    })
-    .await
-    .unwrap();
+    let pool = crate::create_pool(&db_config(db.to_str().unwrap()))
+        .await
+        .unwrap();
     crate::db::run_migrations(&pool).await.unwrap();
-    let snap = tmp.path().join("snap.db");
-    vacuum_into(&pool, &snap).await.unwrap();
-    pool.close().await;
+    let (ok, snap) = raw_bundle(pool, tmp.path()).await;
     let dest = tmp.path().join("saturn.db");
     let dest = dest.to_str().unwrap();
-    let ok = pack_tar_gz(&[(&snap, RUNTIME_DB_MEMBER)]).unwrap();
     stage_import(ok, dest, None, 64 << 20).await.unwrap();
     for members in [
         vec![
@@ -190,6 +112,55 @@ async fn stage_import_rejects_schema_too_new() {
         .await
         .unwrap_err();
     assert!(matches!(err, BackupError::SchemaTooNew { .. }));
+}
+
+/// The user store and positions members are validated like the runtime DB.
+#[tokio::test]
+async fn stage_import_rejects_bad_user_and_viz_members() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let pool = seed_runtime_db(tmp.path().join("live.db").to_str().unwrap()).await;
+    let (_, runtime) = raw_bundle(pool, tmp.path()).await;
+    let user = tmp.path().join("user.db");
+    let store = sqlx::SqlitePool::connect_with(
+        SqliteConnectOptions::new()
+            .filename(&user)
+            .create_if_missing(true),
+    )
+    .await
+    .unwrap();
+    sqlx::query("CREATE TABLE schema_migrations (id INTEGER PRIMARY KEY, applied_at INTEGER)")
+        .execute(&store)
+        .await
+        .unwrap();
+    let too_new = crate::db::user_store::LATEST_USER_STORE_MIGRATION_ID + 1;
+    sqlx::query("INSERT INTO schema_migrations (id, applied_at) VALUES (?, 0)")
+        .bind(too_new)
+        .execute(&store)
+        .await
+        .unwrap();
+    store.close().await;
+    let corrupt = tmp.path().join("corrupt.db");
+    std::fs::write(&corrupt, vec![0x5a; 4096]).unwrap();
+    let dest = tmp.path().join("saturn.db");
+    let viz_dest = tmp.path().join("viz.db");
+    let (dest, viz_dest) = (dest.to_str().unwrap(), viz_dest.to_str().unwrap());
+
+    let bytes = pack_tar_gz(&[(&runtime, RUNTIME_DB_MEMBER), (&user, USER_DB_MEMBER)]).unwrap();
+    let err = stage_import(bytes, dest, None, 64 << 20).await.unwrap_err();
+    let max = crate::db::user_store::LATEST_USER_STORE_MIGRATION_ID;
+    assert!(
+        matches!(err, BackupError::SchemaTooNew { found, max: m } if found == too_new && m == max),
+        "{err:?}"
+    );
+
+    let bytes = pack_tar_gz(&[(&runtime, RUNTIME_DB_MEMBER), (&corrupt, VIZ_DB_MEMBER)]).unwrap();
+    let err = stage_import(bytes, dest, Some(viz_dest), 64 << 20)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, BackupError::IntegrityFailed), "{err:?}");
+    for target in [dest, viz_dest] {
+        assert!(!Path::new(&import_path(target)).exists(), "{target} staged");
+    }
 }
 
 #[test]

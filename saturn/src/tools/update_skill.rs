@@ -7,7 +7,7 @@
 
 use super::create_skill::supporting_file_error;
 use super::skill_body::{resolve_body, select_body_source};
-use super::{ToolContext, ToolResult};
+use super::{Args, ToolContext, ToolError, ToolOut};
 use crate::db;
 use crate::events::{self, SystemEvent};
 use crate::skills::load::{LoadError, OwnerGate};
@@ -59,26 +59,14 @@ pub fn tool() -> Tool {
         }))
 }
 
-fn rollback_error(root: &Path, name: &str, snapshot: &SkillSnapshot, error: String) -> ToolResult {
-    match snapshot.restore(root, name) {
-        Ok(()) => ToolResult::Error(error),
-        Err(restore) => ToolResult::Error(format!(
-            "{error}; additionally failed to restore skill: {restore}"
-        )),
-    }
-}
-
-pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
+pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolOut {
     if !ctx.skills.enabled {
-        return ToolResult::Error("Skill system is disabled on this canvas.".into());
+        return Err("Skill system is disabled on this canvas.".into());
     }
-    let Some(name) = args.get("name").and_then(|v| v.as_str()) else {
-        return ToolResult::Error("Missing 'name' (the skill to update).".into());
-    };
-    let (body_source, strip_yaml_frontmatter) = match select_body_source(args, false) {
-        Ok(selected) => selected,
-        Err(e) => return ToolResult::Error(e),
-    };
+    let name = args
+        .opt_str("name")
+        .ok_or("Missing 'name' (the skill to update).")?;
+    let (body_source, strip_yaml_frontmatter) = select_body_source(args, false)?;
     let root = Path::new(&ctx.skills.dir);
     // Include the owner gate and rollback in one critical section: otherwise a
     // stale rollback can erase a later authorized update.
@@ -95,89 +83,74 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         match skills::load::load_owner_gated(ctx.pool, name, actor, &ctx.skills.canvas_id).await {
             OwnerGate::Allowed(s) => *s,
             OwnerGate::NotFound => {
-                return ToolResult::Error(format!(
+                return Err(format!(
                     "No skill named '{}'. Use `browse_skills` to see what's available.",
                     name
-                ));
+                )
+                .into());
             }
             OwnerGate::Denied(Denial::OwnerActive) => {
-                return ToolResult::Error(format!(
+                return Err(format!(
                     "You don't own skill '{name}' and its owner is still active. To request a \
                      change, send the owner a message (see `browse_skills` for the owner), or \
                      copy it with `fork_skill` and change the copy."
-                ));
+                )
+                .into());
             }
             OwnerGate::Denied(Denial::OtherCanvas) => {
-                return ToolResult::Error(format!(
+                return Err(format!(
                     "Skill '{name}' belongs to another canvas and can't be changed here. Copy it \
                      with `fork_skill` and change the copy."
-                ));
+                )
+                .into());
             }
             OwnerGate::LookupDb(e) => {
-                return ToolResult::Error(format!("DB error looking up skill: {}", e))
+                return Err(format!("DB error looking up skill: {}", e).into())
             }
             OwnerGate::OwnershipDb(e) => {
-                return ToolResult::Error(format!("DB error checking ownership: {}", e))
+                return Err(format!("DB error checking ownership: {}", e).into())
             }
         };
 
-    let mut parsed = match skills::load::read_and_parse(root, name) {
-        Ok(p) => p,
-        Err(LoadError::Read(e)) => {
-            return ToolResult::Error(format!("Failed to read skill: {}", e))
+    let mut parsed = skills::load::read_and_parse(root, name).map_err(|e| match e {
+        LoadError::Read(e) => format!("Failed to read skill: {}", e),
+        LoadError::Malformed(e) => format!("Existing skill is malformed: {}", e),
+        LoadError::NotFound | LoadError::Db(_) => unreachable!("read_and_parse is disk-only"),
+    })?;
+    let frontmatter = &mut parsed.frontmatter;
+    for (key, field) in [
+        ("description", &mut frontmatter.description),
+        ("when_to_use", &mut frontmatter.when_to_use),
+        ("argument_hint", &mut frontmatter.argument_hint),
+        ("effort", &mut frontmatter.effort),
+        ("model", &mut frontmatter.model),
+    ] {
+        if let Some(value) = args.opt_str(key) {
+            *field = Some(value.to_string());
         }
-        Err(LoadError::Malformed(e)) => {
-            return ToolResult::Error(format!("Existing skill is malformed: {}", e))
-        }
-        Err(LoadError::NotFound | LoadError::Db(_)) => unreachable!("read_and_parse is disk-only"),
-    };
-
-    if let Some(v) = args.get("description").and_then(|v| v.as_str()) {
-        parsed.frontmatter.description = Some(v.to_string());
     }
-    if let Some(v) = args.get("when_to_use").and_then(|v| v.as_str()) {
-        parsed.frontmatter.when_to_use = Some(v.to_string());
-    }
-    if let Some(v) = args.get("argument_hint").and_then(|v| v.as_str()) {
-        parsed.frontmatter.argument_hint = Some(v.to_string());
-    }
-    if let Some(v) = args.get("effort").and_then(|v| v.as_str()) {
-        parsed.frontmatter.effort = Some(v.to_string());
-    }
-    if let Some(v) = args.get("model").and_then(|v| v.as_str()) {
-        parsed.frontmatter.model = Some(v.to_string());
-    }
-    if let Some(tools) = args.get("allowed_tools").and_then(|v| v.as_array()) {
-        let list: Vec<serde_norway::Value> = tools
-            .iter()
-            .filter_map(|t| {
-                t.as_str()
-                    .map(|s| serde_norway::Value::String(s.to_string()))
-            })
+    if args.get("allowed_tools").is_some_and(Value::is_array) {
+        let list: Vec<serde_norway::Value> = args
+            .str_list("allowed_tools")
+            .into_iter()
+            .map(serde_norway::Value::String)
             .collect();
-        parsed.frontmatter.allowed_tools = if list.is_empty() {
-            None
-        } else {
-            Some(serde_norway::Value::Sequence(list))
-        };
+        frontmatter.allowed_tools =
+            (!list.is_empty()).then_some(serde_norway::Value::Sequence(list));
     }
-    match resolve_body(
+    let body = resolve_body(
         body_source,
         strip_yaml_frontmatter,
         ctx.workspace_dir,
         ctx.shared_dir,
         ctx.config.bash.user.as_deref(),
     )
-    .await
-    {
-        Ok(Some(body)) => parsed.body = body,
-        Ok(None) => {}
-        Err(e) => return ToolResult::Error(e),
+    .await?;
+    if let Some(body) = body {
+        parsed.body = body;
     }
-
-    if let Err(e) = skills::validate::validate_frontmatter(&parsed.frontmatter, Some(name)) {
-        return ToolResult::Error(e.to_string());
-    }
+    skills::validate::validate_frontmatter(&parsed.frontmatter, Some(name))
+        .map_err(|e| e.to_string())?;
 
     // Preserve attribution; bump updated_at.
     let now = chrono::Utc::now().timestamp();
@@ -195,84 +168,72 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     // Fully validate and size the final serialized directory before changing it.
     let files = match args.get("files").and_then(|v| v.as_array()) {
         Some(files) => {
-            match skills::load::parse_supporting_files(files, &ctx.skills.allowed_file_extensions) {
-                Ok(files) => files,
-                Err(e) => return ToolResult::Error(supporting_file_error(e)),
-            }
+            skills::load::parse_supporting_files(files, &ctx.skills.allowed_file_extensions)
+                .map_err(supporting_file_error)?
         }
         None => Vec::new(),
     };
-    let skill_md = match skills::storage::render_skill_md(&parsed.frontmatter, &parsed.body) {
-        Ok(skill_md) => skill_md,
-        Err(e) => return ToolResult::Error(format!("Failed to serialize skill: {}", e)),
-    };
-    let sidecar_yaml = match serde_norway::to_string(&sidecar) {
-        Ok(sidecar_yaml) => sidecar_yaml,
-        Err(e) => return ToolResult::Error(format!("Failed to serialize skill: {}", e)),
-    };
+    let skill_md = skills::storage::render_skill_md(&parsed.frontmatter, &parsed.body)
+        .map_err(|e| format!("Failed to serialize skill: {}", e))?;
+    let sidecar_yaml = serde_norway::to_string(&sidecar)
+        .map_err(|e| format!("Failed to serialize skill: {}", e))?;
     let file_replacements: Vec<_> = files.iter().map(|file| (file.path, file.content)).collect();
-    match skills::storage::skill_total_size_after_update(
+    let total = skills::storage::skill_total_size_after_update(
         root,
         name,
         &skill_md,
         &sidecar_yaml,
         &file_replacements,
-    ) {
-        Ok(total) if total > ctx.skills.max_skill_size_bytes => {
-            return ToolResult::Error(format!(
-                "Skill exceeds the {}-byte size cap ({} bytes).",
-                ctx.skills.max_skill_size_bytes, total
-            ));
-        }
-        Ok(_) => {}
-        Err(e) => return ToolResult::Error(format!("Failed to measure skill size: {}", e)),
+    )
+    .map_err(|e| format!("Failed to measure skill size: {}", e))?;
+    if total > ctx.skills.max_skill_size_bytes {
+        return Err(format!(
+            "Skill exceeds the {}-byte size cap ({} bytes).",
+            ctx.skills.max_skill_size_bytes, total
+        )
+        .into());
     }
 
-    let unchanged = match skills::storage::read_skill_md(root, name) {
-        Ok(before) => {
-            before == skill_md
-                && file_replacements.iter().all(|(path, content)| {
-                    std::fs::read_to_string(skills::storage::skill_dir(root, name).join(path))
-                        .is_ok_and(|current| current == *content)
-                })
-        }
-        Err(e) => return ToolResult::Error(format!("Failed to read skill: {e}")),
-    };
+    let before = skills::storage::read_skill_md(root, name)
+        .map_err(|e| format!("Failed to read skill: {e}"))?;
+    let unchanged = before == skill_md
+        && file_replacements.iter().all(|(path, content)| {
+            std::fs::read_to_string(skills::storage::skill_dir(root, name).join(path))
+                .is_ok_and(|current| current == *content)
+        });
     if unchanged {
-        return ToolResult::Success(json!({ "status": "unchanged", "name": name }));
+        return Ok(json!({ "status": "unchanged", "name": name }));
     }
     let _finalization = if ctx.is_skill_scout {
         crate::interrupt::lock_finalization(ctx.interrupt_map, ctx.agent_id).await
     } else {
         None
     };
-    if ctx.is_skill_scout
-        && crate::interrupt::terminal_signal_pending(ctx.interrupt_map, ctx.agent_id)
-    {
-        return ToolResult::Error("Skill scout turn was stopped.".into());
-    }
     if ctx.is_skill_scout {
-        match db::scout_is_live(ctx.pool, ctx.agent_id, actor).await {
-            Ok(true) => {}
-            Ok(false) => return ToolResult::Error("Skill scout run is no longer active.".into()),
-            Err(e) => return ToolResult::Error(format!("DB error checking scout: {e}")),
+        if crate::interrupt::terminal_signal_pending(ctx.interrupt_map, ctx.agent_id) {
+            return Err("Skill scout turn was stopped.".into());
+        }
+        let live = db::scout_is_live(ctx.pool, ctx.agent_id, actor)
+            .await
+            .map_err(|e| format!("DB error checking scout: {e}"))?;
+        if !live {
+            return Err("Skill scout run is no longer active.".into());
         }
     }
-    let snapshot = match SkillSnapshot::capture(root, name) {
-        Ok(snapshot) => snapshot,
-        Err(e) => return ToolResult::Error(format!("Failed to snapshot skill: {}", e)),
+    let snapshot = SkillSnapshot::capture(root, name)
+        .map_err(|e| format!("Failed to snapshot skill: {}", e))?;
+    let rollback = |error: String| -> ToolError {
+        match snapshot.restore(root, name) {
+            Ok(()) => error.into(),
+            Err(restore) => {
+                format!("{error}; additionally failed to restore skill: {restore}").into()
+            }
+        }
     };
-    if let Err(e) = skills::storage::replace_skill(root, name, &skill_md, &sidecar_yaml) {
-        return rollback_error(
-            root,
-            name,
-            &snapshot,
-            format!("Failed to write skill: {}", e),
-        );
-    }
-    if let Err(e) = skills::load::write_validated_supporting_files(root, name, &files) {
-        return rollback_error(root, name, &snapshot, supporting_file_error(e));
-    }
+    skills::storage::replace_skill(root, name, &skill_md, &sidecar_yaml)
+        .map_err(|e| rollback(format!("Failed to write skill: {}", e)))?;
+    skills::load::write_validated_supporting_files(root, name, &files)
+        .map_err(|e| rollback(supporting_file_error(e)))?;
 
     let row = skills::index::skill_row_from_parts(name, &parsed.frontmatter, &sidecar, name, now);
     let indexed = if ctx.is_skill_scout {
@@ -282,14 +243,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     } else {
         db::upsert_skill(ctx.pool, &row).await
     };
-    if let Err(e) = indexed {
-        return rollback_error(
-            root,
-            name,
-            &snapshot,
-            format!("Failed to re-index skill: {}", e),
-        );
-    }
+    indexed.map_err(|e| rollback(format!("Failed to re-index skill: {}", e)))?;
 
     events::emit(
         ctx.events,
@@ -299,15 +253,51 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         },
     );
     info!(agent_id = %ctx.agent_id, actor = %actor, skill = %name, "update_skill: revised");
-
-    ToolResult::Success(json!({ "status": "updated", "name": name }))
+    Ok(json!({ "status": "updated", "name": name }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support;
+    use crate::tools::test_rig::{ok, Rig};
     use std::sync::Arc;
     use tokio::sync::Notify;
+
+    #[tokio::test]
+    async fn each_metadata_argument_lands_in_its_own_field() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = Rig::empty().await;
+        rig.config.skills.dir = dir.path().display().to_string();
+        let caller = test_support::agent(&rig.pool, "caller").await.id;
+        let args = json!({"name": "tidy", "description": "Tidies.", "body": "Tidy."});
+        ok(rig.run(&caller, "create_skill", args).await);
+
+        let args = json!({
+            "name": "tidy", "description": "d2", "when_to_use": "w2", "argument_hint": "[a2]",
+            "effort": "high", "model": "m2", "allowed_tools": ["bash", "read_file"],
+        });
+        ok(rig.run(&caller, "update_skill", args).await);
+        let parsed = skills::load::read_and_parse(dir.path(), "tidy")
+            .ok()
+            .unwrap();
+        let fields = serde_json::to_value(&parsed.frontmatter).unwrap();
+        let mut expected = json!({
+            "name": "tidy", "description": "d2", "when_to_use": "w2", "argument-hint": "[a2]",
+            "effort": "high", "model": "m2", "allowed-tools": ["bash", "read_file"],
+        });
+        assert_eq!(fields, expected);
+        assert_eq!(parsed.body.trim(), "Tidy.");
+
+        let args = json!({"name": "tidy", "allowed_tools": []});
+        ok(rig.run(&caller, "update_skill", args).await);
+        let parsed = skills::load::read_and_parse(dir.path(), "tidy")
+            .ok()
+            .unwrap();
+        let fields = serde_json::to_value(&parsed.frontmatter).unwrap();
+        expected.as_object_mut().unwrap().remove("allowed-tools");
+        assert_eq!(fields, expected);
+    }
 
     #[tokio::test]
     async fn per_skill_lock_serializes_cap_preflight() {

@@ -1,89 +1,74 @@
+use super::support::config_of;
 use crate::common::{
-    body_json, create_test_agent, exec_tool, http_create_body, json_req, make_test_cookie, req,
-    test_app_authed,
+    create_test_agent, exec_tool, http_create_body, test_app, Api, Reply, ToolResultExt,
 };
 use axum::http::{Method, StatusCode};
-use saturn::{db, tools::ToolResult};
+use saturn::db;
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use tower::ServiceExt;
 
-async fn shows_pair_action(app: &axum::Router, cookie: &str, watcher: &str) -> bool {
-    let inventory = body_json(
-        app.clone()
-            .oneshot(req(Method::GET, "/api/v1/integrations", cookie))
-            .await
-            .unwrap(),
-    )
-    .await;
+async fn shows_pair_action(api: &Api, watcher: &str) -> bool {
+    let inventory = api.get("/api/v1/integrations").await.body;
     let row = inventory
         .as_array()
         .unwrap()
         .iter()
         .find(|row| row["id"] == watcher)
-        .unwrap();
+        .unwrap()
+        .clone();
     row["diagnostics"]
         .as_array()
         .unwrap()
         .contains(&json!(["slack_pairable", "true"]))
 }
 
+async fn pair(api: &Api, uri: &str) -> Reply {
+    api.call(Method::POST, uri, None).await
+}
+
 #[tokio::test]
 async fn only_owner_of_both_tokens_can_rotate_code_until_paired() {
-    let (app, pool, owner) = test_app_authed().await;
+    let (app, pool) = test_app().await;
+    let owner = Api::login(&app, "test_user").await;
     let agent = create_test_agent(&pool, "slack-agent", None).await.id;
-    let ToolResult::Success(install) = exec_tool(
+    let install = exec_tool(
         &pool,
         &agent,
         "install_common_integration",
         json!({"slug":"slack"}),
     )
     .await
-    else {
-        panic!("Slack install failed")
-    };
+    .ok();
     let watcher = install["watcher_integration_id"].as_str().unwrap();
     let path = format!("/api/v1/agents/{agent}/integrations/{watcher}");
-    let pair = format!("{path}/slack-pair");
-    let post = |cookie: &str| app.clone().oneshot(req(Method::POST, &pair, cookie));
+    let pair_uri = format!("{path}/slack-pair");
     let prompts = install["pending_credential_callback_ids"]
         .as_array()
         .unwrap();
     assert_eq!(prompts.len(), 2);
     for id in prompts.iter().rev() {
-        assert_eq!(post(&owner).await.unwrap().status(), StatusCode::CONFLICT);
-        let response = app
-            .clone()
-            .oneshot(json_req(
-                Method::POST,
-                &format!("/api/v1/agents/{agent}/inbox"),
-                &owner,
-                &json!({"callback_id":id,"payload":"synthetic-token"}),
-            ))
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::CREATED);
+        pair(&owner, &pair_uri).await.is(StatusCode::CONFLICT);
+        let answer = json!({"callback_id":id,"payload":"synthetic-token"});
+        let inbox = format!("/api/v1/agents/{agent}/inbox");
+        owner.post(&inbox, answer).await.is(StatusCode::CREATED);
     }
-    assert!(shows_pair_action(&app, &owner, watcher).await);
-    let other = make_test_cookie(&app, "other").await.unwrap();
-    assert_eq!(post("").await.unwrap().status(), StatusCode::UNAUTHORIZED);
-    assert_eq!(post(&other).await.unwrap().status(), StatusCode::FORBIDDEN);
+    assert!(shows_pair_action(&owner, watcher).await);
+    let other = Api::login(&app, "other").await;
+    pair(&Api::anon(&app), &pair_uri)
+        .await
+        .is(StatusCode::UNAUTHORIZED);
+    pair(&other, &pair_uri).await.is(StatusCode::FORBIDDEN);
     let mut previous = String::new();
     for _ in 0..2 {
-        let response = post(&owner).await.unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(response.headers()["cache-control"], "no-store");
-        let body = body_json(response).await;
+        let response = pair(&owner, &pair_uri).await;
+        assert_eq!(response.header("cache-control"), "no-store");
+        let body = response.ok();
         let code = body["code"].as_str().unwrap();
         assert_ne!(code, previous);
         let suffix = code.strip_prefix("saturn-").unwrap();
         assert_eq!(suffix.len(), 32);
         assert_eq!(hex::encode(hex::decode(suffix).unwrap()), suffix);
-        let config = db::get_integration(&pool, watcher)
-            .await
-            .unwrap()
-            .unwrap()
-            .config;
+        let config = config_of(&pool, watcher).await;
         let stored = &config["slack_pair"];
         assert!(!config.to_string().contains(code));
         assert_eq!(
@@ -97,39 +82,12 @@ async fn only_owner_of_both_tokens_can_rotate_code_until_paired() {
         );
         previous = code.into();
     }
-    let detail = body_json(
-        app.clone()
-            .oneshot(req(Method::GET, &path, &owner))
-            .await
-            .unwrap(),
-    )
-    .await;
+    let detail = owner.get(&path).await.body;
     assert_eq!(detail["config"]["common_install"], json!({"slug":"slack"}));
     assert!(detail["config"].get("slack_pair").is_none());
-    let original = db::get_integration(&pool, watcher)
-        .await
-        .unwrap()
-        .unwrap()
-        .config;
-    let renamed = app
-        .clone()
-        .oneshot(json_req(
-            Method::PUT,
-            &path,
-            &owner,
-            &json!({"name":"renamed"}),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(renamed.status(), StatusCode::OK);
-    assert_eq!(
-        db::get_integration(&pool, watcher)
-            .await
-            .unwrap()
-            .unwrap()
-            .config,
-        original
-    );
+    let original = config_of(&pool, watcher).await;
+    owner.put(&path, json!({"name":"renamed"})).await.ok();
+    assert_eq!(config_of(&pool, watcher).await, original);
     for (pointer, value, expected) in [
         (
             "/credential_refs/0/source_credential_id",
@@ -158,33 +116,19 @@ async fn only_owner_of_both_tokens_can_rotate_code_until_paired() {
         db::update_integration(&pool, watcher, None, Some(&config.to_string()), None)
             .await
             .unwrap();
-        assert_eq!(post(&owner).await.unwrap().status(), expected);
-        assert_eq!(
-            db::get_integration(&pool, watcher)
-                .await
-                .unwrap()
-                .unwrap()
-                .config,
-            config
-        );
+        assert_eq!(pair(&owner, &pair_uri).await.status, expected, "{pointer}");
+        assert_eq!(config_of(&pool, watcher).await, config, "{pointer}");
     }
-    assert!(!shows_pair_action(&app, &owner, watcher).await);
+    assert!(!shows_pair_action(&owner, watcher).await);
 }
 
 #[tokio::test]
 async fn rest_creation_rejects_forged_catalog_state() {
-    let (app, pool, owner) = test_app_authed().await;
+    let (api, pool) = Api::authed().await;
     let agent = create_test_agent(&pool, "slack-agent", None).await.id;
     let mut body = http_create_body("spoof", "https://example.com");
     body["common_install"] = json!({"slug":"slack"});
-    let response = app
-        .oneshot(json_req(
-            Method::POST,
-            &format!("/api/v1/agents/{agent}/integrations"),
-            &owner,
-            &body,
-        ))
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let uri = format!("/api/v1/agents/{agent}/integrations");
+    let reply = api.post(&uri, body).await;
+    assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY);
 }

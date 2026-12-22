@@ -3,15 +3,12 @@ name = "saturn"
 version = "0.1.0"
 edition = "2021"
 
-# Self-contained cargo root: without this, cargo walks up and tries to join
-# the visualizer workspace at the repo root (or any enclosing workspace, e.g.
-# when this dir sits inside a git worktree under another checkout).
+# Own cargo root: never join the repo-root (or an enclosing) workspace.
 [workspace]
 
 [features]
 default = ["hosted"]
-# Signed `__Host-saturn_session` + sessions table + tenant binding/edge proof.
-# Off = open auth for the selfhost image: plain `saturn_user` id cookie.
+# Signed session cookie + tenant binding; off = selfhost open auth.
 hosted = []
 # Exposes `saturn::fuzz_api` for the out-of-workspace `fuzz/` crate only.
 fuzzing = []
@@ -24,82 +21,53 @@ path = "evals/approval/main.rs"
 required-features = ["approval-eval"]
 
 [dependencies]
-# Async runtime
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "net", "process", "fs"] }
-
-# LLM client
 genai = { git = "https://github.com/Zer0dot/rust-genai.git", rev = "da3c040ee6c6dfdd2014c783d7ecdff5b2cae8ec" }
-
-# Database
 sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite"] }
-
-# Serialization
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-
-# Utilities
 uuid = { version = "1", features = ["v4"] }
 chrono = { version = "0.4", features = ["serde"] }
 thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-# Rolling file sink for [logging]. Verified on crates.io (tracing-appender 0.2).
+# crates.io/crates/tracing-appender: rolling file sink for [logging].
 tracing-appender = "0.2"
 tiktoken-rs = "0.9"
 sha2 = "0.10"
 hmac = "0.12"
 hex = "0.4"
-# Already locked transitively; grapheme bounds match the client activity labels.
+# Grapheme bounds match the client activity labels.
 unicode-segmentation = "=1.12.0"
-# Constant-time compare for the edge-transit proof secret. Already in-tree
-# transitively via chacha20poly1305.
+# Constant-time compare for the edge-transit proof secret.
 subtle = "2"
-# Session cookie construction (Max-Age duration type) + signed-jar test
-# minting. Already in-tree transitively via axum-extra.
+# Session cookie construction and signed-jar test minting.
 cookie = { version = "0.18", features = ["signed"] }
-
-# RS256 JWT signing for GitHub App auth (App JWT -> installation access
-# tokens). Verified on crates.io; default `use_pem` feature decodes the App's
-# PEM private key. Reuses `ring`, already in the tree via rustls.
+# crates.io/crates/jsonwebtoken: RS256 GitHub App JWTs (`use_pem` default).
 jsonwebtoken = "9"
-
 # Authenticated symmetric encryption for credential storage.
 chacha20poly1305 = "0.10"
-
-# CSPRNG for webhook URL token generation. `rand` is already pulled in
-# transitively; declared here for direct use in `create_inbound_webhook`.
+# CSPRNG for webhook URL tokens.
 rand = "0.8"
-
 # Cron parsing for the persistent scheduler.
 cron = "0.12"
-
-# IANA timezone database for `get_timezone` tool — DST-aware offset computation.
+# IANA timezone database for the DST-aware `get_timezone` tool.
 chrono-tz = "0.10"
-
-# HTTP client
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
-# genai (0.6 beta) builds on reqwest 0.13. Declare it directly (aliased as
-# `reqwest013`) so `config::build_client` can inject a redirect-disabled,
-# connect-timeout client into the genai LLM client — defense against
-# redirect-based SSRF on user-supplied custom-provider base URLs. Feature set
-# matches genai's so the 0.13 build unifies (no extra copy).
+# genai's reqwest: redirect-free LLM client (SSRF); features match genai's.
 reqwest013 = { package = "reqwest", version = "0.13", features = ["json", "stream", "gzip"] }
 url = "2"
-# Auto-mode deny rules. Already locked transitively (regex 1.12 on crates.io).
+# crates.io/crates/regex: auto-mode deny rules.
 regex = "1"
 # https://crates.io/crates/ignore
 ignore = "0.4"
 # crates.io/crates/pulldown-cmark; the client renders questions with it.
 pulldown-cmark = { version = "0.13", default-features = false }
-
-# Streaming
 tokio-stream = { version = "0.1", features = ["sync"] }
-# Already locked via reqwest; use ReaderStream for file-backed downloads.
+# ReaderStream for file-backed downloads.
 tokio-util = { version = "0.7", features = ["io"] }
 futures-core = "0.3"
 futures = "0.3"
-
-# HTTP server
 axum = { version = "0.8", features = ["multipart", "ws"] }
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
@@ -109,41 +77,26 @@ axum-extra = { version = "0.10", features = ["cookie", "cookie-signed"] }
 mime_guess = "2"
 # crates.io/crates/imagesize: bound raster dimensions before browser decode.
 imagesize = { version = "0.15", default-features = false, features = ["png", "jpeg", "webp"] }
-
-# Configuration
 config = "0.14"
-
-# Skill system: YAML frontmatter deserialization. `serde_yaml` (dtolnay) is
-# officially deprecated (0.9.34+deprecated, repo archived);
-# `serde_norway` is the clean hard-fork continuation with drop-in serde-derive
-# API. Re-evaluate against `saphyr-serde` in ~6 months.
+# Skill YAML frontmatter; maintained fork of the deprecated serde_yaml.
 serde_norway = "0.9"
-
-# Skill system: archive pack/unpack for `POST /skills/import` and
-# `GET /skills/{name}/export`. flate2 + tar handle .tar.gz; zip handles .zip
-# uploads from browser-side packagers. All actively maintained.
-# Pinning zip to 8.x (9.x is pre-release).
-flate2 = "1"
+# Backup and skill .tar.gz; zlib-rs keeps the compressed output unchanged.
+flate2 = { version = "1", features = ["zlib-rs"] }
 tar = "0.4"
-zip = { version = "8", default-features = false, features = ["deflate"] }
-# Already in dependency tree via reqwest/genai; declare for direct use in
-# `api/skills.rs` (base64 inputs in `POST /skills` request body).
 base64 = "0.22"
-
-# Model Context Protocol client. `transport-child-process` for the
-# stdio runtime model; `transport-io` covers the in-process duplex transport
-# used by the fake-server tests.
+# MCP client; `transport-io` serves the in-process fake-server tests.
 rmcp = { version = "1.6", features = ["client", "transport-child-process", "transport-io", "transport-streamable-http-client-reqwest", "auth"] }
-# Already in the tree via rmcp `auth`; the code exchange runs on our guarded client.
+# The MCP OAuth code exchange runs on our guarded client.
 oauth2 = { version = "5", default-features = false }
-# Already locked via rmcp; its credential/state store traits use async-trait.
+# rmcp's credential/state store traits use async-trait.
 async-trait = "0.1"
-# Already in the tree via rmcp; names the SSE item type its HTTP client trait returns.
+# Names the SSE item type rmcp's HTTP client trait returns.
 sse-stream = "0.2"
-# Already in the tree via reqwest; the capped remote MCP body stream yields it.
+# The capped remote MCP body stream yields it.
 bytes = "1"
-# Already in the tree via rmcp (crates.io process-wrap 9.1); group-kills MCP children.
+# crates.io/crates/process-wrap: group-kills MCP children.
 process-wrap = { version = "9.1", default-features = false, features = ["tokio1", "process-group"] }
+tempfile = "3"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 landlock = "0.4"
@@ -153,27 +106,19 @@ toml = "0.8"
 rustix = { version = "1", features = ["fs"] }
 
 [target.'cfg(unix)'.dependencies]
-# Direct `killpg` syscall: tokio's `kill_on_drop` reaps only the group leader,
-# so reaping a command's whole process tree (a forked `curl` grandchild) on
-# timeout/cancel needs a group-kill. Already in the dependency tree; declared
-# for direct use in `run_oneshot`.
+# `killpg`: tokio's `kill_on_drop` reaps only the group leader.
 libc = "0.2"
-
 # Pin to the SQLite engine SQLx links; archive readers set limits on its handle.
 libsqlite3-sys = { version = "=0.30.1", default-features = false }
 
-[dependencies.tempfile]
-version = "3"
-
 [dev-dependencies]
+# Tests include the launcher's `tailnet.rs`, which uses anyhow.
 anyhow = "1"
 tower = { version = "0.5", features = ["util"] }
 wiremock = "0.6"
 proptest = "1"
 
-# Dev-image profile: unoptimized crate, O1 deps so the runtime stays usable.
-# Inherits dev, so debug-assertions and overflow checks are ON — unlike the
-# release binary the prod image ships. Never strip: backtraces need symbols.
+# Dev image: O1 deps, debug assertions on; keep symbols for backtraces.
 [profile.dev-fast]
 inherits = "dev"
 debug = false

@@ -1,6 +1,7 @@
 //! Private human-authenticated app previews only; no public sharing route or toggle.
-use super::{error_response, AppState};
+use super::{ApiError, AppState};
 use crate::config::BashConfig;
+use crate::events::SystemEvent;
 use crate::tools::agent_ns::{require_from_bash_config, try_from_bash_config, AgentNs};
 use crate::tools::child_process::OwnedProcess as AppProcess;
 use axum::body::Body;
@@ -15,11 +16,11 @@ use base64::Engine;
 use futures::{SinkExt, StreamExt};
 use hyper_util::rt::TokioIo;
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path as FilePath;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
-use tokio::sync::watch;
+use tokio::sync::{broadcast::error::RecvError, watch};
 
 pub mod origin;
 
@@ -77,20 +78,30 @@ enum Endpoint {
     Native,
 }
 
-impl Target {
-    async fn connect(&self) -> Result<tokio::net::TcpStream, String> {
-        match &self.endpoint {
+impl Endpoint {
+    async fn connect(&self, port: u16) -> Result<tokio::net::TcpStream, String> {
+        match self {
             Endpoint::Managed { config, namespace } => {
-                AgentNs::connect_tcp_bound(config, self.port, namespace).await
+                AgentNs::connect_tcp_bound(config, port, namespace).await
             }
-            Endpoint::Native => tokio::net::TcpStream::connect(("127.0.0.1", self.port))
+            Endpoint::Native => tokio::net::TcpStream::connect(("127.0.0.1", port))
                 .await
                 .map_err(|e| e.to_string()),
         }
     }
 }
 
+impl Target {
+    async fn connect(&self) -> Result<tokio::net::TcpStream, String> {
+        self.endpoint.connect(self.port).await
+    }
+}
+
 impl DemoRegistry {
+    fn data(&self) -> MutexGuard<'_, RegistryData> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
     pub async fn publish(
         &self,
         agent_id: &str,
@@ -100,14 +111,7 @@ impl DemoRegistry {
         sandbox: &crate::tools::sandbox::SandboxPolicy,
     ) -> Result<String, String> {
         let epoch = self.publication_epoch(agent_id);
-        if self
-            .0
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .targets
-            .len()
-            >= MAX_APPS
-        {
+        if self.data().targets.len() >= MAX_APPS {
             return Err("Demo registry is full".into());
         }
         let namespace = try_from_bash_config(config)?;
@@ -117,15 +121,7 @@ impl DemoRegistry {
                 Some(_) => AgentNs::unused_port(config).await?,
                 None => crate::tools::native_exec::unused_port()?,
             };
-            if !reserved_port(port)
-                && !self
-                    .0
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .targets
-                    .values()
-                    .any(|t| t.port == port)
-            {
+            if !reserved_port(port) && !self.data().targets.values().any(|t| t.port == port) {
                 selected = Some(port);
                 break;
             }
@@ -143,12 +139,6 @@ impl DemoRegistry {
             },
             None => Endpoint::Native,
         };
-        let probe = Target {
-            agent_id: agent_id.into(),
-            port,
-            endpoint: endpoint.clone(),
-            stop: watch::channel(false).0,
-        };
         let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
         loop {
             if self.publication_epoch(agent_id) != epoch {
@@ -157,7 +147,7 @@ impl DemoRegistry {
             if process.try_exited().map_err(|e| e.to_string())? {
                 return Err("App exited before its PORT listener became ready".into());
             }
-            if probe.connect().await.is_ok() {
+            if endpoint.connect(port).await.is_ok() {
                 break;
             }
             if tokio::time::Instant::now() >= deadline {
@@ -186,7 +176,7 @@ impl DemoRegistry {
             stop,
         });
         {
-            let mut entries = self.0.lock().unwrap_or_else(|p| p.into_inner());
+            let mut entries = self.data();
             if entries.epoch(agent_id) != epoch {
                 return Err("Agent lifecycle changed while the app was starting".into());
             }
@@ -230,22 +220,15 @@ impl DemoRegistry {
     }
 
     pub fn stop(&self, id: &str) -> bool {
-        if let Some(target) = self
-            .0
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .targets
-            .remove(id)
-        {
+        let target = self.data().targets.remove(id);
+        if let Some(target) = &target {
             let _ = target.stop.send(true);
-            true
-        } else {
-            false
         }
+        target.is_some()
     }
 
     pub fn stop_agent(&self, agent_id: &str) {
-        let mut data = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let mut data = self.data();
         let epoch = data.epochs.entry(agent_id.into()).or_default();
         *epoch = epoch.wrapping_add(1);
         data.targets.retain(|_, target| {
@@ -259,7 +242,7 @@ impl DemoRegistry {
     }
 
     pub fn stop_all(&self) {
-        let mut data = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let mut data = self.data();
         data.global_epoch = data.global_epoch.wrapping_add(1);
         for (_, target) in data.targets.drain() {
             let _ = target.stop.send(true);
@@ -267,10 +250,7 @@ impl DemoRegistry {
     }
 
     pub(crate) fn publication_epoch(&self, agent_id: &str) -> PublicationEpoch {
-        self.0
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .epoch(agent_id)
+        self.data().epoch(agent_id)
     }
 
     pub(crate) fn registration_current(
@@ -279,7 +259,7 @@ impl DemoRegistry {
         id: &str,
         epoch: PublicationEpoch,
     ) -> bool {
-        let data = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let data = self.data();
         data.epoch(agent_id) == epoch
             && data
                 .targets
@@ -293,7 +273,7 @@ impl DemoRegistry {
     pub fn bind_lifecycle(
         &self,
         pool: sqlx::SqlitePool,
-        mut receiver: tokio::sync::broadcast::Receiver<crate::events::SystemEvent>,
+        mut receiver: tokio::sync::broadcast::Receiver<SystemEvent>,
     ) -> tokio::task::JoinHandle<()> {
         let guard = LifecycleGuard(self.clone());
         tokio::spawn(async move {
@@ -303,43 +283,71 @@ impl DemoRegistry {
             loop {
                 tokio::select! {
                     event = receiver.recv() => match event {
-                        Ok(crate::events::SystemEvent::AgentStopped { id, .. } | crate::events::SystemEvent::AgentTerminated { id, .. }) => registry.stop_agent(&id),
-                        Ok(crate::events::SystemEvent::AgentsStoppedAll { .. }) => registry.stop_all(),
-                        Ok(_) => {},
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => registry.stop_all(),
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => { registry.stop_all(); break; },
-                    },
-                    _ = check.tick() => {
-                        let agents: std::collections::HashSet<_> = registry.0.lock().unwrap_or_else(|p| p.into_inner()).targets.values().map(|target| target.agent_id.clone()).collect();
-                        if !agents.is_empty() {
-                            let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new("SELECT id, status FROM agents WHERE id IN (");
-                            let mut ids = query.separated(", ");
-                            for id in &agents { ids.push_bind(id); }
-                            ids.push_unseparated(")");
-                            // One bounded query prevents a busy/failed DB from indefinitely blocking stop events.
-                            match tokio::time::timeout(Duration::from_secs(1), query.build_query_as::<(String, String)>().fetch_all(&pool)).await {
-                                Ok(Ok(rows)) => {
-                                    let status: HashMap<_, _> = rows.into_iter().collect();
-                                    for id in agents {
-                                        if status.get(&id).is_none_or(|value| value == "terminated") { registry.stop_agent(&id); }
-                                    }
-                                },
-                                _ => registry.stop_all(),
-                            }
+                        Ok(
+                            SystemEvent::AgentStopped { id, .. }
+                            | SystemEvent::AgentTerminated { id, .. },
+                        ) => registry.stop_agent(&id),
+                        Ok(SystemEvent::AgentsStoppedAll { .. }) | Err(RecvError::Lagged(_)) => {
+                            registry.stop_all()
+                        }
+                        Ok(_) => {}
+                        Err(RecvError::Closed) => {
+                            registry.stop_all();
+                            break;
                         }
                     },
+                    _ = check.tick() => registry.stop_dead_agents(&pool).await,
                 }
             }
         })
     }
 
-    fn target(&self, id: &str) -> Option<Arc<Target>> {
-        self.0
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
+    /// Stops apps whose agent is gone; any DB uncertainty stops them all.
+    async fn stop_dead_agents(&self, pool: &sqlx::SqlitePool) {
+        let agents: HashSet<_> = self
+            .data()
             .targets
-            .get(id)
-            .cloned()
+            .values()
+            .map(|target| target.agent_id.clone())
+            .collect();
+        if agents.is_empty() {
+            return;
+        }
+        let mut query =
+            sqlx::QueryBuilder::<sqlx::Sqlite>::new("SELECT id, status FROM agents WHERE id IN (");
+        let mut ids = query.separated(", ");
+        for id in &agents {
+            ids.push_bind(id);
+        }
+        ids.push_unseparated(")");
+        let rows = query.build_query_as::<(String, String)>().fetch_all(pool);
+        // Bounded, so a busy or failed DB cannot block stop events indefinitely.
+        let Ok(Ok(rows)) = tokio::time::timeout(Duration::from_secs(1), rows).await else {
+            return self.stop_all();
+        };
+        let status: HashMap<_, _> = rows.into_iter().collect();
+        for id in agents {
+            if status.get(&id).is_none_or(|value| value == "terminated") {
+                self.stop_agent(&id);
+            }
+        }
+    }
+
+    fn target(&self, id: &str) -> Option<Arc<Target>> {
+        self.data().targets.get(id).cloned()
+    }
+
+    #[cfg(test)]
+    fn insert_test_target(&self, agent_id: &str, port: u16) -> String {
+        let id = uuid::Uuid::new_v4().to_string();
+        let target = Target {
+            agent_id: agent_id.into(),
+            port,
+            endpoint: Endpoint::Native,
+            stop: watch::channel(false).0,
+        };
+        self.data().targets.insert(id.clone(), Arc::new(target));
+        id
     }
 }
 
@@ -392,56 +400,48 @@ where
         .route("/demos/{id}", axum::routing::delete(stop))
 }
 
-fn unavailable() -> Response {
-    error_response(
-        StatusCode::NOT_FOUND,
-        "demo_unavailable",
-        "App preview is no longer running",
-    )
+fn unavailable() -> ApiError {
+    ApiError::not_found("demo_unavailable", "App preview is no longer running")
 }
 
-fn invalid_request() -> Response {
-    error_response(
-        StatusCode::BAD_REQUEST,
+fn invalid_request() -> ApiError {
+    ApiError::bad_request(
         "invalid_demo_request",
         "Preview accepts only app-relative HTTP requests",
     )
 }
 
-async fn stop(State(state): State<DemoState>, Path(id): Path<String>) -> Response {
-    if state.registry.stop(&id) {
-        StatusCode::NO_CONTENT.into_response()
-    } else {
-        unavailable()
+async fn stop(
+    State(state): State<DemoState>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    if !state.registry.stop(&id) {
+        return Err(unavailable());
     }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn view(
     State(state): State<DemoState>,
     Path(id): Path<String>,
     headers: axum::http::HeaderMap,
-) -> Response {
+) -> Result<Response, ApiError> {
     if state.registry.target(&id).is_none() {
-        return unavailable();
+        return Err(unavailable());
     }
     if let Some(app) = state
         .app_origin
         .as_ref()
         .and_then(|_| origin::app_origin_for(&headers, &id))
     {
-        let Some(ticket) = state.registry.mint_ticket(&id) else {
-            return unavailable();
-        };
+        let ticket = state.registry.mint_ticket(&id).ok_or_else(unavailable)?;
         let location = format!("{app}{}?ticket={ticket}", origin::ENTER_PATH);
-        return (
-            StatusCode::SEE_OTHER,
-            [
-                ("location", location.as_str()),
-                ("referrer-policy", "no-referrer"),
-                ("cache-control", "no-store"),
-            ],
-        )
-            .into_response();
+        let headers = [
+            ("location", location.as_str()),
+            ("referrer-policy", "no-referrer"),
+            ("cache-control", "no-store"),
+        ];
+        return Ok((StatusCode::SEE_OTHER, headers).into_response());
     }
     let script_json = |source: &str| {
         serde_json::to_string(source)
@@ -453,13 +453,13 @@ async fn view(
         .replace("__API_BASE_JSON__", &script_json(&state.api_base))
         .replace("__SHIM_JSON__", &script_json(include_str!("demos/shim.js")));
     let page = include_str!("demos/viewer.html").replace("__VIEWER_SOURCE__", &source);
-    (
+    Ok((
         [
             ("content-security-policy", "default-src 'none'; script-src 'unsafe-inline' blob: data:; style-src 'unsafe-inline' blob: data:; img-src blob: data:; font-src blob: data:; connect-src 'self'; frame-src 'self' blob: about:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'"),
             ("referrer-policy", "no-referrer"),
             ("cache-control", "no-store"),
         ], Html(page),
-    ).into_response()
+    ).into_response())
 }
 
 #[derive(Deserialize)]
@@ -498,16 +498,10 @@ async fn http(
     State(state): State<DemoState>,
     Path(id): Path<String>,
     Json(input): Json<HttpRequest>,
-) -> Response {
-    let Some(target) = state.registry.target(&id) else {
-        return unavailable();
-    };
-    let Some(path) = app_path(&input.path) else {
-        return invalid_request();
-    };
-    let Ok(method) = Method::from_bytes(input.method.as_bytes()) else {
-        return invalid_request();
-    };
+) -> Result<Response, ApiError> {
+    let target = state.registry.target(&id).ok_or_else(unavailable)?;
+    let path = app_path(&input.path).ok_or_else(invalid_request)?;
+    let method = Method::from_bytes(input.method.as_bytes()).map_err(|_| invalid_request())?;
     if !matches!(
         method,
         Method::GET
@@ -519,13 +513,13 @@ async fn http(
             | Method::OPTIONS
     ) || input.headers.len() > 32
     {
-        return invalid_request();
+        return Err(invalid_request());
     }
-    let Ok(body) = base64::engine::general_purpose::STANDARD.decode(input.body_base64) else {
-        return invalid_request();
-    };
+    let body = base64::engine::general_purpose::STANDARD
+        .decode(input.body_base64)
+        .map_err(|_| invalid_request())?;
     if body.len() > MAX_BODY {
-        return invalid_request();
+        return Err(invalid_request());
     }
     let mut request = axum::http::Request::builder()
         .method(method)
@@ -534,41 +528,29 @@ async fn http(
         .header("connection", "close")
         .header("accept-encoding", "identity");
     for (name, value) in input.headers {
-        let Ok(name) = HeaderName::from_bytes(name.as_bytes()) else {
-            return invalid_request();
-        };
+        let name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| invalid_request())?;
         if value.len() > 8192 {
-            return invalid_request();
+            return Err(invalid_request());
         }
         if app_header(name.as_str()) {
-            let Ok(value) = HeaderValue::from_str(&value) else {
-                return invalid_request();
-            };
+            let value = HeaderValue::from_str(&value).map_err(|_| invalid_request())?;
             request = request.header(name, value);
         }
     }
-    let Ok(request) = request.body(Body::from(body)) else {
-        return invalid_request();
-    };
-    let stream = match target.connect().await {
-        Ok(stream) => stream,
-        Err(_) => {
-            state.registry.stop(&id);
-            return unavailable();
-        }
-    };
-    let Ok((mut sender, connection)) =
-        hyper::client::conn::http1::handshake(TokioIo::new(stream)).await
-    else {
-        return unavailable();
-    };
+    let request = request
+        .body(Body::from(body))
+        .map_err(|_| invalid_request())?;
+    let stream = connect_or_stop(&state.registry, &id, &target).await?;
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .map_err(|_| unavailable())?;
     tokio::spawn(async move {
         let _ = connection.await;
     });
     let response =
         match tokio::time::timeout(Duration::from_secs(15), sender.send_request(request)).await {
             Ok(Ok(response)) => response,
-            _ => return unavailable(),
+            _ => return Err(unavailable()),
         };
     let (parts, incoming) = response.into_parts();
     let mut response = Response::new(Body::new(incoming));
@@ -591,7 +573,19 @@ async fn http(
     response
         .headers_mut()
         .insert("cache-control", HeaderValue::from_static("no-store"));
-    response
+    Ok(response)
+}
+
+/// A dead upstream means the app is gone: stop it rather than retry.
+async fn connect_or_stop(
+    registry: &DemoRegistry,
+    id: &str,
+    target: &Target,
+) -> Result<tokio::net::TcpStream, ApiError> {
+    target.connect().await.map_err(|_| {
+        registry.stop(id);
+        unavailable()
+    })
 }
 
 #[derive(Deserialize)]
@@ -605,20 +599,10 @@ async fn websocket(
     Path(id): Path<String>,
     Query(input): Query<WsRequest>,
     ws: WebSocketUpgrade,
-) -> Response {
-    let Some(target) = state.registry.target(&id) else {
-        return unavailable();
-    };
-    let Some(path) = app_path(&input.path) else {
-        return invalid_request();
-    };
-    let stream = match target.connect().await {
-        Ok(stream) => stream,
-        Err(_) => {
-            state.registry.stop(&id);
-            return unavailable();
-        }
-    };
+) -> Result<Response, ApiError> {
+    let target = state.registry.target(&id).ok_or_else(unavailable)?;
+    let path = app_path(&input.path).ok_or_else(invalid_request)?;
+    let stream = connect_or_stop(&state.registry, &id, &target).await?;
     let url = format!("ws://127.0.0.1:{}{}", target.port, path.as_str());
     let upstream = match tokio::time::timeout(
         Duration::from_secs(15),
@@ -627,9 +611,10 @@ async fn websocket(
     .await
     {
         Ok(Ok((upstream, _))) => upstream,
-        _ => return unavailable(),
+        _ => return Err(unavailable()),
     };
-    ws.max_message_size(MAX_BODY)
+    Ok(ws
+        .max_message_size(MAX_BODY)
         .on_upgrade(move |browser| async move {
             let (mut browser_tx, mut browser_rx) = browser.split();
             let (mut app_tx, mut app_rx) = upstream.split();
@@ -673,9 +658,11 @@ async fn websocket(
             };
             tokio::select! { _ = to_app => {}, _ = to_browser => {} }
         })
-        .into_response()
+        .into_response())
 }
 
 #[cfg(test)]
 #[path = "demos/tests.rs"]
 mod tests;
+#[cfg(test)]
+pub(super) use tests::app_state;

@@ -63,9 +63,8 @@ async fn sse_handler(
         }
     });
     let stream = futures::StreamExt::map(scoped, |event| {
-        let name = event.event_name().to_string();
         Ok(Event::default()
-            .event(name)
+            .event(event.event_name())
             .json_data(&event)
             .unwrap_or_else(|_| Event::default().data("error")))
     });

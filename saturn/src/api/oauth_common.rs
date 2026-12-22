@@ -26,9 +26,13 @@ pub(crate) struct Pkce {
     pub challenge: String,
 }
 
+fn pkce_challenge(verifier: &str) -> String {
+    URL_SAFE_NO_PAD.encode(Sha256::digest(verifier))
+}
+
 pub(crate) fn new_pkce() -> Pkce {
     let verifier = random_token();
-    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+    let challenge = pkce_challenge(&verifier);
     Pkce {
         verifier,
         challenge,
@@ -109,16 +113,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pkce_challenge_is_the_sha256_of_the_verifier() {
-        let pkce = new_pkce();
-        let expected = URL_SAFE_NO_PAD.encode(Sha256::digest(pkce.verifier.as_bytes()));
-        assert_eq!(pkce.challenge, expected);
-        assert_ne!(pkce.verifier, pkce.challenge);
-    }
-
-    #[test]
-    fn random_tokens_do_not_repeat() {
-        assert_ne!(new_pkce().verifier, new_pkce().verifier);
-        assert_ne!(random_token(), random_token());
+    fn pkce_challenge_matches_the_rfc_7636_example() {
+        assert_eq!(
+            pkce_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
+            "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+        );
+        let (a, b) = (new_pkce(), new_pkce());
+        assert_eq!(a.challenge, pkce_challenge(&a.verifier));
+        assert_ne!(a.verifier, b.verifier);
     }
 }

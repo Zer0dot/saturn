@@ -1,10 +1,8 @@
-// HTTP test runner — SSRF-hardened.
-
-use super::helpers::ensure_integration_belongs_to_agent;
+use super::helpers::{ensure_integration_belongs_to_agent, find};
 use super::{HttpIntegrationConfig, TestRequest, TestResponse};
-use crate::api::{db_error, ensure_agent_exists, error_response, AppState};
-use crate::db;
+use crate::api::{ensure_agent_exists, ApiError, AppState};
 use crate::events::{self, SystemEvent};
+use crate::tools::ssrf_guard::{self, is_forbidden_header};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -15,196 +13,154 @@ pub(super) async fn test_integration(
     State(state): State<AppState>,
     Path((agent_id, int_id)): Path<(String, String)>,
     body: Option<Json<TestRequest>>,
-) -> Response {
-    if let Err(resp) = ensure_agent_exists(&state, &agent_id).await {
-        return resp;
-    }
+) -> Result<Response, ApiError> {
+    ensure_agent_exists(&state, &agent_id).await?;
     // The path agent selects which host grants apply — it must own the row.
-    if let Err(resp) = ensure_integration_belongs_to_agent(&state, &agent_id, &int_id).await {
-        return resp;
-    }
+    ensure_integration_belongs_to_agent(&state, &agent_id, &int_id).await?;
 
     let _policy_guard =
         crate::tools::http_integration::private_artifact::lock_policy(&int_id).await;
-    let row = match db::get_integration(&state.pool, &int_id).await {
-        Ok(Some(r)) => r,
-        Ok(None) => {
-            return error_response(StatusCode::NOT_FOUND, "not_found", "Integration not found")
-        }
-        Err(e) => return db_error(e),
-    };
-
+    let row = find(&state, &int_id).await?;
     if row.kind != "http" {
-        return error_response(
-            StatusCode::BAD_REQUEST,
+        return Err(ApiError::bad_request(
             "unsupported_kind",
             "/test is only supported for HTTP integrations",
-        );
+        ));
     }
-
-    let cfg: HttpIntegrationConfig = match serde_json::from_value(row.config.clone()) {
-        Ok(c) => c,
-        Err(_) => {
-            return error_response(
-                StatusCode::BAD_REQUEST,
-                "invalid_config",
-                "HTTP integration config is malformed",
-            );
-        }
-    };
-
+    let cfg: HttpIntegrationConfig = serde_json::from_value(row.config).map_err(|_| {
+        ApiError::bad_request("invalid_config", "HTTP integration config is malformed")
+    })?;
     if cfg.response_mode == super::HttpResponseMode::PrivateArtifact {
-        return error_response(StatusCode::BAD_REQUEST, "private_artifact_owner_context_required", "Private response integrations run only through the persistent owning agent, never /test previews");
+        return Err(ApiError::bad_request(
+            "private_artifact_owner_context_required",
+            "Private response integrations run only through the persistent owning agent, never /test previews",
+        ));
     }
     let payload = body.map(|Json(b)| b).unwrap_or_default();
-    let grants = crate::tools::ssrf_guard::agent_host_grants(&state.pool, &agent_id).await;
+    let grants = ssrf_guard::agent_host_grants(&state.pool, &agent_id).await;
     let resp = run_http_test(&cfg, payload.payload, &grants).await;
-    if !resp.ok {
-        // Sanitize for broadcast: SSE reaches every subscriber, so never include
-        // verbatim bodies/errors; body_preview stays in the direct response only.
-        let category = resp
-            .failure_category
-            .clone()
-            .unwrap_or_else(|| "other".to_string());
-        events::emit(
-            &state.events,
-            SystemEvent::IntegrationTestFailed {
-                id: row.id.clone(),
-                agent_id: agent_id.clone(),
-                kind: row.kind.clone(),
-                reason: category,
-            },
-        );
-        // 502 for any failure; detailed envelope (status, body_preview, category)
-        // is the response body — SSE broadcast gets only the coarse category.
-        return (StatusCode::BAD_GATEWAY, Json(resp)).into_response();
+    if resp.ok {
+        return Ok(Json(resp).into_response());
     }
-    Json(resp).into_response()
+    // SSE reaches every subscriber: broadcast only the coarse category.
+    let reason = resp
+        .failure_category
+        .clone()
+        .unwrap_or_else(|| "other".into());
+    events::emit(
+        &state.events,
+        SystemEvent::IntegrationTestFailed {
+            id: row.id,
+            agent_id,
+            kind: row.kind,
+            reason,
+        },
+    );
+    Ok((StatusCode::BAD_GATEWAY, Json(resp)).into_response())
 }
 
-// Forbidden-header policy lives in crate::tools::ssrf_guard next to the URL
-// guard; write paths reject these headers, this runner strips them instead.
-use crate::tools::ssrf_guard::is_forbidden_header;
+impl TestResponse {
+    fn fail(category: &str, error: String) -> Self {
+        Self {
+            ok: false,
+            status: None,
+            body_preview: None,
+            error: Some(error),
+            failure_category: Some(category.into()),
+        }
+    }
+}
 
-/// Single HTTP request against an integration's config, for `POST /test`.
-/// No template substitution (that's the injected-tool path from a turn).
-///
-/// SSRF mitigations: URL must be http/https; host resolution rejects any
-/// private/loopback/link-local/multicast record; redirects disabled (blocks
-/// a 302-to-127.0.0.1 bypass); Authorization/Cookie/Host/Proxy-* headers are
-/// stripped from cfg.headers before the request goes out.
+/// One request with no template substitution. DNS is pinned to the checked
+/// addresses, redirects are off, and forbidden headers are stripped.
 async fn run_http_test(
     cfg: &HttpIntegrationConfig,
     body_override: Option<serde_json::Value>,
-    grants: &crate::tools::ssrf_guard::HostGrants,
+    grants: &ssrf_guard::HostGrants,
 ) -> TestResponse {
-    let addrs = match crate::tools::ssrf_guard::validate_url_resolving_async(&cfg.url, grants).await
-    {
+    let addrs = match ssrf_guard::validate_url_resolving_async(&cfg.url, grants).await {
         Ok(a) => a,
-        Err(reason) => {
-            return TestResponse {
-                ok: false,
-                status: None,
-                body_preview: None,
-                error: Some(format!("URL rejected: {}", reason)),
-                failure_category: Some("dns".to_string()),
-            };
-        }
+        Err(reason) => return TestResponse::fail("dns", format!("URL rejected: {}", reason)),
     };
-
-    // Pinned to the checked addresses — see `pin_resolution`.
     let builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
-    let client = match crate::tools::ssrf_guard::pin_resolution(builder, &cfg.url, &addrs).build() {
+    let client = match ssrf_guard::pin_resolution(builder, &cfg.url, &addrs).build() {
         Ok(c) => c,
-        Err(e) => {
-            return TestResponse {
-                ok: false,
-                status: None,
-                body_preview: None,
-                error: Some(format!("client init failed: {}", e)),
-                failure_category: Some("other".to_string()),
-            };
-        }
+        Err(e) => return TestResponse::fail("other", format!("client init failed: {}", e)),
     };
-
-    let req = match cfg.method.to_uppercase().as_str() {
-        "GET" => client.get(&cfg.url),
-        "POST" => client.post(&cfg.url),
-        "PUT" => client.put(&cfg.url),
-        "PATCH" => client.patch(&cfg.url),
-        "DELETE" => client.delete(&cfg.url),
-        other => {
-            return TestResponse {
-                ok: false,
-                status: None,
-                body_preview: None,
-                error: Some(format!("Unsupported HTTP method: {}", other)),
-                failure_category: Some("other".to_string()),
-            };
-        }
+    let method = cfg.method.to_uppercase();
+    let method = match method.as_str() {
+        "GET" | "POST" | "PUT" | "PATCH" | "DELETE" => method.parse().expect("known method"),
+        other => return TestResponse::fail("other", format!("Unsupported HTTP method: {}", other)),
     };
-    let mut req = req.timeout(Duration::from_secs(10));
+    let mut req = client
+        .request(method, &cfg.url)
+        .timeout(Duration::from_secs(10));
     for (k, v) in &cfg.headers {
-        if is_forbidden_header(k) {
-            continue;
+        if !is_forbidden_header(k) {
+            req = req.header(k, v);
         }
-        req = req.header(k, v);
     }
     if let Some(b) = body_override {
         req = req.json(&b);
     }
-    match req.send().await {
-        Ok(resp) => {
-            let status = resp.status().as_u16();
-            let body = resp.text().await.unwrap_or_default();
-            let preview = if body.len() > 512 {
-                let boundary = body.floor_char_boundary(512);
-                format!("{}…", &body[..boundary])
-            } else {
-                body
-            };
-            let ok = (200..400).contains(&status);
-            let failure_category = if ok {
-                None
-            } else {
-                Some(format!("http_status({})", status))
-            };
-            TestResponse {
-                ok,
-                status: Some(status),
-                body_preview: Some(preview),
-                error: None,
-                failure_category,
-            }
-        }
-        Err(e) => {
-            let category = classify_reqwest_error(&e);
-            TestResponse {
-                ok: false,
-                status: None,
-                body_preview: None,
-                error: Some(e.to_string()),
-                failure_category: Some(category),
-            }
-        }
+    let resp = match req.send().await {
+        Ok(resp) => resp,
+        Err(e) => return TestResponse::fail(classify_reqwest_error(&e), e.to_string()),
+    };
+    let status = resp.status().as_u16();
+    let body = resp.text().await.unwrap_or_default();
+    let preview = if body.len() > 512 {
+        format!("{}…", &body[..body.floor_char_boundary(512)])
+    } else {
+        body
+    };
+    let ok = (200..400).contains(&status);
+    TestResponse {
+        ok,
+        status: Some(status),
+        body_preview: Some(preview),
+        error: None,
+        failure_category: (!ok).then(|| format!("http_status({})", status)),
     }
 }
 
-/// Map a reqwest error to a coarse SSE-broadcast-safe category. Avoids
-/// leaking upstream content (server hostnames, path snippets, peer cert
-/// subjects, etc.) to all event subscribers.
-fn classify_reqwest_error(e: &reqwest::Error) -> String {
+/// Coarse, broadcast-safe category: no hostnames, paths or cert subjects.
+fn classify_reqwest_error(e: &reqwest::Error) -> &'static str {
     if e.is_timeout() {
-        return "timeout".into();
+        return "timeout";
     }
+    // DNS and TCP failures look alike; splitting them would read the source chain.
     if e.is_connect() {
-        // DNS and TCP failures both surface as reqwest connect errors; splitting
-        // them risks leaking content via the source chain, so "dns" covers both.
-        return "dns".into();
+        return "dns";
     }
     let s = format!("{:?}", e).to_ascii_lowercase();
     if s.contains("tls") || s.contains("certificate") {
-        return "tls".into();
+        return "tls";
     }
-    "other".into()
+    "other"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn unsupported_method_fails_before_any_request() {
+        let cfg: HttpIntegrationConfig = serde_json::from_value(serde_json::json!({
+            "url": "http://1.1.1.1/",
+            "method": "options",
+            "body_schema": {},
+            "auth_kind": "none",
+            "credential_status": "n_a",
+            "tool_name": "probe",
+            "tool_description": "d",
+        }))
+        .unwrap();
+        let resp = run_http_test(&cfg, None, &ssrf_guard::HostGrants::none()).await;
+        assert!(!resp.ok);
+        assert_eq!(resp.status, None);
+        assert_eq!(resp.failure_category.as_deref(), Some("other"));
+        let error = resp.error.as_deref();
+        assert_eq!(error, Some("Unsupported HTTP method: OPTIONS"));
+    }
 }

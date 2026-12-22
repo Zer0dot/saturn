@@ -2,7 +2,7 @@
 //! deletes every half sharing a `name_prefix` in one transaction and reaps
 //! their credentials (refcount-safe), so no half strands a shared credential.
 
-use super::{ToolContext, ToolResult};
+use super::{Args, ToolContext, ToolOut};
 use crate::db;
 use crate::events::IntegrationActor;
 use crate::tools::integration_auth::{teardown_deleted_integration, TeardownHandles};
@@ -30,41 +30,28 @@ pub fn tool() -> Tool {
         }))
 }
 
-pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
-    let name_prefix = match args.get("name_prefix").and_then(|v| v.as_str()) {
-        Some(s) if !s.is_empty() => s,
-        _ => return ToolResult::Error("Missing or empty 'name_prefix'".into()),
-    };
+pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolOut {
+    let name_prefix = args.nonempty_str("name_prefix")?;
 
     let lock = super::dispatch::file_lock(&format!("common-install:{}", ctx.agent_id));
     let _install = lock.lock().await;
     // Authz boundary: only integrations attached to the caller are visible.
-    let attached = match db::get_integrations_for_agent(ctx.pool, ctx.agent_id).await {
-        Ok(v) => v,
-        Err(e) => return ToolResult::Error(format!("DB error: {}", e)),
-    };
+    let attached = db::get_integrations_for_agent(ctx.pool, ctx.agent_id).await?;
     let halves = installed_rows(&attached, name_prefix, ctx.agent_id);
-    if halves
-        .iter()
-        .any(|row| row.config.get("common_install").is_some())
-        && halves
-            .iter()
-            .any(|row| row.config.get("common_install").is_none())
-    {
-        return ToolResult::Error(
+    let catalog = |row: &&db::Integration| row.config.get("common_install").is_some();
+    if halves.iter().any(catalog) && !halves.iter().all(catalog) {
+        return Err(
             "Ambiguous catalog prefix; remove the conflicting integrations individually".into(),
         );
     }
     if halves.is_empty() {
-        return ToolResult::Error(format!(
-            "No attached catalog install by you under '{name_prefix}'."
-        ));
+        return Err(format!("No attached catalog install by you under '{name_prefix}'.").into());
     }
 
     let ids: Vec<String> = halves.iter().map(|i| i.id.clone()).collect();
-    if let Err(e) = db::delete_integrations_atomic(ctx.pool, &ids).await {
-        return ToolResult::Error(format!("DB error during uninstall: {}", e));
-    }
+    db::delete_integrations_atomic(ctx.pool, &ids)
+        .await
+        .map_err(|e| format!("DB error during uninstall: {}", e))?;
 
     // Dismiss unanswered secret prompts; a stale card must not solicit a token
     // after the user has already uninstalled the provider.
@@ -108,7 +95,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         .iter()
         .map(|h| json!({ "id": h.id, "kind": h.kind, "title": h.title }))
         .collect();
-    ToolResult::Success(json!({
+    Ok(json!({
         "status": "uninstalled",
         "name_prefix": name_prefix,
         "removed": removed,
@@ -154,4 +141,55 @@ pub(super) fn installed_rows<'a>(
                         || legacy_ids.contains(&row.id.as_str())))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::db;
+    use crate::test_support;
+    use crate::tools::test_rig::{err, Rig};
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn a_prefix_shared_by_catalog_and_manual_rows_is_left_alone() {
+        let rig = Rig::empty().await;
+        let alice = test_support::agent(&rig.pool, "alice").await.id;
+        for (kind, title, config) in [
+            (
+                "http",
+                "tg-tool",
+                json!({"common_install": {"slug": "telegram", "prefix": "tg"}}),
+            ),
+            (
+                "watcher",
+                "tg-watcher",
+                json!({"catalog_origin": {"slug": "telegram"}}),
+            ),
+        ] {
+            let config = config.to_string();
+            let row = db::create_integration(
+                &rig.pool,
+                kind,
+                kind,
+                title,
+                &config,
+                true,
+                "self_only",
+                "agent",
+                &alice,
+            )
+            .await
+            .unwrap();
+            db::create_agent_integration(&rig.pool, &alice, &row.id)
+                .await
+                .unwrap();
+        }
+        let args = json!({"name_prefix": "tg"});
+        assert_eq!(
+            err(rig.run(&alice, "uninstall_common_integration", args).await),
+            "Ambiguous catalog prefix; remove the conflicting integrations individually"
+        );
+        let rows = db::get_integrations_for_agent(&rig.pool, &alice).await;
+        assert_eq!(rows.unwrap().len(), 2);
+    }
 }

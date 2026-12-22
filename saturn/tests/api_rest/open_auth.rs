@@ -2,59 +2,47 @@
 //! name with an explicit confirm to reuse an existing one.
 
 use crate::common::{
-    body_json, create_test_agent, get_req, make_test_cookie, req, test_app, test_app_authed,
-    test_app_with_config_and_state, test_config,
+    create_test_agent, test_app, test_app_with_config_and_state, test_config, Api, Reply,
 };
-use axum::body::Body;
 use axum::http::header::COOKIE;
-use axum::http::{HeaderMap, Method, Request, StatusCode};
-use saturn::api::auth::{session_user, OPEN_COOKIE_NAME};
-use tower::ServiceExt;
+use axum::http::{HeaderMap, Method, StatusCode};
+use axum::Router;
+use saturn::api::auth::session_user;
+use serde_json::{json, Value};
 
-fn login_req(body: &str) -> Request<Body> {
-    Request::builder()
-        .method(Method::POST)
-        .uri("/api/v1/login")
-        .header("content-type", "application/json")
-        .body(Body::from(body.to_string()))
-        .unwrap()
+async fn login(app: &Router, body: Value) -> Reply {
+    Api::anon(app).post("/api/v1/login", body).await
 }
 
-fn set_cookie(resp: &axum::response::Response) -> String {
-    resp.headers()
-        .get("set-cookie")
-        .expect("set-cookie header")
-        .to_str()
-        .unwrap()
-        .to_string()
+/// The created or reused user's id.
+async fn login_id(app: &Router, body: Value) -> String {
+    let body = login(app, body).await.ok();
+    body["id"].as_str().unwrap().to_string()
 }
 
-#[test]
-fn cookie_name_is_the_cross_crate_literal() {
-    assert_eq!(OPEN_COOKIE_NAME, "saturn_user");
+/// A refused login sets no cookie.
+#[track_caller]
+fn refused(reply: Reply, code: &str) -> Value {
+    assert!(reply.headers.get("set-cookie").is_none(), "{}", reply.text);
+    reply.code(StatusCode::CONFLICT, code)
 }
 
 /// No `Secure`/`__Host-`: the cookie must survive plain-HTTP VPN/LAN origins.
 #[tokio::test]
 async fn login_sets_a_plain_id_cookie_without_secure() {
     let (app, _pool) = test_app().await;
-    let resp = app
-        .oneshot(login_req(r#"{"display_name":"alice"}"#))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let cookie = set_cookie(&resp);
-    let body = body_json(resp).await;
+    let reply = login(&app, json!({"display_name": "alice"})).await;
+    let cookie = reply.header("set-cookie").to_string();
+    let body = reply.ok();
     let id = body["id"].as_str().unwrap();
     assert_eq!(body["display_name"], "alice");
     assert!(
         cookie.starts_with(&format!("saturn_user={id};")),
         "{cookie}"
     );
-    assert!(cookie.contains("HttpOnly"), "{cookie}");
-    assert!(cookie.contains("SameSite=Lax"), "{cookie}");
-    assert!(cookie.contains("Path=/"), "{cookie}");
-    assert!(cookie.contains("Max-Age=34560000"), "{cookie}");
+    for part in ["HttpOnly", "SameSite=Lax", "Path=/", "Max-Age=34560000"] {
+        assert!(cookie.contains(part), "{part}: {cookie}");
+    }
     assert!(!cookie.contains("Secure"), "{cookie}");
     assert!(!cookie.contains("__Host-"), "{cookie}");
 }
@@ -62,167 +50,77 @@ async fn login_sets_a_plain_id_cookie_without_secure() {
 #[tokio::test]
 async fn existing_name_is_409_until_confirmed_with_existing_flag() {
     let (app, _pool) = test_app().await;
-    let first = app
-        .clone()
-        .oneshot(login_req(r#"{"display_name":"bob"}"#))
-        .await
-        .unwrap();
-    let first_id = body_json(first).await["id"].as_str().unwrap().to_string();
+    let first_id = login_id(&app, json!({"display_name": "bob"})).await;
+    refused(
+        login(&app, json!({"display_name": "bob"})).await,
+        "name_exists",
+    );
 
-    let second = app
-        .clone()
-        .oneshot(login_req(r#"{"display_name":"bob"}"#))
-        .await
-        .unwrap();
-    assert_eq!(second.status(), StatusCode::CONFLICT);
-    assert!(second.headers().get("set-cookie").is_none());
-    assert_eq!(body_json(second).await["code"], "name_exists");
-
-    let confirmed = app
-        .oneshot(login_req(r#"{"display_name":"bob","existing":true}"#))
-        .await
-        .unwrap();
-    assert_eq!(confirmed.status(), StatusCode::OK);
-    let cookie = set_cookie(&confirmed);
-    assert_eq!(body_json(confirmed).await["id"], first_id);
+    let confirmed = login(&app, json!({"display_name": "bob", "existing": true})).await;
+    let cookie = confirmed.header("set-cookie").to_string();
+    assert_eq!(confirmed.ok()["id"], first_id);
     assert!(cookie.starts_with(&format!("saturn_user={first_id};")));
 }
 
 #[tokio::test]
 async fn case_variant_login_offers_the_stored_name_without_aliasing() {
     let (app, _pool) = test_app().await;
-    let first = app
-        .clone()
-        .oneshot(login_req(r#"{"display_name":"Zer0dot"}"#))
-        .await
-        .unwrap();
-    let first_id = body_json(first).await["id"].as_str().unwrap().to_string();
-
-    let variant = app
-        .clone()
-        .oneshot(login_req(r#"{"display_name":"zer0dot"}"#))
-        .await
-        .unwrap();
-    assert_eq!(variant.status(), StatusCode::CONFLICT);
-    assert!(variant.headers().get("set-cookie").is_none());
-    let body = body_json(variant).await;
-    assert_eq!(body["code"], "name_exists");
-    assert_eq!(body["name"], "Zer0dot");
-
-    let aliased = app
-        .clone()
-        .oneshot(login_req(r#"{"display_name":"zer0dot","existing":true}"#))
-        .await
-        .unwrap();
-    assert_eq!(aliased.status(), StatusCode::CONFLICT);
-    assert!(aliased.headers().get("set-cookie").is_none());
-    assert_eq!(body_json(aliased).await["name"], "Zer0dot");
-
-    let confirmed = app
-        .oneshot(login_req(r#"{"display_name":"Zer0dot","existing":true}"#))
-        .await
-        .unwrap();
-    assert_eq!(confirmed.status(), StatusCode::OK);
-    assert_eq!(body_json(confirmed).await["id"], first_id);
+    let first_id = login_id(&app, json!({"display_name": "Zer0dot"})).await;
+    for existing in [false, true] {
+        let body = json!({"display_name": "zer0dot", "existing": existing});
+        let offered = refused(login(&app, body).await, "name_exists");
+        assert_eq!(offered["name"], "Zer0dot", "existing: {existing}");
+    }
+    let confirmed = json!({"display_name": "Zer0dot", "existing": true});
+    assert_eq!(login_id(&app, confirmed).await, first_id);
 }
 
 #[tokio::test]
 async fn existing_flag_on_a_free_name_just_creates_it() {
     let (app, _pool) = test_app().await;
-    let resp = app
-        .oneshot(login_req(r#"{"display_name":"carol","existing":true}"#))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    assert_eq!(body_json(resp).await["display_name"], "carol");
+    let body = json!({"display_name": "carol", "existing": true});
+    assert_eq!(login(&app, body).await.ok()["display_name"], "carol");
 }
 
 #[tokio::test]
 async fn confirmed_login_updates_timezone() {
     let (app, _pool) = test_app().await;
-    app.clone()
-        .oneshot(login_req(r#"{"display_name":"dan"}"#))
-        .await
-        .unwrap();
-    let resp = app
-        .oneshot(login_req(
-            r#"{"display_name":"dan","existing":true,"timezone":"Europe/Berlin"}"#,
-        ))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    assert_eq!(body_json(resp).await["timezone"], "Europe/Berlin");
+    login(&app, json!({"display_name": "dan"})).await;
+    let body = json!({"display_name": "dan", "existing": true, "timezone": "Europe/Berlin"});
+    assert_eq!(login(&app, body).await.ok()["timezone"], "Europe/Berlin");
 }
 
 #[tokio::test]
 async fn login_rejects_agent_title_collision_and_reserved_name() {
     let (app, pool) = test_app().await;
     create_test_agent(&pool, "scout", None).await;
-    let resp = app
-        .clone()
-        .oneshot(login_req(r#"{"display_name":"scout"}"#))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::CONFLICT);
-    assert_eq!(body_json(resp).await["code"], "name_collision");
-
-    let resp = app
-        .oneshot(login_req(r#"{"display_name":"System","existing":true}"#))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(body_json(resp).await["code"], "invalid_display_name");
-}
-
-#[tokio::test]
-async fn cookie_authenticates_and_unknown_or_missing_cookie_is_401() {
-    let (app, _pool, cookie) = test_app_authed().await;
-    let ok = app
-        .clone()
-        .oneshot(get_req("/api/v1/me", &cookie))
-        .await
-        .unwrap();
-    assert_eq!(ok.status(), StatusCode::OK);
-
-    let unknown = app
-        .clone()
-        .oneshot(get_req("/api/v1/me", "saturn_user=not-a-user"))
-        .await
-        .unwrap();
-    assert_eq!(unknown.status(), StatusCode::UNAUTHORIZED);
-
-    let none = app
-        .oneshot(
-            Request::builder()
-                .uri("/api/v1/me")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(none.status(), StatusCode::UNAUTHORIZED);
+    let reply = login(&app, json!({"display_name": "scout"})).await;
+    reply.code(StatusCode::CONFLICT, "name_collision");
+    let reply = login(&app, json!({"display_name": "System", "existing": true})).await;
+    reply.code(StatusCode::BAD_REQUEST, "invalid_display_name");
 }
 
 /// An upgraded install still carries the hosted cookie; it must not log in.
 #[tokio::test]
-async fn hosted_cookie_shape_is_ignored() {
-    let (app, _pool) = test_app().await;
-    let resp = app
-        .oneshot(get_req("/api/v1/me", "__Host-saturn_session=abc:def"))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+async fn only_a_known_id_cookie_authenticates() {
+    let (api, _pool) = Api::authed().await;
+    for (cookie, status) in [
+        (api.cookie.as_str(), StatusCode::OK),
+        ("saturn_user=not-a-user", StatusCode::UNAUTHORIZED),
+        ("", StatusCode::UNAUTHORIZED),
+        ("__Host-saturn_session=abc:def", StatusCode::UNAUTHORIZED),
+    ] {
+        let reply = Api::new(&api.app, cookie).get("/api/v1/me").await;
+        assert_eq!(reply.status, status, "{cookie:?}");
+    }
 }
 
 #[tokio::test]
 async fn logout_clears_the_id_cookie() {
-    let (app, _pool, cookie) = test_app_authed().await;
-    let resp = app
-        .oneshot(req(Method::POST, "/api/v1/logout", &cookie))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let removal = set_cookie(&resp);
+    let (api, _pool) = Api::authed().await;
+    let reply = api.call(Method::POST, "/api/v1/logout", None).await;
+    let removal = reply.header("set-cookie").to_string();
+    reply.ok();
     assert!(removal.starts_with("saturn_user=;"), "{removal}");
     assert!(removal.contains("Max-Age=0"), "{removal}");
 }
@@ -232,23 +130,20 @@ async fn logout_clears_the_id_cookie() {
 #[tokio::test]
 async fn session_user_resolves_the_plain_cookie_for_public_callbacks() {
     let (app, state) = test_app_with_config_and_state(test_config()).await;
-    let cookie = make_test_cookie(&app, "gh-user").await.unwrap();
-
-    let mut headers = HeaderMap::new();
-    headers.insert(COOKIE, cookie.parse().unwrap());
-    let user = session_user(&state, &headers)
-        .await
-        .unwrap()
-        .expect("cookie resolves to its user");
-    assert_eq!(user.display_name, "gh-user");
-
-    assert!(session_user(&state, &HeaderMap::new())
-        .await
-        .unwrap()
-        .is_none());
-    let mut bogus = HeaderMap::new();
-    bogus.insert(COOKIE, "saturn_user=nope".parse().unwrap());
-    assert!(session_user(&state, &bogus).await.unwrap().is_none());
+    let cookie = Api::login(&app, "gh-user").await.cookie;
+    for (cookie, user) in [
+        (Some(cookie.as_str()), Some("gh-user")),
+        (None, None),
+        (Some("saturn_user=nope"), None),
+    ] {
+        let mut headers = HeaderMap::new();
+        if let Some(cookie) = cookie {
+            headers.insert(COOKIE, cookie.parse().unwrap());
+        }
+        let resolved = session_user(&state, &headers).await.unwrap();
+        let name = resolved.map(|user| user.display_name);
+        assert_eq!(name.as_deref(), user, "{cookie:?}");
+    }
 }
 
 /// The seeded `system` sentinel owns BYOK keys and is hidden from `/users`;
@@ -257,13 +152,10 @@ async fn session_user_resolves_the_plain_cookie_for_public_callbacks() {
 async fn forged_system_cookie_is_forbidden() {
     let (app, state) = test_app_with_config_and_state(test_config()).await;
     for id in ["system", "System"] {
-        let resp = app
-            .clone()
-            .oneshot(get_req("/api/v1/me", &format!("saturn_user={id}")))
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{id}");
-        assert_eq!(body_json(resp).await["code"], "forbidden");
+        let forged = Api::new(&app, &format!("saturn_user={id}"));
+        let reply = forged.get("/api/v1/me").await;
+        assert_eq!(reply.status, StatusCode::FORBIDDEN, "{id}");
+        assert_eq!(reply.body["code"], "forbidden", "{id}");
     }
     // The `system` row is seeded, so only the guard keeps this `None`.
     let mut headers = HeaderMap::new();

@@ -1,33 +1,23 @@
-//! The executor's history append+emit path (`history_append_and_emit`) is the
-//! highest-volume `agent.history_updated` source. It funnels through
-//! `db::append_history_message` + `events::history_entry_json`; this asserts
-//! end-to-end that the emitted SSE entry carries the actual persisted rowid as
-//! `seq`, so it matches a later REST fetch (clients dedup on `seq`).
+//! `db::append_history_message` + `events::history_entry_json` (the executor's
+//! `agent.history_updated` path): the SSE entry carries the persisted rowid as
+//! `seq` and the same identity fields as a REST fetch (clients dedup on `seq`).
 
 use genai::chat::ChatMessage;
 use saturn::{db, events};
 
+use crate::common::{create_test_agent, scalar, test_pool};
+
 #[tokio::test]
 async fn executor_emit_carries_persisted_seq_for_a_normal_turn() {
-    let (_app, pool, _events_tx) = crate::common::test_app_with_events().await;
-    let agent = crate::common::create_test_agent(&pool, "alpha", None).await;
-
-    // Mirror the executor: persist the turn's assistant message (from_label
-    // "self"), then serialize the SSE entry from the returned row identity.
+    let pool = test_pool().await;
+    let agent = create_test_agent(&pool, "alpha", None).await;
     let msg = ChatMessage::assistant("done");
     let row = db::append_history_message(&pool, &agent.id, &msg, None, Some("self"))
         .await
         .expect("append history row");
     let entry = events::history_entry_json(&msg, "self", &row).expect("object entry");
-
-    // The emitted seq must equal the row's real SQLite rowid, not a guess.
-    let persisted_rowid: i64 =
-        sqlx::query_scalar("SELECT rowid FROM agent_history WHERE agent_id = ? AND from_label = ?")
-            .bind(&agent.id)
-            .bind("self")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let sql = "SELECT rowid FROM agent_history WHERE agent_id = ? AND from_label = 'self'";
+    let persisted_rowid: i64 = scalar(&pool, sql, &[&agent.id]).await;
 
     assert_eq!(
         row.seq, persisted_rowid,
@@ -43,8 +33,8 @@ async fn executor_emit_carries_persisted_seq_for_a_normal_turn() {
 
 #[tokio::test]
 async fn history_rest_and_sse_keep_equal_text_message_identities_distinct() {
-    let (_app, pool, _events_tx) = crate::common::test_app_with_events().await;
-    let agent = crate::common::create_test_agent(&pool, "identity", None).await;
+    let pool = test_pool().await;
+    let agent = create_test_agent(&pool, "identity", None).await;
     let msg = ChatMessage::user("identical payload");
     for id in ["first-message", "second-message"] {
         let row = db::append_history_message(&pool, &agent.id, &msg, Some(id), Some("user:u"))
@@ -71,8 +61,8 @@ async fn history_rest_and_sse_keep_equal_text_message_identities_distinct() {
 
 #[tokio::test]
 async fn source_message_type_matches_rest_and_sse_for_standard_and_callback_rows() {
-    let (_app, pool, _events_tx) = crate::common::test_app_with_events().await;
-    let agent = crate::common::create_test_agent(&pool, "source-type", None).await;
+    let pool = test_pool().await;
+    let agent = create_test_agent(&pool, "source-type", None).await;
     for kind in [db::MessageType::Standard, db::MessageType::CallbackResponse] {
         let message = db::create_message(
             &pool,

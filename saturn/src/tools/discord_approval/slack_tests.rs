@@ -1,4 +1,5 @@
 use super::*;
+use crate::tools::mcp_catalog::discord_destination::tests::Pair;
 
 struct Slack {
     pool: SqlitePool,
@@ -10,58 +11,22 @@ struct Slack {
 
 impl Slack {
     async fn paired(app_first: bool) -> Self {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        db::run_migrations(&pool).await.unwrap();
-        let agent = db::create_agent(&pool, db::NewAgent::new("test"))
-            .await
-            .unwrap()
-            .id;
-        let owner = db::create_user(&pool, "owner").await.unwrap().id;
-        let watcher = db::create_attached_integration(
-            &pool,
-            &db::NewAttachedIntegration::by_agent("watcher", "slack-watcher", "{}", &agent),
-        )
-        .await
-        .unwrap()
-        .id;
         let prior = json!({"slug":"slack","prefix":"slack","revision":"one","allowed_user_ids":["U2","U3"]});
-        let mut refs = Vec::new();
-        for key in ["SLACK_BOT_TOKEN", "SLACK_APP_TOKEN"] {
-            let name = format!("watcher:{watcher}:{key}");
-            let cred = db::create_credential(&pool, &owner, &name, vec![0])
+        let mut pair = Pair::install(prior.clone()).await;
+        let config = &mut pair.watcher.config;
+        config["slack_routes"] = json!({"team":"T1","owner":"U1",
+            "dm":{"U1":"D1","U2":"D2","U3":"D3"},"cursors":{"D1":"1","D2":"2","D3":"3"}});
+        if !app_first {
+            config["credential_refs"].as_array_mut().unwrap().reverse();
+        }
+        for row in [&mut pair.watcher, &mut pair.sender] {
+            row.config["slack_replies"] = json!({"r":"D2"});
+            let config = row.config.to_string();
+            db::update_integration(&pair.pool, &row.id, None, Some(&config), None)
                 .await
                 .unwrap();
-            refs.push(
-                json!({"name":key,"source_credential_name":name,"source_credential_id":cred.id}),
-            );
         }
-        let sender_config = json!({"common_install":prior,"credential_lookup_name":refs[0]["source_credential_name"],"slack_replies":{"r":"D2"}});
-        if app_first {
-            refs.reverse();
-        }
-        let config = json!({"enabled":true,"common_install":prior,"credential_refs":refs,
-            "slack_replies":{"r":"D2"},"slack_routes":{"team":"T1","owner":"U1",
-            "dm":{"U1":"D1","U2":"D2","U3":"D3"},"cursors":{"D1":"1","D2":"2","D3":"3"}}});
-        let watcher =
-            db::update_integration(&pool, &watcher, None, Some(&config.to_string()), None)
-                .await
-                .unwrap()
-                .unwrap();
-        let sender = db::create_attached_integration(
-            &pool,
-            &db::NewAttachedIntegration::by_agent(
-                "http",
-                "slack-tool",
-                &sender_config.to_string(),
-                &agent,
-            ),
-        )
-        .await
-        .unwrap();
+        let watcher = pair.watcher;
         let (mut proposed, _) =
             slack_patch(&watcher, &json!({"allowed_user_ids":["U3","W4"]})).unwrap();
         proposed["slug"] = json!("slack");
@@ -72,15 +37,15 @@ impl Slack {
             .to_string();
         let change = Change {
             watcher: watcher.id.clone(),
-            sender: sender.id,
+            sender: pair.sender.id,
             credential,
             prior,
             proposed,
         };
         Self {
-            pool,
-            owner,
-            agent,
+            pool: pair.pool,
+            owner: pair.owner,
+            agent: pair.agent,
             watcher,
             change,
         }

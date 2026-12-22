@@ -16,7 +16,7 @@ use saturn::events::SystemEvent;
 use saturn::skills::sync_wait;
 use tokio::sync::broadcast;
 
-use crate::common::{create_test_agent, empty_interrupt_map, test_pool};
+use crate::common::{create_test_agent, empty_interrupt_map, scalar, test_pool};
 
 const AGENTS: usize = 3;
 const USER: &str = "system";
@@ -776,11 +776,8 @@ impl Harness {
     async fn check_agreement(&self, step: usize) {
         let pool = &self.real.pool;
         for (a, id) in self.real.agent_ids.iter().enumerate() {
-            let status: String = sqlx::query_scalar("SELECT status FROM agents WHERE id = ?")
-                .bind(id)
-                .fetch_one(pool)
-                .await
-                .unwrap();
+            let sql = "SELECT status FROM agents WHERE id = ?";
+            let status: String = scalar(pool, sql, &[id]).await;
             let expected = match self.model.agents[a].status {
                 Status::Idle => "idle",
                 Status::Executing => "executing",
@@ -901,33 +898,20 @@ async fn idle_dissolution_tracks_live_members_at_commit_not_at_scan() {
     for status in [Executing, Reconnecting, Errored] {
         let candidates = db::list_idle_workstreams(&pool).await.unwrap();
         assert_eq!(candidates, ["group"]);
-        assert!(
-            db::transition_agent_status(&pool, &b.id, Idle, status.clone())
-                .await
-                .unwrap()
-        );
-        let released = db::dissolve_idle_workstream(&pool, &candidates[0])
-            .await
-            .unwrap();
-        assert!(released.is_empty());
-        assert_eq!(
-            db::get_workstream_agents(&pool, "group")
-                .await
-                .unwrap()
-                .len(),
-            2
-        );
-        assert!(db::transition_agent_status(&pool, &b.id, status, Idle)
-            .await
-            .unwrap());
+        let left = db::transition_agent_status(&pool, &b.id, Idle, status.clone()).await;
+        assert!(left.unwrap(), "{status:?}");
+        let released = db::dissolve_idle_workstream(&pool, &candidates[0]).await;
+        assert!(released.unwrap().is_empty(), "{status:?}");
+        let members = db::get_workstream_agents(&pool, "group").await.unwrap();
+        assert_eq!(members.len(), 2, "{status:?}");
+        let back = db::transition_agent_status(&pool, &b.id, status, Idle).await;
+        assert!(back.unwrap());
     }
     assert!(db::force_terminate_agent(&pool, &b.id).await.unwrap());
     let released = db::dissolve_idle_workstream(&pool, "group").await.unwrap();
     assert_eq!(released, [(a.id, a.title)]);
-    assert!(db::dissolve_idle_workstream(&pool, "group")
-        .await
-        .unwrap()
-        .is_empty());
+    let again = db::dissolve_idle_workstream(&pool, "group").await.unwrap();
+    assert!(again.is_empty());
     let terminated = db::get_agent(&pool, &b.id).await.unwrap().unwrap();
     assert_eq!(terminated.workstream.as_deref(), Some("group"));
 }

@@ -3,7 +3,7 @@ use saturn::tools::sandbox::SandboxPolicy;
 use std::path::Path;
 
 #[test]
-fn file_tool_rejects_outside_path() {
+fn validate_path_confines_to_allowed_roots() {
     let dir = tempfile::tempdir().unwrap();
     let policy = SandboxPolicy {
         enabled: true,
@@ -31,56 +31,39 @@ fn from_config_with_explicit_paths() {
 }
 
 #[cfg(target_os = "linux")]
-mod linux {
-    use super::*;
+#[test]
+fn landlock_blocks_a_shell_write_outside_the_allowed_root() {
+    use std::os::unix::process::CommandExt;
     use std::process::Command;
 
-    #[test]
-    fn bash_sandbox_blocks_outside_write() {
-        // CWD tempdirs, not /tmp (always Landlock-allowlisted): one is the
-        // sandbox root, the other the "outside" target that must be blocked.
-        let sandbox_root = tempfile::tempdir_in(".").unwrap();
-        let outside_dir = tempfile::tempdir_in(".").unwrap();
-        let escape_path = outside_dir.path().join("saturn-sandbox-test-escape");
-
-        let policy = SandboxPolicy {
-            enabled: true,
-            allowed_roots: vec![std::fs::canonicalize(sandbox_root.path()).unwrap()],
-        };
-
-        let output = Command::new("sh")
-            .arg("-c")
-            .arg(format!("touch {}", escape_path.display()))
-            .pre_exec_landlock(&policy)
-            .output();
-
-        match output {
-            Ok(out) => {
-                assert!(
-                    !out.status.success() || !escape_path.exists(),
-                    "Sandbox escape: file was created outside allowed root"
-                );
-            }
-            Err(_) => {
-                // spawn itself may fail, which is also acceptable
-            }
+    // CWD tempdirs, not /tmp (always Landlock-allowlisted): one is the
+    // sandbox root, the other the "outside" target that must be blocked.
+    let sandbox_root = tempfile::tempdir_in(".").unwrap();
+    let outside_dir = tempfile::tempdir_in(".").unwrap();
+    let policy = SandboxPolicy {
+        enabled: true,
+        allowed_roots: vec![std::fs::canonicalize(sandbox_root.path()).unwrap()],
+    };
+    let touch = |path: &Path| {
+        let policy = policy.clone();
+        let mut command = Command::new("sh");
+        command.arg("-c").arg(format!("touch {}", path.display()));
+        // SAFETY: test-only; apply_landlock allocates after fork (not signal-safe).
+        unsafe {
+            command.pre_exec(move || {
+                saturn::tools::sandbox::apply_landlock(&policy).map_err(std::io::Error::other)
+            });
         }
-    }
+        command.output().unwrap();
+    };
 
-    trait PreExecLandlock {
-        fn pre_exec_landlock(&mut self, policy: &SandboxPolicy) -> &mut Self;
-    }
-
-    impl PreExecLandlock for Command {
-        fn pre_exec_landlock(&mut self, policy: &SandboxPolicy) -> &mut Self {
-            use std::os::unix::process::CommandExt;
-            let policy = policy.clone();
-            unsafe {
-                self.pre_exec(move || {
-                    saturn::tools::sandbox::apply_landlock(&policy).map_err(std::io::Error::other)
-                });
-            }
-            self
-        }
-    }
+    let inside = sandbox_root.path().join("allowed");
+    touch(&inside);
+    assert!(inside.exists(), "the sandbox must still allow its own root");
+    let escape = outside_dir.path().join("saturn-sandbox-test-escape");
+    touch(&escape);
+    assert!(
+        !escape.exists(),
+        "Sandbox escape: file was created outside allowed root"
+    );
 }

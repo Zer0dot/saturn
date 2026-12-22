@@ -1,4 +1,5 @@
 use super::*;
+use crate::tools::mcp_catalog::discord_destination::tests::Pair;
 
 struct Install {
     pool: SqlitePool,
@@ -9,56 +10,26 @@ struct Install {
 
 impl Install {
     async fn new() -> Self {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        db::run_migrations(&pool).await.unwrap();
-        let agent = db::create_agent(&pool, db::NewAgent::new("chat"))
-            .await
-            .unwrap()
-            .id;
-        let owner = db::create_user(&pool, "owner").await.unwrap().id;
         let prior = json!({"slug":"discord","prefix":"discord","user_id":"42","channel_id":"123"});
         let proposed = json!({"slug":"discord","prefix":"discord","user_id":"42","revision":"new"});
-        let watcher = db::create_attached_integration(
-            &pool,
-            &db::NewAttachedIntegration::by_agent("watcher", "discord-watcher", "{}", &agent),
-        )
-        .await
-        .unwrap()
-        .id;
-        let name = format!("watcher:{watcher}:DISCORD_BOT_TOKEN");
-        let credential = db::create_credential(&pool, &owner, &name, vec![0])
-            .await
-            .unwrap()
-            .id;
-        let config = json!({"enabled":true,"common_install":prior,"http_poll":{"cursor":"1","request":{"url":"old"}},"discord_routes":{"pin":"123"},
-            "credential_refs":[{"name":"DISCORD_BOT_TOKEN","source_credential_id":credential,"source_credential_name":name}]});
-        db::update_integration(&pool, &watcher, None, Some(&config.to_string()), None)
-            .await
-            .unwrap();
-        let config = json!({"common_install":prior,"credential_lookup_name":name,"discord_routes":{"pin":"123"}});
-        let sender = db::create_attached_integration(
-            &pool,
-            &db::NewAttachedIntegration::by_agent(
-                "http",
-                "discord-tool",
-                &config.to_string(),
-                &agent,
-            ),
-        )
-        .await
-        .unwrap()
-        .id;
+        let mut pair = Pair::install(prior.clone()).await;
+        pair.watcher.config["http_poll"] = json!({"cursor":"1","request":{"url":"old"}});
+        for row in [&mut pair.watcher, &mut pair.sender] {
+            row.config["discord_routes"] = json!({"pin":"123"});
+            let config = row.config.to_string();
+            db::update_integration(&pair.pool, &row.id, None, Some(&config), None)
+                .await
+                .unwrap();
+        }
+        let credential = token_id(&pair.watcher.id, &pair.watcher.config, "DISCORD_BOT_TOKEN");
+        let credential = credential.unwrap().to_string();
         Self {
-            pool,
-            agent,
-            owner,
+            pool: pair.pool,
+            agent: pair.agent,
+            owner: pair.owner,
             change: Change {
-                watcher,
-                sender,
+                watcher: pair.watcher.id,
+                sender: pair.sender.id,
                 credential,
                 prior,
                 proposed,
@@ -179,4 +150,40 @@ async fn approval_rechecks_credential_ownership() {
     for id in [&i.change.watcher, &i.change.sender] {
         assert_eq!(i.row(id).await.config["common_install"], i.change.prior);
     }
+}
+
+#[tokio::test]
+async fn request_asks_the_token_owner_to_approve_or_deny() {
+    let i = Install::new().await;
+    let f = crate::tools::dispatch::fixture::Fixture::with_pool(i.pool.clone());
+    let mut events = f.events.subscribe();
+    let watcher = i.row(&i.change.watcher).await;
+    let sender = i.row(&i.change.sender).await;
+    let proposed = i.change.proposed.clone();
+    let summary = "Allow owner DMs?".to_string();
+    let result = request(&f.ctx(&i.agent), &watcher, &sender, proposed, summary).await;
+    let ToolResult::Success(result) = result else {
+        panic!("request failed");
+    };
+    let id = result["callback_id"].as_str().unwrap().to_string();
+    let created = SystemEvent::CallbackCreated {
+        id: id.clone(),
+        from: i.agent.clone(),
+        to: "user".into(),
+    };
+    let asked = SystemEvent::AgentAskUser {
+        agent_id: i.agent.clone(),
+        agent_title: "chat".into(),
+        callback_id: id,
+        question: "Allow owner DMs?".into(),
+        options: vec!["Approve".into(), "Deny".into()],
+        sub_questions: Vec::new(),
+        target_user: Some(i.owner.clone()),
+        purpose: Some(PURPOSE.into()),
+    };
+    let received = [events.try_recv().unwrap(), events.try_recv().unwrap()];
+    assert_eq!(
+        received.map(|e| serde_json::to_value(e).unwrap()),
+        [created, asked].map(|e| serde_json::to_value(e).unwrap())
+    );
 }

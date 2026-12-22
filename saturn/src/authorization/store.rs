@@ -647,12 +647,7 @@ mod tests {
     use crate::authorization::Entry;
 
     async fn setup() -> (SqlitePool, Scope) {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        crate::db::run_migrations(&pool).await.unwrap();
+        let pool = crate::test_support::pool().await;
         let scope = current(&mut pool.acquire().await.unwrap(), "user", "agent")
             .await
             .unwrap();
@@ -667,6 +662,13 @@ mod tests {
             global: Some(Context::default()),
             active: Some(Context::default()),
             prefilter: None,
+        }
+    }
+
+    fn grants(texts: &[&str]) -> Context {
+        Context {
+            grants: texts.iter().map(|text| text.to_string()).collect(),
+            ..Default::default()
         }
     }
 
@@ -695,14 +697,11 @@ mod tests {
     #[tokio::test]
     async fn replacement_task_preserves_limits_and_expires_old_lineage() {
         let (pool, scope) = setup().await;
-        let mut initial = settings(0);
-        initial.global.as_mut().unwrap().grants.push("fetch".into());
-        initial
-            .active
-            .as_mut()
-            .unwrap()
-            .grants
-            .push("publish".into());
+        let initial = Edit {
+            global: Some(grants(&["fetch"])),
+            active: Some(grants(&["publish"])),
+            ..settings(0)
+        };
         edit(&pool, "user", initial.clone()).await.unwrap();
         let next = ingest(
             &pool,
@@ -774,14 +773,11 @@ mod tests {
     async fn blocked_task_still_accepts_restrictions_and_standing_revocations() {
         let (pool, scope) = setup().await;
         ingest(&pool, &scope, Err("missed input".into())).await;
-        let mut review = settings(view(&pool, "user", None).await.unwrap().revision);
-        review.active = None;
-        review
-            .global
-            .as_mut()
-            .unwrap()
-            .grants
-            .push("publish".into());
+        let review = Edit {
+            global: Some(grants(&["publish"])),
+            active: None,
+            ..settings(view(&pool, "user", None).await.unwrap().revision)
+        };
         assert!(edit(&pool, "user", review).await.unwrap().blocked);
         let scout = snapshot(&mut pool.acquire().await.unwrap(), &scope)
             .await
@@ -890,13 +886,10 @@ mod tests {
     #[tokio::test]
     async fn global_review_cannot_revive_grants_after_inbox_cancellation() {
         let (pool, scope) = setup().await;
-        let mut initial = settings(0);
-        initial
-            .active
-            .as_mut()
-            .unwrap()
-            .grants
-            .push("publish".into());
+        let initial = Edit {
+            active: Some(grants(&["publish"])),
+            ..settings(0)
+        };
         edit(&pool, "user", initial).await.unwrap();
         sqlx::query("INSERT INTO agents(id,title,status,last_activity,created_at) VALUES('agent','Scheduler','idle',1,1)").execute(&pool).await.unwrap();
         let msg = crate::db::create_message(
@@ -913,9 +906,11 @@ mod tests {
             .await
             .unwrap());
         let global = view(&pool, "user", None).await.unwrap();
-        let mut review = settings(global.revision);
-        review.conversation = None;
-        review.active = None;
+        let review = Edit {
+            conversation: None,
+            active: None,
+            ..settings(global.revision)
+        };
         assert!(!edit(&pool, "user", review).await.unwrap().blocked);
         assert!(evidence(&mut pool.acquire().await.unwrap(), scope.clone())
             .await
@@ -931,11 +926,13 @@ mod tests {
     #[tokio::test]
     async fn termination_expires_delegated_scope_and_pending_work() {
         let (pool, scope) = setup().await;
-        let mut initial = settings(0);
-        initial.active = Some(Context {
-            grants: vec!["write".into()],
-            restrictions: vec!["local only".into()],
-        });
+        let initial = Edit {
+            active: Some(Context {
+                grants: vec!["write".into()],
+                restrictions: vec!["local only".into()],
+            }),
+            ..settings(0)
+        };
         edit(&pool, "user", initial).await.unwrap();
         sqlx::query("INSERT INTO agents(id,title,status,last_activity,created_at) VALUES('agent','Scheduler','idle',1,1)").execute(&pool).await.unwrap();
         sqlx::query("INSERT INTO authorization_inputs(message,user_id,conversation) VALUES ('pending','user','agent')").execute(&pool).await.unwrap();
@@ -959,12 +956,10 @@ mod tests {
     #[tokio::test]
     async fn settings_never_store_credential_text_even_in_history() {
         let (pool, _) = setup().await;
-        let mut bad = settings(0);
-        bad.active
-            .as_mut()
-            .unwrap()
-            .grants
-            .push("Bearer fixture".into());
+        let bad = Edit {
+            active: Some(grants(&["Bearer fixture"])),
+            ..settings(0)
+        };
         assert_eq!(
             edit(&pool, "user", bad).await.unwrap_err(),
             "authorization contains credentials"
@@ -977,11 +972,13 @@ mod tests {
     #[tokio::test]
     async fn refinement_preserves_original_words_and_requires_paired_revocation() {
         let (pool, _) = setup().await;
-        let mut initial = settings(0);
-        initial.active = Some(Context {
-            grants: vec!["draft only".into()],
-            restrictions: vec!["draft only".into()],
-        });
+        let initial = Edit {
+            active: Some(Context {
+                grants: vec!["draft only".into()],
+                restrictions: vec!["draft only".into()],
+            }),
+            ..settings(0)
+        };
         edit(&pool, "user", initial).await.unwrap();
         let scope = current(&mut pool.acquire().await.unwrap(), "user", "agent")
             .await

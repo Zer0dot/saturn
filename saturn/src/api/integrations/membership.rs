@@ -1,7 +1,8 @@
 //! Human canvas-management authority (the enclosing API's auth/origin gate).
 //! Membership removal is distinct from global definition deletion.
+use super::helpers::{find, not_found};
 use crate::{
-    api::{auth::CurrentUser, db_error, error_response, require_live_persistent_agent, AppState},
+    api::{auth::CurrentUser, require_live_persistent_agent, ApiError, AppState},
     db,
     events::{self, IntegrationActor, SystemEvent},
     tools::{self, ToolResult},
@@ -18,24 +19,20 @@ pub(super) async fn attach(
     State(state): State<AppState>,
     Path((agent_id, int_id)): Path<(String, String)>,
     CurrentUser(user): CurrentUser,
-) -> Response {
+) -> Result<Response, ApiError> {
     if let Err(response) = live_target(&state, &agent_id).await {
-        return response;
+        return Ok(response);
     }
-    let row = match find(&state, &int_id).await {
-        Ok(row) => row,
-        Err(response) => return response,
-    };
-    // Private captures are usable only by their bound persistent owner. Do not
-    // imply that adding another association grants execution/read permission.
+    let row = find(&state, &int_id).await?;
+    // Another association must not grant execution or read of a private capture.
     if row.config.get("response_mode").and_then(|v| v.as_str()) == Some("private_artifact")
         && row.config.get("artifact_owner_id").and_then(|v| v.as_str()) != Some(agent_id.as_str())
     {
-        return error_response(
+        return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "private_artifact_owner",
             "Private-artifact integrations can only attach to their bound owner",
-        );
+        ));
     }
     match tools::attach_integration::attach(
         &state.pool,
@@ -47,10 +44,8 @@ pub(super) async fn attach(
     )
     .await
     {
-        ToolResult::Success(value) => Json(value).into_response(),
-        ToolResult::Error(message) => {
-            error_response(StatusCode::BAD_REQUEST, "cannot_attach", &message)
-        }
+        ToolResult::Success(value) => Ok(Json(value).into_response()),
+        ToolResult::Error(message) => Err(ApiError::bad_request("cannot_attach", message)),
         ToolResult::SuccessWithBinary(_, _) => unreachable!("attach returns metadata only"),
     }
 }
@@ -59,61 +54,52 @@ pub(super) async fn detach(
     State(state): State<AppState>,
     Path((agent_id, int_id)): Path<(String, String)>,
     CurrentUser(user): CurrentUser,
-) -> Response {
+) -> Result<Response, ApiError> {
     if let Err(response) = live_target(&state, &agent_id).await {
-        return response;
+        return Ok(response);
     }
-    let row = match find(&state, &int_id).await {
-        Ok(row) => row,
-        Err(response) => return response,
-    };
-    match db::detach_or_delete_integration(&state.pool, &agent_id, &int_id).await {
-        Ok(db::DetachOutcome::Detached) => {
+    let row = find(&state, &int_id).await?;
+    let by = IntegrationActor::User(user.id);
+    let status = match db::detach_or_delete_integration(&state.pool, &agent_id, &int_id).await? {
+        db::DetachOutcome::Detached => {
             events::emit(
                 &state.events,
                 SystemEvent::IntegrationDetached {
                     id: int_id.clone(),
                     agent_id,
                     kind: row.kind,
-                    by: IntegrationActor::User(user.id),
+                    by,
                 },
             );
-            Json(json!({"status":"detached", "integration_id":int_id})).into_response()
+            "detached"
         }
-        Ok(db::DetachOutcome::DetachedAndDeleted) => {
-            finish_delete(&state, &row, agent_id, IntegrationActor::User(user.id)).await;
-            Json(json!({"status":"deleted", "integration_id":int_id})).into_response()
+        db::DetachOutcome::DetachedAndDeleted => {
+            finish_delete(&state, &row, agent_id, by).await;
+            "deleted"
         }
-        Ok(db::DetachOutcome::NotAttached) => error_response(
-            StatusCode::NOT_FOUND,
-            "not_attached",
-            "Integration is not attached to this agent",
-        ),
-        Err(error) => db_error(error),
-    }
+        db::DetachOutcome::NotAttached => {
+            return Err(ApiError::not_found(
+                "not_attached",
+                "Integration is not attached to this agent",
+            ))
+        }
+    };
+    Ok(Json(json!({"status": status, "integration_id": int_id})).into_response())
 }
 
 pub(super) async fn delete_definition(
     State(state): State<AppState>,
     Path(int_id): Path<String>,
     CurrentUser(user): CurrentUser,
-) -> Response {
-    let row = match find(&state, &int_id).await {
-        Ok(row) => row,
-        Err(response) => return response,
-    };
-    let target = match db::get_agents_for_integration(&state.pool, &int_id).await {
-        Ok(agents) => agents.first().map(|a| a.id.clone()).unwrap_or_default(),
-        Err(error) => return db_error(error),
-    };
-    match db::delete_integration(&state.pool, &int_id).await {
-        Ok(true) => {
-            finish_delete(&state, &row, target, IntegrationActor::User(user.id)).await;
-            StatusCode::NO_CONTENT.into_response()
-        }
-        Ok(false) => error_response(StatusCode::NOT_FOUND, "not_found", "Integration not found"),
-        Err(error) => db_error(error),
+) -> Result<StatusCode, ApiError> {
+    let row = find(&state, &int_id).await?;
+    let agents = db::get_agents_for_integration(&state.pool, &int_id).await?;
+    let target = agents.first().map(|a| a.id.clone()).unwrap_or_default();
+    if !db::delete_integration(&state.pool, &int_id).await? {
+        return Err(not_found());
     }
+    finish_delete(&state, &row, target, IntegrationActor::User(user.id)).await;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub(super) async fn finish_delete(
@@ -130,13 +116,6 @@ pub(super) async fn finish_delete(
         credential_key: &state.credential_key,
     };
     tools::integration_auth::teardown_deleted_integration(&handles, row, agent_id, by, true).await;
-}
-
-async fn find(state: &AppState, id: &str) -> Result<db::Integration, Response> {
-    db::get_integration(&state.pool, id)
-        .await
-        .map_err(db_error)?
-        .ok_or_else(|| error_response(StatusCode::NOT_FOUND, "not_found", "Integration not found"))
 }
 
 async fn live_target(state: &AppState, id: &str) -> Result<(), Response> {

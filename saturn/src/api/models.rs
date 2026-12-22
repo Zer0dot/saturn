@@ -7,7 +7,8 @@
 //! to close a prompt-injection path via provider env vars.
 
 use super::auth::CurrentUser;
-use super::{db_error, error_response, AppState};
+use super::provider_keys::parse_provider;
+use super::{read, ApiError, AppState};
 use crate::config::{model_reasoning_efforts, MediaInputs, BUILTIN_MODELS};
 use crate::db;
 use crate::events::{self, SystemEvent};
@@ -15,8 +16,6 @@ use crate::media_capabilities::{Modalities, Modality, ModalityState};
 use crate::model_discovery::{find_discovered_for_model, id_matches_model, DiscoveredModels};
 use crate::provider_keys::ProviderName;
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
 use axum::routing::{get, put};
 use axum::{Json, Router};
 use std::collections::HashSet;
@@ -164,27 +163,9 @@ fn builtin_and_discovered_entries(
 /// Names a DB custom/managed row or operator entry owns, even when its key
 /// is unusable or it is withheld.
 async fn claimed_names(state: &AppState) -> Result<HashSet<String>, sqlx::Error> {
-    let mut claimed: HashSet<String> = state
-        .models_overrides
-        .read()
-        .unwrap_or_else(|p| p.into_inner())
-        .keys()
-        .cloned()
-        .collect();
+    let mut claimed: HashSet<String> = read(&state.models_overrides).keys().cloned().collect();
     claimed.extend(db::all_custom_model_names(&state.pool).await?);
     Ok(claimed)
-}
-
-/// A hidden model a tier names stays listed so tier pickers can render it.
-fn tier_aliases(state: &AppState) -> HashSet<String> {
-    let tiers = state.tiers.read().unwrap_or_else(|p| p.into_inner());
-    [
-        tiers.cheap_alias.clone(),
-        tiers.normal_alias.clone(),
-        tiers.powerful_alias.clone(),
-    ]
-    .into_iter()
-    .collect()
 }
 
 /// Every entry `GET /models` lists, in its order.
@@ -192,56 +173,40 @@ async fn list_models(state: &AppState) -> Result<Vec<ModelEntry>, sqlx::Error> {
     let claimed_names = claimed_names(state).await?;
     let hidden = db::get_hidden_models(&state.pool).await?;
     let media = MediaInputs::load(&state.pool, &state.config).await?;
-    let tiers = tier_aliases(state);
-
-    let discovered_snapshot = state
-        .discovered_models
-        .read()
-        .unwrap_or_else(|p| p.into_inner())
-        .clone();
-    // Scoped so the read guards drop before the `.await` below.
-    let mut models: Vec<ModelEntry> = {
-        let keys = state
-            .provider_keys
-            .read()
-            .unwrap_or_else(|p| p.into_inner());
-        let overrides = state
-            .models_overrides
-            .read()
-            .unwrap_or_else(|p| p.into_inner());
-        builtin_and_discovered_entries(
-            &keys,
-            &discovered_snapshot,
-            &claimed_names,
-            &overrides,
-            &media,
-        )
+    // A hidden model a tier names stays listed so tier pickers can render it.
+    let tiers: HashSet<String> = {
+        let tiers = read(&state.tiers);
+        db::TIER_KEYS
+            .iter()
+            .map(|(tier, _, _)| super::settings::tier_alias(&tiers, tier).to_string())
+            .collect()
     };
+    let rows = db::list_custom_models_for_discovery(&state.pool, state.config.selfhost.codex_oauth)
+        .await?;
+
+    // Cloned: this guard and the models_overrides one are never held together.
+    let discovered = read(&state.discovered_models).clone();
+    // Lock order: models_overrides, then provider_keys.
+    let overrides = read(&state.models_overrides);
+    let keys = read(&state.provider_keys);
+    let mut models =
+        builtin_and_discovered_entries(&keys, &discovered, &claimed_names, &overrides, &media);
     models.retain(|m| {
         tiers.contains(&m.id)
             || !hidden
                 .get(&m.provider)
                 .is_some_and(|ids| ids.contains(&m.id))
     });
-
-    let rows = db::list_custom_models_for_discovery(&state.pool, state.config.selfhost.codex_oauth)
-        .await?;
-    let overrides = state
-        .models_overrides
-        .read()
-        .unwrap_or_else(|p| p.into_inner());
     let mut seen = HashSet::new();
     for row in rows {
         let owns_name = seen.insert(row.genai_name.clone());
         let usable = overrides
             .get(&row.genai_name)
             .is_some_and(|o| !o.deny && o.resolved_key.is_some());
-        // A row registered before the name guard can hold a reserved
-        // name; the built-in keeps the override slot, so picking it
-        // would spend that entry's key instead of this provider's.
+        // A reserved name would spend the built-in's key, not this provider's.
         let reserved = state.config.genai_name_is_reserved(&row.genai_name);
         let input_modalities = ModalitiesView::of(media.target(&overrides, &row.genai_name));
-        let reasoning_efforts = model_reasoning_efforts(&row.genai_name, &discovered_snapshot);
+        let reasoning_efforts = model_reasoning_efforts(&row.genai_name, &discovered);
         models.push(ModelEntry {
             id: row.genai_name.clone(),
             genai_name: row.genai_name,
@@ -263,11 +228,9 @@ async fn list_models(state: &AppState) -> Result<Vec<ModelEntry>, sqlx::Error> {
     Ok(models)
 }
 
-async fn get_models(State(state): State<AppState>) -> Response {
-    match list_models(&state).await {
-        Ok(models) => Json(serde_json::json!({ "models": models })).into_response(),
-        Err(e) => db_error(e),
-    }
+async fn get_models(State(state): State<AppState>) -> Result<Json<serde_json::Value>, ApiError> {
+    let models = list_models(&state).await?;
+    Ok(Json(serde_json::json!({ "models": models })))
 }
 
 #[derive(serde::Deserialize)]
@@ -275,11 +238,8 @@ async fn get_models(State(state): State<AppState>) -> Response {
 struct ModalityEdit {
     /// A listed model's `genai_name`.
     model: String,
-    #[serde(default)]
     image: Option<bool>,
-    #[serde(default)]
     pdf: Option<bool>,
-    #[serde(default)]
     audio: Option<bool>,
 }
 
@@ -288,57 +248,47 @@ async fn put_model_modalities(
     State(state): State<AppState>,
     CurrentUser(_user): CurrentUser,
     Json(edit): Json<ModalityEdit>,
-) -> Response {
+) -> Result<Json<serde_json::Value>, ApiError> {
     let value = Modalities {
         image: edit.image,
         pdf: edit.pdf,
         audio: edit.audio,
     };
-    let models = match list_models(&state).await {
-        Ok(models) => models,
-        Err(e) => return db_error(e),
-    };
+    let models = list_models(&state).await?;
     let Some(entry) = models.iter().find(|m| m.genai_name == edit.model) else {
-        return error_response(
-            StatusCode::NOT_FOUND,
+        return Err(ApiError::not_found(
             "unknown_model",
             "not a listed model's genai_name",
-        );
+        ));
     };
     if let Some(modality) = Modality::ALL.into_iter().find(|m| {
         value.get(*m) == Some(true)
             && !crate::media_capabilities::wire_carries(&entry.genai_name, *m)
     }) {
-        return error_response(
-            StatusCode::BAD_REQUEST,
+        return Err(ApiError::bad_request(
             "unsupported_modality",
-            &format!(
+            format!(
                 "this model's wire cannot carry {} natively",
                 serde_json::to_value(modality)
                     .ok()
                     .and_then(|v| v.as_str().map(String::from))
                     .unwrap_or_default()
             ),
-        );
+        ));
     }
     let provider = entry.provider.clone();
-    if let Err(e) = db::set_modality_override(&state.pool, &edit.model, value).await {
-        return db_error(e);
-    }
+    db::set_modality_override(&state.pool, &edit.model, value).await?;
     events::emit(&state.events, SystemEvent::ModelsUpdated { provider });
-    let models = match list_models(&state).await {
-        Ok(models) => models,
-        Err(e) => return db_error(e),
-    };
-    match models.into_iter().find(|m| m.genai_name == edit.model) {
-        Some(entry) => Json(serde_json::json!({
-            "model": entry.genai_name,
-            "supports_images": entry.supports_images,
-            "input_modalities": entry.input_modalities,
-        }))
-        .into_response(),
-        None => error_response(StatusCode::NOT_FOUND, "unknown_model", "model was removed"),
-    }
+    let models = list_models(&state).await?;
+    let entry = models
+        .into_iter()
+        .find(|m| m.genai_name == edit.model)
+        .ok_or_else(|| ApiError::not_found("unknown_model", "model was removed"))?;
+    Ok(Json(serde_json::json!({
+        "model": entry.genai_name,
+        "supports_images": entry.supports_images,
+        "input_modalities": entry.input_modalities,
+    })))
 }
 
 /// One row of a built-in provider's model checklist.
@@ -364,17 +314,6 @@ struct Catalog {
     models: Vec<CatalogEntry>,
 }
 
-#[allow(clippy::result_large_err)]
-fn parse_provider(raw: &str) -> Result<ProviderName, Response> {
-    ProviderName::parse(raw).ok_or_else(|| {
-        error_response(
-            StatusCode::BAD_REQUEST,
-            "invalid_provider",
-            &format!("'{raw}' is not a recognized provider"),
-        )
-    })
-}
-
 fn names_entry(ids: Option<&Vec<String>>, entry: &ModelEntry) -> bool {
     ids.is_some_and(|ids| {
         ids.iter()
@@ -394,14 +333,8 @@ async fn build_catalog(state: &AppState, provider: ProviderName) -> Result<Catal
         .into_iter()
         .collect();
     let (entries, mine) = {
-        let keys = state
-            .provider_keys
-            .read()
-            .unwrap_or_else(|p| p.into_inner());
-        let discovered = state
-            .discovered_models
-            .read()
-            .unwrap_or_else(|p| p.into_inner());
+        let keys = read(&state.provider_keys);
+        let discovered = read(&state.discovered_models);
         let mine: DiscoveredModels = discovered
             .iter()
             .filter(|m| m.provider == provider)
@@ -445,15 +378,10 @@ async fn build_catalog(state: &AppState, provider: ProviderName) -> Result<Catal
 async fn get_provider_catalog(
     State(state): State<AppState>,
     Path(provider): Path<String>,
-) -> Response {
-    let provider = match parse_provider(&provider) {
-        Ok(p) => p,
-        Err(resp) => return resp,
-    };
-    match build_catalog(&state, provider).await {
-        Ok(catalog) => Json(catalog).into_response(),
-        Err(e) => db_error(e),
-    }
+) -> Result<Json<Catalog>, ApiError> {
+    Ok(Json(
+        build_catalog(&state, parse_provider(&provider)?).await?,
+    ))
 }
 
 #[derive(serde::Deserialize)]
@@ -475,44 +403,32 @@ async fn put_provider_catalog(
     CurrentUser(_user): CurrentUser,
     Path(provider): Path<String>,
     Json(edit): Json<CatalogEdit>,
-) -> Response {
-    let provider = match parse_provider(&provider) {
-        Ok(p) => p,
-        Err(resp) => return resp,
-    };
+) -> Result<Json<Catalog>, ApiError> {
+    let provider = parse_provider(&provider)?;
     if edit.hide.len() + edit.show.len() > MAX_CATALOG_EDIT {
-        return error_response(
-            StatusCode::BAD_REQUEST,
+        return Err(ApiError::bad_request(
             "invalid_body",
-            &format!("at most {MAX_CATALOG_EDIT} models per edit"),
-        );
+            format!("at most {MAX_CATALOG_EDIT} models per edit"),
+        ));
     }
     let hide: HashSet<String> = edit.hide.into_iter().collect();
     let show: HashSet<String> = edit.show.into_iter().collect();
     if !hide.is_disjoint(&show) {
-        return error_response(
-            StatusCode::BAD_REQUEST,
+        return Err(ApiError::bad_request(
             "invalid_body",
             "a model cannot be both hidden and shown",
-        );
+        ));
     }
     let _serialized = HIDDEN_MUTATION.lock().await;
-    let catalog = match build_catalog(&state, provider).await {
-        Ok(catalog) => catalog,
-        Err(e) => return db_error(e),
-    };
+    let catalog = build_catalog(&state, provider).await?;
     let ids: HashSet<&str> = catalog.models.iter().map(|m| m.id.as_str()).collect();
     if let Some(unknown) = hide.iter().find(|id| !ids.contains(id.as_str())) {
-        return error_response(
-            StatusCode::BAD_REQUEST,
+        return Err(ApiError::bad_request(
             "unknown_model",
-            &format!("'{unknown}' is not one of {}'s models", provider.as_str()),
-        );
+            format!("'{unknown}' is not one of {}'s models", provider.as_str()),
+        ));
     }
-    let mut hidden = match db::get_hidden_models(&state.pool).await {
-        Ok(hidden) => hidden,
-        Err(e) => return db_error(e),
-    };
+    let mut hidden = db::get_hidden_models(&state.pool).await?;
     let mine = hidden.entry(provider.as_str().to_string()).or_default();
     mine.retain(|id| !show.contains(id));
     let kept: HashSet<String> = mine.iter().cloned().collect();
@@ -522,17 +438,12 @@ async fn put_provider_catalog(
     if mine.is_empty() {
         hidden.remove(provider.as_str());
     }
-    if let Err(e) = db::set_hidden_models(&state.pool, &hidden).await {
-        return db_error(e);
-    }
+    db::set_hidden_models(&state.pool, &hidden).await?;
     events::emit(
         &state.events,
         SystemEvent::ModelsUpdated {
             provider: provider.as_str().to_string(),
         },
     );
-    match build_catalog(&state, provider).await {
-        Ok(catalog) => Json(catalog).into_response(),
-        Err(e) => db_error(e),
-    }
+    Ok(Json(build_catalog(&state, provider).await?))
 }

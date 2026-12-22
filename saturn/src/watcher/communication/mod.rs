@@ -2,38 +2,9 @@
 mod telegram;
 
 use crate::api::integrations::{HttpPollConfig, WatcherConfig};
-use crate::db::{CommunicationReplyDelivery, Integration};
+use crate::db::Integration;
 
-pub(super) trait Batch: Send + Sync {
-    fn next_cursor(&self) -> Option<&str>;
-    fn delivery(
-        &self,
-        fire: &str,
-        cursor: &str,
-        digest: [u8; 32],
-        observed_at: i64,
-    ) -> Option<(String, CommunicationReplyDelivery)>;
-}
-
-type ParseBatch = fn(u16, &str, &str) -> Option<Box<dyn Batch>>;
-
-pub(super) struct Adapter {
-    operation: &'static str,
-    matches: fn(&Integration, &WatcherConfig, &HttpPollConfig) -> bool,
-    pub valid_request: fn(Option<&str>, &str) -> bool,
-    pub parse: ParseBatch,
-    newer: fn(&str, &str) -> Option<bool>,
-}
-
-const ADAPTERS: &[Adapter] = &[telegram::ADAPTER];
-
-pub(super) fn adapter(
-    watcher: &Integration,
-    cfg: &WatcherConfig,
-    hp: &HttpPollConfig,
-) -> Option<&'static Adapter> {
-    ADAPTERS.iter().find(|a| (a.matches)(watcher, cfg, hp))
-}
+pub(super) use telegram::{is_catalog_poll as is_typed, parse, valid_request};
 
 fn matches_catalog_get(
     watcher: &Integration,
@@ -70,16 +41,18 @@ pub(crate) fn poll_operation(watcher: &Integration) -> Option<&'static str> {
     ) {
         return Some("fixture.post.v1");
     }
-    Some(adapter(watcher, &cfg, hp)?.operation)
+    is_typed(watcher, &cfg, hp).then_some(telegram::OPERATION)
 }
 
 pub(crate) fn newer(operation: &str, candidate: &str, current: &str) -> Option<bool> {
-    let adapter = ADAPTERS.iter().find(|a| a.operation == operation)?;
-    (adapter.newer)(candidate, current)
+    if operation != telegram::OPERATION {
+        return None;
+    }
+    telegram::newer(candidate, current)
 }
 
 #[cfg(test)]
-pub(crate) const TEST_OPERATION: &str = ADAPTERS[0].operation;
+pub(crate) const TEST_OPERATION: &str = telegram::OPERATION;
 
 pub(super) async fn read_response(
     mut response: reqwest::Response,

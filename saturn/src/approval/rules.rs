@@ -58,11 +58,12 @@ impl Rules {
         Ok(())
     }
 
-    fn deny_match(&self, subject: &str) -> Option<&str> {
+    /// The block reason for the first deny pattern matching `subject`.
+    fn deny_match(&self, subject: &str) -> Option<String> {
         self.deny
             .iter()
-            .map(String::as_str)
             .find(|pattern| compile(pattern).is_ok_and(|re| re.is_match(subject)))
+            .map(|pattern| format!("matches deny rule `{pattern}`"))
     }
 }
 
@@ -112,6 +113,9 @@ impl<'a> Roots<'a> {
             let Some(dir) = dir.to_str().filter(|d| !d.contains(char::is_whitespace)) else {
                 return Cow::Borrowed(text);
             };
+            if !text.contains(name) {
+                continue;
+            }
             let named = Regex::new(&format!(r"\b{name}\b")).expect("static regex");
             let used = Regex::new(&format!(r"\$(?:\{{{name}\}}|{name}\b)")).expect("static regex");
             let uses: Vec<usize> = used.find_iter(text).map(|m| m.start()).collect();
@@ -146,16 +150,8 @@ impl<'a> Roots<'a> {
         }
     }
 
-    fn resolve(&self, raw: &str) -> PathBuf {
-        let path = Path::new(raw);
-        match (&self.base, path.is_absolute()) {
-            (Some(base), false) => base.join(path),
-            _ => path.to_path_buf(),
-        }
-    }
-
     pub fn resolve_path(&self, raw: &str) -> PathBuf {
-        self.resolve(raw)
+        resolve_from(raw, self.base.as_deref())
     }
 
     /// Inside an allowed root and not Saturn state.
@@ -169,15 +165,6 @@ impl<'a> Roots<'a> {
 
     fn is_state(&self, canonical: &Path) -> bool {
         is_state_path(canonical, self.protected, self.home.as_deref())
-    }
-
-    /// What a static allow of a file path binds its later open to.
-    pub fn approved_within(&self, write: bool) -> ApprovedTarget {
-        ApprovedTarget::Within {
-            roots: self.allowed.clone(),
-            home: self.home.clone(),
-            write,
-        }
     }
 
     /// Literal strings whose mention in a command is a hard block.
@@ -241,74 +228,7 @@ pub enum Tier {
 }
 
 pub fn tier(tool: &str) -> Tier {
-    match tool {
-        "spawn_agent"
-        | "send_message"
-        | "search_agents"
-        | "ask_user"
-        | "publish_scene"
-        | "request_tool_approval"
-        | "ask_agent"
-        | "list_pending_callbacks"
-        | "defer_callback_reminders"
-        | "request_github_repo"
-        | "request_private_host"
-        | "enter_workstream"
-        | "exit_workstream"
-        | "invite_to_workstream"
-        | "shell_read"
-        | "shell_kill"
-        | "shell_list"
-        | "processes"
-        | "read_upload"
-        | "recursive_remove"
-        | "search_files"
-        | "search_web"
-        | "search_integrations"
-        | "show_integrations"
-        | "attach_integration"
-        | "list_http_integrations"
-        | "delete_http_integration"
-        | "create_inbound_webhook"
-        | "create_schedule"
-        | "list_schedules"
-        | "update_schedule"
-        | "delete_schedule"
-        | "list_watchers"
-        | "delete_watcher"
-        | "list_common_integrations"
-        | "uninstall_common_integration"
-        | "get_timezone"
-        | "use_skill"
-        | "browse_skills"
-        | "read_skill"
-        | "create_skill"
-        | "fork_skill"
-        | "update_skill"
-        | "delete_skill"
-        | "attach_skill"
-        | "detach_skill"
-        | "recommend_skill"
-        | "browse_tools"
-        | "attach_tool"
-        | "detach_tool"
-        | "swap_tool"
-        | "recommend_tool" => Tier::Static,
-        "read_file" | "write_file" | "edit_file" => Tier::File,
-        "bash"
-        | "shell_write"
-        | "publish_app"
-        | "create_watcher"
-        | "update_watcher"
-        | "create_mcp_integration"
-        | "install_common_integration" => Tier::Command,
-        "create_http_integration" | "update_http_integration" | "create_remote_mcp_integration" => {
-            Tier::HttpConfig
-        }
-        "use_tool" | "save_tool" => Tier::Call,
-        _ if crate::tools::builtin_tool_names().contains(&tool) => Tier::Unlisted,
-        _ => Tier::Call,
-    }
+    crate::tools::spec(tool).map_or(Tier::Call, |spec| spec.tier)
 }
 
 /// Unlike fixed catalog endpoints, the Bubbles site can be overridden at install time.
@@ -328,7 +248,7 @@ pub fn summary(tool: &str, args: &Value) -> String {
         Tier::HttpConfig => http_config_subject(tool, args),
         _ => args.to_string(),
     };
-    crate::util::truncate(&text, 500).to_string()
+    crate::util::truncate(&text, 500)
 }
 
 fn str_arg<'v>(args: &'v Value, key: &str) -> Option<&'v str> {
@@ -388,17 +308,13 @@ pub fn evaluate(tool: &str, args: &Value, rules: &Rules, roots: &Roots<'_>) -> V
     match call_tier(tool, args) {
         // Removal enforces its own private root at execution. File classification
         // would follow the final link instead of judging removal of the link.
-        Tier::Static if tool == "recursive_remove" => {
-            match rules.deny_match(&format!("{tool} {args}")) {
-                Some(pattern) => Verdict::Block(format!("matches deny rule `{pattern}`")),
-                None => Verdict::Allow,
-            }
-        }
+        Tier::Static if tool == "recursive_remove" => rules
+            .deny_match(&format!("{tool} {args}"))
+            .map_or(Verdict::Allow, Verdict::Block),
         Tier::Static => Verdict::Allow,
-        Tier::File => match str_arg(args, "path") {
-            Some(path) => evaluate_file(tool, path, args, roots).0,
-            None => Verdict::Allow,
-        },
+        Tier::File => str_arg(args, "path").map_or(Verdict::Allow, |path| {
+            evaluate_file(tool, path, args, roots).0
+        }),
         Tier::Command if tool == "shell_write" => {
             let input = command_text(tool, args).unwrap_or_default();
             match static_deny(&input, rules, roots) {
@@ -408,13 +324,11 @@ pub fn evaluate(tool: &str, args: &Value, rules: &Rules, roots: &Roots<'_>) -> V
         }
         Tier::HttpConfig => {
             let subject = http_config_subject(tool, args);
-            if let Some(reason) = state_deny(&args.to_string(), roots) {
-                return Verdict::Block(reason);
+            // The subject hides header values and bodies, so scan the raw args.
+            match state_deny(&args.to_string(), roots).or_else(|| rules.deny_match(&subject)) {
+                Some(reason) => Verdict::Block(reason),
+                None => Verdict::Judge(subject),
             }
-            if let Some(pattern) = rules.deny_match(&subject) {
-                return Verdict::Block(format!("matches deny rule `{pattern}`"));
-            }
-            Verdict::Judge(subject)
         }
         Tier::Command => {
             let Some(command) = command_text(tool, args) else {
@@ -437,11 +351,9 @@ pub fn evaluate(tool: &str, args: &Value, rules: &Rules, roots: &Roots<'_>) -> V
         }
         Tier::Call => {
             let subject = format!("{tool} {args}");
-            if let Some(reason) = state_deny(&subject, roots) {
+            if let Some(reason) = state_deny(&subject, roots).or_else(|| rules.deny_match(&subject))
+            {
                 return Verdict::Block(reason);
-            }
-            if let Some(pattern) = rules.deny_match(&subject) {
-                return Verdict::Block(format!("matches deny rule `{pattern}`"));
             }
             if !matches!(tool, "save_tool" | "use_tool")
                 && rules.allow_tools.iter().any(|name| name.trim() == tool)
@@ -471,7 +383,11 @@ pub fn evaluate_scoped(
         (Verdict::Allow, Some(canonical)) if tool == "read_file" => {
             Some(ApprovedTarget::Exact(canonical))
         }
-        (Verdict::Allow, _) => Some(roots.approved_within(true)),
+        (Verdict::Allow, _) => Some(ApprovedTarget::Within {
+            roots: roots.allowed.clone(),
+            home: roots.home.clone(),
+            write: true,
+        }),
         (Verdict::Judge(_), Some(canonical)) => Some(ApprovedTarget::Exact(canonical)),
         _ => None,
     };
@@ -513,15 +429,15 @@ fn evaluate_file(
         return plain_read(path, roots);
     }
     let (verdict, canonical) = classify_target(path, roots);
-    let verdict = match (tool, verdict) {
-        (_, verdict @ Verdict::Block(_)) => verdict,
-        (_, Verdict::Allow) if !is_exec_bearing(path, roots) => Verdict::Allow,
-        (_, Verdict::Allow) => Verdict::Judge(write_subject(
+    let verdict = match verdict {
+        Verdict::Block(_) => verdict,
+        Verdict::Allow if !is_exec_bearing(path, roots) => Verdict::Allow,
+        Verdict::Allow => Verdict::Judge(write_subject(
             tool,
             &format!("{path} (exec-bearing: may run later)"),
             args,
         )),
-        (_, Verdict::Judge(subject)) => Verdict::Judge(write_subject(tool, &subject, args)),
+        Verdict::Judge(subject) => Verdict::Judge(write_subject(tool, &subject, args)),
     };
     (verdict, canonical)
 }
@@ -535,13 +451,12 @@ pub fn evaluate_http_call(
     target: &str,
 ) -> Verdict {
     let subject = format!("{tool} {args}");
-    if let Some(reason) = state_deny(&subject, roots) {
-        return Verdict::Block(reason);
+    let denied =
+        state_deny(&subject, roots).or_else(|| rules.deny_match(&format!("{subject} {target}")));
+    match denied {
+        Some(reason) => Verdict::Block(reason),
+        None => Verdict::Judge(format!("HTTP integration target: {target}\n{subject}")),
     }
-    if let Some(pattern) = rules.deny_match(&format!("{subject} {target}")) {
-        return Verdict::Block(format!("matches deny rule `{pattern}`"));
-    }
-    Verdict::Judge(format!("HTTP integration target: {target}\n{subject}"))
 }
 
 /// Request shape an HTTP-integration config would send; header values and
@@ -652,7 +567,7 @@ const EXEC_DIRS: &[&str] = &[
 
 /// Files a later build, hook, CI run or shell would execute.
 fn is_exec_bearing(raw: &str, roots: &Roots<'_>) -> bool {
-    safe_canonicalize(&roots.resolve(raw))
+    safe_canonicalize(&roots.resolve_path(raw))
         .map_or(true, |canonical| exec_bearing_canonical(&canonical))
 }
 
@@ -672,10 +587,10 @@ pub(crate) fn exec_bearing_canonical(canonical: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        if std::fs::metadata(canonical).is_ok_and(|m| m.permissions().mode() & 0o111 != 0) {
-            return !std::fs::metadata(canonical).is_ok_and(|m| m.is_dir());
-        }
+        std::fs::metadata(canonical)
+            .is_ok_and(|m| !m.is_dir() && m.permissions().mode() & 0o111 != 0)
     }
+    #[cfg(not(unix))]
     false
 }
 
@@ -686,38 +601,24 @@ enum WorkingDir {
 
 /// Canonical cwd for `bash`/`publish_app`; outside the roots it is judged.
 fn working_dir(tool: &str, args: &Value, roots: &Roots<'_>) -> WorkingDir {
-    let raw = match (tool, str_arg(args, "working_dir")) {
-        ("bash" | "publish_app", Some(dir)) => dir,
-        _ => {
-            return match roots.base.as_deref().map(safe_canonicalize) {
-                Some(Ok(base)) if roots.is_inside(&base) && !roots.is_state(&base) => {
-                    WorkingDir::Inside(base)
-                }
-                _ => WorkingDir::Outside(
-                    roots
-                        .base
-                        .as_ref()
-                        .map(|b| b.display().to_string())
-                        .unwrap_or_else(|| ".".into()),
-                ),
-            }
-        }
+    let given = match (tool, str_arg(args, "working_dir")) {
+        ("bash" | "publish_app", Some(dir)) => Some(dir),
+        _ => None,
     };
-    match safe_canonicalize(&roots.resolve(raw)) {
-        Ok(canonical) if roots.is_inside(&canonical) && !roots.is_state(&canonical) => {
-            WorkingDir::Inside(canonical)
-        }
-        _ => WorkingDir::Outside(raw.to_string()),
+    let dir = given.map_or(roots.base.clone(), |raw| Some(roots.resolve_path(raw)));
+    match dir.as_deref().map(safe_canonicalize) {
+        Some(Ok(canonical)) if roots.contains(&canonical) => WorkingDir::Inside(canonical),
+        _ => WorkingDir::Outside(match (given, &roots.base) {
+            (Some(raw), _) => raw.to_string(),
+            (None, Some(base)) => base.display().to_string(),
+            (None, None) => ".".into(),
+        }),
     }
 }
 
-pub fn classify_path(raw: &str, roots: &Roots<'_>) -> Verdict {
-    classify_target(raw, roots).0
-}
-
-/// [`classify_path`] with the canonical path the verdict was reached on.
+/// The verdict on a file path, with the canonical path it was reached on.
 fn classify_target(raw: &str, roots: &Roots<'_>) -> (Verdict, Option<PathBuf>) {
-    let resolved = roots.resolve(raw);
+    let resolved = roots.resolve_path(raw);
     let canonical = match safe_canonicalize(&resolved) {
         Ok(path) => path,
         Err(_) => {
@@ -789,15 +690,18 @@ const CREDENTIAL_STORES: &[&[&str]] = &[
     &["Library", "Application Support", "Microsoft Edge"],
 ];
 
-/// A well-known user credential store; reads of it stay judged.
-pub(crate) fn is_credential_store(canonical: &Path) -> bool {
-    let names: Vec<String> = canonical
-        .components()
+fn normal_names(path: &Path) -> Vec<String> {
+    path.components()
         .filter_map(|c| match c {
             Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
             _ => None,
         })
-        .collect();
+        .collect()
+}
+
+/// A well-known user credential store; reads of it stay judged.
+pub(crate) fn is_credential_store(canonical: &Path) -> bool {
+    let names = normal_names(canonical);
     let terraform = names
         .windows(2)
         .any(|w| w[0] == ".terraform.d" && w[1].starts_with("credentials"));
@@ -813,7 +717,7 @@ pub(crate) fn is_credential_store(canonical: &Path) -> bool {
 /// state (blocked) and user credential stores (judged); either way the open
 /// is bound to this canonical path, re-checked by inode at open.
 fn plain_read(raw: &str, roots: &Roots<'_>) -> (Verdict, Option<PathBuf>) {
-    let Ok(canonical) = safe_canonicalize(&roots.resolve(raw)) else {
+    let Ok(canonical) = safe_canonicalize(&roots.resolve_path(raw)) else {
         let reason = format!("path '{raw}' cannot be resolved safely");
         return (Verdict::Block(reason), None);
     };
@@ -851,7 +755,7 @@ fn escaping_symlink(path: &Path, roots: &Roots<'_>) -> Option<PathBuf> {
             continue;
         }
         match std::fs::canonicalize(&current) {
-            Ok(target) if roots.is_inside(&target) && !roots.is_state(&target) => {}
+            Ok(target) if roots.contains(&target) => {}
             _ => return Some(current),
         }
     }
@@ -859,19 +763,17 @@ fn escaping_symlink(path: &Path, roots: &Roots<'_>) -> Option<PathBuf> {
 }
 
 pub(crate) fn static_deny(command: &str, rules: &Rules, roots: &Roots<'_>) -> Option<String> {
-    if let Some(reason) = hard_deny(command, roots) {
-        return Some(reason);
-    }
-    if let Some(pattern) = rules.deny_match(command) {
-        return Some(format!("matches deny rule `{pattern}`"));
-    }
-    rm_outside(command, roots)
-        .into_iter()
-        .find_map(|rm| match rm {
-            RmOutside::Catastrophic(target) => {
-                Some(format!("recursive rm of '{target}' outside the workspace"))
-            }
-            RmOutside::Judged { .. } => None,
+    hard_deny(command, roots)
+        .or_else(|| rules.deny_match(command))
+        .or_else(|| {
+            rm_outside(command, roots)
+                .into_iter()
+                .find_map(|rm| match rm {
+                    RmOutside::Catastrophic(target) => {
+                        Some(format!("recursive rm of '{target}' outside the workspace"))
+                    }
+                    RmOutside::Judged { .. } => None,
+                })
         })
 }
 
@@ -891,7 +793,7 @@ fn judge_subject(command: &str, roots: &Roots<'_>) -> String {
 }
 
 /// `cwd` is the canonical directory the command runs in; `None` = outside.
-pub fn evaluate_command(
+fn evaluate_command(
     command: &str,
     rules: &Rules,
     roots: &Roots<'_>,
@@ -911,7 +813,7 @@ pub fn evaluate_command(
 /// Read-only environment lookups (`which`, `command -v`, `type`, `NAME
 /// --version`), chained by `&&`/`||`/`;` and optionally piped into filters.
 /// Quotes may only wrap a separator-free grep pattern, so splitting is exact.
-pub fn is_probe(command: &str, roots: &Roots<'_>) -> bool {
+fn is_probe(command: &str, roots: &Roots<'_>) -> bool {
     if command.contains(['$', '`', '(', ')', '<', '*', '?', '[', '{', '~', '\\', '"']) {
         return false;
     }
@@ -1030,28 +932,34 @@ fn filter_stage(stage: &str) -> bool {
     static PATTERN: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
         Regex::new(r"^('[A-Za-z0-9_.:+-]+'|[A-Za-z0-9_.:+-]+)$").expect("static regex")
     });
+    static OPTIONS: std::sync::LazyLock<Vec<(&str, Regex)>> = std::sync::LazyLock::new(|| {
+        let count = r"^(-[nc]?[0-9]*|[0-9]+)$";
+        [
+            ("head", count),
+            ("tail", count),
+            ("wc", r"^-[lcwmL]+$"),
+            ("sort", r"^-[unrVfb]+$"),
+            ("uniq", r"^-[cudi]+$"),
+            ("cut", r"^-([fc][0-9,-]+|d[A-Za-z0-9:,.])$"),
+            ("grep", r"^-[iEFvcwqxno]+$"),
+        ]
+        .map(|(program, re)| (program, Regex::new(re).expect("static regex")))
+        .into()
+    });
     let words: Vec<&str> = stage.split_whitespace().collect();
-    let all = |rest: &[&str], re: &str| {
-        let re = Regex::new(re).expect("static regex");
-        rest.iter().all(|w| re.is_match(w))
+    let [program, rest @ ..] = words.as_slice() else {
+        return false;
     };
-    match words.as_slice() {
-        ["head" | "tail", rest @ ..] => all(rest, r"^(-[nc]?[0-9]*|[0-9]+)$"),
-        ["wc", rest @ ..] => all(rest, r"^-[lcwmL]+$"),
-        ["sort", rest @ ..] => all(rest, r"^-[unrVfb]+$"),
-        ["uniq", rest @ ..] => all(rest, r"^-[cudi]+$"),
-        ["cut", rest @ ..] => all(rest, r"^-([fc][0-9,-]+|d[A-Za-z0-9:,.])$"),
-        ["grep", rest @ ..] => {
-            let (flags, pattern): (Vec<&&str>, Vec<&&str>) =
-                rest.iter().partition(|w| w.starts_with('-'));
-            flags.iter().all(|f| {
-                Regex::new(r"^-[iEFvcwqxno]+$")
-                    .expect("static regex")
-                    .is_match(f)
-            }) && matches!(pattern.as_slice(), [p] if PATTERN.is_match(p))
-        }
-        _ => false,
+    let Some((_, option)) = OPTIONS.iter().find(|(name, _)| name == program) else {
+        return false;
+    };
+    if *program != "grep" {
+        return rest.iter().all(|w| option.is_match(w));
     }
+    let (flags, pattern): (Vec<&str>, Vec<&str>) =
+        rest.iter().copied().partition(|w| w.starts_with('-'));
+    flags.iter().all(|f| option.is_match(f))
+        && matches!(pattern.as_slice(), [p] if PATTERN.is_match(p))
 }
 
 /// Shell spellings of `text` with quotes/escapes removed and braces expanded.
@@ -1347,6 +1255,9 @@ fn literal_write(text: &str) -> Option<String> {
     Some(out)
 }
 
+/// Characters that end one shell command and start another.
+const SEPARATORS: &[char] = &[';', '&', '|', '(', ')', '\n'];
+
 /// Programs that run text as shell, so quoting proves nothing.
 const RESHELLS: &[&str] = &[
     "eval", "sh", "bash", "zsh", "dash", "ksh", "fish", "xargs", "find", "sudo", "su", "ssh",
@@ -1357,12 +1268,9 @@ const RESHELLS: &[&str] = &[
 /// program that may run shell appears anywhere, a script is sourced, or
 /// quoting nests.
 fn quoting_unreliable(text: &str) -> bool {
-    let named = |word: &str| {
-        let word = trim_quotes(word);
-        RESHELLS.contains(&word.rsplit('/').next().unwrap_or(word))
-    };
+    let named = |word: &str| RESHELLS.contains(&basename(trim_quotes(word)));
     let reshell = text
-        .split([';', '&', '|', '(', ')', '\n'])
+        .split(SEPARATORS)
         .flat_map(str::split_whitespace)
         .any(named);
     let sourced = command_heads(text)
@@ -1455,7 +1363,7 @@ fn glob_hits_state(word: &str, roots: &Roots<'_>) -> Option<PathBuf> {
         None => (".", word),
     };
     let re = glob_regex(pattern)?;
-    let dir = roots.resolve(dir);
+    let dir = roots.resolve_path(dir);
     std::fs::read_dir(dir)
         .ok()?
         .take(4_096)
@@ -1506,7 +1414,7 @@ fn with_glob_warning(text: &str, roots: &Roots<'_>) -> String {
 /// A rule equal to the whole command matches as-is; a shorter rule matches
 /// only when every extra word is a non-option path inside the roots.
 fn allow_prefix_match(command: &str, rules: &Rules, roots: &Roots<'_>, cwd: &Path) -> bool {
-    if !is_simple(command) || !roots.is_inside(cwd) || roots.is_state(cwd) {
+    if !is_simple(command) || !roots.contains(cwd) {
         return false;
     }
     let words: Vec<&str> = command.split_whitespace().collect();
@@ -1523,39 +1431,14 @@ fn allow_prefix_match(command: &str, rules: &Rules, roots: &Roots<'_>, cwd: &Pat
 
 /// No chaining, piping, redirection, substitution, expansion, globs or quoting.
 fn is_simple(command: &str) -> bool {
-    !command.chars().any(|c| {
-        matches!(
-            c,
-            ';' | '&'
-                | '|'
-                | '>'
-                | '<'
-                | '`'
-                | '$'
-                | '\n'
-                | '\r'
-                | '('
-                | ')'
-                | '*'
-                | '?'
-                | '['
-                | '{'
-                | '~'
-                | '\''
-                | '"'
-                | '\\'
-        )
-    })
+    !command.contains([
+        ';', '&', '|', '>', '<', '`', '$', '\n', '\r', '(', ')', '*', '?', '[', '{', '~', '\'',
+        '"', '\\',
+    ])
 }
 
 fn arg_stays_local(word: &str, roots: &Roots<'_>, cwd: &Path) -> bool {
-    let path = Path::new(word);
-    let path = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        cwd.join(path)
-    };
-    safe_canonicalize(&path).is_ok_and(|p| roots.is_inside(&p) && !roots.is_state(&p))
+    safe_canonicalize(&resolve_from(word, Some(cwd))).is_ok_and(|p| roots.contains(&p))
 }
 
 /// Canonical cwd a command-bearing tool runs in, if inside the roots.
@@ -1569,10 +1452,10 @@ pub fn command_cwd(tool: &str, args: &Value, roots: &Roots<'_>) -> Option<PathBu
 /// The program each segment of `command` runs, past wrappers and assignments.
 pub fn command_heads(command: &str) -> Vec<&str> {
     let mut heads = Vec::new();
-    for segment in command.split([';', '&', '|', '(', ')', '\n']) {
+    for segment in command.split(SEPARATORS) {
         let head = segment.split_whitespace().map(trim_quotes).find(|w| {
             let assignment = w.contains('=') && !w.starts_with('-');
-            !WRAPPERS.contains(&w.rsplit('/').next().unwrap_or(w)) && !assignment
+            !WRAPPERS.contains(&basename(w)) && !assignment
         });
         heads.extend(head);
     }
@@ -1590,7 +1473,7 @@ const WRAPPERS: &[&str] = &[
 ];
 
 fn is_interpreter(word: &str) -> bool {
-    let name = word.rsplit('/').next().unwrap_or(word);
+    let name = basename(word);
     INTERPRETERS.contains(&name) || is_python(name)
 }
 
@@ -1688,13 +1571,6 @@ fn long_option(name: &str, option: &str) -> String {
     }
 }
 
-fn code_ref<'a>(kind: CodeValue, value: &'a str) -> ScriptRef<'a> {
-    match kind {
-        CodeValue::Preload => ScriptRef::Preload(value),
-        CodeValue::Dir => ScriptRef::LoadDir(value),
-    }
-}
-
 /// Options that take a separate non-code value, per interpreter family.
 fn value_option(name: &str, option: &str) -> bool {
     match name {
@@ -1739,7 +1615,7 @@ fn inline_cluster(name: &str, word: &str) -> bool {
 /// Everything one interpreter invocation loads: option-borne code first,
 /// then the script, module or inline program.
 fn interpreter_refs<'a>(head: &str, rest: &[&'a str], refs: &mut Vec<ScriptRef<'a>>) {
-    let name = head.rsplit('/').next().unwrap_or(head);
+    let name = basename(head);
     let mut i = 0;
     if matches!(name, "deno" | "bun") {
         match rest.first().map(|w| trim_quotes(w)) {
@@ -1766,7 +1642,10 @@ fn interpreter_refs<'a>(head: &str, rest: &[&'a str], refs: &mut Vec<ScriptRef<'
         }
         if let Some((kind, inline)) = split_code_option(name, word) {
             let value = inline.or_else(|| rest.get(i + 1).map(|w| trim_quotes(w)));
-            refs.extend(value.map(|value| code_ref(kind, value)));
+            refs.extend(value.map(|value| match kind {
+                CodeValue::Preload => ScriptRef::Preload(value),
+                CodeValue::Dir => ScriptRef::LoadDir(value),
+            }));
             i += if inline.is_some() { 1 } else { 2 };
         } else if value_option(name, word) {
             i += 2;
@@ -1788,6 +1667,10 @@ fn interpreter_refs<'a>(head: &str, rest: &[&'a str], refs: &mut Vec<ScriptRef<'
             return refs.push(ScriptRef::File(word));
         }
     }
+}
+
+fn basename(word: &str) -> &str {
+    word.rsplit('/').next().unwrap_or(word)
 }
 
 fn trim_quotes(word: &str) -> &str {
@@ -1833,7 +1716,6 @@ fn env_refs<'a>(word: &'a str, refs: &mut Vec<ScriptRef<'a>>) {
 /// Command segments; quoted separators split only when a program in the
 /// command may re-parse quoted text as shell.
 fn segments(command: &str) -> Vec<&str> {
-    const SEPARATORS: &[char] = &[';', '&', '|', '(', ')', '\n'];
     if quoting_unreliable(command) {
         return command.split(SEPARATORS).collect();
     }
@@ -1857,10 +1739,10 @@ fn script_refs(command: &str) -> Vec<ScriptRef<'_>> {
     for segment in segments(command) {
         let words: Vec<&str> = segment.split_whitespace().collect();
         let mut i = 0;
-        while let Some(word) = words.get(i).filter(|w| {
-            WRAPPERS.contains(&w.rsplit('/').next().unwrap_or(w))
-                || (w.contains('=') && !w.starts_with('-'))
-        }) {
+        while let Some(word) = words
+            .get(i)
+            .filter(|w| WRAPPERS.contains(&basename(w)) || (w.contains('=') && !w.starts_with('-')))
+        {
             env_refs(word, &mut refs);
             i += 1;
         }
@@ -1881,10 +1763,6 @@ fn script_refs(command: &str) -> Vec<ScriptRef<'_>> {
         }
     }
     refs
-}
-
-fn script_base<'p>(roots: &'p Roots<'_>, cwd: Option<&'p Path>) -> Option<&'p Path> {
-    cwd.or(roots.base.as_deref())
 }
 
 /// The dir relative scripts resolve from: `base`, or the target of a leading
@@ -1930,12 +1808,6 @@ fn module_file(module: &str, base: Option<&Path>) -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
-/// One note per thing `command` would execute, so the classifier judges the
-/// payload rather than just the launcher.
-pub fn script_notes(command: &str, roots: &Roots<'_>, cwd: Option<&Path>) -> Vec<String> {
-    script_notes_pinned(command, roots, cwd, None)
-}
-
 /// The digests judged scripts must match: a scope snapshot's, by canonical
 /// path. A shown script that no longer matches sets `moved`.
 pub struct Pinned<'a> {
@@ -1943,7 +1815,9 @@ pub struct Pinned<'a> {
     pub moved: std::sync::atomic::AtomicBool,
 }
 
-/// [`script_notes`], verifying every shown script against `pinned`.
+/// One note per thing `command` would execute, so the classifier judges the
+/// payload rather than just the launcher; shown scripts are verified against
+/// `pinned`.
 pub fn script_notes_pinned(
     command: &str,
     roots: &Roots<'_>,
@@ -1951,22 +1825,21 @@ pub fn script_notes_pinned(
     pinned: Option<&Pinned<'_>>,
 ) -> Vec<String> {
     let command = roots.expand_vars(command);
-    let dir = script_dir(&command, script_base(roots, cwd));
+    let dir = script_dir(&command, cwd.or(roots.base.as_deref()));
     let base = dir.as_deref();
-    let read_script =
-        |raw: &str, roots: &Roots<'_>, base: Option<&Path>| read_script(raw, roots, base, pinned);
+    let show = |raw: &str| read_script(raw, roots, base, pinned);
     let blank = blank_heredocs(&command);
     script_refs(&blank)
         .into_iter()
         .filter_map(|reference| match reference {
-            ScriptRef::File(raw) => Some(read_script(raw, roots, base)),
+            ScriptRef::File(raw) => Some(show(raw)),
             ScriptRef::Exec(raw) if raw.starts_with('/') => safe_canonicalize(Path::new(raw))
                 .is_ok_and(|p| roots.is_inside(&p))
-                .then(|| read_script(raw, roots, base)),
-            ScriptRef::Exec(raw) => Some(read_script(raw, roots, base)),
+                .then(|| show(raw)),
+            ScriptRef::Exec(raw) => Some(show(raw)),
             ScriptRef::Inline => Some("runs inline code given in the command".to_string()),
             ScriptRef::Module(module) => Some(match module_file(module, base) {
-                Some(path) => read_script(&path.display().to_string(), roots, base),
+                Some(path) => show(&path.display().to_string()),
                 None => format!("module {module}: not a workspace file (installed package)"),
             }),
             ScriptRef::Package(package) => Some(format!(
@@ -1974,7 +1847,7 @@ pub fn script_notes_pinned(
             )),
             ScriptRef::Preload(raw) => Some(match resolve_from(raw, base) {
                 path if path.is_dir() => format!("loads code from directory {raw}"),
-                path if path.is_file() => read_script(raw, roots, base),
+                path if path.is_file() => show(raw),
                 _ => format!("preloads {raw}: installed package, not a workspace file"),
             }),
             ScriptRef::LoadDir(raw) => Some(format!("loads code from directory {raw}")),
@@ -1983,11 +1856,6 @@ pub fn script_notes_pinned(
             )),
         })
         .collect()
-}
-
-pub fn script_evidence(command: &str, roots: &Roots<'_>, cwd: Option<&Path>) -> Option<String> {
-    let notes = script_notes(command, roots, cwd);
-    (!notes.is_empty()).then(|| notes.join("\n"))
 }
 
 /// Existing script files `command` would execute, canonicalized.
@@ -2062,7 +1930,7 @@ fn read_script(
     let Ok(canonical) = safe_canonicalize(&resolve_from(raw, base)) else {
         return unseen("cannot be resolved");
     };
-    if !roots.is_inside(&canonical) || roots.is_state(&canonical) {
+    if !roots.contains(&canonical) {
         return unseen("outside the workspace");
     }
     let Ok(mut file) = std::fs::File::open(&canonical) else {
@@ -2111,14 +1979,8 @@ fn script_note(raw: &str, len: u64, bytes: &[u8]) -> String {
     if text.len() as u64 <= SCRIPT_BYTES {
         return format!("Contents of script {raw}:\n{text}");
     }
-    let mut head = SCRIPT_HEAD;
-    while !text.is_char_boundary(head) {
-        head -= 1;
-    }
-    let mut tail = text.len() - SCRIPT_TAIL;
-    while !text.is_char_boundary(tail) {
-        tail += 1;
-    }
+    let head = text.floor_char_boundary(SCRIPT_HEAD);
+    let tail = text.ceil_char_boundary(text.len() - SCRIPT_TAIL);
     let (head, cut, tail) = (&text[..head], tail - head, &text[tail..]);
     format!("Contents of script {raw} [truncated {cut} bytes]:\n{head}\n[truncated {cut} bytes]\n{tail}")
 }
@@ -2130,14 +1992,8 @@ pub fn clip_middle(text: &str, max: usize) -> String {
     }
     let marker_room = 48;
     let keep = max.saturating_sub(marker_room);
-    let floor = |mut i: usize| {
-        while !text.is_char_boundary(i) {
-            i -= 1;
-        }
-        i
-    };
-    let head = floor(keep * 2 / 3);
-    let tail = floor(text.len() - (keep - head));
+    let head = text.floor_char_boundary(keep * 2 / 3);
+    let tail = text.floor_char_boundary(text.len() - (keep - head));
     let cut = tail - head;
     format!(
         "{}\n[truncated {cut} bytes]\n{}",
@@ -2188,7 +2044,7 @@ const SYSTEM_DIRS: &[&str] = &[
 /// Every `rm -r` target outside the workspace, in command order.
 fn rm_outside(command: &str, roots: &Roots<'_>) -> Vec<RmOutside> {
     let mut found = Vec::new();
-    for segment in command.split(['\n', ';', '&', '|', '(', ')']) {
+    for segment in command.split(SEPARATORS) {
         let words: Vec<&str> = segment.split_whitespace().collect();
         let Some(start) = words.iter().position(|w| *w == "rm" || w.ends_with("/rm")) else {
             continue;
@@ -2201,7 +2057,7 @@ fn rm_outside(command: &str, roots: &Roots<'_>) -> Vec<RmOutside> {
             } else if let Some(flags) = word.strip_prefix('-') {
                 recursive |= flags.contains('r') || flags.contains('R');
             } else {
-                targets.push(word.trim_matches(|c| c == '\'' || c == '"'));
+                targets.push(trim_quotes(word));
             }
         }
         if !recursive {
@@ -2226,11 +2082,7 @@ fn rm_target_local(target: &str, roots: &Roots<'_>) -> bool {
     if target == "*" || target == "." {
         return roots.base.is_some();
     }
-    let path = roots.resolve(target);
-    match safe_canonicalize(&path) {
-        Ok(canonical) => roots.is_inside(&canonical),
-        Err(_) => false,
-    }
+    safe_canonicalize(&roots.resolve_path(target)).is_ok_and(|p| roots.is_inside(&p))
 }
 
 /// Catastrophic when unresolvable at rule time, or it reaches `/`, home,
@@ -2240,7 +2092,7 @@ fn rm_classify(target: &str, roots: &Roots<'_>) -> RmOutside {
     if target.contains(['$', '~', '`', '*', '?', '[', '{', '\\']) || target.contains("..") {
         return catastrophic();
     }
-    let resolved = roots.resolve(target);
+    let resolved = roots.resolve_path(target);
     let Ok(canonical) = safe_canonicalize(&resolved) else {
         return catastrophic();
     };
@@ -2269,13 +2121,7 @@ fn rm_classify(target: &str, roots: &Roots<'_>) -> RmOutside {
 
 /// `/`, any top-level dir, or a direct child of a [`SYSTEM_DIRS`] entry.
 fn is_system_path(path: &Path) -> bool {
-    let names: Vec<String> = path
-        .components()
-        .filter_map(|c| match c {
-            Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
-            _ => None,
-        })
-        .collect();
+    let names = normal_names(path);
     match names.as_slice() {
         [] | [_] => true,
         [top, _] => SYSTEM_DIRS.contains(&top.as_str()),

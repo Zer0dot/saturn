@@ -4,16 +4,6 @@ use sqlx::SqlitePool;
 use super::users::SYSTEM_USER_ID;
 use super::{new_id, now};
 
-fn row_to_credential(r: CredentialRow) -> Credential {
-    Credential {
-        id: r.id,
-        owner_user_id: r.owner_user_id,
-        name: r.name,
-        encrypted_value: r.encrypted_value,
-        created_at: r.created_at,
-    }
-}
-
 /// Insert a new credential (caller must encrypt `encrypted_value` via
 /// `crate::credentials::encrypt` first). Errors on `(owner_user_id, name)` conflict.
 pub async fn create_credential<'e>(
@@ -22,7 +12,6 @@ pub async fn create_credential<'e>(
     name: &str,
     encrypted_value: Vec<u8>,
 ) -> Result<Credential, sqlx::Error> {
-    tracing::debug!(owner_user_id, name, "create_credential");
     let id = new_id();
     let created_at = now();
     sqlx::query(
@@ -49,15 +38,13 @@ pub async fn get_credential(
     pool: &SqlitePool,
     id: &str,
 ) -> Result<Option<Credential>, sqlx::Error> {
-    tracing::debug!(id, "get_credential");
-    let row: Option<CredentialRow> = sqlx::query_as(
+    sqlx::query_as(
         "SELECT id, owner_user_id, name, encrypted_value, created_at
          FROM credentials WHERE id = ?",
     )
     .bind(id)
     .fetch_optional(pool)
-    .await?;
-    Ok(row.map(row_to_credential))
+    .await
 }
 
 pub async fn get_credential_by_name(
@@ -65,31 +52,27 @@ pub async fn get_credential_by_name(
     owner_user_id: &str,
     name: &str,
 ) -> Result<Option<Credential>, sqlx::Error> {
-    tracing::debug!(owner_user_id, name, "get_credential_by_name");
-    let row: Option<CredentialRow> = sqlx::query_as(
+    sqlx::query_as(
         "SELECT id, owner_user_id, name, encrypted_value, created_at
          FROM credentials WHERE owner_user_id = ? AND name = ?",
     )
     .bind(owner_user_id)
     .bind(name)
     .fetch_optional(pool)
-    .await?;
-    Ok(row.map(row_to_credential))
+    .await
 }
 
 pub async fn list_credentials_for_owner(
     pool: &SqlitePool,
     owner_user_id: &str,
 ) -> Result<Vec<Credential>, sqlx::Error> {
-    tracing::debug!(owner_user_id, "list_credentials_for_owner");
-    let rows: Vec<CredentialRow> = sqlx::query_as(
+    sqlx::query_as(
         "SELECT id, owner_user_id, name, encrypted_value, created_at
          FROM credentials WHERE owner_user_id = ? ORDER BY created_at DESC",
     )
     .bind(owner_user_id)
     .fetch_all(pool)
-    .await?;
-    Ok(rows.into_iter().map(row_to_credential).collect())
+    .await
 }
 
 /// MCP-only: lists credential blobs for an MCP integration, keyed by env var
@@ -99,17 +82,15 @@ pub async fn list_mcp_credentials_for_integration(
     pool: &SqlitePool,
     integration_id: &str,
 ) -> Result<Vec<(String, Vec<u8>)>, sqlx::Error> {
-    let prefix = format!("mcp:{}:", integration_id);
-    let pattern = format!("{}%", prefix);
+    let prefix = format!("mcp:{integration_id}:");
     let rows: Vec<(String, Vec<u8>)> =
         sqlx::query_as("SELECT name, encrypted_value FROM credentials WHERE name LIKE ?")
-            .bind(pattern)
+            .bind(format!("{prefix}%"))
             .fetch_all(pool)
             .await?;
     Ok(rows
         .into_iter()
         .map(|(name, blob)| {
-            // Recover the env var name from the mcp:{id}: prefix.
             let env_var = name.strip_prefix(&prefix).unwrap_or(&name).to_string();
             (env_var, blob)
         })
@@ -123,14 +104,13 @@ pub async fn get_encrypted_credential_by_name(
     pool: &SqlitePool,
     name: &str,
 ) -> Result<Option<Vec<u8>>, sqlx::Error> {
-    let row: Option<(Vec<u8>,)> = sqlx::query_as(
+    sqlx::query_scalar(
         "SELECT encrypted_value FROM credentials WHERE name = ? AND owner_user_id != ?",
     )
     .bind(name)
     .bind(SYSTEM_USER_ID)
     .fetch_optional(pool)
-    .await?;
-    Ok(row.map(|(blob,)| blob))
+    .await
 }
 
 /// Fetches an encrypted credential blob by stable `id`, excluding system-scoped
@@ -140,14 +120,13 @@ pub async fn get_encrypted_credential_by_id(
     pool: &SqlitePool,
     id: &str,
 ) -> Result<Option<Vec<u8>>, sqlx::Error> {
-    let row: Option<(Vec<u8>,)> = sqlx::query_as(
+    sqlx::query_scalar(
         "SELECT encrypted_value FROM credentials WHERE id = ? AND owner_user_id != ?",
     )
     .bind(id)
     .bind(SYSTEM_USER_ID)
     .fetch_optional(pool)
-    .await?;
-    Ok(row.map(|(blob,)| blob))
+    .await
 }
 
 /// Resolves a credential's stable `id` from its `name` (system rows excluded,
@@ -157,13 +136,11 @@ pub async fn get_credential_id_by_name(
     pool: &SqlitePool,
     name: &str,
 ) -> Result<Option<String>, sqlx::Error> {
-    let row: Option<(String,)> =
-        sqlx::query_as("SELECT id FROM credentials WHERE name = ? AND owner_user_id != ?")
-            .bind(name)
-            .bind(SYSTEM_USER_ID)
-            .fetch_optional(pool)
-            .await?;
-    Ok(row.map(|(id,)| id))
+    sqlx::query_scalar("SELECT id FROM credentials WHERE name = ? AND owner_user_id != ?")
+        .bind(name)
+        .bind(SYSTEM_USER_ID)
+        .fetch_optional(pool)
+        .await
 }
 
 /// MCP-only: count pending `purpose='mcp_credential'` callbacks for an
@@ -172,14 +149,13 @@ pub async fn count_pending_mcp_credential_callbacks(
     pool: &SqlitePool,
     integration_id: &str,
 ) -> Result<i64, sqlx::Error> {
-    let row: (i64,) = sqlx::query_as(
+    sqlx::query_scalar(
         "SELECT COUNT(*) FROM callbacks \
          WHERE purpose = 'mcp_credential' AND purpose_ref = ? AND status = 'pending'",
     )
     .bind(integration_id)
     .fetch_one(pool)
-    .await?;
-    Ok(row.0)
+    .await
 }
 
 pub async fn mcp_credentials_ready(
@@ -228,7 +204,6 @@ pub async fn watcher_has_unaccepted_credentials<'e>(
 
 /// Delete a credential by id. Returns true if a row was deleted.
 pub async fn delete_credential(pool: &SqlitePool, id: &str) -> Result<bool, sqlx::Error> {
-    tracing::debug!(id, "delete_credential");
     let result = sqlx::query("DELETE FROM credentials WHERE id = ?")
         .bind(id)
         .execute(pool)
@@ -244,8 +219,7 @@ pub async fn credential_is_referenced(
     credential_id: &str,
     excluding_integration_id: Option<&str>,
 ) -> Result<bool, sqlx::Error> {
-    let exclude = excluding_integration_id.unwrap_or("");
-    let row: (i64,) = sqlx::query_as(
+    sqlx::query_scalar(
         "SELECT ( \
             EXISTS ( \
                 SELECT 1 FROM integrations i \
@@ -269,10 +243,9 @@ pub async fn credential_is_referenced(
          )",
     )
     .bind(credential_id)
-    .bind(exclude)
+    .bind(excluding_integration_id.unwrap_or(""))
     .fetch_one(pool)
-    .await?;
-    Ok(row.0 != 0)
+    .await
 }
 
 /// Batch variant of [`get_encrypted_credential_by_id`]: one `id IN (...)` query

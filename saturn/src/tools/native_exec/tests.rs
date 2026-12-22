@@ -1,8 +1,8 @@
 use super::*;
 use crate::db;
+use crate::tools::test_rig::{err, gone, ok, Rig};
 use crate::tools::{ToolContext, ToolResult};
 use serde_json::{json, Value};
-use std::time::Duration;
 
 #[test]
 fn bash_resolves_from_path_to_an_executable() {
@@ -18,21 +18,9 @@ fn missing_programs_are_not_found() {
 
 /// Host-user tool context: no bash user, no namespace, real temp workspace.
 struct Native {
-    _db: tempfile::TempDir,
+    rig: Rig,
     root: tempfile::TempDir,
-    pool: sqlx::SqlitePool,
     agent: db::Agent,
-    config: crate::Config,
-    tiers: crate::config::ResolvedTiers,
-    events: tokio::sync::broadcast::Sender<crate::events::SystemEvent>,
-    protected: crate::tools::protected::ProtectedPaths,
-    key: crate::credentials::CredentialKey,
-    mcp: crate::mcp::McpSupervisor,
-    interrupts: crate::InterruptMap,
-    parked: crate::skills::sync_wait::SyncParked,
-    watchers: crate::watcher::WatcherRuntime,
-    sandbox: crate::tools::sandbox::SandboxPolicy,
-    namespaces: std::collections::HashMap<String, (String, String)>,
     ws: PathBuf,
     shared: PathBuf,
     secret: PathBuf,
@@ -40,21 +28,8 @@ struct Native {
 
 impl Native {
     async fn new() -> Self {
-        let db_dir = tempfile::tempdir().unwrap();
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(
-                sqlx::sqlite::SqliteConnectOptions::new()
-                    .filename(db_dir.path().join("native.db"))
-                    .create_if_missing(true)
-                    .foreign_keys(true),
-            )
-            .await
-            .unwrap();
-        db::run_migrations(&pool).await.unwrap();
-        let agent = db::create_agent(&pool, db::NewAgent::new("native"))
-            .await
-            .unwrap();
+        let pool = crate::test_support::pool().await;
+        let agent = crate::test_support::agent(&pool, "native").await;
         let root = tempfile::tempdir().unwrap();
         let workspace = root.path().canonicalize().unwrap().join("workspace");
         let ws = workspace.join("agents").join(&agent.id);
@@ -69,25 +44,11 @@ impl Native {
         config.workspace.root = workspace.to_string_lossy().into_owned();
         config.tools.bash.yield_ms = 30_000;
         config.uploads.dir = root.path().join("uploads").to_string_lossy().into_owned();
-        let protected = crate::tools::protected::ProtectedPaths::from_config(&[secret
-            .to_string_lossy()
-            .into_owned()]);
+        let rig = Rig::with_config(&pool, config).protecting(&[&secret]);
         Self {
-            tiers: config.resolve_tiers().unwrap(),
-            events: tokio::sync::broadcast::channel(16).0,
-            key: crate::credentials::CredentialKey::from_secret("synthetic native test key"),
-            mcp: crate::mcp::McpSupervisor::new(pool.clone(), Default::default()),
-            interrupts: Default::default(),
-            parked: crate::skills::sync_wait::new_parked(),
-            watchers: crate::watcher::WatcherRuntime::new(),
-            sandbox: Default::default(),
-            namespaces: Default::default(),
-            _db: db_dir,
+            rig,
             root,
-            pool,
             agent,
-            config,
-            protected,
             ws,
             shared,
             secret,
@@ -96,33 +57,9 @@ impl Native {
 
     fn ctx(&self) -> ToolContext<'_> {
         ToolContext {
-            pool: &self.pool,
-            agent_id: &self.agent.id,
-            config: &self.config.tools,
-            workspace: &self.config.workspace,
-            limits: &self.config.limits,
-            skills: &self.config.skills,
-            mcp_config: &self.config.mcp,
-            api: &self.config.api,
-            events: &self.events,
-            sandbox: &self.sandbox,
-            protected_paths: &self.protected,
-            uploads_dir: &self.config.uploads.dir,
-            injected_integrations: &[],
-            resolved_tiers: &self.tiers,
             workspace_dir: Some(&self.ws),
             shared_dir: Some(&self.shared),
-            github: None,
-            github_config: &self.config.github,
-            credential_key: &self.key,
-            mcp: &self.mcp,
-            demos: Default::default(),
-            mcp_namespace_map: &self.namespaces,
-            ephemeral_parent_id: None,
-            is_skill_scout: false,
-            interrupt_map: &self.interrupts,
-            sync_parked: &self.parked,
-            watcher_runtime: &self.watchers,
+            ..self.rig.ctx(&self.agent.id)
         }
     }
 
@@ -131,29 +68,25 @@ impl Native {
     }
 }
 
-fn success(result: ToolResult) -> Value {
-    match result {
-        ToolResult::Success(value) => value,
-        ToolResult::Error(error) => panic!("tool failed: {error}"),
-        ToolResult::SuccessWithBinary(..) => panic!("unexpected binary result"),
+/// A one-file tool package whose entrypoint is `script`.
+fn package(name: &str, entrypoint: &str, script: &[u8]) -> crate::tool_catalog::Package {
+    crate::tool_catalog::Package {
+        manifest: crate::tool_catalog::Manifest {
+            version: 1,
+            name: name.into(),
+            description: "probe".into(),
+            entrypoint: entrypoint.into(),
+            input_schema: json!({}),
+            output_schema: json!({}),
+            requirements: Default::default(),
+        },
+        files: vec![crate::tool_catalog::PackageFile {
+            path: entrypoint.into(),
+            bytes: script.to_vec(),
+            executable: true,
+        }],
+        revision: "r1".into(),
     }
-}
-
-fn error(result: ToolResult) -> String {
-    match result {
-        ToolResult::Error(error) => error,
-        _ => panic!("tool unexpectedly succeeded"),
-    }
-}
-
-async fn gone(pid: i32) -> bool {
-    for _ in 0..150 {
-        if unsafe { libc::kill(pid, 0) } != 0 {
-            return true;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    false
 }
 
 #[tokio::test]
@@ -161,16 +94,14 @@ async fn native_bash_runs_in_workspace_with_scrubbed_environment() {
     let native = Native::new().await;
     let canary = "SATURN_NATIVE_BASH_CANARY";
     unsafe { std::env::set_var(canary, "leaked") };
-    let out = success(
-        native
-            .tool(
-                "bash",
-                json!({"command": format!(
-                    "pwd -P; printenv {canary} || echo scrubbed; printf '%s\\n' \"$WS\" \"$SHARED\""
-                )}),
-            )
-            .await,
-    );
+    let out = ok(native
+        .tool(
+            "bash",
+            json!({"command": format!(
+                "pwd -P; printenv {canary} || echo scrubbed; printf '%s\\n' \"$WS\" \"$SHARED\""
+            )}),
+        )
+        .await);
     unsafe { std::env::remove_var(canary) };
     assert_eq!(out["exit_code"], 0, "{out}");
     let lines: Vec<_> = out["stdout"].as_str().unwrap().lines().collect();
@@ -198,7 +129,7 @@ async fn native_bash_timeout_kills_the_whole_process_group() {
             }),
         )
         .await;
-    assert!(error(result).contains("timed out"));
+    assert!(err(result).contains("timed out"));
     let pid: i32 = std::fs::read_to_string(&pidfile)
         .unwrap()
         .trim()
@@ -211,32 +142,26 @@ async fn native_bash_timeout_kills_the_whole_process_group() {
 async fn native_file_tools_allow_the_workspace_and_deny_protected_paths() {
     let native = Native::new().await;
     let inside = native.ws.join("notes.txt");
-    success(
-        native
-            .tool("write_file", json!({"path": inside, "content": "ok"}))
-            .await,
-    );
+    ok(native
+        .tool("write_file", json!({"path": inside, "content": "ok"}))
+        .await);
     assert_eq!(std::fs::read_to_string(&inside).unwrap(), "ok");
 
     let secrets = native.secret.join("secrets.env");
-    error(native.tool("read_file", json!({"path": secrets})).await);
-    error(
-        native
-            .tool(
-                "write_file",
-                json!({"path": native.secret.join("new"), "content": "x"}),
-            )
-            .await,
-    );
+    err(native.tool("read_file", json!({"path": secrets})).await);
+    err(native
+        .tool(
+            "write_file",
+            json!({"path": native.secret.join("new"), "content": "x"}),
+        )
+        .await);
     assert!(!native.secret.join("new").exists());
 
     let alias = native.ws.join("alias");
     std::os::unix::fs::symlink(&native.secret, &alias).unwrap();
-    error(
-        native
-            .tool("read_file", json!({"path": alias.join("secrets.env")}))
-            .await,
-    );
+    err(native
+        .tool("read_file", json!({"path": alias.join("secrets.env")}))
+        .await);
     assert!(native.root.path().exists());
 }
 
@@ -244,26 +169,8 @@ async fn native_file_tools_allow_the_workspace_and_deny_protected_paths() {
 async fn native_tool_job_runs_as_a_workspace_subprocess() {
     let native = Native::new().await;
     let script = "#!/usr/bin/env bash\nread -r input\nprintf '{\"cwd\":\"%s\",\"ws\":\"%s\",\"fd\":\"%s\",\"input\":%s}' \"$(pwd -P)\" \"$WS\" \"$SATURN_ACTION_FD\" \"$input\"\n";
-    let package = crate::tool_catalog::Package {
-        manifest: crate::tool_catalog::Manifest {
-            version: 1,
-            name: "native-probe".into(),
-            description: "probe".into(),
-            entrypoint: "bin/run".into(),
-            input_schema: json!({}),
-            output_schema: json!({}),
-            requirements: crate::tool_catalog::Requirements {
-                platform: None,
-                dependencies: vec!["bash".into()],
-            },
-        },
-        files: vec![crate::tool_catalog::PackageFile {
-            path: "bin/run".into(),
-            bytes: script.as_bytes().to_vec(),
-            executable: true,
-        }],
-        revision: "r1".into(),
-    };
+    let mut package = package("native-probe", "bin/run", script.as_bytes());
+    package.manifest.requirements.dependencies = vec!["bash".into()];
     let ctx = native.ctx();
     let out = crate::tools::tool_job::run(&ctx, &package, &json!({"n": 7}), |stream| async move {
         let mut stream = stream;
@@ -298,41 +205,25 @@ async fn native_tool_job_runs_as_a_workspace_subprocess() {
 async fn sandboxed_native_tool_job_cannot_write_outside_allowed_roots() {
     let mut native = Native::new().await;
     let outside = tempfile::tempdir_in(".").unwrap();
-    native.sandbox = crate::tools::sandbox::SandboxPolicy {
+    native.rig.sandbox = crate::tools::sandbox::SandboxPolicy {
         enabled: true,
         allowed_roots: vec![native.ws.clone(), native.shared.clone()],
     };
-    if !landlock_blocks(&native.sandbox, outside.path()) {
+    if !landlock_blocks(&native.rig.sandbox, outside.path()) {
         eprintln!("skipping: Landlock is not enforced on this kernel");
         return;
     }
     let target = outside.path().canonicalize().unwrap().join("escape");
     let script = format!(
-        "#!/usr/bin/env bash\ntouch '{0}' 2>/dev/null\nif [ -e '{0}' ]; then echo '{{\"escaped\":true}}'; else echo '{{\"escaped\":false}}'; fi\n",
+        "#!/usr/bin/env bash\ntouch '{}'\necho \"{{\\\"touch_exit\\\":$?}}\"\n",
         target.display()
     );
-    let package = crate::tool_catalog::Package {
-        manifest: crate::tool_catalog::Manifest {
-            version: 1,
-            name: "native-escape".into(),
-            description: "probe".into(),
-            entrypoint: "run".into(),
-            input_schema: json!({}),
-            output_schema: json!({}),
-            requirements: Default::default(),
-        },
-        files: vec![crate::tool_catalog::PackageFile {
-            path: "run".into(),
-            bytes: script.into_bytes(),
-            executable: true,
-        }],
-        revision: "r1".into(),
-    };
+    let package = package("native-escape", "run", script.as_bytes());
     let ctx = native.ctx();
     let out = crate::tools::tool_job::run(&ctx, &package, &json!({}), |_| async { Ok(()) })
         .await
         .expect("sandboxed job runs");
-    assert_eq!(out, json!({"escaped": false}));
+    assert_eq!(out, json!({"touch_exit": 1}));
     assert!(!target.exists());
 }
 
@@ -342,23 +233,7 @@ async fn native_tool_job_refuses_a_workspace_symlinked_into_a_protected_dir() {
     let link = native.root.path().join("ws-link");
     std::os::unix::fs::symlink(&native.secret, &link).unwrap();
     native.ws = link;
-    let package = crate::tool_catalog::Package {
-        manifest: crate::tool_catalog::Manifest {
-            version: 1,
-            name: "native-link".into(),
-            description: "probe".into(),
-            entrypoint: "run".into(),
-            input_schema: json!({}),
-            output_schema: json!({}),
-            requirements: Default::default(),
-        },
-        files: vec![crate::tool_catalog::PackageFile {
-            path: "run".into(),
-            bytes: b"#!/usr/bin/env bash\necho '{}'\n".to_vec(),
-            executable: true,
-        }],
-        revision: "r1".into(),
-    };
+    let package = package("native-link", "run", b"#!/usr/bin/env bash\necho '{}'\n");
     let ctx = native.ctx();
     let error = crate::tools::tool_job::run(&ctx, &package, &json!({}), |_| async { Ok(()) })
         .await
@@ -388,14 +263,14 @@ mod recursive_remove {
         for name in ["*", "keep"] {
             fs::write(n.ws.join(name), "literal").unwrap();
         }
-        error(remove(&n, "alias/canary").await);
+        err(remove(&n, "alias/canary").await);
         if !crate::tools::recursive_remove_available() {
-            error(remove(&n, "repo/target").await);
+            err(remove(&n, "repo/target").await);
             assert!(target.exists());
             return;
         }
         for path in ["*", "alias", "repo/target", "repo/target", "missing/child"] {
-            success(remove(&n, path).await);
+            ok(remove(&n, path).await);
             assert!(n.ws.join(path).symlink_metadata().is_err());
         }
         assert!(n.ws.join("repo").is_dir());
@@ -417,43 +292,40 @@ mod recursive_remove {
             "keep\0",
             keep.to_str().unwrap(),
         ] {
-            error(remove(&n, path).await);
+            err(remove(&n, path).await);
         }
-        error(
-            n.tool("recursive_remove", json!({"path":"keep", "force":true}))
-                .await,
-        );
+        err(n
+            .tool("recursive_remove", json!({"path":"keep", "force":true}))
+            .await);
         let vault = n.ws.join("build/vault");
         fs::create_dir_all(&vault).unwrap();
         fs::write(vault.join("data"), "keep").unwrap();
-        n.protected = crate::tools::protected::ProtectedPaths::from_config(&[vault
-            .to_string_lossy()
-            .into_owned()]);
-        error(remove(&n, "build").await);
-        error(remove(&n, "build/vault/data").await);
-        error(remove(&n, "keep").await);
-        n.protected = Default::default();
+        n.rig = n.rig.protecting(&[&vault]);
+        err(remove(&n, "build").await);
+        err(remove(&n, "build/vault/data").await);
+        err(remove(&n, "keep").await);
+        n.rig.protected = Default::default();
         let mut ctx = n.ctx();
         let args = json!({"path":"keep"});
         ctx.ephemeral_parent_id = Some("parent");
-        error(crate::tools::execute_tool(&ctx, "recursive_remove", &args).await);
+        err(crate::tools::execute_tool(&ctx, "recursive_remove", &args).await);
         ctx.ephemeral_parent_id = None;
         ctx.workspace_dir = Some(&n.shared);
-        error(crate::tools::execute_tool(&ctx, "recursive_remove", &args).await);
-        n.config.workspace.enabled = false;
-        error(remove(&n, "keep").await);
-        n.config.workspace.enabled = true;
+        err(crate::tools::execute_tool(&ctx, "recursive_remove", &args).await);
+        n.rig.config.workspace.enabled = false;
+        err(remove(&n, "keep").await);
+        n.rig.config.workspace.enabled = true;
         let moved = n.shared.join("moved");
         fs::rename(&n.ws, &moved).unwrap();
-        error(remove(&n, "keep").await);
+        err(remove(&n, "keep").await);
         symlink(&moved, &n.ws).unwrap();
-        error(remove(&n, "keep").await);
+        err(remove(&n, "keep").await);
         fs::remove_file(&n.ws).unwrap();
         fs::rename(&moved, &n.ws).unwrap();
-        db::force_terminate_agent(&n.pool, &n.agent.id)
+        db::force_terminate_agent(&n.rig.pool, &n.agent.id)
             .await
             .unwrap();
-        error(remove(&n, "keep").await);
+        err(remove(&n, "keep").await);
         assert_eq!(fs::read_to_string(keep).unwrap(), "keep");
         assert_eq!(fs::read_to_string(vault.join("data")).unwrap(), "keep");
     }
@@ -484,7 +356,7 @@ mod recursive_remove {
                     swap.join().unwrap();
                 },
             );
-            error(remove(&n, "build").await);
+            err(remove(&n, "build").await);
             let moved = if whole_workspace {
                 moved.join("build")
             } else {

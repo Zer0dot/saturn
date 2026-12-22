@@ -45,10 +45,6 @@ fn age_phrase(now: i64, ts: i64) -> String {
     }
 }
 
-/// The scout's brief — a `from_label='system'` seed row (distinct from
-/// ask_agent/schedule guidance). Carries the parent's loadout with usage data
-/// (curation inputs) plus the full catalog so the scout dedups before creating
-/// (create_skill's similarity guard is the backstop).
 #[cfg(debug_assertions)]
 #[doc(hidden)]
 pub fn render_scout_brief_for_evaluation(
@@ -61,6 +57,16 @@ pub fn render_scout_brief_for_evaluation(
     build_scout_brief(parent_title, attached, existing, recent_detaches, now)
 }
 
+/// `- line` per item, or `empty` when there are none.
+fn bullets(lines: Vec<String>, empty: &str) -> String {
+    if lines.is_empty() {
+        return empty.to_string();
+    }
+    lines.iter().map(|line| format!("- {line}\n")).collect()
+}
+
+/// The scout's brief: the parent's loadout with usage data plus the full
+/// catalog, so the scout dedups before creating.
 fn build_scout_brief(
     parent_title: &str,
     attached: &[crate::db::AttachedSkill],
@@ -68,46 +74,26 @@ fn build_scout_brief(
     recent_detaches: &[(String, String, i64)],
     now: i64,
 ) -> String {
-    let mut attached_block = String::new();
-    if attached.is_empty() {
-        attached_block.push_str("(none attached)");
-    } else {
-        for a in attached {
-            let used = match a.attachment_last_used_at {
-                Some(ts) => format!("last used {}, {} use(s)", age_phrase(now, ts), a.use_count),
-                None => "never used".to_string(),
-            };
-            attached_block.push_str(&format!(
-                "- {} — {} [attached by {} {}; {}]\n",
-                a.skill.name,
-                a.skill.description,
-                a.attached_by.as_str(),
-                age_phrase(now, a.attached_at),
-                used,
-            ));
-        }
-    }
-    let mut recent_block = String::new();
-    if recent_detaches.is_empty() {
-        recent_block.push_str("(none)");
-    } else {
-        for (name, rationale, at) in recent_detaches {
-            recent_block.push_str(&format!(
-                "- {} — {} [{}]\n",
-                name,
-                rationale,
-                age_phrase(now, *at)
-            ));
-        }
-    }
-    let mut skills_block = String::new();
-    if existing.is_empty() {
-        skills_block.push_str("(none yet)");
-    } else {
-        for (name, desc) in existing {
-            skills_block.push_str(&format!("- {} — {}\n", name, desc));
-        }
-    }
+    let attached_lines = attached.iter().map(|a| {
+        let used = match a.attachment_last_used_at {
+            Some(ts) => format!("last used {}, {} use(s)", age_phrase(now, ts), a.use_count),
+            None => "never used".to_string(),
+        };
+        format!(
+            "{} — {} [attached by {} {}; {}]",
+            a.skill.name,
+            a.skill.description,
+            a.attached_by.as_str(),
+            age_phrase(now, a.attached_at),
+            used,
+        )
+    });
+    let recent_lines = recent_detaches
+        .iter()
+        .map(|(name, rationale, at)| format!("{name} — {rationale} [{}]", age_phrase(now, *at)));
+    let skill_lines = existing
+        .iter()
+        .map(|(name, desc)| format!("{name} — {desc}"));
     format!(
         "[SKILL SCOUT for {parent}]\n\
          You are an ephemeral skill scout — a one-turn reviewer of this agent's recent work, \
@@ -139,9 +125,9 @@ fn build_scout_brief(
          Full canvas catalog (do not duplicate these):\n{skills}",
         parent = parent_title,
         ephemeral = crate::fork_guidance::SCOUT_BRIEF_EPHEMERAL_LINE,
-        attached = attached_block,
-        recent = recent_block,
-        skills = skills_block,
+        attached = bullets(attached_lines.collect(), "(none attached)"),
+        recent = bullets(recent_lines.collect(), "(none)"),
+        skills = bullets(skill_lines.collect(), "(none yet)"),
     )
 }
 
@@ -285,14 +271,9 @@ impl Review {
 }
 
 fn tool_brief(parent: &Agent, pins: &[(String, String)]) -> String {
-    let pins = if pins.is_empty() {
-        "(none)".into()
-    } else {
-        pins.iter()
-            .map(|(n, d)| format!("- {n} — {d}"))
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
+    let lines = pins.iter().map(|(n, d)| format!("{n} — {d}")).collect();
+    let pins = bullets(lines, "(none)");
+    let pins = pins.strip_suffix('\n').unwrap_or(&pins);
     format!(
         "[TOOL SCOUT for {parent}]\n\
          Review this agent's recent work and its executable-tool pins, not its skills. Use `browse_tools` \
@@ -364,25 +345,8 @@ async fn setup_scout_fork(
     .await
     .map_err(|e| format!("create_message failed: {}", e))?;
 
-    events::emit(
-        events,
-        SystemEvent::AgentSpawned {
-            id: fork.id.clone(),
-            parent_id: fork.parent_id.clone(),
-            title: fork.title.clone(),
-            role: fork.role.clone(),
-            ephemeral_parent_id: fork.ephemeral_parent_id.clone(),
-            avatar_path: None,
-        },
-    );
-    events::emit(
-        events,
-        SystemEvent::CallbackCreated {
-            id: callback.id.clone(),
-            from: "system".to_string(),
-            to: fork.id.clone(),
-        },
-    );
+    events::emit(events, SystemEvent::agent_spawned(fork));
+    events::emit(events, SystemEvent::callback_created(&callback));
     events::emit_message_sent(events, &msg);
     if kind == ScoutKind::Skill {
         events::emit(
@@ -426,24 +390,59 @@ mod tests {
     }
 
     #[test]
-    fn brief_lists_existing_skills_and_curation_instructions() {
+    fn brief_lists_catalog_curation_rules_and_empty_placeholders() {
+        let empty = build_scout_brief("solo", &[], &[], &[], 0);
+        for placeholder in [
+            "attached to this agent:\n(none attached)\n",
+            "changes relevance):\n(none)\n",
+            "do not duplicate these):\n(none yet)",
+        ] {
+            assert!(empty.contains(placeholder), "{placeholder:?}");
+        }
         let brief = build_scout_brief(
             "researcher",
             &[],
-            &[("release-notes".into(), "Generate notes.".into())],
-            &[],
+            &[
+                ("release-notes".into(), "Generate notes.".into()),
+                ("triage".into(), "Sort bugs.".into()),
+            ],
+            &[("old-skill".into(), "stale".into(), 0)],
             0,
         );
-        assert!(brief.contains("SKILL SCOUT for researcher"));
-        assert!(brief.contains("release-notes — Generate notes."));
-        assert!(brief.contains("do not duplicate"));
-        assert!(brief.contains("create_skill"));
-        assert!(brief.contains("AT MOST ONE"));
-        // Curation verbs must all be named.
-        assert!(brief.contains("attach_skill"));
-        assert!(brief.contains("detach_skill"));
-        assert!(brief.contains("update_skill"));
-        assert!(brief.contains("(none attached)"));
+        for expected in [
+            "SKILL SCOUT for researcher",
+            "changes relevance):\n- old-skill — stale [just now]\n\n\nFull canvas catalog",
+            "create_skill",
+            "AT MOST ONE",
+            "attach_skill",
+            "detach_skill",
+            "update_skill",
+            "(none attached)",
+            "affirmative evidence of repeated or recurring use",
+            "Do not infer recurrence from the agent's role/title",
+            "one incidental or recently completed task",
+            "explicit user intent in inherited history as strong retention evidence",
+            "even when a skill says `attached by self`",
+            "Only `attached by user` is a commit-time hard pin",
+        ] {
+            assert!(brief.contains(expected), "{expected}");
+        }
+        assert!(brief.ends_with(
+            "do not duplicate these):\n- release-notes — Generate notes.\n- triage — Sort bugs.\n"
+        ));
+    }
+
+    #[tokio::test]
+    async fn tool_brief_ends_with_the_pin_list() {
+        let pool = crate::test_support::pool().await;
+        let parent = crate::test_support::agent(&pool, "parent").await;
+        let pins = [("a".into(), "x".into()), ("b".into(), "y".into())];
+        for (pins, expected) in [
+            (&pins[..], "Current tool pins:\n- a — x\n- b — y"),
+            (&[], "Current tool pins:\n(none)"),
+        ] {
+            assert!(tool_brief(&parent, pins).ends_with(expected), "{expected}");
+        }
     }
 
     /// The attached table is the scout's detach-decision input: it must carry
@@ -457,17 +456,12 @@ mod tests {
         used.use_count = 3;
         let idle = stub_attached("stale-skill", crate::db::AttachedBy::User);
         let brief = build_scout_brief("researcher", &[used, idle], &[], &[], 5 * day);
-        assert!(brief.contains("release-notes — Does a thing."));
-        assert!(brief.contains("attached by scout 5d ago"));
-        assert!(brief.contains("last used 3d ago, 3 use(s)"));
-        assert!(brief.contains("attached by user"));
-        assert!(brief.contains("never used"));
-    }
-
-    #[test]
-    fn brief_handles_no_existing_skills() {
-        let brief = build_scout_brief("solo", &[], &[], &[], 0);
-        assert!(brief.contains("(none yet)"));
+        assert!(brief.contains(
+            "attached to this agent:\n\
+             - release-notes — Does a thing. [attached by scout 5d ago; last used 3d ago, 3 use(s)]\n\
+             - stale-skill — Does a thing. [attached by user 5d ago; never used]\n\n\n\
+             Recent scout detachments"
+        ));
     }
 
     #[test]
@@ -478,15 +472,39 @@ mod tests {
         assert_eq!(age_phrase(500, 300), "3m ago");
     }
 
-    #[test]
-    fn brief_requires_affirmative_attach_evidence_and_distinguishes_user_intent() {
-        let brief = build_scout_brief("owner", &[], &[], &[], 0);
-        assert!(brief.contains("affirmative evidence of repeated or recurring use"));
-        assert!(brief.contains("Do not infer recurrence from the agent's role/title"));
-        assert!(brief.contains("one incidental or recently completed task"));
-        assert!(brief
-            .contains("explicit user intent in inherited history as strong retention evidence"));
-        assert!(brief.contains("even when a skill says `attached by self`"));
-        assert!(brief.contains("Only `attached by user` is a commit-time hard pin"));
+    #[tokio::test]
+    async fn scout_fork_events_name_the_system_asker() {
+        let pool = crate::test_support::pool().await;
+        let parent = crate::test_support::agent(&pool, "parent").await;
+        sqlx::query("UPDATE agents SET avatar_path = 'parent.png' WHERE id = ?")
+            .bind(&parent.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let fork = db::create_ephemeral_agent(
+            &pool, "scout", None, None, None, None, None, None, &parent.id, None,
+        )
+        .await
+        .unwrap();
+        let (events, mut rx) = broadcast::channel(16);
+        let review = Review::Tool { pins: Vec::new() };
+        setup_scout_fork(&pool, &events, &parent, &fork, review, 0)
+            .await
+            .unwrap();
+        let Ok(SystemEvent::AgentSpawned {
+            id,
+            ephemeral_parent_id,
+            avatar_path,
+            ..
+        }) = rx.recv().await
+        else {
+            panic!("expected AgentSpawned first");
+        };
+        assert_eq!((id, avatar_path), (fork.id.clone(), None));
+        assert_eq!(ephemeral_parent_id, Some(parent.id));
+        let Ok(SystemEvent::CallbackCreated { from, to, .. }) = rx.recv().await else {
+            panic!("expected CallbackCreated second");
+        };
+        assert_eq!((from.as_str(), to), ("system", fork.id));
     }
 }

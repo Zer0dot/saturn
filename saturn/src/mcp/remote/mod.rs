@@ -27,10 +27,11 @@ use sqlx::SqlitePool;
 use tracing::{info, warn};
 
 use super::spawn::McpHandle;
-use super::{status, McpError, McpServerSpec, McpSupervisor};
+use super::{status, McpError, McpSupervisor};
 use crate::credentials::CredentialKey;
 use crate::db;
 use crate::events::{IntegrationActor, SystemEvent};
+use crate::tools::Args as _;
 
 /// Credential env name a bearer-token remote integration stores its token under.
 pub const BEARER_ENV: &str = "MCP_BEARER_TOKEN";
@@ -59,18 +60,15 @@ pub struct RemoteSpec {
 
 /// True when the integration row is a remote (Streamable HTTP) server.
 pub fn is_remote(row: &db::Integration) -> bool {
-    row.config.get("server_kind").and_then(|v| v.as_str()) == Some("http")
+    row.config.opt_str("server_kind") == Some("http")
 }
 
 pub fn is_oauth_remote(row: &db::Integration) -> bool {
-    row.kind == "mcp"
-        && is_remote(row)
-        && row.config.get("auth").and_then(|v| v.as_str()) != Some("bearer")
+    row.kind == "mcp" && is_remote(row) && row.config.opt_str("auth") != Some("bearer")
 }
 
 pub(crate) fn needs_authorization(row: &db::Integration) -> bool {
-    is_oauth_remote(row)
-        && row.config.get("status").and_then(|v| v.as_str()) == Some(status::NEEDS_AUTHORIZATION)
+    is_oauth_remote(row) && row.config.opt_str("status") == Some(status::NEEDS_AUTHORIZATION)
 }
 
 /// The spec a stored remote row starts from; bearer rows decrypt their token.
@@ -81,12 +79,11 @@ pub async fn spec_from_row(
 ) -> Result<RemoteSpec, McpError> {
     let url = row
         .config
-        .get("server_target")
-        .and_then(|v| v.as_str())
+        .opt_str("server_target")
         .filter(|u| !u.is_empty())
         .ok_or_else(|| McpError::Handshake("remote integration has no URL".into()))?
         .to_string();
-    let bearer = row.config.get("auth").and_then(|v| v.as_str()) == Some("bearer");
+    let bearer = row.config.opt_str("auth") == Some("bearer");
     let placeholders = url_secret::names(&url).map_err(McpError::Handshake)?;
     let mut env = if bearer || !placeholders.is_empty() {
         super::build_mcp_env_from_credentials(pool, key, &row.id).await?
@@ -246,11 +243,26 @@ impl RemoteClient {
         }
     }
 
-    fn settle<T>(&self, result: Result<T, HttpError>) -> Result<T, HttpError> {
-        if matches!(&result, Err(e) if unauthorized(e)) {
-            self.flag();
+    /// Runs `attempt` with the current token and, after a 401, once more
+    /// with a recovered one; a second 401 flags the grant.
+    async fn with_auth<T, F>(&self, attempt: impl Fn(Option<String>) -> F) -> Result<T, HttpError>
+    where
+        F: std::future::Future<Output = Result<T, HttpError>>,
+    {
+        let token = self.token().await?;
+        match attempt(token.clone()).await {
+            Err(e) if unauthorized(&e) => match self.recover(token.as_deref()).await {
+                Some(fresh) => {
+                    let retry = attempt(Some(fresh)).await;
+                    if matches!(&retry, Err(e) if unauthorized(e)) {
+                        self.flag();
+                    }
+                    retry
+                }
+                None => Err(e),
+            },
+            other => other,
         }
-        result
     }
 
     fn request(
@@ -393,23 +405,13 @@ impl StreamableHttpClient for RemoteClient {
         _auth_header: Option<String>,
         headers: HashMap<HeaderName, HeaderValue>,
     ) -> Result<StreamableHttpPostResponse, HttpError> {
-        let token = self.token().await?;
+        let (uri, message, headers) = (&uri, &message, &headers);
         let session = session_id.as_deref();
-        let first = self
-            .post_once(&uri, &message, session, token.as_deref(), &headers)
-            .await;
-        match first {
-            Err(e) if unauthorized(&e) => match self.recover(token.as_deref()).await {
-                Some(fresh) => {
-                    let retry = self
-                        .post_once(&uri, &message, session, Some(&fresh), &headers)
-                        .await;
-                    self.settle(retry)
-                }
-                None => Err(e),
-            },
-            other => other,
-        }
+        self.with_auth(|token| async move {
+            self.post_once(uri, message, session, token.as_deref(), headers)
+                .await
+        })
+        .await
     }
 
     async fn delete_session(
@@ -447,23 +449,13 @@ impl StreamableHttpClient for RemoteClient {
         _auth_header: Option<String>,
         headers: HashMap<HeaderName, HeaderValue>,
     ) -> Result<EventStream, HttpError> {
-        let token = self.token().await?;
+        let (uri, session, headers) = (&uri, &session_id, &headers);
         let last = last_event_id.as_deref();
-        let first = self
-            .get_once(&uri, &session_id, last, token.as_deref(), &headers)
-            .await;
-        match first {
-            Err(e) if unauthorized(&e) => match self.recover(token.as_deref()).await {
-                Some(fresh) => {
-                    let retry = self
-                        .get_once(&uri, &session_id, last, Some(&fresh), &headers)
-                        .await;
-                    self.settle(retry)
-                }
-                None => Err(e),
-            },
-            other => other,
-        }
+        self.with_auth(|token| async move {
+            self.get_once(uri, session, last, token.as_deref(), headers)
+                .await
+        })
+        .await
     }
 }
 
@@ -611,7 +603,7 @@ impl McpSupervisor {
 
     async fn retry_loop(&self, spec: RemoteSpec, stop: &tokio::sync::Notify) {
         let pool = self.inner.pool.clone();
-        let backoff = self.timing().retry_backoff;
+        let backoff = self.timing().retry_backoff.clone();
         let Some(last) = backoff.last().copied() else {
             return;
         };
@@ -626,7 +618,7 @@ impl McpSupervisor {
             let Ok(Some(row)) = db::get_integration(&pool, &spec.integration_id).await else {
                 return;
             };
-            let state = row.config.get("status").and_then(|v| v.as_str());
+            let state = row.config.opt_str("status");
             let live = self
                 .inner
                 .handles
@@ -697,26 +689,22 @@ impl McpSupervisor {
             },
         };
         let needs_auth = Arc::new(AtomicBool::new(false));
+        let secrets = Arc::new(spec.url_secrets.clone());
         let client = RemoteClient {
             http,
             stream_http,
             auth: Arc::new(auth),
             needs_auth: needs_auth.clone(),
-            url_secrets: Arc::new(spec.url_secrets.clone()),
+            url_secrets: secrets.clone(),
         };
         let mut config = StreamableHttpClientTransportConfig::with_uri(endpoint);
         config.reinit_on_expired_session = true;
         let transport = StreamableHttpClientTransport::with_client(client, config);
-        let label = McpServerSpec {
-            integration_id: spec.integration_id.clone(),
-            command: spec.url.clone(),
-            args: Vec::new(),
-            env: HashMap::new(),
-        };
-        match McpHandle::start_within(label, transport, self.timing().handshake).await {
+        let limit = self.timing().handshake;
+        match McpHandle::start_within(&spec.integration_id, transport, limit).await {
             Ok(mut handle) => {
                 handle.needs_auth = Some(needs_auth);
-                handle.secrets = spec.url_secrets.clone();
+                handle.secrets = secrets;
                 info!(integration_id = %spec.integration_id, "mcp remote: connected");
                 Ok(handle)
             }
@@ -739,16 +727,9 @@ impl McpSupervisor {
             row,
         )
         .await;
-        crate::events::emit(
-            events,
-            SystemEvent::IntegrationUpdated {
-                id: row.id.clone(),
-                agent_id: agent_id.clone(),
-                kind: "mcp".into(),
-                fields_changed: vec!["status".into()],
-                by: actor(row),
-            },
-        );
+        let event =
+            SystemEvent::integration_updated(&row.id, &agent_id, "mcp", ["status"], actor(row));
+        crate::events::emit(events, event);
         if let Some((name, inline)) = parked {
             crate::events::emit(
                 events,

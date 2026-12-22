@@ -1,11 +1,10 @@
-//!
 //! Allocates a `/webhooks/<token>` URL; the 32-byte CSPRNG token is the secret
 //! (URL-as-capability, no separate shared-secret; leak → revoke + regenerate).
 //! Inbound POSTs become System inbox messages on attached agents, prefixed
 //! `[trigger:webhook:<id>]` + optional `context_prefix`. Token stored plaintext
 //! at rest (filesystem-protected `data/`, same as `github_connection.access_token`).
 
-use super::{integration_auth::create_attached_integration, ToolContext, ToolResult};
+use super::{integration_auth::create_attached_integration, Args, ToolContext, ToolOut};
 use crate::db;
 use crate::events::IntegrationActor;
 use genai::chat::Tool;
@@ -46,22 +45,12 @@ pub fn tool() -> Tool {
         }))
 }
 
-pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
-    let name = match args.get("name").and_then(|v| v.as_str()) {
-        Some(n) if !n.is_empty() => n,
-        _ => return ToolResult::Error("Missing or empty 'name'".into()),
-    };
-    let context_prefix = args
-        .get("context_prefix")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_string());
+pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolOut {
+    let name = args.nonempty_str("name")?;
+    let context_prefix = args.opt_str("context_prefix").filter(|s| !s.is_empty());
 
     // Refuse if external_base_url unset + host is non-loopback (unreachable URL).
-    let base = match ctx.api.webhook_base() {
-        Ok(b) => b,
-        Err(msg) => return ToolResult::Error(msg.to_string()),
-    };
+    let base = ctx.api.webhook_base()?;
     if matches!(ctx.api.host.as_str(), "127.0.0.1" | "::1" | "localhost")
         && ctx.api.external_base_url.is_none()
     {
@@ -83,18 +72,14 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
 
     // Path-only storage lets external_base_url rebrand without recreating webhooks;
     // visualizer prepends window.location.origin.
-    let config = json!({
+    let config_str = json!({
         "kind": "webhook",
         "context_prefix": context_prefix,
         "url": stored_path,
         "last_received_at": null,
-    });
-    let config_str = match serde_json::to_string(&config) {
-        Ok(s) => s,
-        Err(e) => return ToolResult::Error(format!("Failed to serialize config: {}", e)),
-    };
-
-    let integration = match create_attached_integration(
+    })
+    .to_string();
+    let integration = create_attached_integration(
         ctx.pool,
         ctx.events,
         db::NewAttachedIntegration {
@@ -104,10 +89,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         IntegrationActor::Agent(ctx.agent_id.to_string()),
     )
     .await
-    {
-        Ok(i) => i,
-        Err(e) => return ToolResult::Error(format!("Failed to create webhook: {}", e)),
-    };
+    .map_err(|e| format!("Failed to create webhook: {}", e))?;
 
     info!(
         agent_id = %ctx.agent_id,
@@ -115,7 +97,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         "create_inbound_webhook: registered"
     );
 
-    ToolResult::Success(json!({
+    Ok(json!({
         "status": "created",
         "integration_id": integration.id,
         "url": absolute_url,
@@ -128,4 +110,36 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
             name
         ),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{agent, pool};
+    use crate::tools::test_rig::Rig;
+
+    #[tokio::test]
+    async fn the_url_carries_the_prefix_and_the_row_stores_the_bare_path() {
+        let pool = pool().await;
+        let caller = agent(&pool, "Caller").await;
+        let mut rig = Rig::new(&pool);
+        rig.config.api.external_base_url = Some("https://saturn.example.com".into());
+        rig.config.api.path_prefix = "/c/one".into();
+        let args = json!({"name": "stripe", "context_prefix": ""});
+        let made = rig
+            .run(&caller.id, "create_inbound_webhook", &args)
+            .await
+            .unwrap();
+        let id = made["integration_id"].as_str().unwrap();
+        let row = db::get_integration(&pool, id).await.unwrap().unwrap();
+        let stored = row.config["url"].as_str().unwrap();
+        let token = stored.strip_prefix("/webhooks/").unwrap();
+        assert_eq!(token.len(), 2 * TOKEN_BYTES);
+        assert_eq!(row.config["context_prefix"], Value::Null);
+        assert_eq!(made["url_path"], json!(format!("/c/one{stored}")));
+        assert_eq!(
+            made["url"],
+            json!(format!("https://saturn.example.com/c/one{stored}"))
+        );
+    }
 }

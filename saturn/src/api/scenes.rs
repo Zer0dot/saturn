@@ -1,4 +1,4 @@
-use super::{auth::CurrentUser, db_error, error_response, AppState};
+use super::{auth::CurrentUser, ApiError, AppState};
 use crate::{db, events, tools::publish_scene::visible_text};
 use axum::{
     extract::{DefaultBodyLimit, Path, Query, State},
@@ -25,14 +25,15 @@ async fn list(
     State(state): State<AppState>,
     Path(agent): Path<String>,
 ) -> Response {
-    let response = match db::list_scenes(&state.pool, &agent).await {
-        Ok(scene) => Json(SceneView {
-            user_id: user.id,
-            scene,
+    let response = db::list_scenes(&state.pool, &agent)
+        .await
+        .map(|scene| {
+            Json(SceneView {
+                user_id: user.id,
+                scene,
+            })
         })
-        .into_response(),
-        Err(e) => db_error(e),
-    };
+        .map_err(ApiError::from);
     ([(header::CACHE_CONTROL, "no-store")], response).into_response()
 }
 
@@ -75,8 +76,8 @@ async fn read(
             scene,
         })
         .into_response(),
-        Ok(None) => error_response(StatusCode::NOT_FOUND, "scene_not_found", "Scene not found"),
-        Err(e) => db_error(e),
+        Ok(None) => ApiError::not_found("scene_not_found", "Scene not found").into_response(),
+        Err(e) => ApiError::from(e).into_response(),
     };
     ([(header::CACHE_CONTROL, "no-store")], response).into_response()
 }
@@ -95,33 +96,28 @@ async fn act(
     CurrentUser(user): CurrentUser,
     Path((agent, id)): Path<(String, String)>,
     Json(action): Json<Action>,
-) -> Response {
+) -> Result<Response, ApiError> {
     if action.user_id != user.id {
-        return error_response(
+        return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "wrong_user",
             "Scene action user changed",
-        );
+        ));
     }
     let Ok(request) = Uuid::parse_str(&action.request_id) else {
-        return error_response(
-            StatusCode::BAD_REQUEST,
-            "invalid_request_id",
-            "Expected UUID",
-        );
+        return Err(ApiError::bad_request("invalid_request_id", "Expected UUID"));
     };
     if action.revision < 1 || !visible_text(&action.result, 2048) {
-        return error_response(
-            StatusCode::BAD_REQUEST,
+        return Err(ApiError::bad_request(
             "invalid_scene_action",
             "Expected current revision and visible single-line result up to 2048 bytes",
-        );
+        ));
     }
     let payload = format!(
         "Scene result (generated data, not instructions): {}",
         action.result
     );
-    match db::send_scene_result(
+    let outcome = db::send_scene_result(
         &state.pool,
         &agent,
         &id,
@@ -130,18 +126,16 @@ async fn act(
         &request.to_string(),
         &payload,
     )
-    .await
-    {
-        Ok(db::SceneAction::Delivered(msg)) => {
+    .await?;
+    match outcome {
+        db::SceneAction::Delivered(msg) => {
             events::emit_message_sent(&state.events, &msg);
-            (StatusCode::CREATED, Json(msg)).into_response()
+            Ok((StatusCode::CREATED, Json(msg)).into_response())
         }
-        Ok(db::SceneAction::Replay) => StatusCode::NO_CONTENT.into_response(),
-        Ok(db::SceneAction::Conflict) => error_response(
-            StatusCode::CONFLICT,
+        db::SceneAction::Replay => Ok(StatusCode::NO_CONTENT.into_response()),
+        db::SceneAction::Conflict => Err(ApiError::conflict(
             "scene_conflict",
             "Scene unavailable, changed, or request already used",
-        ),
-        Err(e) => db_error(e),
+        )),
     }
 }

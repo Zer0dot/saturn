@@ -1,28 +1,20 @@
-//! Drives the real `handle_callback_response`, not the hand-simulated SQL in
-//! `tools_watcher_crud.rs`: answering a `watcher_credential` callback must
-//! append a `credential_refs` entry with the credential's stable id
-//! (`source_credential_id`), not just its name — pins against a
-//! `messages.rs` regression that drops the id.
+//! Drives the real `handle_callback_response`: answering a
+//! `watcher_credential` callback must store the value encrypted under
+//! `watcher:<id>:<ENV>` and append a `credential_refs` entry carrying both
+//! that name and the credential's stable id (`source_credential_id`).
 
-use crate::common::{create_test_agent, test_app_authed};
-use axum::body::Body;
-use axum::http::{Method, Request};
+use crate::common::{create_test_agent, test_credential_key, Api};
+use crate::support::{answer, credential_ask, integration, user_id};
 use saturn::api::integrations::WatcherConfig;
 use saturn::db;
-use tower::ServiceExt;
+use serde_json::json;
 
 #[tokio::test]
 async fn watcher_credential_callback_persists_source_credential_id() {
-    let (app, pool, cookie) = test_app_authed().await;
-    let user_id = db::get_user_by_name(&pool, "test_user")
-        .await
-        .unwrap()
-        .unwrap()
-        .id;
+    let (api, pool) = Api::authed().await;
+    let user = user_id(&pool, "test_user").await;
     let agent = create_test_agent(&pool, "Asker", None).await;
-
-    // A watcher with empty credential_refs (the pre-answer shape).
-    let cfg = serde_json::json!({
+    let config = json!({
         "poll_command": "true",
         "interval_seconds": 60,
         "on_fire_message": "x",
@@ -30,56 +22,20 @@ async fn watcher_credential_callback_persists_source_credential_id() {
         "enabled": true,
         "credential_refs": []
     });
-    let watcher = db::create_integration(
+    let watcher = integration(&pool, "watcher", "telegram-watcher", &config, &agent.id).await;
+    // The env var name sits between the first backtick pair.
+    let cb = credential_ask(
         &pool,
-        "watcher",
-        "watcher",
-        "telegram-watcher",
-        &cfg.to_string(),
-        true,
-        "self_only",
-        "agent",
         &agent.id,
+        Some(&user),
+        "Provide the value for `TELEGRAM_BOT_TOKEN`",
+        Some("watcher_credential"),
+        Some(&watcher.id),
     )
-    .await
-    .unwrap();
+    .await;
 
-    // Pending watcher_credential callback. The env var name lives between the
-    // first backtick pair (what `extract_mcp_env_var_name` parses).
-    let cb = db::create_callback(
-        &pool,
-        db::NewCallback {
-            target_user: Some(&user_id),
-            question: Some("Provide the value for `TELEGRAM_BOT_TOKEN`"),
-            purpose: Some("watcher_credential"),
-            purpose_ref: Some(&watcher.id),
-            ..db::NewCallback::new(&db::MessageSender::Agent(agent.id.clone()), None, 300)
-        },
-    )
-    .await
-    .unwrap();
+    answer(&api, &agent.id, &cb.id, "the-token").await;
 
-    let body = serde_json::json!({ "payload": "the-token", "callback_id": cb.id });
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri(format!("/api/v1/agents/{}/inbox", agent.id))
-                .header("content-type", "application/json")
-                .header("Cookie", &cookie)
-                .body(Body::from(body.to_string()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert!(
-        resp.status().is_success(),
-        "watcher_credential callback fulfillment should succeed; got {}",
-        resp.status()
-    );
-
-    // The real handler must have appended a ref carrying the credential id.
     let loaded = db::get_integration(&pool, &watcher.id)
         .await
         .unwrap()
@@ -90,18 +46,23 @@ async fn watcher_credential_callback_persists_source_credential_id() {
         1,
         "handler appends exactly one ref"
     );
-    let r = &parsed.credential_refs[0];
-    assert_eq!(r.name, "TELEGRAM_BOT_TOKEN");
+    let appended = &parsed.credential_refs[0];
+    assert_eq!(appended.name, "TELEGRAM_BOT_TOKEN");
     assert!(
-        r.source_credential_id.is_some(),
+        appended.source_credential_id.is_some(),
         "real handler must persist source_credential_id, not just the name"
     );
-    let stored =
-        db::get_credential_id_by_name(&pool, &format!("watcher:{}:TELEGRAM_BOT_TOKEN", watcher.id))
-            .await
-            .unwrap();
+    let name = format!("watcher:{}:TELEGRAM_BOT_TOKEN", watcher.id);
+    assert_eq!(appended.source_credential_name, name);
+    let stored = db::get_credential_id_by_name(&pool, &name).await.unwrap();
     assert_eq!(
-        r.source_credential_id, stored,
+        appended.source_credential_id, stored,
         "persisted ref id must match the actually-stored credential"
     );
+    let blob = db::get_encrypted_credential_by_name(&pool, &name)
+        .await
+        .unwrap()
+        .expect("credential must be stored");
+    let plaintext = saturn::credentials::decrypt(&test_credential_key(), &blob).unwrap();
+    assert_eq!(plaintext, "the-token");
 }

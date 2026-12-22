@@ -4,6 +4,8 @@
 use rand::Rng;
 use sqlx::SqlitePool;
 
+use super::now;
+
 /// The canvas every install starts with. It is served at the root, is open
 /// to every user of the host, and keeps the pre-registry behaviour.
 pub const DEFAULT_CANVAS_ID: &str = "default";
@@ -124,7 +126,7 @@ pub(crate) async fn register_canvas_on(
     name: &str,
     user_id: &str,
 ) -> Result<Canvas, CreateCanvasError> {
-    let now = chrono::Utc::now().timestamp();
+    let now = now();
     let (count, next): (i64, i64) = sqlx::query_as(
         "SELECT COUNT(*),
                 MAX(COALESCE(MAX(ordinal), 0), (SELECT COALESCE(MAX(ordinal), 0) FROM us.retired_canvases)) + 1
@@ -190,7 +192,7 @@ pub async fn rename_canvas(
     name: &str,
     can_rename_default: bool,
 ) -> Result<Option<Canvas>, sqlx::Error> {
-    sqlx::query_as(
+    let update = sqlx::query_as(
         "UPDATE us.canvases SET name = ? WHERE id = ? AND (
             (id = 'default' AND ?) OR (id != 'default' AND EXISTS (
                 SELECT 1 FROM us.canvas_members m
@@ -201,9 +203,8 @@ pub async fn rename_canvas(
     .bind(name)
     .bind(canvas_id)
     .bind(can_rename_default)
-    .bind(user_id)
-    .fetch_optional(pool)
-    .await
+    .bind(user_id);
+    crate::db::returning_row(update, pool).await
 }
 
 /// Retire just the selected child. A single store transaction rechecks
@@ -225,7 +226,7 @@ pub async fn retire_canvas(
              WHERE m.canvas_id = canvases.id AND m.user_id = ? AND m.role = 'owner'
          )",
     )
-    .bind(chrono::Utc::now().timestamp())
+    .bind(now())
     .bind(user_id)
     .bind(canvas_id)
     .bind(user_id)
@@ -390,7 +391,7 @@ pub async fn remove_canvas_member(
         "UPDATE canvas_invites SET revoked_at = ? WHERE canvas_id = ? AND created_by = ? \
          AND used_by IS NULL AND revoked_at IS NULL",
     )
-    .bind(chrono::Utc::now().timestamp())
+    .bind(now())
     .bind(canvas_id)
     .bind(user_id)
     .execute(&mut *tx)
@@ -421,7 +422,7 @@ pub async fn create_canvas_invite(
 ) -> Result<Option<CanvasInvite>, sqlx::Error> {
     let token = hex::encode(rand::thread_rng().gen::<[u8; 32]>());
     let token_hash = invite_token_hash(&token);
-    let now = chrono::Utc::now().timestamp();
+    let now = now();
     let expires_at = now + INVITE_TTL_SECS;
     let result = sqlx::query(
         "INSERT INTO canvas_invites (token_hash, canvas_id, created_by, created_at, expires_at)
@@ -451,7 +452,7 @@ pub async fn revoke_canvas_invite(
         "UPDATE canvas_invites SET revoked_at = ? WHERE token_hash = ? AND canvas_id = ? \
          AND used_by IS NULL AND revoked_at IS NULL",
     )
-    .bind(chrono::Utc::now().timestamp())
+    .bind(now())
     .bind(token_hash)
     .bind(canvas_id)
     .execute(pool)
@@ -468,31 +469,27 @@ pub async fn accept_canvas_invite(
     token: &str,
     user_id: &str,
 ) -> Result<bool, sqlx::Error> {
-    let now = chrono::Utc::now().timestamp();
+    let now = now();
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    let spent = sqlx::query(
+    let invited_by: Option<String> = sqlx::query_scalar(
         "UPDATE canvas_invites SET used_by = ?, used_at = ? WHERE token_hash = ? \
          AND canvas_id = ? AND used_by IS NULL AND revoked_at IS NULL AND expires_at > ? \
          AND NOT EXISTS(SELECT 1 FROM us.retired_canvases WHERE id = canvas_invites.canvas_id) \
          AND (canvas_id = ? OR EXISTS (SELECT 1 FROM canvas_members m \
-         WHERE m.canvas_id = canvas_invites.canvas_id AND m.user_id = canvas_invites.created_by))",
+         WHERE m.canvas_id = canvas_invites.canvas_id AND m.user_id = canvas_invites.created_by)) \
+         RETURNING created_by",
     )
     .bind(user_id)
     .bind(now)
     .bind(invite_token_hash(token))
     .bind(canvas_id)
     .bind(now)
-    .bind(crate::db::DEFAULT_CANVAS_ID)
-    .execute(&mut *tx)
+    .bind(DEFAULT_CANVAS_ID)
+    .fetch_optional(&mut *tx)
     .await?;
-    if spent.rows_affected() != 1 {
+    let Some(invited_by) = invited_by else {
         return Ok(false);
-    }
-    let invited_by: Option<String> =
-        sqlx::query_scalar("SELECT created_by FROM canvas_invites WHERE token_hash = ?")
-            .bind(invite_token_hash(token))
-            .fetch_optional(&mut *tx)
-            .await?;
+    };
     sqlx::query(
         "INSERT OR IGNORE INTO canvas_members (canvas_id, user_id, role, added_by, added_at) \
          VALUES (?, ?, 'member', ?, ?)",
@@ -505,4 +502,37 @@ pub async fn accept_canvas_invite(
     .await?;
     tx.commit().await?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn an_accepted_invite_records_the_inviter() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        let database = crate::config::DatabaseConfig {
+            path: path("saturn.db"),
+            ..Default::default()
+        };
+        let pool = crate::db::user_store::open(&database, Some(&path("user.db")), "default")
+            .await
+            .unwrap();
+        let invite = create_canvas_invite(&pool, DEFAULT_CANVAS_ID, "inviter")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            accept_canvas_invite(&pool, DEFAULT_CANVAS_ID, &invite.token, "joiner")
+                .await
+                .unwrap()
+        );
+        let members: Vec<(String, String)> =
+            sqlx::query_as("SELECT user_id, added_by FROM canvas_members")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(members, [("joiner".to_string(), "inviter".to_string())]);
+    }
 }

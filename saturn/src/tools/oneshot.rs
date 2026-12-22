@@ -1,9 +1,9 @@
-//! `run_oneshot` — sandboxed command execution; the single enforcement point
-//! for the agent-process boundary (`bash::exec` + watcher poll loop).
-//!
-//! Owns: sandbox-exec/Landlock, namespace join or `runuser` drop, secret scrub (else
-//! `printenv SATURN_CREDENTIALS__KEY` leaks), process-group kill (`kill_on_drop`
-//! alone orphans grandchildren). Not owned: path validation, output decoding/wrapping.
+//! `run_oneshot`: the single enforcement point for the agent-process boundary
+//! (`bash::exec`, shell sessions, the watcher poll loop). Owns sandbox-exec /
+//! Landlock, namespace join or `runuser` drop, the secret scrub (else
+//! `printenv SATURN_CREDENTIALS__KEY` leaks) and process-group kill
+//! (`kill_on_drop` alone orphans grandchildren). Path validation and output
+//! decoding belong to callers.
 
 use super::sandbox::{self, SandboxPolicy};
 use std::collections::HashSet;
@@ -12,11 +12,6 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::process::Command;
-
-/// Scrubs Saturn env, forwarding only the safe list (see `tools::sandbox`).
-fn apply_safe_env(cmd: &mut Command) {
-    sandbox::apply_safe_env(cmd, sandbox::SAFE_ENV_FORWARD_ONESHOT);
-}
 
 /// Inputs to a single sandboxed command run.
 pub struct OneshotOpts<'a> {
@@ -122,14 +117,6 @@ fn compose_target_path(
         .map_err(|error| OneshotError::Setup(format!("could not construct target PATH: {error}")))
 }
 
-fn target_path(
-    home: Option<&Path>,
-    additions: &[String],
-) -> Result<Option<OsString>, OneshotError> {
-    let operator_path = std::env::var_os("PATH");
-    compose_target_path(home, additions, operator_path.as_deref())
-}
-
 fn target_environment(opts: &OneshotOpts<'_>) -> Result<Vec<(OsString, OsString)>, OneshotError> {
     for (key, _) in opts.extra_env {
         if !super::agent_ns::valid_environment_key(key) {
@@ -144,7 +131,12 @@ fn target_environment(opts: &OneshotOpts<'_>) -> Result<Vec<(OsString, OsString)
         }
     }
     let home = target_home(opts)?;
-    let path = target_path(home.as_deref(), opts.user_path_additions)?;
+    let operator_path = std::env::var_os("PATH");
+    let path = compose_target_path(
+        home.as_deref(),
+        opts.user_path_additions,
+        operator_path.as_deref(),
+    )?;
     let mut environment = Vec::with_capacity(3);
     if let Some(home) = home {
         environment.push((OsString::from("HOME"), home.into_os_string()));
@@ -160,12 +152,19 @@ fn target_environment(opts: &OneshotOpts<'_>) -> Result<Vec<(OsString, OsString)
     Ok(environment)
 }
 
-fn push_environment(command: &mut Command, environment: &[(OsString, OsString)]) {
+/// Appends `[KEY=value…] bash -c command_text` for an `env` launcher.
+fn bash_after_env(
+    command: &mut Command,
+    environment: &[(OsString, OsString)],
+    bash: &Path,
+    command_text: &str,
+) {
     command.args(
         environment
             .iter()
             .map(|(key, value)| super::agent_ns::env_assignment(key, value)),
     );
+    command.arg(bash).arg("-c").arg(command_text);
 }
 
 /// Same-UID host shell: bash comes from PATH like the user's own terminal.
@@ -177,8 +176,7 @@ fn host_shell(
         .ok_or_else(|| OneshotError::Setup("env was not found on PATH".into()))?;
     let bash = super::native_exec::bash().map_err(OneshotError::Setup)?;
     let mut command = Command::new(env);
-    push_environment(&mut command, environment);
-    command.arg(&bash).arg("-c").arg(command_text);
+    bash_after_env(&mut command, environment, &bash, command_text);
     Ok(command)
 }
 
@@ -215,8 +213,7 @@ fn build_command(
         let bash = resolve_operator_program("bash")?;
         let mut command = Command::new(resolve_operator_program("runuser")?);
         command.arg("-u").arg(user).arg("--").arg(&env);
-        push_environment(&mut command, environment);
-        command.arg(&bash).arg("-c").arg(opts.command);
+        bash_after_env(&mut command, environment, &bash, opts.command);
         command
     } else {
         host_shell(environment, opts.command)?
@@ -239,14 +236,12 @@ fn build_command(
         let profile = sandbox::generate_seatbelt_profile(opts.sandbox, dir);
         let mut command = Command::new(resolve_operator_program("sandbox-exec")?);
         command.arg("-p").arg(profile).arg(&env);
-        push_environment(&mut command, environment);
-        command.arg(&bash).arg("-c").arg(opts.command);
+        bash_after_env(&mut command, environment, &bash, opts.command);
         command
     } else if let Some(user) = opts.run_as_user {
         let mut command = Command::new(resolve_operator_program("runuser")?);
         command.arg("-u").arg(user).arg("--").arg(&env);
-        push_environment(&mut command, environment);
-        command.arg(&bash).arg("-c").arg(opts.command);
+        bash_after_env(&mut command, environment, &bash, opts.command);
         command
     } else {
         host_shell(environment, opts.command)?
@@ -270,7 +265,7 @@ pub(crate) fn spawn_oneshot(
     }
     let environment = target_environment(opts)?;
     let mut cmd = build_command(opts, &environment)?;
-    apply_safe_env(&mut cmd);
+    sandbox::apply_safe_env(&mut cmd, sandbox::SAFE_ENV_FORWARD_ONESHOT);
     if opts.agent_ns.is_none() {
         for (key, value) in opts.extra_env {
             cmd.env(*key, *value);
@@ -288,19 +283,7 @@ pub(crate) fn spawn_oneshot(
     // Own process group so timeout reaps the WHOLE tree; else grandchildren orphan to init.
     #[cfg(unix)]
     cmd.process_group(0);
-
-    // Landlock applies in the forked child pre-exec; closure owns its clone.
-    #[cfg(target_os = "linux")]
-    {
-        if opts.sandbox.enabled {
-            let policy = opts.sandbox.clone();
-            unsafe {
-                cmd.pre_exec(move || {
-                    sandbox::apply_landlock(&policy).map_err(std::io::Error::other)
-                });
-            }
-        }
-    }
+    super::native_exec::confine(&mut cmd, opts.sandbox);
 
     Ok(super::child_process::OwnedProcess::new(
         cmd.spawn().map_err(OneshotError::Spawn)?,
@@ -347,45 +330,10 @@ pub async fn run_oneshot(opts: OneshotOpts<'_>) -> Result<OneshotOutput, Oneshot
 mod tests {
     use super::*;
 
-    fn disabled_policy() -> SandboxPolicy {
-        SandboxPolicy {
-            enabled: false,
-            allowed_roots: Vec::new(),
-        }
-    }
-
-    /// Saturn secrets must never leak via env inheritance; canary SATURN_* stays invisible.
-    #[tokio::test]
-    async fn safe_env_strips_ams_secrets() {
-        let var = "SATURN_LEAK_CANARY_ONESHOT_TEST";
-        // SAFETY: single setter / single reader, distinctive name.
-        unsafe {
-            std::env::set_var(var, "should-not-leak");
-        }
-
-        let mut cmd = Command::new("printenv");
-        apply_safe_env(&mut cmd);
-        cmd.arg(var);
-        let out = cmd.output().await.expect("printenv spawn");
-
-        unsafe {
-            std::env::remove_var(var);
-        }
-
-        // `printenv VAR` exits 0 if the var exists, 1 if it doesn't.
-        assert!(
-            !out.status.success(),
-            "{} leaked into spawned shell env: stdout={}",
-            var,
-            String::from_utf8_lossy(&out.stdout)
-        );
-    }
-
-    /// Counter-test: PATH must still cross the boundary.
     #[tokio::test]
     async fn safe_env_preserves_path() {
         let mut cmd = Command::new("printenv");
-        apply_safe_env(&mut cmd);
+        sandbox::apply_safe_env(&mut cmd, sandbox::SAFE_ENV_FORWARD_ONESHOT);
         cmd.arg("PATH");
         let out = cmd.output().await.expect("printenv spawn");
 
@@ -449,7 +397,7 @@ mod tests {
     #[cfg(not(target_os = "macos"))]
     #[test]
     fn shells_never_cache_python_bytecode_in_the_workspace() {
-        let policy = disabled_policy();
+        let policy = SandboxPolicy::default();
         let opts = opts_for(&policy, None, None, None);
         let environment = target_environment(&opts).unwrap();
         let prefix = (
@@ -462,7 +410,7 @@ mod tests {
     #[cfg(not(target_os = "macos"))]
     #[test]
     fn target_home_and_path_cannot_be_overridden_by_extra_env() {
-        let policy = disabled_policy();
+        let policy = SandboxPolicy::default();
         for key in ["HOME", "PATH"] {
             let environment = [(key, "/hijack")];
             let mut opts = opts_for(&policy, None, None, None);
@@ -476,7 +424,7 @@ mod tests {
     #[cfg(not(target_os = "macos"))]
     #[test]
     fn extra_env_is_not_serialized_into_launcher_argv() {
-        let policy = disabled_policy();
+        let policy = SandboxPolicy::default();
         let secret = "secret-argv-canary";
         let environment = [("TOKEN", secret)];
         let mut opts = opts_for(&policy, None, None, None);
@@ -493,7 +441,7 @@ mod tests {
     #[cfg(not(target_os = "macos"))]
     #[test]
     fn managed_extra_environment_is_only_after_boundary_entry() {
-        let policy = disabled_policy();
+        let policy = SandboxPolicy::default();
         let ns = crate::tools::agent_ns::AgentNs::for_test(42, "/worker", None);
         let mut opts = opts_for(&policy, None, Some(&ns), None);
         let selected = [
@@ -522,7 +470,7 @@ mod tests {
     #[cfg(not(target_os = "macos"))]
     #[test]
     fn namespace_wins_over_uid_drop() {
-        let policy = disabled_policy();
+        let policy = SandboxPolicy::default();
         let ns =
             crate::tools::agent_ns::AgentNs::for_test(42, "/data/agentroot/merged", Some("/home"));
         // Both configured: the namespace must win, or agents silently lose root
@@ -538,7 +486,7 @@ mod tests {
     #[cfg(not(target_os = "macos"))]
     #[test]
     fn without_an_anchor_the_command_drops_to_runuser_never_bare_root() {
-        let policy = disabled_policy();
+        let policy = SandboxPolicy::default();
         let ns = crate::tools::agent_ns::AgentNs::load(
             std::path::Path::new("/nonexistent/anchor.pid"),
             std::path::Path::new("/data/agentroot/merged"),
@@ -546,8 +494,19 @@ mod tests {
         );
         assert!(ns.is_none(), "a missing pid file must yield no namespace");
         let opts = opts_for(&policy, Some("agent"), None, None);
-        let cmd = build_command(&opts, &[]).expect("operator launchers resolve");
+        let environment = [(OsString::from("HOME"), OsString::from("/h"))];
+        let cmd = build_command(&opts, &environment).expect("operator launchers resolve");
         assert!(Path::new(cmd.as_std().get_program()).ends_with("runuser"));
+        let [env, bash] = ["env", "bash"].map(|name| {
+            resolve_operator_program(name)
+                .unwrap()
+                .display()
+                .to_string()
+        });
+        assert_eq!(
+            argv(&cmd)[1..],
+            ["-u", "agent", "--", &env, "HOME=/h", &bash, "-c", "echo hi"]
+        );
 
         let opts = opts_for(&policy, None, None, None);
         let cmd = build_command(&opts, &[]).expect("operator launchers resolve");
@@ -558,10 +517,63 @@ mod tests {
             .any(|arg| Path::new(arg).ends_with("bash")));
     }
 
+    fn argv(command: &Command) -> Vec<String> {
+        let std = command.as_std();
+        std::iter::once(std.get_program())
+            .chain(std.get_args())
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn host_shell_puts_assignments_between_env_and_bash() {
+        let environment = [(OsString::from("HOME"), OsString::from("/h"))];
+        let env = crate::tools::native_exec::find_on_path("env").unwrap();
+        let bash = crate::tools::native_exec::bash().unwrap();
+        let host = host_shell(&environment, "echo hi").unwrap();
+        assert_eq!(
+            argv(&host),
+            [
+                env.display().to_string(),
+                "HOME=/h".into(),
+                bash.display().to_string(),
+                "-c".into(),
+                "echo hi".into(),
+            ]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn sandboxed_oneshot_cannot_write_outside_allowed_roots() {
+        let root = tempfile::tempdir_in(".").unwrap();
+        let outside = tempfile::tempdir_in(".").unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let outside_path = outside.path().canonicalize().unwrap();
+        let policy = SandboxPolicy {
+            enabled: true,
+            allowed_roots: vec![root.clone()],
+        };
+        if !crate::tools::native_exec::landlock_blocks(&policy, &outside_path) {
+            eprintln!("skipping: Landlock is not enforced on this kernel");
+            return;
+        }
+        let (inside, escape) = (root.join("inside"), outside_path.join("escape"));
+        let command = format!("touch '{}'; touch '{}'", inside.display(), escape.display());
+        let mut opts = opts_for(&policy, None, None, None);
+        opts.command = &command;
+        let out = run_oneshot(opts).await.expect("sandboxed run");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_ne!(out.exit_code, 0, "{stderr}");
+        assert!(stderr.contains(escape.to_str().unwrap()), "{stderr}");
+        assert!(inside.exists(), "allowed root must stay writable");
+        assert!(!escape.exists(), "write escaped the Landlock policy");
+    }
+
     #[cfg(not(target_os = "macos"))]
     #[test]
     fn namespace_path_does_not_set_a_parent_cwd() {
-        let policy = disabled_policy();
+        let policy = SandboxPolicy::default();
         let ns = crate::tools::agent_ns::AgentNs::for_test(42, "/data/agentroot/merged", None);
         let dir = std::path::Path::new("/data/workspace/a1");
         // A parent chdir resolves against the host root and chroot discards it;
@@ -576,92 +588,39 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_oneshot_round_trips_stdout_and_exit_code() {
-        let policy = disabled_policy();
-        let out = run_oneshot(OneshotOpts {
-            command: "printf 'hello'",
-            timeout: Duration::from_secs(5),
-            working_dir: None,
-            sandbox: &policy,
-            run_as_user: None,
-            agent_ns: None,
-            user_path_additions: &[],
-            stdin: None,
-            extra_env: &[],
-        })
-        .await
-        .expect("run_oneshot must succeed");
-        assert_eq!(out.exit_code, 0);
-        assert_eq!(out.stdout, b"hello");
-        assert!(out.stderr.is_empty());
-    }
-
-    #[tokio::test]
-    async fn run_oneshot_propagates_extra_env() {
-        let policy = disabled_policy();
-        let out = run_oneshot(OneshotOpts {
-            command: "printenv ONESHOT_TEST_VAR",
-            timeout: Duration::from_secs(5),
-            working_dir: None,
-            sandbox: &policy,
-            run_as_user: None,
-            agent_ns: None,
-            user_path_additions: &[],
-            stdin: None,
-            extra_env: &[("ONESHOT_TEST_VAR", "wired-in")],
-        })
-        .await
-        .expect("run_oneshot must succeed");
-        assert_eq!(out.exit_code, 0);
-        assert_eq!(out.stdout, b"wired-in\n");
-    }
-
-    #[tokio::test]
-    async fn run_oneshot_pipes_stdin_to_child() {
-        // stdin bytes must round-trip and EOF must arrive (so `cat` exits).
-        let policy = disabled_policy();
+    async fn run_oneshot_round_trips_bash_stdin_and_extra_env() {
+        let policy = SandboxPolicy::default();
         let body = b"{\"result\":[{\"update_id\":42}]}";
-        let out = run_oneshot(OneshotOpts {
-            command: "cat",
-            timeout: Duration::from_secs(5),
-            working_dir: None,
-            sandbox: &policy,
-            run_as_user: None,
-            agent_ns: None,
-            user_path_additions: &[],
-            extra_env: &[],
-            stdin: Some(body),
-        })
-        .await
-        .expect("run_oneshot must succeed");
-        assert_eq!(out.exit_code, 0);
-        assert_eq!(out.stdout, body);
-    }
-
-    #[tokio::test]
-    async fn run_oneshot_kills_child_on_timeout() {
-        let policy = disabled_policy();
-        let start = std::time::Instant::now();
-        let result = run_oneshot(OneshotOpts {
-            command: "sleep 30",
-            timeout: Duration::from_millis(200),
-            working_dir: None,
-            sandbox: &policy,
-            run_as_user: None,
-            agent_ns: None,
-            user_path_additions: &[],
-            stdin: None,
-            extra_env: &[],
-        })
-        .await;
-        let elapsed = start.elapsed();
-        assert!(matches!(result, Err(OneshotError::Timeout(_))));
-        // Should return roughly when the timeout fires, not after sleep 30.
-        assert!(
-            elapsed < Duration::from_secs(2),
-            "timeout did not preempt the sleep: {:?}",
-            elapsed
-        );
+        let var = [("ONESHOT_TEST_VAR", "wired-in")];
+        let none: Option<&[u8]> = None;
+        for (command, extra_env, stdin, expected) in [
+            ("printf 'hello'", &[][..], none, &b"hello"[..]),
+            ("printenv ONESHOT_TEST_VAR", &var, none, b"wired-in\n"),
+            ("cat", &[], Some(body), body),
+            // Bash, not sh: dash lacks substring expansion and `[[`.
+            (
+                "RESP=abcdefghij; printf '%s' \"${RESP:0:5}\"",
+                &[],
+                none,
+                b"abcde",
+            ),
+            (
+                "if [[ 'foo' == 'foo' ]]; then printf 'match'; fi",
+                &[],
+                none,
+                b"match",
+            ),
+        ] {
+            let mut opts = opts_for(&policy, None, None, None);
+            opts.command = command;
+            opts.extra_env = extra_env;
+            opts.stdin = stdin;
+            let out = run_oneshot(opts).await.expect(command);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.exit_code, 0, "{command}: {stderr}");
+            assert!(stderr.is_empty(), "{command}: {stderr}");
+            assert_eq!(out.stdout, expected, "{command}");
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -669,7 +628,7 @@ mod tests {
     async fn exited_leader_with_escaped_pipe_holder_times_out_safely() {
         // The short-lived escaped fixture holds EOF without reserving the old
         // group. It self-expires; no reused PID or unrelated process is signaled.
-        let policy = disabled_policy();
+        let policy = SandboxPolicy::default();
         let mut opts = opts_for(&policy, None, None, None);
         opts.command = "setsid /bin/bash -c 'sleep 0.4' & exit 0";
         opts.timeout = Duration::from_millis(100);
@@ -681,7 +640,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn clean_success_preserves_intentionally_backgrounded_child() {
-        let policy = disabled_policy();
+        let policy = SandboxPolicy::default();
         let dir = tempfile::tempdir().unwrap();
         let pidfile = dir.path().join("background.pid");
         let command = format!(
@@ -706,130 +665,52 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(1100)).await;
     }
 
-    /// bash forks its children, and `kill_on_drop` SIGKILLs only the leader —
-    /// the group-kill must also reap the grandchild (orphan-leak regression).
+    /// bash forks its children and `kill_on_drop` SIGKILLs only the leader;
+    /// the group kill must reap the grandchild too, promptly.
     #[cfg(unix)]
     #[tokio::test]
-    async fn run_oneshot_group_kill_reaps_grandchild_on_timeout() {
-        let policy = disabled_policy();
+    async fn run_oneshot_timeout_kills_the_whole_group_promptly() {
+        let policy = SandboxPolicy::default();
         let dir = tempfile::tempdir().unwrap();
         let pidfile = dir.path().join("gc.pid");
-        // Background a grandchild, record its pid, block so timeout fires.
         let command = format!("sleep 30 & echo $! > {}; wait", pidfile.display());
-        let result = run_oneshot(OneshotOpts {
-            command: &command,
-            timeout: Duration::from_millis(300),
-            working_dir: None,
-            sandbox: &policy,
-            run_as_user: None,
-            agent_ns: None,
-            user_path_additions: &[],
-            stdin: None,
-            extra_env: &[],
-        })
-        .await;
+        let mut opts = opts_for(&policy, None, None, None);
+        opts.command = &command;
+        opts.timeout = Duration::from_millis(300);
+        let start = std::time::Instant::now();
+        let result = run_oneshot(opts).await;
         assert!(matches!(result, Err(OneshotError::Timeout(_))));
-
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "timeout did not preempt"
+        );
         let pid: i32 = std::fs::read_to_string(&pidfile)
             .expect("grandchild must have recorded its pid before the timeout")
             .trim()
             .parse()
             .expect("pid parses");
-
-        // kill(pid,0) probes existence (nonzero=gone); polls since reap-by-init is async.
-        let mut alive = true;
-        for _ in 0..150 {
-            if unsafe { libc::kill(pid, 0) } != 0 {
-                alive = false;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
         assert!(
-            !alive,
-            "grandchild pid {} survived the group-kill (orphan leak)",
-            pid
+            crate::tools::test_rig::gone(pid).await,
+            "grandchild pid {pid} survived the group-kill (orphan leak)"
         );
     }
 
-    /// Must run under `bash -c`, not `sh -c` (dash lacks `${VAR:N:M}`); regression guard.
+    /// Saturn secrets must never leak via env inheritance.
     #[tokio::test]
-    async fn run_oneshot_supports_bash_substring_expansion() {
-        let policy = disabled_policy();
-        let out = run_oneshot(OneshotOpts {
-            command: "RESP=abcdefghij; printf '%s' \"${RESP:0:5}\"",
-            timeout: Duration::from_secs(5),
-            working_dir: None,
-            sandbox: &policy,
-            run_as_user: None,
-            agent_ns: None,
-            user_path_additions: &[],
-            stdin: None,
-            extra_env: &[],
-        })
-        .await
-        .expect("run_oneshot must succeed");
-        assert_eq!(
-            out.exit_code,
-            0,
-            "stderr: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert_eq!(out.stdout, b"abcde");
-    }
-
-    /// Second bash-only canary (`[[ ... ]]`) on the bash-vs-sh contract.
-    #[tokio::test]
-    async fn run_oneshot_supports_bash_double_bracket_test() {
-        let policy = disabled_policy();
-        let out = run_oneshot(OneshotOpts {
-            command: "if [[ 'foo' == 'foo' ]]; then printf 'match'; fi",
-            timeout: Duration::from_secs(5),
-            working_dir: None,
-            sandbox: &policy,
-            run_as_user: None,
-            agent_ns: None,
-            user_path_additions: &[],
-            stdin: None,
-            extra_env: &[],
-        })
-        .await
-        .expect("run_oneshot must succeed");
-        assert_eq!(
-            out.exit_code,
-            0,
-            "stderr: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert_eq!(out.stdout, b"match");
-    }
-
-    #[tokio::test]
-    async fn run_oneshot_scrubs_ams_secrets_end_to_end() {
+    async fn run_oneshot_scrubs_saturn_secrets_end_to_end() {
         let var = "SATURN_LEAK_CANARY_ONESHOT_E2E";
+        // SAFETY: single setter / single reader, distinctive name.
         unsafe {
             std::env::set_var(var, "should-not-leak");
         }
-
-        let policy = disabled_policy();
-        let out = run_oneshot(OneshotOpts {
-            command: &format!("printenv {} || echo MISSING", var),
-            timeout: Duration::from_secs(5),
-            working_dir: None,
-            sandbox: &policy,
-            run_as_user: None,
-            agent_ns: None,
-            user_path_additions: &[],
-            stdin: None,
-            extra_env: &[],
-        })
-        .await
-        .expect("spawn ok");
-
+        let policy = SandboxPolicy::default();
+        let command = format!("printenv {var} || echo MISSING");
+        let mut opts = opts_for(&policy, None, None, None);
+        opts.command = &command;
+        let out = run_oneshot(opts).await.expect("spawn ok");
         unsafe {
             std::env::remove_var(var);
         }
-
         assert_eq!(out.stdout, b"MISSING\n");
     }
 }

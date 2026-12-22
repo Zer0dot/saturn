@@ -1,214 +1,196 @@
 use crate::common::*;
-use axum::body::Body;
-use axum::http::{Method, Request, StatusCode};
+use axum::body::{Body, Bytes};
+use axum::http::{HeaderMap, Method, Request, StatusCode};
 use http_body_util::BodyExt;
 use saturn::config::Config;
+use saturn::db::{self, MessageSender, NewCallback, NewMessage};
+use saturn::events::SystemEvent;
+use serde_json::{json, Value};
 use tower::ServiceExt;
 
-#[tokio::test]
-async fn list_agents_empty() {
-    let (app, _pool, cookie) = test_app_authed().await;
-    let resp = app
-        .oneshot(get_req("/api/v1/agents", &cookie))
+async fn mark_terminated(pool: &sqlx::SqlitePool, agent_id: &str) {
+    let (idle, terminated) = (db::AgentStatus::Idle, db::AgentStatus::Terminated);
+    db::transition_agent_status(pool, agent_id, idle, terminated)
         .await
         .unwrap();
+}
 
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = body_json(resp).await;
-    assert_eq!(body, serde_json::json!([]));
+async fn user_id(user: &Api) -> String {
+    let me = user.get("/api/v1/me").await.ok();
+    me["id"].as_str().unwrap().to_string()
+}
+
+async fn answer(user: &Api, agent_id: &str, callback_id: &str, payload: &str) -> Reply {
+    let uri = format!("/api/v1/agents/{agent_id}/inbox");
+    let body = json!({ "payload": payload, "callback_id": callback_id });
+    user.post(&uri, body).await
+}
+
+/// Raw GET for byte-exact bodies (`Reply::text` is lossy UTF-8).
+async fn download(api: &Api, uri: &str) -> (StatusCode, HeaderMap, Bytes) {
+    let response = api.app.clone().oneshot(get_req(uri, &api.cookie)).await;
+    let response = response.unwrap();
+    let (status, headers) = (response.status(), response.headers().clone());
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (status, headers, bytes)
+}
+
+#[track_caller]
+fn assert_private_attachment(headers: &HeaderMap) {
+    assert_eq!(headers["cache-control"], "private, max-age=86400");
+    assert_eq!(headers["content-disposition"], "attachment");
+    assert_eq!(headers["x-content-type-options"], "nosniff");
 }
 
 #[tokio::test]
-async fn list_agents_filters() {
-    let (app, pool, cookie) = test_app_authed().await;
-    let a1 = create_test_agent(&pool, "Agent A", None).await;
-    let a2 = create_test_agent(&pool, "Agent B", None).await;
-
-    saturn::db::transition_agent_status(
-        &pool,
-        &a2.id,
-        saturn::db::AgentStatus::Idle,
-        saturn::db::AgentStatus::Terminated,
-    )
-    .await
-    .unwrap();
-
-    let resp = app
-        .oneshot(get_req("/api/v1/agents?status=idle", &cookie))
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = body_json(resp).await;
-    let agents = body.as_array().unwrap();
-    assert_eq!(agents.len(), 1);
-    assert_eq!(agents[0]["id"], a1.id);
-}
-
-#[tokio::test]
-async fn list_agents_invalid_status() {
-    let (app, _pool, cookie) = test_app_authed().await;
-    let resp = app
-        .oneshot(get_req("/api/v1/agents?status=bogus", &cookie))
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-    let body = body_json(resp).await;
-    assert_eq!(body["code"], "invalid_status");
-}
-
-#[tokio::test]
-async fn get_agent_found() {
-    let (app, pool, cookie) = test_app_authed().await;
+async fn list_get_and_terminate_agents() {
+    let (api, pool) = Api::authed().await;
+    assert_eq!(api.get("/api/v1/agents").await.ok(), json!([]));
     let agent = create_test_agent(&pool, "Test Agent", Some("researcher")).await;
+    let gone = create_test_agent(&pool, "Agent B", None).await;
+    mark_terminated(&pool, &gone.id).await;
 
-    let resp = app
-        .oneshot(get_req(&format!("/api/v1/agents/{}", agent.id), &cookie))
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = body_json(resp).await;
+    let idle = api.get("/api/v1/agents?status=idle").await.ok();
+    assert_eq!(idle.as_array().unwrap().len(), 1);
+    assert_eq!(idle[0]["id"], agent.id);
+    let body = api.get(&format!("/api/v1/agents/{}", agent.id)).await.ok();
     assert_eq!(body["id"], agent.id);
     assert_eq!(body["title"], "Test Agent");
     assert_eq!(body["role"], "researcher");
     assert_eq!(body["status"], "idle");
-}
 
-#[tokio::test]
-async fn get_agent_not_found() {
-    let (app, _pool, cookie) = test_app_authed().await;
-    let resp = app
-        .oneshot(get_req("/api/v1/agents/nonexistent-id", &cookie))
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
-}
-
-#[tokio::test]
-async fn terminate_agent_success() {
-    let (app, pool, cookie) = test_app_authed().await;
-    let agent = create_test_agent(&pool, "Doomed Agent", None).await;
-
-    let resp = app
-        .oneshot(req(
-            Method::POST,
-            &format!("/api/v1/agents/{}/terminate", agent.id),
-            &cookie,
-        ))
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = body_json(resp).await;
+    let uri = format!("/api/v1/agents/{}/terminate", agent.id);
+    let body = api.call(Method::POST, &uri, None).await.ok();
     assert_eq!(body["terminated"], true);
 }
 
 #[tokio::test]
-async fn terminate_already_terminated() {
-    let (app, pool, cookie) = test_app_authed().await;
-    let agent = create_test_agent(&pool, "Already Done", None).await;
-    saturn::db::transition_agent_status(
-        &pool,
-        &agent.id,
-        saturn::db::AgentStatus::Idle,
-        saturn::db::AgentStatus::Terminated,
-    )
-    .await
-    .unwrap();
+async fn agent_routes_reject_missing_terminated_and_invalid_targets() {
+    let (api, pool) = Api::authed().await;
+    let agent_a = create_test_agent(&pool, "Agent A", None).await;
+    let agent_b = create_test_agent(&pool, "Agent B", None).await;
+    let dead = create_test_agent(&pool, "Dead Agent", None).await;
+    mark_terminated(&pool, &dead.id).await;
+    let owned_by_a = create_test_message(&pool, &agent_a.id, "belongs to A").await;
+    let processed = create_test_message(&pool, &agent_a.id, "already done").await;
+    db::mark_message_processed(&pool, &processed.id)
+        .await
+        .unwrap();
+    let (a, b, dead) = (&agent_a.id, &agent_b.id, &dead.id);
+    let payload = || Some(json!({"payload": "test"}));
 
-    let resp = app
-        .oneshot(req(
+    for (method, uri, body, status, code) in [
+        (
+            Method::GET,
+            "/api/v1/agents?status=bogus".to_string(),
+            None,
+            StatusCode::BAD_REQUEST,
+            Some("invalid_status"),
+        ),
+        (
+            Method::GET,
+            "/api/v1/agents/nonexistent-id".to_string(),
+            None,
+            StatusCode::NOT_FOUND,
+            None,
+        ),
+        (
             Method::POST,
-            &format!("/api/v1/agents/{}/terminate", agent.id),
-            &cookie,
-        ))
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), StatusCode::CONFLICT);
-    let body = body_json(resp).await;
-    assert_eq!(body["code"], "already_terminated");
-}
-
-#[tokio::test]
-async fn terminate_not_found() {
-    let (app, _pool, cookie) = test_app_authed().await;
-    let resp = app
-        .oneshot(req(
+            "/api/v1/agents/nonexistent-id/terminate".to_string(),
+            None,
+            StatusCode::NOT_FOUND,
+            None,
+        ),
+        (
             Method::POST,
-            "/api/v1/agents/nonexistent-id/terminate",
-            &cookie,
-        ))
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+            format!("/api/v1/agents/{dead}/terminate"),
+            None,
+            StatusCode::CONFLICT,
+            Some("already_terminated"),
+        ),
+        (
+            Method::GET,
+            "/api/v1/agents/nonexistent/inbox".to_string(),
+            None,
+            StatusCode::NOT_FOUND,
+            None,
+        ),
+        (
+            Method::POST,
+            "/api/v1/agents/nonexistent/inbox".to_string(),
+            payload(),
+            StatusCode::NOT_FOUND,
+            None,
+        ),
+        (
+            Method::POST,
+            format!("/api/v1/agents/{dead}/inbox"),
+            payload(),
+            StatusCode::CONFLICT,
+            Some("agent_terminated"),
+        ),
+        (
+            Method::PUT,
+            format!("/api/v1/agents/{dead}"),
+            Some(json!({"title": "Nope"})),
+            StatusCode::CONFLICT,
+            Some("agent_terminated"),
+        ),
+        (
+            Method::DELETE,
+            format!("/api/v1/agents/{b}/inbox/{}", owned_by_a.id),
+            None,
+            StatusCode::FORBIDDEN,
+            Some("wrong_agent"),
+        ),
+        (
+            Method::DELETE,
+            format!("/api/v1/agents/{a}/inbox/{}", processed.id),
+            None,
+            StatusCode::CONFLICT,
+            Some("already_processed"),
+        ),
+        (
+            Method::GET,
+            "/api/v1/agents/nonexistent/callbacks".to_string(),
+            None,
+            StatusCode::NOT_FOUND,
+            None,
+        ),
+        (
+            Method::GET,
+            format!("/api/v1/agents/{a}/outbox?offset=-5"),
+            None,
+            StatusCode::BAD_REQUEST,
+            Some("invalid_query_param"),
+        ),
+    ] {
+        let reply = api.call(method, &uri, body).await;
+        match code {
+            Some(code) => {
+                reply.code(status, code);
+            }
+            None => {
+                reply.is(status);
+            }
+        }
+    }
 }
 
 #[tokio::test]
-async fn get_inbox_empty() {
-    let (app, pool, cookie) = test_app_authed().await;
+async fn inbox_outbox_and_delete_round_trip() {
+    let (api, pool) = Api::authed().await;
     let agent = create_test_agent(&pool, "Inbox Agent", None).await;
-
-    let resp = app
-        .oneshot(get_req(
-            &format!("/api/v1/agents/{}/inbox", agent.id),
-            &cookie,
-        ))
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = body_json(resp).await;
-    assert_eq!(body, serde_json::json!([]));
-}
-
-#[tokio::test]
-async fn get_inbox_with_messages() {
-    let (app, pool, cookie) = test_app_authed().await;
-    let agent = create_test_agent(&pool, "Inbox Agent", None).await;
+    let inbox = format!("/api/v1/agents/{}/inbox", agent.id);
+    assert_eq!(api.get(&inbox).await.ok(), json!([]));
     create_test_message(&pool, &agent.id, "Hello 1").await;
-    create_test_message(&pool, &agent.id, "Hello 2").await;
+    let doomed = create_test_message(&pool, &agent.id, "Hello 2").await;
 
-    let resp = app
-        .oneshot(get_req(
-            &format!("/api/v1/agents/{}/inbox", agent.id),
-            &cookie,
-        ))
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = body_json(resp).await;
-    assert_eq!(body.as_array().unwrap().len(), 2);
-}
-
-#[tokio::test]
-async fn get_inbox_wire_shape_excludes_legacy_from_agent() {
+    let rows = api.get(&inbox).await.ok();
+    let rows = rows.as_array().expect("inbox response is an array");
+    assert_eq!(rows.len(), 2);
     // Wire-shape pin: clients read `sender = {kind,id}`; no legacy `from_agent`.
-    let (app, pool, cookie) = test_app_authed().await;
-    let agent = create_test_agent(&pool, "Inbox Agent", None).await;
-    create_test_message(&pool, &agent.id, "hi").await;
-
-    let resp = app
-        .oneshot(get_req(
-            &format!("/api/v1/agents/{}/inbox", agent.id),
-            &cookie,
-        ))
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = body_json(resp).await;
-    let arr = body.as_array().expect("inbox response is an array");
-    let row = arr
-        .first()
-        .expect("inbox has one message")
-        .as_object()
-        .unwrap();
+    let row = rows[0].as_object().unwrap();
     assert!(
         row.get("from_agent").is_none(),
         "legacy from_agent field must not appear on the Message wire shape"
@@ -218,154 +200,66 @@ async fn get_inbox_wire_shape_excludes_legacy_from_agent() {
         "wire shape must carry typed sender"
     );
     assert_eq!(row["sender"]["kind"], "system");
-}
 
-#[tokio::test]
-async fn get_inbox_agent_not_found() {
-    let (app, _pool, cookie) = test_app_authed().await;
-    let resp = app
-        .oneshot(get_req("/api/v1/agents/nonexistent/inbox", &cookie))
+    let body = api
+        .post(&inbox, json!({"payload": "test message"}))
         .await
-        .unwrap();
-
-    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
-}
-
-#[tokio::test]
-async fn post_inbox_success() {
-    let (app, pool, cookie) = test_app_authed().await;
-    let agent = create_test_agent(&pool, "Receiver", None).await;
-
-    let resp = app
-        .oneshot(json_req(
-            Method::POST,
-            &format!("/api/v1/agents/{}/inbox", agent.id),
-            &cookie,
-            &serde_json::json!({"payload": "test message"}),
-        ))
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), StatusCode::CREATED);
-    let body = body_json(resp).await;
+        .is(StatusCode::CREATED);
     assert_eq!(body["to_agent"], agent.id);
     assert_eq!(body["payload"], "test message");
     assert_eq!(body["msg_type"], "standard");
-}
-
-#[tokio::test]
-async fn post_inbox_not_found() {
-    let (app, _pool, cookie) = test_app_authed().await;
-    let resp = app
-        .oneshot(json_req(
-            Method::POST,
-            "/api/v1/agents/nonexistent/inbox",
-            &cookie,
-            &serde_json::json!({"payload": "test"}),
-        ))
+    let uri = format!("/api/v1/agents/{}/priority", agent.id);
+    let body = api
+        .post(&uri, json!({"payload": "urgent!"}))
         .await
-        .unwrap();
-
-    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
-}
-
-#[tokio::test]
-async fn post_inbox_terminated() {
-    let (app, pool, cookie) = test_app_authed().await;
-    let agent = create_test_agent(&pool, "Dead Agent", None).await;
-    saturn::db::transition_agent_status(
-        &pool,
-        &agent.id,
-        saturn::db::AgentStatus::Idle,
-        saturn::db::AgentStatus::Terminated,
-    )
-    .await
-    .unwrap();
-
-    let resp = app
-        .oneshot(json_req(
-            Method::POST,
-            &format!("/api/v1/agents/{}/inbox", agent.id),
-            &cookie,
-            &serde_json::json!({"payload": "test"}),
-        ))
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), StatusCode::CONFLICT);
-    let body = body_json(resp).await;
-    assert_eq!(body["code"], "agent_terminated");
-}
-
-#[tokio::test]
-async fn post_priority_success() {
-    let (app, pool, cookie) = test_app_authed().await;
-    let agent = create_test_agent(&pool, "Priority Agent", None).await;
-
-    let resp = app
-        .oneshot(json_req(
-            Method::POST,
-            &format!("/api/v1/agents/{}/priority", agent.id),
-            &cookie,
-            &serde_json::json!({"payload": "urgent!"}),
-        ))
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), StatusCode::CREATED);
-    let body = body_json(resp).await;
+        .is(StatusCode::CREATED);
     assert_eq!(body["msg_type"], "standard");
     assert_eq!(body["urgency"], "priority");
     assert_eq!(body["payload"], "urgent!");
+
+    let deleted = api.delete(&format!("{inbox}/{}", doomed.id)).await.ok();
+    assert_eq!(deleted["deleted"], true);
+
+    let receiver = create_test_agent(&pool, "Receiver", None).await;
+    let sender = MessageSender::Agent(agent.id.clone());
+    for payload in ["outbox msg 1", "outbox msg 2"] {
+        let message = NewMessage::new(&sender, &receiver.id, payload);
+        db::create_message(&pool, message).await.unwrap();
+    }
+    let outbox = format!("/api/v1/agents/{}/outbox", agent.id);
+    assert_eq!(api.get(&outbox).await.ok().as_array().unwrap().len(), 2);
 }
 
 /// Pins the urgency clause in `list_ready_agents`: if it drifts,
 /// workstreamed agents silently never wake on urgent traffic.
 #[tokio::test]
 async fn priority_message_bypasses_workstream_filter_in_list_ready_agents() {
-    let pool = crate::common::test_pool().await;
-
+    let pool = test_pool().await;
     // `create_agent` hardcodes workstream=NULL; set the tag explicitly.
     let agent = create_test_agent(&pool, "WorkstreamedAgent", None).await;
-    saturn::db::set_agent_workstream(&pool, &agent.id, Some("alpha"))
+    db::set_agent_workstream(&pool, &agent.id, Some("alpha"))
         .await
         .unwrap();
+    let is_ready = || async {
+        let ready = db::list_ready_agents(&pool).await.unwrap();
+        ready.iter().any(|r| r.agent.id == agent.id)
+    };
 
-    saturn::db::create_message(
-        &pool,
-        saturn::db::NewMessage {
-            workstream: None, // no workstream tag → does not match 'alpha'
-            ..saturn::db::NewMessage::new(
-                &saturn::db::MessageSender::System,
-                &agent.id,
-                "standard out-of-stream",
-            )
-        },
-    )
-    .await
-    .unwrap();
-    let ready = saturn::db::list_ready_agents(&pool).await.unwrap();
+    // No workstream tag → does not match 'alpha'.
+    let standard = NewMessage::new(&MessageSender::System, &agent.id, "standard out-of-stream");
+    db::create_message(&pool, standard).await.unwrap();
     assert!(
-        !ready.iter().any(|r| r.agent.id == agent.id),
+        !is_ready().await,
         "Standard out-of-workstream message must NOT make a workstreamed agent ready"
     );
 
-    saturn::db::create_message(
-        &pool,
-        saturn::db::NewMessage {
-            urgency: saturn::db::Urgency::Priority,
-            ..saturn::db::NewMessage::new(
-                &saturn::db::MessageSender::System,
-                &agent.id,
-                "priority out-of-stream",
-            )
-        },
-    )
-    .await
-    .unwrap();
-    let ready = saturn::db::list_ready_agents(&pool).await.unwrap();
+    let urgent = NewMessage {
+        urgency: db::Urgency::Priority,
+        ..NewMessage::new(&MessageSender::System, &agent.id, "priority out-of-stream")
+    };
+    db::create_message(&pool, urgent).await.unwrap();
     assert!(
-        ready.iter().any(|r| r.agent.id == agent.id),
+        is_ready().await,
         "urgent message must bypass workstream filter — `list_ready_agents` must test m.urgency"
     );
 }
@@ -375,28 +269,19 @@ async fn priority_message_bypasses_workstream_filter_in_list_ready_agents() {
 /// a workstreamed recipient ready — else asks sit undispatched forever.
 #[tokio::test]
 async fn out_of_stream_callback_request_makes_workstreamed_agent_ready() {
-    let pool = crate::common::test_pool().await;
+    let pool = test_pool().await;
     let agent = create_test_agent(&pool, "WorkstreamedAskee", None).await;
-    saturn::db::set_agent_workstream(&pool, &agent.id, Some("alpha"))
+    db::set_agent_workstream(&pool, &agent.id, Some("alpha"))
         .await
         .unwrap();
+    let request = NewMessage {
+        msg_type: db::MessageType::CallbackRequest,
+        workstream: Some("beta"), // sender's workstream ≠ recipient's
+        ..NewMessage::new(&MessageSender::System, &agent.id, "please answer")
+    };
+    db::create_message(&pool, request).await.unwrap();
 
-    saturn::db::create_message(
-        &pool,
-        saturn::db::NewMessage {
-            msg_type: saturn::db::MessageType::CallbackRequest,
-            workstream: Some("beta"), // sender's workstream ≠ recipient's
-            ..saturn::db::NewMessage::new(
-                &saturn::db::MessageSender::System,
-                &agent.id,
-                "please answer",
-            )
-        },
-    )
-    .await
-    .unwrap();
-
-    let ready = saturn::db::list_ready_agents(&pool).await.unwrap();
+    let ready = db::list_ready_agents(&pool).await.unwrap();
     assert!(
         ready.iter().any(|r| r.agent.id == agent.id),
         "out-of-stream callback_request must make a workstreamed agent ready"
@@ -409,58 +294,30 @@ async fn out_of_stream_callback_request_makes_workstreamed_agent_ready() {
 /// the sender check must read m.sender_kind, not the msg class.
 #[tokio::test]
 async fn list_ready_agents_flags_user_priority_and_orders_it_first() {
-    let pool = crate::common::test_pool().await;
+    let pool = test_pool().await;
     let normal = create_test_agent(&pool, "NormalReady", None).await;
     let agent_urgent = create_test_agent(&pool, "AgentUrgent", None).await;
     let user_urgent = create_test_agent(&pool, "UserUrgent", None).await;
     let user_normal = create_test_agent(&pool, "UserNormal", None).await;
-    let user = saturn::db::create_user(&pool, "alice").await.unwrap();
+    let user = db::create_user(&pool, "alice").await.unwrap();
+    let agent = MessageSender::Agent(normal.id.clone());
+    let user = MessageSender::User(user.id.clone());
+    let (plain, urgent) = (db::Urgency::Normal, db::Urgency::Priority);
 
-    saturn::db::create_message(
-        &pool,
-        saturn::db::NewMessage::new(&saturn::db::MessageSender::System, &normal.id, "plain work"),
-    )
-    .await
-    .unwrap();
-    saturn::db::create_message(
-        &pool,
-        saturn::db::NewMessage {
-            urgency: saturn::db::Urgency::Priority,
-            ..saturn::db::NewMessage::new(
-                &saturn::db::MessageSender::Agent(normal.id.clone()),
-                &agent_urgent.id,
-                "agent urgent",
-            )
-        },
-    )
-    .await
-    .unwrap();
-    saturn::db::create_message(
-        &pool,
-        saturn::db::NewMessage {
-            urgency: saturn::db::Urgency::Priority,
-            ..saturn::db::NewMessage::new(
-                &saturn::db::MessageSender::User(user.id.clone()),
-                &user_urgent.id,
-                "user urgent",
-            )
-        },
-    )
-    .await
-    .unwrap();
+    for (from, to, urgency, payload) in [
+        (&MessageSender::System, &normal, plain, "plain work"),
+        (&agent, &agent_urgent, urgent, "agent urgent"),
+        (&user, &user_urgent, urgent, "user urgent"),
+        (&user, &user_normal, plain, "user normal"),
+    ] {
+        let message = NewMessage {
+            urgency,
+            ..NewMessage::new(from, &to.id, payload)
+        };
+        db::create_message(&pool, message).await.unwrap();
+    }
 
-    saturn::db::create_message(
-        &pool,
-        saturn::db::NewMessage::new(
-            &saturn::db::MessageSender::User(user.id.clone()),
-            &user_normal.id,
-            "user normal",
-        ),
-    )
-    .await
-    .unwrap();
-
-    let ready = saturn::db::list_ready_agents(&pool).await.unwrap();
+    let ready = db::list_ready_agents(&pool).await.unwrap();
     assert_eq!(ready.len(), 4);
     // Prefix order pins the SQL urgent pre-sort: user-priority first, then the
     // machine-urgent agent, ahead of the normal-tier agents.
@@ -482,500 +339,192 @@ async fn list_ready_agents_flags_user_priority_and_orders_it_first() {
     );
 }
 
+/// Per-agent callbacks split obligations from awaiting and carry `purpose`,
+/// same shape as `/callbacks/pending`.
 #[tokio::test]
-async fn get_outbox() {
-    let (app, pool, cookie) = test_app_authed().await;
-    let sender = create_test_agent(&pool, "Sender", None).await;
-    let receiver = create_test_agent(&pool, "Receiver", None).await;
-
-    saturn::db::create_message(
-        &pool,
-        saturn::db::NewMessage::new(
-            &saturn::db::MessageSender::Agent(sender.id.clone()),
-            &receiver.id,
-            "outbox msg 1",
-        ),
-    )
-    .await
-    .unwrap();
-    saturn::db::create_message(
-        &pool,
-        saturn::db::NewMessage::new(
-            &saturn::db::MessageSender::Agent(sender.id.clone()),
-            &receiver.id,
-            "outbox msg 2",
-        ),
-    )
-    .await
-    .unwrap();
-
-    let resp = app
-        .oneshot(get_req(
-            &format!("/api/v1/agents/{}/outbox", sender.id),
-            &cookie,
-        ))
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = body_json(resp).await;
-    assert_eq!(body.as_array().unwrap().len(), 2);
-}
-
-#[tokio::test]
-async fn delete_message_success() {
-    let (app, pool, cookie) = test_app_authed().await;
-    let agent = create_test_agent(&pool, "Delete Agent", None).await;
-    let msg = create_test_message(&pool, &agent.id, "to delete").await;
-
-    let resp = app
-        .oneshot(req(
-            Method::DELETE,
-            &format!("/api/v1/agents/{}/inbox/{}", agent.id, msg.id),
-            &cookie,
-        ))
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = body_json(resp).await;
-    assert_eq!(body["deleted"], true);
-}
-
-#[tokio::test]
-async fn delete_message_wrong_agent() {
-    let (app, pool, cookie) = test_app_authed().await;
-    let agent_a = create_test_agent(&pool, "Agent A", None).await;
-    let agent_b = create_test_agent(&pool, "Agent B", None).await;
-    let msg = create_test_message(&pool, &agent_a.id, "belongs to A").await;
-
-    let resp = app
-        .oneshot(req(
-            Method::DELETE,
-            &format!("/api/v1/agents/{}/inbox/{}", agent_b.id, msg.id),
-            &cookie,
-        ))
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
-    let body = body_json(resp).await;
-    assert_eq!(body["code"], "wrong_agent");
-}
-
-#[tokio::test]
-async fn delete_message_already_processed() {
-    let (app, pool, cookie) = test_app_authed().await;
-    let agent = create_test_agent(&pool, "Processed Agent", None).await;
-    let msg = create_test_message(&pool, &agent.id, "already done").await;
-    saturn::db::mark_message_processed(&pool, &msg.id)
-        .await
-        .unwrap();
-
-    let resp = app
-        .oneshot(req(
-            Method::DELETE,
-            &format!("/api/v1/agents/{}/inbox/{}", agent.id, msg.id),
-            &cookie,
-        ))
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), StatusCode::CONFLICT);
-    let body = body_json(resp).await;
-    assert_eq!(body["code"], "already_processed");
-}
-
-#[tokio::test]
-async fn get_callbacks_empty() {
-    let (app, pool, cookie) = test_app_authed().await;
-    let agent = create_test_agent(&pool, "CB Agent", None).await;
-
-    let resp = app
-        .oneshot(get_req(
-            &format!("/api/v1/agents/{}/callbacks", agent.id),
-            &cookie,
-        ))
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = body_json(resp).await;
-    assert_eq!(body["obligations"], serde_json::json!([]));
-    assert_eq!(body["awaiting"], serde_json::json!([]));
-}
-
-#[tokio::test]
-async fn get_callbacks_with_data() {
-    let (app, pool, cookie) = test_app_authed().await;
+async fn agent_callbacks_split_obligations_and_carry_purpose() {
+    let (api, pool) = Api::authed().await;
     let requester = create_test_agent(&pool, "Requester", None).await;
     let responder = create_test_agent(&pool, "Responder", None).await;
+    let callbacks = |id: &str| format!("/api/v1/agents/{id}/callbacks");
+    let body = api.get(&callbacks(&responder.id)).await.ok();
+    assert_eq!(body["obligations"], json!([]));
+    assert_eq!(body["awaiting"], json!([]));
 
     // Requester waits; responder must fulfill.
     create_test_callback(&pool, &requester.id, Some(&responder.id), 120).await;
-
-    let resp = app
-        .oneshot(get_req(
-            &format!("/api/v1/agents/{}/callbacks", responder.id),
-            &cookie,
-        ))
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = body_json(resp).await;
+    let body = api.get(&callbacks(&responder.id)).await.ok();
     assert_eq!(body["obligations"].as_array().unwrap().len(), 1);
-    assert_eq!(body["awaiting"], serde_json::json!([]));
-}
-
-/// Per-agent callbacks must carry `purpose`, same shape as `/callbacks/pending`.
-#[tokio::test]
-async fn get_callbacks_endpoint_carries_purpose_for_credential_callbacks() {
-    let (app, pool, cookie) = test_app_authed().await;
-    let requester = create_test_agent(&pool, "Requester", None).await;
+    assert_eq!(body["awaiting"], json!([]));
 
     // User-facing credential callback (to_agent=None, purpose set) → awaiting.
-    saturn::db::create_callback(
-        &pool,
-        saturn::db::NewCallback {
-            question: Some("Paste the credential"),
-            purpose: Some(saturn::db::CredentialPurpose::Integration.as_str()),
-            purpose_ref: Some("int-id-here"),
-            ..saturn::db::NewCallback::new(
-                &saturn::db::MessageSender::Agent(requester.id.clone()),
-                None,
-                3600,
-            )
-        },
-    )
-    .await
-    .unwrap();
-
-    let resp = app
-        .oneshot(get_req(
-            &format!("/api/v1/agents/{}/callbacks", requester.id),
-            &cookie,
-        ))
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = body_json(resp).await;
+    let asker = create_test_agent(&pool, "Credential asker", None).await;
+    let from = MessageSender::Agent(asker.id.clone());
+    let credential = NewCallback {
+        question: Some("Paste the credential"),
+        purpose: Some(db::CredentialPurpose::Integration.as_str()),
+        purpose_ref: Some("int-id-here"),
+        ..NewCallback::new(&from, None, 3600)
+    };
+    db::create_callback(&pool, credential).await.unwrap();
+    let body = api.get(&callbacks(&asker.id)).await.ok();
     let awaiting = body["awaiting"].as_array().unwrap();
     assert_eq!(
         awaiting.len(),
         1,
         "credential callback should appear in awaiting"
     );
-    assert_eq!(awaiting[0]["purpose"], "integration_credential");
+    let callback = awaiting[0].as_object().unwrap();
+    assert_eq!(callback["purpose"], "integration_credential");
     assert!(
-        awaiting[0].as_object().unwrap().contains_key("purpose"),
+        callback.contains_key("purpose"),
         "purpose key must always be present on the Callback wire shape"
     );
-
     // Wire-shape pin: `asker = {kind,id}` only; no legacy from_agent/from_user_id.
-    assert_eq!(awaiting[0]["asker"]["kind"], "agent");
-    assert_eq!(awaiting[0]["asker"]["id"], requester.id);
+    assert_eq!(callback["asker"]["kind"], "agent");
+    assert_eq!(callback["asker"]["id"], asker.id);
     assert!(
-        awaiting[0].as_object().unwrap().get("from_agent").is_none(),
+        callback.get("from_agent").is_none(),
         "legacy from_agent field must not appear on the Callback wire shape"
     );
     assert!(
-        awaiting[0]
-            .as_object()
-            .unwrap()
-            .get("from_user_id")
-            .is_none(),
+        callback.get("from_user_id").is_none(),
         "legacy from_user_id field must not appear on the Callback wire shape"
     );
 }
 
 #[tokio::test]
-async fn get_callbacks_not_found() {
-    let (app, _pool, cookie) = test_app_authed().await;
-    let resp = app
-        .oneshot(get_req("/api/v1/agents/nonexistent/callbacks", &cookie))
-        .await
-        .unwrap();
+async fn workstreams_list_and_members() {
+    let (api, pool) = Api::authed().await;
+    assert_eq!(api.get("/api/v1/workstreams").await.ok(), json!([]));
+    let backend = create_test_agent(&pool, "Backend Dev", None).await;
+    let frontend = create_test_agent(&pool, "Frontend Dev", None).await;
+    for (agent, workstream) in [(&backend, "backend"), (&frontend, "frontend")] {
+        db::set_agent_workstream(&pool, &agent.id, Some(workstream))
+            .await
+            .unwrap();
+    }
 
-    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
-}
-
-#[tokio::test]
-async fn list_workstreams_empty() {
-    let (app, _pool, cookie) = test_app_authed().await;
-    let resp = app
-        .oneshot(get_req("/api/v1/workstreams", &cookie))
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = body_json(resp).await;
-    assert_eq!(body, serde_json::json!([]));
-}
-
-#[tokio::test]
-async fn list_workstreams_with_data() {
-    let (app, pool, cookie) = test_app_authed().await;
-    let agent = create_test_agent(&pool, "Backend Dev", None).await;
-    saturn::db::set_agent_workstream(&pool, &agent.id, Some("backend"))
-        .await
-        .unwrap();
-
-    let resp = app
-        .oneshot(get_req("/api/v1/workstreams", &cookie))
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = body_json(resp).await;
-    let ws = body.as_array().unwrap();
-    assert_eq!(ws.len(), 1);
-    assert_eq!(ws[0]["id"], "backend");
-    assert_eq!(ws[0]["agent_count"], 1);
-}
-
-#[tokio::test]
-async fn get_workstream_agents() {
-    let (app, pool, cookie) = test_app_authed().await;
-    let agent = create_test_agent(&pool, "Frontend Dev", None).await;
-    saturn::db::set_agent_workstream(&pool, &agent.id, Some("frontend"))
-        .await
-        .unwrap();
-
-    let resp = app
-        .oneshot(get_req("/api/v1/workstreams/frontend/agents", &cookie))
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = body_json(resp).await;
-    let agents = body.as_array().unwrap();
+    let ws = api.get("/api/v1/workstreams").await.ok();
+    let ws = ws.as_array().unwrap();
+    assert_eq!(ws.len(), 2);
+    let entry = ws.iter().find(|w| w["id"] == "backend").unwrap();
+    assert_eq!(entry["agent_count"], 1);
+    let agents = api.get("/api/v1/workstreams/frontend/agents").await.ok();
+    let agents = agents.as_array().unwrap();
     assert_eq!(agents.len(), 1);
-    assert_eq!(agents[0]["id"], agent.id);
+    assert_eq!(agents[0]["id"], frontend.id);
 }
 
 #[tokio::test]
-async fn graph_empty() {
-    let (app, _pool, cookie) = test_app_authed().await;
-    let resp = app
-        .oneshot(get_req("/api/v1/graph", &cookie))
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = body_json(resp).await;
-    assert_eq!(body["nodes"], serde_json::json!([]));
-    assert_eq!(body["edges"], serde_json::json!([]));
-}
-
-#[tokio::test]
-async fn graph_carries_the_per_agent_model_override() {
-    // The composer reads the node's model to warn before sending an image to a
-    // model that can't see one; `null` means the agent runs the default tier.
-    let (app, pool, cookie) = test_app_authed().await;
-    saturn::db::create_agent(
-        &pool,
-        saturn::db::NewAgent {
-            model: Some("deepseek::deepseek-v4-flash"),
-            ..saturn::db::NewAgent::new("Pinned")
-        },
-    )
-    .await
-    .unwrap();
-    let inherits = create_test_agent(&pool, "Inherits", None).await;
-
-    let resp = app
-        .oneshot(get_req("/api/v1/graph", &cookie))
-        .await
-        .unwrap();
-    let body = body_json(resp).await;
-    let nodes = body["nodes"].as_array().unwrap();
-    let node = |title: &str| {
-        nodes
-            .iter()
-            .find(|n| n["title"] == title)
-            .unwrap_or_else(|| panic!("{title} present"))
-    };
-    assert_eq!(node("Pinned")["model"], "deepseek::deepseek-v4-flash");
-    assert_eq!(node("Inherits")["model"], serde_json::Value::Null);
-    assert_eq!(node("Inherits")["id"], inherits.id);
-}
-
-#[tokio::test]
-async fn graph_with_agents() {
-    let (app, pool, cookie) = test_app_authed().await;
+async fn graph_nodes_and_edges() {
+    let (api, pool) = Api::authed().await;
+    let empty = api.get("/api/v1/graph").await.ok();
+    assert_eq!(empty["nodes"], json!([]));
+    assert_eq!(empty["edges"], json!([]));
     let a1 = create_test_agent(&pool, "Node A", None).await;
     let a2 = create_test_agent(&pool, "Node B", None).await;
+    for (from, to) in [(&a1, &a2), (&a2, &a1)] {
+        let from = MessageSender::Agent(from.id.clone());
+        let message = NewMessage::new(&from, &to.id, "hello");
+        db::create_message(&pool, message).await.unwrap();
+    }
 
-    saturn::db::create_message(
-        &pool,
-        saturn::db::NewMessage::new(
-            &saturn::db::MessageSender::Agent(a1.id.clone()),
-            &a2.id,
-            "hello from A",
-        ),
-    )
-    .await
-    .unwrap();
-    saturn::db::create_message(
-        &pool,
-        saturn::db::NewMessage::new(
-            &saturn::db::MessageSender::Agent(a2.id.clone()),
-            &a1.id,
-            "hello from B",
-        ),
-    )
-    .await
-    .unwrap();
-
-    let nodes_only = app
-        .clone()
-        .oneshot(get_req("/api/v1/graph?nodes_only=true", &cookie))
-        .await
-        .unwrap();
-    assert_eq!(nodes_only.status(), StatusCode::OK);
-    let slim = body_json(nodes_only).await;
-    assert_eq!(slim["edges"], serde_json::json!([]));
-
-    let resp = app
-        .oneshot(get_req("/api/v1/graph", &cookie))
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = body_json(resp).await;
-    let nodes = body["nodes"].as_array().unwrap();
+    let slim = api.get("/api/v1/graph?nodes_only=true").await.ok();
+    assert_eq!(slim["edges"], json!([]));
+    let body = api.get("/api/v1/graph").await.ok();
     let edges = body["edges"].as_array().unwrap();
-    assert_eq!(nodes.len(), 2);
+    assert_eq!(body["nodes"].as_array().unwrap().len(), 2);
     assert_eq!(slim["nodes"], body["nodes"]);
     assert_eq!(edges.len(), 2); // A->B and B->A
-                                // New liveness counters default to 0/match DB state.
     for edge in edges {
         assert!(edge["unprocessed_count"].is_number());
         assert_eq!(edge["pending_callback_count"], 0);
     }
 }
 
-/// Edges with unprocessed inbox messages report unprocessed_count > 0 so the
-/// visualizer keeps them visible past its 15-min fade TTL.
+/// Edge liveness counters: unprocessed inbox messages keep an edge visible
+/// past the visualizer's fade TTL; an open agent-to-agent obligation counts
+/// on the asker→responder edge; user-facing (ask_user) callbacks live
+/// outside the agent graph and count on no edge.
 #[tokio::test]
-async fn graph_reports_unprocessed_count() {
-    let (app, pool, cookie) = test_app_authed().await;
-    let a1 = create_test_agent(&pool, "Sender", None).await;
-    let a2 = create_test_agent(&pool, "Receiver", None).await;
-
-    for _ in 0..3 {
-        saturn::db::create_message(
-            &pool,
-            saturn::db::NewMessage::new(
-                &saturn::db::MessageSender::Agent(a1.id.clone()),
-                &a2.id,
-                "work to do",
-            ),
-        )
-        .await
-        .unwrap();
-    }
-
-    let resp = app
-        .oneshot(get_req("/api/v1/graph", &cookie))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = body_json(resp).await;
-    let edges = body["edges"].as_array().unwrap();
-    let edge = edges
-        .iter()
-        .find(|e| e["from"] == a1.id && e["to"] == a2.id)
-        .expect("expected A->B edge");
-    assert_eq!(edge["message_count"], 3);
-    assert_eq!(edge["unprocessed_count"], 3);
-    assert_eq!(edge["pending_callback_count"], 0);
-}
-
-/// An open agent-to-agent callback obligation surfaces as
-/// pending_callback_count > 0 on the sender→receiver edge.
-#[tokio::test]
-async fn graph_reports_pending_callback_count() {
-    let (app, pool, cookie) = test_app_authed().await;
+async fn graph_edges_count_unprocessed_and_pending_agent_callbacks() {
+    let (api, pool) = Api::authed().await;
+    let sender = create_test_agent(&pool, "Sender", None).await;
+    let receiver = create_test_agent(&pool, "Receiver", None).await;
     let asker = create_test_agent(&pool, "Asker", None).await;
     let responder = create_test_agent(&pool, "Responder", None).await;
+    let user_asker = create_test_agent(&pool, "UserAsker", None).await;
+    let other = create_test_agent(&pool, "Other", None).await;
+    let from = |agent: &db::Agent| MessageSender::Agent(agent.id.clone());
+    let (from_sender, from_asker) = (from(&sender), from(&asker));
+    let from_user_asker = from(&user_asker);
 
+    for _ in 0..3 {
+        let work = NewMessage::new(&from_sender, &receiver.id, "work to do");
+        db::create_message(&pool, work).await.unwrap();
+    }
     // The graph's edges are keyed off messages, so send one to seed the edge.
-    saturn::db::create_message(
-        &pool,
-        saturn::db::NewMessage {
-            msg_type: saturn::db::MessageType::CallbackRequest,
-            ..saturn::db::NewMessage::new(
-                &saturn::db::MessageSender::Agent(asker.id.clone()),
-                &responder.id,
-                "please do the thing",
-            )
-        },
-    )
-    .await
-    .unwrap();
+    let request = NewMessage {
+        msg_type: db::MessageType::CallbackRequest,
+        ..NewMessage::new(&from_asker, &responder.id, "please do the thing")
+    };
+    db::create_message(&pool, request).await.unwrap();
     create_test_callback(&pool, &asker.id, Some(&responder.id), 60).await;
+    let hi = NewMessage::new(&from_user_asker, &other.id, "hi");
+    db::create_message(&pool, hi).await.unwrap();
+    ask_callback(&pool, &from_user_asker, None, 60, "?").await;
 
-    let resp = app
-        .oneshot(get_req("/api/v1/graph", &cookie))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = body_json(resp).await;
+    let body = api.get("/api/v1/graph").await.ok();
     let edges = body["edges"].as_array().unwrap();
-    let edge = edges
-        .iter()
-        .find(|e| e["from"] == asker.id && e["to"] == responder.id)
-        .expect("expected asker->responder edge");
-    assert_eq!(edge["pending_callback_count"], 1);
+    let edge = |a: &db::Agent, b: &db::Agent| {
+        edges
+            .iter()
+            .find(|e| e["from"] == a.id && e["to"] == b.id)
+            .unwrap_or_else(|| panic!("expected {}->{} edge", a.title, b.title))
+    };
+    let work = edge(&sender, &receiver);
+    assert_eq!(work["message_count"], 3);
+    assert_eq!(work["unprocessed_count"], 3);
+    assert_eq!(work["pending_callback_count"], 0);
+    assert_eq!(edge(&asker, &responder)["pending_callback_count"], 1);
+    for e in edges {
+        if e["from"] != asker.id {
+            assert_eq!(
+                e["pending_callback_count"], 0,
+                "user-facing callback must not surface on agent-agent edges"
+            );
+        }
+    }
 }
 
-/// User-facing (ask_user) callbacks must not contribute to agent-agent edge
-/// counters — they live outside the agent graph.
+/// Graph nodes carry the per-agent model (`null` = default tier, read by the
+/// composer's image warning) and the avatar path.
 #[tokio::test]
-async fn graph_ignores_user_facing_callbacks() {
-    let (app, pool, cookie) = test_app_authed().await;
-    let asker = create_test_agent(&pool, "UserAsker", None).await;
-    // Seed the graph with at least one edge for deterministic inspection.
-    let other = create_test_agent(&pool, "Other", None).await;
-    saturn::db::create_message(
-        &pool,
-        saturn::db::NewMessage::new(
-            &saturn::db::MessageSender::Agent(asker.id.clone()),
-            &other.id,
-            "hi",
-        ),
-    )
-    .await
-    .unwrap();
-    saturn::db::create_callback(
-        &pool,
-        saturn::db::NewCallback {
-            question: Some("?"),
-            ..saturn::db::NewCallback::new(
-                &saturn::db::MessageSender::Agent(asker.id.clone()),
-                None,
-                60,
-            )
-        },
-    )
-    .await
-    .unwrap();
+async fn graph_nodes_carry_model_override_and_avatar_path() {
+    let (api, pool) = Api::authed().await;
+    let pinned = db::NewAgent {
+        model: Some("deepseek::deepseek-v4-flash"),
+        ..db::NewAgent::new("Pinned")
+    };
+    let pinned = db::create_agent(&pool, pinned).await.unwrap();
+    let bare = create_test_agent(&pool, "Inherits", None).await;
+    let avatar = json!({
+        "avatar_path": "data/uploads/abc123.png",
+        "avatar_source_path": "data/uploads/def456.jpg",
+        "avatar_transform": {"x": 0.0, "y": 0.0, "zoom": 1.0},
+    });
+    let uri = format!("/api/v1/agents/{}", pinned.id);
+    api.put(&uri, avatar).await.ok();
 
-    let resp = app
-        .oneshot(get_req("/api/v1/graph", &cookie))
-        .await
-        .unwrap();
-    let body = body_json(resp).await;
-    let edges = body["edges"].as_array().unwrap();
-    for edge in edges {
-        assert_eq!(
-            edge["pending_callback_count"], 0,
-            "user-facing callback must not surface on agent-agent edges"
-        );
-    }
+    let body = api.get("/api/v1/graph").await.ok();
+    let nodes = body["nodes"].as_array().unwrap();
+    let node = |id: &str| nodes.iter().find(|n| n["id"] == id).unwrap();
+    assert_eq!(node(&pinned.id)["model"], "deepseek::deepseek-v4-flash");
+    assert_eq!(node(&pinned.id)["avatar_path"], "data/uploads/abc123.png");
+    assert_eq!(node(&bare.id)["model"], Value::Null);
+    assert_eq!(node(&bare.id)["title"], "Inherits");
+    assert!(node(&bare.id)["avatar_path"].is_null());
 }
 
 #[tokio::test]
@@ -985,7 +534,7 @@ async fn arbitrary_upload_types_remain_downloadable_without_private_path_access(
     config.uploads.dir = dir.path().join("uploads").to_string_lossy().into_owned();
     std::fs::create_dir_all(&config.uploads.dir).unwrap();
     let (app, _pool) = test_app_with_config(config).await;
-    let cookie = make_test_cookie(&app, "file_tester").await.unwrap();
+    let api = Api::login(&app, "file_tester").await;
     for (name, data, mime) in [
         ("score.mid", b"MThd\0\0\xffMTrk".as_slice(), "audio/mid"),
         (
@@ -1003,282 +552,137 @@ async fn arbitrary_upload_types_remain_downloadable_without_private_path_access(
         let request = Request::builder()
             .method(Method::POST)
             .uri("/api/v1/files")
-            .header("cookie", &cookie)
+            .header("cookie", &api.cookie)
             .header(
                 "content-type",
                 format!("multipart/form-data; boundary={boundary}"),
             )
             .body(Body::from(payload))
             .unwrap();
-        let resp = app.clone().oneshot(request).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::CREATED, "{name}");
-        let json = body_json(resp).await;
-        assert_eq!(json["mime_type"], mime, "{name}");
-        let filename = std::path::Path::new(json["path"].as_str().unwrap())
+        let reply = api.send(request).await;
+        assert_eq!(reply.status, StatusCode::CREATED, "{name}");
+        assert_eq!(reply.body["mime_type"], mime, "{name}");
+        let filename = std::path::Path::new(reply.body["path"].as_str().unwrap())
             .file_name()
             .unwrap()
             .to_str()
-            .unwrap();
-        let uri = format!("/api/v1/files/{filename}");
-        assert_eq!(
-            app.clone()
-                .oneshot(get_req(&uri, ""))
-                .await
-                .unwrap()
-                .status(),
-            StatusCode::UNAUTHORIZED
-        );
-        let resp = app.clone().oneshot(get_req(&uri, &cookie)).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        assert_eq!(resp.headers()["content-type"], mime);
-        assert_eq!(resp.headers()["cache-control"], "private, max-age=86400");
-        assert_eq!(resp.headers()["content-disposition"], "attachment");
-        assert_eq!(resp.headers()["x-content-type-options"], "nosniff");
-        assert_eq!(
-            &resp.into_body().collect().await.unwrap().to_bytes()[..],
-            data
-        );
-    }
-    assert_ne!(
-        app.oneshot(get_req("/api/v1/files/../saturn.db", &cookie))
-            .await
             .unwrap()
-            .status(),
-        StatusCode::OK
-    );
+            .to_string();
+        let uri = format!("/api/v1/files/{filename}");
+        Api::anon(&app).get(&uri).await.is(StatusCode::UNAUTHORIZED);
+        let (status, headers, bytes) = download(&api, &uri).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers["content-type"], mime);
+        assert_private_attachment(&headers);
+        assert_eq!(&bytes[..], data);
+    }
+    let traversal = api.get("/api/v1/files/../saturn.db").await;
+    assert_ne!(traversal.status, StatusCode::OK);
 }
 
 #[tokio::test]
-async fn serve_file_success() {
+async fn serve_file_from_uploads_dir_only() {
     let dir = tempfile::tempdir().unwrap();
-    let file_path = dir.path().join("test.png");
-    std::fs::write(&file_path, b"fake png data").unwrap();
-
-    let mut config = Config::default();
-    config.uploads.dir = dir.path().to_string_lossy().to_string();
-    let (app, _pool) = test_app_with_config(config).await;
-    let cookie = make_test_cookie(&app, "test_user").await.unwrap();
-
-    let unauthenticated = app
-        .clone()
-        .oneshot(get_req("/api/v1/files/test.png", ""))
-        .await
-        .unwrap();
-    assert_eq!(unauthenticated.status(), StatusCode::UNAUTHORIZED);
-
-    let resp = app
-        .oneshot(get_req("/api/v1/files/test.png", &cookie))
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), StatusCode::OK);
-    let content_type = resp
-        .headers()
-        .get("content-type")
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .to_string();
-    assert!(
-        content_type.contains("image/png"),
-        "expected image/png, got {}",
-        content_type
-    );
-    assert_eq!(resp.headers()["cache-control"], "private, max-age=86400");
-    assert_eq!(resp.headers()["content-disposition"], "attachment");
-    assert_eq!(resp.headers()["x-content-type-options"], "nosniff");
-
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-    assert_eq!(&bytes[..], b"fake png data");
-}
-
-#[tokio::test]
-async fn serve_file_not_found() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut config = Config::default();
-    config.uploads.dir = dir.path().to_string_lossy().to_string();
-    let (app, _pool) = test_app_with_config(config).await;
-    let cookie = make_test_cookie(&app, "test_user").await.unwrap();
-
-    let resp = app
-        .oneshot(get_req("/api/v1/files/nonexistent.png", &cookie))
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
-}
-
-#[tokio::test]
-async fn serve_file_path_traversal() {
-    let dir = tempfile::tempdir().unwrap();
-    // Create a file outside the upload dir to prove we can't reach it
+    std::fs::write(dir.path().join("test.png"), b"fake png data").unwrap();
+    // A file outside the upload dir proves `..` cannot reach it.
     let outside_file = dir.path().parent().unwrap().join("secret.txt");
     std::fs::write(&outside_file, b"secret").unwrap();
-
     let mut config = Config::default();
     config.uploads.dir = dir.path().to_string_lossy().to_string();
     let (app, _pool) = test_app_with_config(config).await;
-    let cookie = make_test_cookie(&app, "test_user").await.unwrap();
+    let api = Api::login(&app, "test_user").await;
 
-    let resp = app
-        .oneshot(get_req("/api/v1/files/../secret.txt", &cookie))
-        .await
-        .unwrap();
-
+    let unauthenticated = Api::anon(&app).get("/api/v1/files/test.png").await;
+    unauthenticated.is(StatusCode::UNAUTHORIZED);
+    let (status, headers, bytes) = download(&api, "/api/v1/files/test.png").await;
+    assert_eq!(status, StatusCode::OK);
+    let content_type = headers["content-type"].to_str().unwrap();
     assert!(
-        resp.status() == StatusCode::FORBIDDEN || resp.status() == StatusCode::NOT_FOUND,
-        "expected 403 or 404, got {}",
-        resp.status()
+        content_type.contains("image/png"),
+        "expected image/png, got {content_type}"
     );
+    assert_private_attachment(&headers);
+    assert_eq!(&bytes[..], b"fake png data");
 
+    let missing = api.get("/api/v1/files/nonexistent.png").await;
+    missing.is(StatusCode::NOT_FOUND);
+    let status = api.get("/api/v1/files/../secret.txt").await.status;
+    assert!(
+        status == StatusCode::FORBIDDEN || status == StatusCode::NOT_FOUND,
+        "expected 403 or 404, got {status}"
+    );
     let _ = std::fs::remove_file(outside_file);
 }
 
+/// A user's answer reaches the asker as one `callback_response`: unframed
+/// when the callback has no question; framed with the original
+/// question/options otherwise (compaction can erase the tool_call history);
+/// a batched ask is answered at once, pairing every question to its answer.
 #[tokio::test]
-async fn ask_user_callback_response() {
-    let (app, pool, cookie) = test_app_authed().await;
+async fn ask_user_answers_are_delivered_and_framed() {
+    let (api, pool) = Api::authed().await;
     let agent = create_test_agent(&pool, "Asker", None).await;
+    let asker = MessageSender::Agent(agent.id.clone());
 
     // `to_agent=None` is user-facing; no target user means anyone may answer.
-    let callback = create_test_callback(&pool, &agent.id, None, 3600).await;
-
-    let body = serde_json::json!({
-        "payload": "Option A",
-        "callback_id": callback.id
-    });
-
-    let resp = app
-        .oneshot(json_req(
-            Method::POST,
-            &format!("/api/v1/agents/{}/inbox", agent.id),
-            &cookie,
-            &body,
-        ))
+    let plain = create_test_callback(&pool, &agent.id, None, 3600).await;
+    let msg = answer(&api, &agent.id, &plain.id, "Option A")
         .await
-        .unwrap();
-
-    assert_eq!(resp.status(), StatusCode::CREATED);
-    let msg = body_json(resp).await;
+        .is(StatusCode::CREATED);
     assert_eq!(msg["msg_type"], "callback_response");
     assert_eq!(msg["payload"], "Option A");
-    assert_eq!(msg["callback_id"], callback.id);
+    assert_eq!(msg["callback_id"], plain.id);
+    let plain = callback_row(&pool, &plain.id).await;
+    assert_eq!(plain.status, db::CallbackStatus::Fulfilled);
 
-    let cb = saturn::db::get_callback(&pool, &callback.id)
+    let options = ["postgres".to_string(), "sqlite".to_string()];
+    let framed = NewCallback {
+        question: Some("Which database?"),
+        options: Some(&options),
+        ..NewCallback::new(&asker, None, 3600)
+    };
+    let framed = db::create_callback(&pool, framed).await.unwrap();
+    let msg = answer(&api, &agent.id, &framed.id, "postgres")
         .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(cb.status, saturn::db::CallbackStatus::Fulfilled);
-}
-
-/// A user's answer to an `ask_user` callback must be framed with the
-/// original question/options — the agent shouldn't need prior tool_call
-/// history (which compaction can erase) to know which ask was answered.
-#[tokio::test]
-async fn ask_user_response_is_framed_with_question_and_options() {
-    let (app, pool, cookie) = test_app_authed().await;
-    let agent = create_test_agent(&pool, "Asker", None).await;
-
-    let callback = saturn::db::create_callback(
-        &pool,
-        saturn::db::NewCallback {
-            question: Some("Which database?"),
-            options: Some(&["postgres".to_string(), "sqlite".to_string()]),
-            ..saturn::db::NewCallback::new(
-                &saturn::db::MessageSender::Agent(agent.id.clone()),
-                None,
-                3600,
-            )
-        },
-    )
-    .await
-    .unwrap();
-
-    let body = serde_json::json!({ "payload": "postgres", "callback_id": callback.id });
-    let resp = app
-        .oneshot(json_req(
-            Method::POST,
-            &format!("/api/v1/agents/{}/inbox", agent.id),
-            &cookie,
-            &body,
-        ))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::CREATED);
-    let msg = body_json(resp).await;
+        .is(StatusCode::CREATED);
     let payload = msg["payload"].as_str().unwrap();
-    assert!(
-        payload.contains("Question:\n\nWhich database?"),
-        "stored payload must include the original question, got: {payload}"
-    );
-    assert!(
-        payload.contains("Options: postgres, sqlite"),
-        "stored payload must include the original options, got: {payload}"
-    );
-    assert!(
-        payload.contains("Answer: postgres"),
-        "stored payload must include the user's answer, got: {payload}"
-    );
-}
-
-/// A batched `ask_user` (2+ questions on one callback) is answered at once:
-/// the user's single JSON array payload is framed into ONE CallbackResponse
-/// pairing every question to its answer, with per-question options preserved.
-#[tokio::test]
-async fn batched_ask_user_response_pairs_each_question_to_its_answer() {
-    let (app, pool, cookie) = test_app_authed().await;
-    let agent = create_test_agent(&pool, "Asker", None).await;
+    for (part, what) in [
+        ("Question:\n\nWhich database?", "the original question"),
+        ("Options: postgres, sqlite", "the original options"),
+        ("Answer: postgres", "the user's answer"),
+    ] {
+        assert!(
+            payload.contains(part),
+            "stored payload must include {what}, got: {payload}"
+        );
+    }
 
     let subs = vec![
-        saturn::db::SubQuestion {
+        db::SubQuestion {
             question: "Which database?".to_string(),
             options: vec!["postgres".to_string(), "sqlite".to_string()],
         },
-        saturn::db::SubQuestion {
+        db::SubQuestion {
             question: "Deploy now?".to_string(),
             options: vec![],
         },
     ];
-    let callback = saturn::db::create_callback(
-        &pool,
-        saturn::db::NewCallback {
-            // Batched: scalar question/options are NULL; sub_questions carries the set.
-            sub_questions: Some(&subs),
-            ..saturn::db::NewCallback::new(
-                &saturn::db::MessageSender::Agent(agent.id.clone()),
-                None,
-                3600,
-            )
-        },
-    )
-    .await
-    .unwrap();
-
-    // One callback for two questions.
-    let reread = saturn::db::get_callback(&pool, &callback.id)
-        .await
-        .unwrap()
-        .unwrap();
+    // Batched: scalar question/options are NULL; sub_questions carries the set.
+    let batched = NewCallback {
+        sub_questions: Some(&subs),
+        ..NewCallback::new(&asker, None, 3600)
+    };
+    let batched = db::create_callback(&pool, batched).await.unwrap();
+    let reread = callback_row(&pool, &batched.id).await;
     assert_eq!(reread.sub_questions.as_ref().map(|s| s.len()), Some(2));
-    assert_eq!(reread.kind, saturn::db::CallbackKind::Ask);
-
-    let answer_payload = serde_json::json!([
+    assert_eq!(reread.kind, db::CallbackKind::Ask);
+    let answers = json!([
         { "question": "Which database?", "answer": "postgres" },
         { "question": "Deploy now?", "answer": "Yes, ship it" },
-    ])
-    .to_string();
-    let body = serde_json::json!({ "payload": answer_payload, "callback_id": callback.id });
-    let resp = app
-        .oneshot(json_req(
-            Method::POST,
-            &format!("/api/v1/agents/{}/inbox", agent.id),
-            &cookie,
-            &body,
-        ))
+    ]);
+    let msg = answer(&api, &agent.id, &batched.id, &answers.to_string())
         .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::CREATED);
-    let msg = body_json(resp).await;
-    // ONE combined response message carries every Q→A pair.
+        .is(StatusCode::CREATED);
     assert_eq!(msg["msg_type"], "callback_response");
     let payload = msg["payload"].as_str().unwrap();
     assert!(
@@ -1293,164 +697,217 @@ async fn batched_ask_user_response_pairs_each_question_to_its_answer() {
         payload.contains("Question:\n\nDeploy now?") && payload.contains("Answer: Yes, ship it"),
         "combined response must pair Q2 to its answer, got: {payload}"
     );
-
-    // The callback is now fulfilled (answered as one unit, not per-question).
-    let after = saturn::db::get_callback(&pool, &callback.id)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(after.status, saturn::db::CallbackStatus::Fulfilled);
+    let batched = callback_row(&pool, &batched.id).await;
+    assert_eq!(batched.status, db::CallbackStatus::Fulfilled);
 }
 
-/// No question stored on the callback (agent-to-agent, or legacy ask_user
-/// without question metadata) → payload passes through untouched.
+/// Answers are refused for a resolved callback, the wrong agent, an
+/// agent-to-agent callback, or a user other than the targeted one, who can
+/// still answer it.
 #[tokio::test]
-async fn callback_response_without_question_passes_through_unframed() {
-    let (app, pool, cookie) = test_app_authed().await;
-    let agent = create_test_agent(&pool, "Asker", None).await;
-
-    let callback = create_test_callback(&pool, &agent.id, None, 3600).await;
-
-    let body = serde_json::json!({ "payload": "raw answer", "callback_id": callback.id });
-    let resp = app
-        .oneshot(json_req(
-            Method::POST,
-            &format!("/api/v1/agents/{}/inbox", agent.id),
-            &cookie,
-            &body,
-        ))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::CREATED);
-    let msg = body_json(resp).await;
-    assert_eq!(msg["payload"], "raw answer");
-}
-
-#[tokio::test]
-async fn ask_user_callback_already_fulfilled() {
-    let (app, pool, cookie) = test_app_authed().await;
-    let agent = create_test_agent(&pool, "Asker", None).await;
-
-    let callback = create_test_callback(&pool, &agent.id, None, 3600).await;
-    saturn::db::fulfill_callback(&pool, &callback.id)
-        .await
-        .unwrap();
-
-    let body = serde_json::json!({
-        "payload": "late answer",
-        "callback_id": callback.id
-    });
-
-    let resp = app
-        .oneshot(json_req(
-            Method::POST,
-            &format!("/api/v1/agents/{}/inbox", agent.id),
-            &cookie,
-            &body,
-        ))
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), StatusCode::CONFLICT);
-}
-
-#[tokio::test]
-async fn ask_user_callback_wrong_agent() {
-    let (app, pool, cookie) = test_app_authed().await;
+async fn ask_user_answer_admission() {
+    let (app, pool) = test_app().await;
+    let alice = Api::login(&app, "alice").await;
+    let bob = Api::login(&app, "bob").await;
+    let alice_id = user_id(&alice).await;
     let agent_a = create_test_agent(&pool, "Agent A", None).await;
     let agent_b = create_test_agent(&pool, "Agent B", None).await;
+    let (a, b) = (&agent_a.id, &agent_b.id);
+    let fulfilled = create_test_callback(&pool, a, None, 3600).await;
+    db::fulfill_callback(&pool, &fulfilled.id).await.unwrap();
+    let untargeted = create_test_callback(&pool, a, None, 3600).await;
+    let agent_to_agent = create_test_callback(&pool, a, Some(b), 120).await;
+    let asker = MessageSender::Agent(a.clone());
+    let targeted = NewCallback {
+        target_user: Some(&alice_id),
+        ..NewCallback::new(&asker, None, 3600)
+    };
+    let targeted = db::create_callback(&pool, targeted).await.unwrap();
 
-    // Callback belongs to agent A
-    let callback = create_test_callback(&pool, &agent_a.id, None, 3600).await;
-
-    let body = serde_json::json!({
-        "payload": "answer",
-        "callback_id": callback.id
-    });
-
-    let resp = app
-        .oneshot(json_req(
-            Method::POST,
-            &format!("/api/v1/agents/{}/inbox", agent_b.id),
-            &cookie,
-            &body,
-        ))
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    for (case, user, agent, callback, status, code) in [
+        (
+            "already fulfilled",
+            &alice,
+            a,
+            &fulfilled.id,
+            StatusCode::CONFLICT,
+            None,
+        ),
+        (
+            "wrong agent",
+            &alice,
+            b,
+            &untargeted.id,
+            StatusCode::BAD_REQUEST,
+            None,
+        ),
+        (
+            "not user-facing",
+            &alice,
+            a,
+            &agent_to_agent.id,
+            StatusCode::BAD_REQUEST,
+            None,
+        ),
+        (
+            "other user",
+            &bob,
+            a,
+            &targeted.id,
+            StatusCode::FORBIDDEN,
+            Some("wrong_user"),
+        ),
+        (
+            "targeted user",
+            &alice,
+            a,
+            &targeted.id,
+            StatusCode::CREATED,
+            None,
+        ),
+    ] {
+        let reply = answer(user, agent, callback, "answer").await;
+        assert_eq!(reply.status, status, "{case}: {}", reply.text);
+        if let Some(code) = code {
+            assert_eq!(reply.body["code"], code, "{case}");
+        }
+    }
 }
 
 #[tokio::test]
-async fn ask_user_callback_not_user_facing() {
-    let (app, pool, cookie) = test_app_authed().await;
-    let agent_a = create_test_agent(&pool, "Agent A", None).await;
-    let agent_b = create_test_agent(&pool, "Agent B", None).await;
+async fn terminate_agent_fails_targeted_user_callbacks() {
+    let (app, pool) = test_app().await;
+    let alice = Api::login(&app, "alice").await;
+    let alice_id = user_id(&alice).await;
+    let agent = create_test_agent(&pool, "Doomed Asker", None).await;
+    let asker = MessageSender::Agent(agent.id.clone());
+    let callback = NewCallback {
+        target_user: Some(&alice_id),
+        ..NewCallback::new(&asker, None, 3600)
+    };
+    let callback = db::create_callback(&pool, callback).await.unwrap();
+    assert_eq!(callback.target_user_id.as_deref(), Some(alice_id.as_str()));
 
-    // Agent-to-agent callback (to_agent = agent_b)
-    let callback = create_test_callback(&pool, &agent_a.id, Some(&agent_b.id), 120).await;
+    let uri = format!("/api/v1/agents/{}/terminate", agent.id);
+    alice.call(Method::POST, &uri, None).await.ok();
+    let callback = callback_row(&pool, &callback.id).await;
+    assert_eq!(callback.status, db::CallbackStatus::Failed);
+}
 
-    let body = serde_json::json!({
-        "payload": "answer",
-        "callback_id": callback.id
-    });
+/// `/callbacks/pending` lists the user-facing asks this user may answer
+/// (untargeted plus targeted at them) in creation order, with question,
+/// options, batched `sub_questions` and `purpose` intact, so a reloading
+/// visualizer restores each form without the live SSE event.
+#[tokio::test]
+async fn pending_callbacks_carry_each_ask_shape_for_the_current_user() {
+    let (app, pool) = test_app().await;
+    let alice = Api::login(&app, "alice").await;
+    let bob = Api::login(&app, "bob").await;
+    let alice_id = user_id(&alice).await;
+    let agent = create_test_agent(&pool, "Asker", None).await;
+    let asker = MessageSender::Agent(agent.id.clone());
 
-    // Must fail — the callback isn't user-facing.
-    let resp = app
-        .oneshot(json_req(
-            Method::POST,
-            &format!("/api/v1/agents/{}/inbox", agent_a.id),
-            &cookie,
-            &body,
-        ))
-        .await
-        .unwrap();
+    let credential = NewCallback {
+        question: Some("Paste the Slack bot token"),
+        purpose: Some(db::CredentialPurpose::Integration.as_str()),
+        purpose_ref: Some("dummy-integration-id"),
+        ..NewCallback::new(&asker, None, 3600)
+    };
+    db::create_callback(&pool, credential).await.unwrap();
+    ask_callback(&pool, &asker, None, 3600, "What color?").await;
+    let yes_no = ["yes".to_string(), "no".to_string()];
+    let targeted = NewCallback {
+        target_user: Some(&alice_id),
+        question: Some("Alice only?"),
+        options: Some(&yes_no),
+        ..NewCallback::new(&asker, None, 3600)
+    };
+    db::create_callback(&pool, targeted).await.unwrap();
+    let databases: Vec<String> = vec!["PostgreSQL".into(), "SQLite".into(), "MongoDB".into()];
+    let options = NewCallback {
+        question: Some("Which database?"),
+        options: Some(&databases),
+        ..NewCallback::new(&asker, None, 3600)
+    };
+    db::create_callback(&pool, options).await.unwrap();
+    let subs = vec![
+        db::SubQuestion {
+            question: "Which database?".into(),
+            options: vec!["PostgreSQL".into(), "SQLite".into()],
+        },
+        db::SubQuestion {
+            question: "Hosted or self-managed?".into(),
+            options: vec![],
+        },
+    ];
+    let batched = NewCallback {
+        sub_questions: Some(&subs),
+        ..NewCallback::new(&asker, None, 3600)
+    };
+    db::create_callback(&pool, batched).await.unwrap();
 
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let cbs = alice.get("/api/v1/callbacks/pending").await.ok();
+    let cbs = cbs.as_array().unwrap();
+    assert_eq!(cbs.len(), 5);
+    let find = |question: &str| {
+        cbs.iter()
+            .position(|cb| cb["question"] == question)
+            .unwrap_or_else(|| panic!("no pending ask {question:?}: {cbs:?}"))
+    };
+    let (credential, plain) = (find("Paste the Slack bot token"), find("What color?"));
+    // Order is created_at ASC; the credential one comes first.
+    assert!(
+        credential < plain,
+        "credential ask must list first: {cbs:?}"
+    );
+    assert_eq!(cbs[credential]["purpose"], "integration_credential");
+    // Plain ask_user serializes purpose as JSON null (no skip_serializing).
+    assert_eq!(cbs[plain]["purpose"], Value::Null);
+    assert!(
+        cbs[plain].as_object().unwrap().contains_key("purpose"),
+        "purpose key must be present (even as null) so visualizers can branch on it"
+    );
+    assert_eq!(cbs[find("Alice only?")]["options"], json!(["yes", "no"]));
+    assert_eq!(
+        cbs[find("Which database?")]["options"],
+        json!(["PostgreSQL", "SQLite", "MongoDB"])
+    );
+    let batch = cbs.iter().find(|cb| !cb["sub_questions"].is_null());
+    let batch = batch.expect("batched ask missing");
+    // Scalar fields stay null for a batch; sub_questions carries the set.
+    assert!(batch["question"].is_null());
+    assert!(batch["options"].is_null());
+    assert_eq!(
+        batch["sub_questions"],
+        json!([
+            {"question": "Which database?", "options": ["PostgreSQL", "SQLite"]},
+            {"question": "Hosted or self-managed?", "options": []},
+        ])
+    );
+
+    let theirs = bob.get("/api/v1/callbacks/pending").await.ok();
+    let theirs = theirs.as_array().unwrap();
+    assert_eq!(theirs.len(), 4);
+    assert!(theirs.iter().all(|cb| cb["question"] != "Alice only?"));
 }
 
 #[tokio::test]
-async fn create_agent_via_api() {
-    let (app, _pool, cookie) = test_app_authed().await;
-    let body = serde_json::json!({
-        "title": "API Agent",
-        "system_prompt": "Be nice"
-    });
-    let resp = app
-        .oneshot(json_req(Method::POST, "/api/v1/agents", &cookie, &body))
+async fn create_and_update_agent() {
+    let (api, _pool) = Api::authed().await;
+    let body = json!({ "title": "API Agent", "system_prompt": "Be nice" });
+    let body = api
+        .post("/api/v1/agents", body)
         .await
-        .unwrap();
-
-    assert_eq!(resp.status(), StatusCode::CREATED);
-    let body = body_json(resp).await;
+        .is(StatusCode::CREATED);
     assert_eq!(body["title"], "API Agent");
     assert_eq!(body["system_prompt"], "Be nice");
     assert_eq!(body["idle_timeout_secs"], 0);
     assert_eq!(body["status"], "idle");
     assert!(body["parent_id"].is_null());
-}
 
-#[tokio::test]
-async fn update_agent_fields() {
-    let (app, pool, cookie) = test_app_authed().await;
-    let agent = create_test_agent(&pool, "Original", None).await;
-
-    let body = serde_json::json!({
-        "title": "Updated",
-        "system_prompt": "New prompt"
-    });
-    let resp = app
-        .oneshot(json_req(
-            Method::PUT,
-            &format!("/api/v1/agents/{}", agent.id),
-            &cookie,
-            &body,
-        ))
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = body_json(resp).await;
+    let uri = format!("/api/v1/agents/{}", body["id"].as_str().unwrap());
+    let body = json!({ "title": "Updated", "system_prompt": "New prompt" });
+    let body = api.put(&uri, body).await.ok();
     assert_eq!(body["title"], "Updated");
     assert_eq!(body["system_prompt"], "New prompt");
     assert_eq!(body["status"], "idle");
@@ -1465,7 +922,7 @@ async fn model_switch_history_exposes_embedded_pdf_through_files_endpoint() {
     let mut config = test_config();
     config.uploads.dir = uploads.path().to_string_lossy().into_owned();
     let (app, pool) = test_app_with_config(config).await;
-    let cookie = make_test_cookie(&app, "model-switch-user").await.unwrap();
+    let api = Api::login(&app, "model-switch-user").await;
     let agent = create_test_agent(&pool, "Switching", None).await;
     let pdf = include_bytes!("../fixtures/anthropic_attachments/minimal.pdf");
     let legacy = ChatMessage::user(MessageContent::from_parts(vec![ContentPart::Binary(
@@ -1475,32 +932,15 @@ async fn model_switch_history_exposes_embedded_pdf_through_files_endpoint() {
             Some("provider-history.bin".to_string()),
         ),
     )]));
-    saturn::db::append_history_message(&pool, &agent.id, &legacy, None, Some("self"))
+    db::append_history_message(&pool, &agent.id, &legacy, None, Some("self"))
         .await
         .unwrap();
 
-    let switched = app
-        .clone()
-        .oneshot(json_req(
-            Method::PUT,
-            &format!("/api/v1/agents/{}", agent.id),
-            &cookie,
-            &serde_json::json!({"model": "claude-opus-4-8"}),
-        ))
+    let uri = format!("/api/v1/agents/{}", agent.id);
+    api.put(&uri, json!({"model": "claude-opus-4-8"}))
         .await
-        .unwrap();
-    assert_eq!(switched.status(), StatusCode::OK);
-
-    let history = app
-        .clone()
-        .oneshot(get_req(
-            &format!("/api/v1/agents/{}/history?order=asc", agent.id),
-            &cookie,
-        ))
-        .await
-        .unwrap();
-    assert_eq!(history.status(), StatusCode::OK);
-    let history = body_json(history).await;
+        .ok();
+    let history = api.get(&format!("{uri}/history?order=asc")).await.ok();
     let marker = history[0]["content"][0]["Text"].as_str().unwrap();
     assert_eq!(history[0]["from"], "self:delivered");
     assert!(marker.ends_with(".pdf (application/pdf)]"), "{marker}");
@@ -1512,920 +952,163 @@ async fn model_switch_history_exposes_embedded_pdf_through_files_endpoint() {
         .unwrap()
         .0;
 
-    let download = app
-        .oneshot(get_req(&format!("/api/v1/files/{filename}"), &cookie))
-        .await
-        .unwrap();
-    assert_eq!(download.status(), StatusCode::OK);
-    assert_eq!(download.headers()["content-type"], "application/pdf");
-    assert_eq!(download.headers()["content-disposition"], "attachment");
-    assert_eq!(download.headers()["x-content-type-options"], "nosniff");
-    assert_eq!(
-        download.headers()["cache-control"],
-        "private, max-age=86400"
-    );
-    assert_eq!(
-        download.into_body().collect().await.unwrap().to_bytes(),
-        &pdf[..]
-    );
+    let (status, headers, bytes) = download(&api, &format!("/api/v1/files/{filename}")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["content-type"], "application/pdf");
+    assert_private_attachment(&headers);
+    assert_eq!(bytes, &pdf[..]);
 }
 
+/// Avatar fields: echoed and persisted through the TEXT column; absent keys
+/// leave them alone (absent != null); each updates alone; mixed plain +
+/// avatar updates keep the SET bind order; null clears; corrupt stored JSON
+/// reads as null, not a 500.
 #[tokio::test]
-async fn update_terminated_agent_rejected() {
-    let (app, pool, cookie) = test_app_authed().await;
-    let agent = create_test_agent(&pool, "Doomed", None).await;
-    saturn::db::transition_agent_status(
-        &pool,
-        &agent.id,
-        saturn::db::AgentStatus::Idle,
-        saturn::db::AgentStatus::Terminated,
-    )
-    .await
-    .unwrap();
-
-    let body = serde_json::json!({"title": "Nope"});
-    let resp = app
-        .oneshot(json_req(
-            Method::PUT,
-            &format!("/api/v1/agents/{}", agent.id),
-            &cookie,
-            &body,
-        ))
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), StatusCode::CONFLICT);
-    let body = body_json(resp).await;
-    assert_eq!(body["code"], "agent_terminated");
-}
-
-async fn put_agent_json(
-    app: &axum::Router,
-    cookie: &str,
-    agent_id: &str,
-    body: serde_json::Value,
-) -> serde_json::Value {
-    let resp = app
-        .clone()
-        .oneshot(json_req(
-            Method::PUT,
-            &format!("/api/v1/agents/{agent_id}"),
-            cookie,
-            &body,
-        ))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    body_json(resp).await
-}
-
-async fn get_agent_json(app: &axum::Router, cookie: &str, agent_id: &str) -> serde_json::Value {
-    let resp = app
-        .clone()
-        .oneshot(get_req(&format!("/api/v1/agents/{agent_id}"), cookie))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    body_json(resp).await
-}
-
-#[tokio::test]
-async fn update_agent_avatar_persists_and_returns() {
-    let (app, pool, cookie) = test_app_authed().await;
+async fn avatar_fields_patch_persist_and_clear() {
+    let (api, pool) = Api::authed().await;
     let agent = create_test_agent(&pool, "Pictured", None).await;
+    let uri = format!("/api/v1/agents/{}", agent.id);
 
-    let body = put_agent_json(
-        &app,
-        &cookie,
-        &agent.id,
-        serde_json::json!({
-            "avatar_path": "data/uploads/abc123.png",
-            "avatar_source_path": "data/uploads/def456.jpg",
-            "avatar_transform": {"x": 12.5, "y": 40.0, "zoom": 2.0},
-        }),
-    )
-    .await;
+    let full = json!({
+        "avatar_path": "data/uploads/abc123.png",
+        "avatar_source_path": "data/uploads/def456.jpg",
+        "avatar_transform": {"x": 12.5, "y": 40.0, "zoom": 2.0},
+    });
+    let body = api.put(&uri, full).await.ok();
     assert_eq!(body["avatar_path"], "data/uploads/abc123.png");
     assert_eq!(body["avatar_source_path"], "data/uploads/def456.jpg");
     assert_eq!(body["avatar_transform"]["x"], 12.5);
     assert_eq!(body["avatar_transform"]["y"], 40.0);
     assert_eq!(body["avatar_transform"]["zoom"], 2.0);
-
-    // Round-trips through the TEXT column, not just the response echo.
-    let fetched = get_agent_json(&app, &cookie, &agent.id).await;
+    let fetched = api.get(&uri).await.ok();
     assert_eq!(fetched["avatar_path"], "data/uploads/abc123.png");
     assert_eq!(fetched["avatar_transform"]["zoom"], 2.0);
-}
 
-#[tokio::test]
-async fn update_agent_avatar_omitted_fields_unchanged() {
-    let (app, pool, cookie) = test_app_authed().await;
-    let agent = create_test_agent(&pool, "Keeper", None).await;
-
-    put_agent_json(
-        &app,
-        &cookie,
-        &agent.id,
-        serde_json::json!({
-            "avatar_path": "data/uploads/abc123.png",
-            "avatar_source_path": "data/uploads/def456.jpg",
-            "avatar_transform": {"x": 0.0, "y": 0.0, "zoom": 1.0},
-        }),
-    )
-    .await;
-
-    // Absent avatar keys must not clear (absent != null).
-    let body = put_agent_json(
-        &app,
-        &cookie,
-        &agent.id,
-        serde_json::json!({"title": "Renamed"}),
-    )
-    .await;
+    let body = api.put(&uri, json!({"title": "Renamed"})).await.ok();
     assert_eq!(body["title"], "Renamed");
     assert_eq!(body["avatar_path"], "data/uploads/abc123.png");
     assert_eq!(body["avatar_source_path"], "data/uploads/def456.jpg");
-    assert_eq!(body["avatar_transform"]["zoom"], 1.0);
-}
+    assert_eq!(body["avatar_transform"]["zoom"], 2.0);
 
-#[tokio::test]
-async fn update_agent_avatar_null_clears() {
-    let (app, pool, cookie) = test_app_authed().await;
-    let agent = create_test_agent(&pool, "Cleared", None).await;
-
-    put_agent_json(
-        &app,
-        &cookie,
-        &agent.id,
-        serde_json::json!({
-            "avatar_path": "data/uploads/abc123.png",
-            "avatar_source_path": "data/uploads/def456.jpg",
-            "avatar_transform": {"x": 0.0, "y": 0.0, "zoom": 1.0},
-        }),
-    )
-    .await;
-
-    let body = put_agent_json(
-        &app,
-        &cookie,
-        &agent.id,
-        serde_json::json!({
-            "avatar_path": null,
-            "avatar_source_path": null,
-            "avatar_transform": null,
-        }),
-    )
-    .await;
-    assert!(body["avatar_path"].is_null());
-    assert!(body["avatar_source_path"].is_null());
-    assert!(body["avatar_transform"].is_null());
-
-    let fetched = get_agent_json(&app, &cookie, &agent.id).await;
-    assert!(fetched["avatar_path"].is_null());
-    assert!(fetched["avatar_transform"].is_null());
-}
-
-#[tokio::test]
-async fn update_agent_avatar_partial_and_mixed_updates() {
-    let (app, pool, cookie) = test_app_authed().await;
-    let agent = create_test_agent(&pool, "Partial", None).await;
-
-    put_agent_json(
-        &app,
-        &cookie,
-        &agent.id,
-        serde_json::json!({
-            "avatar_path": "data/uploads/abc123.png",
-            "avatar_source_path": "data/uploads/def456.jpg",
-            "avatar_transform": {"x": 1.0, "y": 2.0, "zoom": 1.0},
-        }),
-    )
-    .await;
-
-    // One avatar field alone: the other two stay untouched.
-    let body = put_agent_json(
-        &app,
-        &cookie,
-        &agent.id,
-        serde_json::json!({"avatar_transform": {"x": 9.0, "y": 8.0, "zoom": 3.0}}),
-    )
-    .await;
+    let transform = json!({"avatar_transform": {"x": 9.0, "y": 8.0, "zoom": 3.0}});
+    let body = api.put(&uri, transform).await.ok();
     assert_eq!(body["avatar_path"], "data/uploads/abc123.png");
     assert_eq!(body["avatar_source_path"], "data/uploads/def456.jpg");
     assert_eq!(body["avatar_transform"]["zoom"], 3.0);
 
-    // Mixed request: pins bind order across the plain + avatar SET chains.
-    let body = put_agent_json(
-        &app,
-        &cookie,
-        &agent.id,
-        serde_json::json!({
-            "title": "Partial2",
-            "role": "mixer",
-            "avatar_path": "data/uploads/new789.png",
-        }),
-    )
-    .await;
+    let mixed = json!({
+        "title": "Partial2",
+        "role": "mixer",
+        "avatar_path": "data/uploads/new789.png",
+    });
+    let body = api.put(&uri, mixed).await.ok();
     assert_eq!(body["title"], "Partial2");
     assert_eq!(body["role"], "mixer");
     assert_eq!(body["avatar_path"], "data/uploads/new789.png");
     assert_eq!(body["avatar_source_path"], "data/uploads/def456.jpg");
     assert_eq!(body["avatar_transform"]["x"], 9.0);
-}
 
-#[tokio::test]
-async fn corrupt_avatar_transform_reads_as_null_not_error() {
-    let (app, pool, cookie) = test_app_authed().await;
-    let agent = create_test_agent(&pool, "Corrupt", None).await;
-
-    sqlx::query("UPDATE agents SET avatar_transform = 'not json{' WHERE id = ?")
-        .bind(&agent.id)
-        .execute(&pool)
-        .await
-        .unwrap();
-
-    // Tolerant parse: corrupt stored JSON must degrade to null, not 500.
-    let fetched = get_agent_json(&app, &cookie, &agent.id).await;
+    let cleared = json!({
+        "avatar_path": null,
+        "avatar_source_path": null,
+        "avatar_transform": null,
+    });
+    let body = api.put(&uri, cleared).await.ok();
+    assert!(body["avatar_path"].is_null());
+    assert!(body["avatar_source_path"].is_null());
+    assert!(body["avatar_transform"].is_null());
+    let fetched = api.get(&uri).await.ok();
+    assert!(fetched["avatar_path"].is_null());
     assert!(fetched["avatar_transform"].is_null());
-}
 
-#[tokio::test]
-async fn graph_includes_avatar_path() {
-    let (app, pool, cookie) = test_app_authed().await;
-    let pictured = create_test_agent(&pool, "Pictured", None).await;
-    let bare = create_test_agent(&pool, "Bare", None).await;
-
-    put_agent_json(
-        &app,
-        &cookie,
-        &pictured.id,
-        serde_json::json!({
-            "avatar_path": "data/uploads/abc123.png",
-            "avatar_source_path": "data/uploads/def456.jpg",
-            "avatar_transform": {"x": 0.0, "y": 0.0, "zoom": 1.0},
-        }),
-    )
-    .await;
-
-    let resp = app
-        .oneshot(get_req("/api/v1/graph", &cookie))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = body_json(resp).await;
-    let nodes = body["nodes"].as_array().unwrap();
-    let node = |id: &str| nodes.iter().find(|n| n["id"] == id).unwrap();
-    assert_eq!(node(&pictured.id)["avatar_path"], "data/uploads/abc123.png");
-    assert!(node(&bare.id)["avatar_path"].is_null());
+    let corrupt = "UPDATE agents SET avatar_transform = 'not json{' WHERE id = ?";
+    exec(&pool, corrupt, &[&agent.id]).await;
+    assert!(api.get(&uri).await.ok()["avatar_transform"].is_null());
 }
 
 #[cfg(feature = "hosted")]
 #[tokio::test]
-async fn login_creates_new_user() {
+async fn login_creates_then_returns_the_same_user() {
     let (app, _pool) = test_app().await;
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/api/v1/login")
-                .header("content-type", "application/json")
-                .body(Body::from(r#"{"display_name":"alice"}"#))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), StatusCode::OK);
-    assert!(
-        resp.headers().get("set-cookie").is_some(),
-        "login response must set a cookie"
-    );
-    let set_cookie = resp.headers().get("set-cookie").unwrap().to_str().unwrap();
+    let anon = Api::anon(&app);
+    let reply = anon
+        .post("/api/v1/login", json!({"display_name": "alice"}))
+        .await;
+    let set_cookie = reply.header("set-cookie").to_string();
+    let body = reply.ok();
     assert!(set_cookie.contains("__Host-saturn_session="));
     assert!(set_cookie.contains("HttpOnly"));
     assert!(set_cookie.contains("SameSite=Lax"));
-
-    let body = body_json(resp).await;
     assert_eq!(body["display_name"], "alice");
     assert!(body["id"].is_string());
-}
 
-#[cfg(feature = "hosted")]
-#[tokio::test]
-async fn login_returns_existing_user() {
-    let (app, _pool) = test_app().await;
-    let first = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/api/v1/login")
-                .header("content-type", "application/json")
-                .body(Body::from(r#"{"display_name":"bob"}"#))
-                .unwrap(),
-        )
+    let again = anon
+        .post("/api/v1/login", json!({"display_name": "alice"}))
         .await
-        .unwrap();
-    let first_id = body_json(first).await["id"].as_str().unwrap().to_string();
-
-    let second = app
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/api/v1/login")
-                .header("content-type", "application/json")
-                .body(Body::from(r#"{"display_name":"bob"}"#))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let second_id = body_json(second).await["id"].as_str().unwrap().to_string();
-
-    assert_eq!(first_id, second_id);
+        .ok();
+    assert_eq!(again["id"], body["id"]);
 }
 
 #[tokio::test]
-async fn login_trims_whitespace() {
+async fn login_trims_and_validates_display_name() {
     let (app, _pool) = test_app().await;
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/api/v1/login")
-                .header("content-type", "application/json")
-                .body(Body::from(r#"{"display_name":"   carol   "}"#))
-                .unwrap(),
-        )
+    let anon = Api::anon(&app);
+    let body = anon
+        .post("/api/v1/login", json!({"display_name": "   carol   "}))
         .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = body_json(resp).await;
+        .ok();
     assert_eq!(body["display_name"], "carol");
+    for name in ["   ".to_string(), "a".repeat(65)] {
+        let reply = anon
+            .post("/api/v1/login", json!({ "display_name": name }))
+            .await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{name:?}");
+        assert_eq!(reply.body["code"], "invalid_display_name", "{name:?}");
+    }
 }
 
 #[tokio::test]
-async fn login_rejects_empty_name() {
+async fn unauthenticated_requests_are_rejected() {
     let (app, _pool) = test_app().await;
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/api/v1/login")
-                .header("content-type", "application/json")
-                .body(Body::from(r#"{"display_name":"   "}"#))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-    let body = body_json(resp).await;
-    assert_eq!(body["code"], "invalid_display_name");
-}
-
-#[tokio::test]
-async fn login_rejects_too_long_name() {
-    let (app, _pool) = test_app().await;
-    let long_name = "a".repeat(65);
-    let payload = format!(r#"{{"display_name":"{}"}}"#, long_name);
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/api/v1/login")
-                .header("content-type", "application/json")
-                .body(Body::from(payload))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-    let body = body_json(resp).await;
-    assert_eq!(body["code"], "invalid_display_name");
-}
-
-#[tokio::test]
-async fn protected_endpoint_without_cookie_returns_401() {
-    let (app, _pool) = test_app().await;
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .uri("/api/v1/agents")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
-    let body = body_json(resp).await;
-    assert_eq!(body["code"], "unauthorized");
-}
-
-#[tokio::test]
-async fn protected_endpoint_with_bogus_cookie_returns_401() {
-    let (app, _pool) = test_app().await;
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .uri("/api/v1/agents")
-                .header(
-                    "Cookie",
-                    "__Host-saturn_session=definitely-not-a-valid-signed-cookie",
-                )
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
-}
-
-#[tokio::test]
-async fn me_requires_auth() {
-    let (app, _pool) = test_app().await;
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .uri("/api/v1/me")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    let bogus = "__Host-saturn_session=definitely-not-a-valid-signed-cookie";
+    for (case, cookie, uri, code) in [
+        ("no cookie", "", "/api/v1/agents", Some("unauthorized")),
+        ("bogus cookie", bogus, "/api/v1/agents", None),
+        ("no cookie on /me", "", "/api/v1/me", None),
+    ] {
+        let reply = Api::new(&app, cookie).get(uri).await;
+        assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{case}");
+        if let Some(code) = code {
+            assert_eq!(reply.body["code"], code, "{case}");
+        }
+    }
 }
 
 #[tokio::test]
 async fn me_returns_current_user() {
-    let (app, _pool, cookie) = test_app_authed().await;
-    let resp = app.oneshot(get_req("/api/v1/me", &cookie)).await.unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = body_json(resp).await;
+    let (api, _pool) = Api::authed().await;
+    let body = api.get("/api/v1/me").await.ok();
     assert_eq!(body["display_name"], "test_user");
-}
-
-#[cfg(feature = "hosted")]
-#[tokio::test]
-async fn logout_clears_cookie() {
-    let (app, _pool, cookie) = test_app_authed().await;
-    let resp = app
-        .oneshot(req(Method::POST, "/api/v1/logout", &cookie))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let set_cookie = resp
-        .headers()
-        .get("set-cookie")
-        .expect("logout should emit a set-cookie")
-        .to_str()
-        .unwrap();
-    assert!(set_cookie.contains("__Host-saturn_session="));
-    // Removal cookie is empty-valued or has Max-Age=0 / past expiry.
-    assert!(
-        set_cookie.contains("Max-Age=0")
-            || set_cookie.contains("expires=")
-            || set_cookie.contains("__Host-saturn_session=;"),
-        "expected removal semantics in set-cookie: {}",
-        set_cookie
-    );
 }
 
 #[tokio::test]
 async fn list_users_returns_all_users() {
     let (app, _pool) = test_app().await;
     for name in ["alice", "bob", "carol"] {
-        let body = format!(r#"{{"display_name":"{}"}}"#, name);
-        let _ = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method(Method::POST)
-                    .uri("/api/v1/login")
-                    .header("content-type", "application/json")
-                    .body(Body::from(body))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let body = json!({ "display_name": name });
+        Api::anon(&app).post("/api/v1/login", body).await;
     }
-    let cookie = make_test_cookie(&app, "alice").await.unwrap();
-
-    let resp = app
-        .oneshot(get_req("/api/v1/users", &cookie))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = body_json(resp).await;
-    let users = body.as_array().unwrap();
+    let alice = Api::login(&app, "alice").await;
+    let users = alice.get("/api/v1/users").await.ok();
     let names: Vec<&str> = users
+        .as_array()
+        .unwrap()
         .iter()
         .map(|u| u["display_name"].as_str().unwrap())
         .collect();
-    assert!(names.contains(&"alice"));
-    assert!(names.contains(&"bob"));
-    assert!(names.contains(&"carol"));
-}
-
-#[tokio::test]
-async fn ask_user_callback_targeted_user_can_answer() {
-    let (app, pool) = test_app().await;
-    let alice_cookie = make_test_cookie(&app, "alice").await.unwrap();
-    let me_resp = app
-        .clone()
-        .oneshot(get_req("/api/v1/me", &alice_cookie))
-        .await
-        .unwrap();
-    let alice_id = body_json(me_resp).await["id"].as_str().unwrap().to_string();
-
-    let agent = create_test_agent(&pool, "Targeted Asker", None).await;
-
-    let callback = saturn::db::create_callback(
-        &pool,
-        saturn::db::NewCallback {
-            target_user: Some(&alice_id),
-            ..saturn::db::NewCallback::new(
-                &saturn::db::MessageSender::Agent(agent.id.clone()),
-                None,
-                3600,
-            )
-        },
-    )
-    .await
-    .unwrap();
-
-    let body = serde_json::json!({ "payload": "alice's answer", "callback_id": callback.id });
-    let resp = app
-        .oneshot(json_req(
-            Method::POST,
-            &format!("/api/v1/agents/{}/inbox", agent.id),
-            &alice_cookie,
-            &body,
-        ))
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), StatusCode::CREATED);
-}
-
-#[tokio::test]
-async fn ask_user_callback_wrong_user_rejected() {
-    let (app, pool) = test_app().await;
-    let alice_cookie = make_test_cookie(&app, "alice").await.unwrap();
-    let bob_cookie = make_test_cookie(&app, "bob").await.unwrap();
-
-    let me_resp = app
-        .clone()
-        .oneshot(get_req("/api/v1/me", &alice_cookie))
-        .await
-        .unwrap();
-    let alice_id = body_json(me_resp).await["id"].as_str().unwrap().to_string();
-
-    let agent = create_test_agent(&pool, "Targeted Asker", None).await;
-
-    let callback = saturn::db::create_callback(
-        &pool,
-        saturn::db::NewCallback {
-            target_user: Some(&alice_id),
-            ..saturn::db::NewCallback::new(
-                &saturn::db::MessageSender::Agent(agent.id.clone()),
-                None,
-                3600,
-            )
-        },
-    )
-    .await
-    .unwrap();
-
-    let body = serde_json::json!({ "payload": "bob's answer", "callback_id": callback.id });
-    let resp = app
-        .oneshot(json_req(
-            Method::POST,
-            &format!("/api/v1/agents/{}/inbox", agent.id),
-            &bob_cookie,
-            &body,
-        ))
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
-    let body = body_json(resp).await;
-    assert_eq!(body["code"], "wrong_user");
-}
-
-#[tokio::test]
-async fn ask_user_callback_untargeted_any_user_can_answer() {
-    let (app, pool) = test_app().await;
-    let bob_cookie = make_test_cookie(&app, "bob").await.unwrap();
-
-    let agent = create_test_agent(&pool, "Open Asker", None).await;
-
-    let callback = create_test_callback(&pool, &agent.id, None, 3600).await;
-
-    let body = serde_json::json!({ "payload": "bob answers", "callback_id": callback.id });
-    let resp = app
-        .oneshot(json_req(
-            Method::POST,
-            &format!("/api/v1/agents/{}/inbox", agent.id),
-            &bob_cookie,
-            &body,
-        ))
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), StatusCode::CREATED);
-}
-
-#[tokio::test]
-async fn terminate_agent_fails_targeted_user_callbacks() {
-    let (app, pool) = test_app().await;
-    let cookie = make_test_cookie(&app, "alice").await.unwrap();
-
-    let me_resp = app
-        .clone()
-        .oneshot(get_req("/api/v1/me", &cookie))
-        .await
-        .unwrap();
-    let alice_id = body_json(me_resp).await["id"].as_str().unwrap().to_string();
-
-    let agent = create_test_agent(&pool, "Doomed Asker", None).await;
-
-    let callback = saturn::db::create_callback(
-        &pool,
-        saturn::db::NewCallback {
-            target_user: Some(&alice_id),
-            ..saturn::db::NewCallback::new(
-                &saturn::db::MessageSender::Agent(agent.id.clone()),
-                None,
-                3600,
-            )
-        },
-    )
-    .await
-    .unwrap();
-    assert_eq!(callback.target_user_id.as_deref(), Some(alice_id.as_str()));
-
-    let resp = app
-        .oneshot(req(
-            Method::POST,
-            &format!("/api/v1/agents/{}/terminate", agent.id),
-            &cookie,
-        ))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-
-    let cb = saturn::db::get_callback(&pool, &callback.id)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(cb.status, saturn::db::CallbackStatus::Failed);
-}
-
-#[tokio::test]
-async fn get_pending_callbacks_returns_untargeted() {
-    let (app, pool) = test_app().await;
-    let cookie = make_test_cookie(&app, "alice").await.unwrap();
-    let agent = create_test_agent(&pool, "Asker", None).await;
-
-    saturn::db::create_callback(
-        &pool,
-        saturn::db::NewCallback {
-            question: Some("What color?"),
-            ..saturn::db::NewCallback::new(
-                &saturn::db::MessageSender::Agent(agent.id.clone()),
-                None,
-                3600,
-            )
-        },
-    )
-    .await
-    .unwrap();
-
-    let resp = app
-        .oneshot(get_req("/api/v1/callbacks/pending", &cookie))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = body_json(resp).await;
-    let cbs = body.as_array().unwrap();
-    assert_eq!(cbs.len(), 1);
-    assert_eq!(cbs[0]["question"], "What color?");
-}
-
-#[tokio::test]
-async fn get_pending_callbacks_targeted_for_current_user() {
-    let (app, pool) = test_app().await;
-    let alice_cookie = make_test_cookie(&app, "alice").await.unwrap();
-    let bob_cookie = make_test_cookie(&app, "bob").await.unwrap();
-
-    let me_resp = app
-        .clone()
-        .oneshot(get_req("/api/v1/me", &alice_cookie))
-        .await
-        .unwrap();
-    let alice_id = body_json(me_resp).await["id"].as_str().unwrap().to_string();
-
-    let agent = create_test_agent(&pool, "Asker", None).await;
-
-    saturn::db::create_callback(
-        &pool,
-        saturn::db::NewCallback {
-            target_user: Some(&alice_id),
-            question: Some("Alice only?"),
-            options: Some(&["yes".into(), "no".into()]),
-            ..saturn::db::NewCallback::new(
-                &saturn::db::MessageSender::Agent(agent.id.clone()),
-                None,
-                3600,
-            )
-        },
-    )
-    .await
-    .unwrap();
-
-    let resp = app
-        .clone()
-        .oneshot(get_req("/api/v1/callbacks/pending", &alice_cookie))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = body_json(resp).await;
-    let cbs = body.as_array().unwrap();
-    assert_eq!(cbs.len(), 1);
-    assert_eq!(cbs[0]["question"], "Alice only?");
-    assert_eq!(cbs[0]["options"], serde_json::json!(["yes", "no"]));
-
-    let resp = app
-        .oneshot(get_req("/api/v1/callbacks/pending", &bob_cookie))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = body_json(resp).await;
-    assert_eq!(body.as_array().unwrap().len(), 0);
-}
-
-#[tokio::test]
-async fn get_pending_callbacks_includes_question_and_options() {
-    let (app, pool) = test_app().await;
-    let cookie = make_test_cookie(&app, "alice").await.unwrap();
-    let agent = create_test_agent(&pool, "Asker", None).await;
-
-    let opts: Vec<String> = vec!["PostgreSQL".into(), "SQLite".into(), "MongoDB".into()];
-    saturn::db::create_callback(
-        &pool,
-        saturn::db::NewCallback {
-            question: Some("Which database?"),
-            options: Some(&opts),
-            ..saturn::db::NewCallback::new(
-                &saturn::db::MessageSender::Agent(agent.id.clone()),
-                None,
-                3600,
-            )
-        },
-    )
-    .await
-    .unwrap();
-
-    let resp = app
-        .oneshot(get_req("/api/v1/callbacks/pending", &cookie))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = body_json(resp).await;
-    let cbs = body.as_array().unwrap();
-    assert_eq!(cbs[0]["question"], "Which database?");
-    assert_eq!(
-        cbs[0]["options"],
-        serde_json::json!(["PostgreSQL", "SQLite", "MongoDB"])
-    );
-}
-
-/// A batched ask (scalar `question`/`options` NULL, `sub_questions` set) must
-/// reach the visualizer intact over `/callbacks/pending` so the grouped form
-/// restores on reload/reconnect — not just round-trip through the DB.
-#[tokio::test]
-async fn get_pending_callbacks_includes_sub_questions() {
-    let (app, pool) = test_app().await;
-    let cookie = make_test_cookie(&app, "alice").await.unwrap();
-    let agent = create_test_agent(&pool, "Asker", None).await;
-
-    let subs = vec![
-        saturn::db::SubQuestion {
-            question: "Which database?".into(),
-            options: vec!["PostgreSQL".into(), "SQLite".into()],
-        },
-        saturn::db::SubQuestion {
-            question: "Hosted or self-managed?".into(),
-            options: vec![],
-        },
-    ];
-    saturn::db::create_callback(
-        &pool,
-        saturn::db::NewCallback {
-            sub_questions: Some(&subs),
-            ..saturn::db::NewCallback::new(
-                &saturn::db::MessageSender::Agent(agent.id.clone()),
-                None,
-                3600,
-            )
-        },
-    )
-    .await
-    .unwrap();
-
-    let resp = app
-        .oneshot(get_req("/api/v1/callbacks/pending", &cookie))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = body_json(resp).await;
-    let cbs = body.as_array().unwrap();
-    // Scalar fields stay null for a batch; sub_questions carries the set.
-    assert!(cbs[0]["question"].is_null());
-    assert!(cbs[0]["options"].is_null());
-    assert_eq!(
-        cbs[0]["sub_questions"],
-        serde_json::json!([
-            {"question": "Which database?", "options": ["PostgreSQL", "SQLite"]},
-            {"question": "Hosted or self-managed?", "options": []},
-        ])
-    );
-}
-
-/// `/callbacks/pending` must surface `purpose` so a visualizer bootstrapping
-/// mid-flow can detect credential-collection asks without the live SSE event;
-/// locks the wire shape against an accidental `skip_serializing`.
-#[tokio::test]
-async fn get_pending_callbacks_includes_purpose_for_credential_callbacks() {
-    let (app, pool) = test_app().await;
-    let cookie = make_test_cookie(&app, "alice").await.unwrap();
-    let agent = create_test_agent(&pool, "Asker", None).await;
-
-    saturn::db::create_callback(
-        &pool,
-        saturn::db::NewCallback {
-            question: Some("Paste the Slack bot token"),
-            purpose: Some(saturn::db::CredentialPurpose::Integration.as_str()),
-            purpose_ref: Some("dummy-integration-id"),
-            ..saturn::db::NewCallback::new(
-                &saturn::db::MessageSender::Agent(agent.id.clone()),
-                None,
-                3600,
-            )
-        },
-    )
-    .await
-    .unwrap();
-    // Companion plain ask_user: purpose round-trips as null so the
-    // visualizer's "ends-with _credential" branch falls through to plain text.
-    saturn::db::create_callback(
-        &pool,
-        saturn::db::NewCallback {
-            question: Some("What color?"),
-            ..saturn::db::NewCallback::new(
-                &saturn::db::MessageSender::Agent(agent.id.clone()),
-                None,
-                3600,
-            )
-        },
-    )
-    .await
-    .unwrap();
-
-    let resp = app
-        .oneshot(get_req("/api/v1/callbacks/pending", &cookie))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = body_json(resp).await;
-    let cbs = body.as_array().unwrap();
-    // Order is created_at ASC; the credential one comes first.
-    assert_eq!(cbs.len(), 2);
-    assert_eq!(cbs[0]["purpose"], "integration_credential");
-    assert_eq!(cbs[0]["question"], "Paste the Slack bot token");
-    // Plain ask_user serializes purpose as JSON null (no skip_serializing).
-    assert_eq!(cbs[1]["purpose"], serde_json::Value::Null);
-    assert!(
-        cbs[1].as_object().unwrap().contains_key("purpose"),
-        "purpose key must be present (even as null) so visualizers can branch on it"
-    );
-}
-
-#[tokio::test]
-async fn outbox_rejects_negative_offset() {
-    let (app, pool) = test_app().await;
-    let cookie = make_test_cookie(&app, "test_user").await.unwrap();
-    let agent = create_test_agent(&pool, "A", None).await;
-
-    let resp = app
-        .oneshot(get_req(
-            &format!("/api/v1/agents/{}/outbox?offset=-5", agent.id),
-            &cookie,
-        ))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-    let body = body_json(resp).await;
-    assert_eq!(body["code"], "invalid_query_param");
+    for name in ["alice", "bob", "carol"] {
+        assert!(names.contains(&name), "{name}");
+    }
 }
 
 /// The rename notice's SSE entry carries the persisted row's `seq`/`created_at`, same rule as the executor and settings-notice emit paths.
@@ -2433,21 +1116,11 @@ async fn outbox_rejects_negative_offset() {
 async fn rename_notice_sse_carries_persisted_row_identity() {
     let (app, pool, events_tx) = test_app_with_events().await;
     let mut rx = events_tx.subscribe();
-    let cookie = make_test_cookie(&app, "renamer").await.unwrap();
+    let api = Api::login(&app, "renamer").await;
     let agent = create_test_agent(&pool, "Before", None).await;
 
-    let body = serde_json::json!({"title": "After"});
-    let resp = app
-        .oneshot(json_req(
-            Method::PUT,
-            &format!("/api/v1/agents/{}", agent.id),
-            &cookie,
-            &body,
-        ))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-
+    let uri = format!("/api/v1/agents/{}", agent.id);
+    api.put(&uri, json!({"title": "After"})).await.ok();
     let (row_seq, row_created_at): (i64, i64) =
         sqlx::query_as("SELECT rowid, created_at FROM agent_history WHERE agent_id = ?")
             .bind(&agent.id)
@@ -2456,8 +1129,8 @@ async fn rename_notice_sse_carries_persisted_row_identity() {
             .unwrap();
 
     let mut saw_history = false;
-    while let Ok(event) = rx.try_recv() {
-        if let saturn::events::SystemEvent::AgentHistoryUpdated { agent_id, entry } = event {
+    for event in drain(&mut rx) {
+        if let SystemEvent::AgentHistoryUpdated { agent_id, entry } = event {
             if agent_id == agent.id {
                 assert_eq!(
                     entry.get("seq").and_then(|s| s.as_i64()),
@@ -2482,32 +1155,22 @@ async fn rename_notice_sse_carries_persisted_row_identity() {
 async fn rename_notice_append_failure_suppresses_sse_but_rename_succeeds() {
     let (app, pool, events_tx) = test_app_with_events().await;
     let mut rx = events_tx.subscribe();
-    let cookie = make_test_cookie(&app, "renamer").await.unwrap();
+    let api = Api::login(&app, "renamer").await;
     let agent = create_test_agent(&pool, "Before", None).await;
-
     // Break the notice append (and only it): the update path itself never
     // touches agent_history.
-    sqlx::query("ALTER TABLE agent_history RENAME TO agent_history_broken")
-        .execute(&pool)
-        .await
-        .unwrap();
+    exec(
+        &pool,
+        "ALTER TABLE agent_history RENAME TO agent_history_broken",
+        &[],
+    )
+    .await;
 
-    let body = serde_json::json!({"title": "After"});
-    let resp = app
-        .oneshot(json_req(
-            Method::PUT,
-            &format!("/api/v1/agents/{}", agent.id),
-            &cookie,
-            &body,
-        ))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let updated = body_json(resp).await;
+    let uri = format!("/api/v1/agents/{}", agent.id);
+    let updated = api.put(&uri, json!({"title": "After"})).await.ok();
     assert_eq!(updated["title"], "After");
-
-    while let Ok(event) = rx.try_recv() {
-        if let saturn::events::SystemEvent::AgentHistoryUpdated { agent_id, .. } = event {
+    for event in drain(&mut rx) {
+        if let SystemEvent::AgentHistoryUpdated { agent_id, .. } = event {
             assert_ne!(
                 agent_id, agent.id,
                 "no history_updated may be emitted when the row was never persisted"
@@ -2519,16 +1182,7 @@ async fn rename_notice_append_failure_suppresses_sse_but_rename_succeeds() {
 #[tokio::test]
 async fn health_answers_without_auth() {
     let (app, _pool) = test_app().await;
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .uri("/health")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = resp.into_body().collect().await.unwrap().to_bytes();
-    assert_eq!(&body[..], b"ok");
+    let reply = Api::anon(&app).get("/health").await;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(reply.text, "ok");
 }

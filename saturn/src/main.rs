@@ -3,7 +3,7 @@ use saturn::config::build_client;
 use saturn::credentials::CredentialKey;
 use saturn::db;
 use saturn::dispatcher::run_dispatcher;
-use saturn::events::{self, SystemEvent};
+use saturn::events::SystemEvent;
 use saturn::tools::protected::ProtectedPaths;
 use saturn::tools::sandbox::SandboxPolicy;
 use saturn::Config;
@@ -31,7 +31,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("                                 overrides the saved setting, not persisted");
         eprintln!();
         eprintln!("Tier mappings are configured in [tiers] section of saturn.toml.");
-        // Read from the defaults rather than restated, or it drifts silently.
         let t = saturn::config::TiersConfig::default();
         eprintln!(
             "Default: cheap={}, normal={}, powerful={}.",
@@ -49,8 +48,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(0);
     }
 
-    // Config loads before tracing init so `[logging]` can add a file sink;
-    // the failure arm must eprintln — tracing macros are no-ops pre-init.
+    // Loaded before tracing init, so failures cannot use tracing macros.
     let mut config =
         Config::load().map_err(|e| format!("FATAL: invalid runtime configuration: {e}"))?;
     saturn::config::take_secrets_file(&mut config).map_err(|e| format!("FATAL: {e}"))?;
@@ -61,7 +59,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
     }
 
-    // RUST_LOG takes precedence over the quiet-flag default filter.
     let filter = if env::var("RUST_LOG").is_ok() {
         EnvFilter::from_default_env()
     } else {
@@ -72,11 +69,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         EnvFilter::new(level)
     };
-    // Guard must live for the whole process or buffered file lines are lost.
+    // Dropping the guard loses buffered file lines.
     let _log_guard = init_tracing(filter, config.logging.dir.as_deref());
 
-    // SSRF-guard bypass is test-only; in prod it would let HTTP integrations
-    // reach loopback/RFC1918/cloud metadata — warn loudly at startup.
     if std::env::var_os(saturn::tools::ssrf_guard::TEST_BYPASS_ENV).is_some() {
         tracing::warn!(
             "{} is set — SSRF guard is disabled. This env var is for tests only; \
@@ -89,8 +84,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         config.dispatcher.default_model = tier.to_string();
     }
 
-    // Required, no default; shared with the visualizer collab layer for the
-    // same session cookie. Must be ≥32 bytes or fail loudly.
+    // Shared with the visualizer collab layer for the same session cookie.
     let session_secret = require_secret(
         config.session.secret.as_deref(),
         "SATURN_SESSION__SECRET",
@@ -100,7 +94,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .to_string();
     let session_key = saturn::config::derive_session_key(&session_secret);
 
-    // Encrypts-at-rest the `credentials` table; required, same loud-fail idiom.
     let credential_key = Arc::new(CredentialKey::from_secret(require_secret(
         config.credentials.key.as_deref(),
         "SATURN_CREDENTIALS__KEY",
@@ -113,18 +106,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         &session_secret,
     );
 
-    // Scrub SATURN_* from /proc/self/environ so a root-escalated agent can't
-    // recover secrets from environ. MUST run before any thread spawns —
-    // mutates memory shared with libc's `environ` array.
+    // Mutates libc's `environ` in place: runs before any task can read it.
     match saturn::env_scrub::scrub_env_block_by_prefix(&["SATURN_"]) {
-        Ok(n) if n > 0 => {
+        Ok(0) => {}
+        Ok(n) => {
             tracing::info!(
                 "scrubbed {} SATURN_* entries from process env block (closes /proc/self/environ leak)",
                 n
             );
-        }
-        Ok(_) => {
-            // No entries — secrets likely came from saturn.toml, not env.
         }
         Err(e) => {
             tracing::warn!(
@@ -134,15 +123,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    // Validate tier shape before any side effect; the real ResolvedTiers is
-    // built after pool init (it overlays DB-stored settings).
+    // Shape only: the live tiers overlay DB settings once the pool is open.
     if let Err(e) = config.resolve_tiers() {
         eprintln!("Invalid tier configuration: {}", e);
         std::process::exit(1);
     }
 
-    // Fail boot on a malformed edge-proof secret rather than panicking a
-    // request path or silently 403ing the fleet at runtime.
     #[cfg(feature = "hosted")]
     if let Err(msg) = config.tenant.validate_edge_proof() {
         eprintln!("FATAL: invalid SATURN_TENANT__EDGE_PROOF: {msg}");
@@ -156,8 +142,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    // Validated up front; applied after the DB-stored cap loads (flag wins
-    // for this launch, never persisted).
     let max_concurrent_flag: Option<usize> = cli.max_concurrent.map(|s| {
         parse_dispatcher_cap(s).unwrap_or_else(|| {
             eprintln!("Invalid --max-concurrent '{}'. Must be an integer >= 1.", s);
@@ -188,8 +172,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::fs::create_dir_all(&config.uploads.dir)?;
     }
 
-    // chown to bash.user so agents (which run as that user via runuser)
-    // can git worktree / npm install / etc. without sudo.
     if config.workspace.enabled {
         let root = &config.workspace.root;
         let shared_dir = std::path::Path::new(root).join("shared");
@@ -204,17 +186,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
-    // Apply a staged canvas import (if any) before opening the pool — a clean
-    // boot swap is how import takes effect (no live hot-swap of an open pool).
+    // A staged canvas import takes effect only here, before the pool opens.
     if staged && saturn::backup::apply_staged(&config.database.path)? {
         tracing::info!("Loaded staged canvas import into the runtime database");
     }
 
-    // Canvas ladder, then the host-level user store (identity, provider
-    // credentials, skills catalog) shared by every canvas runtime.
     let user_store_path = config.user_store_path();
-    // A store given explicitly is one shared between canvases: refuse to
-    // touch it with secrets other than the ones it was shared under.
+    // An explicit store is shared between canvases: refuse foreign secrets.
     let store_is_explicit = config
         .paths
         .user_store
@@ -246,8 +224,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tracing::warn!(%error, "canvas import recovery is pending");
     }
 
-    // Seed sentinel system user: owns BYOK provider-key rows (owner_user_id
-    // FK), filtered from GET /users so it's never an assignable participant.
     saturn::db::ensure_system_user(&pool).await?;
     if let Err(error) = saturn::agent_processes::instance(&pool).await {
         tracing::warn!(%error, "process owner marker unavailable; the sweep retries");
@@ -256,8 +232,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await
         .map_err(|e| format!("FATAL: native startup refused: {e}"))?;
 
-    // Reindex skills from disk (reconciles operator edits outside the API);
-    // errors are non-fatal so a malformed SKILL.md can't abort startup.
+    // Non-fatal: a malformed SKILL.md must not abort startup.
     if config.skills.enabled {
         if let Err(e) = saturn::skills::index::reindex_skills(
             &pool,
@@ -270,14 +245,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    // Reclaim workspaces whose agent is gone (cleanup lost to a crash, or a
-    // replaced database); safe only here, before the dispatcher can spawn.
+    // Safe only before the dispatcher can spawn agents.
     let reaped = saturn::workspace::reap_orphans_at_boot(&pool, &config.workspace).await?;
     if reaped > 0 {
         tracing::info!("Reaped {} orphaned agent workspace(s)", reaped);
     }
 
-    // Process resume: reset agents stuck mid-turn from previous process
     let recovered_count = saturn::db::reset_stuck_executing_agents(&pool).await?;
     if recovered_count > 0 {
         tracing::info!(
@@ -286,48 +259,35 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
-    // Reject misconfigured `[models.*]` entries (e.g. mutually exclusive
-    // `api_key_env`/`byok_provider`) before anything depends on them; only
-    // operator entries are validated — built-ins are trusted literals.
     if let Err(msg) = config.validate_models() {
         return Err(format!("Invalid model configuration: {msg}").into());
     }
 
-    // BYOK provider keys: decrypt every system-scoped row into an in-memory
-    // Arc<RwLock> (genai resolver reads it per dispatch, provider-keys API
-    // writes it). MUST land before `build_client` — its closure captures the Arc.
+    // `build_client` captures this Arc; API writes reach the next dispatch.
     let provider_keys = saturn::db::get_system_provider_keys(&pool, &credential_key).await?;
     let provider_keys = std::sync::Arc::new(std::sync::RwLock::new(provider_keys));
 
     let (events_tx, _) = broadcast::channel::<SystemEvent>(4096);
 
-    // Discovered provider models from `settings`; loaded before tiers so a
-    // tier pinned to a discovered id still validates. Arc<RwLock> — a
-    // background refresh (one per keyed provider) swaps it live.
+    // Loaded before tiers so a tier pinned to a discovered id validates.
     let discovered_models =
         saturn::model_discovery::init_discovered_models(&pool, &config, &provider_keys, &events_tx)
             .await?;
 
-    // Tier-model overrides from `settings` (falls back per-key to
-    // saturn.toml `[tiers]` / compile defaults). Arc<RwLock> so settings-API
-    // mutations are visible to the dispatcher on the very next turn.
+    let custom_models = saturn::db::list_custom_model_overrides(
+        &pool,
+        &credential_key,
+        config.selfhost.codex_oauth,
+    )
+    .await?;
     let initial_tiers = {
         let discovered = discovered_models
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
-        // The override map is built further down, but a tier pinned to a
-        // custom model must validate here or it silently reverts at boot.
+        // A tier pinned to a custom model must validate or it reverts at boot.
         let mut custom = saturn::config::ModelOverridesMap::default();
-        saturn::config::overlay_custom_models(
-            &mut custom,
-            saturn::db::list_custom_model_overrides(
-                &pool,
-                &credential_key,
-                config.selfhost.codex_oauth,
-            )
-            .await?,
-        );
+        saturn::config::overlay_custom_models(&mut custom, custom_models.clone());
         saturn::db::seed_tier_efforts(&pool, &config, &discovered, &custom).await?;
         saturn::db::get_tier_settings(&pool, &config, &discovered, &custom).await?
     };
@@ -345,10 +305,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let default_model_for_cli = initial_tiers.default_model.clone();
     let resolved_tiers = std::sync::Arc::new(std::sync::RwLock::new(initial_tiers));
 
-    // CLI arg spawns a fresh agent and sends the message; else server-only mode.
     if let Some(message) = cli.init_message {
-        // CLI messages need a real User sender (not System) so they appear in
-        // history with a proper from_label. Create-or-get a persistent "CLI" user.
         let cli_user = db::create_or_get_user_by_name(&pool, "CLI").await?;
         let sender = db::MessageSender::User(cli_user.id.clone());
 
@@ -360,22 +317,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             },
         )
         .await?;
-        events::emit(
-            &events_tx,
-            SystemEvent::AgentSpawned {
-                id: agent.id.clone(),
-                parent_id: None,
-                title: agent.title.clone(),
-                role: agent.role.clone(),
-                ephemeral_parent_id: None,
-                avatar_path: None,
-            },
-        );
         tracing::info!("Created agent: {}", agent.id);
 
-        let msg =
-            db::create_message(&pool, db::NewMessage::new(&sender, &agent.id, message)).await?;
-        events::emit_message_sent(&events_tx, &msg);
+        db::create_message(&pool, db::NewMessage::new(&sender, &agent.id, message)).await?;
         tracing::info!("Task: {}", message);
     } else {
         tracing::info!("Server-only mode (no initial message). Send messages via API.");
@@ -388,9 +332,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }),
     );
 
-    // Deny-list for agent file tools, independent of the in-process sandbox.
-    // `protected_paths_resolved` merges operator config with auto-derived
-    // SQLite DB + WAL/SHM entries so credential blobs stay unreachable.
     let protected_paths = Arc::new(ProtectedPaths::from_config(
         &config.protected_paths_resolved(),
     ));
@@ -418,15 +359,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tracing::warn!("Sandbox is DISABLED — agents have unrestricted filesystem access");
     }
 
-    #[cfg(target_os = "linux")]
-    {
-        use landlock::{Access, AccessFs, Ruleset, RulesetAttr, ABI};
-        match Ruleset::default().handle_access(AccessFs::from_all(ABI::V1)) {
-            Ok(_) => tracing::info!("Landlock: available (ABI V1)"),
-            Err(e) => tracing::warn!("Landlock: not available: {}", e),
-        }
-    }
-
     #[cfg(target_os = "macos")]
     {
         if std::path::Path::new("/usr/bin/sandbox-exec").exists() {
@@ -436,26 +368,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    // Merged-models overrides map, shared (same model routing) by the genai
-    // resolver and pre-LLM gate — else the gate could false-halt a built-in
-    // like `kimi-k3`. Arc<RwLock>: custom-provider CRUD rewrites it live.
-    let merged_models = config.merged_models();
-    let mut overrides_map = saturn::config::build_models_overrides(&merged_models);
-    // Built-in/operator entries win a genai-name collision — a custom model
-    // can't shadow a built-in (e.g. `kimi-k3`).
-    let custom_models = saturn::db::list_custom_model_overrides(
-        &pool,
-        &credential_key,
-        config.selfhost.codex_oauth,
-    )
-    .await?;
+    // One map for the genai resolver and the pre-LLM gate, or the gate could
+    // false-halt a built-in; built-ins win a name collision with custom ones.
+    let mut overrides_map = saturn::config::build_models_overrides(&config.merged_models());
     saturn::config::overlay_custom_models(&mut overrides_map, custom_models);
-
     let models_overrides = std::sync::Arc::new(std::sync::RwLock::new(overrides_map));
 
-    // Resolver swaps in BYOK-captured keys or custom-model env reads per
-    // dispatch; Arc<RwLock> shared with AppState so provider-keys API
-    // mutations are visible on the very next dispatch.
     let client = build_client(models_overrides.clone(), provider_keys.clone());
 
     let config = Arc::new(config);
@@ -463,9 +381,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let interrupt_map: saturn::InterruptMap =
         std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
 
-    // MCP supervisor: one per canvas, holds long-lived child-process handles,
-    // shared by the dispatcher (mcp_* dispatch) and AppState. Spawns MCP
-    // children under bash.user's UID to close a SATURN_CREDENTIALS__KEY leak.
+    // MCP children run as bash.user so they cannot read the credential key.
     let mcp_spawn_config = saturn::mcp::McpSpawnConfig {
         sandbox: (*sandbox_policy).clone(),
         run_as_user: config.tools.bash.user.clone(),
@@ -473,8 +389,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let mcp =
         saturn::mcp::McpSupervisor::with_events(pool.clone(), mcp_spawn_config, events_tx.clone());
-    // Per-model context overrides from `settings`; Arc<RwLock> so settings-API
-    // writes reach the dispatcher on the very next turn.
     let model_context = saturn::db::get_model_context_overrides(&pool).await?;
     let model_context = std::sync::Arc::new(std::sync::RwLock::new(model_context));
     let (launch_judges, scouts) = saturn::executor::launch_classifiers(
@@ -490,8 +404,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     saturn::approval::set_launch_protected(protected_paths.clone());
     mcp.set_judges(launch_judges);
 
-    // Replay credentialed MCP integrations in the background so a slow
-    // server doesn't block startup; not-yet-ready ones surface via list_tools.
+    // In the background so a slow MCP server cannot block startup.
     let replay_pool = pool.clone();
     let replay_supervisor = mcp.clone();
     let replay_credential_key = credential_key.clone();
@@ -504,8 +417,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await;
     });
 
-    // Shared dispatcher pause flag — read by the loop's top-of-tick gate
-    // and mutated by the /dispatcher/pause + /resume API handlers.
     let dispatcher_control = std::sync::Arc::new(std::sync::Mutex::new(
         saturn::api::DispatcherControl::default(),
     ));
@@ -518,16 +429,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         scouts,
     ));
 
-    // Live dispatcher cap: `--max-concurrent` > stored setting > saturn.toml.
-    // Settings writes land in the atomic; the loop reads it every tick.
     let stored_cap = saturn::db::get_dispatcher_cap(&pool, &config).await?;
     let dispatcher_cap = Arc::new(std::sync::atomic::AtomicUsize::new(initial_dispatcher_cap(
         max_concurrent_flag,
         stored_cap,
     )));
 
-    // One Arc-backed WatcherRuntime shared between the dispatcher loop (spawns
-    // polls) and AppState (cancels an in-flight poll on REST delete).
     let watcher = saturn::watcher::WatcherRuntime::new();
     let demos = saturn::api::demos::DemoRegistry::default();
     demos.set_private_origins(saturn::api::demos::origin::enabled(&config));
@@ -592,8 +499,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         user_store,
         codex_login: saturn::api::auth_codex::CodexLoginState::default(),
     };
-    // Keys/models may have shifted while down — re-point any tier stuck on a
-    // model that can no longer dispatch before serving.
+    // Keys or models may have changed while the runtime was down.
     api::heal_broken_tiers(&state).await;
     if config.selfhost.codex_oauth {
         let refresh_state = state.clone();
@@ -654,45 +560,30 @@ struct CliArgs<'a> {
     init_message: Option<&'a str>,
 }
 
-/// The value after the first of `names`, marking both indices consumed.
-fn flag_value<'a>(
-    args: &'a [String],
-    names: &[&str],
-    consumed: &mut std::collections::HashSet<usize>,
-) -> Option<&'a str> {
-    let i = args
-        .windows(2)
-        .position(|w| names.contains(&w[0].as_str()))?;
-    consumed.insert(i);
-    consumed.insert(i + 1);
-    Some(args[i + 1].as_str())
-}
-
-/// Positional message = first unconsumed non-flag arg after the binary name.
+/// The first occurrence of a value flag wins; `-q` and `-h` count anywhere.
+/// The message is the first non-flag argument that is not a flag's value.
 fn parse_args(args: &[String]) -> CliArgs<'_> {
-    let is_quiet = |a: &String| a == "-q" || a == "--quiet";
-    let mut consumed = std::collections::HashSet::from([0]);
-    let default_model = flag_value(args, &["--default-model"], &mut consumed);
-    let port = flag_value(args, &["-p", "--port"], &mut consumed);
-    let max_concurrent = flag_value(args, &["--max-concurrent"], &mut consumed);
-    for (i, a) in args.iter().enumerate() {
-        if is_quiet(a) {
-            consumed.insert(i);
-        }
-    }
-    let init_message = args
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| !consumed.contains(i))
-        .map(|(_, s)| s.as_str())
-        .find(|a| !a.starts_with('-'));
+    let has = |names: &[&str]| args.iter().any(|a| names.contains(&a.as_str()));
+    let value_index = |names: &[&str]| {
+        let flag = args
+            .windows(2)
+            .position(|w| names.contains(&w[0].as_str()))?;
+        Some(flag + 1)
+    };
+    let default_model = value_index(&["--default-model"]);
+    let port = value_index(&["-p", "--port"]);
+    let max_concurrent = value_index(&["--max-concurrent"]);
+    let init_message = (1..args.len()).find(|i| {
+        !args[*i].starts_with('-') && ![default_model, port, max_concurrent].contains(&Some(*i))
+    });
+    let text = |i: usize| args[i].as_str();
     CliArgs {
-        quiet: args.iter().any(is_quiet),
-        help: args.iter().any(|a| a == "-h" || a == "--help"),
-        default_model,
-        port,
-        max_concurrent,
-        init_message,
+        quiet: has(&["-q", "--quiet"]),
+        help: has(&["-h", "--help"]),
+        default_model: default_model.map(text),
+        port: port.map(text),
+        max_concurrent: max_concurrent.map(text),
+        init_message: init_message.map(text),
     }
 }
 
@@ -726,8 +617,7 @@ async fn boot_reap(
     config: &Config,
     interrupt_map: &saturn::InterruptMap,
 ) {
-    // The synchronous `use_skill` caller's wait is lost, so their spawn
-    // callback would stay pending forever unless failed here.
+    // A restart loses the synchronous `use_skill` caller's wait.
     match saturn::db::pending_skill_fork_ids(pool).await {
         Ok(fork_ids) if !fork_ids.is_empty() => {
             tracing::info!(
@@ -753,8 +643,6 @@ async fn boot_reap(
         Err(e) => tracing::warn!(error = %e, "failed to query orphaned skill forks"),
     }
 
-    // Forks whose auto-termination can no longer fire: errored mid-turn,
-    // setup interrupted by a crash, or a terminate lost after callback resolve.
     match saturn::lifecycle::reap_orphaned_forks(pool, events_tx, &config.workspace, interrupt_map)
         .await
     {
@@ -769,15 +657,13 @@ fn parse_dispatcher_cap(s: &str) -> Option<usize> {
     s.parse::<usize>().ok().filter(|n| *n >= 1)
 }
 
-/// Boot cap: the flag wins over the stored/config value for this launch
-/// only — it is never persisted.
+/// The flag wins for this launch only; it is never persisted.
 fn initial_dispatcher_cap(flag: Option<usize>, stored_cap: usize) -> usize {
     flag.unwrap_or(stored_cap)
 }
 
-/// Stdout tracing with `filter`, plus a daily-rolling `saturn.log` in `dir`
-/// when set. The file layer is pinned to info — debug output (tool-arg
-/// dumps) must never persist to disk. Returns the writer guard to hold.
+/// Stdout tracing plus a daily `saturn.log` in `dir`. The file layer is
+/// pinned to info: debug output (tool-arg dumps) must never reach disk.
 fn init_tracing(
     filter: EnvFilter,
     dir: Option<&str>,
@@ -817,31 +703,70 @@ mod tests {
 
     #[test]
     fn parse_args_excludes_flag_values_from_the_message() {
-        let a = argv(&[
-            "saturn",
-            "-q",
-            "-p",
-            "8080",
-            "--default-model",
-            "cheap",
-            "hi there",
-        ]);
-        assert_eq!(
-            parse_args(&a),
-            CliArgs {
-                quiet: true,
-                port: Some("8080"),
-                default_model: Some("cheap"),
-                init_message: Some("hi there"),
-                ..CliArgs::default()
-            }
-        );
-        let a = argv(&["saturn", "--max-concurrent", "3", "--port", "9"]);
-        let cli = parse_args(&a);
-        assert_eq!(cli.max_concurrent, Some("3"));
-        assert_eq!(cli.port, Some("9"));
-        assert_eq!(cli.init_message, None);
-        assert!(parse_args(&argv(&["saturn", "--help"])).help);
+        let cases: &[(&[&str], CliArgs)] = &[
+            (
+                &["-q", "-p", "8080", "--default-model", "cheap", "hi there"],
+                CliArgs {
+                    quiet: true,
+                    port: Some("8080"),
+                    default_model: Some("cheap"),
+                    init_message: Some("hi there"),
+                    ..CliArgs::default()
+                },
+            ),
+            (
+                &["--max-concurrent", "3", "--port", "9"],
+                CliArgs {
+                    max_concurrent: Some("3"),
+                    port: Some("9"),
+                    ..CliArgs::default()
+                },
+            ),
+            (
+                &["--help"],
+                CliArgs {
+                    help: true,
+                    ..CliArgs::default()
+                },
+            ),
+            (
+                &["hi", "-p", "9"],
+                CliArgs {
+                    port: Some("9"),
+                    init_message: Some("hi"),
+                    ..CliArgs::default()
+                },
+            ),
+            (
+                &["-p", "8080", "-p", "9090", "msg"],
+                CliArgs {
+                    port: Some("8080"),
+                    init_message: Some("9090"),
+                    ..CliArgs::default()
+                },
+            ),
+            (
+                &["--default-model", "-q"],
+                CliArgs {
+                    quiet: true,
+                    default_model: Some("-q"),
+                    ..CliArgs::default()
+                },
+            ),
+            (
+                &["-p", "--help"],
+                CliArgs {
+                    help: true,
+                    port: Some("--help"),
+                    ..CliArgs::default()
+                },
+            ),
+            (&["--port"], CliArgs::default()),
+        ];
+        for (rest, expected) in cases {
+            let a = argv(&[&["saturn"], *rest].concat());
+            assert_eq!(&parse_args(&a), expected, "{rest:?}");
+        }
     }
 
     #[test]

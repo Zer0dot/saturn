@@ -1,5 +1,7 @@
 use super::*;
+use cascade::tests::{FakeJev, FakeLlm};
 use serde_json::json;
+use std::sync::Arc;
 
 mod answers;
 mod drift;
@@ -80,14 +82,8 @@ struct Env {
 }
 
 async fn env() -> Env {
-    let pool = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(":memory:"))
-        .await
-        .unwrap();
-    crate::db::run_migrations(&pool).await.unwrap();
     Env {
-        pool,
+        pool: crate::test_support::pool().await,
         events: broadcast::channel(16).0,
         ws: tempfile::tempdir().unwrap(),
         protected: ProtectedPaths::default(),
@@ -117,15 +113,10 @@ fn ctx<'a>(env: &'a Env, native: bool) -> ApprovalCtx<'a> {
 }
 
 fn fake_judges(
-    jev: Option<cascade::tests::FakeJev>,
-    cheap: Option<cascade::tests::FakeLlm>,
-    pinned: Option<(&'static str, cascade::tests::FakeLlm)>,
-) -> (
-    JudgeSource,
-    Option<std::sync::Arc<cascade::tests::FakeLlm>>,
-    Option<std::sync::Arc<cascade::tests::FakeLlm>>,
-) {
-    use std::sync::Arc;
+    jev: Option<FakeJev>,
+    cheap: Option<FakeLlm>,
+    pinned: Option<(&'static str, FakeLlm)>,
+) -> (JudgeSource, Option<Arc<FakeLlm>>, Option<Arc<FakeLlm>>) {
     let cheap = cheap.map(Arc::new);
     let pinned = pinned.map(|(id, llm)| (id, Arc::new(llm)));
     let pinned_llm = pinned.as_ref().map(|(_, llm)| llm.clone());
@@ -141,10 +132,101 @@ fn fake_judges(
     (source, cheap, pinned_llm)
 }
 
+/// Judges scoring `jev` (when given) with `llm` as the cheap second layer.
+fn judged_by(jev: Option<f64>, llm: FakeLlm) -> (JudgeSource, Arc<FakeLlm>) {
+    let (judges, cheap, _) = fake_judges(jev.map(FakeJev::p), Some(llm), None);
+    (judges, cheap.expect("cheap judge"))
+}
+
+fn blocked_by(decision: &Decision) -> Option<DecisionSource> {
+    match decision {
+        Decision::Block { source, .. } => Some(*source),
+        Decision::Allow => None,
+    }
+}
+
+async fn save(env: &Env, mode: Mode, rules: &Rules) {
+    save_settings(&env.pool, mode, rules, None).await.unwrap();
+}
+
 async fn save_auto_defaults(env: &Env) {
-    save_settings(&env.pool, Mode::Auto, &Rules::default(), None)
+    save(env, Mode::Auto, &Rules::default()).await;
+}
+
+async fn set(env: &Env, key: &str, value: &str) {
+    crate::db::set_setting(&env.pool, key, value).await.unwrap();
+}
+
+/// A recorded classifier decision row.
+async fn decision_row(
+    env: &Env,
+    id: &str,
+    agent: &str,
+    tool: &str,
+    decision: &str,
+    jev_p: Option<f64>,
+    at: i64,
+) {
+    sqlx::query(
+        "INSERT INTO approval_decisions \
+         (id, agent_id, tool, summary, decision, reason, source, jev_p, created_at) \
+         VALUES (?, ?, ?, 's', ?, '', 'classifier', ?, ?)",
+    )
+    .bind(id)
+    .bind(agent)
+    .bind(tool)
+    .bind(decision)
+    .bind(jev_p)
+    .bind(at)
+    .execute(&env.pool)
+    .await
+    .unwrap();
+}
+
+const POLL: &str = "sh poll.sh";
+
+/// Writes `poll.sh` and pins the `sh poll.sh` watcher as `ctx` approved it.
+async fn watch_poll(ctx: &ApprovalCtx<'_>, body: &str) {
+    std::fs::write(ctx.workspace_dir.unwrap().join("poll.sh"), body).unwrap();
+    let args = json!({"name": "w", "poll_command": POLL});
+    after_allow(ctx, "create_watcher", &args).await;
+}
+
+/// Drift of agent-1's `sh poll.sh` watcher, re-judged by `judges` if given.
+async fn poll_drift(env: &Env, judges: Option<JudgeSource>) -> Option<String> {
+    let drift = drift_of(env, LaunchKind::Watcher, POLL, Some(env.ws.path()), None);
+    match judges {
+        Some(judges) => with_launch_judges(judges, drift).await,
+        None => drift.await,
+    }
+}
+
+/// An integration of `kind` owned by and attached to agent `id`.
+async fn attached(
+    pool: &SqlitePool,
+    id: &str,
+    kind: &str,
+    title: &str,
+    config: &Value,
+) -> crate::db::Integration {
+    let config = config.to_string();
+    let row = crate::db::create_integration(
+        pool,
+        kind,
+        kind,
+        title,
+        &config,
+        true,
+        "self_only",
+        "agent",
+        id,
+    )
+    .await
+    .unwrap();
+    crate::db::create_agent_integration(pool, id, &row.id)
         .await
         .unwrap();
+    row
 }
 
 async fn store_layer(env: &Env, enabled: bool, model: SecondLayerModel) {
@@ -157,10 +239,7 @@ async fn store_layer(env: &Env, enabled: bool, model: SecondLayerModel) {
 const JUDGED: &str = "python3 x.py";
 
 async fn agent(pool: &SqlitePool, title: &str) -> String {
-    crate::db::create_agent(pool, crate::db::NewAgent::new(title))
-        .await
-        .unwrap()
-        .id
+    crate::test_support::agent(pool, title).await.id
 }
 
 async fn message(

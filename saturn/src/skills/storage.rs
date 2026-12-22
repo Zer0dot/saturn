@@ -60,8 +60,7 @@ fn resolve_under_root(root: &Path, candidate: &Path) -> Result<PathBuf, StorageE
     Ok(resolved)
 }
 
-/// Compose a SKILL.md from frontmatter + body; round-trip helper used by
-/// `POST/PUT /skills` so the on-disk format matches what the parser expects.
+/// Compose a SKILL.md from frontmatter + body in the format the parser reads.
 pub fn render_skill_md(fm: &Frontmatter, body: &str) -> Result<String, StorageError> {
     let fm_yaml = serde_norway::to_string(fm)?;
     let mut out = String::with_capacity(fm_yaml.len() + body.len() + 16);
@@ -297,7 +296,7 @@ where
             }
             write(&target, contents)?;
         }
-        publish_new_skill(&stage, &target).map_err(|error| {
+        rename_noreplace(&stage, &target).map_err(|error| {
             if error.kind() == std::io::ErrorKind::AlreadyExists {
                 StorageError::AlreadyExists {
                     name: name.to_string(),
@@ -313,35 +312,36 @@ where
     result
 }
 
-#[cfg(target_os = "linux")]
-fn publish_new_skill(stage: &Path, target: &Path) -> std::io::Result<()> {
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn c_path(path: &Path) -> std::io::Result<std::ffi::CString> {
     use std::os::unix::ffi::OsStrExt;
+    std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in path"))
+}
 
-    let stage = std::ffi::CString::new(stage.as_os_str().as_bytes())
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL staging path"))?;
-    let target = std::ffi::CString::new(target.as_os_str().as_bytes())
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL target path"))?;
+/// Renames `source` to `target`, failing with `AlreadyExists` instead of
+/// replacing anything already at `target`.
+#[cfg(target_os = "linux")]
+pub(crate) fn rename_noreplace(source: &Path, target: &Path) -> std::io::Result<()> {
+    let (source, target) = (c_path(source)?, c_path(target)?);
+    // SAFETY: both paths are NUL-terminated and outlive the call.
     let result = unsafe {
-        libc::syscall(
-            libc::SYS_renameat2,
+        libc::renameat2(
             libc::AT_FDCWD,
-            stage.as_ptr(),
+            source.as_ptr(),
             libc::AT_FDCWD,
             target.as_ptr(),
-            1, // RENAME_NOREPLACE
+            libc::RENAME_NOREPLACE,
         )
     };
-    if result == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
+    if result != 0 {
+        return Err(std::io::Error::last_os_error());
     }
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
-fn publish_new_skill(stage: &Path, target: &Path) -> std::io::Result<()> {
-    use std::os::unix::ffi::OsStrExt;
-
+pub(crate) fn rename_noreplace(source: &Path, target: &Path) -> std::io::Result<()> {
     unsafe extern "C" {
         fn renameatx_np(
             fromfd: libc::c_int,
@@ -352,32 +352,28 @@ fn publish_new_skill(stage: &Path, target: &Path) -> std::io::Result<()> {
         ) -> libc::c_int;
     }
     const RENAME_EXCL: libc::c_uint = 0x0000_0004;
-
-    let stage = std::ffi::CString::new(stage.as_os_str().as_bytes())
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL staging path"))?;
-    let target = std::ffi::CString::new(target.as_os_str().as_bytes())
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL target path"))?;
+    let (source, target) = (c_path(source)?, c_path(target)?);
+    // SAFETY: both paths are NUL-terminated and outlive the call.
     let result = unsafe {
         renameatx_np(
             libc::AT_FDCWD,
-            stage.as_ptr(),
+            source.as_ptr(),
             libc::AT_FDCWD,
             target.as_ptr(),
             RENAME_EXCL,
         )
     };
-    if result == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
+    if result != 0 {
+        return Err(std::io::Error::last_os_error());
     }
+    Ok(())
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn publish_new_skill(_stage: &Path, _target: &Path) -> std::io::Result<()> {
+pub(crate) fn rename_noreplace(_source: &Path, _target: &Path) -> std::io::Result<()> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
-        "atomic no-replace skill publish is unavailable on this platform",
+        "atomic no-replace rename is unavailable on this platform",
     ))
 }
 
@@ -505,9 +501,7 @@ pub fn read_sidecar(root: &Path, name: &str) -> Result<Option<SaturnSidecar>, St
     if !path.exists() {
         return Ok(None);
     }
-    let text = fs::read_to_string(path)?;
-    let sidecar: SaturnSidecar = serde_norway::from_str(&text)?;
-    Ok(Some(sidecar))
+    Ok(Some(serde_norway::from_str(&fs::read_to_string(path)?)?))
 }
 
 fn validate_supporting_path(path: &str) -> Result<(), StorageError> {
@@ -596,8 +590,7 @@ pub fn delete_supporting_file(
     Ok(())
 }
 
-/// List relative paths of supporting files (excludes SKILL.md + sidecar).
-/// Used by `GET /skills/{name}` to enumerate what `.../files/{path}` can fetch.
+/// Relative paths and sizes of supporting files (excludes SKILL.md + sidecar).
 pub fn list_supporting_files(root: &Path, name: &str) -> Result<Vec<(String, u64)>, StorageError> {
     let dir = skill_dir(root, name);
     if !dir.exists() {
@@ -606,12 +599,16 @@ pub fn list_supporting_files(root: &Path, name: &str) -> Result<Vec<(String, u64
         });
     }
     let mut out = Vec::new();
-    walk_files(&dir, &dir, &mut out)?;
+    walk_dir(&dir, &mut |path, meta| {
+        let rel = path.strip_prefix(&dir).unwrap_or(path).to_string_lossy();
+        if rel != "SKILL.md" && rel != "_saturn.yaml" {
+            out.push((rel.into_owned(), meta.len()));
+        }
+    })?;
     Ok(out)
 }
 
-/// Recursive walk shared by [`walk_files`]/[`walk_total`]: visits every
-/// regular file under `current`, invoking `visit` with path + metadata.
+/// Visits every regular file under `current` with its metadata.
 fn walk_dir<F: FnMut(&Path, &fs::Metadata)>(
     current: &Path,
     visit: &mut F,
@@ -629,22 +626,6 @@ fn walk_dir<F: FnMut(&Path, &fs::Metadata)>(
     Ok(())
 }
 
-fn walk_files(
-    base: &Path,
-    current: &Path,
-    out: &mut Vec<(String, u64)>,
-) -> Result<(), StorageError> {
-    walk_dir(current, &mut |path, meta| {
-        let rel = path.strip_prefix(base).unwrap_or(path);
-        let rel_str = rel.to_string_lossy().into_owned();
-        // Exclude SKILL.md and the sidecar from the supporting-files list.
-        if rel_str == "SKILL.md" || rel_str == "_saturn.yaml" {
-            return;
-        }
-        out.push((rel_str, meta.len()));
-    })
-}
-
 /// Sum file sizes in a skill's directory; enforces `max_skill_size_bytes` post-write.
 pub fn skill_total_size(root: &Path, name: &str) -> Result<u64, StorageError> {
     let dir = skill_dir(root, name);
@@ -652,7 +633,9 @@ pub fn skill_total_size(root: &Path, name: &str) -> Result<u64, StorageError> {
         return Ok(0);
     }
     let mut total = 0u64;
-    walk_total(&dir, &mut total)?;
+    walk_dir(&dir, &mut |_, meta| {
+        total = total.saturating_add(meta.len())
+    })?;
     Ok(total)
 }
 
@@ -709,12 +692,6 @@ fn existing_file_size(path: &Path) -> Result<u64, StorageError> {
     }
 }
 
-fn walk_total(current: &Path, total: &mut u64) -> Result<(), StorageError> {
-    walk_dir(current, &mut |_path, meta| {
-        *total = total.saturating_add(meta.len());
-    })
-}
-
 /// Soft-delete: moves the dir to `_archived/`, timestamp-suffixed to avoid collisions.
 pub fn soft_delete_skill(root: &Path, name: &str) -> Result<PathBuf, StorageError> {
     let dir = skill_dir(root, name);
@@ -726,13 +703,8 @@ pub fn soft_delete_skill(root: &Path, name: &str) -> Result<PathBuf, StorageErro
     let archive_dir = root.join("_archived");
     fs::create_dir_all(&archive_dir)?;
     let now = chrono::Utc::now().format("%Y%m%d-%H%M%S");
-    let suffix = uuid::Uuid::new_v4()
-        .to_string()
-        .split('-')
-        .next()
-        .unwrap_or("xxxx")
-        .to_string();
-    let dest = archive_dir.join(format!("{}-{}-{}", name, now, suffix));
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let dest = archive_dir.join(format!("{name}-{now}-{}", &id[..8]));
     fs::rename(&dir, &dest)?;
     Ok(dest)
 }
@@ -762,23 +734,17 @@ pub fn prepare_tar_gz(
     archive_bytes: &[u8],
     max_total_bytes: u64,
 ) -> Result<ImportedSkill, StorageError> {
-    use flate2::read::GzDecoder;
-    let decoder = GzDecoder::new(archive_bytes);
-    let mut archive = tar::Archive::new(decoder);
-    let entries = archive
-        .entries()
-        .map_err(|e| StorageError::ArchiveParse(e.to_string()))?;
+    let parse_error = |e: std::io::Error| StorageError::ArchiveParse(e.to_string());
+    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(archive_bytes));
+    let entries = archive.entries().map_err(parse_error)?;
 
     let mut top_dirs: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut files: Vec<(PathBuf, Vec<u8>)> = Vec::new();
     let mut total_bytes: u64 = 0;
 
     for entry in entries {
-        let entry = entry.map_err(|e| StorageError::ArchiveParse(e.to_string()))?;
-        let path = entry
-            .path()
-            .map_err(|e| StorageError::ArchiveParse(e.to_string()))?
-            .into_owned();
+        let entry = entry.map_err(parse_error)?;
+        let path = entry.path().map_err(parse_error)?.into_owned();
         if path.is_absolute()
             || path
                 .components()
@@ -861,8 +827,7 @@ pub fn unpack_tar_gz(
     Ok(imported.name)
 }
 
-/// Pack a skill's directory into a `.tar.gz` for export via
-/// `GET /skills/{name}/export`. Returns the archive bytes.
+/// Pack a skill's directory into `.tar.gz` bytes.
 pub fn pack_tar_gz(root: &Path, name: &str) -> Result<Vec<u8>, StorageError> {
     use flate2::write::GzEncoder;
     use flate2::Compression;
@@ -889,6 +854,8 @@ pub fn pack_tar_gz(root: &Path, name: &str) -> Result<Vec<u8>, StorageError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::skills::parser::parse_skill_md;
+    use std::sync::Barrier;
     use tempfile::TempDir;
 
     fn fm_with(name: &str, desc: &str) -> Frontmatter {
@@ -899,38 +866,63 @@ mod tests {
         }
     }
 
+    fn write_foo(root: &Path, desc: &str, body: &str, overwrite: bool) {
+        let fm = fm_with("foo", desc);
+        write_skill(root, "foo", &fm, body, &SaturnSidecar::default(), overwrite).unwrap();
+    }
+
+    /// A skills root holding skill `foo` (description `old`).
+    fn seeded() -> TempDir {
+        let tmp = TempDir::new().unwrap();
+        ensure_root(tmp.path()).unwrap();
+        write_foo(tmp.path(), "old", "old body\n", false);
+        tmp
+    }
+
+    fn tar_gz(entries: &[(&str, tar::EntryType, &[u8])]) -> Vec<u8> {
+        let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        let mut builder = tar::Builder::new(encoder);
+        for (path, kind, content) in entries {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(*kind);
+            header.set_size(content.len() as u64);
+            if kind.is_symlink() {
+                header.set_link_name("/etc/passwd").unwrap();
+            }
+            header.set_cksum();
+            builder.append_data(&mut header, path, *content).unwrap();
+        }
+        builder.into_inner().unwrap().finish().unwrap()
+    }
+
     #[test]
     fn write_and_read_round_trip() {
         let tmp = TempDir::new().unwrap();
         ensure_root(tmp.path()).unwrap();
-        let fm = fm_with("foo", "d");
         let sidecar = SaturnSidecar {
             created_by_agent_id: Some("a1".into()),
             created_at: 100,
             updated_at: 100,
             ..Default::default()
         };
+        let fm = fm_with("foo", "d");
         write_skill(tmp.path(), "foo", &fm, "# body\n", &sidecar, false).unwrap();
         let raw = read_skill_md(tmp.path(), "foo").unwrap();
         assert!(raw.contains("name: foo"));
         assert!(raw.contains("# body"));
         let sc = read_sidecar(tmp.path(), "foo").unwrap().unwrap();
         assert_eq!(sc.created_by_agent_id.as_deref(), Some("a1"));
+        assert!(matches!(
+            read_skill_md(tmp.path(), "missing"),
+            Err(StorageError::NotFound { .. })
+        ));
+        assert!(read_sidecar(tmp.path(), "missing").unwrap().is_none());
     }
 
     #[test]
     fn update_publishes_exactly_the_measured_bytes() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = seeded();
         let root = tmp.path();
-        write_skill(
-            root,
-            "foo",
-            &fm_with("foo", "before"),
-            "old",
-            &SaturnSidecar::default(),
-            false,
-        )
-        .unwrap();
         let md = "---\nname: foo\ndescription: 'new'\n---\nこんにちは";
         let yaml = "updated_at: 200\n# keep formatting\n";
         let expected = skill_total_size_after_update(root, "foo", md, yaml, &[]).unwrap();
@@ -942,55 +934,35 @@ mod tests {
 
     #[test]
     fn write_refuses_overwrite_when_not_requested() {
-        let tmp = TempDir::new().unwrap();
-        ensure_root(tmp.path()).unwrap();
+        let tmp = seeded();
         let fm = fm_with("foo", "d");
         let sc = SaturnSidecar::default();
-        write_skill(tmp.path(), "foo", &fm, "", &sc, false).unwrap();
         let err = write_skill(tmp.path(), "foo", &fm, "", &sc, false);
         assert!(matches!(err, Err(StorageError::AlreadyExists { .. })));
         write_skill(tmp.path(), "foo", &fm, "", &sc, true).unwrap();
     }
 
     #[test]
-    fn supporting_file_round_trip() {
-        let tmp = TempDir::new().unwrap();
-        ensure_root(tmp.path()).unwrap();
-        let fm = fm_with("foo", "d");
-        write_skill(tmp.path(), "foo", &fm, "", &SaturnSidecar::default(), false).unwrap();
-        write_supporting_file(tmp.path(), "foo", "examples/a.md", b"hi").unwrap();
-        let got = read_supporting_file(tmp.path(), "foo", "examples/a.md").unwrap();
-        assert_eq!(got, b"hi");
-        let files = list_supporting_files(tmp.path(), "foo").unwrap();
+    fn supporting_files_stay_inside_the_skill_and_off_its_structure() {
+        let tmp = seeded();
+        let root = tmp.path();
+        write_supporting_file(root, "foo", "examples/a.md", b"hi").unwrap();
+        assert_eq!(
+            read_supporting_file(root, "foo", "examples/a.md").unwrap(),
+            b"hi"
+        );
+        let files = list_supporting_files(root, "foo").unwrap();
         assert!(files.iter().any(|(p, _)| p == "examples/a.md"));
-        // SKILL.md is NOT in supporting list.
         assert!(!files.iter().any(|(p, _)| p == "SKILL.md"));
-    }
-
-    #[test]
-    fn supporting_file_path_traversal_rejected_via_canonicalize() {
-        let tmp = TempDir::new().unwrap();
-        ensure_root(tmp.path()).unwrap();
-        let fm = fm_with("foo", "d");
-        write_skill(tmp.path(), "foo", &fm, "", &SaturnSidecar::default(), false).unwrap();
-        // Even if upstream validation misses it, canonicalization here must still refuse.
-        let err = read_supporting_file(tmp.path(), "foo", "../../etc/passwd");
+        // Canonicalization refuses escapes even if upstream validation misses one.
         assert!(matches!(
-            err,
+            read_supporting_file(root, "foo", "../../etc/passwd"),
             Err(StorageError::EscapedRoot { .. }) | Err(StorageError::Io(_))
         ));
-    }
-
-    #[test]
-    fn delete_supporting_file_refuses_skill_md() {
-        let tmp = TempDir::new().unwrap();
-        ensure_root(tmp.path()).unwrap();
-        let fm = fm_with("foo", "d");
-        write_skill(tmp.path(), "foo", &fm, "", &SaturnSidecar::default(), false).unwrap();
-        let err = delete_supporting_file(tmp.path(), "foo", "SKILL.md");
-        assert!(
-            matches!(err, Err(StorageError::Io(e)) if e.kind() == std::io::ErrorKind::PermissionDenied)
-        );
+        assert!(matches!(
+            delete_supporting_file(root, "foo", "SKILL.md"),
+            Err(StorageError::Io(e)) if e.kind() == std::io::ErrorKind::PermissionDenied
+        ));
     }
 
     #[test]
@@ -1045,32 +1017,15 @@ mod tests {
     }
 
     #[test]
-    fn staged_create_never_replaces_another_creator() {
+    fn staged_creates_never_replace_or_partially_merge_a_winner() {
         let tmp = TempDir::new().unwrap();
-        ensure_root(tmp.path()).unwrap();
-        write_new_skill_atomically(tmp.path(), "foo", "first", "sidecar", &[]).unwrap();
-        let error =
-            write_new_skill_atomically(tmp.path(), "foo", "second", "sidecar", &[]).unwrap_err();
+        let root = tmp.path();
+        ensure_root(root).unwrap();
+        write_new_skill_atomically(root, "foo", "first", "sidecar", &[]).unwrap();
+        let error = write_new_skill_atomically(root, "foo", "second", "sidecar", &[]).unwrap_err();
         assert!(matches!(error, StorageError::AlreadyExists { .. }));
-        assert_eq!(
-            fs::read_to_string(skill_md_path(tmp.path(), "foo")).unwrap(),
-            "first"
-        );
-    }
-
-    #[test]
-    fn staged_import_never_replaces_or_partially_merges_a_winner() {
-        let tmp = TempDir::new().unwrap();
-        ensure_root(tmp.path()).unwrap();
-        write_new_skill_files_atomically(
-            tmp.path(),
-            "foo",
-            &[(PathBuf::from("SKILL.md"), b"winner".to_vec())],
-        )
-        .unwrap();
-
         let error = write_new_skill_files_atomically(
-            tmp.path(),
+            root,
             "foo",
             &[
                 (PathBuf::from("SKILL.md"), b"loser".to_vec()),
@@ -1081,15 +1036,9 @@ mod tests {
             ],
         )
         .unwrap_err();
-
         assert!(matches!(error, StorageError::AlreadyExists { .. }));
-        assert_eq!(
-            fs::read_to_string(skill_md_path(tmp.path(), "foo")).unwrap(),
-            "winner"
-        );
-        assert!(!skill_dir(tmp.path(), "foo")
-            .join("examples/new.md")
-            .exists());
+        assert_eq!(read_skill_md(root, "foo").unwrap(), "first");
+        assert!(!skill_dir(root, "foo").join("examples/new.md").exists());
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1104,7 +1053,7 @@ mod tests {
         fs::create_dir(&target).unwrap();
         fs::write(target.join("SKILL.md"), "winner").unwrap();
 
-        assert!(publish_new_skill(&stage, &target).is_err());
+        assert!(rename_noreplace(&stage, &target).is_err());
         assert_eq!(
             fs::read_to_string(target.join("SKILL.md")).unwrap(),
             "winner"
@@ -1121,7 +1070,7 @@ mod tests {
         fs::create_dir(&stage).unwrap();
         let target = skill_dir(tmp.path(), "foo");
 
-        let error = publish_new_skill(&stage, &target).unwrap_err();
+        let error = rename_noreplace(&stage, &target).unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
         assert!(stage.exists());
         assert!(!target.exists());
@@ -1129,10 +1078,7 @@ mod tests {
 
     #[test]
     fn soft_delete_moves_to_archived() {
-        let tmp = TempDir::new().unwrap();
-        ensure_root(tmp.path()).unwrap();
-        let fm = fm_with("foo", "d");
-        write_skill(tmp.path(), "foo", &fm, "", &SaturnSidecar::default(), false).unwrap();
+        let tmp = seeded();
         let dest = soft_delete_skill(tmp.path(), "foo").unwrap();
         assert!(dest.starts_with(tmp.path().join("_archived")));
         assert!(!skill_dir(tmp.path(), "foo").exists());
@@ -1140,128 +1086,76 @@ mod tests {
     }
 
     #[test]
-    fn pack_unpack_round_trip() {
-        let tmp = TempDir::new().unwrap();
-        ensure_root(tmp.path()).unwrap();
-        let fm = fm_with("foo", "d");
-        write_skill(
-            tmp.path(),
-            "foo",
-            &fm,
-            "body\n",
-            &SaturnSidecar::default(),
-            false,
-        )
-        .unwrap();
+    fn pack_unpack_round_trip_within_the_size_budget() {
+        let tmp = seeded();
         write_supporting_file(tmp.path(), "foo", "ref.md", b"reference").unwrap();
-
+        write_supporting_file(tmp.path(), "foo", "blob.txt", &[b'x'; 4096]).unwrap();
         let bytes = pack_tar_gz(tmp.path(), "foo").unwrap();
-        assert!(!bytes.is_empty());
 
         let tmp2 = TempDir::new().unwrap();
         ensure_root(tmp2.path()).unwrap();
-        let name = unpack_tar_gz(tmp2.path(), &bytes, 1_048_576).unwrap();
-        assert_eq!(name, "foo");
-        assert!(skill_md_path(tmp2.path(), "foo").exists());
-        let ref_content = read_supporting_file(tmp2.path(), "foo", "ref.md").unwrap();
-        assert_eq!(ref_content, b"reference");
-    }
-
-    #[test]
-    fn unpack_enforces_decompressed_size_budget() {
-        // Content exceeding the budget is rejected mid-stream, before full materialization.
-        let tmp = TempDir::new().unwrap();
-        ensure_root(tmp.path()).unwrap();
-        let fm = fm_with("big", "d");
-        write_skill(
-            tmp.path(),
-            "big",
-            &fm,
-            "body\n",
-            &SaturnSidecar::default(),
-            false,
-        )
-        .unwrap();
-        write_supporting_file(tmp.path(), "big", "blob.txt", &vec![b'x'; 4096]).unwrap();
-        let bytes = pack_tar_gz(tmp.path(), "big").unwrap();
-
-        let tmp2 = TempDir::new().unwrap();
-        ensure_root(tmp2.path()).unwrap();
+        // Content over the budget is rejected mid-stream.
         let err = unpack_tar_gz(tmp2.path(), &bytes, 512);
         assert!(matches!(err, Err(StorageError::SkillTooLarge { .. })));
-    }
-
-    #[test]
-    fn unpack_rejects_symlink_entry() {
-        // Symlink (non-file/non-dir) entries are rejected outright.
-        let mut buf = Vec::new();
-        {
-            use flate2::write::GzEncoder;
-            use flate2::Compression;
-            let enc = GzEncoder::new(&mut buf, Compression::default());
-            let mut tb = tar::Builder::new(enc);
-            // SKILL.md so the structure check wouldn't be the thing that trips.
-            let content = b"---\nname: eviltar\ndescription: d\n---\n";
-            let mut h = tar::Header::new_gnu();
-            h.set_size(content.len() as u64);
-            h.set_cksum();
-            tb.append_data(&mut h, "eviltar/SKILL.md", &content[..])
-                .unwrap();
-            let mut sl = tar::Header::new_gnu();
-            sl.set_entry_type(tar::EntryType::Symlink);
-            sl.set_size(0);
-            sl.set_link_name("/etc/passwd").unwrap();
-            sl.set_cksum();
-            tb.append_data(&mut sl, "eviltar/link", &[][..]).unwrap();
-            tb.into_inner().unwrap().finish().unwrap();
-        }
-        let tmp = TempDir::new().unwrap();
-        ensure_root(tmp.path()).unwrap();
-        let err = unpack_tar_gz(tmp.path(), &buf, 1_048_576);
-        assert!(
-            matches!(err, Err(StorageError::ArchiveParse(ref m)) if m.contains("unsupported archive entry")),
-            "symlink entry must be rejected, got {err:?}"
+        assert_eq!(
+            unpack_tar_gz(tmp2.path(), &bytes, 1_048_576).unwrap(),
+            "foo"
+        );
+        assert!(skill_md_path(tmp2.path(), "foo").exists());
+        assert_eq!(
+            read_supporting_file(tmp2.path(), "foo", "ref.md").unwrap(),
+            b"reference"
         );
     }
 
     #[test]
-    fn unpack_rejects_no_top_level_dir() {
+    fn unpack_rejects_symlinks_and_a_missing_top_level_dir() {
         let tmp = TempDir::new().unwrap();
         ensure_root(tmp.path()).unwrap();
-        let mut buf = Vec::new();
-        {
-            use flate2::write::GzEncoder;
-            use flate2::Compression;
-            let enc = GzEncoder::new(&mut buf, Compression::default());
-            let mut tb = tar::Builder::new(enc);
-            let mut header = tar::Header::new_gnu();
-            let content = b"---\nname: foo\n---\n";
-            header.set_size(content.len() as u64);
-            header.set_cksum();
-            tb.append_data(&mut header, "SKILL.md", &content[..])
-                .unwrap();
-            tb.into_inner().unwrap().finish().unwrap();
-        }
-        let err = unpack_tar_gz(tmp.path(), &buf, 1_048_576);
+        let skill = b"---\nname: eviltar\ndescription: d\n---\n".as_slice();
+        let symlink = tar_gz(&[
+            ("eviltar/SKILL.md", tar::EntryType::Regular, skill),
+            ("eviltar/link", tar::EntryType::Symlink, b""),
+        ]);
+        let err = unpack_tar_gz(tmp.path(), &symlink, 1_048_576);
+        assert!(
+            matches!(err, Err(StorageError::ArchiveParse(ref m)) if m.contains("unsupported archive entry")),
+            "symlink entry must be rejected, got {err:?}"
+        );
+        let flat = tar_gz(&[("SKILL.md", tar::EntryType::Regular, skill)]);
+        let err = unpack_tar_gz(tmp.path(), &flat, 1_048_576);
         assert!(matches!(err, Err(StorageError::ArchiveParse(_))));
     }
-    /// Writes the first half of the first file, waits while the other side
-    /// observes the target, then finishes every write normally.
-    fn pause_first_write(
-        entered: Arc<std::sync::Barrier>,
-        release: Arc<std::sync::Barrier>,
-    ) -> impl FnMut(&mut fs::File, &[u8]) -> std::io::Result<()> {
-        let mut paused = false;
-        move |file, contents| {
-            let (head, tail) = contents.split_at(contents.len() / 2);
-            file.write_all(head)?;
-            if !paused {
-                paused = true;
-                entered.wait();
-                release.wait();
-            }
-            file.write_all(tail)
-        }
+
+    /// Runs `mutate` with a write that stops halfway through its first file,
+    /// and returns SKILL.md as a lock-free reader parsed it during that pause.
+    fn read_mid_write<E: std::fmt::Debug + Send>(
+        root: &Path,
+        mutate: impl FnOnce(WriteBytes<'_>) -> Result<(), E> + Send,
+    ) -> crate::skills::ParsedSkill {
+        let (entered, release) = (Barrier::new(2), Barrier::new(2));
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                let mut paused = false;
+                mutate(&mut |file, contents| {
+                    let (head, tail) = contents.split_at(contents.len() / 2);
+                    file.write_all(head)?;
+                    if !paused {
+                        paused = true;
+                        entered.wait();
+                        release.wait();
+                    }
+                    file.write_all(tail)
+                })
+            });
+            entered.wait();
+            let during = read_skill_md(root, "foo").map(|raw| parse_skill_md(&raw));
+            release.wait();
+            writer.join().unwrap().unwrap();
+            during
+                .unwrap()
+                .expect("SKILL.md exists and parses mid-write")
+        })
     }
 
     fn assert_nothing_staged(root: &Path) {
@@ -1275,176 +1169,81 @@ mod tests {
 
     #[test]
     fn a_reader_during_a_skill_update_still_gets_the_whole_previous_skill_md() {
-        let tmp = TempDir::new().unwrap();
-        ensure_root(tmp.path()).unwrap();
-        let root = tmp.path().to_path_buf();
-        let sidecar = SaturnSidecar::default();
-        write_skill(
-            &root,
-            "foo",
-            &fm_with("foo", "old"),
-            "old body\n",
-            &sidecar,
-            false,
-        )
-        .unwrap();
-        let before =
-            super::super::parser::parse_skill_md(&read_skill_md(&root, "foo").unwrap()).unwrap();
-
-        let entered = Arc::new(std::sync::Barrier::new(2));
-        let release = Arc::new(std::sync::Barrier::new(2));
-        let writer = {
-            let (root, entered, release) = (root.clone(), entered.clone(), release.clone());
-            std::thread::spawn(move || {
-                let mut write = pause_first_write(entered, release);
-                replace_skill_with(
-                    &root,
-                    "foo",
-                    &render_skill_md(&fm_with("foo", "new"), "new body\n").unwrap(),
-                    &serde_norway::to_string(&SaturnSidecar::default()).unwrap(),
-                    &mut write,
-                )
-            })
-        };
-        entered.wait();
-        let during = read_skill_md(&root, "foo")
-            .map(|raw| super::super::parser::parse_skill_md(&raw).map_err(|e| e.to_string()));
-        release.wait();
-        writer.join().unwrap().unwrap();
-
-        let during = during
-            .unwrap()
-            .expect("SKILL.md parses while an update is mid-write");
+        let tmp = seeded();
+        let root = tmp.path();
+        let before = parse_skill_md(&read_skill_md(root, "foo").unwrap()).unwrap();
+        let md = render_skill_md(&fm_with("foo", "new"), "new body\n").unwrap();
+        let yaml = serde_norway::to_string(&SaturnSidecar::default()).unwrap();
+        let during = read_mid_write(root, |write| {
+            replace_skill_with(root, "foo", &md, &yaml, write)
+        });
         assert_eq!(during.body, before.body);
         assert_eq!(during.frontmatter.description.as_deref(), Some("old"));
-        let after =
-            super::super::parser::parse_skill_md(&read_skill_md(&root, "foo").unwrap()).unwrap();
+        let after = parse_skill_md(&read_skill_md(root, "foo").unwrap()).unwrap();
         assert_eq!(after.body, "new body\n");
         assert_eq!(after.frontmatter.description.as_deref(), Some("new"));
-        assert_nothing_staged(&root);
+        assert_nothing_staged(root);
     }
 
     #[test]
     fn rollback_restores_the_snapshot_and_skill_md_stays_readable_throughout() {
-        let tmp = TempDir::new().unwrap();
-        ensure_root(tmp.path()).unwrap();
-        let root = tmp.path().to_path_buf();
-        let sidecar = SaturnSidecar::default();
-        write_skill(
-            &root,
-            "foo",
-            &fm_with("foo", "old"),
-            "old body\n",
-            &sidecar,
-            false,
-        )
-        .unwrap();
-        write_supporting_file(&root, "foo", "keep.md", b"keep").unwrap();
-        let before = read_skill_md(&root, "foo").unwrap();
-        let snapshot = SkillSnapshot::capture(&root, "foo").unwrap();
+        let tmp = seeded();
+        let root = tmp.path();
+        write_supporting_file(root, "foo", "keep.md", b"keep").unwrap();
+        let before = read_skill_md(root, "foo").unwrap();
+        let snapshot = SkillSnapshot::capture(root, "foo").unwrap();
         // The failed mutation rewrote SKILL.md, changed a file and added more.
-        write_skill(
-            &root,
-            "foo",
-            &fm_with("foo", "failed"),
-            "failed\n",
-            &sidecar,
-            true,
-        )
-        .unwrap();
-        write_supporting_file(&root, "foo", "keep.md", b"changed").unwrap();
-        write_supporting_file(&root, "foo", "added/extra.md", b"extra").unwrap();
+        write_foo(root, "failed", "failed\n", true);
+        write_supporting_file(root, "foo", "keep.md", b"changed").unwrap();
+        write_supporting_file(root, "foo", "added/extra.md", b"extra").unwrap();
 
-        let entered = Arc::new(std::sync::Barrier::new(2));
-        let release = Arc::new(std::sync::Barrier::new(2));
-        let restorer = {
-            let (root, entered, release) = (root.clone(), entered.clone(), release.clone());
-            std::thread::spawn(move || {
-                let mut write = pause_first_write(entered, release);
-                snapshot.restore_with(&root, "foo", &mut write)
-            })
-        };
-        entered.wait();
-        let during = read_skill_md(&root, "foo")
-            .map(|raw| super::super::parser::parse_skill_md(&raw).map_err(|e| e.to_string()));
-        release.wait();
-        restorer.join().unwrap().unwrap();
-
-        during
-            .unwrap()
-            .expect("SKILL.md exists and parses while a rollback is mid-write");
-        assert_eq!(read_skill_md(&root, "foo").unwrap(), before);
+        read_mid_write(root, |write| snapshot.restore_with(root, "foo", write));
+        assert_eq!(read_skill_md(root, "foo").unwrap(), before);
         assert_eq!(
-            read_supporting_file(&root, "foo", "keep.md").unwrap(),
-            b"keep"
-        );
-        assert_eq!(
-            list_supporting_files(&root, "foo").unwrap(),
+            list_supporting_files(root, "foo").unwrap(),
             vec![("keep.md".to_string(), 4)]
         );
-        assert!(!skill_dir(&root, "foo").join("added").exists());
-        assert_nothing_staged(&root);
+        assert_eq!(
+            read_supporting_file(root, "foo", "keep.md").unwrap(),
+            b"keep"
+        );
+        assert!(!skill_dir(root, "foo").join("added").exists());
+        assert_nothing_staged(root);
     }
 
     #[test]
     fn a_failed_replacement_keeps_the_target_and_cleans_up_its_staged_file() {
-        let tmp = TempDir::new().unwrap();
-        ensure_root(tmp.path()).unwrap();
-        let root = tmp.path().to_path_buf();
-        let sidecar = SaturnSidecar::default();
-        write_skill(
-            &root,
-            "foo",
-            &fm_with("foo", "old"),
-            "old body\n",
-            &sidecar,
-            false,
-        )
-        .unwrap();
-        let before = read_skill_md(&root, "foo").unwrap();
+        let tmp = seeded();
+        let root = tmp.path();
+        let before = read_skill_md(root, "foo").unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(
-                skill_md_path(&root, "foo"),
-                fs::Permissions::from_mode(0o640),
-            )
-            .unwrap();
+            let mode = fs::Permissions::from_mode(0o640);
+            fs::set_permissions(skill_md_path(root, "foo"), mode).unwrap();
         }
 
         let error = replace_skill_with(
-            &root,
+            root,
             "foo",
             &render_skill_md(&fm_with("foo", "new"), "new body\n").unwrap(),
-            &serde_norway::to_string(&sidecar).unwrap(),
+            &serde_norway::to_string(&SaturnSidecar::default()).unwrap(),
             &mut |_, _| Err(std::io::Error::other("injected write failure")),
         )
         .unwrap_err();
         assert!(matches!(error, StorageError::Io(_)));
-        assert_eq!(read_skill_md(&root, "foo").unwrap(), before);
-        assert_nothing_staged(&root);
+        assert_eq!(read_skill_md(root, "foo").unwrap(), before);
+        assert_nothing_staged(root);
 
-        write_skill(
-            &root,
-            "foo",
-            &fm_with("foo", "new"),
-            "new body\n",
-            &sidecar,
-            true,
-        )
-        .unwrap();
+        write_foo(root, "new", "new body\n", true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(skill_md_path(&root, "foo"))
+            let mode = fs::metadata(skill_md_path(root, "foo"))
                 .unwrap()
                 .permissions()
                 .mode();
-            assert_eq!(
-                mode & 0o777,
-                0o640,
-                "the replaced SKILL.md keeps its permissions"
-            );
+            assert_eq!(mode & 0o777, 0o640, "the replaced SKILL.md keeps its mode");
         }
     }
 }

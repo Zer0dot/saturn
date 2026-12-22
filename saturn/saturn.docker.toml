@@ -1,7 +1,5 @@
-# Saturn Configuration — Docker
-#
-# Container-specific overrides. The container is the security boundary,
-# so the sandbox is disabled and the API binds to all interfaces.
+# Container image config. The container is the security boundary, so the
+# in-process sandbox is off and the API binds to all interfaces.
 
 [database]
 path = "data/saturn.db"
@@ -9,10 +7,8 @@ busy_timeout_secs = 30
 max_connections = 10
 
 [api]
-# 0.0.0.0 serves the local dev container (docker port-publishing can't reach
-# a loopback bind). Hosted tenant Machines override to 127.0.0.1 via env
-# (Caddy in the same container proxies /api/*) and the runtime requires the
-# edge-transit proof on /api/v1 — Fly 6PN reachability isn't closable per-app.
+# Docker port publishing can't reach a loopback bind. Hosted tenants override
+# to 127.0.0.1 via env and require the edge-transit proof on /api/v1.
 host = "0.0.0.0"
 port = 3000
 
@@ -25,12 +21,9 @@ idle_timeout_secs = 0
 [tools]
 search_default_limit = 10
 callback_ping_interval_secs = 300
-# Saturn's own state lives here — agents' file tools are blocked from
-# touching it. The bash tool is blocked via filesystem permissions
-# (see [tools.bash] user below). "/data/state" and "/data/skills" are
-# listed because the containerized deploys relocate the DBs and skills
-# there via SATURN_DATABASE__PATH / SATURN_SKILLS__DIR; the absolute
-# paths keep this guard aligned with those relocations.
+# File tools only; bash is kept out by the agent user's fs permissions.
+# "/data/state" and "/data/skills" cover the relocated DBs and skills
+# (SATURN_DATABASE__PATH / SATURN_SKILLS__DIR).
 protected_paths = ["data", "/data/state", "/data/skills"]
 
 [tools.sandbox]
@@ -40,32 +33,24 @@ enabled = false
 provider = "exa"
 
 [tools.bash]
-# Drop privileges to this user before executing shell commands. The
-# `agent` user is created in the Dockerfile and does not have read or
-# write access to /app/data.
+# Unprivileged agent identity: must match the namespace's root mapping and is
+# used by file tools. A missing anchor fails closed.
 user = "agent"
-# Where agents do their work. Writable by the agent user.
 working_dir = "/workspace"
-# Agent namespace: when the guest boot publishes a live anchor here, commands
-# join it and run as root inside an overlay root instead of dropping to `user`.
-# Absent or stale anchor falls back to `user`, which is strictly more limited.
+# A live anchor here makes commands run as root inside the overlay root.
 namespace_pid_file = "/run/saturn-agent-ns.pid"
 namespace_root = "/data/agentroot/merged"
 user_path_additions = [".cargo/bin", ".local/bin"]
 
 [uploads]
 enabled = true
-# Lives outside data/ so agents can read and write here (for e.g.
-# scaling an uploaded image and attaching the result to a message).
-# The directory is owned by the unprivileged `agent` user in the
-# container; Saturn (root) can write there too.
+# Outside data/ so agents can read and write uploads.
 dir = "uploads"
 
 [context]
 max_tokens = 200000
 compact_threshold = 136000
-# Tokens of most-recent history kept verbatim across compaction. Set to 0 to
-# disable tail-preservation (falls back to whole-history summarization).
+# Recent history kept verbatim across compaction; 0 summarizes everything.
 compact_tail_tokens = 30000
 
 [tiers]
@@ -87,7 +72,6 @@ sync_poll_interval_ms = 500         # blocking use_skill completion poll cadence
 
 [skills.scout]
 enabled = true
-default_model = "cheap"
 interval_turns = 10
 detach_min_age_secs = 3600          # scout detach residency guard (anti-thrash)
 
@@ -95,28 +79,8 @@ detach_min_age_secs = 3600          # scout detach residency guard (anti-thrash)
 enabled = true
 root = "/workspace"
 
-# MCP integration policy. See saturn.toml for full doc.
 [mcp]
 command_allowlist = ["/usr/bin/npx", "/usr/local/bin/uvx"]
 
-# Credential encryption — required. Set via env var:
+# Required credential key via env:
 #   SATURN_CREDENTIALS__KEY=$(openssl rand -hex 32)
-# In Docker compose, pass through environment: section.
-
-# Built-in kimi models are backed by the BYOK store — paste the Moonshot
-# key into the settings UI (POST /api/v1/provider-keys {provider: "moonshot"}).
-# Uncomment below only to override a built-in deployment target.
-#
-# [models.kimi-k3]
-# adapter = "openai"
-# model_name = "kimi-k3"
-# endpoint = "https://api.moonshot.ai/v1/"
-# byok_provider = "moonshot"
-
-# GitHub App: self-provisions from Settings ("Set up GitHub" builds an App
-# manifest); nothing to configure here. All URLs derive from the request
-# origin — the browser lands back on whatever host:port serves Saturn.
-# Optional overrides, only for host-rewriting proxies or an operator-managed
-# App (GHES: also github_base / api_base):
-#   SATURN_GITHUB__CALLBACK_URL / SATURN_GITHUB__POST_AUTH_REDIRECT
-#   SATURN_GITHUB__APP_ID / SATURN_GITHUB__APP_SLUG / SATURN_GITHUB__PRIVATE_KEY

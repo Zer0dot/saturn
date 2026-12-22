@@ -22,11 +22,8 @@ impl ExecutorContext {
             return Ok(());
         }
         let answer = match end {
-            // An empty turn is silence, not an answer: deliver nothing and
-            // let the asker be told instead.
             TurnEnd::Answered(_) => last_assistant_text(&self.pool, &agent.id).await?,
-            // Aborted turns end on executor prose (tool-round cap, compaction
-            // bail) or nothing at all — never the model's answer.
+            // Aborted turns end on executor prose, never the model's answer.
             _ => None,
         };
         let ctx = crate::callback_answer::AnswerCtx {
@@ -40,7 +37,7 @@ impl ExecutorContext {
         Ok(())
     }
 
-    /// Step 5: mark batch processed, emit MessageProcessed events, run post-turn compaction.
+    /// Marks the batch processed, then emits `MessageProcessed` per id.
     pub(super) async fn consume_messages(
         &self,
         agent_id: &str,
@@ -116,7 +113,6 @@ impl ExecutorContext {
         interrupt_rx: &mut tokio::sync::watch::Receiver<Option<crate::interrupt::InterruptCause>>,
         retry: &mut super::llm_retry::RetryState,
     ) -> Result<(), ExecutorError> {
-        // Compact now so the next message doesn't wait.
         let (history, _) = self
             .load_provider_history(&agent.id, false, retry, interrupt_rx)
             .await?;
@@ -161,23 +157,16 @@ impl ExecutorContext {
     }
 
     async fn fire_scout(&self, agent: &Agent, kind: ScoutKind) -> Result<(), String> {
+        let live = match kind {
+            ScoutKind::Skill => db::has_live_skill_scout(&self.pool, &agent.id).await,
+            ScoutKind::Tool => db::has_live_tool_scout(&self.pool, &agent.id).await,
+        };
+        if live.map_err(|e| e.to_string())? {
+            return Ok(());
+        }
         let review = match kind {
-            ScoutKind::Skill => {
-                if db::has_live_skill_scout(&self.pool, &agent.id)
-                    .await
-                    .map_err(|e| e.to_string())?
-                {
-                    return Ok(());
-                }
-                Review::Skill
-            }
+            ScoutKind::Skill => Review::Skill,
             ScoutKind::Tool => {
-                if db::has_live_tool_scout(&self.pool, &agent.id)
-                    .await
-                    .map_err(|e| e.to_string())?
-                {
-                    return Ok(());
-                }
                 let pins =
                     crate::tool_catalog::pins(&self.pool, &self.skills_config.canvas_id, &agent.id)
                         .await?
@@ -323,27 +312,13 @@ mod tests {
     use super::*;
     use genai::chat::{MessageContent, ToolResponse};
 
-    async fn mem_pool() -> sqlx::SqlitePool {
-        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
-        db::run_migrations(&pool).await.unwrap();
-        pool
-    }
-
-    async fn agent(pool: &sqlx::SqlitePool) -> String {
-        db::create_agent(pool, db::NewAgent::new("Scribe"))
-            .await
-            .unwrap()
-            .id
-    }
-
     async fn append(pool: &sqlx::SqlitePool, id: &str, msg: &ChatMessage, from: &str) {
         db::append_history_message(pool, id, msg, None, Some(from))
             .await
             .unwrap();
     }
 
-    /// Nothing pings a fork any more, so only an interrupt that schedules a
-    /// follow-up turn may leave its ask open.
+    /// Only an interrupt that schedules a follow-up turn may leave an ask open.
     #[test]
     fn only_resumable_interrupts_leave_the_ask_open() {
         use crate::interrupt::InterruptCause;
@@ -364,9 +339,30 @@ mod tests {
         }
     }
 
-    /// The executor is the only thing that settles a fork's ask now: both the
-    /// normal turn and the already-answered re-dispatch must call it, and the
-    /// normal one before cleanup, or a crash window drops the answer.
+    #[tokio::test]
+    async fn a_live_scout_blocks_only_another_of_its_own_kind() {
+        let pool = crate::test_support::pool().await;
+        let parent = crate::test_support::agent(&pool, "Parent").await;
+        let ctx = ExecutorContext::for_tests(pool.clone(), Default::default());
+        for (kind, live) in [
+            (ScoutKind::Skill, 1),
+            (ScoutKind::Skill, 1),
+            (ScoutKind::Tool, 2),
+            (ScoutKind::Tool, 2),
+        ] {
+            ctx.fire_scout(&parent, kind).await.unwrap();
+            let forks: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM agents WHERE ephemeral_parent_id = ?")
+                    .bind(&parent.id)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(forks, live, "{kind:?}");
+        }
+    }
+
+    /// Both the normal turn and the answered re-dispatch settle the fork's
+    /// ask before cleanup, or a crash window drops the answer.
     #[test]
     fn every_turn_path_settles_the_fork_ask() {
         let src = include_str!("mod.rs");
@@ -395,24 +391,10 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn harvests_the_agents_own_last_text() {
-        let pool = mem_pool().await;
-        let id = agent(&pool).await;
-        append(&pool, &id, &ChatMessage::user("what color?"), "user:u1:t").await;
-        append(&pool, &id, &ChatMessage::assistant("  blue  "), "self").await;
-
-        let answer = last_assistant_text(&pool, &id).await.unwrap();
-        assert_eq!(
-            answer.as_deref(),
-            Some("blue"),
-            "the reply is the answer, trimmed"
-        );
-    }
-
+    /// The answer harvested after the asker's question and then `rows`.
     async fn answer_for(rows: &[(ChatMessage, &str)]) -> Option<String> {
-        let pool = mem_pool().await;
-        let id = agent(&pool).await;
+        let pool = crate::test_support::pool().await;
+        let id = crate::test_support::agent(&pool, "Scribe").await.id;
         append(&pool, &id, &ChatMessage::user("explain"), "user:u1:t").await;
         for (msg, from) in rows {
             append(&pool, &id, msg, from).await;
@@ -454,70 +436,66 @@ mod tests {
         ]
     }
 
+    fn tool_row() -> (ChatMessage, &'static str) {
+        let result = ToolResponse::new("call-1", "{}");
+        let msg = ChatMessage::tool(MessageContent::from_tool_responses(vec![result]));
+        (msg, "self")
+    }
+
     #[tokio::test]
-    async fn a_continued_reply_answers_with_every_segment() {
+    async fn the_answer_is_the_agents_own_last_reply_and_its_continuations() {
         let cut = CUT_SHORT_MARKER;
         let [call, error] = cut_call("before the call");
         let cases = [
-            (vec![said("A"), notice(), said("B")], "A\nB".to_string()),
-            (vec![said("A"), notice()], format!("A\n{cut}")),
+            (
+                vec![said("  blue  ")],
+                Some("blue".to_string()),
+                "trimmed reply",
+            ),
+            (
+                vec![said("A"), notice(), said("B")],
+                Some("A\nB".into()),
+                "continued",
+            ),
+            (
+                vec![said("A"), notice()],
+                Some(format!("A\n{cut}")),
+                "still cut",
+            ),
             (
                 vec![said("A"), notice(), said("B"), notice()],
-                format!("A\nB\n{cut}"),
+                Some(format!("A\nB\n{cut}")),
+                "continued then cut",
             ),
             (
                 vec![call.clone(), error.clone(), said("B")],
-                "before the call\nB".to_string(),
+                Some("before the call\nB".into()),
+                "via a cut-off call",
             ),
             (
                 vec![call.clone(), error.clone(), said("B"), notice()],
-                format!("before the call\nB\n{cut}"),
+                Some(format!("before the call\nB\n{cut}")),
+                "via a cut-off call then cut",
             ),
             (
                 vec![said("A"), notice(), call, error, notice()],
-                format!("A\nbefore the call\n{cut}"),
+                Some(format!("A\nbefore the call\n{cut}")),
+                "cut-off call ends the turn",
             ),
+            (
+                vec![said("earlier turn"), tool_row(), said("final")],
+                Some("final".into()),
+                "only continuations join earlier replies",
+            ),
+            (
+                vec![said("working"), tool_row()],
+                None,
+                "a tool row is not something the agent said",
+            ),
+            (vec![], None, "the inbound question is never the answer"),
         ];
-        for (rows, expected) in cases {
-            assert_eq!(answer_for(&rows).await.as_deref(), Some(expected.as_str()));
+        for (rows, expected, why) in cases {
+            assert_eq!(answer_for(&rows).await, expected, "{why}");
         }
-    }
-
-    #[tokio::test]
-    async fn only_continuations_join_earlier_replies() {
-        let tool = ChatMessage::tool(MessageContent::from_tool_responses(vec![
-            ToolResponse::new("call-1", "{}"),
-        ]));
-        let rows = [said("earlier turn"), (tool, "self"), said("final")];
-        assert_eq!(answer_for(&rows).await.as_deref(), Some("final"));
-    }
-
-    #[tokio::test]
-    async fn a_turn_ending_on_a_tool_row_yields_no_answer() {
-        let pool = mem_pool().await;
-        let id = agent(&pool).await;
-        append(&pool, &id, &ChatMessage::assistant("working"), "self").await;
-        let tool = ChatMessage::tool(MessageContent::from_tool_responses(vec![
-            ToolResponse::new("call-1", "{}"),
-        ]));
-        append(&pool, &id, &tool, "self").await;
-
-        let answer = last_assistant_text(&pool, &id).await.unwrap();
-        assert!(
-            answer.is_none(),
-            "a tool row is not something the agent said"
-        );
-    }
-
-    /// An inbound message is the last row when a turn produced no output at
-    /// all; it is the asker's own words and must never echo back as an answer.
-    #[tokio::test]
-    async fn an_inbound_message_is_never_harvested() {
-        let pool = mem_pool().await;
-        let id = agent(&pool).await;
-        append(&pool, &id, &ChatMessage::user("what color?"), "user:u1:t").await;
-
-        let answer = last_assistant_text(&pool, &id).await.unwrap();
-        assert!(answer.is_none(), "the question is not the answer");
     }
 }

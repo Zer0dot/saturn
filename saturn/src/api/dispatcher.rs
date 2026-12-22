@@ -1,17 +1,12 @@
-//! Operator-controlled dispatcher pause/resume + status.
-//!
-//! Paused: per-tick body (scheduler/watcher tick, auto-terminate, callback
-//! pings, dispatch) is skipped; in-flight agent tasks still run to completion.
-//! Flag is shared `Arc<Mutex<DispatcherControl>>` between `AppState` (HTTP)
-//! and `DispatcherDeps` (loop); in-memory only, resets unpaused on restart.
+//! Operator dispatcher pause/resume; in-memory, so a restart resumes.
+//! Pause skips the tick body; in-flight turns still run to completion.
 
 use super::AppState;
 use crate::events::{self, SystemEvent};
 use axum::extract::State;
-use axum::response::IntoResponse;
-use axum::response::Response;
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use serde_json::{json, Value};
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -20,65 +15,68 @@ pub fn routes() -> Router<AppState> {
         .route("/dispatcher/status", get(status_handler))
 }
 
-fn now() -> i64 {
-    chrono::Utc::now().timestamp()
+async fn pause_handler(State(state): State<AppState>) -> Json<Value> {
+    set_paused(&state, true)
 }
 
-/// Flip pause to true; idempotent (repeat call returns 200, no duplicate SSE).
-async fn pause_handler(State(state): State<AppState>) -> Response {
+async fn resume_handler(State(state): State<AppState>) -> Json<Value> {
+    set_paused(&state, false)
+}
+
+/// Idempotent: only a real transition emits an SSE event.
+fn set_paused(state: &AppState, paused: bool) -> Json<Value> {
     let mut ctrl = state.dispatcher_control.lock().unwrap();
-    let already_paused = ctrl.paused;
-    if !already_paused {
-        ctrl.paused = true;
-        ctrl.paused_since = Some(now());
+    let changed = ctrl.paused != paused;
+    if changed {
+        ctrl.paused = paused;
+        ctrl.paused_since = paused.then(|| chrono::Utc::now().timestamp());
     }
     let paused_since = ctrl.paused_since;
     drop(ctrl);
 
-    if !already_paused {
-        events::emit(
-            &state.events,
-            SystemEvent::DispatcherPaused {
-                paused_since: paused_since.expect("paused_since set under lock above"),
-            },
-        );
-        tracing::info!("Dispatcher paused");
+    if changed {
+        let event = match paused_since {
+            Some(paused_since) => SystemEvent::DispatcherPaused { paused_since },
+            None => SystemEvent::DispatcherResumed {},
+        };
+        events::emit(&state.events, event);
+        tracing::info!("Dispatcher {}", if paused { "paused" } else { "resumed" });
     }
-
-    Json(serde_json::json!({
-        "paused": true,
-        "paused_since": paused_since,
-    }))
-    .into_response()
+    if paused {
+        Json(json!({ "paused": true, "paused_since": paused_since }))
+    } else {
+        Json(json!({ "paused": false }))
+    }
 }
 
-/// Flip pause to false; idempotent (repeat call returns 200, no duplicate SSE).
-async fn resume_handler(State(state): State<AppState>) -> Response {
-    let mut ctrl = state.dispatcher_control.lock().unwrap();
-    let was_paused = ctrl.paused;
-    if was_paused {
-        ctrl.paused = false;
-        ctrl.paused_since = None;
-    }
-    drop(ctrl);
-
-    if was_paused {
-        events::emit(&state.events, SystemEvent::DispatcherResumed {});
-        tracing::info!("Dispatcher resumed");
-    }
-
-    Json(serde_json::json!({
-        "paused": false,
-    }))
-    .into_response()
-}
-
-/// Current dispatcher control state (paused flag + since-timestamp).
-async fn status_handler(State(state): State<AppState>) -> Response {
+async fn status_handler(State(state): State<AppState>) -> Json<Value> {
     let ctrl = state.dispatcher_control.lock().unwrap();
-    let body = serde_json::json!({
-        "paused": ctrl.paused,
-        "paused_since": ctrl.paused_since,
-    });
-    Json(body).into_response()
+    Json(json!({ "paused": ctrl.paused, "paused_since": ctrl.paused_since }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn only_real_transitions_emit_and_resume_body_is_exact() {
+        let state = crate::api::demos::app_state().await;
+        let mut rx = state.events.subscribe();
+        let Json(paused) = set_paused(&state, true);
+        let since = paused["paused_since"].as_i64().unwrap();
+        assert_eq!(paused, json!({"paused": true, "paused_since": since}));
+        assert_eq!(set_paused(&state, true).0, paused);
+        for _ in 0..2 {
+            assert_eq!(set_paused(&state, false).0, json!({"paused": false}));
+        }
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(SystemEvent::DispatcherPaused { paused_since }) if paused_since == since
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(SystemEvent::DispatcherResumed {})
+        ));
+        assert!(rx.try_recv().is_err());
+    }
 }

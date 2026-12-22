@@ -7,7 +7,7 @@
 
 use super::{
     integration_auth::{create_attached_integration, request_integration_credential},
-    ToolContext, ToolResult,
+    Args, ToolContext, ToolOut,
 };
 use crate::api::integrations::{CredentialRef, WatcherConfig};
 use crate::db;
@@ -117,129 +117,93 @@ struct CollectEntry {
     where_to_get: Option<String>,
 }
 
-/// One validated entry in `env_credentials_to_reuse`.
-struct ReuseEntry {
-    name: String,
-    source_credential_id: Option<String>,
-    source_credential_name: String,
-}
-
-pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
-    let name = match args.get("name").and_then(|v| v.as_str()) {
-        Some(n) if !n.is_empty() => n,
-        _ => return ToolResult::Error("Missing or empty 'name'".into()),
-    };
-    let poll_command = match args.get("poll_command").and_then(|v| v.as_str()) {
-        Some(p) if !p.is_empty() => p,
-        _ => return ToolResult::Error("Missing or empty 'poll_command'".into()),
-    };
-    let on_fire_message = match args.get("on_fire_message").and_then(|v| v.as_str()) {
-        Some(m) if !m.is_empty() => m,
-        _ => return ToolResult::Error("Missing or empty 'on_fire_message'".into()),
-    };
-    let interval_seconds = match args.get("interval_seconds").and_then(|v| v.as_i64()) {
+pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolOut {
+    let name = args.nonempty_str("name")?;
+    let poll_command = args.nonempty_str("poll_command")?;
+    let on_fire_message = args.nonempty_str("on_fire_message")?;
+    let interval_seconds = match args.opt_i64("interval_seconds") {
         Some(i) if (0..=u32::MAX as i64).contains(&i) => i as u32,
         Some(i) => {
-            return ToolResult::Error(format!(
+            return Err(format!(
                 "interval_seconds must fit in u32 (0..={}); got {}",
                 u32::MAX,
                 i
-            ))
+            )
+            .into())
         }
-        None => return ToolResult::Error("Missing 'interval_seconds'".into()),
+        None => return Err("Missing 'interval_seconds'".into()),
     };
-    let timeout_seconds = match args.get("timeout_seconds").and_then(|v| v.as_i64()) {
+    let timeout_seconds = match args.opt_i64("timeout_seconds") {
         Some(i) if (1..=MAX_TIMEOUT_SECONDS as i64).contains(&i) => i as u32,
         Some(i) => {
-            return ToolResult::Error(format!(
+            return Err(format!(
                 "timeout_seconds must be in [1, {}]; got {}",
                 MAX_TIMEOUT_SECONDS, i
-            ))
+            )
+            .into())
         }
         None => 60,
     };
-    let description = args
-        .get("description")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
-    let persistent = persistent_from_args(args);
+    let persistent = args.bool_or("persistent", false);
     let priority = match args.get("priority") {
         None => false,
         Some(Value::Bool(priority)) => *priority,
-        _ => return ToolResult::Error("'priority' must be a boolean".into()),
+        _ => return Err("'priority' must be a boolean".into()),
     };
     if priority && !persistent {
-        return ToolResult::Error("priority: true requires persistent: true".into());
+        return Err("priority: true requires persistent: true".into());
     }
 
-    match db::get_integrations_for_agent(ctx.pool, ctx.agent_id).await {
-        Ok(existing) => {
-            for e in &existing {
-                if e.kind == "watcher" && e.title == name {
-                    return ToolResult::Error(format!(
-                        "You already have a watcher named '{}'. Pick a different name or \
-                         delete the existing one with delete_watcher first.",
-                        name
-                    ));
-                }
-            }
-        }
-        Err(e) => return ToolResult::Error(format!("DB error checking name collision: {}", e)),
+    let existing = db::get_integrations_for_agent(ctx.pool, ctx.agent_id)
+        .await
+        .map_err(|e| format!("DB error checking name collision: {}", e))?;
+    if existing
+        .iter()
+        .any(|e| e.kind == "watcher" && e.title == name)
+    {
+        return Err(format!(
+            "You already have a watcher named '{}'. Pick a different name or \
+             delete the existing one with delete_watcher first.",
+            name
+        )
+        .into());
     }
 
     // Parse + validate credential arrays before any state mutation.
-    let collect_entries = match parse_collect_array(args.get("env_credentials_to_collect")) {
-        Ok(v) => v,
-        Err(e) => return ToolResult::Error(e),
-    };
-    let reuse_entries = match parse_reuse_array(args.get("env_credentials_to_reuse"), ctx).await {
-        Ok(v) => v,
-        Err(e) => return ToolResult::Error(e),
-    };
-
-    if collect_entries.len() + reuse_entries.len() > MAX_ENV_CREDENTIALS {
-        return ToolResult::Error(format!(
+    let collect_entries = parse_collect_array(args.get("env_credentials_to_collect"))?;
+    let reuse = args.get("env_credentials_to_reuse");
+    let credential_refs = parse_reuse_array(reuse, ctx.pool, &existing).await?;
+    let reused = credential_refs.len();
+    if collect_entries.len() + reused > MAX_ENV_CREDENTIALS {
+        return Err(format!(
             "env_credentials total ({} collect + {} reuse) exceeds cap of {}",
             collect_entries.len(),
-            reuse_entries.len(),
+            reused,
             MAX_ENV_CREDENTIALS
-        ));
+        )
+        .into());
     }
 
     // Duplicate env var names across the arrays would clobber in the spawn env.
     let mut seen: HashSet<&str> = HashSet::new();
-    for c in &collect_entries {
-        if !seen.insert(c.name.as_str()) {
-            return ToolResult::Error(format!(
+    let collect_names = collect_entries.iter().map(|c| c.name.as_str());
+    for env_name in collect_names.chain(credential_refs.iter().map(|r| r.name.as_str())) {
+        if !seen.insert(env_name) {
+            return Err(format!(
                 "Duplicate env var name '{}' across env_credentials arrays",
-                c.name
-            ));
-        }
-    }
-    for r in &reuse_entries {
-        if !seen.insert(r.name.as_str()) {
-            return ToolResult::Error(format!(
-                "Duplicate env var name '{}' across env_credentials arrays",
-                r.name
-            ));
+                env_name
+            )
+            .into());
         }
     }
 
     // Reuse entries seed credential_refs; collects append on callback resolve.
-    let credential_refs: Vec<CredentialRef> = reuse_entries
-        .iter()
-        .map(|r| CredentialRef {
-            name: r.name.clone(),
-            source_credential_id: r.source_credential_id.clone(),
-            source_credential_name: r.source_credential_name.clone(),
-        })
-        .collect();
     let cfg = WatcherConfig {
         poll_command: poll_command.to_string(),
         interval_seconds,
         on_fire_message: on_fire_message.to_string(),
         timeout_seconds,
-        description,
+        description: args.opt_str("description").map(String::from),
         persistent,
         priority,
         enabled: true,
@@ -253,10 +217,8 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         last_poll_duration_ms: None,
         http_poll: None,
     };
-    let mut config = match serde_json::to_value(&cfg) {
-        Ok(s) => s,
-        Err(e) => return ToolResult::Error(format!("Failed to serialize config: {}", e)),
-    };
+    let mut config =
+        serde_json::to_value(&cfg).map_err(|e| format!("Failed to serialize config: {}", e))?;
 
     let pending_collects = collect_entries.len();
     if pending_collects > 0 {
@@ -266,32 +228,27 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     // Seed next_fire_at only with no pending collects — polling before the
     // credentials exist would fail; the last fulfilled callback seeds it.
     let now_secs = chrono::Utc::now().timestamp();
-    let integration = match create_attached_integration(
+    let next_fire_at = (pending_collects == 0).then_some(now_secs);
+    let integration = create_attached_integration(
         ctx.pool,
         ctx.events,
         db::NewAttachedIntegration {
-            next_fire_at: (pending_collects == 0).then_some(now_secs),
+            next_fire_at,
             ..db::NewAttachedIntegration::by_agent("watcher", name, &config_str, ctx.agent_id)
         },
         IntegrationActor::Agent(ctx.agent_id.to_string()),
     )
     .await
-    {
-        Ok(i) => i,
-        Err(e) => return ToolResult::Error(format!("Failed to create watcher: {}", e)),
-    };
+    .map_err(|e| format!("Failed to create watcher: {}", e))?;
 
-    let agent_title = match db::get_agent(ctx.pool, ctx.agent_id).await {
-        Ok(Some(a)) => a.title,
-        _ => ctx.agent_id.to_string(),
-    };
-    let mut callback_ids: Vec<String> = Vec::with_capacity(collect_entries.len());
+    let agent_title = ctx.agent_title().await;
+    let intro = format!(
+        "Agent '{}' wants to register watcher '{}'.",
+        agent_title, name
+    );
+    let mut callback_ids: Vec<String> = Vec::with_capacity(pending_collects);
     for entry in &collect_entries {
-        let intro = format!(
-            "Agent '{}' wants to register watcher '{}'.",
-            agent_title, name
-        );
-        let cb_id = match spawn_watcher_credential_callback(
+        let cb_id = spawn_watcher_credential_callback(
             ctx,
             &integration.id,
             &agent_title,
@@ -301,15 +258,12 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
             entry.where_to_get.as_deref(),
         )
         .await
-        {
-            Ok(id) => id,
-            Err(e) => {
-                return ToolResult::Error(format!(
-                    "Watcher persisted but failed to create credential callback for {}: {}",
-                    entry.name, e
-                ))
-            }
-        };
+        .map_err(|e| {
+            format!(
+                "Watcher persisted but failed to create credential callback for {}: {}",
+                entry.name, e
+            )
+        })?;
         callback_ids.push(cb_id);
     }
 
@@ -318,7 +272,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         integration_id = %integration.id,
         interval_seconds,
         pending_collects,
-        reused = reuse_entries.len(),
+        reused,
         "create_watcher: registered"
     );
 
@@ -333,20 +287,20 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
              provided. End your turn now.",
             pending_collects
         )
-    } else if !reuse_entries.is_empty() {
+    } else if reused > 0 {
         format!(
             " {} credential(s) reused from existing integration(s).",
-            reuse_entries.len()
+            reused
         )
     } else {
         String::new()
     };
 
-    ToolResult::Success(json!({
+    Ok(json!({
         "status": if pending_collects > 0 { "pending_credentials" } else { "registered" },
         "integration_id": integration.id,
         "pending_credential_callback_ids": callback_ids,
-        "next_fire_at": if pending_collects == 0 { Some(now_secs) } else { None },
+        "next_fire_at": next_fire_at,
         "note": format!(
             "Watcher '{}' registered ({}).{}",
             name, mode_note, cred_note
@@ -387,91 +341,57 @@ pub(crate) async fn spawn_watcher_credential_callback(
     .map_err(|e| e.to_string())
 }
 
+/// The entries of array argument `key`; absent means none.
+fn entries<'a>(value: Option<&'a Value>, key: &str) -> Result<&'a [Value], String> {
+    match value {
+        None => Ok(&[]),
+        Some(value) => value
+            .as_array()
+            .map(Vec::as_slice)
+            .ok_or_else(|| format!("{key} must be an array")),
+    }
+}
+
+fn entry_str<'a>(entry: &'a Value, key: &str, idx: usize, field: &str) -> Result<&'a str, String> {
+    entry
+        .opt_str(field)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("{key}[{idx}].{field} missing or empty"))
+}
+
+fn entry_env_name(entry: &Value, key: &str, idx: usize) -> Result<String, String> {
+    let name = entry_str(entry, key, idx, "name")?;
+    validate_env_var_name(name).map_err(|e| format!("{key}[{idx}].name: {e}"))?;
+    Ok(name.to_string())
+}
+
 fn parse_collect_array(value: Option<&Value>) -> Result<Vec<CollectEntry>, String> {
-    let Some(arr) = value else {
-        return Ok(Vec::new());
-    };
-    let arr = arr
-        .as_array()
-        .ok_or_else(|| "env_credentials_to_collect must be an array".to_string())?;
-    let mut out = Vec::with_capacity(arr.len());
-    for (idx, entry) in arr.iter().enumerate() {
-        let name = entry
-            .get("name")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| format!("env_credentials_to_collect[{}].name missing or empty", idx))?
-            .to_string();
-        validate_env_var_name(&name)
-            .map_err(|e| format!("env_credentials_to_collect[{}].name: {}", idx, e))?;
-        let prompt = entry
-            .get("prompt")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                format!(
-                    "env_credentials_to_collect[{}].prompt missing or empty",
-                    idx
-                )
-            })?
-            .to_string();
-        let where_to_get = entry
-            .get("where_to_get")
-            .and_then(|v| v.as_str())
-            .map(String::from);
+    const KEY: &str = "env_credentials_to_collect";
+    let mut out = Vec::new();
+    for (idx, entry) in entries(value, KEY)?.iter().enumerate() {
         out.push(CollectEntry {
-            name,
-            prompt,
-            where_to_get,
+            name: entry_env_name(entry, KEY, idx)?,
+            prompt: entry_str(entry, KEY, idx, "prompt")?.to_string(),
+            where_to_get: entry.opt_str("where_to_get").map(String::from),
         });
     }
     Ok(out)
 }
 
+/// `attached` is the caller's integrations: a reuse source must be one of them.
 async fn parse_reuse_array(
     value: Option<&Value>,
-    ctx: &ToolContext<'_>,
-) -> Result<Vec<ReuseEntry>, String> {
-    let Some(arr) = value else {
-        return Ok(Vec::new());
-    };
-    let arr = arr
-        .as_array()
-        .ok_or_else(|| "env_credentials_to_reuse must be an array".to_string())?;
-    if arr.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    // One query: attached integrations for the must-be-attached check.
-    let attached = db::get_integrations_for_agent(ctx.pool, ctx.agent_id)
-        .await
-        .map_err(|e| format!("DB error resolving attached integrations: {}", e))?;
-
+    pool: &sqlx::SqlitePool,
+    attached: &[db::Integration],
+) -> Result<Vec<CredentialRef>, String> {
+    const KEY: &str = "env_credentials_to_reuse";
+    let arr = entries(value, KEY)?;
     let mut out = Vec::with_capacity(arr.len());
     for (idx, entry) in arr.iter().enumerate() {
-        let name = entry
-            .get("name")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| format!("env_credentials_to_reuse[{}].name missing or empty", idx))?
-            .to_string();
-        validate_env_var_name(&name)
-            .map_err(|e| format!("env_credentials_to_reuse[{}].name: {}", idx, e))?;
-        let from_integration_id = entry
-            .get("from_integration_id")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                format!(
-                    "env_credentials_to_reuse[{}].from_integration_id missing or empty",
-                    idx
-                )
-            })?;
+        let name = entry_env_name(entry, KEY, idx)?;
+        let from_integration_id = entry_str(entry, KEY, idx, "from_integration_id")?;
         // Optional for HTTP sources; required for MCP/watcher to pick the var.
-        let from_env_var = entry
-            .get("from_env_var")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty());
+        let from_env_var = entry.opt_str("from_env_var").filter(|s| !s.is_empty());
 
         // Security: source integration must be attached to caller, not just exist.
         let source = attached
@@ -479,17 +399,15 @@ async fn parse_reuse_array(
             .find(|i| i.id == from_integration_id)
             .ok_or_else(|| {
                 format!(
-                "env_credentials_to_reuse[{}]: from_integration_id '{}' is not attached to you. \
-                 Use search_integrations + attach_integration first.",
-                idx, from_integration_id
-            )
+                    "{KEY}[{idx}]: from_integration_id '{from_integration_id}' is not attached \
+                     to you. Use search_integrations + attach_integration first."
+                )
             })?;
 
         // Resolves (id, name) so a recreated watcher rebinds the same credential.
         let (source_credential_id, source_credential_name) =
-            resolve_reuse_source(ctx.pool, idx, source, from_env_var).await?;
-
-        out.push(ReuseEntry {
+            resolve_reuse_source(pool, idx, source, from_env_var).await?;
+        out.push(CredentialRef {
             name,
             source_credential_id,
             source_credential_name,
@@ -510,23 +428,20 @@ pub async fn resolve_reuse_source(
     if super::mcp_catalog::Chat::installed(&source.config).is_some() {
         return Err("Channel-bound bot tokens cannot be reused by shell watchers".into());
     }
+    let at = format!("env_credentials_to_reuse[{idx}]");
     match source.kind.as_str() {
         "mcp" => {
-            let var = from_env_var.ok_or_else(|| {
-                format!(
-                    "env_credentials_to_reuse[{}].from_env_var is required for an MCP source.",
-                    idx
-                )
-            })?;
+            let var = from_env_var
+                .ok_or_else(|| format!("{at}.from_env_var is required for an MCP source."))?;
             let name = format!("mcp:{}:{}", source.id, var);
             let id = db::get_credential_id_by_name(pool, &name)
                 .await
                 .map_err(|e| format!("DB error verifying credential: {}", e))?;
             if id.is_none() {
                 return Err(format!(
-                    "env_credentials_to_reuse[{}]: credential '{}' does not exist on integration \
+                    "{at}: credential '{}' does not exist on integration \
                      '{}'. Was it ever collected? Re-check the env var name.",
-                    idx, var, source.id
+                    var, source.id
                 ));
             }
             Ok((id, name))
@@ -542,54 +457,45 @@ pub async fn resolve_reuse_source(
             }
             match source
                 .config
-                .get("credential_lookup_name")
-                .and_then(|v| v.as_str())
+                .opt_str("credential_lookup_name")
                 .filter(|s| !s.is_empty())
             {
                 Some(name) => match db::get_credential_id_by_name(pool, name).await {
                     Ok(Some(id)) => Ok((Some(id), name.to_string())),
                     Ok(None) => Err(format!(
-                        "env_credentials_to_reuse[{}]: source HTTP integration '{}' references \
+                        "{at}: source HTTP integration '{}' references \
                          credential '{}', which doesn't exist yet (not collected?).",
-                        idx, source.id, name
+                        source.id, name
                     )),
                     Err(e) => Err(format!("DB error verifying credential: {}", e)),
                 },
                 None => Err(format!(
-                    "env_credentials_to_reuse[{}]: source HTTP integration '{}' has no credential \
+                    "{at}: source HTTP integration '{}' has no credential \
                      to reuse.",
-                    idx, source.id
+                    source.id
                 )),
             }
         }
         "watcher" => {
-            let var = from_env_var.ok_or_else(|| {
-                format!(
-                    "env_credentials_to_reuse[{}].from_env_var is required for a watcher source.",
-                    idx
-                )
-            })?;
+            let var = from_env_var
+                .ok_or_else(|| format!("{at}.from_env_var is required for a watcher source."))?;
             let r = source
                 .config
                 .get("credential_refs")
                 .and_then(|v| v.as_array())
-                .and_then(|arr| {
-                    arr.iter()
-                        .find(|r| r.get("name").and_then(|v| v.as_str()) == Some(var))
-                })
+                .and_then(|arr| arr.iter().find(|r| r.opt_str("name") == Some(var)))
                 .ok_or_else(|| {
                     format!(
-                        "env_credentials_to_reuse[{}]: source watcher '{}' has no credential env \
+                        "{at}: source watcher '{}' has no credential env \
                          var '{}'.",
-                        idx, source.id, var
+                        source.id, var
                     )
                 })?;
             let name = r
-                .get("source_credential_name")
-                .and_then(|v| v.as_str())
+                .opt_str("source_credential_name")
                 .unwrap_or_default()
                 .to_string();
-            let id = match r.get("source_credential_id").and_then(|v| v.as_str()) {
+            let id = match r.opt_str("source_credential_id") {
                 Some(i) => Some(i.to_string()),
                 None => db::get_credential_id_by_name(pool, &name)
                     .await
@@ -602,26 +508,19 @@ pub async fn resolve_reuse_source(
                     .is_some();
             if !exists {
                 return Err(format!(
-                    "env_credentials_to_reuse[{}]: source watcher '{}' env var '{}' points at a \
+                    "{at}: source watcher '{}' env var '{}' points at a \
                      credential that no longer exists.",
-                    idx, source.id, var
+                    source.id, var
                 ));
             }
             Ok((id, name))
         }
         other => Err(format!(
-            "env_credentials_to_reuse[{}]: source integration '{}' is kind '{}', which has no \
+            "{at}: source integration '{}' is kind '{}', which has no \
              reusable credentials.",
-            idx, source.id, other
+            source.id, other
         )),
     }
-}
-
-/// Reads the schema's `persistent` key; absent → false (ephemeral fires).
-fn persistent_from_args(args: &Value) -> bool {
-    args.get("persistent")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
 }
 
 /// Env var names must be POSIX-portable: `[A-Za-z_][A-Za-z0-9_]*`, ≤64 chars.
@@ -648,13 +547,138 @@ pub(crate) fn validate_env_var_name(s: &str) -> Result<(), &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{agent, pool};
+    use crate::tools::test_rig::Rig;
+
+    fn watcher(name: &str, credentials: Value) -> Value {
+        let mut args = json!({
+            "name": name, "poll_command": "true", "on_fire_message": "fired",
+            "interval_seconds": 60,
+        });
+        let args_map = args.as_object_mut().unwrap();
+        args_map.extend(credentials.as_object().unwrap().clone());
+        args
+    }
+
+    #[tokio::test]
+    async fn only_an_attached_integrations_credential_can_be_reused() {
+        let pool = pool().await;
+        let (owner, caller) = (agent(&pool, "Owner").await, agent(&pool, "Caller").await);
+        let rig = Rig::new(&pool);
+        let user = db::create_user(&pool, "Alice").await.unwrap();
+        let credential = db::create_credential(&pool, &user.id, "api-key", vec![1])
+            .await
+            .unwrap();
+        let config = json!({"credential_lookup_name": "api-key"}).to_string();
+        let source = db::create_attached_integration(
+            &pool,
+            &db::NewAttachedIntegration::by_agent("http", "API", &config, &owner.id),
+        )
+        .await
+        .unwrap();
+        // The caller's own integration must not stand in for the named one.
+        db::create_attached_integration(
+            &pool,
+            &db::NewAttachedIntegration::by_agent("http", "Own", &config, &caller.id),
+        )
+        .await
+        .unwrap();
+        let args = watcher(
+            "w",
+            json!({"env_credentials_to_reuse": [
+                {"name": "TOKEN", "from_integration_id": source.id}
+            ]}),
+        );
+
+        let refused = rig.run(&caller.id, "create_watcher", &args).await;
+        assert_eq!(
+            refused.unwrap_err().0,
+            format!(
+                "env_credentials_to_reuse[0]: from_integration_id '{}' is not attached to you. \
+                 Use search_integrations + attach_integration first.",
+                source.id
+            )
+        );
+        let rows = db::get_integrations_for_agent(&pool, &caller.id).await;
+        assert_eq!(rows.unwrap().len(), 1, "no watcher row");
+
+        db::create_agent_integration(&pool, &caller.id, &source.id)
+            .await
+            .unwrap();
+        let created = rig.run(&caller.id, "create_watcher", &args).await.unwrap();
+        assert_eq!(created["status"], "registered");
+        let id = created["integration_id"].as_str().unwrap();
+        let row = db::get_integration(&pool, id).await.unwrap().unwrap();
+        assert_eq!(
+            row.config["credential_refs"],
+            json!([{
+                "name": "TOKEN",
+                "source_credential_id": credential.id,
+                "source_credential_name": "api-key",
+            }])
+        );
+    }
+
+    #[tokio::test]
+    async fn malformed_credential_entries_are_refused_before_any_write() {
+        let pool = pool().await;
+        let caller = agent(&pool, "Caller").await;
+        let rig = Rig::new(&pool);
+        let collect = |entries: Value| json!({"env_credentials_to_collect": entries});
+        let reuse = |entries: Value| json!({"env_credentials_to_reuse": entries});
+        let many: Vec<Value> = (0..=MAX_ENV_CREDENTIALS)
+            .map(|i| json!({"name": format!("V{i}"), "prompt": "p"}))
+            .collect();
+        for (credentials, expected) in [
+            (
+                collect(json!("TOKEN")),
+                "env_credentials_to_collect must be an array",
+            ),
+            (
+                collect(json!([{"prompt": "p"}])),
+                "env_credentials_to_collect[0].name missing or empty",
+            ),
+            (
+                collect(json!([{"name": "A", "prompt": "p"}, {"name": "B", "prompt": ""}])),
+                "env_credentials_to_collect[1].prompt missing or empty",
+            ),
+            (
+                collect(json!([{"name": "PATH", "prompt": "p"}])),
+                "env_credentials_to_collect[0].name: is reserved for Saturn's target shell \
+                 environment",
+            ),
+            (
+                reuse(json!({})),
+                "env_credentials_to_reuse must be an array",
+            ),
+            (
+                reuse(json!([{"name": "", "from_integration_id": "i"}])),
+                "env_credentials_to_reuse[0].name missing or empty",
+            ),
+            (
+                reuse(json!([{"name": "A"}])),
+                "env_credentials_to_reuse[0].from_integration_id missing or empty",
+            ),
+            (
+                collect(json!([{"name": "A", "prompt": "p"}, {"name": "A", "prompt": "q"}])),
+                "Duplicate env var name 'A' across env_credentials arrays",
+            ),
+            (
+                collect(json!(many)),
+                "env_credentials total (17 collect + 0 reuse) exceeds cap of 16",
+            ),
+        ] {
+            let refused = rig
+                .run(&caller.id, "create_watcher", &watcher("w", credentials))
+                .await;
+            assert_eq!(refused.unwrap_err().0, expected);
+        }
+        let rows = db::get_integrations_for_agent(&pool, &caller.id).await;
+        assert!(rows.unwrap().is_empty());
+    }
 
     #[test]
-    fn persistent_arg_defaults_false_and_reads_schema_key() {
-        assert!(!persistent_from_args(&json!({})));
-        assert!(!persistent_from_args(&json!({ "persistent": false })));
-        assert!(persistent_from_args(&json!({ "persistent": true })));
-        // Schema and parser must agree on the key name.
+    fn schema_offers_the_persistent_key() {
         let schema = tool().schema.expect("create_watcher schema");
         assert!(schema["properties"]["persistent"].is_object());
     }

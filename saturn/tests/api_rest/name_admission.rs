@@ -1,9 +1,7 @@
-use crate::common::{body_json, test_app_with_config_and_state, test_config};
-use axum::{
-    body::Body,
-    http::{Method, Request, StatusCode},
-};
+use crate::common::{test_app_with_config_and_state, test_config, Api};
+use axum::http::StatusCode;
 use saturn::{api, db};
+use serde_json::json;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use std::{
     sync::{
@@ -12,7 +10,6 @@ use std::{
     },
     time::Duration,
 };
-use tower::ServiceExt;
 
 async fn assert_raced_login_conflicts(agent_wins: bool) {
     let tmp = tempfile::TempDir::new().unwrap();
@@ -63,20 +60,8 @@ async fn assert_raced_login_conflicts(agent_wins: bool) {
         .unwrap();
     }
     releases.store(0, Ordering::SeqCst);
-    let login = tokio::spawn(async move {
-        app.oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/api/v1/login")
-                .header("Host", "localhost")
-                .header("Origin", "http://localhost")
-                .header("Content-Type", "application/json")
-                .body(Body::from(r#"{"display_name":"mixed"}"#))
-                .unwrap(),
-        )
-        .await
-        .unwrap()
-    });
+    let body = json!({"display_name": "mixed"});
+    let login = tokio::spawn(async move { Api::anon(&app).post("/api/v1/login", body).await });
     // All three pre-admission SELECTs finish before the writer becomes visible.
     tokio::time::timeout(Duration::from_secs(5), async {
         while releases.load(Ordering::SeqCst) < 3 {
@@ -87,13 +72,12 @@ async fn assert_raced_login_conflicts(agent_wins: bool) {
     .expect("login passed its prechecks and is awaiting serialized admission");
     assert!(!login.is_finished());
     winner.commit().await.unwrap();
-    let response = tokio::time::timeout(Duration::from_secs(5), login)
+    let reply = tokio::time::timeout(Duration::from_secs(5), login)
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(response.status(), StatusCode::CONFLICT);
-    assert!(response.headers().get("set-cookie").is_none());
-    assert_eq!(body_json(response).await["code"], "name_collision");
+    assert!(reply.headers.get("set-cookie").is_none());
+    reply.code(StatusCode::CONFLICT, "name_collision");
     assert!(db::get_user_by_name(&pool, "mixed")
         .await
         .unwrap()

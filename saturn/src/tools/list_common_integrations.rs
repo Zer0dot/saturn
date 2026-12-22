@@ -3,7 +3,7 @@
 //! Returns the curated integration catalog; the agent picks a slug to
 //! pass to `install_common_integration`, avoiding manual-setup guesswork.
 
-use super::mcp_catalog::{catalog, WatcherCredentialStrategy};
+use super::mcp_catalog::{WatcherCredentialStrategy, CATALOG};
 use super::{ToolContext, ToolResult};
 use genai::chat::Tool;
 use serde_json::{json, Value};
@@ -48,9 +48,8 @@ pub async fn exec(_ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     });
 
     let mut out = Vec::new();
-    let entries = catalog();
     let mut selected = None;
-    for entry in &entries {
+    for entry in CATALOG.iter() {
         if let Some(t) = tag_filter.as_deref() {
             if !entry.tags.iter().any(|tag| tag.to_lowercase() == t) {
                 continue;

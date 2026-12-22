@@ -5,72 +5,73 @@
 //! failed don't re-emit SSE during the Pass 2 drain. `AgentsInboxesCleared`
 //! fires once at the end with aggregate counts; terminated agents skipped.
 
-use axum::body::Body;
-use axum::http::{Method, Request, StatusCode};
+use axum::http::{Method, StatusCode};
 use saturn::db::{self, AgentStatus, CallbackStatus, MessageSender, MessageType};
 use saturn::events::SystemEvent;
-use tower::ServiceExt;
+use sqlx::SqlitePool;
 
-use crate::common::{body_json, req};
+use crate::common::{
+    ask_callback, callback_row, create_test_agent, create_test_callback, create_test_message,
+    drain, exec, test_app, test_app_with_events, Api, Reply,
+};
 
-fn post(uri: &str, cookie: &str) -> Request<Body> {
-    req(Method::POST, uri, cookie)
+const CLEAR_ALL: &str = "/api/v1/agents/clear-all";
+
+async fn clear_all(api: &Api) -> Reply {
+    api.call(Method::POST, CLEAR_ALL, None).await
+}
+
+async fn inbox_len(pool: &SqlitePool, agent_id: &str) -> usize {
+    db::get_agent_inbox(pool, agent_id, false)
+        .await
+        .unwrap()
+        .len()
+}
+
+async fn terminated_agent(pool: &SqlitePool, title: &str) -> db::Agent {
+    let agent = create_test_agent(pool, title, None).await;
+    db::transition_agent_status(pool, &agent.id, AgentStatus::Idle, AgentStatus::Terminated)
+        .await
+        .unwrap();
+    agent
 }
 
 #[tokio::test]
 async fn clear_all_drains_every_non_terminated_agent_inbox() {
-    let (app, pool, cookie) = crate::common::test_app_authed().await;
-    let a = crate::common::create_test_agent(&pool, "a", None).await;
-    let b = crate::common::create_test_agent(&pool, "b", None).await;
-    crate::common::create_test_message(&pool, &a.id, "hello a").await;
-    crate::common::create_test_message(&pool, &b.id, "hello b").await;
-    crate::common::create_test_message(&pool, &b.id, "more for b").await;
+    let (api, pool) = Api::authed().await;
+    let a = create_test_agent(&pool, "a", None).await;
+    let b = create_test_agent(&pool, "b", None).await;
+    create_test_message(&pool, &a.id, "hello a").await;
+    create_test_message(&pool, &b.id, "hello b").await;
+    create_test_message(&pool, &b.id, "more for b").await;
 
-    let resp = app
-        .oneshot(post("/api/v1/agents/clear-all", &cookie))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = body_json(resp).await;
+    let body = clear_all(&api).await.ok();
     assert_eq!(body["agents_cleared"], 2);
     assert_eq!(body["messages_deleted_total"], 3);
-
     for agent_id in [&a.id, &b.id] {
-        let inbox = db::get_agent_inbox(&pool, agent_id, false).await.unwrap();
-        assert!(
-            inbox.is_empty(),
-            "agent {} inbox must be empty after clear-all",
-            agent_id
+        assert_eq!(
+            inbox_len(&pool, agent_id).await,
+            0,
+            "agent {agent_id} inbox must be empty after clear-all"
         );
     }
 }
 
 #[tokio::test]
 async fn clear_all_skips_terminated_agents() {
-    let (app, pool, cookie) = crate::common::test_app_authed().await;
-    let alive = crate::common::create_test_agent(&pool, "alive", None).await;
-    let dead = crate::common::create_test_agent(&pool, "ghost", None).await;
-    db::transition_agent_status(&pool, &dead.id, AgentStatus::Idle, AgentStatus::Terminated)
-        .await
-        .unwrap();
+    let (api, pool) = Api::authed().await;
+    let alive = create_test_agent(&pool, "alive", None).await;
+    let dead = terminated_agent(&pool, "ghost").await;
     // Injected directly since terminated agents are excluded from list_agents.
-    crate::common::create_test_message(&pool, &dead.id, "untouched").await;
-    crate::common::create_test_message(&pool, &alive.id, "queued").await;
+    create_test_message(&pool, &dead.id, "untouched").await;
+    create_test_message(&pool, &alive.id, "queued").await;
 
-    let resp = app
-        .oneshot(post("/api/v1/agents/clear-all", &cookie))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = body_json(resp).await;
+    let body = clear_all(&api).await.ok();
     assert_eq!(body["agents_cleared"], 1);
     assert_eq!(body["messages_deleted_total"], 1);
-
-    let alive_inbox = db::get_agent_inbox(&pool, &alive.id, false).await.unwrap();
-    assert!(alive_inbox.is_empty());
-    let dead_inbox = db::get_agent_inbox(&pool, &dead.id, false).await.unwrap();
+    assert_eq!(inbox_len(&pool, &alive.id).await, 0);
     assert_eq!(
-        dead_inbox.len(),
+        inbox_len(&pool, &dead.id).await,
         1,
         "terminated agent's inbox must NOT be drained"
     );
@@ -80,212 +81,149 @@ async fn clear_all_skips_terminated_agents() {
 async fn clear_all_fails_outgoing_asks_and_drains_pass1_byproducts() {
     // A asks B, B asks A: Pass 1 writes cascade callback_failed into both
     // inboxes, Pass 2 drains those byproducts — neither inbox has leftovers.
-    let (app, pool, cookie) = crate::common::test_app_authed().await;
-    let a = crate::common::create_test_agent(&pool, "a", None).await;
-    let b = crate::common::create_test_agent(&pool, "b", None).await;
-    let cb_a_asks_b = crate::common::create_test_callback(&pool, &a.id, Some(&b.id), 30).await;
-    let cb_b_asks_a = crate::common::create_test_callback(&pool, &b.id, Some(&a.id), 30).await;
+    let (api, pool) = Api::authed().await;
+    let a = create_test_agent(&pool, "a", None).await;
+    let b = create_test_agent(&pool, "b", None).await;
+    let cb_a_asks_b = create_test_callback(&pool, &a.id, Some(&b.id), 30).await;
+    let cb_b_asks_a = create_test_callback(&pool, &b.id, Some(&a.id), 30).await;
 
-    let resp = app
-        .oneshot(post("/api/v1/agents/clear-all", &cookie))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = body_json(resp).await;
+    let body = clear_all(&api).await.ok();
     assert_eq!(body["agents_cleared"], 2);
     assert_eq!(
         body["outbound_callbacks_failed"], 2,
         "both A→B and B→A failed"
     );
-
     for cb_id in [&cb_a_asks_b.id, &cb_b_asks_a.id] {
-        let cb = db::get_callback(&pool, cb_id).await.unwrap().unwrap();
-        assert_eq!(cb.status, CallbackStatus::Failed);
+        assert_eq!(
+            callback_row(&pool, cb_id).await.status,
+            CallbackStatus::Failed
+        );
     }
-
-    // Inboxes empty — Pass 2 drained both cascade byproducts.
     for agent_id in [&a.id, &b.id] {
-        let inbox = db::get_agent_inbox(&pool, agent_id, false).await.unwrap();
-        assert!(
-            inbox.is_empty(),
-            "agent {} inbox must be empty post-clear",
-            agent_id
+        assert_eq!(
+            inbox_len(&pool, agent_id).await,
+            0,
+            "agent {agent_id} inbox must be empty post-clear"
         );
     }
 }
 
 #[tokio::test]
 async fn clear_all_fails_awaiting_user_callbacks() {
-    let (app, pool, cookie) = crate::common::test_app_authed().await;
-    let asker = crate::common::create_test_agent(&pool, "asker", None).await;
+    let (api, pool) = Api::authed().await;
+    let asker = create_test_agent(&pool, "asker", None).await;
     // ask_user callback shape: agent asker, user responder (to_agent = None).
-    let cb = db::create_callback(
-        &pool,
-        db::NewCallback {
-            question: Some("what's your name?"),
-            ..db::NewCallback::new(&MessageSender::Agent(asker.id.clone()), None, 30)
-        },
-    )
-    .await
-    .unwrap();
+    let asker_sender = MessageSender::Agent(asker.id.clone());
+    let cb = ask_callback(&pool, &asker_sender, None, 30, "what's your name?").await;
 
-    let resp = app
-        .oneshot(post("/api/v1/agents/clear-all", &cookie))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = body_json(resp).await;
+    let body = clear_all(&api).await.ok();
     assert_eq!(body["awaiting_user_callbacks_failed"], 1);
-
-    let row = db::get_callback(&pool, &cb.id).await.unwrap().unwrap();
-    assert_eq!(row.status, CallbackStatus::Failed);
+    assert_eq!(
+        callback_row(&pool, &cb.id).await.status,
+        CallbackStatus::Failed
+    );
 }
 
 #[tokio::test]
 async fn clear_all_dedup_guard_prevents_double_cascade() {
     // Pins the cascade-dedup guard: mimics Pass 1 already having failed the
     // callback + queued a callback_request; Pass 2 must not re-cascade.
-    let (app, pool, cookie) = crate::common::test_app_authed().await;
-    let asker = crate::common::create_test_agent(&pool, "asker", None).await;
-    let responder = crate::common::create_test_agent(&pool, "responder", None).await;
-
-    let cb = db::create_callback(
+    let (api, pool) = Api::authed().await;
+    let asker = create_test_agent(&pool, "asker", None).await;
+    let responder = create_test_agent(&pool, "responder", None).await;
+    let asker_sender = MessageSender::Agent(asker.id.clone());
+    let cb = ask_callback(&pool, &asker_sender, Some(&responder.id), 30, "status?").await;
+    exec(
         &pool,
-        db::NewCallback {
-            question: Some("status?"),
-            ..db::NewCallback::new(
-                &MessageSender::Agent(asker.id.clone()),
-                Some(&responder.id),
-                30,
-            )
-        },
+        "UPDATE callbacks SET status = 'failed' WHERE id = ?",
+        &[&cb.id],
     )
-    .await
-    .unwrap();
-    // Pre-fail the callback (simulates Pass 1 having run).
-    sqlx::query("UPDATE callbacks SET status = 'failed' WHERE id = ?")
-        .bind(&cb.id)
-        .execute(&pool)
-        .await
-        .unwrap();
-    // Seed a callback_request in the responder's inbox pointing at it.
+    .await;
     db::create_message(
         &pool,
         db::NewMessage {
             msg_type: MessageType::CallbackRequest,
             callback_id: Some(&cb.id),
-            ..db::NewMessage::new(
-                &MessageSender::Agent(asker.id.clone()),
-                &responder.id,
-                "status?",
-            )
+            ..db::NewMessage::new(&asker_sender, &responder.id, "status?")
         },
     )
     .await
     .unwrap();
 
-    let resp = app
-        .oneshot(post("/api/v1/agents/clear-all", &cookie))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
+    clear_all(&api).await.ok();
 
     // Without the guard, the cascade would re-fire CallbackFailed and write
     // a duplicate message into the asker's inbox for this pre-failed callback.
-    let asker_inbox = db::get_agent_inbox(&pool, &asker.id, false).await.unwrap();
-    assert!(
-        asker_inbox.is_empty(),
+    let leftover = inbox_len(&pool, &asker.id).await;
+    assert_eq!(
+        leftover, 0,
         "dedup guard should prevent re-cascading for an already-failed callback; \
-         got {} messages in asker's inbox",
-        asker_inbox.len()
+         got {leftover} messages in asker's inbox"
     );
 }
 
 #[tokio::test]
 async fn clear_all_emits_single_agents_inboxes_cleared_event() {
-    let (app, pool, events_tx) = crate::common::test_app_with_events().await;
-    let cookie = crate::common::make_test_cookie(&app, "test_user")
-        .await
-        .unwrap();
-    let _a = crate::common::create_test_agent(&pool, "a", None).await;
-    let _b = crate::common::create_test_agent(&pool, "b", None).await;
+    let (app, pool, events_tx) = test_app_with_events().await;
+    let api = Api::login(&app, "test_user").await;
+    create_test_agent(&pool, "a", None).await;
+    create_test_agent(&pool, "b", None).await;
     let mut rx = events_tx.subscribe();
 
-    app.oneshot(post("/api/v1/agents/clear-all", &cookie))
-        .await
-        .unwrap();
+    clear_all(&api).await.ok();
+    // Lets a duplicate emitted from a spawned task reach the queue.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
 
-    let mut count = 0;
-    let mut event_seen: Option<SystemEvent> = None;
-    while let Ok(Ok(ev)) =
-        tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv()).await
-    {
-        if matches!(ev, SystemEvent::AgentsInboxesCleared { .. }) {
-            count += 1;
-            event_seen = Some(ev);
-        }
-    }
-    assert_eq!(count, 1, "exactly one AgentsInboxesCleared event must fire");
-    if let Some(SystemEvent::AgentsInboxesCleared { agents_cleared, .. }) = event_seen {
-        assert_eq!(agents_cleared, 2);
-    } else {
-        panic!("expected AgentsInboxesCleared variant");
-    }
+    let cleared: Vec<usize> = drain(&mut rx)
+        .into_iter()
+        .filter_map(|ev| match ev {
+            SystemEvent::AgentsInboxesCleared { agents_cleared, .. } => Some(agents_cleared),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        cleared,
+        vec![2],
+        "exactly one AgentsInboxesCleared event must fire"
+    );
 }
 
 #[tokio::test]
 async fn clear_all_returns_aggregate_counters() {
-    let (app, pool, cookie) = crate::common::test_app_authed().await;
-    let a = crate::common::create_test_agent(&pool, "a", None).await;
-    let b = crate::common::create_test_agent(&pool, "b", None).await;
-    let _cb = crate::common::create_test_callback(&pool, &a.id, Some(&b.id), 30).await;
-    crate::common::create_test_message(&pool, &a.id, "queued1").await;
-    crate::common::create_test_message(&pool, &b.id, "queued2").await;
+    let (api, pool) = Api::authed().await;
+    let a = create_test_agent(&pool, "a", None).await;
+    let b = create_test_agent(&pool, "b", None).await;
+    create_test_callback(&pool, &a.id, Some(&b.id), 30).await;
+    create_test_message(&pool, &a.id, "queued1").await;
+    create_test_message(&pool, &b.id, "queued2").await;
 
-    let resp = app
-        .oneshot(post("/api/v1/agents/clear-all", &cookie))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = body_json(resp).await;
-    assert!(body["agents_cleared"].is_number());
-    assert!(body["messages_deleted_total"].is_number());
-    assert!(body["outbound_callbacks_failed"].is_number());
-    assert!(body["awaiting_user_callbacks_failed"].is_number());
-    assert!(body["inbound_callbacks_failed"].is_number());
-    assert!(body["auto_terminated_forks"].is_number());
+    let body = clear_all(&api).await.ok();
+    for counter in [
+        "agents_cleared",
+        "messages_deleted_total",
+        "outbound_callbacks_failed",
+        "awaiting_user_callbacks_failed",
+        "inbound_callbacks_failed",
+        "auto_terminated_forks",
+    ] {
+        assert!(body[counter].is_number(), "{counter}: {body}");
+    }
 }
 
 #[tokio::test]
 async fn clear_all_empty_canvas_returns_zeros() {
-    let (app, pool, cookie) = crate::common::test_app_authed().await;
-    let dead = crate::common::create_test_agent(&pool, "ghost", None).await;
-    db::transition_agent_status(&pool, &dead.id, AgentStatus::Idle, AgentStatus::Terminated)
-        .await
-        .unwrap();
+    let (api, pool) = Api::authed().await;
+    terminated_agent(&pool, "ghost").await;
 
-    let resp = app
-        .oneshot(post("/api/v1/agents/clear-all", &cookie))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = body_json(resp).await;
+    let body = clear_all(&api).await.ok();
     assert_eq!(body["agents_cleared"], 0);
     assert_eq!(body["messages_deleted_total"], 0);
 }
 
 #[tokio::test]
 async fn clear_all_requires_auth() {
-    let (app, _pool) = crate::common::test_app().await;
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/api/v1/agents/clear-all")
-                .body(Body::empty())
-                .unwrap(),
-        )
+    let (app, _pool) = test_app().await;
+    clear_all(&Api::anon(&app))
         .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        .is(StatusCode::UNAUTHORIZED);
 }

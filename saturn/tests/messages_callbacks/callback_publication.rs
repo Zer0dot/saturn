@@ -1,9 +1,39 @@
-use axum::{
-    body::Body,
-    http::{Method, Request, StatusCode},
+//! A credential answer's hook runs after the callback is fulfilled: reminders
+//! stay suppressed while it runs, the delivered payload is redacted, and the
+//! backstop reminder for other obligations returns once it finishes.
+
+use crate::common::{
+    callback_row, create_test_agent, test_app_with_config_and_state, test_config, wait_until, Api,
+    WAIT_DEADLINE,
 };
-use saturn::{db, dispatcher::ping::build_ping_payload};
-use tower::ServiceExt;
+use crate::support::{credential_ask, integration};
+use axum::http::StatusCode;
+use saturn::db::{self, CallbackStatus, MessageSender};
+use saturn::dispatcher::ping::build_ping_payload;
+use serde_json::json;
+use sqlx::SqlitePool;
+
+async fn ping(pool: &SqlitePool, agent_id: &str) -> Option<db::Message> {
+    db::enqueue_callback_ping(pool, agent_id, 1, build_ping_payload)
+        .await
+        .unwrap()
+}
+
+/// `asker` waits on `recipient`, who asks anyone for a `purpose` credential.
+async fn inbound_and_credential_ask(
+    pool: &SqlitePool,
+    asker: &str,
+    recipient: &str,
+    question: &str,
+    purpose: (&str, &str),
+) -> (db::Callback, db::Callback) {
+    let parent = MessageSender::Agent(asker.to_string());
+    let inbound = db::NewCallback::new(&parent, Some(recipient), 1);
+    let inbound = db::create_callback(pool, inbound).await.unwrap();
+    let (purpose, purpose_ref) = (Some(purpose.0), Some(purpose.1));
+    let ask = credential_ask(pool, recipient, None, question, purpose, purpose_ref).await;
+    (inbound, ask)
+}
 
 #[tokio::test]
 async fn slow_credential_hook_suppresses_reminders_then_preserves_redaction_and_backstop() {
@@ -26,145 +56,74 @@ for line in sys.stdin:
         reached = reached.to_string_lossy(),
         release = release.to_string_lossy()
     );
-    let config = crate::common::test_config();
-    let (app, state) = crate::common::test_app_with_config_and_state(config).await;
-    let cookie = crate::common::make_test_cookie(&app, "publication-user")
-        .await
-        .unwrap();
-    let parent = crate::common::create_test_agent(&state.pool, "parent", None).await;
-    let recipient = crate::common::create_test_agent(&state.pool, "recipient", None).await;
-    let inbound = db::create_callback(
-        &state.pool,
-        db::NewCallback::new(&db::MessageSender::Agent(parent.id), Some(&recipient.id), 1),
-    )
-    .await
-    .unwrap();
-    let integration = db::create_integration(
-        &state.pool,
-        "mcp",
-        "mcp",
-        "isolated",
-        &serde_json::json!({"command":"python3","args":["-c",script]}).to_string(),
-        true,
-        "self_only",
-        "agent",
-        &recipient.id,
-    )
-    .await
-    .unwrap();
-    let question = db::create_callback(
-        &state.pool,
-        db::NewCallback {
-            question: Some("Provide `SYNTHETIC_KEY`"),
-            purpose: Some("mcp_credential"),
-            purpose_ref: Some(&integration.id),
-            ..db::NewCallback::new(&db::MessageSender::Agent(recipient.id.clone()), None, 1)
-        },
-    )
-    .await
-    .unwrap();
+    let (app, state) = test_app_with_config_and_state(test_config()).await;
+    let api = Api::login(&app, "publication-user").await;
+    let pool = &state.pool;
+    let parent = create_test_agent(pool, "parent", None).await;
+    let recipient = create_test_agent(pool, "recipient", None).await;
+    let config = json!({"command": "python3", "args": ["-c", script]});
+    let integration = integration(pool, "mcp", "isolated", &config, &recipient.id).await;
+    let purpose = ("mcp_credential", integration.id.as_str());
+    let question = "Provide `SYNTHETIC_KEY`";
+    let (inbound, ask) =
+        inbound_and_credential_ask(pool, &parent.id, &recipient.id, question, purpose).await;
+
     let uri = format!("/api/v1/agents/{}/inbox", recipient.id);
-    let request = Request::builder()
-        .method(Method::POST)
-        .uri(uri)
-        .header("Cookie", cookie)
-        .header("content-type", "application/json")
-        .body(Body::from(
-            serde_json::json!({"callback_id":question.id,"payload":"synthetic-test-only-value"})
-                .to_string(),
-        ))
-        .unwrap();
-    let handler = tokio::spawn(app.oneshot(request));
-    tokio::time::timeout(std::time::Duration::from_secs(3), async {
-        while !reached.exists() {
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
+    let body = json!({"callback_id": ask.id, "payload": "synthetic-test-only-value"});
+    let handler = tokio::spawn(async move { api.post(&uri, body).await });
+    wait_until("credential hook starts", WAIT_DEADLINE, || async {
+        reached.exists()
     })
-    .await
-    .unwrap();
+    .await;
+
     assert_eq!(
-        db::get_callback(&state.pool, &question.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .status,
-        db::CallbackStatus::Fulfilled
+        callback_row(pool, &ask.id).await.status,
+        CallbackStatus::Fulfilled
     );
     for _ in 0..3 {
-        assert!(!db::list_agents_needing_callback_ping(&state.pool, 1)
+        let listed = db::list_agents_needing_callback_ping(pool, 1)
             .await
-            .unwrap()
-            .iter()
-            .any(|agent| agent.id == recipient.id));
-        assert!(
-            db::enqueue_callback_ping(&state.pool, &recipient.id, 1, build_ping_payload)
-                .await
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            db::claim_idle_agent_messages(&state.pool, &recipient.id, build_ping_payload)
-                .await
-                .unwrap()
-                .is_none()
-        );
+            .unwrap();
+        assert!(!listed.iter().any(|agent| agent.id == recipient.id));
+        assert!(ping(pool, &recipient.id).await.is_none());
+        let claim = db::claim_idle_agent_messages(pool, &recipient.id, build_ping_payload)
+            .await
+            .unwrap();
+        assert!(claim.is_none());
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
+
     std::fs::write(release, "release").unwrap();
-    let response = handler.await.unwrap().unwrap();
-    assert_eq!(response.status(), StatusCode::CREATED);
-    let message = crate::common::body_json(response).await;
+    let message = handler.await.unwrap().is(StatusCode::CREATED);
     let payload = message["payload"].as_str().unwrap();
     assert!(payload.contains(db::CredentialPurpose::Mcp.agent_history_hint()));
     assert!(!payload.contains("synthetic-test-only-value"));
-    db::mark_message_processed(&state.pool, message["id"].as_str().unwrap())
+    db::mark_message_processed(pool, message["id"].as_str().unwrap())
         .await
         .unwrap();
-    assert!(
-        db::enqueue_callback_ping(&state.pool, &recipient.id, 1, build_ping_payload)
-            .await
-            .unwrap()
-            .is_some()
-    );
+    assert!(ping(pool, &recipient.id).await.is_some());
     assert_eq!(
-        db::get_callback(&state.pool, &inbound.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .status,
-        db::CallbackStatus::Pending
+        callback_row(pool, &inbound.id).await.status,
+        CallbackStatus::Pending
     );
     state.mcp.deregister(&integration.id).await;
 }
 
 #[tokio::test]
 async fn credential_hook_error_releases_admission_guard_without_retrying() {
-    let (app, pool, cookie) = crate::common::test_app_authed().await;
-    let parent = crate::common::create_test_agent(&pool, "parent", None).await;
-    let recipient = crate::common::create_test_agent(&pool, "recipient", None).await;
-    db::create_callback(
-        &pool,
-        db::NewCallback::new(&db::MessageSender::Agent(parent.id), Some(&recipient.id), 1),
-    )
-    .await
-    .unwrap();
-    let question = db::create_callback(
-        &pool,
-        db::NewCallback {
-            question: Some("Provide credential"),
-            purpose: Some("integration_credential"),
-            purpose_ref: Some("missing-integration"),
-            ..db::NewCallback::new(&db::MessageSender::Agent(recipient.id.clone()), None, 1)
-        },
-    )
-    .await
-    .unwrap();
-    let response = app.oneshot(Request::builder().method(Method::POST).uri(format!("/api/v1/agents/{}/inbox", recipient.id)).header("Cookie", cookie).header("content-type", "application/json").body(Body::from(serde_json::json!({"callback_id":question.id,"payload":"synthetic-test-only-value"}).to_string())).unwrap()).await.unwrap();
-    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
-    assert!(
-        db::enqueue_callback_ping(&pool, &recipient.id, 1, build_ping_payload)
-            .await
-            .unwrap()
-            .is_some()
-    );
+    let (api, pool) = Api::authed().await;
+    let parent = create_test_agent(&pool, "parent", None).await;
+    let recipient = create_test_agent(&pool, "recipient", None).await;
+    let purpose = ("integration_credential", "missing-integration");
+    let question = "Provide credential";
+    let (_, ask) =
+        inbound_and_credential_ask(&pool, &parent.id, &recipient.id, question, purpose).await;
+
+    let uri = format!("/api/v1/agents/{}/inbox", recipient.id);
+    let body = json!({"callback_id": ask.id, "payload": "synthetic-test-only-value"});
+    api.post(&uri, body)
+        .await
+        .is(StatusCode::INTERNAL_SERVER_ERROR);
+
+    assert!(ping(&pool, &recipient.id).await.is_some());
 }

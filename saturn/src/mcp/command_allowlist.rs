@@ -33,115 +33,19 @@ pub fn user_approval_enabled() -> bool {
 
 /// Shells, interpreters and launchers: each runs whatever it is handed, so
 /// no approval or argument check can make one a fixed MCP server.
+#[rustfmt::skip]
 const NEVER: &[&str] = &[
-    "sh",
-    "bash",
-    "rbash",
-    "zsh",
-    "dash",
-    "fish",
-    "ksh",
-    "mksh",
-    "csh",
-    "tcsh",
-    "ash",
-    "yash",
-    "nu",
-    "elvish",
-    "xonsh",
-    "env",
-    "busybox",
-    "toybox",
-    "coreutils",
-    "sudo",
-    "doas",
-    "su",
-    "runuser",
-    "pkexec",
-    "nohup",
-    "setsid",
-    "timeout",
-    "nice",
-    "ionice",
-    "chrt",
-    "taskset",
-    "xargs",
-    "find",
-    "awk",
-    "gawk",
-    "mawk",
-    "nawk",
-    "sed",
-    "nsenter",
-    "unshare",
-    "chroot",
-    "capsh",
-    "setpriv",
-    "systemd-run",
-    "flatpak-spawn",
-    "script",
-    "expect",
-    "tclsh",
-    "wish",
-    "strace",
-    "ltrace",
-    "gdb",
-    "python",
-    "pypy",
-    "perl",
-    "ruby",
-    "irb",
-    "php",
-    "lua",
-    "luajit",
-    "node",
-    "nodejs",
-    "deno",
-    "bun",
-    "tsx",
-    "ts-node",
-    "osascript",
-    "pwsh",
-    "powershell",
-    "rscript",
-    "julia",
-    "guile",
-    "racket",
-    "sbcl",
-    "jshell",
-    "groovy",
-    "emacs",
-    "vim",
-    "vi",
-    "nvim",
-    "ex",
-    "make",
-    "ssh",
-    "git",
-    "nix",
-    "nix-shell",
-    "nix-env",
-    "npm",
-    "pnpm",
-    "yarn",
-    "uv",
-    "pip",
-    "pipx",
-    "cargo",
-    "go",
-    "java",
-    "stdbuf",
-    "time",
-    "flock",
-    "bwrap",
-    "socat",
-    "firejail",
-    "docker",
-    "podman",
-    "nix-build",
-    "nix-store",
-    "jupyter",
-    "ipython",
+    "sh", "bash", "rbash", "zsh", "dash", "fish", "ksh", "mksh", "csh", "tcsh", "ash", "yash", "nu",
+    "elvish", "xonsh", "env", "busybox", "toybox", "coreutils", "sudo", "doas", "su", "runuser",
+    "pkexec", "nohup", "setsid", "timeout", "nice", "ionice", "chrt", "taskset", "xargs", "find",
+    "awk", "gawk", "mawk", "nawk", "sed", "nsenter", "unshare", "chroot", "capsh", "setpriv",
+    "systemd-run", "flatpak-spawn", "script", "expect", "tclsh", "wish", "strace", "ltrace", "gdb",
+    "python", "pypy", "perl", "ruby", "irb", "php", "lua", "luajit", "node", "nodejs", "deno",
+    "bun", "tsx", "ts-node", "osascript", "pwsh", "powershell", "rscript", "julia", "guile",
+    "racket", "sbcl", "jshell", "groovy", "emacs", "vim", "vi", "nvim", "ex", "make", "ssh", "git",
+    "nix", "nix-shell", "nix-env", "npm", "pnpm", "yarn", "uv", "pip", "pipx", "cargo", "go",
+    "java", "stdbuf", "time", "flock", "bwrap", "socat", "firejail", "docker", "podman",
+    "nix-build", "nix-store", "jupyter", "ipython",
 ];
 
 /// Runners whose first positional argument names what they run.
@@ -695,37 +599,14 @@ mod tests {
     #[test]
     fn interpreters_are_refused_whatever_the_arguments() {
         let dir = tempfile::tempdir().unwrap();
-        for name in [
-            "sh",
-            "bash",
-            ".bash-wrapped",
-            "python3.12",
-            "python3.12m",
-            "python",
-            "node24",
-            "nodejs",
-            "perl5.38",
-            "awk",
-            "find",
-            "timeout",
-            "setsid",
-            "nice",
-            "nsenter",
-            "unshare",
-            "pwsh",
-            "osascript",
-            "ld-linux-x86-64.so.2",
-            "coreutils",
-            "env",
-            "stdbuf",
-            "time",
-            "flock",
-            "bwrap",
-            "socat",
-            "docker",
-            "nix-store",
-            "ipython3",
-        ] {
+        #[rustfmt::skip]
+        const NAMES: &[&str] = &[
+            "sh", "bash", ".bash-wrapped", "python3.12", "python3.12m", "python", "node24",
+            "nodejs", "perl5.38", "awk", "find", "timeout", "setsid", "nice", "nsenter", "unshare",
+            "pwsh", "osascript", "ld-linux-x86-64.so.2", "coreutils", "env", "stdbuf", "time",
+            "flock", "bwrap", "socat", "docker", "nix-store", "ipython3",
+        ];
+        for name in NAMES.iter().chain(NEVER) {
             let bin = fake_bin(dir.path(), name);
             let approved = [ApprovedCommand {
                 path: bin.to_str().unwrap().into(),
@@ -796,15 +677,7 @@ mod tests {
 
     #[tokio::test]
     async fn approved_list_round_trips_through_settings() {
-        let options = sqlx::sqlite::SqliteConnectOptions::new()
-            .filename(":memory:")
-            .create_if_missing(true);
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(options)
-            .await
-            .unwrap();
-        crate::db::run_migrations(&pool).await.unwrap();
+        let pool = crate::test_support::pool().await;
         assert!(add(&pool, "/opt/a").await.unwrap());
         assert!(!add(&pool, "/opt/a").await.unwrap());
         assert!(add(&pool, "/opt/b").await.unwrap());

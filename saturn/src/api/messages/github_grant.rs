@@ -1,14 +1,10 @@
-//! Approval wiring for the `request_github_repo` tool.
-//!
-//! On "Approve" for a `github_repo_grant` callback, records the repo in the
-//! asking agent's extras (already validated at request time). Only whoever
-//! may grant repositories (`GithubAction::GrantRepo`) can approve: anyone
-//! else's approval is recorded as [`NOT_APPROVED`] before anything is
-//! written. Other answers are no-ops; unlike credential callbacks, these are
-//! NOT redacted for the agent.
+//! On "Approve" for a `github_repo_grant` callback, records the repo
+//! (validated at request time) in the asking agent's extras. Only an approver
+//! allowed `GithubAction::GrantRepo` counts; anyone else's approval records
+//! [`NOT_APPROVED`] and writes nothing. Answers are not redacted.
 
 use crate::api::auth_github::authz::{authorize_github, Decision, GithubAction, GithubScope};
-use crate::api::AppState;
+use crate::api::{db_error, AppState};
 use crate::db;
 use axum::response::Response;
 use serde::Deserialize;
@@ -52,13 +48,12 @@ pub(super) async fn refused_approval(
             );
             Ok(Some(NOT_APPROVED))
         }
-        Err(e) => Err(super::super::db_error(e)),
+        Err(e) => Err(db_error(e)),
     }
 }
 
-/// Apply (or ignore) a repo-grant approval for `agent_id` (the asker); the
-/// approver was authorized by [`refused_approval`].
-/// `Err` only on DB failure; bad/missing payload or non-approval → `Ok(())`.
+/// Apply (or ignore) a repo-grant approval for `agent_id` (the asker), whose
+/// approver passed [`refused_approval`]. `Err` only on DB failure.
 pub(super) async fn handle_github_repo_grant(
     state: &AppState,
     agent_id: &str,
@@ -80,10 +75,9 @@ pub(super) async fn handle_github_repo_grant(
         }
     };
 
-    let installation = match db::get_github_installation(&state.pool).await {
-        Ok(installation) => installation,
-        Err(e) => return Err(super::super::db_error(e)),
-    };
+    let installation = db::get_github_installation(&state.pool)
+        .await
+        .map_err(db_error)?;
     // The repo was validated against one installation; a later one may not have it.
     let Some(installation) = installation.filter(|installation| {
         grant
@@ -98,7 +92,7 @@ pub(super) async fn handle_github_repo_grant(
         full_name: grant.full_name,
     };
     let default_canvas = state.config.github.canvas_id == db::DEFAULT_CANVAS_ID;
-    if let Err(e) = db::grant_agent_repo(
+    db::grant_agent_repo(
         &state.pool,
         installation.installation_id,
         default_canvas,
@@ -106,9 +100,7 @@ pub(super) async fn handle_github_repo_grant(
         &repo,
     )
     .await
-    {
-        return Err(super::super::db_error(e));
-    }
+    .map_err(db_error)?;
     tracing::info!(
         agent_id = %agent_id,
         repo = %repo.full_name,

@@ -16,6 +16,7 @@ use std::ops::ControlFlow;
 use tokio::sync::watch;
 use tracing::{debug, info, warn};
 
+use super::llm_retry::{self, latched_interrupt, RetryState};
 use super::message_builder::build_tool_results_message;
 use super::tool_approval_retry::{self, BlockedWrites, DeniedWrite};
 use super::utilities::{
@@ -70,16 +71,10 @@ struct ProviderRequest<'a> {
     counted_tokens: usize,
 }
 
-enum ProviderFailure {
-    Llm(genai::Error),
-    Refusal,
-    MissingEnd,
-}
-
 enum ProviderAttempt {
     Complete(StreamEnd, AdapterKind),
     Interrupted(InterruptCause),
-    Failed(ProviderFailure),
+    Failed(ExecutorError),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -126,31 +121,26 @@ fn rebuild_history(
 }
 
 impl ExecutorContext {
-    /// Builds the per-turn tool catalog (builtin + HTTP-integration +
-    /// namespaced MCP tools) and the namespaced → `(integration_id, name)`
-    /// dispatch map `execute_tool` uses for `mcp_*` calls. Re-run mid-turn
-    /// after integration-mutating tools so new integrations work same-turn.
+    /// Per-turn tool catalog (builtin + HTTP-integration + namespaced MCP
+    /// tools) and the namespaced → `(integration_id, name)` map for `mcp_*`.
     pub(crate) async fn build_tool_artifacts(
         &self,
         agent: &Agent,
     ) -> (
         Vec<genai::chat::Tool>,
         Vec<Integration>,
-        std::collections::HashMap<String, (String, String)>,
-        std::collections::HashSet<String>,
+        HashMap<String, (String, String)>,
+        HashSet<String>,
     ) {
-        let mut tools_def = tools::get_tool_definitions();
-        if self.workspace_dir.is_none() || self.shared_dir.is_none() {
-            tools_def.retain(|tool| tool.name.as_str() != "recursive_remove");
-        }
-        // Dedup tool names across injection paths (colliding names cause a
-        // 400 loop) — defense-in-depth beyond validate_http_integration_tool_name.
-        let mut seen_tool_names: std::collections::HashSet<String> = tools::builtin_tool_names()
+        let private = self.workspace_dir.is_some() && self.shared_dir.is_some();
+        let mut tools_def = tools::builtin_definitions(private).to_vec();
+        // Colliding names cause a 400 loop: a later duplicate is dropped.
+        let mut seen_tool_names: HashSet<String> = tools::builtin_tool_names()
             .iter()
             .map(|name| name.to_string())
             .collect();
-        // Ephemeral forks inherit the parent's integration tools via this
-        // lookup (rows aren't copied) so defs stay byte-identical for cache hits.
+        // Forks inherit the parent's integration tools (rows aren't copied)
+        // so defs stay byte-identical for cache hits.
         let lookup_id = agent.ephemeral_parent_id.as_deref().unwrap_or(&agent.id);
         let injected_integrations = db::get_integrations_for_agent(&self.pool, lookup_id)
             .await
@@ -158,7 +148,7 @@ impl ExecutorContext {
         for node in &injected_integrations {
             if let Some(tool) = tools::http_integration::derive_tool(node) {
                 if !seen_tool_names.insert(tool.name.to_string()) {
-                    tracing::warn!(
+                    warn!(
                         agent_id = %agent.id,
                         integration_id = %node.id,
                         integration_title = %node.title,
@@ -174,17 +164,16 @@ impl ExecutorContext {
         // Unregistered MCP integrations are skipped and retried next build.
         let namespace = self.mcp.namespace(&injected_integrations).await;
         for name in &namespace.ambiguous {
-            tracing::warn!(
+            warn!(
                 agent_id = %agent.id,
                 tool_name = %name,
                 "two MCP integrations both produce this tool name; dropping it"
             );
         }
-        let mut mcp_namespace_map: std::collections::HashMap<String, (String, String)> =
-            std::collections::HashMap::new();
+        let mut mcp_namespace_map = HashMap::new();
         for (namespaced, integration_id, t) in &namespace.tools {
             if !seen_tool_names.insert(namespaced.clone()) {
-                tracing::warn!(
+                warn!(
                     agent_id = %agent.id,
                     integration_id = %integration_id,
                     tool_name = %namespaced,
@@ -199,8 +188,8 @@ impl ExecutorContext {
             );
         }
         if matches!(
-            genai::adapter::AdapterKind::from_model(self.model.as_str()),
-            Ok(genai::adapter::AdapterKind::OpenAIResp)
+            AdapterKind::from_model(self.model.as_str()),
+            Ok(AdapterKind::OpenAIResp)
         ) {
             // Optional tool arguments must not inherit Responses' strict default.
             for tool in &mut tools_def {
@@ -216,10 +205,8 @@ impl ExecutorContext {
         )
     }
 
-    /// History + SSE side effects for an interrupt caught outside the
-    /// stream loop. Silent-merge causes (`PriorityMessage`) do nothing — no
-    /// framing row/badge, folded into the next turn. Other causes write
-    /// their framing entry and emit `AgentInterrupted`.
+    /// Framing row + `AgentInterrupted` for an interrupt caught outside the
+    /// stream; silent-merge causes fold into the next turn instead.
     pub(super) async fn emit_interrupt_notice(
         &self,
         agent_id: &str,
@@ -243,44 +230,26 @@ impl ExecutorContext {
         Ok(())
     }
 
-    /// Interrupt caught mid-stream: flushes buffered chunks to the live
-    /// preview, then persists a silent-merge cause's partial answer as an
-    /// assistant turn; other causes take the framing-notice path.
-    #[allow(clippy::too_many_arguments)]
-    async fn handle_stream_interrupt(
+    async fn interrupted(
         &self,
         agent_id: &str,
         cause: InterruptCause,
-        full_text: &str,
-        full_reasoning: &str,
-        chunk_buffer: &mut String,
-        reasoning_buffer: &mut String,
-    ) -> Result<(), ExecutorError> {
-        self.flush_and_end_stream(agent_id, chunk_buffer, reasoning_buffer);
-        if cause.is_silent_merge() {
-            if let Some(assistant_msg) = partial_turn_to_save(cause, full_text, full_reasoning) {
-                self.history_append_and_emit(agent_id, &assistant_msg, None, "self")
-                    .await?;
-            }
-            return Ok(());
-        }
-        if cause.retries_batch() {
-            return Ok(());
-        }
-        self.emit_interrupt_notice(agent_id, cause).await
+    ) -> Result<TurnEnd, ExecutorError> {
+        self.emit_interrupt_notice(agent_id, cause).await?;
+        Ok(TurnEnd::Interrupted(cause))
     }
 
     async fn stream_provider_round(
         &self,
         request: &ProviderRequest<'_>,
         transcript: &Transcript,
-        retry: &mut super::llm_retry::RetryState,
+        retry: &mut RetryState,
         interrupt_rx: &mut watch::Receiver<Option<InterruptCause>>,
     ) -> Result<ControlFlow<InterruptCause, (StreamEnd, AdapterKind)>, ExecutorError> {
         let agent = request.agent;
         let tool_round = request.tool_round;
         loop {
-            if let Some(cause) = super::llm_retry::latched_interrupt(interrupt_rx) {
+            if let Some(cause) = latched_interrupt(interrupt_rx) {
                 self.emit_interrupt_notice(&agent.id, cause).await?;
                 return Ok(ControlFlow::Break(cause));
             }
@@ -298,8 +267,8 @@ impl ExecutorContext {
                 ProviderAttempt::Failed(failure) => failure,
             };
             let cause = match failure {
-                ProviderFailure::Llm(error) => {
-                    super::llm_retry::llm_failure_backoff(
+                ExecutorError::Llm(error) => {
+                    llm_retry::llm_failure_backoff(
                         &self.pool,
                         &self.events,
                         &agent.id,
@@ -309,31 +278,15 @@ impl ExecutorContext {
                     )
                     .await?
                 }
-                ProviderFailure::Refusal => {
-                    super::llm_retry::failure_backoff(
+                error => {
+                    llm_retry::failure_backoff(
                         &self.pool,
                         &self.events,
                         &agent.id,
-                        ExecutorError::Refusal {
-                            model: self.model.to_string(),
-                        },
+                        error,
                         retry,
                         interrupt_rx,
-                        super::llm_retry::RetryScope::Turn,
-                    )
-                    .await?
-                }
-                ProviderFailure::MissingEnd => {
-                    super::llm_retry::failure_backoff(
-                        &self.pool,
-                        &self.events,
-                        &agent.id,
-                        ExecutorError::StreamTruncated {
-                            attempts: retry.attempt + 1,
-                        },
-                        retry,
-                        interrupt_rx,
-                        super::llm_retry::RetryScope::Turn,
+                        llm_retry::RetryScope::Turn,
                     )
                     .await?
                 }
@@ -349,23 +302,23 @@ impl ExecutorContext {
     async fn stream_provider_attempt(
         &self,
         request: &ProviderRequest<'_>,
-        retry: &mut super::llm_retry::RetryState,
+        retry: &mut RetryState,
         interrupt_rx: &mut watch::Receiver<Option<InterruptCause>>,
     ) -> Result<ProviderAttempt, ExecutorError> {
         let agent = request.agent;
         let tool_round = request.tool_round;
         const CHUNK_BATCH_SIZE: u32 = 4;
         const CHUNK_BYTE_THRESHOLD: usize = 80;
+        // `signal` always sends `Some(_)`; copy it out before any await.
+        let signalled = |rx: &watch::Receiver<Option<InterruptCause>>| {
+            (*rx.borrow()).expect("interrupt::signal must always send Some(cause)")
+        };
         // `biased;` lets a same-tick stream result win over the interrupt.
         let stream_result = tokio::select! {
             biased;
             result = self.client.exec_chat_stream(self.model.as_str(), request.chat.clone(), Some(request.options)) => result,
             _ = interrupt_rx.changed() => {
-                // Copy the value out so the Ref doesn't span the awaits
-                // below. `signal` always sends `Some(_)`; expect locks
-                // that invariant so a future `None` sender panics loudly.
-                let cause = (*interrupt_rx.borrow())
-                    .expect("interrupt::signal must always send Some(cause)");
+                let cause = signalled(interrupt_rx);
                 info!(agent_id = %agent.id, tool_round, cause = ?cause, "LLM stream connection interrupted");
                 self.emit_interrupt_notice(&agent.id, cause).await?;
                 return Ok(ProviderAttempt::Interrupted(cause));
@@ -373,62 +326,46 @@ impl ExecutorContext {
         };
         let stream_response = match stream_result {
             Ok(r) => r,
-            Err(error) => {
-                return Ok(ProviderAttempt::Failed(ProviderFailure::Llm(error)));
-            }
+            Err(error) => return Ok(ProviderAttempt::Failed(error.into())),
         };
 
         let source_adapter = stream_response.model_iden.adapter_kind;
         let mut stream = stream_response.stream;
         let mut chunk_buffer = String::new();
         let mut chunk_count: u32 = 0;
-        // Parallel buffer for reasoning/thinking deltas, batched onto its
-        // own `agent.reasoning_chunk` channel so the UI shows thinking separately.
         let mut reasoning_buffer = String::new();
         let mut reasoning_count: u32 = 0;
-        // Full accumulators (the buffers drain per SSE flush) so a silent
-        // priority interrupt can persist the partial answer. Attempt-scoped.
+        // The buffers drain per SSE flush; these keep the attempt's whole
+        // output so a silent priority interrupt can persist the partial answer.
         let mut full_response_text = String::new();
         let mut full_reasoning = String::new();
 
         loop {
-            // An interrupt latched on a prior iteration: watch::changed
-            // only wakes on an UNSEEN transition, so the select below
-            // won't fire for it. Copy the value out before any await.
-            let cause_opt = super::llm_retry::latched_interrupt(interrupt_rx);
-            if let Some(cause) = cause_opt {
-                info!(agent_id = %agent.id, tool_round, cause = ?cause, "Stream interrupted");
-                self.handle_stream_interrupt(
-                    &agent.id,
-                    cause,
-                    &full_response_text,
-                    &full_reasoning,
-                    &mut chunk_buffer,
-                    &mut reasoning_buffer,
-                )
-                .await?;
-                return Ok(ProviderAttempt::Interrupted(cause));
-            }
-
-            // Race the next chunk against interrupt so a priority message
-            // lands instantly rather than waiting on the next token;
-            // `biased` lets a ready chunk win a same-tick race.
-            let next = tokio::select! {
-                biased;
-                chunk = stream.next() => chunk,
-                _ = interrupt_rx.changed() => {
-                    let cause = (*interrupt_rx.borrow())
-                        .expect("interrupt::signal must always send Some(cause)");
-                    info!(agent_id = %agent.id, tool_round, cause = ?cause, "Stream interrupted (mid-chunk)");
-                    self.handle_stream_interrupt(
-                        &agent.id,
-                        cause,
-                        &full_response_text,
-                        &full_reasoning,
-                        &mut chunk_buffer,
-                        &mut reasoning_buffer,
-                    )
-                    .await?;
+            // `changed` only wakes on an unseen transition, so a cause latched
+            // on a prior iteration is checked first.
+            let next = match latched_interrupt(interrupt_rx) {
+                Some(cause) => Err(cause),
+                None => tokio::select! {
+                    biased;
+                    chunk = stream.next() => Ok(chunk),
+                    _ = interrupt_rx.changed() => Err(signalled(interrupt_rx)),
+                },
+            };
+            let next = match next {
+                Ok(next) => next,
+                Err(cause) => {
+                    info!(agent_id = %agent.id, tool_round, cause = ?cause, "Stream interrupted");
+                    self.flush_and_end_stream(&agent.id, &mut chunk_buffer, &mut reasoning_buffer);
+                    if cause.is_silent_merge() {
+                        let partial =
+                            partial_turn_to_save(cause, &full_response_text, &full_reasoning);
+                        if let Some(assistant_msg) = partial {
+                            self.history_append_and_emit(&agent.id, &assistant_msg, None, "self")
+                                .await?;
+                        }
+                    } else if !cause.retries_batch() {
+                        self.emit_interrupt_notice(&agent.id, cause).await?;
+                    }
                     return Ok(ProviderAttempt::Interrupted(cause));
                 }
             };
@@ -526,31 +463,29 @@ impl ExecutorContext {
                         }
                     }
                     if is_refusal_stop(end.captured_stop_reason.as_ref()) {
-                        return Ok(ProviderAttempt::Failed(ProviderFailure::Refusal));
+                        let model = self.model.to_string();
+                        return Ok(ProviderAttempt::Failed(ExecutorError::Refusal { model }));
                     }
                     return Ok(ProviderAttempt::Complete(end, source_adapter));
                 }
-                Some(Ok(_)) => {} // other chunk kinds: no-op here
+                Some(Ok(_)) => {}
+                // A mid-stream cut, or a clean FIN without an End event:
+                // discard this attempt's partial output and retry within budget.
                 Some(Err(e)) => {
-                    // Cut mid-stream (net drop, provider overload event):
-                    // discard this attempt's partial output and re-issue
-                    // the call when the class is retryable.
                     self.flush_and_end_stream(&agent.id, &mut chunk_buffer, &mut reasoning_buffer);
-                    return Ok(ProviderAttempt::Failed(ProviderFailure::Llm(e)));
+                    return Ok(ProviderAttempt::Failed(e.into()));
                 }
                 None => {
-                    // Clean FIN without an End event — same physical
-                    // killer as a mid-event cut, just at an SSE event
-                    // boundary. Bounded retry (server budget); past
-                    // budget, halt like any other exhausted budget.
                     self.flush_and_end_stream(&agent.id, &mut chunk_buffer, &mut reasoning_buffer);
-                    return Ok(ProviderAttempt::Failed(ProviderFailure::MissingEnd));
+                    let attempts = retry.attempt + 1;
+                    return Ok(ProviderAttempt::Failed(ExecutorError::StreamTruncated {
+                        attempts,
+                    }));
                 }
             }
         }
     }
 
-    /// Streams LLM responses and executes tool calls in a loop.
     pub(super) async fn run_tool_loop(
         &self,
         (agent, approval_user, communication_reply, publisher): (
@@ -560,35 +495,26 @@ impl ExecutorContext {
             Option<&Publisher>,
         ),
         messages: &mut Transcript,
-        interrupt_rx: &mut watch::Receiver<Option<crate::interrupt::InterruptCause>>,
+        interrupt_rx: &mut watch::Receiver<Option<InterruptCause>>,
         github: Option<&GithubAuth>,
         standing: &super::prompt::StandingInstructions,
-        retry: &mut super::llm_retry::RetryState,
+        retry: &mut RetryState,
     ) -> Result<TurnEnd, ExecutorError> {
-        // Resolved at turn start, refreshed mid-turn after any
-        // `INTEGRATION_MUTATING_TOOLS` call so newly-attached integrations
-        // become callable in the SAME turn.
         let (tools_def, mut injected_integrations, mut mcp_namespace_map, mut task_metadata_tools) =
             self.build_tool_artifacts(agent).await;
         // Tool-def cost is measured once per definition set, not per round.
         let mut request_tools = context::ingress::RequestTools::new(tools_def)?;
         context::ingress::check_request_bytes(&[], &request_tools, self.input_budget())?;
-        // Fail closed: only the branch that persists the model's own final
-        // turn flips this to `Answered`, so any exit path added later can't
-        // silently hand executor prose (or nothing) to a fork's asker.
+        // Fail closed: only the exit that persists the model's own final turn
+        // is `Answered`, so executor prose never reaches a fork's asker.
         let mut end = TurnEnd::Aborted(None);
         let max_tool_rounds = self.tools_config.max_tool_rounds;
         let send_message_dup_cap = self.tools_config.max_same_target_send_messages_per_turn;
         let mut tool_round = 0;
         let mut shown_integrations = HashSet::new();
-        // Turn-scoped counter (key: "send_message:{to_agent}") closing the
-        // runaway-loop attractor where repeated "queued" successes trigger
-        // more sends; over-cap calls get a synthetic Error to stop the LLM.
-        let mut send_message_dup_counter: HashMap<String, u32> = HashMap::new();
-        // Turn-scoped consecutive-error counts per (tool, args) fingerprint;
-        // trips the identical-failure breaker for any tool.
+        let mut send_message_dup_counter = HashMap::new();
         let failed_call_cap = self.tools_config.failed_call_repeat_cap;
-        let mut failed_call_counter: HashMap<u64, u32> = HashMap::new();
+        let mut failed_call_counter = HashMap::new();
         let mut compactions = MidTurnCompactions::default();
         let mut continued = false;
         let mut blocked_writes = BlockedWrites::default();
@@ -617,14 +543,9 @@ impl ExecutorContext {
                 break;
             }
 
-            // Interrupt check before the LLM call; copy cause out before any
-            // await (a held watch::Ref isn't Send). Priority = silent merge;
-            // operator stop writes framing; termination is a clean cut.
-            let cause_opt = super::llm_retry::latched_interrupt(interrupt_rx);
-            if let Some(cause) = cause_opt {
+            if let Some(cause) = latched_interrupt(interrupt_rx) {
                 info!(agent_id = %agent.id, tool_round, cause = ?cause, "Turn interrupted");
-                self.emit_interrupt_notice(&agent.id, cause).await?;
-                return Ok(TurnEnd::Interrupted(cause));
+                return self.interrupted(&agent.id, cause).await;
             }
 
             let (provider_budget, budget) = self.round_budgets();
@@ -672,7 +593,6 @@ impl ExecutorContext {
                                     )
                                 })
                                 .await;
-                            // History prefix changed — invalidate cached SKILLS section.
                             crate::skills::prompt_cache::invalidate(
                                 &self.skills_prompt_cache,
                                 &agent.id,
@@ -686,13 +606,10 @@ impl ExecutorContext {
                             continue;
                         }
                         Err(context::CompactionError::SummaryInputTooLarge { .. }) => {
-                            // Reduction failed to yield usable bounded context.
-                            // Reload authoritative history and project only the
-                            // model request; never call
-                            // force_truncate_to_budget or delete unfinished work.
-                            if let Some(cause) = super::llm_retry::latched_interrupt(interrupt_rx) {
-                                self.emit_interrupt_notice(&agent.id, cause).await?;
-                                return Ok(TurnEnd::Interrupted(cause));
+                            // Project only the model request from authoritative
+                            // history; never truncate it or drop unfinished work.
+                            if let Some(cause) = latched_interrupt(interrupt_rx) {
+                                return self.interrupted(&agent.id, cause).await;
                             }
                             let (fresh, _) = self
                                 .load_provider_history(&agent.id, true, retry, interrupt_rx)
@@ -710,13 +627,10 @@ impl ExecutorContext {
                             return Err(error.into())
                         }
                         Err(context::CompactionError::Interrupted { cause }) => {
-                            self.emit_interrupt_notice(&agent.id, cause).await?;
-                            return Ok(TurnEnd::Interrupted(cause));
+                            return self.interrupted(&agent.id, cause).await;
                         }
-                        // Storage/privacy, source/revision failures and real
-                        // provider refusal/errors are not recoverable reductions.
-                        // Never persist executor prose as a fake answer or ACK
-                        // unfinished work when no normal request was sent.
+                        // Not recoverable: never persist executor prose as an
+                        // answer or ACK unfinished work.
                         Err(error) => return Err(error.into()),
                     }
                 }
@@ -738,23 +652,14 @@ impl ExecutorContext {
                 .bound(&request_tools, budget, self.archive())
                 .await?;
 
-            // Priority can arrive while compaction is in flight. It does not
-            // cancel the summary, but it must prevent the old turn's request.
-            if let Some(cause) = super::llm_retry::latched_interrupt(interrupt_rx) {
+            // Priority arriving mid-compaction must still stop the old request.
+            if let Some(cause) = latched_interrupt(interrupt_rx) {
                 info!(agent_id = %agent.id, tool_round, cause = ?cause, "Turn interrupted after compaction");
-                self.emit_interrupt_notice(&agent.id, cause).await?;
-                return Ok(TurnEnd::Interrupted(cause));
+                return self.interrupted(&agent.id, cause).await;
             }
 
-            // Provider hint for effort dialects (Moonshot thinking-disable);
-            // cheap map lookup, re-resolved per round like the auth path is.
-            let dispatch_provider = {
-                let overrides = self
-                    .models_overrides
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner());
-                crate::config::resolve_dispatch_provider(&overrides, self.model.as_str())
-            };
+            let dispatch_provider =
+                crate::config::resolve_dispatch_provider(&self.overrides(), self.model.as_str());
             let chat_req = ChatRequest::new(prepare_request_messages(
                 messages.to_vec(),
                 dispatch_provider,
@@ -764,8 +669,6 @@ impl ExecutorContext {
             let identity = agent.ephemeral_parent_id.as_deref().unwrap_or(&agent.id);
             let mut options =
                 self.cache_affinity(self.chat_options(TURN_MAX_OUTPUT_TOKENS), identity);
-            // The provider's own prompt size calibrates the counted budgets
-            // on adapters that report all of it (context::calibration).
             if context::calibration::calibrates_from_usage(self.model.as_str()) {
                 options = options.with_capture_usage(true);
             }
@@ -788,8 +691,7 @@ impl ExecutorContext {
                 threshold = self.context_config.compact_threshold,
                 "Provider request token accounting"
             );
-            // Count real provider rounds, not bounded compaction/recovery
-            // attempts. A low tool-round cap must still allow the first answer.
+            // Only real provider rounds count, so a low cap still allows an answer.
             tool_round += 1;
 
             let request = ProviderRequest {
@@ -810,7 +712,7 @@ impl ExecutorContext {
 
             let outcome_guard =
                 crate::interrupt::lock_finalization(&self.interrupt_map, &agent.id).await;
-            if let Some(cause) = super::llm_retry::latched_interrupt(interrupt_rx) {
+            if let Some(cause) = latched_interrupt(interrupt_rx) {
                 return Ok(TurnEnd::Interrupted(cause));
             }
 
@@ -875,12 +777,9 @@ impl ExecutorContext {
                     }
                 }
                 if keep {
-                    // The one exit that leaves the model's own words last.
                     end = TurnEnd::Answered(finalization_guard);
                 } else {
                     end = TurnEnd::Aborted(finalization_guard);
-                    // Nothing usable to persist, but the message still gets
-                    // consumed — leave a diagnosable trace.
                     warn!(
                         agent_id = %agent.id,
                         stop_reason = ?stop_reason,
@@ -892,8 +791,7 @@ impl ExecutorContext {
 
             drop(outcome_guard);
 
-            // Record activity for the skill scout's gate (≥1 tool call this
-            // turn). Persistent agents only — ephemeral ids would leak the tracker.
+            // Fork ids would leak the scout tracker.
             if agent.ephemeral_parent_id.is_none() {
                 crate::skills::scout::note_activity(&self.scout_tracker, &agent.id);
             }
@@ -943,12 +841,12 @@ impl ExecutorContext {
             let mut pending_binary_parts: Vec<ContentPart> = Vec::new();
             // Parallel to `pending_binary_parts`: real source path per part.
             let mut pending_binary_src_paths: Vec<String> = Vec::new();
-            // Set if the tool loop breaks on interrupt; the post-loop block
-            // writes the framing message and emits AgentInterrupted from this.
             let mut tool_loop_interrupted = None;
+            // Read after the response, whose usage recalibrates the ratio.
+            let input_budget = self.input_budget().min(120_000);
 
             for call in &tool_calls {
-                if let Some(cause) = super::llm_retry::latched_interrupt(interrupt_rx) {
+                if let Some(cause) = latched_interrupt(interrupt_rx) {
                     tool_loop_interrupted = Some((cause, tools::DispatchState::NotStarted));
                     break;
                 }
@@ -968,7 +866,7 @@ impl ExecutorContext {
                     call_id: &call.call_id,
                     ..Default::default()
                 };
-                let result = if cut_off.contains(&call.call_id) {
+                let mut result = if cut_off.contains(&call.call_id) {
                     ToolResult::Error(CUT_OFF_TOOL_ERROR.to_string())
                 } else if let Some(err) = check_send_message_dup_cap(
                     &mut send_message_dup_counter,
@@ -1116,10 +1014,8 @@ impl ExecutorContext {
                             run.await
                         }
                     };
-                    // Dropping the tool future on interrupt cancels it. Caveat:
-                    // dropping mid multi-DB-write tools (spawn_agent,
-                    // send_message+callback, create_* integration) can partially
-                    // commit state the interrupted result won't undo — accepted.
+                    // An interrupt drops the tool future; a multi-write tool may
+                    // stay partially committed.
                     match super::approval_gate::admit(interrupt_rx, verdict, dispatch).await {
                         super::approval_gate::Admitted::Done(r) => r,
                         super::approval_gate::Admitted::Interrupted(cause) => {
@@ -1133,8 +1029,6 @@ impl ExecutorContext {
                     call_fp,
                     matches!(result, ToolResult::Error(_)),
                 );
-                let input_budget = self.input_budget().min(120_000);
-                let mut result = result;
                 let content = match &mut result {
                     ToolResult::Success(v) => {
                         if matches!(receipt.state, tools::DispatchState::Shell(_))
@@ -1157,9 +1051,8 @@ impl ExecutorContext {
                             .and_then(|p| p.as_str())
                             .or_else(|| v.get("filename").and_then(|p| p.as_str()))
                             .unwrap_or("unknown");
-                        for _ in 0..parts.len() {
-                            pending_binary_src_paths.push(path.to_string());
-                        }
+                        pending_binary_src_paths
+                            .extend(std::iter::repeat_n(path.to_string(), parts.len()));
                         pending_binary_parts.extend(parts.clone());
                         let s = v.to_string();
                         debug!(
@@ -1219,8 +1112,6 @@ impl ExecutorContext {
                     }
                 }
             }
-            // Save tool results (includes synthetic "interrupted" entries
-            // when tool_loop_interrupted — keeps tool_use/tool_result balance).
             let tool_msg = build_tool_results_message(tool_responses.clone());
             let mut waiters = HashSet::new();
             activity
@@ -1251,19 +1142,16 @@ impl ExecutorContext {
                 }
             }
 
-            // Assistant + tool_results are saved, so the balance already holds.
+            // Only after the tool_results save, so tool_use/result stay paired.
             if let Some((cause, _)) = tool_loop_interrupted {
                 info!(agent_id = %agent.id, tool_round, cause = ?cause, "Tool execution interrupted");
-                self.emit_interrupt_notice(&agent.id, cause).await?;
-                return Ok(TurnEnd::Interrupted(cause));
+                return self.interrupted(&agent.id, cause).await;
             }
 
-            // genai workaround: Binary content parts only serialize for
-            // user-role messages, so inject a fake user message. Persisted
-            // to DB (history reload) but no SSE — internal plumbing only.
+            // genai serializes binary parts only on user messages. The row keeps
+            // the real source path and gets no SSE; the outgoing copy is gated
+            // by the destination model.
             let binary_msg = if !pending_binary_parts.is_empty() {
-                // Persist the tool's real source path for later turns; the
-                // outgoing copy uses the destination model's native gate.
                 let retained = super::message_builder::tool_binary_history_references(
                     &pending_binary_parts,
                     &self.uploads_dir,
@@ -1293,36 +1181,20 @@ impl ExecutorContext {
                 messages.push(msg);
             }
 
-            // If a called tool mutates integrations, rebuild tools_def/
-            // injected_integrations/mcp_namespace_map so new integrations
-            // are callable same-turn. Name-gated, not always-rebuild: a
-            // rebuild costs a DB query + read-lock-clone per MCP integration.
-            const INTEGRATION_MUTATING_TOOLS: &[&str] = &[
-                "create_http_integration",
-                "update_http_integration",
-                "delete_http_integration",
-                "create_inbound_webhook",
-                "create_mcp_integration",
-                "create_remote_mcp_integration",
-                "install_common_integration",
-                "uninstall_common_integration",
-                "create_schedule",
-                "attach_integration",
-                "delete_schedule",
-                "update_schedule",
-            ];
+            // New integrations are callable in the same turn.
             let any_mutated = tool_calls
                 .iter()
-                .any(|c| INTEGRATION_MUTATING_TOOLS.contains(&c.fn_name.as_str()));
+                .any(|c| tools::spec(&c.fn_name).is_some_and(|s| s.mutates_integrations));
             if any_mutated {
-                let (new_tools_def, new_injected, new_map, new_metadata_tools) =
-                    self.build_tool_artifacts(agent).await;
-                task_metadata_tools = new_metadata_tools;
-                let new_tools = context::ingress::RequestTools::new(new_tools_def)?;
-                context::ingress::check_request_bytes(&[], &new_tools, self.input_budget())?;
-                request_tools = new_tools;
-                injected_integrations = new_injected;
-                mcp_namespace_map = new_map;
+                let tools_def;
+                (
+                    tools_def,
+                    injected_integrations,
+                    mcp_namespace_map,
+                    task_metadata_tools,
+                ) = self.build_tool_artifacts(agent).await;
+                request_tools = context::ingress::RequestTools::new(tools_def)?;
+                context::ingress::check_request_bytes(&[], &request_tools, self.input_budget())?;
                 debug!(
                     agent_id = %agent.id,
                     "tool catalog refreshed mid-turn (integration-mutating tool was called)"
@@ -1348,6 +1220,9 @@ mod round_requests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support;
+    use serde_json::{json, Value};
+    use std::sync::{Arc, Mutex};
 
     #[test]
     fn request_projection_guards_trailing_role_before_marking_cache() {
@@ -1418,5 +1293,182 @@ mod tests {
         assert_eq!(budget.step(true), Compact);
         budget.exhaust();
         assert_eq!(budget.step(true), Project);
+    }
+
+    /// A streamed chat delta; without a finish reason its stream stays open.
+    type Round = (Value, Option<&'static str>);
+
+    fn call(name: &str, args: Value) -> Round {
+        let function = json!({"name": name, "arguments": args.to_string()});
+        let calls = json!([{"index": 0, "id": "call_1", "type": "function", "function": function}]);
+        (json!({ "tool_calls": calls }), Some("tool_calls"))
+    }
+
+    fn round_body((delta, finish): &Round, prompt_tokens: usize) -> axum::body::Body {
+        let frame = |choices: Value, usage: Value| {
+            let chunk = json!({"id": "c", "object": "chat.completion.chunk", "model": "gpt-4o",
+                "choices": choices, "usage": usage});
+            format!("data: {chunk}\n\n")
+        };
+        let delta = frame(json!([{"index": 0, "delta": delta}]), Value::Null);
+        let Some(finish) = finish else {
+            let opened = futures::stream::iter([Ok::<_, std::convert::Infallible>(delta)]);
+            return axum::body::Body::from_stream(opened.chain(futures::stream::pending()));
+        };
+        let finish = frame(
+            json!([{"index": 0, "delta": {}, "finish_reason": finish}]),
+            Value::Null,
+        );
+        let usage = json!({"prompt_tokens": prompt_tokens, "completion_tokens": 1,
+            "total_tokens": prompt_tokens + 1});
+        let usage = frame(json!([]), usage);
+        axum::body::Body::from(format!("{delta}{finish}{usage}data: [DONE]\n\n"))
+    }
+
+    /// An executor with one queued message whose provider serves `rounds` in
+    /// order, and the request bodies that provider received.
+    async fn scripted_turn(
+        pool: &sqlx::SqlitePool,
+        rounds: Vec<Round>,
+    ) -> (ExecutorContext, Agent, Arc<Mutex<Vec<Value>>>) {
+        let agent = test_support::agent(pool, "scripted").await;
+        let message = db::NewMessage::new(&db::MessageSender::System, &agent.id, "go");
+        db::create_message(pool, message).await.unwrap();
+
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let provider = axum::Router::new().fallback(move |body: String| async move {
+            let mut seen = seen.lock().unwrap();
+            let reply = round_body(&rounds[seen.len()], body.len() / 5);
+            seen.push(serde_json::from_str(&body).unwrap());
+            ([("content-type", "text/event-stream")], reply)
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1/", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, provider).await.unwrap() });
+
+        let mut executor = ExecutorContext::for_tests(pool.clone(), crate::Config::default());
+        executor.model = Arc::new("gpt-4o".into());
+        let resolve = move |mut target: genai::ServiceTarget| {
+            target.endpoint = genai::resolver::Endpoint::from_owned(url.clone());
+            target.auth = genai::resolver::AuthData::from_single("test-key");
+            Ok(target)
+        };
+        executor.client = genai::Client::builder()
+            .with_service_target_resolver(genai::resolver::ServiceTargetResolver::from_resolver_fn(
+                resolve,
+            ))
+            .build()
+            .unwrap();
+        executor.provider_keys.write().unwrap().set(
+            crate::provider_keys::ProviderName::OpenAI,
+            "test-key".into(),
+        );
+        (executor, agent, requests)
+    }
+
+    async fn http_integration(pool: &sqlx::SqlitePool, description: &str) -> Integration {
+        let config = json!({"tool_name": "ping_board", "tool_description": description,
+            "url": "https://board.example/ping", "method": "POST", "payload_template": "{}"});
+        let config = config.to_string();
+        db::create_integration(
+            pool, "http", "http", "Board", &config, true, "shared", "user", "system",
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn tool_results_are_bounded_by_the_ratio_their_own_response_reported() {
+        let pool = test_support::pool().await;
+        let description = "word ".repeat(5_600);
+        http_integration(&pool, &description).await;
+        let rounds = vec![
+            call("search_integrations", json!({})),
+            (json!({"content": "done"}), Some("stop")),
+        ];
+        let (mut executor, agent, requests) = scripted_turn(&pool, rounds).await;
+        executor.token_ratio = context::calibration::TokenRatio::new(2.0);
+        let fits = |executor: &ExecutorContext| {
+            let limit = context::ingress::part_limit(executor.input_budget().min(120_000));
+            description.len() + 1_000 < limit
+        };
+        assert!(!fits(&executor), "oversize before the response");
+        let (_tx, rx) = watch::channel(None);
+        executor.execute(agent, rx).await.unwrap();
+        assert!(fits(&executor), "fits once usage lowered the ratio");
+
+        let requests = requests.lock().unwrap();
+        let result = requests[1]["messages"].as_array().unwrap().last().unwrap();
+        let result = result["content"].as_str().unwrap();
+        assert!(result.contains(&description), "{result}");
+        assert!(!result.contains("Bounded context excerpt"), "{result}");
+    }
+
+    #[tokio::test]
+    async fn attaching_an_integration_offers_its_tool_in_the_same_turn() {
+        let pool = test_support::pool().await;
+        let integration = http_integration(&pool, "Ping the board").await;
+        let rounds = vec![
+            call(
+                "attach_integration",
+                json!({"integration_id": integration.id}),
+            ),
+            (json!({"content": "done"}), Some("stop")),
+        ];
+        let (executor, agent, requests) = scripted_turn(&pool, rounds).await;
+        let (_tx, rx) = watch::channel(None);
+        executor.execute(agent, rx).await.unwrap();
+        let offered: Vec<bool> = requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|request| {
+                let mut tools = request["tools"].as_array().unwrap().iter();
+                tools.any(|tool| tool["function"]["name"] == "ping_board")
+            })
+            .collect();
+        assert_eq!(offered, [false, true]);
+    }
+
+    #[tokio::test]
+    async fn operator_stop_mid_stream_saves_the_framing_and_drops_the_partial_reply() {
+        let pool = test_support::pool().await;
+        let partial = "partial reply ".repeat(8);
+        let rounds = vec![(json!({ "content": partial }), None)];
+        let (executor, agent, _) = scripted_turn(&pool, rounds).await;
+        let mut events = executor.events.subscribe();
+        let (tx, rx) = watch::channel(None);
+        let stop_after_first_chunk = async {
+            while !matches!(
+                events.recv().await.unwrap(),
+                SystemEvent::AgentStreamChunk { .. }
+            ) {}
+            tx.send(Some(InterruptCause::OperatorStop)).unwrap();
+        };
+        let turn =
+            async { tokio::join!(executor.execute(agent.clone(), rx), stop_after_first_chunk) };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(30), turn)
+            .await
+            .expect("the stop must end the open stream");
+        result.unwrap();
+
+        let (mut ended, mut interrupted) = (0, Vec::new());
+        while let Ok(event) = events.try_recv() {
+            match event {
+                SystemEvent::AgentStreamEnd { .. } => ended += 1,
+                SystemEvent::AgentInterrupted { cause, .. } => interrupted.push(cause),
+                _ => {}
+            }
+        }
+        assert_eq!(ended, 1);
+        assert_eq!(interrupted, [InterruptCause::OperatorStop.as_str()]);
+        let history = db::get_history_messages(&pool, &agent.id).await.unwrap();
+        let replies: Vec<_> = history
+            .iter()
+            .filter(|message| message.role == genai::chat::ChatRole::Assistant)
+            .map(|message| message.content.first_text())
+            .collect();
+        assert_eq!(replies, [InterruptCause::OperatorStop.history_framing()]);
     }
 }

@@ -3,7 +3,7 @@
 //! Must mirror the ping payload shape (`src/dispatcher/ping.rs`): outbound
 //! (you're waiting) + inbound (you owe a response).
 
-use super::{ToolContext, ToolResult};
+use super::{ToolContext, ToolOut};
 use crate::db;
 use genai::chat::Tool;
 use serde_json::{json, Value};
@@ -21,15 +21,13 @@ pub fn tool() -> Tool {
         }))
 }
 
-pub async fn exec(ctx: &ToolContext<'_>, _args: &Value) -> ToolResult {
-    let outbound = match db::list_outbound_pending_callbacks(ctx.pool, ctx.agent_id).await {
-        Ok(rows) => rows,
-        Err(e) => return ToolResult::Error(format!("Failed to list outbound callbacks: {}", e)),
-    };
-    let inbound = match db::list_inbound_pending_obligations(ctx.pool, ctx.agent_id).await {
-        Ok(rows) => rows,
-        Err(e) => return ToolResult::Error(format!("Failed to list inbound obligations: {}", e)),
-    };
+pub async fn exec(ctx: &ToolContext<'_>, _args: &Value) -> ToolOut {
+    let outbound = db::list_outbound_pending_callbacks(ctx.pool, ctx.agent_id)
+        .await
+        .map_err(|e| format!("Failed to list outbound callbacks: {e}"))?;
+    let inbound = db::list_inbound_pending_obligations(ctx.pool, ctx.agent_id)
+        .await
+        .map_err(|e| format!("Failed to list inbound obligations: {e}"))?;
 
     let outbound_json: Vec<Value> = outbound
         .into_iter()
@@ -37,8 +35,8 @@ pub async fn exec(ctx: &ToolContext<'_>, _args: &Value) -> ToolResult {
             let to_agent = match (&c.to_agent_id, &c.to_agent_title, &c.to_agent_status) {
                 (Some(id), title, status) => json!({
                     "id": id,
-                    "title": title.clone().unwrap_or_else(|| "unknown".to_string()),
-                    "status": status.clone().unwrap_or_else(|| "unknown".to_string()),
+                    "title": title.as_deref().unwrap_or("unknown"),
+                    "status": status.as_deref().unwrap_or("unknown"),
                 }),
                 _ => Value::Null,
             };
@@ -47,11 +45,6 @@ pub async fn exec(ctx: &ToolContext<'_>, _args: &Value) -> ToolResult {
             } else {
                 "waiting"
             };
-            // Batched ask_user uses `sub_questions` (question is NULL) — surface it too.
-            let sub_questions = c
-                .sub_questions
-                .as_ref()
-                .map(|subs| serde_json::to_value(subs).unwrap_or(Value::Null));
             json!({
                 "callback_id": c.id,
                 "to_agent": to_agent,
@@ -59,7 +52,8 @@ pub async fn exec(ctx: &ToolContext<'_>, _args: &Value) -> ToolResult {
                 "expected_wait_secs": c.expected_wait_secs,
                 "last_pinged_at": c.last_pinged_at,
                 "question": c.question,
-                "sub_questions": sub_questions,
+                // Batched ask_user has `sub_questions` and a NULL question.
+                "sub_questions": c.sub_questions,
                 "response_status": response_status,
             })
         })
@@ -71,7 +65,7 @@ pub async fn exec(ctx: &ToolContext<'_>, _args: &Value) -> ToolResult {
             let from_agent = match (&c.from_agent_id, &c.from_agent_title) {
                 (Some(id), title) => json!({
                     "id": id,
-                    "title": title.clone().unwrap_or_else(|| "unknown".to_string()),
+                    "title": title.as_deref().unwrap_or("unknown"),
                 }),
                 _ => Value::Null,
             };
@@ -87,7 +81,7 @@ pub async fn exec(ctx: &ToolContext<'_>, _args: &Value) -> ToolResult {
         })
         .collect();
 
-    ToolResult::Success(json!({
+    Ok(json!({
         "status": "success",
         "outbound": {
             "count": outbound_json.len(),

@@ -1,5 +1,5 @@
 //! Linux-only: no-follow, no-mount lookups plus kernel containment at unlink.
-use super::{agent_fs, protected::ProtectedPaths, ToolContext, ToolResult};
+use super::{agent_fs, protected::ProtectedPaths, ToolContext, ToolOut};
 use crate::{approval::rules, db, workspace};
 use genai::chat::Tool;
 use landlock::{
@@ -53,10 +53,8 @@ fn target(args: &Value) -> Option<PathBuf> {
     Some(path.to_owned())
 }
 
-pub(super) async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
-    let Some(relative) = target(args) else {
-        return ToolResult::Error("Expected one relative path below $WS without '..'".into());
-    };
+pub(super) async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolOut {
+    let relative = target(args).ok_or("Expected one relative path below $WS without '..'")?;
     let id = ctx.agent_id;
     let root = Path::new(&ctx.workspace.root);
     let leaf = Path::new("agents").join(id);
@@ -69,12 +67,12 @@ pub(super) async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         || root.as_os_str().is_empty()
         || root.components().any(|c| c == Component::ParentDir)
     {
-        return ToolResult::Error("Private workspace required".into());
+        return Err("Private workspace required".into());
     }
     let guard = workspace::lock_agent_workspace(id).await;
     if !matches!(db::get_agent(ctx.pool, id).await, Ok(Some(a)) if a.status != db::AgentStatus::Terminated && a.ephemeral_parent_id.is_none())
     {
-        return ToolResult::Error("Live persistent agent required".into());
+        return Err("Live persistent agent required".into());
     }
     let protected = ctx.protected_paths.clone();
     let sandbox = ctx.sandbox.clone();
@@ -83,7 +81,7 @@ pub(super) async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
             || ctx.config.bash.namespace_pid_file.is_some()
             || ctx.config.bash.namespace_root.is_some())
     {
-        return ToolResult::Error("Missing managed filesystem domain".into());
+        return Err("Missing managed filesystem domain".into());
     }
     let root = root.to_owned();
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -95,12 +93,12 @@ pub(super) async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         let _ = tx.send(result);
     });
     if worker.is_err() {
-        return ToolResult::Error("Cannot start cleanup worker".into());
+        return Err("Cannot start cleanup worker".into());
     }
     match rx.await {
-        Ok(Ok(())) => ToolResult::Success(json!({"absent":true})),
-        Ok(Err(e)) => ToolResult::Error(format!("Cleanup failed: {e}")),
-        Err(_) => ToolResult::Error("Cleanup worker failed".into()),
+        Ok(Ok(())) => Ok(json!({"absent":true})),
+        Ok(Err(e)) => Err(format!("Cleanup failed: {e}").into()),
+        Err(_) => Err("Cleanup worker failed".into()),
     }
 }
 

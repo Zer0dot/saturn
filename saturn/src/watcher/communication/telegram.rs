@@ -4,25 +4,26 @@ use crate::tools::mcp_catalog::TELEGRAM_GET_UPDATES;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::{Adapter, Batch};
+pub(super) const OPERATION: &str = crate::tools::mcp_catalog::communication::PRIMARY_OPERATION;
 
-pub(super) const ADAPTER: Adapter = Adapter {
-    operation: crate::tools::mcp_catalog::communication::PRIMARY_OPERATION,
-    matches: is_catalog_poll,
-    valid_request: |credential, cursor| {
-        credential.is_some_and(safe_bot_token) && numeric_cursor(cursor).is_some()
-    },
-    parse: |status, body, cursor| {
-        Some(Box::new(Updates::parse(
-            status,
-            body,
-            numeric_cursor(cursor)?,
-        )?))
-    },
-    newer: |candidate, current| Some(numeric_cursor(candidate)? > numeric_cursor(current)?),
-};
+pub(in crate::watcher) fn valid_request(credential: Option<&str>, cursor: &str) -> bool {
+    credential.is_some_and(safe_bot_token) && numeric_cursor(cursor).is_some()
+}
 
-fn is_catalog_poll(watcher: &Integration, cfg: &WatcherConfig, hp: &HttpPollConfig) -> bool {
+pub(in crate::watcher) fn parse(status: u16, body: &str, cursor: &str) -> Option<Updates> {
+    Updates::parse(status, body, numeric_cursor(cursor)?)
+}
+
+pub(super) fn newer(candidate: &str, current: &str) -> Option<bool> {
+    Some(numeric_cursor(candidate)? > numeric_cursor(current)?)
+}
+
+/// A catalog-installed adapter poll that may attest a typed reply scope.
+pub(in crate::watcher) fn is_catalog_poll(
+    watcher: &Integration,
+    cfg: &WatcherConfig,
+    hp: &HttpPollConfig,
+) -> bool {
     super::matches_catalog_get(
         watcher,
         cfg,
@@ -57,13 +58,13 @@ struct Envelope {
     result: Vec<Value>,
 }
 
-struct Updates {
+pub(in crate::watcher) struct Updates {
     result: Vec<Value>,
-    pub next_cursor: Option<String>,
+    next_cursor: Option<String>,
 }
 
 impl Updates {
-    pub fn parse(status: u16, body: &str, offset: i64) -> Option<Self> {
+    fn parse(status: u16, body: &str, offset: i64) -> Option<Self> {
         if !(200..300).contains(&status) {
             return None;
         }
@@ -94,14 +95,12 @@ impl Updates {
             },
         })
     }
-}
 
-impl Batch for Updates {
-    fn next_cursor(&self) -> Option<&str> {
+    pub(in crate::watcher) fn next_cursor(&self) -> Option<&str> {
         self.next_cursor.as_deref()
     }
 
-    fn delivery(
+    pub(in crate::watcher) fn delivery(
         &self,
         fire: &str,
         cursor: &str,
@@ -126,7 +125,7 @@ impl Batch for Updates {
             delivered.to_string(),
             CommunicationReplyDelivery {
                 credential_digest,
-                operation: ADAPTER.operation.into(),
+                operation: OPERATION.into(),
                 destination: latest.chat_id.to_string(),
                 update_id: last["update_id"].as_i64()?.to_string(),
                 sent_at: latest.sent_at,
@@ -191,6 +190,7 @@ mod tests {
     use crate::credentials::{encrypt, CredentialKey};
     use crate::db::{self, CommunicationReplyEvent};
     use crate::watcher::communication::{poll_operation, read_response};
+    use crate::watcher::fixtures;
     use proptest::prelude::*;
     use sha2::{Digest, Sha256};
 
@@ -217,6 +217,14 @@ mod tests {
         json!({"result": updates}).to_string()
     }
 
+    fn deliver(
+        updates: &Updates,
+        fire: &[Value],
+        cursor: &str,
+    ) -> Option<(String, CommunicationReplyDelivery)> {
+        updates.delivery(&projection(fire), cursor, [3; 32], OBSERVED_AT)
+    }
+
     #[test]
     fn private_batch_binds_latest_and_requires_exact_projection() {
         let batch = [update(9, 2, "first"), update(11, 2, "latest {timestamp}")];
@@ -229,13 +237,9 @@ mod tests {
         assert_eq!(delivery.text, "latest {timestamp}");
         assert_eq!(delivery.previous_cursor, "9");
         assert_eq!(delivery.next_cursor, "12");
-        assert!(updates
-            .delivery(&projection(&batch[1..]), "9", [3; 32], OBSERVED_AT)
-            .is_none());
+        assert!(deliver(&updates, &batch[1..], "9").is_none());
         let reversed = [batch[1].clone(), batch[0].clone()];
-        assert!(updates
-            .delivery(&projection(&reversed), "9", [3; 32], OBSERVED_AT)
-            .is_none());
+        assert!(deliver(&updates, &reversed, "9").is_none());
     }
 
     #[tokio::test]
@@ -244,9 +248,7 @@ mod tests {
         let response = axum::http::Response::new(envelope(&raw)).into();
         let (status, body) = read_response(response).await.unwrap();
         let updates = Updates::parse(status, &body, 0).unwrap();
-        let (_, delivery) = updates
-            .delivery(&projection(&raw), "0", [3; 32], OBSERVED_AT)
-            .unwrap();
+        let (_, delivery) = deliver(&updates, &raw, "0").unwrap();
         assert_eq!(delivery.text, "literal \u{fffd}");
         let mut invalid = body.into_bytes();
         let bad_byte = invalid.iter_mut().find(|b| **b == 0xef).unwrap();
@@ -259,14 +261,7 @@ mod tests {
     fn telegram_poll_distinguishes_empty_from_malformed_or_unadvanceable_results() {
         let empty = Updates::parse(200, &envelope(&[]), 5).unwrap();
         assert!(empty.next_cursor.is_none());
-        assert!(empty
-            .delivery(
-                &projection(&[update(5, 2, "forged")]),
-                "5",
-                [3; 32],
-                OBSERVED_AT
-            )
-            .is_none());
+        assert!(deliver(&empty, &[update(5, 2, "forged")], "5").is_none());
         for raw in [
             "not json",
             r#"{"ok":true,"result":[{"update_id":5}]}"#,
@@ -296,9 +291,7 @@ mod tests {
             }
             let batch = [update(9, 2, "earlier"), latest];
             let updates = Updates::parse(200, &envelope(&batch), 0).unwrap();
-            let actual = updates
-                .delivery(&projection(&batch), "0", [3; 32], OBSERVED_AT)
-                .map(|(_, delivery)| delivery.sent_at);
+            let actual = deliver(&updates, &batch, "0").map(|(_, delivery)| delivery.sent_at);
             assert_eq!(
                 actual, expected,
                 "latest date: {}",
@@ -325,17 +318,8 @@ mod tests {
             vec![private.clone(), update(10, 3, "another chat")],
         ] {
             let updates = Updates::parse(200, &envelope(&batch), 9).unwrap();
-            assert!(updates
-                .delivery(&projection(&batch), "9", [3; 32], OBSERVED_AT)
-                .is_none());
-            assert!(updates
-                .delivery(
-                    &projection(std::slice::from_ref(&private)),
-                    "9",
-                    [3; 32],
-                    OBSERVED_AT
-                )
-                .is_none());
+            assert!(deliver(&updates, &batch, "9").is_none());
+            assert!(deliver(&updates, std::slice::from_ref(&private), "9").is_none());
         }
     }
 
@@ -436,40 +420,16 @@ mod tests {
             let raw = update(9, 2, &text);
             let updates = Updates::parse(200, &envelope(std::slice::from_ref(&raw)), 0).unwrap();
             let forged = update(9, 2, &format!("{text}!"));
-            prop_assert!(updates.delivery(&projection(&[forged]), "0", [3; 32], OBSERVED_AT).is_none());
+            prop_assert!(deliver(&updates, &[forged], "0").is_none());
         }
     }
 
     #[tokio::test]
     async fn communication_reply_evidence_is_atomic_message_bound_and_single_use() {
-        let dir = tempfile::tempdir().unwrap();
-        let pool = db::create_pool(&crate::config::DatabaseConfig {
-            path: dir
-                .path()
-                .join("telegram.db")
-                .to_string_lossy()
-                .into_owned(),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-        db::run_migrations(&pool).await.unwrap();
-        let agent = db::create_agent(&pool, db::NewAgent::new("recipient"))
-            .await
-            .unwrap();
-        let watcher = db::create_integration(
-            &pool,
-            "watcher",
-            "watcher",
-            "telegram",
-            r#"{"http_poll":{"cursor":"0"}}"#,
-            true,
-            "self_only",
-            "agent",
-            &agent.id,
-        )
-        .await
-        .unwrap();
+        let (_dir, pool) = fixtures::file_pool().await;
+        let agent = crate::test_support::agent(&pool, "recipient").await;
+        let cfg = json!({"http_poll": {"cursor": "0"}});
+        let watcher = fixtures::watcher(&pool, &agent.id, &cfg).await;
         let user = db::create_user(&pool, "Telegram fixture").await.unwrap();
         let key = CredentialKey::from_secret("disposable Telegram fixture");
         let name = format!("watcher:{}:TELEGRAM_BOT_TOKEN", watcher.id);

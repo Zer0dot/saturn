@@ -6,17 +6,19 @@
 //! redirects. API keys are encrypted at rest, never echoed, never logged.
 
 use super::auth::CurrentUser;
-use super::{db_error, error_response, AppState};
+use super::oauth_common::publish_models;
+use super::{ApiError, AppState};
 use crate::config::normalize_base_url;
 use crate::db;
 use crate::events::{self, SystemEvent};
 use crate::tools::ssrf_guard;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
+use axum::response::IntoResponse;
 use axum::routing::{delete, get, post, put};
 use axum::Json;
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 
 /// Wire protocols a custom provider may declare; `openai` (default) covers
 /// OpenAI-compatible gateways, others allow pinning native protocols later.
@@ -125,24 +127,20 @@ enum ManagedAccess {
     Delete,
 }
 
-#[allow(clippy::result_large_err)]
 async fn reject_if_managed(
     state: &AppState,
     id: &str,
     access: ManagedAccess,
-) -> Result<(), Response> {
-    let owner = match db::get_custom_provider_managed_by(&state.pool, id).await {
-        Ok(Some(owner)) => owner,
-        Ok(None) => return Ok(()),
-        Err(e) => return Err(db_error(e)),
+) -> Result<(), ApiError> {
+    let Some(owner) = db::get_custom_provider_managed_by(&state.pool, id).await? else {
+        return Ok(());
     };
     if access == ManagedAccess::Delete && !owner_is_enabled(state, &owner) {
         return Ok(());
     }
-    Err(error_response(
-        StatusCode::CONFLICT,
+    Err(ApiError::conflict(
         "provider_managed",
-        &format!("this provider is managed by the {owner} sign-in — change it there"),
+        format!("this provider is managed by the {owner} sign-in — change it there"),
     ))
 }
 
@@ -155,42 +153,31 @@ fn owner_is_enabled(state: &AppState, owner: &str) -> bool {
 }
 
 /// 400 if `value` is blank after trim; error code/message derive from `field`.
-#[allow(clippy::result_large_err)]
-fn require_non_empty(field: &str, value: &str) -> Result<(), Response> {
+fn require_non_empty(field: &str, value: &str) -> Result<(), ApiError> {
     if value.trim().is_empty() {
-        return Err(error_response(
-            StatusCode::BAD_REQUEST,
-            &format!("invalid_{field}"),
-            &format!("{field} must not be empty"),
+        return Err(ApiError::bad_request(
+            format!("invalid_{field}"),
+            format!("{field} must not be empty"),
         ));
     }
     Ok(())
 }
 
 /// Requires https (loopback relaxed under SSRF test-bypass env); blocks
-/// private/loopback/link-local/6PN. Unboxed Err is heavy either way (allowed).
-#[allow(clippy::result_large_err)]
-async fn validate_base_url(raw: &str) -> Result<(), Response> {
+/// private/loopback/link-local/6PN.
+async fn validate_base_url(raw: &str) -> Result<(), ApiError> {
     let allow_insecure = std::env::var_os(ssrf_guard::TEST_BYPASS_ENV).is_some();
     if !allow_insecure && !raw.starts_with("https://") {
-        return Err(error_response(
-            StatusCode::BAD_REQUEST,
+        return Err(ApiError::bad_request(
             "invalid_base_url",
             "base_url must use https",
         ));
     }
     // No grants here: provider base_urls are canvas-wide, not agent-scoped, so
     // a per-agent private-host approval must not widen them.
-    if let Err(e) =
-        ssrf_guard::validate_url_for_ssrf_async(raw, &ssrf_guard::HostGrants::none()).await
-    {
-        return Err(error_response(
-            StatusCode::BAD_REQUEST,
-            "ssrf_blocked",
-            &format!("base_url rejected: {e}"),
-        ));
-    }
-    Ok(())
+    ssrf_guard::validate_url_for_ssrf_async(raw, &ssrf_guard::HostGrants::none())
+        .await
+        .map_err(|e| ApiError::bad_request("ssrf_blocked", format!("base_url rejected: {e}")))
 }
 
 /// Rebuilds the model-override map and swaps it under the write lock;
@@ -234,48 +221,32 @@ pub(super) fn codex_model_names(state: &AppState) -> std::collections::HashSet<S
         .collect()
 }
 
-fn emit_models_updated(state: &AppState) {
-    events::emit(
-        &state.events,
-        SystemEvent::ModelsUpdated {
-            provider: "custom".to_string(),
-        },
-    );
-}
-
-/// `Err(Response)` unboxed by design — see `validate_base_url`.
-#[allow(clippy::result_large_err)]
-fn validate_wire_protocol(p: &str) -> Result<(), Response> {
+fn validate_wire_protocol(p: &str) -> Result<(), ApiError> {
     if VALID_WIRE_PROTOCOLS.contains(&p) {
-        Ok(())
-    } else {
-        Err(error_response(
-            StatusCode::BAD_REQUEST,
-            "invalid_wire_protocol",
-            &format!(
-                "wire_protocol must be one of: {}",
-                VALID_WIRE_PROTOCOLS.join(", ")
-            ),
-        ))
+        return Ok(());
     }
+    Err(ApiError::bad_request(
+        "invalid_wire_protocol",
+        format!(
+            "wire_protocol must be one of: {}",
+            VALID_WIRE_PROTOCOLS.join(", ")
+        ),
+    ))
 }
 
-async fn list_providers(State(state): State<AppState>) -> Response {
-    let providers = match db::list_custom_providers_with_key_status(&state.pool).await {
-        Ok(v) => v,
-        Err(e) => return db_error(e),
-    };
+fn no_such(what: &str) -> ApiError {
+    ApiError::not_found("not_found", format!("no such {what}"))
+}
+
+async fn list_providers(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let providers = db::list_custom_providers_with_key_status(&state.pool).await?;
     let mut out = Vec::with_capacity(providers.len());
     for (p, has_key) in providers {
-        let models = match db::list_custom_models(&state.pool, &p.id).await {
-            Ok(m) => m,
-            Err(e) => return db_error(e),
-        };
-        let discovery = match db::get_custom_discovery(&state.pool, &p.id).await {
-            Ok(meta) => meta.map(DiscoveryView::from),
-            Err(e) => return db_error(e),
-        };
         out.push(ProviderResponse {
+            models: db::list_custom_models(&state.pool, &p.id).await?,
+            discovery: db::get_custom_discovery(&state.pool, &p.id)
+                .await?
+                .map(DiscoveryView::from),
             id: p.id,
             display_name: p.display_name,
             base_url: p.base_url,
@@ -283,50 +254,31 @@ async fn list_providers(State(state): State<AppState>) -> Response {
             has_key,
             created_at: p.created_at,
             managed_by: p.managed_by,
-            models,
-            discovery,
         });
     }
-    Json(serde_json::json!({ "providers": out })).into_response()
+    Ok(Json(json!({ "providers": out })))
 }
 
 async fn create_provider(
     State(state): State<AppState>,
     CurrentUser(_user): CurrentUser,
     Json(body): Json<CreateProviderRequest>,
-) -> Response {
-    if let Err(resp) = require_non_empty("display_name", &body.display_name) {
-        return resp;
-    }
-    if let Err(resp) = validate_wire_protocol(&body.wire_protocol) {
-        return resp;
-    }
-    if let Err(resp) = validate_base_url(body.base_url.trim()).await {
-        return resp;
-    }
-    if let Err(resp) = require_non_empty("api_key", &body.api_key) {
-        return resp;
-    }
-    let base_url = normalize_base_url(body.base_url.trim());
-    let id = match db::insert_custom_provider(
+) -> Result<impl IntoResponse, ApiError> {
+    require_non_empty("display_name", &body.display_name)?;
+    validate_wire_protocol(&body.wire_protocol)?;
+    validate_base_url(body.base_url.trim()).await?;
+    require_non_empty("api_key", &body.api_key)?;
+    let id = db::insert_custom_provider(
         &state.pool,
         &state.credential_key,
         body.display_name.trim(),
-        &base_url,
+        &normalize_base_url(body.base_url.trim()),
         &body.wire_protocol,
         Some(body.api_key.trim()),
     )
-    .await
-    {
-        Ok(id) => id,
-        Err(e) => return db_error(e),
-    };
-    if let Err(e) = rebuild_and_swap(&state).await {
-        return db_error(e);
-    }
-    emit_models_updated(&state);
-    super::heal_broken_tiers(&state).await;
-    (StatusCode::CREATED, Json(serde_json::json!({ "id": id }))).into_response()
+    .await?;
+    publish_models(&state, true).await?;
+    Ok((StatusCode::CREATED, Json(json!({ "id": id }))))
 }
 
 async fn update_provider(
@@ -334,41 +286,27 @@ async fn update_provider(
     CurrentUser(_user): CurrentUser,
     Path(id): Path<String>,
     Json(body): Json<UpdateProviderRequest>,
-) -> Response {
-    if let Err(resp) = reject_if_managed(&state, &id, ManagedAccess::Edit).await {
-        return resp;
+) -> Result<StatusCode, ApiError> {
+    reject_if_managed(&state, &id, ManagedAccess::Edit).await?;
+    require_non_empty("display_name", &body.display_name)?;
+    if db::wire_protocol_change_collides(&state.pool, &id, &body.wire_protocol).await? {
+        return Err(ApiError::conflict(
+            "genai_name_taken",
+            "another provider already registers one of these models under that wire protocol",
+        ));
     }
-    if let Err(resp) = require_non_empty("display_name", &body.display_name) {
-        return resp;
-    }
-    match db::wire_protocol_change_collides(&state.pool, &id, &body.wire_protocol).await {
-        Ok(true) => {
-            return error_response(
-                StatusCode::CONFLICT,
-                "genai_name_taken",
-                "another provider already registers one of these models under that wire protocol",
-            )
-        }
-        Ok(false) => {}
-        Err(e) => return db_error(e),
-    }
-    if let Err(resp) = validate_wire_protocol(&body.wire_protocol) {
-        return resp;
-    }
-    if let Err(resp) = validate_base_url(body.base_url.trim()).await {
-        return resp;
-    }
+    validate_wire_protocol(&body.wire_protocol)?;
+    validate_base_url(body.base_url.trim()).await?;
     let api_key = body
         .api_key
         .as_deref()
         .map(str::trim)
         .filter(|k| !k.is_empty());
     let base_url = normalize_base_url(body.base_url.trim());
-    let previous_base = match db::get_custom_provider(&state.pool, &id).await {
-        Ok(row) => row.map(|p| normalize_base_url(&p.base_url)),
-        Err(e) => return db_error(e),
-    };
-    let updated = match db::update_custom_provider_checked(
+    let previous_base = db::get_custom_provider(&state.pool, &id)
+        .await?
+        .map(|p| normalize_base_url(&p.base_url));
+    let updated = db::update_custom_provider_checked(
         &state.pool,
         &state.config,
         &state.credential_key,
@@ -378,57 +316,37 @@ async fn update_provider(
         &body.wire_protocol,
         api_key,
     )
-    .await
-    {
-        Ok(b) => b,
-        Err(e) => return model_mutation_error(e),
-    };
+    .await?;
     if !updated {
-        return error_response(StatusCode::NOT_FOUND, "not_found", "no such provider");
+        return Err(no_such("provider"));
     }
     if previous_base.is_some_and(|previous| previous != base_url) {
         let _serialized = CUSTOM_DISCOVERY.lock().await;
-        if let Err(e) = db::delete_custom_discovery(&state.pool, &id).await {
-            return db_error(e);
-        }
+        db::delete_custom_discovery(&state.pool, &id).await?;
     }
-    if let Err(e) = rebuild_and_swap(&state).await {
-        return db_error(e);
-    }
-    emit_models_updated(&state);
-    super::heal_broken_tiers(&state).await;
-    StatusCode::NO_CONTENT.into_response()
+    publish_models(&state, true).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn delete_provider(
     State(state): State<AppState>,
     CurrentUser(_user): CurrentUser,
     Path(id): Path<String>,
-) -> Response {
-    if let Err(resp) = reject_if_managed(&state, &id, ManagedAccess::Delete).await {
-        return resp;
-    }
+) -> Result<StatusCode, ApiError> {
+    reject_if_managed(&state, &id, ManagedAccess::Delete).await?;
     // Deleting a managed row here is only reachable with its sign-in disabled;
     // take the credential with it, in one transaction, or the refresh half is
     // orphaned and keeps being spent.
-    let removed = match db::delete_provider_with_credential(&state.pool, &id).await {
-        Ok(b) => b,
-        Err(e) => return db_error(e),
-    };
-    if !removed {
-        return error_response(StatusCode::NOT_FOUND, "not_found", "no such provider");
+    if !db::delete_provider_with_credential(&state.pool, &id).await? {
+        return Err(no_such("provider"));
     }
     let serialized = CUSTOM_DISCOVERY.lock().await;
     if let Err(e) = db::delete_custom_discovery(&state.pool, &id).await {
         tracing::warn!(error = %e, "failed to drop custom provider discovery meta");
     }
     drop(serialized);
-    if let Err(e) = rebuild_and_swap(&state).await {
-        return db_error(e);
-    }
-    emit_models_updated(&state);
-    super::heal_broken_tiers(&state).await;
-    StatusCode::NO_CONTENT.into_response()
+    publish_models(&state, true).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn add_model(
@@ -436,86 +354,62 @@ async fn add_model(
     CurrentUser(_user): CurrentUser,
     Path(provider_id): Path<String>,
     Json(body): Json<AddModelRequest>,
-) -> Response {
-    if let Err(resp) = reject_if_managed(&state, &provider_id, ManagedAccess::Edit).await {
-        return resp;
-    }
+) -> Result<impl IntoResponse, ApiError> {
+    reject_if_managed(&state, &provider_id, ManagedAccess::Edit).await?;
     let model_id = body.model_id.trim();
-    if let Err(resp) = require_non_empty("model_id", model_id) {
-        return resp;
-    }
+    require_non_empty("model_id", model_id)?;
     // `::` is the genai namespace separator; would break the routing key.
     if model_id.contains("::") {
-        return error_response(
-            StatusCode::BAD_REQUEST,
+        return Err(ApiError::bad_request(
             "invalid_model_id",
             "model_id must not contain '::'",
-        );
+        ));
     }
-    if let Err(resp) = require_non_empty("display_label", &body.display_label) {
-        return resp;
-    }
+    require_non_empty("display_label", &body.display_label)?;
+    let tier_hint = body
+        .tier_hint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let id = match db::insert_custom_model_checked(
         &state.pool,
         &state.config,
         &provider_id,
         model_id,
         body.display_label.trim(),
-        body.tier_hint
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty()),
+        tier_hint,
     )
     .await
     {
         Ok(id) => id,
-        // UNIQUE(provider_id, model_id) violation → 409.
         Err(db::CustomModelMutationError::Sqlx(sqlx::Error::Database(dbe)))
             if dbe.is_unique_violation() =>
         {
-            return error_response(
-                StatusCode::CONFLICT,
+            return Err(ApiError::conflict(
                 "duplicate_model",
                 "that model_id is already registered for this provider",
-            );
+            ));
         }
-        Err(e) => return model_mutation_error(e),
+        Err(e) => return Err(e.into()),
     };
-    if let Err(e) = rebuild_and_swap(&state).await {
-        return db_error(e);
-    }
-    emit_models_updated(&state);
-    super::heal_broken_tiers(&state).await;
-    (StatusCode::CREATED, Json(serde_json::json!({ "id": id }))).into_response()
+    publish_models(&state, true).await?;
+    Ok((StatusCode::CREATED, Json(json!({ "id": id }))))
 }
 
 async fn remove_model(
     State(state): State<AppState>,
     CurrentUser(_user): CurrentUser,
     Path(id): Path<String>,
-) -> Response {
-    match db::get_custom_model_provider_id(&state.pool, &id).await {
-        Ok(Some(provider_id)) => {
-            if let Err(resp) = reject_if_managed(&state, &provider_id, ManagedAccess::Edit).await {
-                return resp;
-            }
-        }
-        Ok(None) => return error_response(StatusCode::NOT_FOUND, "not_found", "no such model"),
-        Err(e) => return db_error(e),
+) -> Result<StatusCode, ApiError> {
+    let provider_id = db::get_custom_model_provider_id(&state.pool, &id)
+        .await?
+        .ok_or_else(|| no_such("model"))?;
+    reject_if_managed(&state, &provider_id, ManagedAccess::Edit).await?;
+    if !db::delete_custom_model(&state.pool, &id).await? {
+        return Err(no_such("model"));
     }
-    let removed = match db::delete_custom_model(&state.pool, &id).await {
-        Ok(b) => b,
-        Err(e) => return db_error(e),
-    };
-    if !removed {
-        return error_response(StatusCode::NOT_FOUND, "not_found", "no such model");
-    }
-    if let Err(e) = rebuild_and_swap(&state).await {
-        return db_error(e);
-    }
-    emit_models_updated(&state);
-    super::heal_broken_tiers(&state).await;
-    StatusCode::NO_CONTENT.into_response()
+    publish_models(&state, true).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Serialize)]
@@ -533,17 +427,15 @@ async fn test_provider(
     State(_state): State<AppState>,
     CurrentUser(_user): CurrentUser,
     Json(body): Json<TestRequest>,
-) -> Response {
-    if let Err(resp) = validate_base_url(body.base_url.trim()).await {
-        return resp;
-    }
+) -> Result<Json<TestResponse>, ApiError> {
+    validate_base_url(body.base_url.trim()).await?;
     let listing = guarded_listing(
         body.base_url.trim(),
         Some(body.api_key.trim()),
         std::time::Duration::from_secs(10),
     )
     .await;
-    let out = match listing {
+    Ok(Json(match listing {
         Ok((status, bytes)) => {
             let ok = (200..300).contains(&status);
             TestResponse {
@@ -563,8 +455,7 @@ async fn test_provider(
             models: Vec::new(),
             error: Some(e),
         },
-    };
-    Json(out).into_response()
+    }))
 }
 
 /// Largest models listing read; a bigger one fails the fetch.
@@ -635,9 +526,9 @@ async fn pinned_listing(
 
 /// A provider's listed ids plus the input modalities any of them reported.
 #[derive(Debug, Default, PartialEq)]
-pub(crate) struct Listing {
-    pub ids: Vec<String>,
-    pub input_modalities: std::collections::BTreeMap<String, crate::media_capabilities::Modalities>,
+struct Listing {
+    ids: Vec<String>,
+    input_modalities: std::collections::BTreeMap<String, crate::media_capabilities::Modalities>,
 }
 
 /// OpenAI-shaped `data[].id` values in listing order, duplicates and `::`
@@ -689,7 +580,7 @@ static CUSTOM_DISCOVERY: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(
 
 /// Why a listing was not recorded.
 #[derive(Debug)]
-pub(crate) enum RecordError {
+enum RecordError {
     /// The provider was deleted while its listing was in flight.
     Gone,
     Failed(String),
@@ -698,7 +589,7 @@ pub(crate) enum RecordError {
 /// Records a successful, non-empty listing fetched from `base_url` over the
 /// stored meta. Retired ids stay remembered only while the provider still
 /// registers them; a listing from a since-edited base_url is refused.
-pub(crate) async fn record_custom_discovery(
+async fn record_custom_discovery(
     pool: &db::SqlitePool,
     provider_id: &str,
     base_url: &str,
@@ -761,50 +652,41 @@ async fn discover_models(
     State(state): State<AppState>,
     CurrentUser(_user): CurrentUser,
     Path(id): Path<String>,
-) -> Response {
-    let endpoint = match db::get_custom_provider_endpoint(&state.pool, &state.credential_key, &id)
-        .await
-    {
-        Ok(Some(endpoint)) => endpoint,
-        Ok(None) => return error_response(StatusCode::NOT_FOUND, "not_found", "no such provider"),
-        Err(e) => return model_mutation_error(e),
-    };
+) -> Result<Json<Value>, ApiError> {
+    let endpoint = db::get_custom_provider_endpoint(&state.pool, &state.credential_key, &id)
+        .await?
+        .ok_or_else(|| no_such("provider"))?;
     if !lists_models(&endpoint.wire_protocol) {
-        return error_response(
-            StatusCode::BAD_REQUEST,
+        return Err(ApiError::bad_request(
             "discovery_unsupported",
             "only OpenAI-protocol providers list their models; add model IDs by hand",
+        ));
+    }
+    validate_base_url(&endpoint.base_url).await?;
+    let failed = |e: String| ApiError::new(StatusCode::BAD_GATEWAY, "discovery_failed", e);
+    let fetched = fetch_listing(&endpoint.base_url, endpoint.key.as_deref())
+        .await
+        .map_err(failed)?;
+    let (meta, changed) = record_custom_discovery(&state.pool, &id, &endpoint.base_url, fetched)
+        .await
+        .map_err(|e| match e {
+            RecordError::Gone => no_such("provider"),
+            RecordError::Failed(e) => failed(e),
+        })?;
+    if changed {
+        // Reported modalities live on the override entries.
+        rebuild_and_swap(&state).await?;
+        events::emit(
+            &state.events,
+            SystemEvent::ModelsUpdated {
+                provider: "custom".to_string(),
+            },
         );
     }
-    if let Err(resp) = validate_base_url(&endpoint.base_url).await {
-        return resp;
-    }
-    let fetched = match fetch_listing(&endpoint.base_url, endpoint.key.as_deref()).await {
-        Ok(listing) => listing,
-        Err(e) => return error_response(StatusCode::BAD_GATEWAY, "discovery_failed", &e),
-    };
-    match record_custom_discovery(&state.pool, &id, &endpoint.base_url, fetched).await {
-        Ok((meta, changed)) => {
-            if changed {
-                // Reported modalities live on the override entries.
-                if let Err(e) = rebuild_and_swap(&state).await {
-                    return db_error(e);
-                }
-                emit_models_updated(&state);
-            }
-            Json(serde_json::json!({
-                "changed": changed,
-                "discovery": DiscoveryView::from(meta),
-            }))
-            .into_response()
-        }
-        Err(RecordError::Gone) => {
-            error_response(StatusCode::NOT_FOUND, "not_found", "no such provider")
-        }
-        Err(RecordError::Failed(e)) => {
-            error_response(StatusCode::BAD_GATEWAY, "discovery_failed", &e)
-        }
-    }
+    Ok(Json(json!({
+        "changed": changed,
+        "discovery": DiscoveryView::from(meta),
+    })))
 }
 
 /// Upper bound on one batch; a discovered catalog fits well inside it.
@@ -826,76 +708,61 @@ async fn batch_models(
     CurrentUser(_user): CurrentUser,
     Path(provider_id): Path<String>,
     Json(body): Json<BatchRequest>,
-) -> Response {
+) -> Result<Json<Value>, ApiError> {
     let add: Vec<String> = body.add.iter().map(|m| m.trim().to_string()).collect();
     let remove: Vec<String> = body.remove.iter().map(|m| m.trim().to_string()).collect();
     if add.len() + remove.len() > MAX_BATCH {
-        return error_response(
-            StatusCode::BAD_REQUEST,
+        return Err(ApiError::bad_request(
             "invalid_batch",
-            &format!("at most {MAX_BATCH} models per batch"),
-        );
+            format!("at most {MAX_BATCH} models per batch"),
+        ));
     }
-    for model_id in add.iter().chain(&remove) {
-        if model_id.is_empty() || model_id.contains("::") {
-            return error_response(
-                StatusCode::BAD_REQUEST,
-                "invalid_model_id",
-                "model_id must be non-empty and must not contain '::'",
-            );
-        }
+    if add
+        .iter()
+        .chain(&remove)
+        .any(|m| m.is_empty() || m.contains("::"))
+    {
+        return Err(ApiError::bad_request(
+            "invalid_model_id",
+            "model_id must be non-empty and must not contain '::'",
+        ));
     }
     let mut seen = std::collections::HashSet::new();
     if !add.iter().chain(&remove).all(|m| seen.insert(m.as_str())) {
-        return error_response(
-            StatusCode::BAD_REQUEST,
+        return Err(ApiError::bad_request(
             "invalid_batch",
             "each model_id may appear once across add and remove",
-        );
+        ));
     }
-    if let Err(failure) =
-        db::apply_custom_model_batch(&state.pool, &state.config, &provider_id, &add, &remove).await
-    {
-        return batch_error(failure);
-    }
-    if let Err(e) = rebuild_and_swap(&state).await {
-        return db_error(e);
-    }
-    emit_models_updated(&state);
-    super::heal_broken_tiers(&state).await;
-    Json(serde_json::json!({ "added": add.len(), "removed": remove.len() })).into_response()
+    db::apply_custom_model_batch(&state.pool, &state.config, &provider_id, &add, &remove)
+        .await
+        .map_err(batch_error)?;
+    publish_models(&state, true).await?;
+    Ok(Json(json!({ "added": add.len(), "removed": remove.len() })))
 }
 
-/// Like [`model_mutation_error`], naming the model that failed the batch.
-fn batch_error(failure: db::BatchFailure) -> Response {
-    use db::CustomModelMutationError::*;
-    let Some(model_id) = failure.model_id else {
-        return model_mutation_error(failure.error);
-    };
-    let (status, code) = match &failure.error {
-        NameTaken => (StatusCode::CONFLICT, "genai_name_taken"),
-        NameReserved => (StatusCode::CONFLICT, "genai_name_reserved"),
-        Duplicate => (StatusCode::CONFLICT, "duplicate_model"),
-        MissingModel => (StatusCode::NOT_FOUND, "not_found"),
-        _ => return model_mutation_error(failure.error),
-    };
-    error_response(status, code, &format!("{model_id}: {}", failure.error))
+/// Like the plain mutation error, naming the model that failed the batch.
+fn batch_error(failure: db::BatchFailure) -> ApiError {
+    let mut error = ApiError::from(failure.error);
+    if let Some(model_id) = failure.model_id {
+        error.message = format!("{model_id}: {}", error.message);
+    }
+    error
 }
 
-fn model_mutation_error(error: db::CustomModelMutationError) -> Response {
-    use db::CustomModelMutationError::*;
-    match error {
-        Sqlx(e) => db_error(e),
-        NotFound => error_response(StatusCode::NOT_FOUND, "not_found", "no such provider"),
-        Managed => error_response(StatusCode::CONFLICT, "provider_managed", &error.to_string()),
-        NameTaken => error_response(StatusCode::CONFLICT, "genai_name_taken", &error.to_string()),
-        NameReserved => error_response(
-            StatusCode::CONFLICT,
-            "genai_name_reserved",
-            &error.to_string(),
-        ),
-        Duplicate => error_response(StatusCode::CONFLICT, "duplicate_model", &error.to_string()),
-        MissingModel => error_response(StatusCode::NOT_FOUND, "not_found", &error.to_string()),
+impl From<db::CustomModelMutationError> for ApiError {
+    fn from(error: db::CustomModelMutationError) -> Self {
+        use db::CustomModelMutationError::*;
+        let code = match error {
+            Sqlx(e) => return e.into(),
+            NotFound => return no_such("provider"),
+            Managed => "provider_managed",
+            NameTaken => "genai_name_taken",
+            NameReserved => "genai_name_reserved",
+            Duplicate => "duplicate_model",
+            MissingModel => return ApiError::not_found("not_found", error.to_string()),
+        };
+        ApiError::conflict(code, error.to_string())
     }
 }
 
@@ -904,14 +771,14 @@ mod discovery_tests {
     use super::*;
     use crate::media_capabilities::Modalities;
 
-    async fn pool() -> db::SqlitePool {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        db::run_migrations(&pool).await.unwrap();
-        pool
+    use crate::test_support::pool;
+    use std::sync::{Arc, Mutex};
+
+    async fn spawn(app: axum::Router) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{addr}/v1/")
     }
 
     async fn serve(status: u16, body: serde_json::Value) -> (String, Arc<Mutex<Vec<String>>>) {
@@ -933,13 +800,8 @@ mod discovery_tests {
                 }
             }),
         );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        (format!("http://{addr}/v1/"), auth)
+        (spawn(app).await, auth)
     }
-
-    use std::sync::{Arc, Mutex};
 
     /// Runs `body` with the SSRF loopback bypass set (`true`) or cleared.
     fn with_bypass<T>(bypass: bool, body: impl std::future::Future<Output = T>) -> T {
@@ -960,14 +822,6 @@ mod discovery_tests {
         // SAFETY: as above.
         unsafe { std::env::remove_var(ssrf_guard::TEST_BYPASS_ENV) };
         out
-    }
-
-    async fn serve_raw(body: Vec<u8>) -> String {
-        let app = axum::Router::new().route("/v1/models", get(move || async move { body }));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        format!("http://{addr}/v1/")
     }
 
     const BASE: &str = "https://1.1.1.1/v1/";
@@ -1033,7 +887,9 @@ mod discovery_tests {
             let mut body = br#"{"data":[{"id":"a"}],"pad":""#.to_vec();
             body.resize(MAX_LISTING_BYTES + 16, b'x');
             body.extend_from_slice(br#""}"#);
-            let url = serve_raw(body).await;
+            let url =
+                spawn(axum::Router::new().route("/v1/models", get(move || async move { body })))
+                    .await;
             let error = fetch_listing(&url, None).await.unwrap_err();
             assert!(error.contains("exceeds 8 MB"), "{error}");
         });

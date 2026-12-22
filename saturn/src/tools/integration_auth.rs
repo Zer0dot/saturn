@@ -1,6 +1,6 @@
 //! Shared auth + event-target helpers for integration-mutating tools.
 
-use super::{ToolContext, ToolResult};
+use super::{Args, ToolContext, ToolOut, ToolResult};
 use crate::db::{self, DetachOutcome};
 use crate::events::{self, IntegrationActor, SystemEvent};
 use serde_json::{json, Map, Value};
@@ -27,52 +27,33 @@ pub(super) async fn request_integration_credential(
         },
     )
     .await?;
-    let callback_id = callback.id;
-
     // The UI needs the callback row before it receives the credential prompt.
+    events::emit(events, SystemEvent::callback_created(&callback));
     events::emit(
         events,
-        SystemEvent::CallbackCreated {
-            id: callback_id.clone(),
-            from: agent_id.to_string(),
-            to: "user".into(),
-        },
+        SystemEvent::ask_user(agent_id, agent_title, &callback),
     );
-    events::emit(
-        events,
-        SystemEvent::AgentAskUser {
-            agent_id: agent_id.to_string(),
-            agent_title: agent_title.to_string(),
-            callback_id: callback_id.clone(),
-            question,
-            options: Vec::new(),
-            sub_questions: Vec::new(),
-            target_user: None,
-            purpose: Some(purpose.to_string()),
-        },
-    );
-    Ok(callback_id)
+    Ok(callback.id)
 }
 
-/// Parses `integration_id`, erroring via `ToolResult` if missing/empty.
 pub fn parse_integration_id_arg(args: &Value) -> Result<&str, ToolResult> {
-    match args.get("integration_id").and_then(|v| v.as_str()) {
-        Some(s) if !s.is_empty() => Ok(s),
-        _ => Err(ToolResult::Error(
-            "Missing or empty 'integration_id'".into(),
-        )),
-    }
+    args.nonempty_str("integration_id")
+        .map_err(|error| ToolResult::Error(error.0))
 }
 
 /// Checks integration kind matches expected (kinds share one id namespace).
 pub fn require_kind(integration: &db::Integration, expected: &str) -> Result<(), ToolResult> {
     if integration.kind != expected {
-        return Err(ToolResult::Error(format!(
-            "Integration '{}' is kind '{}', not '{}'",
-            integration.id, integration.kind, expected
-        )));
+        return Err(ToolResult::Error(kind_mismatch(integration, expected)));
     }
     Ok(())
+}
+
+fn kind_mismatch(integration: &db::Integration, expected: &str) -> String {
+    format!(
+        "Integration '{}' is kind '{}', not '{}'",
+        integration.id, integration.kind, expected
+    )
 }
 
 /// Best-effort purge of unprocessed `[trigger:<kind>:<id>]` inbox messages
@@ -99,30 +80,40 @@ pub async fn purge_pending_trigger_messages(
     }
 }
 
+fn is_creator(integration: &db::Integration, agent_id: &str) -> bool {
+    integration.created_by_kind == "agent" && integration.created_by_id == agent_id
+}
+
 /// Authorizes a mutation: caller must be the creator or currently attached.
 pub async fn require_integration_owner_or_attached(
     pool: &sqlx::SqlitePool,
     caller_agent_id: &str,
     integration: &db::Integration,
 ) -> Result<(), String> {
-    let is_creator =
-        integration.created_by_kind == "agent" && integration.created_by_id == caller_agent_id;
-    if is_creator {
+    if is_creator(integration, caller_agent_id) {
         return Ok(());
     }
-    match db::get_agents_for_integration(pool, &integration.id).await {
-        Ok(agents) => {
-            if agents.iter().any(|a| a.id == caller_agent_id) {
-                Ok(())
-            } else {
-                Err(format!(
-                    "You are not authorized to mutate integration '{}': you are not the creator and not currently attached.",
-                    integration.id
-                ))
-            }
-        }
-        Err(e) => Err(format!("DB error checking integration auth: {}", e)),
-    }
+    authorize_and_target(pool, caller_agent_id, integration)
+        .await
+        .map(drop)
+}
+
+/// Rows of `kind` the caller created or is attached to, with whether the
+/// caller created each; `creator_only` keeps only the created ones.
+pub(super) async fn visible_integrations(
+    ctx: &ToolContext<'_>,
+    kind: &str,
+    args: &Value,
+) -> Result<Vec<(db::Integration, bool)>, super::ToolError> {
+    let creator_only = args.bool_or("creator_only", false);
+    let rows = db::list_integrations_of_kind_visible_to_agent(ctx.pool, kind, ctx.agent_id).await?;
+    let rows = rows.into_iter().map(|row| {
+        let created = is_creator(&row, ctx.agent_id);
+        (row, created)
+    });
+    Ok(rows
+        .filter(|(_, created)| *created || !creator_only)
+        .collect())
 }
 
 /// Deletes credentials orphaned by a just-deleted integration. Call AFTER
@@ -260,34 +251,35 @@ pub async fn teardown_deleted_integration(
     );
 }
 
-/// Representative `agent_id` for the Updated/Deleted event: prefers the
-/// caller, else the first attached agent.
+/// The caller when attached, else the first attached agent, else the caller.
+fn event_target(agents: &[db::Agent], caller_agent_id: &str) -> String {
+    let attached = agents.iter().find(|a| a.id == caller_agent_id);
+    attached
+        .or(agents.first())
+        .map_or(caller_agent_id, |agent| &agent.id)
+        .to_string()
+}
+
+/// Representative `agent_id` for the Updated/Deleted event.
 pub async fn integration_target_for_event(
     pool: &sqlx::SqlitePool,
     caller_agent_id: &str,
     integration: &db::Integration,
 ) -> String {
-    if let Ok(agents) = db::get_agents_for_integration(pool, &integration.id).await {
-        if agents.iter().any(|a| a.id == caller_agent_id) {
-            return caller_agent_id.to_string();
-        }
-        if let Some(first) = agents.first() {
-            return first.id.clone();
-        }
+    match db::get_agents_for_integration(pool, &integration.id).await {
+        Ok(agents) => event_target(&agents, caller_agent_id),
+        Err(_) => caller_agent_id.to_string(),
     }
-    caller_agent_id.to_string()
 }
 
 /// Authorizes the mutation and picks the event target in one attached-agents
-/// fetch (the delete path needs both; separate fns would query twice).
-/// `Ok(target)` = authorized, `Err(msg)` = denied with the caller-facing reason.
+/// fetch. `Err` carries the caller-facing denial.
 async fn authorize_and_target(
     pool: &sqlx::SqlitePool,
     caller_agent_id: &str,
     integration: &db::Integration,
 ) -> Result<String, String> {
-    let is_creator =
-        integration.created_by_kind == "agent" && integration.created_by_id == caller_agent_id;
+    let is_creator = is_creator(integration, caller_agent_id);
     let agents = match db::get_agents_for_integration(pool, &integration.id).await {
         Ok(a) => a,
         Err(e) if is_creator => {
@@ -296,21 +288,13 @@ async fn authorize_and_target(
         }
         Err(e) => return Err(format!("DB error checking integration auth: {}", e)),
     };
-    let is_attached = agents.iter().any(|a| a.id == caller_agent_id);
-    if !is_creator && !is_attached {
+    if !is_creator && !agents.iter().any(|a| a.id == caller_agent_id) {
         return Err(format!(
             "You are not authorized to mutate integration '{}': you are not the creator and not currently attached.",
             integration.id
         ));
     }
-    let target = if is_attached {
-        caller_agent_id.to_string()
-    } else if let Some(first) = agents.first() {
-        first.id.clone()
-    } else {
-        caller_agent_id.to_string()
-    };
-    Ok(target)
+    Ok(event_target(&agents, caller_agent_id))
 }
 
 /// Per-kind copy for [`delete_integration_generic`]; every string that differs
@@ -333,12 +317,9 @@ pub struct DeleteCopy {
     pub reap_credentials: bool,
 }
 
-/// Shared detach-or-delete state machine for schedule/watcher/http tools:
-/// parse id → fetch row → kind check → authorize (single attached-agents
-/// fetch, also yields the event target) → detach-or-delete → emit + reply.
-/// `on_delete` runs after a successful row delete (both delete paths) for
-/// per-kind cleanup before the shared teardown; its returned entries extend
-/// the success payload (the http credential-outcome fields).
+/// Shared detach-or-delete state machine for schedule/watcher/http tools.
+/// `on_delete` runs after a successful row delete, before the shared
+/// teardown; its entries extend the success payload.
 pub async fn delete_integration_generic<F, Fut>(
     ctx: &ToolContext<'_>,
     args: &Value,
@@ -350,74 +331,34 @@ where
     F: Fn(db::Integration) -> Fut,
     Fut: Future<Output = Map<String, Value>>,
 {
-    let integration_id = match parse_integration_id_arg(args) {
-        Ok(id) => id,
-        Err(e) => return e,
-    };
+    detach_or_delete(ctx, args, kind, copy, on_delete)
+        .await
+        .into()
+}
 
-    let integration = match db::get_integration(ctx.pool, integration_id).await {
-        Ok(Some(i)) => i,
-        Ok(None) => {
-            return ToolResult::Error(format!("{} '{}' not found", copy.noun, integration_id))
-        }
-        Err(e) => return ToolResult::Error(format!("DB error: {}", e)),
-    };
-    if let Err(e) = require_kind(&integration, kind) {
-        return e;
+async fn detach_or_delete<F, Fut>(
+    ctx: &ToolContext<'_>,
+    args: &Value,
+    kind: &str,
+    copy: &DeleteCopy,
+    on_delete: F,
+) -> ToolOut
+where
+    F: Fn(db::Integration) -> Fut,
+    Fut: Future<Output = Map<String, Value>>,
+{
+    let integration_id = args.nonempty_str("integration_id")?;
+    let integration = db::get_integration(ctx.pool, integration_id)
+        .await?
+        .ok_or_else(|| format!("{} '{}' not found", copy.noun, integration_id))?;
+    if integration.kind != kind {
+        return Err(kind_mismatch(&integration, kind).into());
     }
-
-    // Single attached-agents fetch: authorization verdict + event target.
-    // Computed BEFORE detach — the row may be gone after.
-    let event_agent_id = match authorize_and_target(ctx.pool, ctx.agent_id, &integration).await {
-        Ok(t) => t,
-        Err(msg) => return ToolResult::Error(msg),
-    };
-
-    let outcome =
-        match db::detach_or_delete_integration(ctx.pool, ctx.agent_id, integration_id).await {
-            Ok(o) => o,
-            Err(e) => return ToolResult::Error(format!("DB error: {}", e)),
-        };
-
+    // Pick the event target before detaching: the row may be gone after.
+    let event_agent_id = authorize_and_target(ctx.pool, ctx.agent_id, &integration).await?;
+    let outcome = db::detach_or_delete_integration(ctx.pool, ctx.agent_id, integration_id).await?;
     let actor = IntegrationActor::Agent(ctx.agent_id.to_string());
-
-    // Creator-but-not-attached: still runs full delete for owner cleanup.
-    if outcome == DetachOutcome::NotAttached {
-        if integration.created_by_kind == "agent" && integration.created_by_id == ctx.agent_id {
-            match db::delete_integration(ctx.pool, integration_id).await {
-                Ok(true) => {
-                    let extra = on_delete(integration.clone()).await;
-                    teardown_deleted_integration(
-                        &TeardownHandles::from_tool(ctx),
-                        &integration,
-                        event_agent_id,
-                        actor,
-                        copy.reap_credentials,
-                    )
-                    .await;
-                    return ToolResult::Success(delete_payload(
-                        "deleted",
-                        integration_id,
-                        copy.note_deleted_creator_orphan,
-                        extra,
-                    ));
-                }
-                Ok(false) => {
-                    return ToolResult::Error(format!(
-                        "{} '{}' could not be deleted (already gone?)",
-                        copy.noun, integration_id
-                    ))
-                }
-                Err(e) => return ToolResult::Error(format!("DB error during delete: {}", e)),
-            }
-        }
-        return ToolResult::Error(format!(
-            "You are not attached to {} '{}' and not the creator.",
-            copy.noun_lower, integration_id
-        ));
-    }
-
-    match outcome {
+    let note = match outcome {
         DetachOutcome::Detached => {
             events::emit(
                 ctx.events,
@@ -428,68 +369,74 @@ where
                     by: actor,
                 },
             );
-            ToolResult::Success(delete_payload(
+            let extra = copy.detach_extra.clone();
+            return Ok(delete_payload(
                 "detached",
                 integration_id,
                 copy.note_detached,
-                copy.detach_extra.clone(),
-            ))
-        }
-        DetachOutcome::DetachedAndDeleted => {
-            let extra = on_delete(integration.clone()).await;
-            teardown_deleted_integration(
-                &TeardownHandles::from_tool(ctx),
-                &integration,
-                event_agent_id,
-                actor,
-                copy.reap_credentials,
-            )
-            .await;
-            ToolResult::Success(delete_payload(
-                "deleted",
-                integration_id,
-                copy.note_deleted_last,
                 extra,
-            ))
+            ));
         }
-        DetachOutcome::NotAttached => unreachable!("handled above"),
-    }
+        DetachOutcome::DetachedAndDeleted => copy.note_deleted_last,
+        // A creator who is not attached still runs the full delete.
+        DetachOutcome::NotAttached if is_creator(&integration, ctx.agent_id) => {
+            match db::delete_integration(ctx.pool, integration_id).await {
+                Ok(true) => copy.note_deleted_creator_orphan,
+                Ok(false) => {
+                    return Err(format!(
+                        "{} '{}' could not be deleted (already gone?)",
+                        copy.noun, integration_id
+                    )
+                    .into())
+                }
+                Err(e) => return Err(format!("DB error during delete: {}", e).into()),
+            }
+        }
+        DetachOutcome::NotAttached => {
+            return Err(format!(
+                "You are not attached to {} '{}' and not the creator.",
+                copy.noun_lower, integration_id
+            )
+            .into())
+        }
+    };
+    let extra = on_delete(integration.clone()).await;
+    let handles = TeardownHandles::from_tool(ctx);
+    teardown_deleted_integration(
+        &handles,
+        &integration,
+        event_agent_id,
+        actor,
+        copy.reap_credentials,
+    )
+    .await;
+    Ok(delete_payload("deleted", integration_id, note, extra))
 }
 
-/// Builds the tool-result JSON, merging any per-kind `extra` fields last.
 fn delete_payload(
     status: &str,
     integration_id: &str,
     note: &str,
     extra: Map<String, Value>,
 ) -> Value {
-    let mut obj = Map::new();
-    obj.insert("status".into(), json!(status));
-    obj.insert("integration_id".into(), json!(integration_id));
-    obj.insert("note".into(), json!(note));
-    obj.extend(extra);
-    Value::Object(obj)
+    let mut payload = json!({"status": status, "integration_id": integration_id, "note": note});
+    payload
+        .as_object_mut()
+        .expect("object literal")
+        .extend(extra);
+    payload
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sqlx::sqlite::SqlitePoolOptions;
+    use crate::test_support::pool;
+    use crate::tools::dispatch::fixture::Fixture;
     use tokio::sync::broadcast::error::TryRecvError;
-
-    async fn callback_pool() -> sqlx::SqlitePool {
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        db::run_migrations(&pool).await.unwrap();
-        pool
-    }
 
     #[tokio::test]
     async fn credential_callback_row_and_ordered_events_share_identity() {
-        let pool = callback_pool().await;
+        let pool = pool().await;
         let (events, mut received) = broadcast::channel(4);
         let question = "Provide the credential";
         for purpose in [
@@ -549,7 +496,7 @@ mod tests {
 
     #[tokio::test]
     async fn rejected_credential_callback_insert_emits_neither_event() {
-        let pool = callback_pool().await;
+        let pool = pool().await;
         sqlx::query(
             "CREATE TRIGGER reject_credential_prompt BEFORE INSERT ON callbacks \
              BEGIN SELECT RAISE(ABORT, 'prompt insert rejected'); END",
@@ -570,5 +517,275 @@ mod tests {
         .await;
         assert!(matches!(result, Err(sqlx::Error::Database(_))));
         assert!(matches!(received.try_recv(), Err(TryRecvError::Empty)));
+    }
+
+    impl Fixture {
+        async fn create(&self, kind: &str, creator: &str, config: Value) -> String {
+            let config = config.to_string();
+            let title = uuid::Uuid::new_v4().to_string();
+            let new = db::NewAttachedIntegration::by_agent(kind, &title, &config, creator);
+            db::create_attached_integration(&self.pool, &new)
+                .await
+                .unwrap()
+                .id
+        }
+
+        async fn delete(&self, agent_id: &str, tool: &str, id: &str) -> ToolOut {
+            self.run(agent_id, tool, json!({ "integration_id": id }))
+                .await
+        }
+
+        /// Deletes as `delete` and returns the one event it emitted.
+        async fn delete_event(&self, agent_id: &str, tool: &str, id: &str) -> (ToolOut, Value) {
+            let mut events = self.events.subscribe();
+            let result = self.delete(agent_id, tool, id).await;
+            let event = json!(events.try_recv().unwrap());
+            assert!(matches!(events.try_recv(), Err(TryRecvError::Empty)));
+            (result, event)
+        }
+
+        async fn exists(&self, id: &str) -> bool {
+            db::get_integration(&self.pool, id).await.unwrap().is_some()
+        }
+    }
+
+    struct DeleteCase {
+        kind: &'static str,
+        tool: &'static str,
+        noun: &'static str,
+        detached: &'static str,
+        last: &'static str,
+        orphan: &'static str,
+    }
+
+    const DELETES: [DeleteCase; 3] = [
+        DeleteCase {
+            kind: "watcher",
+            tool: "delete_watcher",
+            noun: "Watcher",
+            detached: "You are no longer attached. The watcher continues for other agents still attached.",
+            last: "Watcher deleted (you were the last agent attached).",
+            orphan: "Watcher deleted (you were the creator; you weren't attached but no one else was either).",
+        },
+        DeleteCase {
+            kind: "schedule",
+            tool: "delete_schedule",
+            noun: "Schedule",
+            detached: "You are no longer attached. The schedule continues to fire for other agents still attached.",
+            last: "Schedule deleted (you were the last agent attached).",
+            orphan: "Schedule deleted (you were the creator; you weren't attached but no one else was either).",
+        },
+        DeleteCase {
+            kind: "http",
+            tool: "delete_http_integration",
+            noun: "HTTP integration",
+            detached: "You are no longer attached. The HTTP integration continues to work for other agents still attached.",
+            last: "HTTP integration deleted (you were the last agent attached).",
+            orphan: "HTTP integration deleted (you were the creator; you weren't attached but no one else was either).",
+        },
+    ];
+
+    fn payload(case: &DeleteCase, status: &str, id: &str, note: &str) -> Value {
+        let mut payload = json!({"status": status, "integration_id": id, "note": note});
+        if case.kind == "http" {
+            payload["credential_deleted"] = Value::Null;
+            payload["credential_kept_reason"] = Value::Null;
+        }
+        payload
+    }
+
+    fn deleted_event(case: &DeleteCase, id: &str, target: &str, by: &str) -> Value {
+        json!(SystemEvent::IntegrationDeleted {
+            id: id.into(),
+            agent_id: target.into(),
+            kind: case.kind.into(),
+            by: IntegrationActor::Agent(by.into()),
+        })
+    }
+
+    #[tokio::test]
+    async fn delete_tools_detach_delete_or_deny_by_attachment_and_creator() {
+        let f = Fixture::new().await;
+        let creator = crate::test_support::agent(&f.pool, "creator").await.id;
+        let peer = crate::test_support::agent(&f.pool, "peer").await.id;
+        let stranger = crate::test_support::agent(&f.pool, "stranger").await.id;
+        let owner = db::create_user(&f.pool, "owner").await.unwrap().id;
+        for (i, case) in DELETES.iter().enumerate() {
+            let missing = f.run(&creator, case.tool, json!({})).await;
+            assert_eq!(missing, Err("Missing or empty 'integration_id'".into()));
+            let unknown = f.delete(&creator, case.tool, "nope").await;
+            assert_eq!(
+                unknown,
+                Err(format!("{} 'nope' not found", case.noun).into())
+            );
+
+            let other_kind = DELETES[(i + 1) % 3].kind;
+            let id = f.create(other_kind, &creator, json!({})).await;
+            let expected = format!(
+                "Integration '{id}' is kind '{other_kind}', not '{}'",
+                case.kind
+            );
+            assert_eq!(
+                f.delete(&creator, case.tool, &id).await,
+                Err(expected.into())
+            );
+            assert!(f.exists(&id).await);
+
+            let id = f.create(case.kind, &creator, json!({})).await;
+            let expected = format!(
+                "You are not authorized to mutate integration '{id}': you are not the creator and not currently attached."
+            );
+            assert_eq!(
+                f.delete(&stranger, case.tool, &id).await,
+                Err(expected.into())
+            );
+            assert!(f.exists(&id).await);
+
+            db::create_agent_integration(&f.pool, &peer, &id)
+                .await
+                .unwrap();
+            let detached = payload(case, "detached", &id, case.detached);
+            let event = json!(SystemEvent::IntegrationDetached {
+                id: id.clone(),
+                agent_id: peer.clone(),
+                kind: case.kind.into(),
+                by: IntegrationActor::Agent(peer.clone()),
+            });
+            assert_eq!(
+                f.delete_event(&peer, case.tool, &id).await,
+                (Ok(detached), event),
+                "{}",
+                case.tool
+            );
+            let attached = db::get_agents_for_integration(&f.pool, &id).await.unwrap();
+            assert_eq!(
+                attached.iter().map(|a| &a.id).collect::<Vec<_>>(),
+                [&creator]
+            );
+
+            let name = format!("cred-{}", case.kind);
+            let credential = db::create_credential(&f.pool, &owner, &name, vec![0; 16]);
+            let credential = credential.await.unwrap().id;
+            let refs = json!({"credential_refs": [{"source_credential_id": credential}]});
+            let id = f.create(case.kind, &creator, refs).await;
+            let last = payload(case, "deleted", &id, case.last);
+            let event = deleted_event(case, &id, &creator, &creator);
+            assert_eq!(
+                f.delete_event(&creator, case.tool, &id).await,
+                (Ok(last), event),
+                "{}",
+                case.tool
+            );
+            assert!(!f.exists(&id).await);
+            let kept = db::get_credential(&f.pool, &credential).await.unwrap();
+            assert_eq!(kept.is_none(), case.kind == "watcher", "{}", case.tool);
+
+            // An unattached creator's delete is announced to an attached peer.
+            for target in [&creator, &peer] {
+                let orphan = db::create_integration(
+                    &f.pool,
+                    case.kind,
+                    case.kind,
+                    "orphan",
+                    "{}",
+                    false,
+                    "self_only",
+                    "agent",
+                    &creator,
+                );
+                let id = orphan.await.unwrap().id;
+                if target == &peer {
+                    db::create_agent_integration(&f.pool, &peer, &id)
+                        .await
+                        .unwrap();
+                }
+                let deleted = payload(case, "deleted", &id, case.orphan);
+                let event = deleted_event(case, &id, target, &creator);
+                assert_eq!(
+                    f.delete_event(&creator, case.tool, &id).await,
+                    (Ok(deleted), event),
+                    "{}",
+                    case.tool
+                );
+                assert!(!f.exists(&id).await);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn list_tools_report_config_mark_created_rows_and_filter_on_creator_only() {
+        let f = Fixture::new().await;
+        let me = crate::test_support::agent(&f.pool, "me").await.id;
+        let other = crate::test_support::agent(&f.pool, "other").await.id;
+        let watcher = json!({
+            "poll_command": "poll", "interval_seconds": 7, "on_fire_message": "fired",
+            "timeout_seconds": 35, "description": "watches",
+        });
+        let schedule = json!({"cron": "0 0 9 * * *", "message": "morning"});
+        let http = json!({
+            "url": "https://u.example.invalid", "method": "PUT", "tool_name": "put_it",
+            "tool_description": "puts", "auth_kind": "bearer", "credential_status": "set",
+        });
+        for (kind, tool, key, config, fields) in [
+            (
+                "watcher",
+                "list_watchers",
+                "watchers",
+                &watcher,
+                json!({
+                    "poll_command": "poll", "interval_seconds": 7, "on_fire_message": "fired",
+                    "timeout_seconds": 35, "description": "watches", "mode": "shell",
+                    "attached_agents": [{"id": me, "name": "me", "status": "idle"}],
+                }),
+            ),
+            (
+                "schedule",
+                "list_schedules",
+                "schedules",
+                &schedule,
+                json!({
+                    "cron": "0 0 9 * * *", "message": "morning", "target_agent_ids": [me],
+                }),
+            ),
+            ("http", "list_http_integrations", "integrations", &http, {
+                let mut row = http.clone();
+                row["target_agent_ids"] = json!([me]);
+                row["response_mode"] = json!("inline");
+                row["max_response_bytes"] = json!(2097152);
+                row["artifact_owner_id"] = Value::Null;
+                row
+            }),
+        ] {
+            let created = f.create(kind, &me, config.clone()).await;
+            let attached = f.create(kind, &other, json!({})).await;
+            db::create_agent_integration(&f.pool, &me, &attached)
+                .await
+                .unwrap();
+            f.create(kind, &other, json!({})).await;
+
+            let all = f.run(&me, tool, json!({})).await.unwrap();
+            let mine = f
+                .run(&me, tool, json!({"creator_only": true}))
+                .await
+                .unwrap();
+            assert_eq!(
+                (&all["count"], &mine["count"]),
+                (&json!(2), &json!(1)),
+                "{tool}"
+            );
+            let row = &mine[key][0];
+            assert_eq!(row["integration_id"], created, "{tool}");
+            assert_eq!(row["is_creator"], true, "{tool}");
+            for (name, value) in fields.as_object().unwrap() {
+                assert_eq!(&row[name], value, "{tool} {name}");
+            }
+            let rows = all[key].as_array().unwrap();
+            assert!(rows.contains(row), "{tool}");
+            let shared = rows.iter().find(|r| r["integration_id"] == attached);
+            let shared = shared.unwrap();
+            assert_eq!(shared["is_creator"], false, "{tool}");
+            // An unreadable watcher or schedule config is reported, not hidden.
+            assert_eq!(shared["error"].is_string(), kind != "http", "{tool}");
+        }
     }
 }

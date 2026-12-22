@@ -1,4 +1,4 @@
-use super::{db_error, ensure_agent_exists, error_response, validate_pagination, AppState};
+use super::{ensure_agent_exists, validate_pagination, ApiError, AppState};
 use crate::db::{self, HistoryOrder};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -38,55 +38,35 @@ async fn get_history(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Query(query): Query<HistoryQuery>,
-) -> Response {
+) -> Result<Response, ApiError> {
     if let Err(resp) = validate_pagination(query.limit, query.offset) {
-        return resp;
+        return Ok(resp);
     }
-
+    let invalid = |message| Err(ApiError::bad_request("invalid_query_param", message));
     if query.before_seq.is_some_and(|seq| seq <= 0) {
-        return error_response(
-            StatusCode::BAD_REQUEST,
-            "invalid_query_param",
-            "before_seq must be positive",
-        );
+        return invalid("before_seq must be positive");
     }
     if query.before_seq.is_some() && query.offset != 0 {
-        return error_response(
-            StatusCode::BAD_REQUEST,
-            "invalid_query_param",
-            "before_seq cannot be combined with offset",
-        );
+        return invalid("before_seq cannot be combined with offset");
     }
-
-    if let Err(resp) = ensure_agent_exists(&state, &id).await {
-        return resp;
-    }
-
-    let order = query.order.unwrap_or_default();
-    let entries = match db::get_history_entries_before(
+    ensure_agent_exists(&state, &id).await?;
+    let entries = db::get_history_entries_before(
         &state.pool,
         &id,
         query.limit,
         query.offset,
-        order,
+        query.order.unwrap_or_default(),
         query.before_seq,
     )
-    .await
-    {
-        Ok(entries) => entries,
-        Err(e) => return db_error(e),
-    };
-    match prepare_entries(&state, entries, false).await {
-        Ok(entries) => Json(entries).into_response(),
-        Err(response) => response,
-    }
+    .await?;
+    Ok(Json(prepare_entries(&state, entries, false).await?).into_response())
 }
 
 async fn prepare_entries(
     state: &AppState,
     entries: Vec<Value>,
     strict: bool,
-) -> Result<Vec<Value>, Response> {
+) -> Result<Vec<Value>, ApiError> {
     if !entries.iter().any(history_entry_has_binary) {
         return Ok(entries);
     }
@@ -100,12 +80,12 @@ async fn prepare_entries(
     .await
     {
         Ok(Ok(Ok(entries))) => Ok(entries),
-        Ok(Err(_)) if !strict => Err(error_response(
+        Ok(Err(_)) if !strict => Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "access_denied",
             "Cannot prepare chat history attachments",
         )),
-        _ => Err(error_response(
+        _ => Err(ApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             "history_projection_failed",
             "Failed to prepare chat history",
@@ -218,15 +198,16 @@ mod tests {
     use super::*;
     use genai::chat::{ChatMessage, ContentPart, MessageContent};
 
+    fn encoded(content_type: &str, bytes: &[u8], name: &str) -> Binary {
+        let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+        Binary::from_base64(content_type, data, Some(name.to_string()))
+    }
+
     #[test]
     fn persisted_pdf_projects_to_served_exact_bytes() {
         let temp = tempfile::tempdir().unwrap();
         let bytes = include_bytes!("../../tests/fixtures/anthropic_attachments/minimal.pdf");
-        let binary = Binary::from_base64(
-            "application/octet-stream",
-            base64::engine::general_purpose::STANDARD.encode(bytes),
-            Some("legacy.bin".to_string()),
-        );
+        let binary = encoded("application/octet-stream", bytes, "legacy.bin");
         let message = ChatMessage::user(MessageContent::from_parts(vec![ContentPart::Binary(
             binary,
         )]));
@@ -269,12 +250,7 @@ mod tests {
     #[test]
     fn projection_rejects_oversize_and_url_sources() {
         let temp = tempfile::tempdir().unwrap();
-        let encoded = base64::engine::general_purpose::STANDARD.encode(b"too large");
-        let base64_binary = Binary::from_base64(
-            "application/octet-stream",
-            encoded,
-            Some("file.bin".to_string()),
-        );
+        let base64_binary = encoded("application/octet-stream", b"too large", "file.bin");
         let url_binary = Binary::from_url(
             "application/pdf",
             "https://example.invalid/private.pdf",
@@ -296,10 +272,10 @@ mod tests {
     #[test]
     fn projection_ignores_binary_shaped_nested_tool_data() {
         let temp = tempfile::tempdir().unwrap();
-        let binary = Binary::from_base64(
+        let binary = encoded(
             "application/octet-stream",
-            base64::engine::general_purpose::STANDARD.encode(b"private tool payload"),
-            Some("private.bin".to_string()),
+            b"private tool payload",
+            "private.bin",
         );
         let nested = serde_json::to_value(binary).unwrap();
         let entry = json!({
@@ -327,11 +303,7 @@ mod tests {
             ("text/html", "active.html"),
             ("image/svg+xml", "active.svg"),
         ] {
-            let binary = Binary::from_base64(
-                content_type,
-                base64::engine::general_purpose::STANDARD.encode(b"not verified media"),
-                Some(name.to_string()),
-            );
+            let binary = encoded(content_type, b"not verified media", name);
             let (filename, mime) = materialize_binary(&binary, temp.path().to_str().unwrap(), 1024)
                 .unwrap()
                 .unwrap();

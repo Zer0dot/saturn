@@ -38,31 +38,16 @@ pub fn parse_skill_md(input: &str) -> Result<ParsedSkill, ParseError> {
     })
 }
 
-/// Finds the closing `---` and splits; `body` includes the trailing newline
-/// after the delimiter line. `None` if no closing line is found.
+/// Splits at the first `---` line (trailing whitespace tolerated); the body
+/// starts after that line's newline. `None` if no closing line is found.
 fn split_at_closing(rest: &str) -> Option<(&str, &str)> {
-    // Closing delimiter: exact `---` line, trailing whitespace tolerated.
-    let bytes = rest.as_bytes();
-    let mut pos = 0;
-    while pos < bytes.len() {
-        let line_start = pos;
-        let line_end = bytes[pos..]
-            .iter()
-            .position(|&b| b == b'\n')
-            .map(|i| pos + i)
-            .unwrap_or(bytes.len());
-        let line = &rest[line_start..line_end];
+    let mut start = 0;
+    for line in rest.split_inclusive('\n') {
+        let end = start + line.len();
         if line.trim_end() == "---" {
-            let fm = &rest[..line_start];
-            // Body starts after the newline following `---`, or at EOF if none.
-            let body_start = if line_end < bytes.len() {
-                line_end + 1
-            } else {
-                line_end
-            };
-            return Some((fm.trim_end_matches('\n'), &rest[body_start..]));
+            return Some((rest[..start].trim_end_matches('\n'), &rest[end..]));
         }
-        pos = line_end + 1;
+        start = end;
     }
     None
 }
@@ -123,6 +108,20 @@ mod tests {
         let parsed = parse_skill_md(input).unwrap();
         assert_eq!(parsed.frontmatter.name.as_deref(), Some("foo"));
         assert_eq!(parsed.body, "body\r\n");
+    }
+
+    #[test]
+    fn closing_line_tolerates_trailing_whitespace_and_eof() {
+        for (input, body) in [
+            ("---\nname: a\ndescription: d\n---  \nbody", "body"),
+            ("---\nname: a\ndescription: d\n---\t\r\nbody", "body"),
+            ("---\nname: a\ndescription: d\n---", ""),
+            ("---\nname: a\ndescription: d\n---  ", ""),
+        ] {
+            let parsed = parse_skill_md(input).unwrap();
+            assert_eq!(parsed.frontmatter.name.as_deref(), Some("a"), "{input:?}");
+            assert_eq!(parsed.body, body, "{input:?}");
+        }
     }
 
     #[test]

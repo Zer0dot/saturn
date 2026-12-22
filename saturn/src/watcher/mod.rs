@@ -1,17 +1,17 @@
 //! Watcher runtime: agent owns `poll_command`; Saturn owns scheduling, sandboxing,
 //! and the fire-on-non-empty-stdout gate (no LLM cost on empty polls).
 //!
-//! `tick()` spawns a task per due watcher, returning immediately; in-memory `in_flight`
-//! gives crash-safe overlap-skip. Flow: `credentials` → `poll` → `outcome` → `state_write`
-//! (chokepoint); `diag` holds shared scrub/truncation helpers.
+//! `tick()` spawns a task per due watcher and returns; the poll registry skips an
+//! id already in flight. Flow: `credentials` → `poll` → `outcome`.
 
 pub(crate) mod communication;
 mod credentials;
 mod diag;
+#[cfg(test)]
+mod fixtures;
 mod outcome;
 mod poll;
 mod realtime;
-mod state_write;
 
 use crate::api::integrations::{derive_status, WatcherConfig};
 use crate::config::Config;
@@ -19,17 +19,15 @@ use crate::credentials::CredentialKey;
 use crate::db::{self, SqlitePool};
 use crate::events::{self, IntegrationActor, SystemEvent};
 use crate::tools::sandbox::SandboxPolicy;
+use poll::PollContext;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::future::Future;
+use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::broadcast;
 use tokio::task::AbortHandle;
-
-#[cfg(test)]
-use tokio::sync::oneshot;
-use tracing::trace;
+use tracing::{trace, warn};
 
 // A no-fire poll can change the status too; TriggerFired is not sufficient.
-// Look at persisted state after every outcome, including termination-on-error.
 async fn emit_watcher_status_change(
     pool: &SqlitePool,
     events: &broadcast::Sender<SystemEvent>,
@@ -51,21 +49,19 @@ async fn emit_watcher_status_change(
     if let Some(target) = targets.first() {
         events::emit(
             events,
-            SystemEvent::IntegrationUpdated {
-                id: row.id,
-                agent_id: target.id.clone(),
-                kind: row.kind,
-                fields_changed: vec!["status".into()],
-                by: IntegrationActor::System,
-            },
+            SystemEvent::integration_updated(
+                row.id,
+                &target.id,
+                row.kind,
+                ["status"],
+                IntegrationActor::System,
+            ),
         );
     }
 }
 
-/// Seeds `next_fire_at = now()` iff every `credential_refs` entry resolves
-/// to an existing credential (gates polling until credentials land).
-/// Returns Ok(true) if seeded, Ok(false) if incomplete/already-seeded/not
-/// kind=watcher. Idempotent.
+/// Seeds `next_fire_at = now()` iff every `credential_refs` entry resolves to an
+/// existing credential. Ok(false) when incomplete, already seeded, or not a watcher.
 pub async fn seed_if_credentials_ready(
     pool: &SqlitePool,
     watcher_integration_id: &str,
@@ -73,26 +69,23 @@ pub async fn seed_if_credentials_ready(
     let Some(integration) = db::get_integration(pool, watcher_integration_id).await? else {
         return Ok(false);
     };
-    if integration.kind != "watcher" {
+    if integration.kind != "watcher" || integration.next_fire_at.is_some() {
         return Ok(false);
     }
-    if integration.next_fire_at.is_some() {
-        // Already seeded; idempotent no-op.
-        return Ok(false);
-    }
-    let Ok(cfg) = serde_json::from_value::<WatcherConfig>(integration.config.clone()) else {
+    let Ok(cfg) = serde_json::from_value::<WatcherConfig>(integration.config) else {
         return Ok(false);
     };
     if !cfg.enabled || db::watcher_has_unaccepted_credentials(pool, watcher_integration_id).await? {
         return Ok(false);
     }
-    for cref in &cfg.credential_refs {
-        let exists = db::get_encrypted_credential_by_name(pool, &cref.source_credential_name)
-            .await?
-            .is_some();
-        if !exists {
-            return Ok(false);
-        }
+    let names: Vec<&str> = cfg
+        .credential_refs
+        .iter()
+        .map(|cref| cref.source_credential_name.as_str())
+        .collect();
+    let found = db::get_encrypted_credentials_by_names(pool, &names).await?;
+    if names.iter().any(|name| !found.contains_key(*name)) {
+        return Ok(false);
     }
     let now_secs = chrono::Utc::now().timestamp();
     db::set_integration_next_fire_at(pool, watcher_integration_id, now_secs).await?;
@@ -105,88 +98,34 @@ pub async fn watchers_dependent_on_mcp(
     pool: &SqlitePool,
     mcp_integration_id: &str,
 ) -> Result<Vec<String>, sqlx::Error> {
-    // json_each yields one row per credential_refs element; filtered by
-    // source_credential_name prefix matching this MCP's namespace.
-    let prefix = format!("mcp:{}:", mcp_integration_id);
-    let pattern = format!("{}%", prefix);
-    let rows: Vec<(String,)> = sqlx::query_as(
+    sqlx::query_scalar::<_, String>(
         "SELECT DISTINCT i.id FROM integrations i, json_each(i.config, '$.credential_refs') je \
          WHERE i.kind = 'watcher' \
            AND i.next_fire_at IS NULL \
            AND json_extract(je.value, '$.source_credential_name') LIKE ?",
     )
-    .bind(pattern)
+    .bind(format!("mcp:{mcp_integration_id}:%"))
     .fetch_all(pool)
-    .await?;
-    Ok(rows.into_iter().map(|(id,)| id).collect())
+    .await
 }
 
-/// A generation is reserved before spawning and only released by its matching task.
-/// This lets cancellation close the spawn-to-registration window without allowing
-/// an old cleanup to erase a replacement task's abort handle.
-struct PollSlot {
-    generation: u64,
-    handle: Option<AbortHandle>,
-}
-
+/// One slot per in-flight watcher id. A slot's generation keeps a cancelled
+/// task's late cleanup from removing a same-id replacement.
 #[derive(Default)]
 struct PollRegistry {
     next_generation: u64,
-    slots: HashMap<String, PollSlot>,
+    slots: HashMap<String, (u64, AbortHandle)>,
 }
 
 type SharedPollRegistry = Arc<Mutex<PollRegistry>>;
 
-#[cfg(test)]
-struct TickRegistrationBarrier {
-    spawned: Mutex<Option<oneshot::Sender<()>>>,
-    release: tokio::sync::Mutex<Option<oneshot::Receiver<()>>>,
+fn lock_registry(registry: &SharedPollRegistry) -> MutexGuard<'_, PollRegistry> {
+    registry
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-#[cfg(test)]
-impl TickRegistrationBarrier {
-    fn new() -> (Arc<Self>, oneshot::Receiver<()>, oneshot::Sender<()>) {
-        let (spawned_tx, spawned_rx) = oneshot::channel();
-        let (release_tx, release_rx) = oneshot::channel();
-        (
-            Arc::new(Self {
-                spawned: Mutex::new(Some(spawned_tx)),
-                release: tokio::sync::Mutex::new(Some(release_rx)),
-            }),
-            spawned_rx,
-            release_tx,
-        )
-    }
-
-    async fn wait_after_spawn(&self) {
-        if let Some(spawned) = lock_registry_sender(&self.spawned).take() {
-            let _ = spawned.send(());
-        }
-        if let Some(release) = self.release.lock().await.take() {
-            let _ = release.await;
-        }
-    }
-}
-
-#[cfg(test)]
-fn lock_registry_sender(
-    sender: &Mutex<Option<oneshot::Sender<()>>>,
-) -> std::sync::MutexGuard<'_, Option<oneshot::Sender<()>>> {
-    match sender.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    }
-}
-
-fn lock_registry(registry: &SharedPollRegistry) -> std::sync::MutexGuard<'_, PollRegistry> {
-    match registry.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    }
-}
-
-/// RAII guard releasing only its generation's slot. A cancelled run may be
-/// replaced before its task unwinds, so unconditional id-based cleanup is unsafe.
+/// RAII guard releasing only its own generation's slot.
 struct InFlightGuard {
     registry: SharedPollRegistry,
     id: String,
@@ -199,96 +138,63 @@ impl Drop for InFlightGuard {
         if registry
             .slots
             .get(&self.id)
-            .is_some_and(|slot| slot.generation == self.generation)
+            .is_some_and(|(generation, _)| *generation == self.generation)
         {
             registry.slots.remove(&self.id);
         }
     }
 }
 
-/// Registers a poll's abort handle and returns whether its start gate may open.
-/// A cancellation that arrived after `spawn` but before this registration leaves
-/// a cancelled slot, so the task is aborted without ever entering `run_watcher_poll`.
-fn register_poll_abort(
-    registry: &SharedPollRegistry,
-    id: &str,
-    generation: u64,
-    handle: AbortHandle,
-) -> bool {
-    let mut registry = lock_registry(registry);
-    let Some(slot) = registry.slots.get_mut(id) else {
-        return false;
-    };
-    if slot.generation != generation || handle.is_finished() {
-        return false;
-    }
-    slot.handle = Some(handle);
-    true
-}
-
-/// Public-facing watcher-loop state; cheap to clone (only the poll registry is shared).
+/// Public-facing watcher-loop state; cheap to clone (all fields are shared).
 #[derive(Clone)]
 pub struct WatcherRuntime {
-    /// One slot per integration id. Each slot has a generation so cancellation,
-    /// registration, and cleanup cannot affect a later same-id run.
     polls: SharedPollRegistry,
     github_token_cache: crate::github_app::GithubTokenCache,
-    #[cfg(test)]
-    registration_barrier: Option<Arc<TickRegistrationBarrier>>,
 }
 
 impl WatcherRuntime {
     pub fn new() -> Self {
         Self {
-            polls: Arc::new(Mutex::new(PollRegistry::default())),
+            polls: Arc::default(),
             github_token_cache: crate::github_app::GithubTokenCache::new(),
-            #[cfg(test)]
-            registration_barrier: None,
         }
-    }
-
-    #[cfg(test)]
-    fn with_registration_barrier(barrier: Arc<TickRegistrationBarrier>) -> Self {
-        let mut runtime = Self::new();
-        runtime.registration_barrier = Some(barrier);
-        runtime
-    }
-
-    /// Reserves a generation before the task exists. Cancellation removes its
-    /// generation, so a legitimate later run may replace it while an active slot
-    /// preserves overlap-skip semantics.
-    fn reserve_poll(&self, integration_id: &str) -> Option<u64> {
-        let mut registry = lock_registry(&self.polls);
-        if registry.slots.contains_key(integration_id) {
-            return None;
-        }
-        registry.next_generation = registry.next_generation.wrapping_add(1);
-        let generation = registry.next_generation;
-        registry.slots.insert(
-            integration_id.to_string(),
-            PollSlot {
-                generation,
-                handle: None,
-            },
-        );
-        Some(generation)
     }
 
     /// Aborts the in-flight poll for `integration_id` (idempotent no-op if none).
-    /// Removing the generation before aborting blocks a concurrently spawned task
-    /// from registering or crossing its start gate after deletion.
+    /// Callers commit their delete or disable first, so a later launch sees it.
     pub fn cancel(&self, integration_id: &str) {
-        let handle = lock_registry(&self.polls)
-            .slots
-            .remove(integration_id)
-            .and_then(|slot| slot.handle);
-        if let Some(handle) = handle {
+        let slot = lock_registry(&self.polls).slots.remove(integration_id);
+        if let Some((_, handle)) = slot {
             handle.abort();
         }
     }
 
-    /// Runs one tick: spawns a poll task per due watcher, returns the count
-    /// spawned. A bad row is logged and skipped, not fatal to the tick.
+    /// Spawns `task` unless `id` is already in flight. The lock spans spawn and
+    /// insert, so `cancel` can never miss a task that has started.
+    fn launch(&self, id: &str, task: impl Future<Output = ()> + Send + 'static) -> bool {
+        let mut registry = lock_registry(&self.polls);
+        if registry.slots.contains_key(id) {
+            trace!(integration_id = %id, "watcher tick: skip — previous poll still in flight");
+            return false;
+        }
+        registry.next_generation = registry.next_generation.wrapping_add(1);
+        let generation = registry.next_generation;
+        let guard_registry = self.polls.clone();
+        let guard_id = id.to_owned();
+        let handle = tokio::spawn(async move {
+            let _guard = InFlightGuard {
+                registry: guard_registry,
+                id: guard_id,
+                generation,
+            };
+            task.await;
+        })
+        .abort_handle();
+        registry.slots.insert(id.to_owned(), (generation, handle));
+        true
+    }
+
+    /// Runs one tick: spawns a poll task per due watcher, returns the count spawned.
     pub async fn tick(
         &self,
         pool: &SqlitePool,
@@ -298,72 +204,23 @@ impl WatcherRuntime {
         credential_key: &Arc<CredentialKey>,
         interrupt_map: &crate::InterruptMap,
     ) -> Result<usize, sqlx::Error> {
-        let now_secs = chrono::Utc::now().timestamp();
-        let due = db::list_due_watchers(pool, now_secs).await?;
+        let due = db::list_due_watchers(pool, chrono::Utc::now().timestamp()).await?;
         if due.is_empty() {
             return Ok(0);
         }
-
-        let mut spawned = 0usize;
+        let ctx = PollContext {
+            pool: pool.clone(),
+            events: events.clone(),
+            config: config.clone(),
+            sandbox: sandbox.clone(),
+            credential_key: credential_key.clone(),
+            github_token_cache: self.github_token_cache.clone(),
+            interrupt_map: interrupt_map.clone(),
+        };
+        let mut spawned = 0;
         for watcher in due {
-            let Some(generation) = self.reserve_poll(&watcher.id) else {
-                trace!(
-                    integration_id = %watcher.id,
-                    "watcher tick: skip — previous poll still in flight"
-                );
-                continue;
-            };
-
-            let pool = pool.clone();
-            let events = events.clone();
-            let config = config.clone();
-            let sandbox = sandbox.clone();
-            let credential_key = credential_key.clone();
-            let interrupt_map = interrupt_map.clone();
-            let github_token_cache = self.github_token_cache.clone();
-            let registry = self.polls.clone();
-            let watcher_id = watcher.id.clone();
-            let guard_id = watcher_id.clone();
-            let (start_tx, start_rx) = tokio::sync::oneshot::channel();
-            let join = tokio::spawn(async move {
-                let _guard = InFlightGuard {
-                    registry,
-                    id: guard_id.clone(),
-                    generation,
-                };
-                // Registration precedes this gate; a delete in the spawn/register
-                // gap drops the sender and this task exits before poll side effects.
-                if start_rx.await.is_err() {
-                    return;
-                }
-                let prior_status = derive_status(&watcher.kind, &watcher.config);
-                poll::run_watcher_poll(
-                    poll::PollContext {
-                        pool: &pool,
-                        events: &events,
-                        config: &config,
-                        sandbox: &sandbox,
-                        credential_key: &credential_key,
-                        github_token_cache: &github_token_cache,
-                        interrupt_map: &interrupt_map,
-                    },
-                    watcher,
-                )
-                .await;
-                emit_watcher_status_change(&pool, &events, &guard_id, &prior_status).await;
-            });
-            #[cfg(test)]
-            if let Some(barrier) = &self.registration_barrier {
-                barrier.wait_after_spawn().await;
-            }
-            let registered =
-                register_poll_abort(&self.polls, &watcher_id, generation, join.abort_handle());
-            if registered {
-                // The task cannot run before its abort handle is visible to cancel.
-                let _ = start_tx.send(());
+            if self.launch(&watcher.id, run_due(ctx.clone(), watcher.id.clone())) {
                 spawned += 1;
-            } else {
-                join.abort();
             }
         }
         Ok(spawned)
@@ -376,346 +233,309 @@ impl Default for WatcherRuntime {
     }
 }
 
+/// Polls the current row: a delete, disable or finished poll that committed
+/// after the due scan but before registration must not run a stale poll.
+async fn run_due(ctx: PollContext, id: String) {
+    let watcher = match db::get_integration(&ctx.pool, &id).await {
+        Ok(Some(watcher))
+            if watcher.config["enabled"] != false
+                && watcher
+                    .next_fire_at
+                    .is_some_and(|at| at <= chrono::Utc::now().timestamp()) =>
+        {
+            watcher
+        }
+        Ok(_) => return,
+        Err(error) => {
+            warn!(integration_id = %id, %error, "watcher: re-read before poll failed");
+            return;
+        }
+    };
+    let prior_status = derive_status(&watcher.kind, &watcher.config);
+    poll::run_watcher_poll(&ctx, watcher).await;
+    emit_watcher_status_change(&ctx.pool, &ctx.events, &id, &prior_status).await;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::future::pending;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use crate::api::auth::CurrentUser;
+    use crate::api::integrations::test_delete_integration;
+    use crate::api::AppState;
+    use axum::extract::{Path, State};
+    use axum::http::StatusCode;
+    use std::time::Duration;
     use tokio::sync::oneshot;
 
-    fn guard(rt: &WatcherRuntime, id: &str, generation: u64) -> InFlightGuard {
-        InFlightGuard {
-            registry: rt.polls.clone(),
-            id: id.to_string(),
-            generation,
-        }
+    const WAIT: Duration = Duration::from_secs(5);
+
+    fn slots(rt: &WatcherRuntime) -> usize {
+        lock_registry(&rt.polls).slots.len()
+    }
+
+    async fn drained(rt: &WatcherRuntime) {
+        tokio::time::timeout(WAIT, async {
+            while slots(rt) != 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("a finished or aborted poll leaked its registry slot");
+    }
+
+    async fn aborted(dropped: oneshot::Receiver<()>) {
+        let result = tokio::time::timeout(WAIT, dropped).await;
+        assert!(
+            result
+                .expect("cancel left a registered poll running")
+                .is_err(),
+            "the poll future was dropped"
+        );
+    }
+
+    fn pending_poll() -> (impl Future<Output = ()> + Send, oneshot::Receiver<()>) {
+        let (alive, dropped) = oneshot::channel::<()>();
+        let task = async move {
+            let _alive = alive;
+            std::future::pending::<()>().await;
+        };
+        (task, dropped)
     }
 
     #[tokio::test]
-    async fn cancel_between_spawn_and_registration_never_launches_stale_poll() {
+    async fn in_flight_id_is_skipped_and_cancel_aborts_it() {
         let rt = WatcherRuntime::new();
-        let generation = rt.reserve_poll("w1").expect("reserve poll");
-        let (start_tx, start_rx) = oneshot::channel::<()>();
-        let launched = Arc::new(AtomicBool::new(false));
-        let task_launched = launched.clone();
-        let task = tokio::spawn({
-            let task_rt = rt.clone();
-            async move {
-                let _guard = guard(&task_rt, "w1", generation);
-                if start_rx.await.is_ok() {
-                    task_launched.store(true, Ordering::SeqCst);
-                }
-            }
-        });
-
-        // This is the deletion-in-the-spawn/register-gap barrier: cancellation
-        // removes the reservation before the task can receive its start gate.
-        rt.cancel("w1");
+        let (task, dropped) = pending_poll();
+        assert!(rt.launch("w1", task));
+        tokio::task::yield_now().await;
         assert!(
-            !register_poll_abort(&rt.polls, "w1", generation, task.abort_handle()),
-            "cancelled generation must reject late handle registration"
+            !rt.launch("w1", async {}),
+            "an in-flight id is never double-polled"
         );
-        drop(start_tx);
-        task.await.unwrap();
-
-        assert!(!launched.load(Ordering::SeqCst));
-        assert!(lock_registry(&rt.polls).slots.is_empty());
+        rt.cancel("w1");
+        aborted(dropped).await;
+        assert_eq!(slots(&rt), 0);
+        rt.cancel("does-not-exist");
+        assert_eq!(slots(&rt), 0);
     }
 
     #[tokio::test]
     async fn old_generation_cleanup_keeps_replacement_handle_cancellable() {
         let rt = WatcherRuntime::new();
-        let old_generation = rt.reserve_poll("w1").expect("reserve old");
-        let old_guard = guard(&rt, "w1", old_generation);
-        rt.cancel("w1");
-
-        // Pause old cleanup by retaining its guard while a new legitimate run
-        // takes the same id. Its generation must protect the new handle.
-        let new_generation = rt.reserve_poll("w1").expect("reserve replacement");
-        let (start_tx, start_rx) = oneshot::channel::<()>();
-        let task = tokio::spawn({
-            let registry = rt.polls.clone();
-            async move {
-                let _guard = InFlightGuard {
-                    registry,
-                    id: "w1".to_string(),
-                    generation: new_generation,
-                };
-                start_rx.await.expect("start replacement");
-                pending::<()>().await;
-            }
-        });
-        assert!(register_poll_abort(
-            &rt.polls,
-            "w1",
-            new_generation,
-            task.abort_handle()
-        ));
-        start_tx.send(()).unwrap();
-        drop(old_guard);
-        assert!(lock_registry(&rt.polls)
-            .slots
-            .get("w1")
-            .and_then(|slot| slot.handle.as_ref())
-            .is_some());
-
-        rt.cancel("w1");
-        assert!(task.await.unwrap_err().is_cancelled());
-        assert!(lock_registry(&rt.polls).slots.is_empty());
-    }
-
-    #[tokio::test]
-    async fn finish_before_registration_leaves_no_handle() {
-        let rt = WatcherRuntime::new();
-        let generation = rt.reserve_poll("w1").expect("reserve poll");
-        let task = tokio::spawn({
-            let registry = rt.polls.clone();
-            async move {
-                let _guard = InFlightGuard {
-                    registry,
-                    id: "w1".to_string(),
-                    generation,
-                };
-            }
-        });
-        let handle = task.abort_handle();
-        task.await.unwrap();
-        assert!(!register_poll_abort(&rt.polls, "w1", generation, handle));
-        assert!(lock_registry(&rt.polls).slots.is_empty());
-    }
-
-    #[tokio::test]
-    async fn ordinary_cancellation_aborts_registered_poll() {
-        let rt = WatcherRuntime::new();
-        let generation = rt.reserve_poll("w1").expect("reserve poll");
-        let (start_tx, start_rx) = oneshot::channel::<()>();
-        let task = tokio::spawn({
-            let registry = rt.polls.clone();
-            async move {
-                let _guard = InFlightGuard {
-                    registry,
-                    id: "w1".to_string(),
-                    generation,
-                };
-                start_rx.await.expect("start poll");
-                pending::<()>().await;
-            }
-        });
-        assert!(register_poll_abort(
-            &rt.polls,
-            "w1",
-            generation,
-            task.abort_handle()
-        ));
-        start_tx.send(()).unwrap();
-        rt.cancel("w1");
-        assert!(task.await.unwrap_err().is_cancelled());
-        assert!(lock_registry(&rt.polls).slots.is_empty());
-    }
-
-    #[tokio::test]
-    async fn rest_delete_between_tick_spawn_and_registration_never_starts_poll() {
-        use crate::api::auth::CurrentUser;
-        use crate::api::integrations::{test_delete_integration, WatcherConfig};
-        use crate::api::AppState;
-        use crate::config::Config;
-        use crate::credentials::CredentialKey;
-        use crate::db;
-        use crate::events::SystemEvent;
-        use crate::mcp::McpSupervisor;
-        use crate::tools::sandbox::SandboxPolicy;
-        use axum::extract::{Path, State};
-        use axum::http::StatusCode;
-        use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
-
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(
-                SqliteConnectOptions::new()
-                    .filename(":memory:")
-                    .create_if_missing(true)
-                    .foreign_keys(true),
-            )
-            .await
-            .expect("open test database");
-        db::run_migrations(&pool)
-            .await
-            .expect("migrate test database");
-        db::ensure_system_user(&pool)
-            .await
-            .expect("seed system user");
-
-        let agent = db::create_agent(&pool, db::NewAgent::new("tick-delete-target"))
-            .await
-            .expect("create target agent");
-        let user = db::create_user(&pool, "tick-delete-user")
-            .await
-            .expect("create REST user");
-        let marker_dir = tempfile::tempdir().expect("marker directory");
-        let marker = marker_dir.path().join("poll-started");
-        let watcher_config = WatcherConfig {
-            poll_command: format!("printf stale > {}", marker.display()),
-            interval_seconds: 30,
-            on_fire_message: "must not fire".into(),
-            timeout_seconds: 5,
-            description: None,
-            persistent: true,
-            priority: false,
-            enabled: true,
-            last_polled_at: None,
-            consecutive_errors: 0,
-            last_errors: vec![],
-            last_errors_version: 1,
-            credential_refs: vec![],
-            last_poll_outcome: None,
-            last_poll_output: None,
-            last_poll_duration_ms: None,
-            http_poll: None,
+        assert!(rt.launch("w1", async {}));
+        let old_generation = lock_registry(&rt.polls).slots["w1"].0;
+        let old_guard = InFlightGuard {
+            registry: rt.polls.clone(),
+            id: "w1".into(),
+            generation: old_generation,
         };
-        let integration = db::create_integration(
-            &pool,
-            "watcher",
-            "watcher",
-            "tick-delete-watcher",
-            &serde_json::to_string(&watcher_config).expect("serialize watcher"),
-            true,
-            "self_only",
-            "agent",
-            &agent.id,
-        )
-        .await
-        .expect("create due watcher");
-        db::create_agent_integration(&pool, &agent.id, &integration.id)
-            .await
-            .expect("attach watcher");
-        db::set_integration_next_fire_at(&pool, &integration.id, chrono::Utc::now().timestamp())
-            .await
-            .expect("make watcher due");
+        rt.cancel("w1");
+        let (task, dropped) = pending_poll();
+        assert!(rt.launch("w1", task));
+        drop(old_guard);
+        assert_eq!(slots(&rt), 1, "stale cleanup must not drop the replacement");
+        rt.cancel("w1");
+        aborted(dropped).await;
+        assert_eq!(slots(&rt), 0);
+    }
 
-        let (barrier, spawned_rx, release_tx) = TickRegistrationBarrier::new();
-        let runtime = WatcherRuntime::with_registration_barrier(barrier);
-        let (events, mut events_rx) = broadcast::channel::<SystemEvent>(8);
+    /// Launching from a blocking thread lets a worker run the poll while
+    /// `launch` is still inserting its slot.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn poll_finishing_while_launch_inserts_releases_its_slot() {
+        let rt = WatcherRuntime::new();
+        for _ in 0..100 {
+            let launcher = rt.clone();
+            let launched = tokio::task::spawn_blocking(move || launcher.launch("w1", async {}));
+            assert!(launched.await.unwrap());
+            drained(&rt).await;
+        }
+    }
+
+    /// The poll cancels its own id the moment it runs, usually while `launch`
+    /// is still inserting the slot; a missed cancel leaves it pending forever.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancel_never_misses_a_poll_that_has_started() {
+        let rt = WatcherRuntime::new();
+        for _ in 0..500 {
+            let (pending, dropped) = pending_poll();
+            let (launcher, canceller) = (rt.clone(), rt.clone());
+            let task = async move {
+                canceller.cancel("w1");
+                pending.await;
+            };
+            let launched = tokio::task::spawn_blocking(move || launcher.launch("w1", task));
+            assert!(launched.await.unwrap());
+            aborted(dropped).await;
+            assert_eq!(slots(&rt), 0);
+        }
+    }
+
+    async fn app_state(pool: &SqlitePool, runtime: &WatcherRuntime) -> AppState {
         let mut config = Config::default();
         config.workspace.enabled = false;
         let config = Arc::new(config);
-        let credential_key = Arc::new(CredentialKey::from_secret("tick-delete-test-key"));
+        let tiers = db::get_tier_settings(pool, &config, &Vec::new(), &Default::default())
+            .await
+            .unwrap();
+        let merged_models = config.merged_models();
+        AppState {
+            pool: pool.clone(),
+            events: broadcast::channel(64).0,
+            interrupt_map: Default::default(),
+            session_key: crate::config::derive_session_key("tick-delete-session-key"),
+            credential_key: Arc::new(CredentialKey::from_secret("tick-delete-test-key")),
+            mcp: crate::mcp::McpSupervisor::new(pool.clone(), Default::default()),
+            demos: Default::default(),
+            watcher: runtime.clone(),
+            dispatcher_control: Default::default(),
+            dispatcher_cap: Arc::new(1.into()),
+            provider_keys: Arc::new(crate::provider_keys::ProviderKeys::empty().into()),
+            tiers: Arc::new(tiers.into()),
+            models_overrides: Arc::new(
+                crate::config::build_models_overrides(&merged_models).into(),
+            ),
+            model_context: Default::default(),
+            model_context_write: Default::default(),
+            discovered_models: Default::default(),
+            github_reconcile: crate::github_reconcile::ReconcileCache::new(),
+            github_pat_reconcile: crate::github_reconcile::PatReconcileCache::new(),
+            user_store: crate::user_store_sync::UserStoreSync::disabled(),
+            codex_login: Default::default(),
+            config,
+        }
+    }
+
+    async fn tick(state: &AppState) -> usize {
         let sandbox = Arc::new(SandboxPolicy {
             enabled: false,
             allowed_roots: Vec::new(),
         });
-        let interrupt_map = Arc::new(Mutex::new(HashMap::new()));
-        let tiers = db::get_tier_settings(&pool, &config, &Vec::new(), &Default::default())
+        state
+            .watcher
+            .tick(
+                &state.pool,
+                &state.events,
+                &state.config,
+                &sandbox,
+                &state.credential_key,
+                &state.interrupt_map,
+            )
             .await
-            .expect("load tiers");
-        let merged_models = config.merged_models();
-        let state = AppState {
-            pool: pool.clone(),
-            config: config.clone(),
-            events: events.clone(),
-            interrupt_map: interrupt_map.clone(),
-            session_key: crate::config::derive_session_key("tick-delete-session-key"),
-            credential_key: credential_key.clone(),
-            mcp: McpSupervisor::new(pool.clone(), Default::default()),
-            demos: Default::default(),
-            watcher: runtime.clone(),
-            dispatcher_control: Arc::new(Mutex::new(Default::default())),
-            dispatcher_cap: Arc::new(std::sync::atomic::AtomicUsize::new(1)),
-            provider_keys: Arc::new(std::sync::RwLock::new(
-                crate::provider_keys::ProviderKeys::empty(),
-            )),
-            tiers: Arc::new(std::sync::RwLock::new(tiers)),
-            models_overrides: Arc::new(std::sync::RwLock::new(
-                crate::config::build_models_overrides(&merged_models),
-            )),
-            model_context: Arc::new(std::sync::RwLock::new(
-                crate::config::ModelContextOverrides::new(),
-            )),
-            model_context_write: Arc::new(tokio::sync::Mutex::new(())),
-            discovered_models: Arc::new(std::sync::RwLock::new(Vec::new())),
-            github_reconcile: crate::github_reconcile::ReconcileCache::new(),
-            github_pat_reconcile: crate::github_reconcile::PatReconcileCache::new(),
-            user_store: crate::user_store_sync::UserStoreSync::disabled(),
-            codex_login: crate::api::auth_codex::CodexLoginState::default(),
-        };
-
-        let tick = tokio::spawn({
-            let runtime = runtime.clone();
-            let pool = pool.clone();
-            let events = events.clone();
-            let config = config.clone();
-            let sandbox = sandbox.clone();
-            let credential_key = credential_key.clone();
-            let interrupt_map = interrupt_map.clone();
-            async move {
-                runtime
-                    .tick(
-                        &pool,
-                        &events,
-                        &config,
-                        &sandbox,
-                        &credential_key,
-                        &interrupt_map,
-                    )
-                    .await
-            }
-        });
-
-        spawned_rx
-            .await
-            .expect("tick spawned task before registration");
-        let response = test_delete_integration(
-            State(state),
-            Path((agent.id.clone(), integration.id.clone())),
-            CurrentUser(user),
-        )
-        .await;
-        assert_eq!(response.status(), StatusCode::NO_CONTENT);
-        release_tx.send(()).expect("release registration barrier");
-
-        assert_eq!(
-            tick.await.expect("tick task join").expect("tick result"),
-            0,
-            "cancelled reservation must not count as a launched poll"
-        );
-        assert!(
-            !marker.exists(),
-            "deleted watcher must not start the poll command before cancellation"
-        );
-        assert!(
-            db::get_integration(&pool, &integration.id)
-                .await
-                .expect("read deleted watcher")
-                .is_none(),
-            "REST cleanup must delete the due watcher row"
-        );
-        assert!(
-            db::get_agent_inbox(&pool, &agent.id, true)
-                .await
-                .expect("read target inbox")
-                .is_empty(),
-            "deleted watcher must not leave a stale trigger"
-        );
-        assert!(
-            lock_registry(&runtime.polls).slots.is_empty(),
-            "cancelled tick must not leak a poll slot or abort handle"
-        );
-        assert!(
-            matches!(
-                events_rx.try_recv(),
-                Ok(SystemEvent::IntegrationDeleted { .. })
-            ),
-            "REST deletion event must be the only observable event before the blocked poll can run"
-        );
-        assert!(
-            events_rx.try_recv().is_err(),
-            "blocked poll must not emit a fire event"
-        );
+            .unwrap()
     }
 
-    #[test]
-    fn cancel_unknown_id_is_noop() {
-        let rt = WatcherRuntime::new();
-        rt.cancel("does-not-exist");
-        assert!(lock_registry(&rt.polls).slots.is_empty());
+    async fn due_watcher(pool: &SqlitePool, agent: &db::Agent, command: &str) -> db::Integration {
+        let config = serde_json::json!({
+            "poll_command": command,
+            "interval_seconds": 30,
+            "on_fire_message": "fired {stdout}",
+            "timeout_seconds": 5,
+            "persistent": true,
+        });
+        let watcher = fixtures::attached_watcher(pool, &agent.id, &agent.id, &config).await;
+        db::set_integration_next_fire_at(pool, &watcher.id, chrono::Utc::now().timestamp())
+            .await
+            .unwrap();
+        watcher
+    }
+
+    #[tokio::test]
+    async fn tick_polls_the_row_as_it_is_when_the_poll_starts() {
+        for (change, statement) in [
+            ("unchanged", None),
+            (
+                "disabled",
+                Some(
+                    "UPDATE integrations SET config = json_set(config, '$.enabled', json('false'))",
+                ),
+            ),
+            (
+                "rescheduled",
+                Some("UPDATE integrations SET next_fire_at = next_fire_at + 3600"),
+            ),
+        ] {
+            let pool = crate::test_support::pool().await;
+            let agent = crate::test_support::agent(&pool, "tick-target").await;
+            let marker_dir = tempfile::tempdir().unwrap();
+            let marker = marker_dir.path().join("poll-started");
+            let command = format!("printf polled > {}", marker.display());
+            due_watcher(&pool, &agent, &command).await;
+            let state = app_state(&pool, &WatcherRuntime::new()).await;
+            let mut events = state.events.subscribe();
+
+            assert_eq!(tick(&state).await, 1, "{change}");
+            // The pool's only connection is held, so the spawned poll's re-read
+            // queues behind this change.
+            let mut conn = pool.acquire().await.unwrap();
+            if let Some(sql) = statement {
+                sqlx::query(sql).execute(&mut *conn).await.unwrap();
+            }
+            drop(conn);
+            drained(&state.watcher).await;
+
+            assert_eq!(marker.exists(), statement.is_none(), "{change}");
+            let inbox = db::get_agent_inbox(&pool, &agent.id, true).await.unwrap();
+            assert!(inbox.is_empty(), "{change}: no trigger");
+            if statement.is_some() {
+                assert!(events.try_recv().is_err(), "{change}: no event");
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn delete_or_disable_racing_a_tick_stops_the_poll() {
+        let (dir, pool) = fixtures::file_pool().await;
+        let agent = crate::test_support::agent(&pool, "race-target").await;
+        let user = db::create_user(&pool, "race-user").await.unwrap();
+        let state = app_state(&pool, &WatcherRuntime::new()).await;
+        let disable = serde_json::Map::from_iter([("enabled".into(), serde_json::json!(false))]);
+        for round in 0..40 {
+            let marker = dir.path().join(format!("fired-{round}"));
+            // Outlasts the change, so only a missed abort or a stale row fires.
+            let command = format!("sleep 1; printf fired | tee {}", marker.display());
+            let watcher = due_watcher(&pool, &agent, &command).await;
+            let mut events = state.events.subscribe();
+            let ticking = tokio::spawn({
+                let state = state.clone();
+                async move { tick(&state).await }
+            });
+            // Later rounds hit a poll that is already running.
+            tokio::time::sleep(Duration::from_millis(round / 4)).await;
+            let delete = round % 2 == 0;
+            if delete {
+                let response = test_delete_integration(
+                    State(state.clone()),
+                    Path((agent.id.clone(), watcher.id.clone())),
+                    CurrentUser(user.clone()),
+                )
+                .await;
+                assert_eq!(response.status(), StatusCode::NO_CONTENT);
+            } else {
+                db::patch_watcher_metadata(&pool, &watcher.id, None, &disable)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                state.watcher.cancel(&watcher.id);
+            }
+            assert!(ticking.await.unwrap() <= 1);
+            drained(&state.watcher).await;
+
+            assert!(!marker.exists(), "round {round}: the poll ran on");
+            let inbox = db::get_agent_inbox(&pool, &agent.id, true).await.unwrap();
+            assert!(inbox.is_empty(), "round {round}: no stale trigger");
+            let seen: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+            let row = db::get_integration(&pool, &watcher.id).await.unwrap();
+            if delete {
+                assert!(
+                    matches!(seen.as_slice(), [SystemEvent::IntegrationDeleted { .. }]),
+                    "round {round}: {seen:?}"
+                );
+                assert!(row.is_none(), "round {round}: deleted row stays gone");
+            } else {
+                assert!(seen.is_empty(), "round {round}: {seen:?}");
+                assert_eq!(row.unwrap().config["enabled"], false, "round {round}");
+            }
+        }
     }
 }

@@ -4,11 +4,11 @@
 //! supervisor on the last env var, watcher appends to `credential_refs` and
 //! seeds its first poll.
 
-use super::super::{db_error, error_response, AppState};
+use super::super::{db_error, ApiError, AppState};
 use crate::db::{self, CredentialPurpose, User};
-use crate::events::{self, SystemEvent};
+use crate::events::{self, IntegrationActor, SystemEvent};
 use axum::http::StatusCode;
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 
 /// Recovers the env-var name from a callback question (text between the
 /// first pair of backticks). `None` if the shape doesn't match — caller 500s.
@@ -19,9 +19,26 @@ fn extract_mcp_env_var_name(question: &str) -> Option<String> {
     Some(rest[..end].to_string())
 }
 
+fn internal(code: &str, message: impl Into<String>) -> ApiError {
+    ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, code, message)
+}
+
+fn emit_updated(state: &AppState, id: &str, agent_id: &str, kind: &str, field: &str, user: &User) {
+    events::emit(
+        &state.events,
+        SystemEvent::integration_updated(
+            id,
+            agent_id,
+            kind,
+            [field],
+            IntegrationActor::User(user.id.clone()),
+        ),
+    );
+}
+
 /// Shared persist step: validate `purpose_ref`, parse the env-var marker
-/// (skipped when `name_prefix == "integration"` — HTTP is single-credential),
-/// encrypt, persist as `<prefix>:<id>` or `<prefix>:<id>:<var>` (MCP/watcher).
+/// (skipped for `integration`: HTTP is single-credential), encrypt, persist
+/// as `<prefix>:<id>` or `<prefix>:<id>:<var>` (MCP/watcher).
 async fn persist_credential_from_callback<'e>(
     executor: impl sqlx::Executor<'e, Database = sqlx::Sqlite>,
     key: &crate::credentials::CredentialKey,
@@ -29,51 +46,40 @@ async fn persist_credential_from_callback<'e>(
     callback: &db::Callback,
     plaintext: &str,
     name_prefix: &str,
-) -> Result<(String, Option<String>, db::Credential), Response> {
+) -> Result<(String, Option<String>, db::Credential), ApiError> {
     let integration_id = callback.purpose_ref.as_deref().ok_or_else(|| {
-        error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
+        internal(
             "callback_missing_purpose_ref",
             "Credential callback has no integration id",
         )
     })?;
-
-    // HTTP is single-credential; MCP/watcher encode an env var in the question.
-    let needs_env_var = name_prefix != "integration";
-    let env_var_opt = if needs_env_var {
-        Some(
-            callback
-                .question
-                .as_deref()
-                .and_then(extract_mcp_env_var_name)
-                .ok_or_else(|| {
-                    error_response(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "callback_question_unparseable",
-                        "Credential callback question doesn't carry an env-var marker",
-                    )
-                })?,
-        )
-    } else {
+    let env_var = if name_prefix == "integration" {
         None
+    } else {
+        let var = callback
+            .question
+            .as_deref()
+            .and_then(extract_mcp_env_var_name)
+            .ok_or_else(|| {
+                internal(
+                    "callback_question_unparseable",
+                    "Credential callback question doesn't carry an env-var marker",
+                )
+            })?;
+        Some(var)
     };
-
-    let cred_name = match env_var_opt.as_deref() {
+    let cred_name = match env_var.as_deref() {
         Some(var) => format!("{}:{}:{}", name_prefix, integration_id, var),
         None => format!("{}:{}", name_prefix, integration_id),
     };
-
     let encrypted = crate::credentials::encrypt(key, plaintext);
-    let credential = db::create_credential(executor, &user.id, &cred_name, encrypted)
-        .await
-        .map_err(db_error)?;
-
-    Ok((integration_id.to_string(), env_var_opt, credential))
+    let credential = db::create_credential(executor, &user.id, &cred_name, encrypted).await?;
+    Ok((integration_id.to_string(), env_var, credential))
 }
 
 /// Flips `credential_status` "missing"→"set" on HTTP integrations referencing
-/// this credential by lookup name, emitting `IntegrationUpdated`. Best-effort
-/// — the credential is already persisted, so requests resolve regardless.
+/// this credential by lookup name. Best-effort: the credential is persisted,
+/// so requests resolve regardless.
 async fn upgrade_companion_http_integrations(
     state: &AppState,
     agent_id: &str,
@@ -83,16 +89,7 @@ async fn upgrade_companion_http_integrations(
     match db::upgrade_http_integrations_for_credential_lookup(&state.pool, credential_name).await {
         Ok(upgraded) => {
             for http_id in upgraded {
-                events::emit(
-                    &state.events,
-                    SystemEvent::IntegrationUpdated {
-                        id: http_id,
-                        agent_id: agent_id.to_string(),
-                        kind: "http".to_string(),
-                        fields_changed: vec!["credential_status".to_string()],
-                        by: crate::events::IntegrationActor::User(user.id.clone()),
-                    },
-                );
+                emit_updated(state, &http_id, agent_id, "http", "credential_status", user);
             }
         }
         Err(e) => {
@@ -106,59 +103,42 @@ async fn upgrade_companion_http_integrations(
     }
 }
 
-/// Registers with the supervisor once all credentials are collected
-/// (decrypt, build env, `supervisor.register`); status mirroring is its job.
+/// Registers with the supervisor once all credentials are collected; status
+/// mirroring is its job. A failed register does not 500: the row is `error`.
 async fn register_mcp_after_last_credential(
     state: &AppState,
     user: &User,
     agent_id: &str,
     integration_id: &str,
-) -> Result<(), Response> {
-    let integration = match db::get_integration(&state.pool, integration_id).await {
-        Ok(Some(i)) => i,
-        Ok(None) => {
-            return Err(error_response(
-                StatusCode::NOT_FOUND,
+) -> Result<(), ApiError> {
+    let integration = db::get_integration(&state.pool, integration_id)
+        .await?
+        .ok_or_else(|| {
+            ApiError::not_found(
                 "integration_not_found",
                 "MCP integration row vanished before register",
-            ));
-        }
-        Err(e) => return Err(db_error(e)),
-    };
+            )
+        })?;
     if crate::mcp::remote::is_remote(&integration) {
-        let started = match crate::mcp::remote::spec_from_row(
-            &state.pool,
-            &state.credential_key,
-            &integration,
-        )
-        .await
-        {
+        let started =
+            crate::mcp::remote::spec_from_row(&state.pool, &state.credential_key, &integration);
+        let started = match started.await {
             Ok(spec) => state.mcp.register_remote(spec).await.map(|_| ()),
             Err(e) => Err(e),
         };
         if let Err(e) = started {
             tracing::warn!(integration_id, error = %e, "remote mcp connect failed after credential");
         }
-        events::emit(
-            &state.events,
-            SystemEvent::IntegrationUpdated {
-                id: integration_id.to_string(),
-                agent_id: agent_id.to_string(),
-                kind: "mcp".to_string(),
-                fields_changed: vec!["status".to_string()],
-                by: crate::events::IntegrationActor::User(user.id.clone()),
-            },
-        );
+        emit_updated(state, integration_id, agent_id, "mcp", "status", user);
         return Ok(());
     }
     let command = match integration.config.get("command").and_then(|v| v.as_str()) {
         Some(c) if !c.is_empty() => c.to_string(),
         _ => {
-            return Err(error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
+            return Err(internal(
                 "mcp_config_invalid",
                 "MCP integration is missing `command` in config",
-            ));
+            ))
         }
     };
     let args: Vec<String> = integration
@@ -171,70 +151,39 @@ async fn register_mcp_after_last_credential(
                 .collect()
         })
         .unwrap_or_default();
-
-    // Map variants to distinct errors: db_error (list) vs credential_decrypt_failed.
-    let env = match crate::mcp::build_mcp_env_from_credentials(
+    let env = crate::mcp::build_mcp_env_from_credentials(
         &state.pool,
         &state.credential_key,
         integration_id,
     )
     .await
-    {
-        Ok(e) => e,
-        Err(crate::mcp::McpError::CredentialList { source, .. }) => return Err(db_error(source)),
-        Err(crate::mcp::McpError::CredentialDecrypt { source, .. }) => {
-            return Err(error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "credential_decrypt_failed",
-                &format!("MCP credential decrypt failed: {}", source),
-            ));
-        }
-        Err(e) => {
-            return Err(error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "mcp_env_build_failed",
-                &format!("MCP env build failed: {}", e),
-            ));
-        }
-    };
-
+    .map_err(|e| match e {
+        crate::mcp::McpError::CredentialList { source, .. } => source.into(),
+        crate::mcp::McpError::CredentialDecrypt { source, .. } => internal(
+            "credential_decrypt_failed",
+            format!("MCP credential decrypt failed: {}", source),
+        ),
+        e => internal(
+            "mcp_env_build_failed",
+            format!("MCP env build failed: {}", e),
+        ),
+    })?;
     let spec = crate::mcp::McpServerSpec {
         integration_id: integration_id.to_string(),
         command,
         args,
         env,
     };
-
-    // Emit IntegrationUpdated regardless of outcome so the visualizer refetches.
-    let emit_updated = || {
-        events::emit(
-            &state.events,
-            SystemEvent::IntegrationUpdated {
-                id: integration_id.to_string(),
-                agent_id: agent_id.to_string(),
-                kind: "mcp".to_string(),
-                fields_changed: vec!["status".to_string()],
-                by: crate::events::IntegrationActor::User(user.id.clone()),
-            },
+    if let Err(e) = state.mcp.register(spec).await {
+        tracing::warn!(
+            integration_id,
+            error = %e,
+            "mcp register failed after last credential collected; status=error"
         );
-    };
-
-    match state.mcp.register(spec).await {
-        Ok(_tools) => {
-            emit_updated();
-            Ok(())
-        }
-        Err(e) => {
-            // Don't 500 — credential accepted, MCP failed; row already `error`.
-            tracing::warn!(
-                integration_id,
-                error = %e,
-                "mcp register failed after last credential collected; status=error"
-            );
-            emit_updated();
-            Ok(())
-        }
     }
+    // Emit regardless of outcome so the visualizer refetches.
+    emit_updated(state, integration_id, agent_id, "mcp", "status", user);
+    Ok(())
 }
 
 /// HTTP-integration credential collection: encrypt + persist before the
@@ -246,7 +195,7 @@ pub(super) async fn handle_http_integration_credential(
     callback: &db::Callback,
     payload: &str,
 ) -> Result<(), Response> {
-    let (integration_id, _env_var, credential) = persist_credential_from_callback(
+    let (integration_id, _, credential) = persist_credential_from_callback(
         &state.pool,
         &state.credential_key,
         user,
@@ -254,23 +203,19 @@ pub(super) async fn handle_http_integration_credential(
         payload,
         "integration",
     )
-    .await?;
+    .await
+    .map_err(IntoResponse::into_response)?;
     // HTTP-only: flip credential FK + status atomically (MCP/watcher derive theirs).
-    if let Err(e) =
-        db::set_integration_credential(&state.pool, &integration_id, &credential.id).await
-    {
-        return Err(db_error(e));
-    }
-    // Emit so the status flip is observable without a refetch.
-    events::emit(
-        &state.events,
-        SystemEvent::IntegrationUpdated {
-            id: integration_id,
-            agent_id: agent_id.to_string(),
-            kind: "http".to_string(),
-            fields_changed: vec!["credential_status".to_string()],
-            by: crate::events::IntegrationActor::User(user.id.clone()),
-        },
+    db::set_integration_credential(&state.pool, &integration_id, &credential.id)
+        .await
+        .map_err(db_error)?;
+    emit_updated(
+        state,
+        &integration_id,
+        agent_id,
+        "http",
+        "credential_status",
+        user,
     );
     Ok(())
 }
@@ -284,21 +229,30 @@ pub(super) async fn handle_collected_env_credential(
     purpose: CredentialPurpose,
     payload: &str,
 ) -> Result<(), Response> {
+    match store_env_credential(state, user, agent_id, callback, purpose, payload).await {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(super::callback_already_resolved()),
+        Err(e) => Err(e.into_response()),
+    }
+}
+
+/// `Ok(false)` when another answer already claimed the callback.
+async fn store_env_credential(
+    state: &AppState,
+    user: &User,
+    agent_id: &str,
+    callback: &db::Callback,
+    purpose: CredentialPurpose,
+    payload: &str,
+) -> Result<bool, ApiError> {
     let kind = match purpose {
         CredentialPurpose::Mcp => "mcp",
         CredentialPurpose::Watcher => "watcher",
         CredentialPurpose::Integration => unreachable!(),
     };
-    let mut tx = state
-        .pool
-        .begin_with("BEGIN IMMEDIATE")
-        .await
-        .map_err(db_error)?;
-    if !db::claim_callback_answer(&mut tx, &callback.id)
-        .await
-        .map_err(db_error)?
-    {
-        return Err(super::callback_already_resolved());
+    let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
+    if !db::claim_callback_answer(&mut tx, &callback.id).await? {
+        return Ok(false);
     }
     let (integration_id, env_var, credential) = persist_credential_from_callback(
         &mut *tx,
@@ -314,11 +268,9 @@ pub(super) async fn handle_collected_env_credential(
             .bind(&integration_id)
             .bind(kind)
             .fetch_one(&mut *tx)
-            .await
-            .map_err(db_error)?;
+            .await?;
     if !integration_exists {
-        return Err(error_response(
-            StatusCode::NOT_FOUND,
+        return Err(ApiError::not_found(
             "integration_not_found",
             "Integration not found",
         ));
@@ -341,39 +293,31 @@ pub(super) async fn handle_collected_env_credential(
         .bind(chrono::Utc::now().timestamp())
         .bind(&integration_id)
         .execute(&mut *tx)
-        .await
-        .map_err(db_error)?;
+        .await?;
     }
     let collected = purpose.agent_history_hint();
-    db::set_callback_response_payload(&mut *tx, &callback.id, collected)
-        .await
-        .map_err(db_error)?;
+    db::set_callback_response_payload(&mut *tx, &callback.id, collected).await?;
     let mcp_ready = purpose == CredentialPurpose::Mcp
-        && db::mcp_credentials_ready(&mut tx, &integration_id)
-            .await
-            .map_err(db_error)?;
-    tx.commit().await.map_err(db_error)?;
+        && db::mcp_credentials_ready(&mut tx, &integration_id).await?;
+    tx.commit().await?;
     super::emit_callback_fulfilled(state, callback, collected);
     upgrade_companion_http_integrations(state, agent_id, user, &credential.name).await;
     if mcp_ready {
-        return register_mcp_and_seed_watchers(state, user, agent_id, &integration_id).await;
+        register_mcp_and_seed_watchers(state, user, agent_id, &integration_id).await?;
+        return Ok(true);
     }
     if purpose == CredentialPurpose::Watcher {
-        crate::watcher::seed_if_credentials_ready(&state.pool, &integration_id)
-            .await
-            .map_err(db_error)?;
+        crate::watcher::seed_if_credentials_ready(&state.pool, &integration_id).await?;
     }
-    events::emit(
-        &state.events,
-        SystemEvent::IntegrationUpdated {
-            id: integration_id,
-            agent_id: agent_id.to_string(),
-            kind: kind.to_string(),
-            fields_changed: vec!["credential_status".to_string()],
-            by: crate::events::IntegrationActor::User(user.id.clone()),
-        },
+    emit_updated(
+        state,
+        &integration_id,
+        agent_id,
+        kind,
+        "credential_status",
+        user,
     );
-    Ok(())
+    Ok(true)
 }
 
 async fn register_mcp_and_seed_watchers(
@@ -381,7 +325,7 @@ async fn register_mcp_and_seed_watchers(
     user: &User,
     agent_id: &str,
     integration_id: &str,
-) -> Result<(), Response> {
+) -> Result<(), ApiError> {
     register_mcp_after_last_credential(state, user, agent_id, integration_id).await?;
     // Seed watchers whose credential_refs now resolve; pending ones stay parked.
     match crate::watcher::watchers_dependent_on_mcp(&state.pool, integration_id).await {

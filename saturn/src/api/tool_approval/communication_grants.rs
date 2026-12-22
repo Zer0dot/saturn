@@ -1,10 +1,10 @@
 //! Operator-only management of destination consent for a trusted communication operation.
 
-use crate::api::{error_response, AppState};
+use crate::api::{ApiError, AppState};
 use crate::tools::http_integration::communication_grants::{self, GrantError};
 use axum::extract::{rejection::JsonRejection, Path, State};
 use axum::http::{header, StatusCode};
-use axum::response::{IntoResponse, Response};
+use axum::response::IntoResponse;
 use axum::{routing::get, Json, Router};
 use serde::de::{value::MapAccessDeserializer, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -46,63 +46,59 @@ fn grant_object<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Grant, D::
     deserializer.deserialize_map(GrantObject)
 }
 
-async fn get_grant(State(state): State<AppState>, Path(integration_id): Path<String>) -> Response {
-    match communication_grants::get(&state.pool, &integration_id).await {
-        Ok(allow_any_destination) => (
-            [(header::CACHE_CONTROL, "no-store")],
-            Json(Grant {
-                allow_any_destination,
-            }),
-        )
-            .into_response(),
-        Err(error) => grant_error(error),
-    }
+async fn get_grant(
+    State(state): State<AppState>,
+    Path(integration_id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let allow_any_destination = communication_grants::get(&state.pool, &integration_id).await?;
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(Grant {
+            allow_any_destination,
+        }),
+    ))
 }
 
 async fn put_grant(
     State(state): State<AppState>,
     Path(integration_id): Path<String>,
     body: Result<Json<GrantUpdate>, JsonRejection>,
-) -> Response {
+) -> Result<StatusCode, ApiError> {
     if !matches!(
         body,
         Ok(Json(GrantUpdate(Grant {
             allow_any_destination: true
         })))
     ) {
-        return error_response(
-            StatusCode::BAD_REQUEST,
+        return Err(ApiError::bad_request(
             "invalid_body",
             "expected {\"allow_any_destination\": true}",
-        );
+        ));
     }
-    match communication_grants::put(&state.pool, &integration_id).await {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(error) => grant_error(error),
-    }
+    communication_grants::put(&state.pool, &integration_id).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn delete_grant(
     State(state): State<AppState>,
     Path(integration_id): Path<String>,
-) -> Response {
-    match communication_grants::delete(&state.pool, &integration_id).await {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(error) => grant_error(error),
-    }
+) -> Result<StatusCode, ApiError> {
+    communication_grants::delete(&state.pool, &integration_id).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
-fn grant_error(error: GrantError) -> Response {
-    match error {
-        GrantError::InvalidTarget => error_response(
-            StatusCode::NOT_FOUND,
-            "communication_connector_not_found",
-            "Eligible communication operation not found",
-        ),
-        GrantError::Storage => error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "db_error",
-            "Internal database error",
-        ),
+impl From<GrantError> for ApiError {
+    fn from(error: GrantError) -> Self {
+        match error {
+            GrantError::InvalidTarget => ApiError::not_found(
+                "communication_connector_not_found",
+                "Eligible communication operation not found",
+            ),
+            GrantError::Storage => ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "db_error",
+                "Internal database error",
+            ),
+        }
     }
 }

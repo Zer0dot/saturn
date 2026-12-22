@@ -1,5 +1,6 @@
 #[path = "../common/mod.rs"]
 mod common;
+mod support;
 
 mod discord_access;
 mod integrations;

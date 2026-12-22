@@ -11,9 +11,8 @@ use super::utilities::coalesce_consecutive_user_messages;
 use super::{ExecutorContext, ExecutorError};
 
 impl ExecutorContext {
-    /// Step 3: assemble prompt+history+batch; each message is its own FIFO
-    /// turn. Also returns how many batch items were newly appended — zero
-    /// means every item was already persisted by a prior partial attempt.
+    /// Prompt + history + batch, each message its own FIFO turn, and how many
+    /// items were newly appended (zero: a prior attempt persisted them all).
     /// `history` must already be referenced and provider-normalized.
     pub(super) async fn build_message_history(
         &self,
@@ -96,27 +95,19 @@ impl ExecutorContext {
         let mut messages = vec![ChatMessage::system(standing.render(None))];
         messages.extend(history);
 
-        // Skip messages a prior partial attempt persisted; loaded history has them.
         let to_append = self
             .retry_read(&agent.id, retry, interrupt_rx, || {
                 select_batch_items_to_append(&self.pool, &agent.id, batch)
             })
             .await?;
+        let target = self.media_target().await;
         for &idx in &to_append {
             let item = &batch[idx];
             let message = &item.message;
-            // History stores filename placeholders; outgoing keeps binaries only
-            // for capable models, else degrades them to a path reference.
-            // No positional labels: text-class attachments yield no Binary part,
-            // so a per-attachment list misaligns — `binary.name` (the same
-            // upload basename) labels each placeholder instead.
-            let (user_msg_stripped, outgoing) = split_binary_message(
-                item.user_parts.clone(),
-                self.media_target().await,
-                &self.uploads_dir,
-                &[],
-                &[],
-            );
+            // Placeholders are labelled by `binary.name`, never by position:
+            // text-class attachments yield no Binary part.
+            let (user_msg_stripped, outgoing) =
+                split_binary_message(item.user_parts.clone(), target, &self.uploads_dir, &[], &[]);
             self.history_append_and_emit(
                 &agent.id,
                 &user_msg_stripped,
@@ -131,8 +122,7 @@ impl ExecutorContext {
             let idle = self.tools_config.bash.idle_process_reap_secs;
             let note =
                 crate::agent_processes::changed_note(&self.pool, &agent.id, &leaders, idle).await;
-            // Its own runtime row, so later turns replay it at the same spot and
-            // the cached prefix holds.
+            // Its own row, so later turns replay it in place and the cache holds.
             if let Some(note) = note {
                 let note = ChatMessage::user(note);
                 match self
@@ -145,9 +135,8 @@ impl ExecutorContext {
             }
         }
 
-        // Merge adjacent user turns: a silent priority interrupt can leave two
-        // consecutive user roles, which some providers reject. Content-blind.
-        // Process notes always follow a user turn; merging those is expected.
+        // Some providers reject consecutive user turns (silent priority merge).
+        // Process notes always follow a user turn; only other merges warn.
         let note_merges = messages
             .windows(2)
             .filter(|pair| {
@@ -213,8 +202,8 @@ impl StandingInstructions {
         executor: &ExecutorContext,
         recover: bool,
     ) -> std::io::Result<bool> {
-        // Leave space for a bounded history receipt only in the last-resort
-        // projection. Full instructions are always tried unchanged first.
+        // Full instructions are tried first; only the last-resort projection
+        // reserves room for a bounded history receipt.
         let mandatory = self.render(Some(("", "")));
         let check =
             |text: &str, limit| ingress::check_costs([self.cost(text)], tools, limit).map(|_| ());
@@ -339,9 +328,8 @@ fn append_tool_loadout<'a>(
     }
 }
 
-/// Append the operator-controlled prompt paragraphs in fixed order: global
-/// settings addendum, operator mounts note, per-agent addendum. Each empty or
-/// absent value is skipped so the prompt stays byte-identical when unset.
+/// Operator paragraphs in fixed order; empty or absent ones are skipped so
+/// the prompt stays byte-identical when unset.
 fn append_operator_paragraphs(
     prompt: &mut String,
     settings_addendum: Option<&str>,
@@ -383,22 +371,13 @@ async fn select_batch_items_to_append(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::{self, MessageSender};
+    use crate::db::MessageSender;
 
-    async fn mem_pool() -> sqlx::SqlitePool {
-        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
-        db::run_migrations(&pool).await.unwrap();
-        pool
-    }
-
-    async fn make_agent(pool: &sqlx::SqlitePool) -> String {
-        db::create_agent(pool, db::NewAgent::new("alpha"))
+    async fn queued(pool: &sqlx::SqlitePool, to: &str, payload: &str) -> BatchItem {
+        let sender = MessageSender::User("u1".into());
+        let message = db::create_message(pool, db::NewMessage::new(&sender, to, payload))
             .await
-            .unwrap()
-            .id
-    }
-
-    fn batch_item(message: db::Message) -> BatchItem {
+            .unwrap();
         BatchItem {
             message,
             user_parts: Vec::new(),
@@ -406,22 +385,12 @@ mod tests {
         }
     }
 
-    async fn user_msg(pool: &sqlx::SqlitePool, to: &str, payload: &str) -> db::Message {
-        db::create_message(
-            pool,
-            db::NewMessage::new(&MessageSender::User("u1".into()), to, payload),
-        )
-        .await
-        .unwrap()
-    }
-
     #[tokio::test]
     async fn shared_approval_schema_never_grants_forks_a_retry() {
         use super::super::tool_approval_retry::turn_user;
-        let pool = mem_pool().await;
-        let id = make_agent(&pool).await;
-        let mut agent = db::get_agent(&pool, &id).await.unwrap().unwrap();
-        let batch = [batch_item(user_msg(&pool, &id, "work").await)];
+        let pool = crate::test_support::pool().await;
+        let mut agent = crate::test_support::agent(&pool, "alpha").await;
+        let batch = [queued(&pool, &agent.id, "work").await];
         assert_eq!(turn_user(&agent, &batch), Some("u1"));
         agent.ephemeral_parent_id = Some("parent".into());
         assert_eq!(turn_user(&agent, &batch), None);
@@ -431,42 +400,33 @@ mod tests {
     }
 
     #[test]
-    fn no_mounts_note_leaves_prompt_unchanged() {
-        let mut prompt = String::from("BASE");
-        append_operator_paragraphs(&mut prompt, None, None, None);
-        assert_eq!(prompt, "BASE", "absent operator text must not touch prompt");
-
-        let mut empty = String::from("BASE");
-        append_operator_paragraphs(&mut empty, Some(""), Some(""), Some(""));
-        assert_eq!(empty, "BASE", "empty operator text must not touch prompt");
-    }
-
-    #[test]
-    fn mounts_note_appended_verbatim_as_paragraph() {
+    fn operator_paragraphs_append_in_order_and_skip_empty_text() {
         let note = "Host dirs mounted at /data/workspace/docs (read-only).";
-        let mut prompt = String::from("BASE");
-        append_operator_paragraphs(&mut prompt, None, Some(note), None);
-        assert_eq!(prompt, format!("BASE\n\n{note}"));
-    }
-
-    #[test]
-    fn mounts_note_coexists_with_settings_and_agent_addenda() {
-        let mut prompt = String::from("BASE");
-        append_operator_paragraphs(&mut prompt, Some("SETTINGS"), Some("MOUNTS"), Some("AGENT"));
-        assert_eq!(
-            prompt, "BASE\n\nSETTINGS\n\nMOUNTS\n\nAGENT",
-            "order is settings addendum, mounts note, per-agent prompt"
-        );
+        for (settings, mounts, agent, expected) in [
+            (None, None, None, "BASE".to_string()),
+            (Some(""), Some(""), Some(""), "BASE".to_string()),
+            (None, Some(note), None, format!("BASE\n\n{note}")),
+            (
+                Some("SETTINGS"),
+                Some("MOUNTS"),
+                Some("AGENT"),
+                "BASE\n\nSETTINGS\n\nMOUNTS\n\nAGENT".to_string(),
+            ),
+        ] {
+            let mut prompt = String::from("BASE");
+            append_operator_paragraphs(&mut prompt, settings, mounts, agent);
+            assert_eq!(prompt, expected);
+        }
     }
 
     #[tokio::test]
-    async fn append_filter_keeps_all_fifo_when_none_persisted() {
-        let pool = mem_pool().await;
-        let agent = make_agent(&pool).await;
-        let m0 = user_msg(&pool, &agent, "first").await;
-        let m1 = user_msg(&pool, &agent, "second").await;
-        let batch = vec![batch_item(m0), batch_item(m1)];
-
+    async fn append_filter_skips_only_already_persisted_messages_in_fifo_order() {
+        let pool = crate::test_support::pool().await;
+        let agent = crate::test_support::agent(&pool, "alpha").await.id;
+        let batch = vec![
+            queued(&pool, &agent, "first").await,
+            queued(&pool, &agent, "second").await,
+        ];
         let idxs = select_batch_items_to_append(&pool, &agent, &batch)
             .await
             .unwrap();
@@ -475,27 +435,17 @@ mod tests {
             vec![0, 1],
             "every fresh message appends, in FIFO order"
         );
-    }
 
-    #[tokio::test]
-    async fn append_filter_skips_already_persisted_message() {
-        let pool = mem_pool().await;
-        let agent = make_agent(&pool).await;
-        let m0 = user_msg(&pool, &agent, "first").await;
-        let m1 = user_msg(&pool, &agent, "second").await;
-
-        // Prior partial attempt already persisted the head's history row.
+        // A prior partial attempt already persisted the head's history row.
         db::append_history_message(
             &pool,
             &agent,
-            &genai::chat::ChatMessage::user("first"),
-            Some(&m0.id),
+            &ChatMessage::user("first"),
+            Some(&batch[0].message.id),
             Some("user:u1:User One"),
         )
         .await
         .unwrap();
-
-        let batch = vec![batch_item(m0), batch_item(m1)];
         let idxs = select_batch_items_to_append(&pool, &agent, &batch)
             .await
             .unwrap();

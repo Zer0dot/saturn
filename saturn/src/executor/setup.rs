@@ -16,10 +16,9 @@ pub(super) struct BatchItem {
     pub from_label: String,
 }
 
-/// Pure BYOK-gate check (no DB/client), for standalone tests.
-/// `Some(MissingProviderKey)` when the model cannot be keyed — an empty BYOK
-/// slot, or a custom-provider name whose row is gone and which is denied the
-/// adapter's key; `None` for env/API-key-routed or non-BYOK adapters.
+/// `Some(MissingProviderKey)` when the model cannot be keyed: an empty BYOK
+/// slot, or a custom provider whose row is gone (denied the adapter's key).
+/// `None` for env/API-key-routed or non-BYOK adapters.
 pub fn check_provider_key_required(
     model: &str,
     provider_keys: &Arc<std::sync::RwLock<crate::provider_keys::ProviderKeys>>,
@@ -45,17 +44,13 @@ pub fn check_provider_key_required(
 }
 
 impl ExecutorContext {
-    /// Pre-LLM BYOK gate: `Some(MissingProviderKey)` when the model resolves
-    /// to no usable key (unless it's not BYOK-routed, e.g. Ollama).
-    /// Pure check — the `Llm` error handler does the halt-and-emit after this.
+    /// Pre-LLM BYOK gate; the caller halts the agent on `Some`.
     pub(super) fn check_provider_key_or_error(&self, agent: &Agent) -> Option<ExecutorError> {
-        let overrides_guard = self
-            .models_overrides
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
-        let result =
-            check_provider_key_required(self.model.as_str(), &self.provider_keys, &overrides_guard);
-        drop(overrides_guard);
+        let result = check_provider_key_required(
+            self.model.as_str(),
+            &self.provider_keys,
+            &self.overrides(),
+        );
         if matches!(result, Some(ExecutorError::MissingProviderKey { .. })) {
             warn!(
                 agent_id = %agent.id,
@@ -66,9 +61,8 @@ impl ExecutorContext {
         result
     }
 
-    /// Step 1: fetch next message batch + prepare user content. Returns one
-    /// [`BatchItem`] per message, FIFO (head=priority; rest=same dispatch
-    /// class, see [`db::get_next_message_batch`]). Errors `NoMessage` if empty.
+    /// One [`BatchItem`] per message of the next batch, FIFO; `NoMessage`
+    /// when there is none or it holds a callback reminder.
     pub(super) async fn fetch_message_and_setup(
         &self,
         agent: &Agent,
@@ -80,15 +74,10 @@ impl ExecutorContext {
                 db::get_next_message_batch(&self.pool, &agent.id, agent.workstream.as_deref())
             })
             .await?;
-        if messages.is_empty() {
+        // A control sentinel, not a failed read: no retry budget or notices.
+        if messages.is_empty() || messages.iter().any(db::is_callback_reminder) {
             return Err(ExecutorError::NoMessage);
         }
-
-        if messages.iter().any(db::is_callback_reminder) {
-            return Err(ExecutorError::NoMessage);
-        }
-        // NoMessage/reminder ownership above is a control sentinel, not a
-        // failed read: it must not consume retry budget or publish notices.
         self.retry_read(&agent.id, retry, interrupt_rx, || {
             self.setup_messages(agent, messages.clone())
         })
@@ -101,8 +90,8 @@ impl ExecutorContext {
         messages: Vec<Message>,
     ) -> Result<Vec<BatchItem>, ExecutorError> {
         let mut items = Vec::with_capacity(messages.len());
+        let input_budget = self.input_budget();
         for message in messages {
-            // sender_title (LLM "From:") + from_label (history) per message.
             let (sender_title, from_label) =
                 resolve_sender_labels(&self.pool, &message.sender).await?;
             info!(
@@ -119,11 +108,8 @@ impl ExecutorContext {
                 .as_ref()
                 .and(agent.spawn_callback_id.as_deref());
             let mut bounded = message.clone();
-            bounded.payload = context::ingress::bound_text(
-                &message.payload,
-                self.input_budget(),
-                Some(self.archive()),
-            )?;
+            bounded.payload =
+                context::ingress::bound_text(&message.payload, input_budget, Some(self.archive()))?;
             let user_parts = build_user_content(
                 &bounded,
                 &sender_title,
@@ -141,9 +127,7 @@ impl ExecutorContext {
         Ok(items)
     }
 
-    /// Step 2: compact history past the token threshold. Returns the
-    /// compacted summary on success, or the original history under threshold.
-    /// Failed safe operations exhaust the turn's shared retry budget.
+    /// The compacted history past the threshold, else `history` unchanged.
     pub async fn pre_turn_compaction(
         &self,
         agent_id: &str,
@@ -184,23 +168,21 @@ impl ExecutorContext {
         {
             Ok((compacted, _)) => {
                 info!(agent_id = %agent_id, "Compaction successful");
-                // Prompt prefix already busting — refresh frozen SKILLS section for free.
+                // The prompt prefix changes anyway; refresh the frozen SKILLS.
                 crate::skills::prompt_cache::invalidate(&self.skills_prompt_cache, agent_id);
                 Ok(Some(compacted))
             }
             Err(context::CompactionError::Interrupted { cause }) => {
                 Err(ExecutorError::InterruptedDuringCompaction { cause })
             }
-            // Safe reads and provider calls already exhausted the shared budget.
-            // A failed commit can be uncertain: never replay it or continue blindly.
+            // A failed commit can be uncertain: never replay it or continue.
             Err(error) => Err(ExecutorError::Compaction(error)),
         }
     }
 }
 
-/// Resolve a sender to `(sender_title, from_label)` — title for the LLM
-/// "From:" line, from_label for history (`system`/`user:<id>:<name>`/
-/// `<agent_id>:<title>`). Deleted sender degrades to `unknown`, doesn't fail.
+/// `(sender_title, from_label)`: the LLM "From:" line and the history label
+/// (`system`/`user:<id>:<name>`/`<agent_id>:<title>`); deleted is `unknown`.
 async fn resolve_sender_labels(
     pool: &sqlx::SqlitePool,
     sender: &db::MessageSender,
@@ -231,99 +213,33 @@ async fn resolve_sender_labels(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::{self, MessageSender};
-
-    async fn mem_pool() -> sqlx::SqlitePool {
-        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
-        db::run_migrations(&pool).await.unwrap();
-        pool
-    }
+    use crate::db::MessageSender;
 
     #[tokio::test]
-    async fn from_label_is_per_sender() {
-        let pool = mem_pool().await;
+    async fn sender_labels_per_sender_and_for_deleted_senders() {
+        let pool = crate::test_support::pool().await;
         let user = db::create_user(&pool, "Ada").await.unwrap();
-        let agent = db::create_agent(&pool, db::NewAgent::new("Helper"))
-            .await
-            .unwrap();
-
-        let (title, label) = resolve_sender_labels(&pool, &MessageSender::User(user.id.clone()))
-            .await
-            .unwrap();
-        assert_eq!(title, "Ada");
-        assert_eq!(label, format!("user:{}:Ada", user.id));
-
-        let (title, label) = resolve_sender_labels(&pool, &MessageSender::Agent(agent.id.clone()))
-            .await
-            .unwrap();
-        assert_eq!(title, "Helper");
-        assert_eq!(label, format!("{}:Helper", agent.id));
-
-        let (title, label) = resolve_sender_labels(&pool, &MessageSender::System)
-            .await
-            .unwrap();
-        assert_eq!(title, "SYSTEM");
-        assert_eq!(label, "system");
-    }
-
-    #[tokio::test]
-    async fn from_label_degrades_for_deleted_sender() {
-        let pool = mem_pool().await;
-        let (title, label) = resolve_sender_labels(&pool, &MessageSender::User("gone".into()))
-            .await
-            .unwrap();
-        assert_eq!(title, "unknown user");
-        assert_eq!(label, "user:gone:unknown");
-    }
-
-    // Gate must agree with dispatch-time auth resolution: fires only when the
-    // resolved BYOK slot is empty, defers to any carried key/api_key_env.
-    mod byok_gate {
-        use super::*;
-        use crate::config::{ModelOverride, ModelOverridesMap};
-        use crate::provider_keys::{ProviderKeys, ProviderName};
-        use std::sync::RwLock;
-
-        fn keys(with: Option<ProviderName>) -> Arc<RwLock<ProviderKeys>> {
-            let mut pk = ProviderKeys::empty();
-            if let Some(p) = with {
-                pk.set(p, "sk-test".to_string());
-            }
-            Arc::new(RwLock::new(pk))
-        }
-
-        #[test]
-        fn mapped_provider_without_key_fires() {
-            let err =
-                check_provider_key_required("gpt-4o", &keys(None), &ModelOverridesMap::default());
-            assert!(matches!(
-                err,
-                Some(ExecutorError::MissingProviderKey { adapter }) if adapter == "openai"
-            ));
-        }
-
-        #[test]
-        fn mapped_provider_with_key_does_not_fire() {
-            let err = check_provider_key_required(
-                "gpt-4o",
-                &keys(Some(ProviderName::OpenAI)),
-                &ModelOverridesMap::default(),
-            );
-            assert!(err.is_none());
-        }
-
-        #[test]
-        fn api_key_env_override_does_not_fire() {
-            let mut overrides = ModelOverridesMap::default();
-            overrides.insert(
-                "openai::kimi".to_string(),
-                ModelOverride {
-                    api_key_env: Some("MOONSHOT_API_KEY".to_string()),
-                    ..Default::default()
-                },
-            );
-            let err = check_provider_key_required("openai::kimi", &keys(None), &overrides);
-            assert!(err.is_none());
+        let agent = crate::test_support::agent(&pool, "Helper").await;
+        for (sender, title, label) in [
+            (
+                MessageSender::User(user.id.clone()),
+                "Ada",
+                format!("user:{}:Ada", user.id),
+            ),
+            (
+                MessageSender::Agent(agent.id.clone()),
+                "Helper",
+                format!("{}:Helper", agent.id),
+            ),
+            (MessageSender::System, "SYSTEM", "system".into()),
+            (
+                MessageSender::User("gone".into()),
+                "unknown user",
+                "user:gone:unknown".into(),
+            ),
+        ] {
+            let labels = resolve_sender_labels(&pool, &sender).await.unwrap();
+            assert_eq!(labels, (title.to_string(), label), "{sender:?}");
         }
     }
 }

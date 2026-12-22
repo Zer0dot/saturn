@@ -2,21 +2,16 @@
 //! is substituted only when requests are built, and never surfaces in tool
 //! results, the integration API, error text or logs.
 
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use axum::http::Method;
-use saturn::config::Config;
 use saturn::db;
 use saturn::mcp::McpSupervisor;
-use saturn::tools::{execute_tool, ToolContext, ToolResult};
 use serde_json::{json, Value};
-use tokio::sync::broadcast;
-use tower::ServiceExt;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
-use crate::common;
+use super::support::{seed_attached, status_of};
+use crate::common::{self, exec_tool, Api, ToolResultExt};
 
 const SECRET: &str = "s3cr/t-Zq9";
 const ENCODED: &str = "s3cr%2Ft-Zq9";
@@ -116,95 +111,53 @@ async fn server(fail: bool) -> (MockServer, String) {
     (mock, url)
 }
 
-async fn call(pool: &sqlx::SqlitePool, agent_id: &str, tool: &str, args: Value) -> ToolResult {
-    let config = Config::default();
-    let ctx = ToolContext {
-        pool,
-        agent_id,
-        config: &config.tools,
-        workspace: &config.workspace,
-        limits: &config.limits,
-        skills: &config.skills,
-        mcp_config: &config.mcp,
-        api: &config.api,
-        events: &broadcast::channel(32).0,
-        sandbox: &Default::default(),
-        protected_paths: &Default::default(),
-        uploads_dir: ".",
-        injected_integrations: &[],
-        resolved_tiers: &config.resolve_tiers().unwrap(),
-        workspace_dir: None,
-        shared_dir: None,
-        github: None,
-        github_config: &config.github,
-        credential_key: &common::test_credential_key(),
-        mcp: &McpSupervisor::new(pool.clone(), Default::default()),
-        demos: Default::default(),
-        mcp_namespace_map: &HashMap::new(),
-        ephemeral_parent_id: None,
-        is_skill_scout: false,
-        interrupt_map: &Default::default(),
-        sync_parked: &saturn::skills::sync_wait::new_parked(),
-        watcher_runtime: &saturn::watcher::WatcherRuntime::new(),
-    };
-    execute_tool(&ctx, tool, &args).await
-}
-
-async fn status_of(pool: &sqlx::SqlitePool, id: &str) -> String {
-    let row = db::get_integration(pool, id).await.unwrap().unwrap();
-    row.config["status"].as_str().unwrap_or("").to_string()
+/// An attached `mcp` row at `url` whose TOKEN credential holds [`SECRET`].
+async fn row_with_secret(pool: &sqlx::SqlitePool, url: &str, extra: Value) -> db::Integration {
+    let agent = common::create_test_agent(pool, "owner", None).await;
+    let mut config = json!({"kind": "mcp", "server_target": url, "server_kind": "http",
+        "status": "connecting", "credential_status": "set", "env_var_names": ["TOKEN"]});
+    for (key, value) in extra.as_object().unwrap() {
+        config[key] = value.clone();
+    }
+    let row = seed_attached(pool, "mcp", &agent.id, "bubbles", config).await;
+    common::insert_user(pool, "u1", "u1").await;
+    let key = common::test_credential_key();
+    let name = format!("mcp:{}:TOKEN", row.id);
+    let blob = saturn::credentials::encrypt(&key, SECRET);
+    db::create_credential(pool, "u1", &name, blob)
+        .await
+        .unwrap();
+    row
 }
 
 #[tokio::test]
 async fn url_secret_is_asked_of_the_user_and_substituted_only_on_requests() {
     logs();
-    let (app, pool, cookie) = common::test_app_authed().await;
+    let (api, pool) = Api::authed().await;
     let agent = common::create_test_agent(&pool, "owner", None).await;
     let (mock, url) = server(false).await;
 
-    let result = call(
-        &pool,
-        &agent.id,
-        "create_remote_mcp_integration",
-        json!({"name": "bubbles", "url": url,
-               "credential_prompts": {"TOKEN": "the token from your bubbles profile"}}),
-    )
-    .await;
-    let ToolResult::Success(body) = result else {
-        panic!("tool failed: {}", text(&result));
-    };
+    let args = json!({"name": "bubbles", "url": url,
+        "credential_prompts": {"TOKEN": "the token from your bubbles profile"}});
+    let body = exec_tool(&pool, &agent.id, "create_remote_mcp_integration", args)
+        .await
+        .ok();
     assert_eq!(body["status"], "pending_credentials");
-    let callback_id = body["pending_credentials"][0]["callback_id"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let callback_id = body["pending_credentials"][0]["callback_id"].clone();
     let integration_id = body["integration_id"].as_str().unwrap().to_string();
 
     let answer = json!({"payload": SECRET, "callback_id": callback_id});
-    let resp = app
-        .clone()
-        .oneshot(
-            axum::http::Request::builder()
-                .method(Method::POST)
-                .uri(format!("/api/v1/agents/{}/inbox", agent.id))
-                .header("content-type", "application/json")
-                .header("Cookie", &cookie)
-                .body(axum::body::Body::from(answer.to_string()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert!(resp.status().is_success(), "{}", resp.status());
-    let answered = common::body_json(resp).await.to_string();
-    assert_hidden(&answered, "callback answer response");
+    let reply = api
+        .post(&format!("/api/v1/agents/{}/inbox", agent.id), answer)
+        .await;
+    assert!(reply.status.is_success(), "{}", reply.status);
+    assert_hidden(&reply.text, "callback answer response");
 
-    for _ in 0..100 {
-        if status_of(&pool, &integration_id).await == "connected" {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
-    assert_eq!(status_of(&pool, &integration_id).await, "connected");
+    common::wait_until("url-secret MCP connects", common::WAIT_DEADLINE, || {
+        let (pool, id) = (&pool, &integration_id);
+        async move { status_of(pool, id).await == "connected" }
+    })
+    .await;
     let hits = mock.received_requests().await.unwrap();
     assert!(hits
         .iter()
@@ -215,13 +168,7 @@ async fn url_secret_is_asked_of_the_user_and_substituted_only_on_requests() {
         format!("/api/v1/agents/{}/integrations/{integration_id}", agent.id),
         "/api/v1/integrations".to_string(),
     ] {
-        let resp = app
-            .clone()
-            .oneshot(common::req(Method::GET, &uri, &cookie))
-            .await
-            .unwrap();
-        let text = common::body_json(resp).await.to_string();
-        assert_hidden(&text, &uri);
+        assert_hidden(&api.get(&uri).await.text, &uri);
     }
     let row = db::get_integration(&pool, &integration_id)
         .await
@@ -241,30 +188,8 @@ async fn connect_errors_redact_the_url_secret() {
     let pool = common::test_pool().await;
     let supervisor = McpSupervisor::new(pool.clone(), Default::default());
     let (_mock, url) = server(true).await;
-    let agent = common::create_test_agent(&pool, "owner", None).await;
-    let config = json!({"kind": "mcp", "server_target": url, "server_kind": "http",
-        "status": "connecting", "credential_status": "set", "auth": "oauth",
-        "env_var_names": ["TOKEN"]});
-    let row = db::create_attached_integration(
-        &pool,
-        &db::NewAttachedIntegration::by_agent("mcp", "bubbles", &config.to_string(), &agent.id),
-    )
-    .await
-    .unwrap();
-    sqlx::query("INSERT INTO users (id, display_name, created_at) VALUES ('u1', 'u1', 0)")
-        .execute(&pool)
-        .await
-        .unwrap();
+    let row = row_with_secret(&pool, &url, json!({"auth": "oauth"})).await;
     let key = common::test_credential_key();
-    db::create_credential(
-        &pool,
-        "u1",
-        &format!("mcp:{}:TOKEN", row.id),
-        saturn::credentials::encrypt(&key, SECRET),
-    )
-    .await
-    .unwrap();
-
     let spec = saturn::mcp::remote::spec_from_row(&pool, &key, &row)
         .await
         .unwrap();
@@ -288,18 +213,11 @@ async fn placeholder_outside_path_or_query_creates_nothing() {
         "https:///{credential:TOKEN}/mcp",
         "https:////{credential:TOKEN}/mcp",
     ] {
-        let result = call(
-            &pool,
-            &agent.id,
-            "create_remote_mcp_integration",
-            json!({"name": "bad", "url": url}),
-        )
-        .await;
-        assert!(
-            matches!(result, ToolResult::Error(ref m) if m.contains("url rejected")),
-            "{}",
-            text(&result)
-        );
+        let args = json!({"name": "bad", "url": url});
+        let error = exec_tool(&pool, &agent.id, "create_remote_mcp_integration", args)
+            .await
+            .err();
+        assert!(error.contains("url rejected"), "{url}: {error}");
     }
     assert!(db::get_integrations_for_agent(&pool, &agent.id)
         .await
@@ -307,41 +225,13 @@ async fn placeholder_outside_path_or_query_creates_nothing() {
         .is_empty());
 }
 
-fn text(result: &ToolResult) -> String {
-    match result {
-        ToolResult::Success(value) => value.to_string(),
-        ToolResult::Error(message) => message.clone(),
-        _ => "binary result".into(),
-    }
-}
-
 #[tokio::test]
 async fn tool_results_and_tool_errors_redact_the_url_secret() {
     let pool = common::test_pool().await;
     let supervisor = McpSupervisor::new(pool.clone(), Default::default());
     let (_mock, url) = server(false).await;
-    let agent = common::create_test_agent(&pool, "owner", None).await;
-    let config = json!({"kind": "mcp", "server_target": url, "server_kind": "http",
-        "status": "connecting", "credential_status": "set", "env_var_names": ["TOKEN"]});
-    let row = db::create_attached_integration(
-        &pool,
-        &db::NewAttachedIntegration::by_agent("mcp", "bubbles", &config.to_string(), &agent.id),
-    )
-    .await
-    .unwrap();
-    sqlx::query("INSERT INTO users (id, display_name, created_at) VALUES ('u1', 'u1', 0)")
-        .execute(&pool)
-        .await
-        .unwrap();
+    let row = row_with_secret(&pool, &url, json!({})).await;
     let key = common::test_credential_key();
-    db::create_credential(
-        &pool,
-        "u1",
-        &format!("mcp:{}:TOKEN", row.id),
-        saturn::credentials::encrypt(&key, SECRET),
-    )
-    .await
-    .unwrap();
     let spec = saturn::mcp::remote::spec_from_row(&pool, &key, &row)
         .await
         .unwrap();

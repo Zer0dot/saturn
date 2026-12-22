@@ -23,6 +23,14 @@ impl Chat {
         Self::for_slug(config["common_install"]["slug"].as_str()?)
     }
 
+    /// Environment name the watcher half collects its bot token under.
+    pub(crate) fn bot_env(self) -> &'static str {
+        match self {
+            Self::Discord => "DISCORD_BOT_TOKEN",
+            Self::Slack => "SLACK_BOT_TOKEN",
+        }
+    }
+
     pub(crate) fn configure(self, entry: &mut CatalogEntry, args: &Value) -> Result<(), String> {
         match self {
             Self::Discord => discord::configure(entry, args),

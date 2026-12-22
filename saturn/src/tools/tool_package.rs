@@ -39,13 +39,6 @@ fn definition(name: &str, description: &str, properties: Value, required: &[&str
         }))
 }
 
-pub(super) fn is_curation(name: &str) -> bool {
-    matches!(
-        name,
-        "save_tool" | "attach_tool" | "detach_tool" | "swap_tool" | "recommend_tool"
-    )
-}
-
 fn required<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
     args.get(key)
         .and_then(Value::as_str)
@@ -95,7 +88,9 @@ async fn handle(ctx: &ToolContext<'_>, name: &str, args: &Value) -> Result<Value
         },
         None => Actor::Agent(ctx.agent_id),
     };
-    let _finalization = if matches!(actor, Actor::Scout { .. }) && is_curation(name) {
+    let _finalization = if matches!(actor, Actor::Scout { .. })
+        && super::spec(name).is_some_and(|s| s.fork == super::Fork::SelfGated)
+    {
         let guard = crate::interrupt::lock_finalization(ctx.interrupt_map, ctx.agent_id).await;
         if crate::interrupt::terminal_signal_pending(ctx.interrupt_map, ctx.agent_id) {
             return Err("Tool Scout review was stopped".into());
@@ -193,5 +188,46 @@ fn emit(events_tx: &tokio::sync::broadcast::Sender<SystemEvent>, notice: tool_ca
                 entry,
             },
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::interrupt::{self, InterruptCause};
+    use crate::tools::test_rig::Rig;
+    use crate::tools::{ToolContext, ToolResult};
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn stopped_scout_refuses_curation_but_still_browses() {
+        let rig = Rig::empty().await;
+        let (tx, _rx) = tokio::sync::watch::channel(None);
+        assert!(interrupt::install_turn_channel(
+            &rig.interrupts,
+            "scout",
+            tx
+        ));
+        interrupt::signal(&rig.interrupts, "scout", InterruptCause::Terminated);
+        let args = json!({"query": "q", "name": "n", "from": "a", "to": "b", "reason": "r"});
+        for (is_scout, tool, refused) in [
+            (true, "save_tool", true),
+            (true, "attach_tool", true),
+            (true, "detach_tool", true),
+            (true, "swap_tool", true),
+            (true, "recommend_tool", true),
+            (true, "browse_tools", false),
+            (true, "use_tool", false),
+            (false, "attach_tool", false),
+            (false, "recommend_tool", false),
+        ] {
+            let ctx = ToolContext {
+                ephemeral_parent_id: is_scout.then_some("parent"),
+                ..rig.ctx("scout")
+            };
+            let result = super::exec(&ctx, tool, &args).await;
+            let stopped =
+                matches!(&result, ToolResult::Error(e) if e == "Tool Scout review was stopped");
+            assert_eq!(stopped, refused, "{tool} scout={is_scout}");
+        }
     }
 }

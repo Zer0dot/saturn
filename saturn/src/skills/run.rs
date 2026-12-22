@@ -9,6 +9,7 @@ use crate::db::{self, Agent, Callback, MessageSender, MessageType, SqlitePool};
 use crate::events::{self, SystemEvent};
 use crate::skills::invoke;
 use genai::chat::{ChatMessage, ChatRole, MessageContent};
+use std::path::Path;
 use tokio::sync::broadcast;
 
 /// Everything `spawn_skill_fork` needs (borrowed to avoid pass-through allocs).
@@ -19,7 +20,7 @@ pub struct SkillForkParams<'a> {
     pub allowed_tools: &'a [String],
     /// Who asked — drives result delivery (Agent inbox vs user callback path).
     pub asker: MessageSender,
-    /// Display id for SSE `caller_id`/`CallbackCreated.from` — the asker's id.
+    /// Display id for SSE `SkillInvoked.caller_id` — the asker's id.
     pub caller_label: String,
     /// `ephemeral_parent_id`: lineage host — calling agent, or the user's chosen host.
     pub parent_agent_id: &'a str,
@@ -78,32 +79,20 @@ pub async fn spawn_skill_fork(
     .await
     .map_err(|e| SkillForkError::Create(format!("Failed to create skill fork: {}", e)))?;
 
-    // Stages supporting files into `./skill/` for on-demand read (progressive disclosure,
-    // nothing auto-loaded); best-effort — failures log, note says "unavailable", no abort.
-    let file_count =
-        super::storage::list_supporting_files(std::path::Path::new(p.skills_dir), p.skill_name)
-            .map(|v| v.len())
-            .unwrap_or(0);
-    let staged = if file_count > 0 {
-        match p.workspace_root {
-            Some(root) => {
-                let _guard = crate::workspace::lock_agent_workspace(&fork.id).await;
-                let live = matches!(db::get_agent(pool, &fork.id).await,
-                    Ok(Some(agent)) if agent.status != db::AgentStatus::Terminated);
-                live && stage_supporting_files(
-                    p.skills_dir,
-                    p.skill_name,
-                    &fork.id,
-                    root,
-                    p.bash_user,
-                )
-            }
-            None => false,
+    // Supporting files are staged into `./skill/` for on-demand reads;
+    // best-effort, so a failure only changes the seed's note.
+    let files = super::storage::list_supporting_files(Path::new(p.skills_dir), p.skill_name)
+        .unwrap_or_default();
+    let staged = match p.workspace_root {
+        Some(root) if !files.is_empty() => {
+            let _guard = crate::workspace::lock_agent_workspace(&fork.id).await;
+            let live = matches!(db::get_agent(pool, &fork.id).await,
+                Ok(Some(agent)) if agent.status != db::AgentStatus::Terminated);
+            live && stage_supporting_files(&files, &p, &fork.id, root)
         }
-    } else {
-        false
+        _ => false,
     };
-    let files_note = invoke::supporting_files_note(file_count, staged);
+    let files_note = invoke::supporting_files_note(files.len(), staged);
 
     let setup = async {
         // Seeds procedure as a `from_label='system'` row, sorted after inherited history.
@@ -167,25 +156,8 @@ pub async fn spawn_skill_fork(
         }
     };
 
-    events::emit(
-        events,
-        SystemEvent::AgentSpawned {
-            id: fork.id.clone(),
-            parent_id: fork.parent_id.clone(),
-            title: fork.title.clone(),
-            role: fork.role.clone(),
-            ephemeral_parent_id: fork.ephemeral_parent_id.clone(),
-            avatar_path: None,
-        },
-    );
-    events::emit(
-        events,
-        SystemEvent::CallbackCreated {
-            id: callback.id.clone(),
-            from: p.caller_label.clone(),
-            to: fork.id.clone(),
-        },
-    );
+    events::emit(events, SystemEvent::agent_spawned(&fork));
+    events::emit(events, SystemEvent::callback_created(&callback));
     events::emit_message_sent(events, &msg);
     events::emit(
         events,
@@ -207,58 +179,97 @@ pub async fn spawn_skill_fork(
     Ok((fork, callback))
 }
 
-/// Copies a skill's supporting files from `{skills_dir}/{skill_name}/` into
-/// `{workspace_root}/agents/{fork_id}/skill/` (preserving subpaths), then chowns the tree.
-///
-/// Best-effort: per-file failures log/skip (`false` = "unavailable" in the seed note).
-/// Creates the trusted leaf first; stages agent-visible bytes only in the worker view.
+/// Copies `files` from `{skills_dir}/{skill}/` into
+/// `{workspace_root}/agents/{fork_id}/skill/`, keeping subpaths. Creates the
+/// trusted leaf first and writes agent-visible bytes only in the worker view.
+/// Per-file failures are skipped; `false` means nothing was staged.
 fn stage_supporting_files(
-    skills_dir: &str,
-    skill_name: &str,
+    files: &[(String, u64)],
+    p: &SkillForkParams<'_>,
     fork_id: &str,
     workspace_root: &str,
-    bash_user: Option<&str>,
 ) -> bool {
-    use std::path::Path;
-    let root = Path::new(skills_dir);
-    let files = match super::storage::list_supporting_files(root, skill_name) {
-        Ok(f) => f,
-        Err(e) => {
-            tracing::warn!(skill = %skill_name, error = %e, "skill file staging: list failed");
-            return false;
-        }
-    };
-    if files.is_empty() {
-        return false;
-    }
     let base = Path::new(workspace_root).join("agents").join(fork_id);
-    if let Err(error) = crate::workspace::ensure_agent_owned_dir(&base, bash_user) {
+    if let Err(error) = crate::workspace::ensure_agent_owned_dir(&base, p.bash_user) {
         tracing::warn!(fork_id = %fork_id, %error, "skill staging workspace unavailable");
         return false;
     }
+    let root = Path::new(p.skills_dir);
     let contents: Vec<_> = files
         .iter()
         .filter_map(|(rel, _)| {
-            super::storage::read_supporting_file(root, skill_name, rel)
-                .ok()
-                .map(|bytes| (rel.clone(), bytes))
+            let bytes = super::storage::read_supporting_file(root, p.skill_name, rel).ok()?;
+            Some((base.join("skill").join(rel), bytes))
         })
         .collect();
-    let skill_dst = base.join("skill");
-    crate::tools::agent_fs::with_agent_fs_blocking(bash_user, || {
+    crate::tools::agent_fs::with_agent_fs_blocking(p.bash_user, || {
         let mut any = false;
-        for (rel, content) in contents {
-            let dst = skill_dst.join(rel);
-            if let Some(parent) = dst.parent() {
-                if std::fs::create_dir_all(parent).is_err() {
-                    continue;
-                }
-            }
-            if std::fs::write(&dst, &content).is_ok() {
-                any = true;
-            }
+        for (dst, content) in contents {
+            let parent_ready = dst
+                .parent()
+                .is_none_or(|parent| std::fs::create_dir_all(parent).is_ok());
+            any |= parent_ready && std::fs::write(&dst, &content).is_ok();
         }
         any
     })
     .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support;
+
+    #[tokio::test]
+    async fn fork_events_name_the_asker_and_the_fork() {
+        let pool = test_support::pool().await;
+        let host = test_support::agent(&pool, "host").await;
+        sqlx::query("UPDATE agents SET avatar_path = 'host.png' WHERE id = ?")
+            .bind(&host.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let (events, mut rx) = broadcast::channel(16);
+        for (asker, label) in [
+            (MessageSender::Agent(host.id.clone()), host.id.clone()),
+            (MessageSender::User("u1".into()), "user:u1".to_string()),
+        ] {
+            let params = SkillForkParams {
+                skill_name: "notes",
+                rendered_body: "Write notes.",
+                allowed_tools: &[],
+                asker,
+                caller_label: label.clone(),
+                parent_agent_id: &host.id,
+                snapshot: None,
+                model: None,
+                model_tier: None,
+                workstream: None,
+                callback_ping_interval: 0,
+                skills_dir: "/nonexistent",
+                workspace_root: None,
+                bash_user: None,
+            };
+            let Ok((fork, callback)) = spawn_skill_fork(&pool, &events, params).await else {
+                panic!("skill fork setup failed");
+            };
+            let Ok(SystemEvent::AgentSpawned {
+                id,
+                ephemeral_parent_id,
+                avatar_path,
+                ..
+            }) = rx.recv().await
+            else {
+                panic!("expected AgentSpawned first");
+            };
+            assert_eq!(id, fork.id);
+            assert_eq!(ephemeral_parent_id.as_deref(), Some(host.id.as_str()));
+            assert_eq!(avatar_path, None, "the host avatar is not inherited");
+            let Ok(SystemEvent::CallbackCreated { id, from, to }) = rx.recv().await else {
+                panic!("expected CallbackCreated second");
+            };
+            assert_eq!((id, from, to), (callback.id, label, fork.id));
+            while rx.try_recv().is_ok() {}
+        }
+    }
 }

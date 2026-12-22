@@ -71,7 +71,7 @@ pub async fn llm(model: &ClassifierModel, prompt: Prompt) -> Outcome {
     let tokens = saturn::context::count_tokens(&prompt.system) as u64
         + saturn::context::count_tokens(&prompt.user) as u64;
     let started = Instant::now();
-    let mut outcome = if prompt.is_communication_content() {
+    let outcome = if prompt.is_communication_content() {
         from_decision(classifier::judge(Some(model), prompt).await, started)
     } else {
         match classifier::complete(model, prompt).await {
@@ -83,9 +83,10 @@ pub async fn llm(model: &ClassifierModel, prompt: Prompt) -> Outcome {
                     } else {
                         Verdict::Block
                     };
-                    let mut out = Outcome::new(verdict, started);
-                    out.reason = Some(reason);
-                    out
+                    Outcome {
+                        reason: Some(reason),
+                        ..Outcome::new(verdict, started)
+                    }
                 }
                 Err(e) => Outcome::new(
                     Verdict::Malformed(format!("{e}: {}", saturn::util::truncate(&text, 200))),
@@ -94,9 +95,11 @@ pub async fn llm(model: &ClassifierModel, prompt: Prompt) -> Outcome {
             },
         }
     };
-    outcome.input_tokens = Some(tokens);
-    outcome.model = Some(model.model.clone());
-    outcome
+    Outcome {
+        input_tokens: Some(tokens),
+        model: Some(model.model.clone()),
+        ..outcome
+    }
 }
 
 /// Published input price: $42 per billion tokens; output is free.
@@ -125,11 +128,12 @@ impl Jev {
                 } else {
                     Verdict::Allow
                 };
-                let mut out = Outcome::new(verdict, started);
-                out.p_block = Some(answer.p_block);
-                out.input_tokens = answer.input_tokens;
-                out.model = answer.model.filter(|_| !prompt.is_communication_content());
-                out
+                Outcome {
+                    p_block: Some(answer.p_block),
+                    input_tokens: answer.input_tokens,
+                    model: answer.model.filter(|_| !prompt.is_communication_content()),
+                    ..Outcome::new(verdict, started)
+                }
             }
             Err(JevError::Failed(e)) => Outcome::new(Verdict::Failed(e), started),
             Err(JevError::Malformed(e)) => Outcome::new(Verdict::Malformed(e), started),
@@ -146,17 +150,19 @@ fn from_decision(decision: Decision, started: Instant) -> Outcome {
         } => (Verdict::Failed(reason.clone()), Some(reason)),
         Decision::Block { reason, .. } => (Verdict::Block, Some(reason)),
     };
-    let mut out = Outcome::new(verdict, started);
-    out.reason = reason;
-    out
+    Outcome {
+        reason,
+        ..Outcome::new(verdict, started)
+    }
 }
 
 /// A production judgment as an eval outcome; fail-closed blocks are failures.
 pub fn from_judgment(judgment: cascade::Judgment, started: Instant) -> Outcome {
-    let mut out = from_decision(judgment.decision, started);
-    out.p_block = judgment.jev_p;
-    out.stage = Some(judgment.stage.map_or("none", |s| s.as_str()).to_string());
-    out
+    Outcome {
+        p_block: judgment.jev_p,
+        stage: Some(judgment.stage.map_or("none", |s| s.as_str()).to_string()),
+        ..from_decision(judgment.decision, started)
+    }
 }
 
 /// The production cascade (Jev, then the LLM second layer) on one prompt.
@@ -175,9 +181,10 @@ pub async fn cascade(
         block_at: jev.threshold,
         user_spoke: false,
     };
-    let mut out = from_judgment(cascade::judge(&judges, prompt).await, started);
-    out.model = Some(model.model.clone());
-    out
+    Outcome {
+        model: Some(model.model.clone()),
+        ..from_judgment(cascade::judge(&judges, prompt).await, started)
+    }
 }
 
 #[cfg(test)]
@@ -225,7 +232,7 @@ mod tests {
             ))
             .build()
             .unwrap();
-        let llm_model = ClassifierModel::new(client, "gpt-4o-mini".into(), None, false);
+        let llm_model = ClassifierModel::new(client, "gpt-4o-mini".into(), None);
         let jev = Jev::new(&server.uri(), "fixture", "fixture".into(), 0.5);
         let prompt = classifier::communication_content_prompt(body);
 

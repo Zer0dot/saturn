@@ -10,14 +10,13 @@ pub(crate) use transcript::{Cost, Transcript};
 use crate::db;
 use crate::events::{self, SystemEvent};
 use crate::executor::llm_retry::{retry_operation, RetryError, RetryScope};
+use crate::interrupt::InterruptCause;
 use crate::util::truncate;
 use genai::chat::{ChatMessage, ChatRequest, ChatRole};
 use genai::Client;
 use sqlx::SqlitePool;
 use tokio::sync::{broadcast, watch};
 use tracing::{debug, info, warn};
-
-use crate::interrupt::InterruptCause;
 
 /// Whether the summarizer must stream: the ChatGPT subscription backend
 /// (the only Responses-protocol target) rejects `stream: false`.
@@ -63,7 +62,6 @@ pub fn count_tokens(text: &str) -> usize {
 /// Text of a message for token counting.
 fn message_to_text(msg: &ChatMessage) -> String {
     use genai::chat::ContentPart;
-
     use std::borrow::Cow;
     let mut text = String::new();
     for (index, part) in msg
@@ -157,7 +155,6 @@ impl RequestAccounting {
 }
 
 /// Tokens contributed by tool definitions (name+description+JSON schema).
-/// Used by the mid-turn compaction guard — ~25 tools can add 5-15K tokens.
 pub fn count_tools_def_tokens(tools: &[genai::chat::Tool]) -> usize {
     // Definitions repeat across turns and agents: count each distinct one once.
     static COUNTED: std::sync::LazyLock<
@@ -188,8 +185,7 @@ pub fn format_summary_message(pretail_tokens: usize, summary_text: &str) -> Chat
     ))
 }
 
-/// Summarizer prompt; `tail_preview` (~200 chars of the verbatim tail) lets
-/// the summarizer avoid restating content the agent will see verbatim.
+/// Summarizer prompt; `tail_preview` anchors the "don't restate the tail" rule.
 fn format_compaction_prompt(history_text: &str, tail_preview: Option<&str>) -> String {
     let tail_note = match tail_preview {
         Some(preview) => format!(
@@ -265,28 +261,30 @@ pub(crate) async fn compact_history_with_reconciliation(
     })
     .await?
     .ok_or(CompactionError::AgentMissing)?;
-    let mut bounded_history = snapshot.messages.clone();
-    bounded_history = reference_history_with_retry(
+    let ingress_budget = input_budget.unwrap_or(200_000);
+    let mut bounded_history = reference_history_with_retry(
         pool,
         events,
         agent_id,
-        &bounded_history,
+        &snapshot.messages,
         archive,
         retry,
         interrupt_rx,
         scope,
     )
     .await?;
-    let aggregate_projected = ingress::bound_messages(
-        &mut bounded_history,
-        input_budget.unwrap_or(200_000),
-        archive,
-    )?;
+    let aggregate_projected =
+        ingress::bound_messages(&mut bounded_history, ingress_budget, archive)?;
     let history = bounded_history.as_slice();
-    let token_count = count_history_tokens(history);
     let is_fork = snapshot.revision.has_inherited_history();
     if history.is_empty() {
-        emit_attempt_finished(events, agent_id);
+        events::emit(
+            events,
+            SystemEvent::CompactionCompleted {
+                agent_id: agent_id.to_string(),
+                summary_len: 0,
+            },
+        );
         return Ok((Vec::new(), 0));
     }
     // Preserve bounded source + exact overflow receipts BEFORE tool projection
@@ -300,9 +298,8 @@ pub(crate) async fn compact_history_with_reconciliation(
             )
         })
         .transpose()?;
-    // A pre-tokenizer aggregate projection has different row indices from
-    // the authoritative revision. Summarize the whole projected view and use
-    // the existing revision-checked whole replacement, never a fake tail seq.
+    // Projected row indices do not map onto DB seqs, so an aggregate
+    // projection keeps no tail and replaces the whole history.
     let working = working_history::prepare(
         history,
         if aggregate_projected { 0 } else { tail_tokens },
@@ -310,56 +307,23 @@ pub(crate) async fn compact_history_with_reconciliation(
     );
     let split = working.split;
     let pretail = working.summary.as_slice();
-    let pretail_texts: Vec<String> = pretail.iter().map(message_to_text).collect();
     let pretail_tokens = count_history_tokens(pretail);
-    let projected_tokens = working.projected_tokens;
-    let retained_tail_tokens = count_history_tokens(&working.messages[split..]);
-    let retained_tool_tokens: usize = working.messages[split..]
-        .iter()
-        .zip(&history[split..])
-        .filter(|(_, source)| {
-            source.content.parts().iter().any(|p| {
-                matches!(
-                    p,
-                    genai::chat::ContentPart::ToolCall(_)
-                        | genai::chat::ContentPart::ToolResponse(_)
-                )
-            })
-        })
-        .map(|(message, _)| count_history_tokens(std::slice::from_ref(message)))
-        .sum();
-
     info!(
         agent_id = %agent_id,
-        tokens = token_count,
         messages = history.len(),
         pretail_messages = pretail.len(),
         pretail_tokens,
         tail_messages = history.len() - split,
         tail_budget_tokens = tail_tokens,
-        projected_tokens,
-        projected_tool_tokens = working.tool_tokens,
-        retained_tail_tokens,
-        retained_tool_tokens,
         boundary_tokens = working.boundary_tokens,
         is_fork,
         split,
         "Starting history compaction"
     );
 
-    for (i, msg) in pretail.iter().enumerate() {
-        debug!(
-            agent_id = %agent_id,
-            index = i,
-            role = ?msg.role,
-            content_preview = %truncate(&pretail_texts[i], 200),
-            "Compaction pre-tail message"
-        );
-    }
-
     // Plain-text serialization so the LLM doesn't think it IS the assistant.
     let mut history_text = String::new();
-    for (msg, content) in pretail.iter().zip(pretail_texts.iter()) {
+    for msg in pretail {
         let role = match msg.role {
             _ if crate::executor::is_truncation_notice(msg) => "System",
             ChatRole::System => "System",
@@ -367,10 +331,9 @@ pub(crate) async fn compact_history_with_reconciliation(
             ChatRole::Assistant => "Assistant",
             ChatRole::Tool => "Tool",
         };
-        history_text.push_str(&format!("[{}]\n{}\n\n", role, content));
+        history_text.push_str(&format!("[{}]\n{}\n\n", role, message_to_text(msg)));
     }
 
-    // Anchors the summarizer's "don't overlap with tail" instruction.
     let tail_preview = working
         .messages
         .get(split)
@@ -378,7 +341,7 @@ pub(crate) async fn compact_history_with_reconciliation(
 
     let system_prompt = "You are a context compaction system. Your job is to summarize an earlier portion of a conversation while bounded recent history remains visible to the agent.";
     let full_prompt = format_compaction_prompt(&history_text, tail_preview.as_deref());
-    let user_prompt = ingress::bound_text(&full_prompt, input_budget.unwrap_or(200_000), archive)?;
+    let user_prompt = ingress::bound_text(&full_prompt, ingress_budget, archive)?;
 
     let archive_reference =
         (user_prompt != full_prompt).then(|| user_prompt.lines().next().unwrap_or("").to_owned());
@@ -387,12 +350,6 @@ pub(crate) async fn compact_history_with_reconciliation(
         ChatMessage::user(user_prompt.clone()),
     ]));
     let messages = &chat_req.messages;
-
-    debug!(
-        agent_id = %agent_id,
-        history_len = history.len(),
-        "Sending compaction request to LLM"
-    );
     debug!(
         agent_id = %agent_id,
         "Compaction user prompt:\n{}",
@@ -415,11 +372,7 @@ pub(crate) async fn compact_history_with_reconciliation(
             });
         }
     }
-    ingress::check_request(
-        messages,
-        &ingress::RequestTools::NONE,
-        input_budget.unwrap_or(200_000),
-    )?;
+    ingress::check_request(messages, &ingress::RequestTools::NONE, ingress_budget)?;
     let mut summary_text = retry_operation(
         pool, events, agent_id, retry, interrupt_rx, scope,
         || async {
@@ -441,7 +394,7 @@ pub(crate) async fn compact_history_with_reconciliation(
         },
     ).await?;
 
-    summary_text = ingress::bound_text(&summary_text, input_budget.unwrap_or(200_000), archive)?;
+    summary_text = ingress::bound_text(&summary_text, ingress_budget, archive)?;
     if let Some(reference) = source_receipt {
         summary_text.push('\n');
         summary_text.push_str(&reference);
@@ -522,19 +475,13 @@ pub(crate) async fn compact_history_with_reconciliation(
         scope,
     )
     .await?;
-    ingress::bound_messages(&mut new_history, input_budget.unwrap_or(200_000), archive)?;
-
+    ingress::bound_messages(&mut new_history, ingress_budget, archive)?;
     info!(
         agent_id = %agent_id,
-        raw_history_tokens = token_count,
         summarized_input_tokens = pretail_tokens,
         summarizer_request_tokens,
-        retained_tail_tokens,
-        retained_tool_tokens,
-        tail_budget_tokens = tail_tokens,
-        summary_tokens = count_history_tokens(std::slice::from_ref(&summary_message)),
+        summary_tokens = message_tokens(&summary_message),
         summary_kind = if pretail.is_empty() { "projection_marker" } else { "llm_summary" },
-        reloaded_history_tokens = count_history_tokens(&new_history),
         preserved_appends,
         "Compaction token accounting"
     );
@@ -571,9 +518,7 @@ pub(crate) async fn reference_history_with_retry(
     .await
 }
 
-/// Compact history, hiding append-only reconciliation metadata from direct callers.
-/// Direct callers must explicitly supply an authorized archive workspace when
-/// oversized input needs preservation. Filesystem access still enters the worker domain.
+/// [`compact_history`] that archives oversized input under `archive_dir`.
 #[allow(clippy::too_many_arguments)]
 pub async fn compact_history_in_workspace(
     pool: &SqlitePool,
@@ -715,18 +660,6 @@ pub async fn force_truncate_to_budget(
     Ok(dropped)
 }
 
-/// Terminal event for a compaction attempt that changed nothing;
-/// `ExecutorContext::compact` emits the rest of the pair.
-fn emit_attempt_finished(events: &broadcast::Sender<SystemEvent>, agent_id: &str) {
-    events::emit(
-        events,
-        SystemEvent::CompactionCompleted {
-            agent_id: agent_id.to_string(),
-            summary_len: 0,
-        },
-    );
-}
-
 #[derive(Debug, thiserror::Error)]
 pub enum CompactionError {
     #[error("Context ingress: {0}")]
@@ -782,12 +715,7 @@ mod tests {
     async fn anthropic_summary_caches_system_and_history() {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        db::run_migrations(&pool).await.unwrap();
+        let pool = crate::test_support::pool().await;
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/messages"))
@@ -816,9 +744,7 @@ mod tests {
             .unwrap();
         let (events, _) = broadcast::channel(64);
         let archive = tempfile::tempdir().unwrap();
-        let agent = db::create_agent(&pool, db::NewAgent::new("BYOK summary"))
-            .await
-            .unwrap();
+        let agent = crate::test_support::agent(&pool, "BYOK summary").await;
         for _ in 0..8 {
             db::append_history_message(
                 &pool,
@@ -912,48 +838,30 @@ mod tests {
         );
     }
 
-    fn msg_with_signature(sig: &str) -> ChatMessage {
-        ChatMessage::assistant(MessageContent::from_parts(vec![
-            ContentPart::Text("calling a tool".to_string()),
-            ContentPart::ThoughtSignature(sig.to_string()),
-        ]))
-    }
-
+    /// `message_to_text` also renders the summarizer prompt.
     #[test]
-    fn redacted_protocol_state_counts_but_never_reaches_summary_text() {
-        let message = ChatMessage::assistant(MessageContent::from_parts(vec![
-            ContentPart::Text("answer".into()),
-            ContentPart::from_custom(
-                serde_json::json!({"type":"redacted_thinking", "data":"opaque-sentinel ".repeat(200)}),
-                None,
+    fn opaque_protocol_state_counts_but_never_reaches_summary_text() {
+        let blob = "opaque-sentinel ".repeat(200);
+        for (opaque, why) in [
+            (ContentPart::ThoughtSignature(blob.clone()), "signature"),
+            (
+                ContentPart::from_custom(
+                    serde_json::json!({"type":"redacted_thinking", "data": blob}),
+                    None,
+                ),
+                "redacted thinking",
             ),
-        ]));
-        assert_eq!(message_to_text(&message), "answer");
-        assert!(count_history_tokens(&[message]) > count_tokens("answer") + 100);
-    }
-
-    #[test]
-    fn signature_blobs_count_toward_history_tokens() {
-        let blob = "abcdefgh".repeat(200);
-        let with_sig = msg_with_signature(&blob);
-        let without = ChatMessage::assistant(MessageContent::from_parts(vec![ContentPart::Text(
-            "calling a tool".to_string(),
-        )]));
-        assert!(
-            count_history_tokens(&[with_sig]) > count_history_tokens(&[without]) + 100,
-            "signature weight must reach the compaction trigger"
-        );
-    }
-
-    #[test]
-    fn signature_blobs_never_reach_the_summarizer_prompt() {
-        // message_to_text also renders the compaction prompt.
-        let rendered = message_to_text(&msg_with_signature("SIGNATURE-BLOB-SENTINEL"));
-        assert!(rendered.contains("calling a tool"));
-        assert!(
-            !rendered.contains("SIGNATURE-BLOB-SENTINEL"),
-            "signature leaked into the summarizer prompt: {rendered}"
-        );
+        ] {
+            let message = ChatMessage::assistant(MessageContent::from_parts(vec![
+                ContentPart::Text("answer".into()),
+                opaque,
+            ]));
+            assert_eq!(message_to_text(&message), "answer", "{why}");
+            assert!(
+                count_history_tokens(&[message]) > count_tokens("answer") + 100,
+                "{why} weight must reach the compaction trigger"
+            );
+        }
     }
 
     #[tokio::test]

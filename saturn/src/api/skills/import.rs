@@ -1,97 +1,94 @@
-use super::{db_error, enforce_enabled, size_cap_error, skills_root, storage_error, SkillSummary};
-use crate::api::{error_response, AppState};
+use super::crud::{claim_and_write, skill_name_taken};
+use super::{
+    check_file, check_size, invalid_frontmatter, require_enabled, skills_root, SkillSummary,
+};
+use crate::api::{ApiError, AppState};
 use crate::db;
-use crate::events::{self, SystemEvent};
-use crate::skills::{self, models::SaturnSidecar};
+use crate::skills::{self, models::SaturnSidecar, storage::StorageError};
 use axum::extract::{Multipart, State};
 use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
 use axum::Json;
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+type Files = Vec<(PathBuf, Vec<u8>)>;
 
 struct PreparedImport {
     name: String,
     frontmatter: skills::models::Frontmatter,
     sidecar: SaturnSidecar,
-    files: Vec<(PathBuf, Vec<u8>)>,
+    files: Files,
 }
 
-#[allow(clippy::result_large_err)]
-fn validate_import_files(state: &AppState, files: &[(PathBuf, Vec<u8>)]) -> Result<(), Response> {
-    for (path, _) in files {
-        if path == std::path::Path::new("SKILL.md") || path == std::path::Path::new("_saturn.yaml")
-        {
-            continue;
-        }
-        let path = path.to_string_lossy();
-        if let Err(e) = skills::validate::validate_file_path(&path) {
-            return Err(error_response(
-                StatusCode::BAD_REQUEST,
-                "invalid_file_path",
-                &e.to_string(),
-            ));
-        }
-        if let Err(e) = skills::validate::validate_file_extension(
-            &path,
-            &state.config.skills.allowed_file_extensions,
-        ) {
-            return Err(error_response(
-                StatusCode::BAD_REQUEST,
-                "file_extension_denied",
-                &e.to_string(),
-            ));
-        }
-    }
-    Ok(())
+fn parse_imported(skill_md: &[u8]) -> Result<skills::models::ParsedSkill, ApiError> {
+    skills::parser::parse_skill_md(&String::from_utf8_lossy(skill_md))
+        .map_err(|e| ApiError::bad_request("parse_error", format!("SKILL.md parse failed: {e}")))
 }
 
-#[allow(clippy::result_large_err)]
+/// The skill name and files of an import sent as separate file parts.
+fn files_from_parts(mut parts: Vec<(String, Vec<u8>)>) -> Result<(String, Files), ApiError> {
+    let skill_md = parts
+        .iter()
+        .position(|(name, _)| name.eq_ignore_ascii_case("SKILL.md"))
+        .ok_or_else(|| {
+            ApiError::bad_request(
+                "missing_skill_md",
+                "Multipart import requires a SKILL.md part",
+            )
+        })?;
+    let (_, skill_md) = parts.remove(skill_md);
+    let name = parse_imported(&skill_md)?.frontmatter.name;
+    let now = chrono::Utc::now().timestamp();
+    let sidecar = SaturnSidecar {
+        created_by_agent_id: None,
+        created_at: now,
+        updated_at: now,
+        ..Default::default()
+    };
+    let sidecar_yaml = serde_norway::to_string(&sidecar).map_err(StorageError::from)?;
+    let mut files = vec![
+        (PathBuf::from("SKILL.md"), skill_md),
+        (PathBuf::from("_saturn.yaml"), sidecar_yaml.into_bytes()),
+    ];
+    files.extend(
+        parts
+            .into_iter()
+            .map(|(path, content)| (PathBuf::from(path), content)),
+    );
+    Ok((name.unwrap_or_default(), files))
+}
+
 fn prepare_import(
     state: &AppState,
     name: String,
-    files: Vec<(PathBuf, Vec<u8>)>,
-) -> Result<PreparedImport, Response> {
-    if let Err(e) = skills::validate::validate_skill_name(&name) {
-        return Err(error_response(
-            StatusCode::BAD_REQUEST,
-            "invalid_name",
-            &e.to_string(),
-        ));
-    }
-    let skill_md = files
-        .iter()
-        .rev()
-        .find(|(path, _)| path == std::path::Path::new("SKILL.md"))
-        .map(|(_, content)| content)
-        .ok_or_else(|| {
-            error_response(
-                StatusCode::BAD_REQUEST,
-                "missing_skill_md",
-                "Import requires a SKILL.md file",
-            )
-        })?;
-    let skill_md = String::from_utf8_lossy(skill_md);
-    let parsed = skills::parser::parse_skill_md(&skill_md).map_err(|e| {
-        error_response(
-            StatusCode::BAD_REQUEST,
-            "parse_error",
-            &format!("SKILL.md parse failed: {e}"),
-        )
+    files: Files,
+) -> Result<PreparedImport, ApiError> {
+    skills::validate::validate_skill_name(&name)
+        .map_err(|e| ApiError::bad_request("invalid_name", e.to_string()))?;
+    let find = |wanted: &str| {
+        files
+            .iter()
+            .rev()
+            .find(|(path, _)| path == Path::new(wanted))
+            .map(|(_, content)| content)
+    };
+    let skill_md = find("SKILL.md").ok_or_else(|| {
+        ApiError::bad_request("missing_skill_md", "Import requires a SKILL.md file")
     })?;
-    if let Err(e) = skills::validate::validate_frontmatter(&parsed.frontmatter, Some(&name)) {
-        return Err(error_response(
-            StatusCode::BAD_REQUEST,
-            "invalid_frontmatter",
-            &e.to_string(),
-        ));
+    let parsed = parse_imported(skill_md)?;
+    skills::validate::validate_frontmatter(&parsed.frontmatter, Some(&name))
+        .map_err(invalid_frontmatter)?;
+    for (path, _) in &files {
+        if path != Path::new("SKILL.md") && path != Path::new("_saturn.yaml") {
+            check_file(
+                state,
+                &path.to_string_lossy(),
+                skills::validate::validate_file_path,
+            )?;
+        }
     }
-    validate_import_files(state, &files)?;
-    let sidecar = files
-        .iter()
-        .rev()
-        .find(|(path, _)| path == std::path::Path::new("_saturn.yaml"))
-        .and_then(|(_, content)| serde_norway::from_slice(content).ok())
+    let sidecar = find("_saturn.yaml")
+        .and_then(|content| serde_norway::from_slice(content).ok())
         .unwrap_or_default();
     Ok(PreparedImport {
         name,
@@ -101,180 +98,118 @@ fn prepare_import(
     })
 }
 
-fn multipart_error(message: impl std::fmt::Display) -> Response {
-    error_response(
-        StatusCode::BAD_REQUEST,
-        "multipart_error",
-        &message.to_string(),
-    )
-}
-
 pub(super) async fn import_skill(
     State(state): State<AppState>,
     mut multipart: Multipart,
-) -> Response {
-    if let Some(r) = enforce_enabled(&state) {
-        return r;
-    }
+) -> Result<(StatusCode, Json<SkillSummary>), ApiError> {
+    require_enabled(&state)?;
     let root = skills_root(&state);
-    if let Err(e) = skills::storage::ensure_root(&root) {
-        return storage_error(e);
-    }
+    skills::storage::ensure_root(&root)?;
 
     let mut archive: Option<(String, Vec<u8>)> = None;
     let mut parts: Vec<(String, Vec<u8>)> = Vec::new();
-    while let Some(field) = match multipart.next_field().await {
-        Ok(field) => field,
-        Err(error) => return multipart_error(format!("Failed to parse multipart: {error}")),
-    } {
+    while let Some(field) = multipart.next_field().await.map_err(|error| {
+        ApiError::bad_request(
+            "multipart_error",
+            format!("Failed to parse multipart: {error}"),
+        )
+    })? {
         let field_name = field.name().unwrap_or("").to_string();
         let filename = field.file_name().unwrap_or("").to_string();
-        let bytes = match field.bytes().await {
-            Ok(bytes) => bytes.to_vec(),
-            Err(error) => {
-                return error_response(
-                    StatusCode::BAD_REQUEST,
+        let bytes = field
+            .bytes()
+            .await
+            .map_err(|error| {
+                ApiError::bad_request(
                     "read_error",
-                    &format!("Failed to read field {field_name}: {error}"),
+                    format!("Failed to read field {field_name}: {error}"),
                 )
-            }
-        };
+            })?
+            .to_vec();
         if field_name == "archive" || filename.ends_with(".tar.gz") || filename.ends_with(".tgz") {
             archive = Some((filename, bytes));
         } else {
-            parts.push((
-                if filename.is_empty() {
-                    field_name
-                } else {
-                    filename
-                },
-                bytes,
-            ));
+            let name = if filename.is_empty() {
+                field_name
+            } else {
+                filename
+            };
+            parts.push((name, bytes));
         }
     }
 
     let (name, files) = if let Some((filename, bytes)) = archive {
         if filename.ends_with(".zip") {
-            return error_response(
+            return Err(ApiError::new(
                 StatusCode::UNSUPPORTED_MEDIA_TYPE,
                 "zip_not_supported",
                 ".zip imports not supported yet; package as .tar.gz instead",
-            );
+            ));
         }
         let archive =
-            match skills::storage::prepare_tar_gz(&bytes, state.config.skills.max_skill_size_bytes)
-            {
-                Ok(archive) => archive,
-                Err(error) => return storage_error(error),
-            };
+            skills::storage::prepare_tar_gz(&bytes, state.config.skills.max_skill_size_bytes)?;
         (archive.name, archive.files)
     } else if !parts.is_empty() {
-        let skill_md = match parts
-            .iter()
-            .position(|(name, _)| name.eq_ignore_ascii_case("SKILL.md"))
-        {
-            Some(index) => index,
-            None => {
-                return error_response(
-                    StatusCode::BAD_REQUEST,
-                    "missing_skill_md",
-                    "Multipart import requires a SKILL.md part",
-                )
-            }
-        };
-        let parsed =
-            match skills::parser::parse_skill_md(&String::from_utf8_lossy(&parts[skill_md].1)) {
-                Ok(parsed) => parsed,
-                Err(error) => {
-                    return error_response(
-                        StatusCode::BAD_REQUEST,
-                        "parse_error",
-                        &format!("SKILL.md parse failed: {error}"),
-                    )
-                }
-            };
-        let name = parsed.frontmatter.name.unwrap_or_default();
-        let now = chrono::Utc::now().timestamp();
-        let sidecar = SaturnSidecar {
-            created_by_agent_id: None,
-            created_at: now,
-            updated_at: now,
-            ..Default::default()
-        };
-        let mut files = vec![
-            (PathBuf::from("SKILL.md"), parts[skill_md].1.clone()),
-            (
-                PathBuf::from("_saturn.yaml"),
-                match serde_norway::to_string(&sidecar) {
-                    Ok(serialized) => serialized.into_bytes(),
-                    Err(error) => return storage_error(error.into()),
-                },
-            ),
-        ];
-        files.extend(
-            parts
-                .into_iter()
-                .enumerate()
-                .filter(|(index, _)| *index != skill_md)
-                .map(|(_, (path, content))| (PathBuf::from(path), content)),
-        );
-        (name, files)
+        files_from_parts(parts)?
     } else {
-        return error_response(
-            StatusCode::BAD_REQUEST,
+        return Err(ApiError::bad_request(
             "no_input",
             "Import requires either an `archive` field (.tar.gz) or one or more file parts including SKILL.md",
-        );
+        ));
     };
 
     let lock = skills::storage::skill_lock(&root, &name);
     let _guard = lock.lock().await;
-    let prepared = match prepare_import(&state, name, files) {
-        Ok(prepared) => prepared,
-        Err(response) => return response,
-    };
+    let prepared = prepare_import(&state, name, files)?;
     let final_files: BTreeMap<_, _> = prepared.files.iter().map(|(p, c)| (p, c)).collect();
     let total = final_files.values().fold(0_u64, |total, content| {
         total.saturating_add(content.len() as u64)
     });
-    if let Some(response) = size_cap_error(&state, &prepared.name, total) {
-        return response;
+    check_size(&state, &prepared.name, total)?;
+    if db::get_skill(&state.pool, &prepared.name).await?.is_some() {
+        return Err(skill_name_taken());
     }
-
-    match db::get_skill(&state.pool, &prepared.name).await {
-        Ok(Some(_)) => return super::crud::skill_name_taken(),
-        Ok(None) => {}
-        Err(error) => return db_error(error),
-    }
-    let now = chrono::Utc::now().timestamp();
     let row = skills::index::skill_row_from_parts(
         &prepared.name,
         &prepared.frontmatter,
         &prepared.sidecar,
         &prepared.name,
-        now,
+        chrono::Utc::now().timestamp(),
     );
-    // Claim the catalog name before writing the (possibly shared) skills dir.
-    let canvas = &state.config.skills.canvas_id;
-    match db::claim_skill(&state.pool, &row, canvas).await {
-        Ok(true) => {}
-        Ok(false) => return super::crud::skill_name_taken(),
-        Err(error) => return db_error(error),
-    }
-    if let Err(error) =
-        skills::storage::write_new_skill_files_atomically(&root, &prepared.name, &prepared.files)
-    {
-        if let Err(release) = db::release_skill_claim(&state.pool, &row, canvas).await {
-            tracing::warn!(skill = %prepared.name, error = %release, "failed to release skill claim");
+    claim_and_write(&state, &root, &row, &prepared.files).await?;
+    Ok((StatusCode::CREATED, Json(SkillSummary::from(&row))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_parts_keep_every_file_and_take_the_name_from_skill_md() {
+        let skill_md = b"---\nname: demo\ndescription: d\n---\nbody\n";
+        let part = |name: &str, content: &[u8]| (name.to_string(), content.to_vec());
+        let (name, files) = files_from_parts(vec![
+            part("a.md", b"first"),
+            part("skill.md", skill_md),
+            part("scripts/b.py", b"second"),
+        ])
+        .unwrap();
+        assert_eq!(name, "demo");
+        let mut files: BTreeMap<_, _> = files.into_iter().collect();
+        assert!(files.remove(Path::new("_saturn.yaml")).is_some());
+        let expected = [
+            ("SKILL.md", skill_md.as_slice()),
+            ("a.md", b"first"),
+            ("scripts/b.py", b"second"),
+        ];
+        let expected = expected.map(|(path, content)| (PathBuf::from(path), content.to_vec()));
+        assert_eq!(files, BTreeMap::from(expected));
+
+        for (parts, code) in [
+            (vec![part("a.md", b"x")], "missing_skill_md"),
+            (vec![part("SKILL.md", b"no frontmatter")], "parse_error"),
+        ] {
+            assert_eq!(files_from_parts(parts).unwrap_err().code, code);
         }
-        return storage_error(error);
     }
-    events::emit(
-        &state.events,
-        SystemEvent::SkillCreated {
-            agent_id: None,
-            skill_name: prepared.name,
-        },
-    );
-    (StatusCode::CREATED, Json(SkillSummary::from(&row))).into_response()
 }

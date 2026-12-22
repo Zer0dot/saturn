@@ -1,4 +1,4 @@
-use super::{target_ref, ToolContext, ToolResult};
+use super::{target_ref, Args, ToolContext, ToolOut};
 use crate::db;
 use genai::chat::Tool;
 use serde_json::{json, Value};
@@ -22,24 +22,18 @@ pub fn tool() -> Tool {
         }))
 }
 
-pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
-    let Some(callback_id) = args.get("callback_id").and_then(Value::as_str) else {
-        return ToolResult::Error("Missing 'callback_id'".into());
-    };
-    let Some(seconds) = args.get("defer_for_secs").and_then(Value::as_u64) else {
-        return ToolResult::Error("defer_for_secs must be a nonnegative integer".into());
-    };
-    let callback_id =
-        match target_ref::resolve_callback_id(ctx.pool, ctx.agent_id, callback_id).await {
-            Ok(id) => id,
-            Err(err) => return ToolResult::Error(err),
-        };
-    match db::defer_callback_reminders(ctx.pool, ctx.agent_id, &callback_id, seconds).await {
-        Ok(deadline) => ToolResult::Success(json!({
-            "callback_id": callback_id,
-            "status": "pending",
-            "reminder_deferred_until": deadline,
-        })),
-        Err(e) => ToolResult::Error(e.to_string()),
-    }
+pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolOut {
+    let callback_id = args.req_str("callback_id")?;
+    let seconds = args
+        .opt_u64("defer_for_secs")
+        .ok_or("defer_for_secs must be a nonnegative integer")?;
+    let callback_id = target_ref::resolve_callback_id(ctx.pool, ctx.agent_id, callback_id).await?;
+    let deadline = db::defer_callback_reminders(ctx.pool, ctx.agent_id, &callback_id, seconds)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(json!({
+        "callback_id": callback_id,
+        "status": "pending",
+        "reminder_deferred_until": deadline,
+    }))
 }

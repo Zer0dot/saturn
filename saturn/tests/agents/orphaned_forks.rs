@@ -7,49 +7,37 @@
 use saturn::config::WorkspaceConfig;
 use saturn::db::{self, AgentStatus, CallbackStatus, MessageSender, MessageType};
 use saturn::events::SystemEvent;
+use sqlx::SqlitePool;
 use tokio::sync::broadcast;
 
-use crate::common::{create_test_agent, test_pool};
+use crate::common::{
+    agent_row, ask_callback, callback_row, create_test_agent, drain, empty_interrupt_map, fork,
+    test_pool,
+};
+use crate::support::set_status;
 
-async fn make_fork(pool: &sqlx::SqlitePool, asker_id: &str, title: &str) -> (String, String) {
-    let fork = db::create_ephemeral_agent(
-        pool, title, None, None, None, None, None, None, asker_id, None,
-    )
-    .await
-    .unwrap();
-    let cb = db::create_callback(
-        pool,
-        db::NewCallback {
-            question: Some("q"),
-            ..db::NewCallback::new(
-                &MessageSender::Agent(asker_id.to_string()),
-                Some(&fork.id),
-                60,
-            )
-        },
-    )
-    .await
-    .unwrap();
+/// Fork of `asker` owing it a pinned ask.
+async fn pinned_fork(pool: &SqlitePool, asker: &db::Agent, title: &str) -> (String, String) {
+    let fork = fork(pool, title, asker, None).await;
+    let sender = MessageSender::Agent(asker.id.clone());
+    let cb = ask_callback(pool, &sender, Some(&fork.id), 60, "q").await;
     db::set_agent_spawn_callback_id(pool, &fork.id, &cb.id)
         .await
         .unwrap();
     (fork.id, cb.id)
 }
 
-async fn set_errored(pool: &sqlx::SqlitePool, id: &str, msg: &str) {
-    db::transition_agent_status(pool, id, AgentStatus::Idle, AgentStatus::Executing)
-        .await
-        .unwrap();
+async fn set_errored(pool: &SqlitePool, id: &str, msg: &str) {
+    set_status(pool, id, AgentStatus::Executing).await;
     assert!(db::set_agent_errored(pool, id, msg).await.unwrap());
 }
 
-async fn reap(pool: &sqlx::SqlitePool) -> usize {
-    let (tx, _rx) = broadcast::channel::<SystemEvent>(64);
+async fn reap(pool: &SqlitePool, events: &broadcast::Sender<SystemEvent>) -> usize {
     saturn::lifecycle::reap_orphaned_forks(
         pool,
-        &tx,
+        events,
         &WorkspaceConfig::default(),
-        &crate::common::empty_interrupt_map(),
+        &empty_interrupt_map(),
     )
     .await
     .unwrap()
@@ -59,201 +47,152 @@ async fn reap(pool: &sqlx::SqlitePool) -> usize {
 async fn reap_terminates_errored_fork_and_fails_spawn_callback() {
     let pool = test_pool().await;
     let asker = create_test_agent(&pool, "asker", None).await;
-    let (fork_id, cb_id) = make_fork(&pool, &asker.id, "ghost").await;
+    let (fork_id, cb_id) = pinned_fork(&pool, &asker, "ghost").await;
     set_errored(&pool, &fork_id, "LLM error: 400").await;
-
     let (tx, mut rx) = broadcast::channel::<SystemEvent>(64);
-    let reaped = saturn::lifecycle::reap_orphaned_forks(
-        &pool,
-        &tx,
-        &WorkspaceConfig::default(),
-        &crate::common::empty_interrupt_map(),
-    )
-    .await
-    .unwrap();
-    assert_eq!(reaped, 1);
 
-    let fork = db::get_agent(&pool, &fork_id).await.unwrap().unwrap();
-    assert_eq!(fork.status, AgentStatus::Terminated);
-    let cb = db::get_callback(&pool, &cb_id).await.unwrap().unwrap();
-    assert_eq!(cb.status, CallbackStatus::Failed);
-
+    assert_eq!(reap(&pool, &tx).await, 1);
+    assert_eq!(
+        agent_row(&pool, &fork_id).await.status,
+        AgentStatus::Terminated
+    );
+    assert_eq!(
+        callback_row(&pool, &cb_id).await.status,
+        CallbackStatus::Failed
+    );
     let (nodes, _) = db::get_graph_data(&pool).await.unwrap();
     assert!(
         !nodes.iter().any(|n| n.id == fork_id),
         "ghost still in graph"
     );
 
-    // Wire contract: status_changed{terminated} precedes agent.terminated.
-    let mut status_terminated_at = None;
-    let mut terminated_at = None;
-    let mut idx = 0;
-    while let Ok(ev) = rx.try_recv() {
-        match ev {
-            SystemEvent::AgentStatusChanged { ref id, ref status }
-                if id == &fork_id && status == "terminated" =>
-            {
-                status_terminated_at = Some(idx);
-            }
-            SystemEvent::AgentTerminated { ref id, ref reason } if id == &fork_id => {
-                assert_eq!(reason, "ephemeral_orphaned");
-                terminated_at = Some(idx);
-            }
-            _ => {}
-        }
-        idx += 1;
-    }
-    let (st, term) = (status_terminated_at.unwrap(), terminated_at.unwrap());
-    assert!(st < term, "status_changed must precede agent.terminated");
-}
-
-#[tokio::test]
-async fn reap_skips_idle_fork_with_its_question_still_queued() {
-    // Alive fork mid-ask: the dispatcher will hand it the question, and its
-    // answer settles the callback. The reaper must not race that.
-    let pool = test_pool().await;
-    let asker = create_test_agent(&pool, "asker", None).await;
-    let (fork_id, cb_id) = make_fork(&pool, &asker.id, "alive").await;
-    db::create_message(
-        &pool,
-        db::NewMessage {
-            msg_type: db::MessageType::CallbackRequest,
-            callback_id: Some(&cb_id),
-            ..db::NewMessage::new(&MessageSender::Agent(asker.id.clone()), &fork_id, "q")
-        },
-    )
-    .await
-    .unwrap();
-
-    assert_eq!(reap(&pool).await, 0);
-    let fork = db::get_agent(&pool, &fork_id).await.unwrap().unwrap();
-    assert_eq!(fork.status, AgentStatus::Idle);
-}
-
-/// A fork answers only by taking a turn, and nothing pings one. Idle with an
-/// empty inbox and no outstanding ask of its own, it can never answer — so
-/// the reaper must free its asker instead of leaving it waiting forever.
-#[tokio::test]
-async fn reap_terminates_an_idle_fork_with_nothing_left_to_dispatch() {
-    let pool = test_pool().await;
-    let asker = create_test_agent(&pool, "asker", None).await;
-    let (fork_id, cb_id) = make_fork(&pool, &asker.id, "stranded").await;
-
-    assert_eq!(reap(&pool).await, 1);
-    let fork = db::get_agent(&pool, &fork_id).await.unwrap().unwrap();
-    assert_eq!(fork.status, AgentStatus::Terminated);
-    let cb = db::get_callback(&pool, &cb_id).await.unwrap().unwrap();
-    assert_eq!(
-        cb.status,
-        db::CallbackStatus::Failed,
-        "the asker must learn the fork can't answer"
+    let events = drain(&mut rx);
+    let status_at = events.iter().rposition(|ev| {
+        matches!(ev,
+        SystemEvent::AgentStatusChanged { id, status } if *id == fork_id && status == "terminated")
+    });
+    let terminated: Vec<(usize, &String)> = events
+        .iter()
+        .enumerate()
+        .filter_map(|(i, ev)| match ev {
+            SystemEvent::AgentTerminated { id, reason } if *id == fork_id => Some((i, reason)),
+            _ => None,
+        })
+        .collect();
+    assert!(terminated.iter().all(|(_, r)| *r == "ephemeral_orphaned"));
+    let terminated_at = terminated.last().map(|(i, _)| *i);
+    assert!(
+        status_at.unwrap() < terminated_at.unwrap(),
+        "status_changed must precede agent.terminated"
     );
 }
 
-/// A fork waiting on help it delegated is woken by that reply — not stranded.
-#[tokio::test]
-async fn reap_skips_idle_fork_awaiting_its_own_delegated_ask() {
-    let pool = test_pool().await;
-    let asker = create_test_agent(&pool, "asker", None).await;
-    let helper = create_test_agent(&pool, "helper", None).await;
-    let (fork_id, _) = make_fork(&pool, &asker.id, "delegating").await;
-    db::create_callback(
-        &pool,
-        db::NewCallback {
-            question: Some("help me"),
-            ..db::NewCallback::new(&MessageSender::Agent(fork_id.clone()), Some(&helper.id), 60)
-        },
-    )
-    .await
-    .unwrap();
-
-    assert_eq!(reap(&pool).await, 0);
-    let fork = db::get_agent(&pool, &fork_id).await.unwrap().unwrap();
-    assert_eq!(fork.status, AgentStatus::Idle);
+#[derive(Debug)]
+enum Fork {
+    /// Mid-ask: the dispatcher will hand it the question; do not race that.
+    QuestionQueued,
+    /// Idle, empty inbox, no ask of its own: it can never answer.
+    Stranded,
+    /// Waiting on help it delegated; that reply wakes it.
+    AwaitingDelegated,
+    /// Callback fulfilled but the auto-terminate was lost (crash window).
+    CallbackResolved,
+    /// Crash between create_ephemeral_agent and the callback pin.
+    Unpinned,
+    /// Persistent agents keep the errored+retry affordance.
+    PersistentErrored,
 }
 
 #[tokio::test]
-async fn reap_terminates_fork_whose_spawn_callback_already_resolved() {
-    // Callback fulfilled but the auto-terminate was lost (crash window).
-    let pool = test_pool().await;
-    let asker = create_test_agent(&pool, "asker", None).await;
-    let (fork_id, cb_id) = make_fork(&pool, &asker.id, "leftover").await;
-    db::fulfill_callback(&pool, &cb_id).await.unwrap();
+async fn reap_orphaned_forks_matrix() {
+    use AgentStatus::{Errored, Idle, Terminated};
+    for (case, reaped, status, failed_cb) in [
+        (Fork::QuestionQueued, 0, Idle, false),
+        (Fork::Stranded, 1, Terminated, true),
+        (Fork::AwaitingDelegated, 0, Idle, false),
+        (Fork::CallbackResolved, 1, Terminated, false),
+        (Fork::Unpinned, 1, Terminated, false),
+        (Fork::PersistentErrored, 0, Errored, false),
+    ] {
+        let pool = test_pool().await;
+        let asker = create_test_agent(&pool, "asker", None).await;
+        let (id, cb) = match case {
+            Fork::Unpinned => (fork(&pool, "half-born", &asker, None).await.id, None),
+            Fork::PersistentErrored => {
+                set_errored(&pool, &asker.id, "boom").await;
+                (asker.id.clone(), None)
+            }
+            _ => {
+                let (id, cb) = pinned_fork(&pool, &asker, "fork").await;
+                (id, Some(cb))
+            }
+        };
+        match case {
+            Fork::QuestionQueued => {
+                let sender = MessageSender::Agent(asker.id.clone());
+                let message = db::NewMessage {
+                    msg_type: MessageType::CallbackRequest,
+                    callback_id: cb.as_deref(),
+                    ..db::NewMessage::new(&sender, &id, "q")
+                };
+                db::create_message(&pool, message).await.unwrap();
+            }
+            Fork::AwaitingDelegated => {
+                let helper = create_test_agent(&pool, "helper", None).await;
+                let fork_sender = MessageSender::Agent(id.clone());
+                ask_callback(&pool, &fork_sender, Some(&helper.id), 60, "help me").await;
+            }
+            Fork::CallbackResolved => {
+                db::fulfill_callback(&pool, cb.as_deref().unwrap())
+                    .await
+                    .unwrap();
+            }
+            _ => {}
+        }
 
-    assert_eq!(reap(&pool).await, 1);
-    let fork = db::get_agent(&pool, &fork_id).await.unwrap().unwrap();
-    assert_eq!(fork.status, AgentStatus::Terminated);
-}
-
-#[tokio::test]
-async fn reap_terminates_fork_without_spawn_callback() {
-    // Crash between create_ephemeral_agent and the callback pin.
-    let pool = test_pool().await;
-    let asker = create_test_agent(&pool, "asker", None).await;
-    let fork = db::create_ephemeral_agent(
-        &pool,
-        "half-born",
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        &asker.id,
-        None,
-    )
-    .await
-    .unwrap();
-
-    assert_eq!(reap(&pool).await, 1);
-    let fork = db::get_agent(&pool, &fork.id).await.unwrap().unwrap();
-    assert_eq!(fork.status, AgentStatus::Terminated);
-}
-
-#[tokio::test]
-async fn reap_ignores_errored_persistent_agent() {
-    // Persistent agents keep the errored+retry affordance.
-    let pool = test_pool().await;
-    let agent = create_test_agent(&pool, "persistent", None).await;
-    set_errored(&pool, &agent.id, "boom").await;
-
-    assert_eq!(reap(&pool).await, 0);
-    let agent = db::get_agent(&pool, &agent.id).await.unwrap().unwrap();
-    assert_eq!(agent.status, AgentStatus::Errored);
+        let (tx, _rx) = broadcast::channel::<SystemEvent>(64);
+        assert_eq!(reap(&pool, &tx).await, reaped, "{case:?}");
+        assert_eq!(agent_row(&pool, &id).await.status, status, "{case:?}");
+        if failed_cb {
+            assert_eq!(
+                callback_row(&pool, cb.as_deref().unwrap()).await.status,
+                CallbackStatus::Failed,
+                "{case:?}: the asker must learn the fork can't answer"
+            );
+        }
+    }
 }
 
 #[tokio::test]
 async fn halt_fork_on_llm_error_terminates_and_fails_spawn_callback() {
     let pool = test_pool().await;
     let asker = create_test_agent(&pool, "asker", None).await;
-    let (fork_id, cb_id) = make_fork(&pool, &asker.id, "fork").await;
-    db::transition_agent_status(&pool, &fork_id, AgentStatus::Idle, AgentStatus::Executing)
-        .await
-        .unwrap();
-
+    let (fork_id, cb_id) = pinned_fork(&pool, &asker, "fork").await;
+    set_status(&pool, &fork_id, AgentStatus::Executing).await;
     let (tx, mut rx) = broadcast::channel::<SystemEvent>(64);
+
     let halted = saturn::dispatcher::halt_fork_on_llm_error(
         &pool,
         &tx,
         &WorkspaceConfig::default(),
-        &crate::common::empty_interrupt_map(),
+        &empty_interrupt_map(),
         &fork_id,
         "provider 400",
     )
     .await;
     assert!(halted);
 
-    let fork = db::get_agent(&pool, &fork_id).await.unwrap().unwrap();
+    let fork = agent_row(&pool, &fork_id).await;
     assert_eq!(fork.status, AgentStatus::Terminated);
     // Error cause survives the terminate for post-mortem via the history API.
     assert_eq!(
         fork.error_message.as_deref(),
         Some("LLM error: provider 400")
     );
-    let cb = db::get_callback(&pool, &cb_id).await.unwrap().unwrap();
-    assert_eq!(cb.status, CallbackStatus::Failed);
-
-    // Asker unblocks: the failed obligation lands in its inbox.
+    assert_eq!(
+        callback_row(&pool, &cb_id).await.status,
+        CallbackStatus::Failed
+    );
     let inbox = db::get_agent_inbox(&pool, &asker.id, false).await.unwrap();
     assert!(
         inbox
@@ -262,17 +201,9 @@ async fn halt_fork_on_llm_error_terminates_and_fails_spawn_callback() {
                 && m.callback_id.as_deref() == Some(cb_id.as_str())),
         "asker inbox missing callback_failed delivery"
     );
-
-    let mut saw_terminated_reason = None;
-    while let Ok(ev) = rx.try_recv() {
-        if let SystemEvent::AgentTerminated { id, reason } = ev {
-            if id == fork_id {
-                saw_terminated_reason = Some(reason);
-            }
-        }
-    }
-    assert_eq!(
-        saw_terminated_reason.as_deref(),
-        Some("ephemeral_llm_error")
-    );
+    let reason = drain(&mut rx).into_iter().rev().find_map(|ev| match ev {
+        SystemEvent::AgentTerminated { id, reason } if id == fork_id => Some(reason),
+        _ => None,
+    });
+    assert_eq!(reason.as_deref(), Some("ephemeral_llm_error"));
 }

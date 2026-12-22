@@ -5,7 +5,7 @@
 //! `also_delete_credential_if_unreferenced` (off by default) also drops the credential when
 //! unreferenced elsewhere (FK or `credential_lookup_name`).
 
-use super::{ToolContext, ToolResult};
+use super::{Args, ToolContext, ToolResult};
 use crate::db;
 use crate::tools::integration_auth::{delete_integration_generic, DeleteCopy};
 use genai::chat::Tool;
@@ -42,11 +42,7 @@ pub fn tool() -> Tool {
 }
 
 pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
-    let also_delete_credential = args
-        .get("also_delete_credential_if_unreferenced")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-
+    let also_delete_credential = args.bool_or("also_delete_credential_if_unreferenced", false);
     let copy = DeleteCopy {
         noun: "HTTP integration",
         noun_lower: "HTTP integration",
@@ -93,12 +89,8 @@ pub async fn maybe_delete_credential(
     credential_id: Option<&str>,
     excluding_integration_id: &str,
 ) -> CredentialOutcome {
-    if !flag {
+    let Some(cred_id) = credential_id.filter(|_| flag) else {
         return CredentialOutcome::NotApplicable;
-    }
-    let cred_id = match credential_id {
-        Some(c) => c,
-        None => return CredentialOutcome::NotApplicable,
     };
     match db::credential_is_referenced(pool, cred_id, Some(excluding_integration_id)).await {
         Ok(true) => CredentialOutcome::KeptStillReferenced,

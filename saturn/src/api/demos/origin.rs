@@ -58,22 +58,16 @@ pub fn enabled(config: &Config) -> bool {
 impl DemoRegistry {
     /// Records whether this runtime serves previews on private app origins.
     pub fn set_private_origins(&self, on: bool) {
-        self.0
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .private_origins = on;
+        self.data().private_origins = on;
     }
 
     pub(crate) fn private_origins(&self) -> bool {
-        self.0
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .private_origins
+        self.data().private_origins
     }
 
     /// One-time ticket for a running app, evicting the oldest when full.
     pub(crate) fn mint_ticket(&self, app: &str) -> Option<String> {
-        let mut data = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let mut data = self.data();
         if !data.targets.contains_key(app) {
             return None;
         }
@@ -102,7 +96,7 @@ impl DemoRegistry {
 
     /// Consumes the ticket whatever the outcome, so it is never replayable.
     pub(crate) fn redeem_ticket(&self, app: &str, ticket: &str) -> bool {
-        let mut data = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let mut data = self.data();
         let Some(entry) = data.tickets.remove(&ticket_key(ticket)) else {
             return false;
         };
@@ -112,7 +106,7 @@ impl DemoRegistry {
     #[cfg(test)]
     pub(crate) fn expire_tickets(&self) {
         let past = Instant::now() - Duration::from_secs(1);
-        for ticket in self.0.lock().unwrap().tickets.values_mut() {
+        for ticket in self.data().tickets.values_mut() {
             ticket.expires = past;
         }
     }

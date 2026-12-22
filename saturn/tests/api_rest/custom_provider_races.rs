@@ -1,16 +1,16 @@
-use crate::common;
+use crate::common::{self, exec, test_credential_key, Api};
 
-use axum::http::{Method, StatusCode};
-use common::{body_json, get_req, json_req, make_test_cookie, test_credential_key};
+use axum::http::StatusCode;
 use genai::adapter::AdapterKind;
 use genai::resolver::AuthData;
 use saturn::config::{self, Config, ModelOverride, ModelOverridesMap};
 use saturn::db::{self, CustomModelMutationError};
 use saturn::provider_keys::{ProviderKeys, ProviderName};
+use serde_json::json;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use sqlx::SqlitePool;
+use std::future::Future;
 use std::sync::{Arc, RwLock};
-use tower::ServiceExt;
 
 async fn provider(pool: &SqlitePool, wire: &str, key: Option<&str>) -> String {
     db::insert_custom_provider(
@@ -28,7 +28,7 @@ async fn provider(pool: &SqlitePool, wire: &str, key: Option<&str>) -> String {
 #[tokio::test]
 async fn unusable_custom_keys_deny_native_fallback_and_preserve_pins() {
     let (app, state) = common::test_app_with_config_and_state(Config::default()).await;
-    let cookie = make_test_cookie(&app, "test_user").await.unwrap();
+    let api = Api::login(&app, "test_user").await;
     state
         .provider_keys
         .write()
@@ -44,12 +44,8 @@ async fn unusable_custom_keys_deny_native_fallback_and_preserve_pins() {
             .await
             .unwrap();
         if slug == "corrupt" {
-            sqlx::query("UPDATE custom_providers SET encrypted_key = ? WHERE id = ?")
-                .bind(vec![0u8; 40])
-                .bind(&id)
-                .execute(&state.pool)
-                .await
-                .unwrap();
+            let sql = "UPDATE custom_providers SET encrypted_key = zeroblob(40) WHERE id = ?";
+            exec(&state.pool, sql, &[&id]).await;
         }
     }
     db::set_setting(&state.pool, "tier_powerful", "openai::corrupt")
@@ -95,12 +91,7 @@ async fn unusable_custom_keys_deny_native_fallback_and_preserve_pins() {
         db::all_custom_model_names(&state.pool).await.unwrap().len(),
         3
     );
-    let response = app
-        .oneshot(get_req("/api/v1/models", &cookie))
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let body = body_json(response).await;
+    let body = api.get("/api/v1/models").await.ok();
     let custom: Vec<_> = body["models"]
         .as_array()
         .unwrap()
@@ -166,6 +157,39 @@ async fn concurrent_pool() -> (tempfile::TempDir, SqlitePool) {
     (dir, pool)
 }
 
+/// Queues both writes behind a held writer lock, then releases it so they
+/// contend for the same snapshot.
+async fn race_behind_writer<A: Future, B: Future>(
+    pool: &SqlitePool,
+    a: A,
+    b: B,
+) -> (A::Output, B::Output) {
+    let blocker = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let (mut a, mut b) = (Box::pin(a), Box::pin(b));
+    assert!(futures::poll!(&mut a).is_pending());
+    assert!(futures::poll!(&mut b).is_pending());
+    blocker.commit().await.unwrap();
+    tokio::join!(a, b)
+}
+
+async fn rename_to_openai(
+    pool: &SqlitePool,
+    cfg: &Config,
+    id: &str,
+) -> Result<bool, CustomModelMutationError> {
+    let key = test_credential_key();
+    let url = "https://vendor.example/v1/";
+    db::update_custom_provider_checked(pool, cfg, &key, id, "Renamed", url, "openai", None).await
+}
+
+async fn add_contested(
+    pool: &SqlitePool,
+    cfg: &Config,
+    id: &str,
+) -> Result<String, CustomModelMutationError> {
+    db::insert_custom_model_checked(pool, cfg, id, "contested", "Contested", None).await
+}
+
 async fn login(pool: &SqlitePool, models: &[String]) -> Result<Option<String>, db::SaveLoginError> {
     db::save_managed_provider_login(
         pool,
@@ -194,20 +218,12 @@ async fn managed_and_custom_claims_cannot_both_commit() {
     let id = provider(&pool, "openai_resp", Some("custom-key")).await;
     let cfg = Config::default();
     let models = vec!["contested".to_string()];
-    let blocker = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
-    let mut managed = Box::pin(login(&pool, &models));
-    let mut custom = Box::pin(db::insert_custom_model_checked(
+    let (managed, custom) = race_behind_writer(
         &pool,
-        &cfg,
-        &id,
-        "contested",
-        "Contested",
-        None,
-    ));
-    assert!(futures::poll!(&mut managed).is_pending());
-    assert!(futures::poll!(&mut custom).is_pending());
-    blocker.commit().await.unwrap();
-    let (managed, custom) = tokio::join!(managed, custom);
+        login(&pool, &models),
+        add_contested(&pool, &cfg, &id),
+    )
+    .await;
     assert_ne!(managed.is_ok(), custom.is_ok());
     match (managed, custom) {
         (Ok(Some(_)), Err(CustomModelMutationError::NameTaken)) => {}
@@ -232,30 +248,9 @@ async fn registration_racing_protocol_rename_has_one_owner_and_atomic_pins() {
         .await
         .unwrap();
     let cfg = Config::default();
-    let key = test_credential_key();
-    let blocker = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
-    let mut rename = Box::pin(db::update_custom_provider_checked(
-        &pool,
-        &cfg,
-        &key,
-        &renaming,
-        "Renamed",
-        "https://vendor.example/v1/",
-        "openai",
-        None,
-    ));
-    let mut add = Box::pin(db::insert_custom_model_checked(
-        &pool,
-        &cfg,
-        &adding,
-        "contested",
-        "Contested",
-        None,
-    ));
-    assert!(futures::poll!(&mut rename).is_pending());
-    assert!(futures::poll!(&mut add).is_pending());
-    blocker.commit().await.unwrap();
-    let (rename, add) = tokio::join!(rename, add);
+    let rename = rename_to_openai(&pool, &cfg, &renaming);
+    let (rename, add) =
+        race_behind_writer(&pool, rename, add_contested(&pool, &cfg, &adding)).await;
     let renamed = rename.is_ok();
     assert_ne!(renamed, add.is_ok());
     let rejected = if renamed {
@@ -282,50 +277,30 @@ async fn registration_racing_protocol_rename_has_one_owner_and_atomic_pins() {
 #[tokio::test]
 async fn key_post_post_and_post_delete_publish_the_committed_value() {
     let (app, state) = common::test_app_with_config_and_state(Config::default()).await;
-    let cookie = make_test_cookie(&app, "test_user").await.unwrap();
-    let first = app.clone().oneshot(json_req(
-        Method::POST,
-        "/api/v1/provider-keys",
-        &cookie,
-        &serde_json::json!({"provider":"groq", "value":"first"}),
-    ));
-    let second = app.clone().oneshot(json_req(
-        Method::POST,
-        "/api/v1/provider-keys",
-        &cookie,
-        &serde_json::json!({"provider":"groq", "value":"second"}),
-    ));
-    let (first, second) = tokio::join!(first, second);
-    assert_eq!(first.unwrap().status(), StatusCode::NO_CONTENT);
-    assert_eq!(second.unwrap().status(), StatusCode::NO_CONTENT);
+    let api = Api::login(&app, "test_user").await;
+    let key = |value: &str| json!({"provider": "groq", "value": value});
+    let uri = "/api/v1/provider-keys";
+    let published = || {
+        let keys = state.provider_keys.read().unwrap();
+        keys.get(ProviderName::Groq).map(str::to_owned)
+    };
+
+    let (first, second) = tokio::join!(api.post(uri, key("first")), api.post(uri, key("second")));
+    first.is(StatusCode::NO_CONTENT);
+    second.is(StatusCode::NO_CONTENT);
     let persisted = db::get_system_provider_keys(&state.pool, &state.credential_key)
         .await
         .unwrap();
-    assert_eq!(
-        persisted.get(ProviderName::Groq),
-        state.provider_keys.read().unwrap().get(ProviderName::Groq)
-    );
-    let post = app.clone().oneshot(json_req(
-        Method::POST,
-        "/api/v1/provider-keys",
-        &cookie,
-        &serde_json::json!({"provider":"groq", "value":"third"}),
-    ));
-    let delete = app.oneshot(common::req(
-        Method::DELETE,
-        "/api/v1/provider-keys/groq",
-        &cookie,
-    ));
-    let (post, delete) = tokio::join!(post, delete);
-    assert_eq!(post.unwrap().status(), StatusCode::NO_CONTENT);
-    assert_eq!(delete.unwrap().status(), StatusCode::NO_CONTENT);
+    assert_eq!(persisted.get(ProviderName::Groq), published().as_deref());
+
+    let delete = api.delete("/api/v1/provider-keys/groq");
+    let (post, delete) = tokio::join!(api.post(uri, key("third")), delete);
+    post.is(StatusCode::NO_CONTENT);
+    delete.is(StatusCode::NO_CONTENT);
     let persisted = db::get_system_provider_keys(&state.pool, &state.credential_key)
         .await
         .unwrap();
-    assert_eq!(
-        persisted.get(ProviderName::Groq),
-        state.provider_keys.read().unwrap().get(ProviderName::Groq)
-    );
+    assert_eq!(persisted.get(ProviderName::Groq), published().as_deref());
 }
 
 #[tokio::test]
@@ -343,30 +318,8 @@ async fn concurrent_add_and_same_provider_rename_cannot_mint_a_reserved_name() {
             byok_provider: None,
         },
     );
-    let key = test_credential_key();
-    let blocker = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
-    let mut rename = Box::pin(db::update_custom_provider_checked(
-        &pool,
-        &cfg,
-        &key,
-        &id,
-        "Renamed",
-        "https://vendor.example/v1/",
-        "openai",
-        None,
-    ));
-    let mut add = Box::pin(db::insert_custom_model_checked(
-        &pool,
-        &cfg,
-        &id,
-        "contested",
-        "Contested",
-        None,
-    ));
-    assert!(futures::poll!(&mut rename).is_pending());
-    assert!(futures::poll!(&mut add).is_pending());
-    blocker.commit().await.unwrap();
-    let (rename, add) = tokio::join!(rename, add);
+    let rename = rename_to_openai(&pool, &cfg, &id);
+    let (rename, add) = race_behind_writer(&pool, rename, add_contested(&pool, &cfg, &id)).await;
     assert_ne!(rename.is_ok(), add.is_ok());
     let rejected = match rename {
         Ok(_) => add.unwrap_err(),
@@ -389,20 +342,11 @@ async fn failed_protocol_update_rolls_back_pin_cleanup() {
     db::set_setting(&pool, "tier_powerful", "openai_resp::contested")
         .await
         .unwrap();
-    sqlx::query("CREATE TRIGGER refuse_rename BEFORE UPDATE ON custom_providers BEGIN SELECT RAISE(ABORT, 'fixture'); END")
-        .execute(&pool).await.unwrap();
-    assert!(db::update_custom_provider_checked(
-        &pool,
-        &Config::default(),
-        &test_credential_key(),
-        &id,
-        "Renamed",
-        "https://vendor.example/v1/",
-        "openai",
-        None,
-    )
-    .await
-    .is_err());
+    let trigger = "CREATE TRIGGER refuse_rename BEFORE UPDATE ON custom_providers \
+                   BEGIN SELECT RAISE(ABORT, 'fixture'); END";
+    exec(&pool, trigger, &[]).await;
+    let renamed = rename_to_openai(&pool, &Config::default(), &id).await;
+    assert!(renamed.is_err());
     assert_eq!(
         db::get_setting(&pool, "tier_powerful")
             .await
@@ -410,32 +354,19 @@ async fn failed_protocol_update_rolls_back_pin_cleanup() {
             .as_deref(),
         Some("openai_resp::contested")
     );
-    assert_eq!(
-        db::get_custom_provider(&pool, &id)
-            .await
-            .unwrap()
-            .unwrap()
-            .wire_protocol,
-        "openai_resp"
-    );
+    let stored = db::get_custom_provider(&pool, &id).await.unwrap().unwrap();
+    assert_eq!(stored.wire_protocol, "openai_resp");
 }
 
 #[tokio::test]
 async fn deleting_an_unset_provider_key_names_the_missing_provider() {
-    let (app, _pool, cookie) = common::test_app_authed().await;
+    let (api, _pool) = Api::authed().await;
     for provider in ProviderName::all() {
-        let response = app
-            .clone()
-            .oneshot(common::req(
-                Method::DELETE,
-                &format!("/api/v1/provider-keys/{}", provider.as_str()),
-                &cookie,
-            ))
+        let uri = format!("/api/v1/provider-keys/{}", provider.as_str());
+        let body = api
+            .delete(&uri)
             .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
-        let body = body_json(response).await;
-        assert_eq!(body["code"], "not_found");
+            .code(StatusCode::NOT_FOUND, "not_found");
         assert_eq!(
             body["error"],
             format!("no provider key set for '{}'", provider.as_str())
@@ -446,7 +377,7 @@ async fn deleting_an_unset_provider_key_names_the_missing_provider() {
 #[tokio::test]
 async fn protocol_collision_precedes_url_validation_and_preserves_pins() {
     let (app, state) = common::test_app_with_config_and_state(Config::default()).await;
-    let cookie = make_test_cookie(&app, "test_user").await.unwrap();
+    let api = Api::login(&app, "test_user").await;
     let renaming = provider(&state.pool, "gemini", Some("custom-key")).await;
     let owner = provider(&state.pool, "openai", Some("other-key")).await;
     for id in [&renaming, &owner] {
@@ -458,31 +389,16 @@ async fn protocol_collision_precedes_url_validation_and_preserves_pins() {
         .await
         .unwrap();
 
-    let response = app
-        .oneshot(json_req(
-            Method::PUT,
-            &format!("/api/v1/custom-providers/{renaming}"),
-            &cookie,
-            &serde_json::json!({
-                "display_name": "Renamed",
-                "base_url": "not-a-url",
-                "wire_protocol": "openai"
-            }),
-        ))
+    let body = json!({
+        "display_name": "Renamed",
+        "base_url": "not-a-url",
+        "wire_protocol": "openai"
+    });
+    api.put(&format!("/api/v1/custom-providers/{renaming}"), body)
         .await
-        .unwrap();
-    let status = response.status();
-    let body = body_json(response).await;
-    assert_eq!(status, StatusCode::CONFLICT, "{body}");
-    assert_eq!(body["code"], "genai_name_taken");
-    assert_eq!(
-        db::get_custom_provider(&state.pool, &renaming)
-            .await
-            .unwrap()
-            .unwrap()
-            .wire_protocol,
-        "gemini"
-    );
+        .code(StatusCode::CONFLICT, "genai_name_taken");
+    let stored = db::get_custom_provider(&state.pool, &renaming).await;
+    assert_eq!(stored.unwrap().unwrap().wire_protocol, "gemini");
     assert_eq!(
         db::get_setting(&state.pool, "tier_powerful")
             .await

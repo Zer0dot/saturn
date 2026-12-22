@@ -1,11 +1,8 @@
 use crate::db::models::*;
 use sqlx::SqlitePool;
 
-use super::integrations::{row_to_integration, INTEGRATION_COLUMNS};
+use super::integrations::INTEGRATION_COLUMNS;
 use super::now;
-
-// Integration runtime state: fire/poll/status writes + due queries. CRUD,
-// visibility, and attach-pair ops live in the sibling `integrations` module.
 
 /// Persist a credential FK and flip `config.credential_status` "missing" →
 /// "set" in one transaction, so readers never see the two out of sync.
@@ -16,13 +13,10 @@ pub async fn set_integration_credential(
 ) -> Result<(), sqlx::Error> {
     let mut tx = pool.begin().await?;
 
-    let row: Option<(String,)> = sqlx::query_as("SELECT config FROM integrations WHERE id = ?")
+    let config_str: String = sqlx::query_scalar("SELECT config FROM integrations WHERE id = ?")
         .bind(integration_id)
-        .fetch_optional(&mut *tx)
+        .fetch_one(&mut *tx)
         .await?;
-    let Some((config_str,)) = row else {
-        return Err(sqlx::Error::RowNotFound);
-    };
 
     // Best-effort: if config doesn't deserialize, still persist credential_id
     // (the FK is authoritative; config status is informational, re-derivable).
@@ -46,19 +40,40 @@ pub async fn set_integration_credential(
         }
     };
 
-    let ts = now();
     sqlx::query(
         "UPDATE integrations SET credential_id = ?, config = ?, updated_at = ? WHERE id = ?",
     )
     .bind(credential_id)
     .bind(&patched_config)
-    .bind(ts)
+    .bind(now())
     .bind(integration_id)
     .execute(&mut *tx)
     .await?;
 
     tx.commit().await?;
     Ok(())
+}
+
+/// Flips `credential_status` "missing"→"set" on `kind='http'` integrations
+/// matching `credential_lookup_name`; returns affected IDs.
+/// Display-only: runtime resolves credentials by name regardless.
+pub async fn upgrade_http_integrations_for_credential_lookup(
+    pool: &SqlitePool,
+    credential_name: &str,
+) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "UPDATE integrations
+         SET config = json_set(config, '$.credential_status', 'set'),
+             updated_at = ?
+         WHERE kind = 'http'
+           AND json_extract(config, '$.credential_lookup_name') = ?
+           AND json_extract(config, '$.credential_status') = 'missing'
+         RETURNING id",
+    )
+    .bind(now())
+    .bind(credential_name)
+    .fetch_all(pool)
+    .await
 }
 
 /// Set `next_fire_at` for a trigger-kind integration (schedule/watcher).
@@ -68,10 +83,9 @@ pub async fn set_integration_next_fire_at(
     integration_id: &str,
     next_fire_at: i64,
 ) -> Result<(), sqlx::Error> {
-    let ts = now();
     sqlx::query("UPDATE integrations SET next_fire_at = ?, updated_at = ? WHERE id = ?")
         .bind(next_fire_at)
-        .bind(ts)
+        .bind(now())
         .bind(integration_id)
         .execute(pool)
         .await?;
@@ -85,13 +99,12 @@ pub async fn advance_schedule_fire(
     last_fire_at: i64,
     next_fire_at: i64,
 ) -> Result<(), sqlx::Error> {
-    let ts = now();
     sqlx::query(
         "UPDATE integrations SET last_fire_at = ?, next_fire_at = ?, updated_at = ? WHERE id = ?",
     )
     .bind(last_fire_at)
     .bind(next_fire_at)
-    .bind(ts)
+    .bind(now())
     .bind(integration_id)
     .execute(pool)
     .await?;
@@ -125,11 +138,7 @@ pub async fn get_webhook_integration_by_token(
         "SELECT {INTEGRATION_COLUMNS} FROM integrations \
          WHERE webhook_token = ? AND kind = 'webhook'"
     );
-    sqlx::query_as::<_, IntegrationRow>(&sql)
-        .bind(token)
-        .fetch_optional(pool)
-        .await
-        .map(|opt| opt.map(row_to_integration))
+    sqlx::query_as(&sql).bind(token).fetch_optional(pool).await
 }
 
 /// MCP-only: writes a status transition into `config.status`, optionally
@@ -140,35 +149,26 @@ pub async fn set_mcp_status<'e>(
     status: &str,
     last_error: Option<Option<&str>>,
 ) -> Result<(), sqlx::Error> {
-    let ts = now();
-    match last_error {
-        Some(err_opt) => {
-            sqlx::query(
-                "UPDATE integrations \
-                 SET config = json_set(config, '$.status', ?, '$.last_error', ?), updated_at = ? \
-                 WHERE id = ?",
-            )
-            .bind(status)
-            // sqlx binds Option::None as JSON null when chained through json_set.
-            .bind(err_opt)
-            .bind(ts)
-            .bind(integration_id)
-            .execute(executor)
-            .await?;
-        }
-        None => {
-            sqlx::query(
-                "UPDATE integrations \
-                 SET config = json_set(config, '$.status', ?), updated_at = ? \
-                 WHERE id = ?",
-            )
-            .bind(status)
-            .bind(ts)
-            .bind(integration_id)
-            .execute(executor)
-            .await?;
-        }
+    let error_clause = if last_error.is_some() {
+        ", '$.last_error', ?"
+    } else {
+        ""
+    };
+    let sql = format!(
+        "UPDATE integrations \
+         SET config = json_set(config, '$.status', ?{error_clause}), updated_at = ? \
+         WHERE id = ?"
+    );
+    let mut query = sqlx::query(&sql).bind(status);
+    if let Some(error) = last_error {
+        // sqlx binds Option::None as JSON null when chained through json_set.
+        query = query.bind(error);
     }
+    query
+        .bind(now())
+        .bind(integration_id)
+        .execute(executor)
+        .await?;
     Ok(())
 }
 
@@ -203,11 +203,7 @@ pub async fn list_due_schedules(
          WHERE kind = 'schedule' AND next_fire_at IS NOT NULL AND next_fire_at <= ? \
          ORDER BY next_fire_at"
     );
-    sqlx::query_as::<_, IntegrationRow>(&sql)
-        .bind(now_secs)
-        .fetch_all(pool)
-        .await
-        .map(|rows| rows.into_iter().map(row_to_integration).collect())
+    sqlx::query_as(&sql).bind(now_secs).fetch_all(pool).await
 }
 
 /// Watcher-only: lists watchers whose `next_fire_at` elapsed; disabled ones are
@@ -226,11 +222,7 @@ pub async fn list_due_watchers(
            AND NOT {blocked} \
          ORDER BY next_fire_at"
     );
-    sqlx::query_as::<_, IntegrationRow>(&sql)
-        .bind(now_secs)
-        .fetch_all(pool)
-        .await
-        .map(|rows| rows.into_iter().map(row_to_integration).collect())
+    sqlx::query_as(&sql).bind(now_secs).fetch_all(pool).await
 }
 
 /// Per-poll diagnostics persisted with watcher state on every outcome, so

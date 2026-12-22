@@ -3,11 +3,12 @@
 #[path = "common/mod.rs"]
 mod common;
 
+use common::{exec, scalar, wait_until};
 use saturn::api::integrations::{CredentialRef, WatcherConfig};
 use saturn::config::Config;
 use saturn::db;
 use saturn::tools::agent_ns::AgentNs;
-use saturn::tools::oneshot::{run_oneshot, OneshotOpts};
+use saturn::tools::oneshot::{run_oneshot, OneshotOpts, OneshotOutput};
 use saturn::tools::sandbox::SandboxPolicy;
 use saturn::watcher::WatcherRuntime;
 use std::os::unix::fs::PermissionsExt;
@@ -260,14 +261,19 @@ fn start_anchor(pid_file: &std::path::Path, uid: u32, gid: u32) -> Result<Anchor
     Err("anchor helper did not publish its pid within 5s".into())
 }
 
-fn require_root(test: &str) -> bool {
+/// Fails when `SATURN_REQUIRE_USERNS_TEST` is set; otherwise logs the skip.
+fn skip(reason: &str) {
     let required = std::env::var_os("SATURN_REQUIRE_USERNS_TEST").is_some();
-    if unsafe { libc::geteuid() } == 0 {
-        return true;
+    assert!(!required, "{reason}");
+    eprintln!("skipping: {reason}");
+}
+
+fn require_root(test: &str) -> bool {
+    let root = unsafe { libc::geteuid() } == 0;
+    if !root {
+        skip(&format!("{test} requires euid 0"));
     }
-    assert!(!required, "{test} requires euid 0");
-    eprintln!("skipping {test}: requires euid 0");
-    false
+    root
 }
 
 fn create_test_user(dir: &tempfile::TempDir) -> Option<SystemUser> {
@@ -275,22 +281,36 @@ fn create_test_user(dir: &tempfile::TempDir) -> Option<SystemUser> {
         .expect("chmod temp root");
     let home = dir.path().join("home");
     std::fs::create_dir(&home).expect("create target home");
-    match SystemUser::create(&home) {
-        Ok(user) => Some(user),
-        Err(error) => {
-            let required = std::env::var_os("SATURN_REQUIRE_USERNS_TEST").is_some();
-            assert!(!required, "root target-user fixture failed: {error}");
-            eprintln!("skipping root target-user fixture: {error}");
-            None
-        }
-    }
+    SystemUser::create(&home)
+        .map_err(|error| skip(&format!("root target-user fixture failed: {error}")))
+        .ok()
 }
 
-fn policy() -> SandboxPolicy {
-    SandboxPolicy {
-        enabled: false,
-        allowed_roots: Vec::new(),
-    }
+fn path_additions() -> Vec<String> {
+    vec![".cargo/bin".into(), ".local/bin".into()]
+}
+
+/// Runs `command` as `user`, inside `ns` when given, with `extra_env`.
+async fn oneshot(
+    command: &str,
+    user: &SystemUser,
+    ns: Option<&AgentNs>,
+    extra_env: &[(&str, &str)],
+    what: &str,
+) -> OneshotOutput {
+    run_oneshot(OneshotOpts {
+        command,
+        timeout: Duration::from_secs(5),
+        working_dir: None,
+        sandbox: &SandboxPolicy::default(),
+        run_as_user: Some(&user.name),
+        agent_ns: ns,
+        user_path_additions: &path_additions(),
+        extra_env,
+        stdin: None,
+    })
+    .await
+    .expect(what)
 }
 
 #[tokio::test]
@@ -303,21 +323,10 @@ async fn real_runuser_uses_passwd_home_and_configured_path_on_fresh_calls() {
         return;
     };
     seed_target_tools(&user.home);
-    let additions = vec![".cargo/bin".into(), ".local/bin".into()];
     for _ in 0..2 {
-        let output = run_oneshot(OneshotOpts {
-            command: "cargo",
-            timeout: Duration::from_secs(5),
-            working_dir: None,
-            sandbox: &policy(),
-            run_as_user: Some(&user.name),
-            agent_ns: None,
-            user_path_additions: &additions,
-            extra_env: &[("EXTRA_ENV", "extra-ok")],
-            stdin: None,
-        })
-        .await
-        .expect("candidate oneshot must run through runuser");
+        let env = [("EXTRA_ENV", "extra-ok")];
+        let what = "candidate oneshot must run through runuser";
+        let output = oneshot("cargo", &user, None, &env, what).await;
         assert_eq!(
             output.exit_code,
             0,
@@ -434,50 +443,13 @@ async fn wait_for_inbox(
 }
 
 async fn wait_for_watcher_advance(pool: &db::SqlitePool, integration_id: &str, armed_at: i64) {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline {
-        let row: (Option<i64>,) =
-            sqlx::query_as("SELECT next_fire_at FROM integrations WHERE id = ?")
-                .bind(integration_id)
-                .fetch_one(pool)
-                .await
-                .expect("read next fire");
-        if row.0.is_some_and(|next| next > armed_at) {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    panic!("watcher state did not advance after fire");
-}
-
-async fn tick_until_spawned(
-    runtime: &WatcherRuntime,
-    pool: &db::SqlitePool,
-    events: &broadcast::Sender<saturn::events::SystemEvent>,
-    config: &Arc<Config>,
-    sandbox: &Arc<SandboxPolicy>,
-    credential_key: &Arc<saturn::credentials::CredentialKey>,
-) {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline {
-        if runtime
-            .tick(
-                pool,
-                events,
-                config,
-                sandbox,
-                credential_key,
-                &common::empty_interrupt_map(),
-            )
-            .await
-            .expect("watcher tick")
-            == 1
-        {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    panic!("due watcher never spawned");
+    let sql = "SELECT next_fire_at FROM integrations WHERE id = ?";
+    let what = "watcher state advanced after fire";
+    wait_until(what, Duration::from_secs(5), || async {
+        let next: Option<i64> = scalar(pool, sql, &[integration_id]).await;
+        next.is_some_and(|next| next > armed_at)
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -490,37 +462,20 @@ async fn real_user_namespace_watcher_combines_home_path_credentials_and_github_a
         return;
     };
     seed_target_tools(&user.home);
-    // The anchor maps the SAME outer identity configured for watcher execution.
-    // Keep production UID/GID map validation intact instead of adapting it to a
-    // fixture that maps nobody but selects a distinct temporary passwd user.
+    // The anchor maps the watcher's outer identity, as prod's UID/GID map check
+    // requires; never relax that check to fit a fixture.
     let (outer_uid, outer_gid) = (user.uid, user.gid);
     assert_ne!(outer_uid, 0, "namespace map must target non-root");
     let pid_file = dir.path().join("anchor.pid");
     let _anchor = match start_anchor(&pid_file, outer_uid, outer_gid) {
         Ok(anchor) => anchor,
-        Err(error) => {
-            let required = std::env::var_os("SATURN_REQUIRE_USERNS_TEST").is_some();
-            assert!(!required, "real userns unavailable: {error}");
-            eprintln!("skipping real userns test: {error}");
-            return;
-        }
+        Err(error) => return skip(&format!("real userns unavailable: {error}")),
     };
     let ns = AgentNs::load(&pid_file, std::path::Path::new("/"), Some(&user.home))
         .expect("published anchor must load as a distinct live user namespace");
-    let additions = vec![".cargo/bin".into(), ".local/bin".into()];
-    let output = run_oneshot(OneshotOpts {
-        command: "cargo",
-        timeout: Duration::from_secs(5),
-        working_dir: None,
-        sandbox: &policy(),
-        run_as_user: Some(&user.name),
-        agent_ns: Some(&ns),
-        user_path_additions: &additions,
-        extra_env: &[("EXTRA_ENV", "extra-ok")],
-        stdin: None,
-    })
-    .await
-    .expect("candidate oneshot must enter the live namespace");
+    let env = [("EXTRA_ENV", "extra-ok")];
+    let what = "candidate oneshot must enter the live namespace";
+    let output = oneshot("cargo", &user, Some(&ns), &env, what).await;
     assert_eq!(
         output.exit_code,
         0,
@@ -556,27 +511,20 @@ async fn real_user_namespace_watcher_combines_home_path_credentials_and_github_a
     .await
     .expect("save GitHub PAT");
     let watcher = WatcherConfig {
-        poll_command: WATCHER_POLL_COMMAND.into(),
-        interval_seconds: 30,
-        on_fire_message: "fired: {stdout}".into(),
-        timeout_seconds: 5,
-        description: None,
-        persistent: true,
-        priority: false,
-        enabled: true,
-        last_polled_at: None,
-        consecutive_errors: 0,
-        last_errors: vec![],
-        last_errors_version: 1,
         credential_refs: vec![CredentialRef {
             name: "EXTRA_ENV".into(),
             source_credential_id: Some(credential.id),
             source_credential_name: "watcher:target-shell:EXTRA_ENV".into(),
         }],
-        last_poll_outcome: None,
-        last_poll_output: None,
-        last_poll_duration_ms: None,
-        http_poll: None,
+        ..serde_json::from_value(serde_json::json!({
+            "poll_command": WATCHER_POLL_COMMAND,
+            "interval_seconds": 30,
+            "on_fire_message": "fired: {stdout}",
+            "timeout_seconds": 5,
+            "persistent": true,
+            "last_errors_version": 1,
+        }))
+        .expect("watcher config")
     };
     let watcher_json = serde_json::to_string(&watcher).expect("serialize watcher");
     let integration = db::create_integration(
@@ -601,7 +549,7 @@ async fn real_user_namespace_watcher_combines_home_path_credentials_and_github_a
     config.tools.bash.user = Some(user.name.clone());
     config.tools.bash.namespace_pid_file = Some(pid_file.to_string_lossy().into_owned());
     config.tools.bash.namespace_root = Some("/".into());
-    config.tools.bash.user_path_additions = additions.clone();
+    config.tools.bash.user_path_additions = path_additions();
     saturn::tools::agent_ns::require_from_bash_config(&config.tools.bash)
         .expect("aligned configured UID and GID maps must validate");
     let (wrong_uid, wrong_gid) = nobody_ids().expect("mismatch probe requires nobody");
@@ -611,24 +559,14 @@ async fn real_user_namespace_watcher_combines_home_path_credentials_and_github_a
     let error = saturn::tools::agent_ns::require_from_bash_config(&mismatched)
         .expect_err("a different configured identity must not validate this worker");
     assert!(error.contains("does not map the configured agent identity"));
+    let env = [
+        ("EXTRA_ENV", "extra-ok"),
+        ("GH_TOKEN", github_token),
+        ("GITHUB_TOKEN", github_token),
+    ];
     for (command, keeps_parent) in [("cargo; gh", false), (WATCHER_POLL_COMMAND, true)] {
-        let output = run_oneshot(OneshotOpts {
-            command,
-            timeout: Duration::from_secs(5),
-            working_dir: None,
-            sandbox: &policy(),
-            run_as_user: Some(&user.name),
-            agent_ns: Some(&ns),
-            user_path_additions: &additions,
-            extra_env: &[
-                ("EXTRA_ENV", "extra-ok"),
-                ("GH_TOKEN", github_token),
-                ("GITHUB_TOKEN", github_token),
-            ],
-            stdin: None,
-        })
-        .await
-        .expect("namespace watcher command preflight");
+        let what = "namespace watcher command preflight";
+        let output = oneshot(command, &user, Some(&ns), &env, what).await;
         assert_target_tool_output(&output.stdout, 0, &user.home);
         let stderr = scrub_fixture_diagnostic(
             &String::from_utf8_lossy(&output.stderr),
@@ -640,23 +578,33 @@ async fn real_user_namespace_watcher_combines_home_path_credentials_and_github_a
             assert_eq!(output.exit_code, 1, "tail-exec control stderr={stderr}");
             assert!(String::from_utf8_lossy(&output.stdout).contains("parent=0 argv="));
             assert!(stderr.contains("/proc/0/cmdline"));
-            eprintln!("WATCHER_TAIL_EXEC_CONTROL=PASS parent=0");
         }
     }
     let config = Arc::new(config);
-    let sandbox = Arc::new(policy());
+    let sandbox = Arc::new(SandboxPolicy::default());
     let runtime = WatcherRuntime::new();
     let (events, _) = broadcast::channel(32);
+    let interrupts = common::empty_interrupt_map();
+    let tick = || async {
+        let spawned = runtime
+            .tick(
+                &pool,
+                &events,
+                &config,
+                &sandbox,
+                &credential_key,
+                &interrupts,
+            )
+            .await
+            .expect("watcher tick");
+        spawned == 1
+    };
 
     for expected_messages in 1..=2 {
         let armed_at = chrono::Utc::now().timestamp();
-        sqlx::query("UPDATE integrations SET next_fire_at = ? WHERE id = ?")
-            .bind(armed_at)
-            .bind(&integration.id)
-            .execute(&pool)
-            .await
-            .expect("arm watcher");
-        tick_until_spawned(&runtime, &pool, &events, &config, &sandbox, &credential_key).await;
+        let sql = "UPDATE integrations SET next_fire_at = ? WHERE id = ?";
+        exec(&pool, sql, &[&armed_at.to_string(), &integration.id]).await;
+        wait_until("due watcher spawned", Duration::from_secs(5), tick).await;
         wait_for_inbox(
             &pool,
             &target.id,
@@ -723,5 +671,4 @@ async fn real_user_namespace_watcher_combines_home_path_credentials_and_github_a
     assert!(!diagnostic.contains("extra-ok"));
     assert!(!diagnostic.contains(github_token));
     assert_no_launcher_canary(&user.home);
-    eprintln!("TARGET_SHELL_MANAGED_WATCHER=PASS firings=2 uid_gid=aligned home_path=target credentials=scrubbed github=both-aliases canaries=absent");
 }

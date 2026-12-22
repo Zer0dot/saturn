@@ -155,7 +155,7 @@ impl Binding<'_> {
                 }
                 inbox
                     .routes
-                    .advance(self.ctx.pool, self.watcher, &channel, &after.to_string())
+                    .advance(&self.ctx.pool, self.watcher, &channel, &after.to_string())
                     .await?;
                 if items.len() < 100 {
                     break;

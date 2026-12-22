@@ -2,8 +2,9 @@ use super::*;
 use crate::{
     credentials::{encrypt, CredentialKey},
     tools::mcp_catalog::{find_by_slug, with_local_http},
+    watcher::fixtures::attached_watcher,
 };
-use std::{sync::Arc, time::Instant};
+use std::sync::Arc;
 use wiremock::{
     matchers::{body_json, header, method},
     Mock, MockServer, ResponseTemplate,
@@ -18,44 +19,80 @@ fn chat_receipts_precede_agent_response_and_survive_reconnect_without_repeats() 
     });
 }
 
+struct Rig {
+    pool: db::SqlitePool,
+    ctx: PollContext,
+    target: db::Agent,
+    watcher: Integration,
+    hp: HttpPollConfig,
+    chat: Chat,
+    credentials: [(String, String); 1],
+}
+
+impl Rig {
+    /// An attached chat watcher for `slug`; `extra` merges into its config.
+    async fn new(slug: &str, args: Value, initial: &str, extra: Value) -> Self {
+        let (name, token) = match slug {
+            "discord" => ("DISCORD_BOT_TOKEN", "bot-fixture"),
+            _ => ("SLACK_BOT_TOKEN", "xoxb-fixture"),
+        };
+        let pool = crate::test_support::pool().await;
+        let target = crate::test_support::agent(&pool, slug).await;
+        let user = db::create_user(&pool, "owner").await.unwrap();
+        let key = Arc::new(CredentialKey::from_secret("fixture"));
+        let ctx = PollContext {
+            pool: pool.clone(),
+            credential_key: key.clone(),
+            events: tokio::sync::broadcast::channel(8).0,
+            config: Arc::default(),
+            sandbox: Arc::default(),
+            interrupt_map: Default::default(),
+            github_token_cache: Default::default(),
+        };
+        let mut entry = find_by_slug(slug).unwrap();
+        let chat = Chat::for_slug(slug).unwrap();
+        chat.configure(&mut entry, &args).unwrap();
+        let part = entry.watcher.unwrap();
+        let mut hp = part.http_poll.unwrap();
+        hp.cursor = Some(initial.into());
+        let credential = db::create_credential(&pool, &user.id, name, encrypt(&key, token))
+            .await
+            .unwrap();
+        let mut cfg = json!({"common_install":args,"http_poll":hp,"enabled":true,"persistent":true,"interval_seconds":5,"poll_command":"","on_fire_message":part.on_fire_message,"credential_refs":[{"name":name,"source_credential_name":name,"source_credential_id":credential.id}]});
+        for (field, value) in extra.as_object().unwrap() {
+            cfg[field] = value.clone();
+        }
+        let watcher = attached_watcher(&pool, &target.id, &target.id, &cfg).await;
+        Self {
+            pool,
+            ctx,
+            target,
+            watcher,
+            hp,
+            chat,
+            credentials: [(name.into(), token.into())],
+        }
+    }
+
+    fn binding<'a>(&'a self, fixture: &'a str) -> Binding<'a> {
+        Binding {
+            ctx: &self.ctx,
+            watcher: &self.watcher,
+            target: &self.target,
+            workspace: None,
+            credentials: &self.credentials,
+            chat: self.chat,
+            fixture: Some(fixture),
+        }
+    }
+}
+
 async fn exercise(slug: &str) {
-    let pool = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect("sqlite::memory:")
-        .await
-        .unwrap();
-    crate::run_migrations(&pool).await.unwrap();
-    let target = db::create_agent(&pool, db::NewAgent::new(slug))
-        .await
-        .unwrap();
-    let user = db::create_user(&pool, "owner").await.unwrap();
-    let key = Arc::new(CredentialKey::from_secret("fixture"));
-    let (events, _) = tokio::sync::broadcast::channel(8);
-    let ctx = PollContext {
-        pool: &pool,
-        credential_key: &key,
-        events: &events,
-        config: &Arc::default(),
-        sandbox: &Arc::default(),
-        interrupt_map: &Default::default(),
-        github_token_cache: &Default::default(),
-    };
-    let (channel, token, name, auth, initial, id, empty, expected) = if slug == "discord" {
-        (
-            "123",
-            "bot-fixture",
-            "DISCORD_BOT_TOKEN",
-            "Bot bot-fixture",
-            "100",
-            "103",
-            json!([]),
-            json!({}),
-        )
+    let (channel, auth, initial, id, empty, expected) = if slug == "discord" {
+        ("123", "Bot bot-fixture", "100", "103", json!([]), json!({}))
     } else {
         (
             "D0123456789",
-            "xoxb-fixture",
-            "SLACK_BOT_TOKEN",
             "Bearer xoxb-fixture",
             "1800000000.000000",
             "1800000000.000005",
@@ -68,37 +105,16 @@ async fn exercise(slug: &str) {
     } else {
         json!({"slug":slug,"channel_id":channel,"user_id":"456"})
     };
-    let mut entry = find_by_slug(slug).unwrap();
-    let chat = Chat::for_slug(slug).unwrap();
-    chat.configure(&mut entry, &args).unwrap();
-    let part = entry.watcher.unwrap();
-    let mut hp = part.http_poll.unwrap();
-    hp.cursor = Some(initial.into());
-    let credential = db::create_credential(&pool, &user.id, name, encrypt(&key, token))
-        .await
-        .unwrap();
-    let mut cfg = json!({"common_install":args,"http_poll":hp,"enabled":true,"persistent":true,"interval_seconds":5,"poll_command":"","on_fire_message":part.on_fire_message,"credential_refs":[{"name":name,"source_credential_name":name,"source_credential_id":credential.id}]});
     use sha2::{Digest, Sha256};
     let code = format!("saturn-{}", uuid::Uuid::new_v4().simple());
-    if slug == "slack" {
-        cfg["slack_pair"] = json!({"issued":0,"expires":now()+600,"digest":format!("{:x}",Sha256::digest(code.as_bytes()))});
-    }
-    let watcher = db::create_integration(
-        &pool,
-        "watcher",
-        "watcher",
-        slug,
-        &cfg.to_string(),
-        false,
-        "self_only",
-        "agent",
-        &target.id,
-    )
-    .await
-    .unwrap();
-    db::create_agent_integration(&pool, &target.id, &watcher.id)
-        .await
-        .unwrap();
+    let extra = if slug == "slack" {
+        json!({"slack_pair":{"issued":0,"expires":now()+600,"digest":format!("{:x}",Sha256::digest(code.as_bytes()))}})
+    } else {
+        json!({})
+    };
+    let rig = Rig::new(slug, args, initial, extra).await;
+    let (pool, target, watcher) = (rig.pool.clone(), &rig.target, &rig.watcher);
+    let mut hp = rig.hp.clone();
     let server = MockServer::start().await;
     if slug == "discord" {
         Mock::given(method("GET"))
@@ -159,21 +175,14 @@ async fn exercise(slug: &str) {
         .and(header("authorization", auth))
         .and(body_json(expected))
         .respond_with(move |_: &wiremock::Request| {
-            observer.send(Instant::now()).unwrap();
+            observer.send(()).unwrap();
             ResponseTemplate::new(200).set_body_json(json!({"ok":true}))
         })
         .expect(1)
         .mount(&server)
         .await;
-    let binding = Binding {
-        ctx: &ctx,
-        watcher: &watcher,
-        target: &target,
-        workspace: None,
-        credentials: &[(name.into(), token.into())],
-        chat,
-        fixture: Some(&server.uri()),
-    };
+    let uri = server.uri();
+    let binding = rig.binding(&uri);
     let mut session = binding.session().unwrap();
     if slug == "slack" {
         Mock::given(method("POST"))
@@ -226,7 +235,6 @@ async fn exercise(slug: &str) {
     };
     for reconnect in [false, true] {
         let (tx, rx) = mpsc::channel(12);
-        let started = Instant::now();
         tx.try_send(if slug == "discord" {
             Event::DiscordReady("55".into())
         } else {
@@ -253,12 +261,10 @@ async fn exercise(slug: &str) {
         let simulated_agent = async {
             if !reconnect {
                 // Keep the simulated agent blocked while awaiting the live receipt.
-                let receipt = tokio::time::timeout(Duration::from_millis(1500), observed.recv())
+                tokio::time::timeout(Duration::from_millis(1500), observed.recv())
                     .await
                     .expect("receipt blocked by earlier history or agent")
                     .unwrap();
-                let elapsed = receipt - started;
-                eprintln!("{slug} event → visible receipt request (loopback): {elapsed:?}");
             }
         };
         let (delivery, ()) =
@@ -362,54 +368,8 @@ fn discord_dm_and_channel_routes_do_not_mix_on_reconnect() {
     with_local_http(async {
         let slug = "discord";
         let args = json!({"slug":slug,"discord_mode":"both","allowed_user_ids":["789"],"user_id":"456","channel_id":"123","since":"100","revision":"ad541e59-a418-4aca-b025-0153b251a7dc"});
-        let (name, token, initial) = ("DISCORD_BOT_TOKEN", "bot-fixture", "100");
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        crate::run_migrations(&pool).await.unwrap();
-        let target = db::create_agent(&pool, db::NewAgent::new(slug))
-            .await
-            .unwrap();
-        let user = db::create_user(&pool, "owner").await.unwrap();
-        let key = Arc::new(CredentialKey::from_secret("fixture"));
-        let (events, _) = tokio::sync::broadcast::channel(8);
-        let ctx = PollContext {
-            pool: &pool,
-            credential_key: &key,
-            events: &events,
-            config: &Arc::default(),
-            sandbox: &Arc::default(),
-            interrupt_map: &Default::default(),
-            github_token_cache: &Default::default(),
-        };
-        let mut entry = find_by_slug(slug).unwrap();
-        let chat = Chat::for_slug(slug).unwrap();
-        chat.configure(&mut entry, &args).unwrap();
-        let part = entry.watcher.unwrap();
-        let mut hp = part.http_poll.unwrap();
-        hp.cursor = Some(initial.into());
-        let credential = db::create_credential(&pool, &user.id, name, encrypt(&key, token))
-            .await
-            .unwrap();
-        let cfg = json!({"common_install":args,"http_poll":hp,"enabled":true,"persistent":true,"interval_seconds":5,"poll_command":"","on_fire_message":part.on_fire_message,"credential_refs":[{"name":name,"source_credential_name":name,"source_credential_id":credential.id}]});
-        let watcher = db::create_integration(
-            &pool,
-            "watcher",
-            "watcher",
-            slug,
-            &cfg.to_string(),
-            false,
-            "self_only",
-            "agent",
-            &target.id,
-        )
-        .await
-        .unwrap();
-        db::create_agent_integration(&pool, &target.id, &watcher.id)
-            .await
-            .unwrap();
+        let rig = Rig::new(slug, args, "100", json!({})).await;
+        let (pool, target) = (rig.pool.clone(), &rig.target);
         let server = MockServer::start().await;
 
         use wiremock::matchers::path;
@@ -455,18 +415,14 @@ fn discord_dm_and_channel_routes_do_not_mix_on_reconnect() {
             .mount(&server)
             .await;
         for reconnect in [false, true] {
-            let watcher = db::get_integration(&pool, &watcher.id)
+            let watcher = db::get_integration(&pool, &rig.watcher.id)
                 .await
                 .unwrap()
                 .unwrap();
+            let uri = server.uri();
             let binding = Binding {
-                ctx: &ctx,
                 watcher: &watcher,
-                target: &target,
-                workspace: None,
-                credentials: &[(name.into(), token.into())],
-                chat,
-                fixture: Some(&server.uri()),
+                ..rig.binding(&uri)
             };
             let session = binding.session().unwrap();
             let (tx, rx) = mpsc::channel(16);
@@ -516,54 +472,14 @@ fn only_paired_owner_route_retries_failed_recovery() {
     with_local_http(async {
         let slug = "discord";
         let args = json!({"slug":slug,"discord_mode":"dm","user_id":"456","since":"100","revision":"ad541e59-a418-4aca-b025-0153b251a7dc"});
-        let (name, token, initial) = ("DISCORD_BOT_TOKEN", "bot-fixture", "100");
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        crate::run_migrations(&pool).await.unwrap();
-        let target = db::create_agent(&pool, db::NewAgent::new(slug))
-            .await
-            .unwrap();
-        let user = db::create_user(&pool, "owner").await.unwrap();
-        let key = Arc::new(CredentialKey::from_secret("fixture"));
-        let (events, _) = tokio::sync::broadcast::channel(8);
-        let ctx = PollContext {
-            pool: &pool,
-            credential_key: &key,
-            events: &events,
-            config: &Arc::default(),
-            sandbox: &Arc::default(),
-            interrupt_map: &Default::default(),
-            github_token_cache: &Default::default(),
-        };
-        let mut entry = find_by_slug(slug).unwrap();
-        let chat = Chat::for_slug(slug).unwrap();
-        chat.configure(&mut entry, &args).unwrap();
-        let part = entry.watcher.unwrap();
-        let mut hp = part.http_poll.unwrap();
-        hp.cursor = Some(initial.into());
-        let credential = db::create_credential(&pool, &user.id, name, encrypt(&key, token))
-            .await
-            .unwrap();
-        let cfg = json!({"discord_routes":{"dm":{"456":"444"},"cursors":{}},"common_install":args,"http_poll":hp,"enabled":true,"persistent":true,"interval_seconds":5,"poll_command":"","on_fire_message":part.on_fire_message,"credential_refs":[{"name":name,"source_credential_name":name,"source_credential_id":credential.id}]});
-        let watcher = db::create_integration(
-            &pool,
-            "watcher",
-            "watcher",
+        let rig = Rig::new(
             slug,
-            &cfg.to_string(),
-            false,
-            "self_only",
-            "agent",
-            &target.id,
+            args,
+            "100",
+            json!({"discord_routes":{"dm":{"456":"444"},"cursors":{}}}),
         )
-        .await
-        .unwrap();
-        db::create_agent_integration(&pool, &target.id, &watcher.id)
-            .await
-            .unwrap();
+        .await;
+        let (pool, watcher, hp) = (rig.pool.clone(), &rig.watcher, rig.hp.clone());
         let server = MockServer::start().await;
 
         use wiremock::matchers::path;
@@ -581,15 +497,8 @@ fn only_paired_owner_route_retries_failed_recovery() {
             .expect(1)
             .mount(&server)
             .await;
-        let binding = Binding {
-            ctx: &ctx,
-            watcher: &watcher,
-            target: &target,
-            workspace: None,
-            credentials: &[(name.into(), token.into())],
-            chat,
-            fixture: Some(&server.uri()),
-        };
+        let uri = server.uri();
+        let binding = rig.binding(&uri);
         let session = binding.session().unwrap();
         for failed in [true, false] {
             let (tx, rx) = mpsc::channel(4);

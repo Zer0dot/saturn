@@ -1,14 +1,14 @@
-use saturn::config::Config;
+use crate::common::{exec, exec_tool, ToolResultExt};
+use crate::support::{integration_row, seed_integration};
 use saturn::db::{self, Integration, WatcherPollDiag};
-use saturn::tools::{execute_tool, ToolContext, ToolResult};
+use saturn::tools::ToolResult;
 use serde_json::{json, Value};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use sqlx::SqlitePool;
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{broadcast, Notify};
+use tokio::sync::Notify;
 
 #[derive(Default)]
 struct WriteGate {
@@ -61,28 +61,16 @@ async fn fixture() -> (tempfile::TempDir, SqlitePool, Arc<WriteGate>, Integratio
         .await
         .unwrap();
     db::run_migrations(&pool).await.unwrap();
-    let watcher = db::create_integration(
-        &pool,
-        "watcher",
-        "watcher",
-        "original",
-        &json!({
-            "poll_command": "true", "interval_seconds": 30, "on_fire_message": "fired",
-            "description": "original description", "enabled": true,
-            "http_poll": {
-                "request": {"url": "https://example.test/events", "method": "GET"},
-                "cursor": "old", "post_process": "cat"
-            },
-            "extension": {"retain": true}
-        })
-        .to_string(),
-        true,
-        "self_only",
-        "agent",
-        "owner",
-    )
-    .await
-    .unwrap();
+    let config = json!({
+        "poll_command": "true", "interval_seconds": 30, "on_fire_message": "fired",
+        "description": "original description", "enabled": true,
+        "http_poll": {
+            "request": {"url": "https://example.test/events", "method": "GET"},
+            "cursor": "old", "post_process": "cat"
+        },
+        "extension": {"retain": true}
+    });
+    let watcher = seed_integration(&pool, "watcher", "original", &config, "owner", &[]).await;
     db::set_integration_next_fire_at(&pool, &watcher.id, 9_999_999_999)
         .await
         .unwrap();
@@ -90,45 +78,7 @@ async fn fixture() -> (tempfile::TempDir, SqlitePool, Arc<WriteGate>, Integratio
 }
 
 async fn update(pool: &SqlitePool, args: Value) -> ToolResult {
-    let config = Config::default();
-    let ctx = ToolContext {
-        pool,
-        agent_id: "owner",
-        config: &config.tools,
-        workspace: &config.workspace,
-        limits: &config.limits,
-        skills: &config.skills,
-        mcp_config: &config.mcp,
-        api: &config.api,
-        events: &broadcast::channel(32).0,
-        sandbox: &Default::default(),
-        protected_paths: &Default::default(),
-        uploads_dir: ".",
-        injected_integrations: &[],
-        resolved_tiers: &config.resolve_tiers().unwrap(),
-        workspace_dir: None,
-        shared_dir: None,
-        github: None,
-        github_config: &config.github,
-        credential_key: &saturn::credentials::CredentialKey::from_secret("synthetic-test-key"),
-        mcp: &saturn::mcp::McpSupervisor::new(pool.clone(), Default::default()),
-        demos: Default::default(),
-        mcp_namespace_map: &HashMap::new(),
-        ephemeral_parent_id: None,
-        is_skill_scout: false,
-        interrupt_map: &Default::default(),
-        sync_parked: &saturn::skills::sync_wait::new_parked(),
-        watcher_runtime: &saturn::watcher::WatcherRuntime::new(),
-    };
-    execute_tool(&ctx, "update_watcher", &args).await
-}
-
-fn value(result: ToolResult) -> Value {
-    match result {
-        ToolResult::Success(value) => value,
-        ToolResult::Error(error) => panic!("watcher update failed: {error}"),
-        ToolResult::SuccessWithBinary(..) => panic!("unexpected binary output"),
-    }
+    exec_tool(pool, "owner", "update_watcher", args).await
 }
 
 async fn runtime_update(pool: &SqlitePool, id: &str, disable: bool) {
@@ -152,16 +102,19 @@ async fn runtime_update(pool: &SqlitePool, id: &str, disable: bool) {
     )
     .await
     .unwrap();
-    sqlx::query(
+    let credential = json!({
+        "name": "TOKEN",
+        "source_credential_id": "credential-id",
+        "source_credential_name": "watcher-token",
+    });
+    exec(
+        pool,
         "UPDATE integrations SET config = json_set(config, '$.credential_refs', \
          json_insert(COALESCE(json_extract(config, '$.credential_refs'), json('[]')), \
          '$[#]', json(?))) WHERE id = ?",
+        &[&credential.to_string(), id],
     )
-    .bind(json!({"name":"TOKEN", "source_credential_id":"credential-id", "source_credential_name":"watcher-token"}).to_string())
-    .bind(id)
-    .execute(pool)
-    .await
-    .unwrap();
+    .await;
 }
 
 fn assert_runtime_retained(watcher: &Integration) {
@@ -193,15 +146,12 @@ async fn metadata_edit_retains_cursor_credentials_and_diagnostics_in_both_orders
             gate.wait().await;
             runtime_update(&pool, &watcher.id, false).await;
             gate.release.notify_one();
-            value(writer.await.unwrap());
+            writer.await.unwrap().ok();
         } else {
-            value(update(&pool, args).await);
+            update(&pool, args).await.ok();
             runtime_update(&pool, &watcher.id, false).await;
         }
-        let stored = db::get_integration(&pool, &watcher.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let stored = integration_row(&pool, &watcher.id).await;
         assert_runtime_retained(&stored);
         assert_eq!(stored.config["description"], "edited");
         assert_eq!(stored.config["persistent"], true);
@@ -223,11 +173,8 @@ async fn reenable_uses_current_state_and_atomically_resets_and_reseeds() {
     runtime_update(&pool, &watcher.id, true).await;
     let before = chrono::Utc::now().timestamp();
     gate.release.notify_one();
-    let response = value(writer.await.unwrap());
-    let stored = db::get_integration(&pool, &watcher.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let response = writer.await.unwrap().ok();
+    let stored = integration_row(&pool, &watcher.id).await;
     assert_runtime_retained(&stored);
     assert_eq!(stored.config["enabled"], true);
     assert_eq!(stored.config["consecutive_errors"], 0);
@@ -240,17 +187,9 @@ async fn reenable_uses_current_state_and_atomically_resets_and_reseeds() {
         .contains(&json!("consecutive_errors")));
 
     runtime_update(&pool, &watcher.id, false).await;
-    let response = value(
-        update(
-            &pool,
-            json!({"integration_id":watcher.id, "enabled":true, "description":""}),
-        )
-        .await,
-    );
-    let stored = db::get_integration(&pool, &watcher.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let args = json!({"integration_id":watcher.id, "enabled":true, "description":""});
+    let response = update(&pool, args).await.ok();
+    let stored = integration_row(&pool, &watcher.id).await;
     assert_eq!(stored.config["description"], Value::Null);
     assert_eq!(stored.config["consecutive_errors"], 4);
     assert_eq!(stored.next_fire_at, Some(8_888_888_888));
@@ -265,20 +204,20 @@ async fn reenable_uses_current_state_and_atomically_resets_and_reseeds() {
 async fn failed_schedule_write_cannot_publish_reenable_or_metadata() {
     let (_dir, pool, _gate, watcher) = fixture().await;
     runtime_update(&pool, &watcher.id, true).await;
-    sqlx::query(
+    exec(
+        &pool,
         "CREATE TRIGGER reject_reseed BEFORE UPDATE OF next_fire_at ON integrations \
          WHEN NEW.next_fire_at != OLD.next_fire_at \
          BEGIN SELECT RAISE(ABORT, 'injected schedule write failure'); END",
+        &[],
     )
-    .execute(&pool)
-    .await
-    .unwrap();
-    let result = update(&pool, json!({"integration_id":watcher.id, "enabled":true, "name":"renamed", "description":"rejected"})).await;
-    assert!(matches!(result, ToolResult::Error(_)));
-    let stored = db::get_integration(&pool, &watcher.id)
-        .await
-        .unwrap()
-        .unwrap();
+    .await;
+    let args = json!({
+        "integration_id": watcher.id, "enabled": true,
+        "name": "renamed", "description": "rejected",
+    });
+    update(&pool, args).await.err();
+    let stored = integration_row(&pool, &watcher.id).await;
     assert_runtime_retained(&stored);
     assert_eq!(stored.title, "original");
     assert_eq!(stored.config["description"], "original description");
@@ -291,15 +230,13 @@ async fn failed_schedule_write_cannot_publish_reenable_or_metadata() {
 async fn editable_fields_patch_without_resetting_runtime_state() {
     let (_dir, pool, _gate, watcher) = fixture().await;
     runtime_update(&pool, &watcher.id, false).await;
-    let response = value(update(&pool, json!({
+    let args = json!({
         "integration_id":watcher.id, "name":"renamed", "description":"",
         "poll_command":"printf updated", "interval_seconds":0,
         "on_fire_message":"updated", "timeout_seconds":25, "enabled":false, "persistent":true
-    })).await);
-    let stored = db::get_integration(&pool, &watcher.id)
-        .await
-        .unwrap()
-        .unwrap();
+    });
+    let response = update(&pool, args).await.ok();
+    let stored = integration_row(&pool, &watcher.id).await;
     assert_runtime_retained(&stored);
     assert_eq!(stored.title, "renamed");
     for (key, expected) in [
@@ -332,22 +269,12 @@ async fn concurrent_priority_opt_in_cannot_be_invalidated_by_stale_persistence_u
         .await
     });
     gate.wait().await;
-    value(
-        update(
-            &pool,
-            json!({"integration_id":watcher.id,"persistent":true,"priority":true}),
-        )
-        .await,
-    );
+    let opt_in = json!({"integration_id":watcher.id,"persistent":true,"priority":true});
+    update(&pool, opt_in).await.ok();
     gate.release.notify_one();
-    match writer.await.unwrap() {
-        ToolResult::Error(error) => assert!(error.contains("requires persistent: true"), "{error}"),
-        _ => panic!("stale update must not create a priority ephemeral watcher"),
-    }
-    let stored = db::get_integration(&pool, &watcher.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let error = writer.await.unwrap().err();
+    assert!(error.contains("requires persistent: true"), "{error}");
+    let stored = integration_row(&pool, &watcher.id).await;
     assert_eq!(stored.config["persistent"], true);
     assert_eq!(stored.config["priority"], true);
     assert_eq!(stored.config["description"], "original description");

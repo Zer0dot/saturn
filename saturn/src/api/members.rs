@@ -1,7 +1,7 @@
 //! Members and invites of the canvas this runtime serves.
 
 use super::auth::CurrentUser;
-use super::{db_error, error_response, AppState};
+use super::{ApiError, AppState};
 use crate::db;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -37,122 +37,96 @@ pub fn access_routes() -> axum::Router<AppState> {
 
 /// The registry lives in the user store; a runtime without one has no
 /// members or invites.
-#[allow(clippy::result_large_err)]
-async fn require_store(state: &AppState) -> Result<(), Response> {
-    match db::user_store::is_attached(&state.pool).await {
-        Ok(true) => Ok(()),
-        Ok(false) => Err(error_response(
-            StatusCode::NOT_FOUND,
+async fn require_store(state: &AppState) -> Result<(), ApiError> {
+    if !db::user_store::is_attached(&state.pool).await? {
+        return Err(ApiError::not_found(
             "canvases_unavailable",
             "this runtime has no user store to register canvases in",
-        )),
-        Err(e) => Err(db_error(e)),
+        ));
     }
+    Ok(())
 }
 
-fn owner_only() -> Response {
-    error_response(
-        StatusCode::FORBIDDEN,
-        "not_canvas_owner",
-        "only an owner of this canvas may do this",
-    )
+async fn require_owner(state: &AppState, user_id: &str) -> Result<(), ApiError> {
+    let canvas_id = &state.config.paths.canvas_id;
+    if !db::may_remove_members(&state.pool, canvas_id, user_id).await? {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "not_canvas_owner",
+            "only an owner of this canvas may do this",
+        ));
+    }
+    Ok(())
 }
 
-async fn list_members(State(state): State<AppState>) -> Response {
-    if let Err(response) = require_store(&state).await {
-        return response;
-    }
-    match db::list_canvas_members(&state.pool, &state.config.paths.canvas_id).await {
-        Ok(members) => Json(members).into_response(),
-        Err(e) => db_error(e),
-    }
+/// One answer for every way an invite can be unusable, so a caller learns
+/// nothing about tokens that exist.
+fn invalid_invite() -> ApiError {
+    ApiError::not_found("invalid_invite", "this invite is not valid")
+}
+
+async fn list_members(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<db::CanvasMember>>, ApiError> {
+    require_store(&state).await?;
+    let members = db::list_canvas_members(&state.pool, &state.config.paths.canvas_id).await?;
+    Ok(Json(members))
 }
 
 async fn remove_member(
     State(state): State<AppState>,
     CurrentUser(user): CurrentUser,
     Path(user_id): Path<String>,
-) -> Response {
-    if let Err(response) = require_store(&state).await {
-        return response;
-    }
+) -> Result<StatusCode, ApiError> {
+    require_store(&state).await?;
+    require_owner(&state, &user.id).await?;
     let canvas_id = &state.config.paths.canvas_id;
-    match db::may_remove_members(&state.pool, canvas_id, &user.id).await {
-        Ok(true) => {}
-        Ok(false) => return owner_only(),
-        Err(e) => return db_error(e),
-    }
-    match db::remove_canvas_member(&state.pool, canvas_id, &user_id).await {
-        Ok(db::RemoveMember::Removed) => StatusCode::NO_CONTENT.into_response(),
-        Ok(db::RemoveMember::NotMember) => error_response(
-            StatusCode::NOT_FOUND,
+    match db::remove_canvas_member(&state.pool, canvas_id, &user_id).await? {
+        db::RemoveMember::Removed => Ok(StatusCode::NO_CONTENT),
+        db::RemoveMember::NotMember => Err(ApiError::not_found(
             "member_not_found",
             "no such member of this canvas",
-        ),
-        Ok(db::RemoveMember::LastOwner) => error_response(
-            StatusCode::CONFLICT,
+        )),
+        db::RemoveMember::LastOwner => Err(ApiError::conflict(
             "last_owner",
             "a canvas must keep at least one owner",
-        ),
-        Err(e) => db_error(e),
+        )),
     }
 }
 
-async fn create_invite(State(state): State<AppState>, CurrentUser(user): CurrentUser) -> Response {
-    if let Err(response) = require_store(&state).await {
-        return response;
-    }
+async fn create_invite(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+) -> Result<Response, ApiError> {
+    require_store(&state).await?;
     let canvas_id = &state.config.paths.canvas_id;
-    match db::may_invite(&state.pool, canvas_id, &user.id).await {
-        Ok(true) => {}
-        Ok(false) => return super::auth::not_canvas_member(),
-        Err(e) => return db_error(e),
+    if !db::may_invite(&state.pool, canvas_id, &user.id).await? {
+        return Ok(super::auth::not_canvas_member());
     }
-    match db::create_canvas_invite(&state.pool, canvas_id, &user.id).await {
-        Ok(Some(invite)) => (
-            StatusCode::CREATED,
-            Json(serde_json::json!({
-                "token": invite.token,
-                "token_hash": invite.token_hash,
-                "path": format!("{}/#/invite/{}", state.config.api.path_prefix, invite.token),
-                "expires_at": invite.expires_at,
-            })),
-        )
-            .into_response(),
-        Ok(None) => invalid_invite(),
-        Err(e) => db_error(e),
-    }
+    let invite = db::create_canvas_invite(&state.pool, canvas_id, &user.id)
+        .await?
+        .ok_or_else(invalid_invite)?;
+    let body = serde_json::json!({
+        "token": invite.token,
+        "token_hash": invite.token_hash,
+        "path": format!("{}/#/invite/{}", state.config.api.path_prefix, invite.token),
+        "expires_at": invite.expires_at,
+    });
+    Ok((StatusCode::CREATED, Json(body)).into_response())
 }
 
 async fn revoke_invite(
     State(state): State<AppState>,
     CurrentUser(user): CurrentUser,
     Path(token_hash): Path<String>,
-) -> Response {
-    if let Err(response) = require_store(&state).await {
-        return response;
-    }
+) -> Result<StatusCode, ApiError> {
+    require_store(&state).await?;
+    require_owner(&state, &user.id).await?;
     let canvas_id = &state.config.paths.canvas_id;
-    match db::may_remove_members(&state.pool, canvas_id, &user.id).await {
-        Ok(true) => {}
-        Ok(false) => return owner_only(),
-        Err(e) => return db_error(e),
+    if !db::revoke_canvas_invite(&state.pool, canvas_id, &token_hash).await? {
+        return Err(invalid_invite());
     }
-    match db::revoke_canvas_invite(&state.pool, canvas_id, &token_hash).await {
-        Ok(true) => StatusCode::NO_CONTENT.into_response(),
-        Ok(false) => invalid_invite(),
-        Err(e) => db_error(e),
-    }
-}
-
-/// One answer for every way an invite can be unusable, so a caller learns
-/// nothing about tokens that exist.
-fn invalid_invite() -> Response {
-    error_response(
-        StatusCode::NOT_FOUND,
-        "invalid_invite",
-        "this invite is not valid",
-    )
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]
@@ -164,19 +138,18 @@ async fn accept_invite(
     State(state): State<AppState>,
     CurrentUser(user): CurrentUser,
     Json(body): Json<AcceptInvite>,
-) -> Response {
+) -> Result<Json<serde_json::Value>, ApiError> {
     if body.token.is_empty() || body.token.len() > MAX_INVITE_TOKEN_BYTES {
-        return invalid_invite();
+        return Err(invalid_invite());
     }
-    match db::user_store::is_attached(&state.pool).await {
-        Ok(true) => {}
-        Ok(false) => return invalid_invite(),
-        Err(e) => return db_error(e),
+    if !db::user_store::is_attached(&state.pool).await? {
+        return Err(invalid_invite());
     }
     let canvas_id = &state.config.paths.canvas_id;
-    match db::accept_canvas_invite(&state.pool, canvas_id, &body.token, &user.id).await {
-        Ok(true) => Json(serde_json::json!({ "ok": true, "canvas_id": canvas_id })).into_response(),
-        Ok(false) => invalid_invite(),
-        Err(e) => db_error(e),
+    if !db::accept_canvas_invite(&state.pool, canvas_id, &body.token, &user.id).await? {
+        return Err(invalid_invite());
     }
+    Ok(Json(
+        serde_json::json!({ "ok": true, "canvas_id": canvas_id }),
+    ))
 }

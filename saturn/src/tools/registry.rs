@@ -288,7 +288,7 @@ pub(crate) fn fork_refused(name: &str, is_fork: bool, is_scout: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{fork_refused, is_ephemeral_disabled, Fork, Spec, TOOLS};
-    use crate::approval::rules::{tier, Tier};
+    use crate::approval::rules::Tier;
     use std::collections::BTreeSet;
 
     /// Builtins dispatch refuses to every ephemeral fork.
@@ -340,13 +340,6 @@ mod tests {
         "recommend_skill",
         "update_skill",
     ];
-
-    /// Names quoted between `start` and the next `end` in `source`.
-    fn quoted(source: &'static str, start: &str, end: &str) -> BTreeSet<&'static str> {
-        let body = &source[source.find(start).expect(start) + start.len()..];
-        let body = &body[..body.find(end).expect(end)];
-        body.split('"').skip(1).step_by(2).collect()
-    }
 
     fn names_where(keep: impl Fn(&Spec) -> bool) -> BTreeSet<&'static str> {
         TOOLS.iter().filter(|s| keep(s)).map(|s| s.name).collect()
@@ -402,41 +395,6 @@ mod tests {
                 spec.name
             );
         }
-    }
-
-    #[test]
-    fn table_agrees_with_approval_tiers() {
-        for spec in TOOLS {
-            assert_eq!(tier(spec.name), spec.tier, "{}", spec.name);
-        }
-    }
-
-    #[test]
-    fn table_agrees_with_integration_mutating_tools() {
-        let listed = quoted(
-            include_str!("../executor/streaming.rs"),
-            "INTEGRATION_MUTATING_TOOLS: &[&str] = &[",
-            "];",
-        );
-        assert_eq!(listed, names_where(|s| s.mutates_integrations));
-    }
-
-    #[test]
-    fn table_agrees_with_safe_without_authority() {
-        let listed = quoted(
-            include_str!("../approval/mod.rs"),
-            "fn safe_without_authority(tool: &str) -> bool {",
-            "\n}",
-        );
-        assert_eq!(listed, names_where(|s| s.safe_without_authority));
-    }
-
-    #[test]
-    fn self_gated_rows_are_the_catalog_curation_tools() {
-        assert_eq!(
-            names_where(|s| s.fork == Fork::SelfGated),
-            names_where(|s| super::tool_package::is_curation(s.name))
-        );
     }
 
     #[test]

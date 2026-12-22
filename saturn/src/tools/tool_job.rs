@@ -6,7 +6,7 @@ use crate::tool_catalog::Package;
 use serde_json::Value;
 use std::future::Future;
 use std::path::{Component, Path};
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::UnixStream;
 
 const INPUT: usize = 256 * 1024;
@@ -52,6 +52,34 @@ fn encode_input(arguments: &Value) -> Result<Vec<u8>, String> {
     let used = buffer.position() as usize;
     input.truncate(used);
     Ok(input)
+}
+
+fn check_platform(package: &Package) -> Result<(), String> {
+    if let Some(os) = &package.manifest.requirements.platform {
+        let here = std::env::consts::OS;
+        if os != here && *os != format!("{here}-{}", std::env::consts::ARCH) {
+            return Err(format!("incompatible package platform: {os}"));
+        }
+    }
+    Ok(())
+}
+
+/// Writes the job input and closes stdin; a job that exits early is not an error.
+async fn write_input(mut stdin: impl AsyncWrite + Unpin, input: &[u8]) -> Result<(), String> {
+    match stdin.write_all(input).await {
+        Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => Err(e.to_string()),
+        _ => Ok(()),
+    }
+}
+
+fn job_output(exit: std::process::ExitStatus, out: &[u8], err: &[u8]) -> Result<Value, String> {
+    if !exit.success() {
+        return Err(format!(
+            "tool exited {exit}: {}",
+            String::from_utf8_lossy(err)
+        ));
+    }
+    serde_json::from_slice(out).map_err(|e| format!("invalid tool JSON output: {e}"))
 }
 
 fn exposable(ctx: &ToolContext<'_>, path: &Path) -> bool {
@@ -112,7 +140,6 @@ mod linux {
     use std::path::PathBuf;
     use std::process::Stdio;
     use std::time::Duration;
-    use tokio::io::AsyncWriteExt;
 
     // Removing bounded, but potentially many, staged files isn't executor work.
     struct Stage(Option<tempfile::TempDir>);
@@ -370,11 +397,7 @@ mod linux {
             .ok_or("missing canvas root")?
             .to_owned();
         let mut paths = views(ctx, &data)?.to_vec();
-        if let Some(os) = &package.manifest.requirements.platform {
-            if os != "linux" && *os != format!("linux-{}", std::env::consts::ARCH) {
-                return Err(format!("incompatible package platform: {os}"));
-            }
-        }
+        check_platform(package)?;
         let input = encode_input(arguments)?;
         let package = package.clone(); // catalog bounds package bytes/count before resolution
         let bash = ctx.config.bash.clone();
@@ -436,7 +459,7 @@ mod linux {
             .map_err(|_| "tool job timed out during setup")?
             .map_err(|e| e.to_string())??;
         let (cr, mut cancel) = control.into_split();
-        let mut stdin = child.stdin.take().unwrap();
+        let stdin = child.stdin.take().unwrap();
         let stdout = child.stdout.take().unwrap();
         let stderr = child.stderr.take().unwrap();
         // On future drop, the control socket closes. The monitor kills and
@@ -447,19 +470,8 @@ mod linux {
             }
             cancel.write_all(b"G").await.map_err(msg)?;
             let execute = async {
-                let write = async move {
-                    let res = stdin.write_all(&input).await;
-                    if res
-                        .as_ref()
-                        .is_err_and(|e| e.kind() == io::ErrorKind::BrokenPipe)
-                    {
-                        Ok(())
-                    } else {
-                        res.map_err(msg)
-                    }
-                };
                 let (_, out, err, status, exit) = tokio::try_join!(
-                    write,
+                    write_input(stdin, &input),
                     bounded(stdout, STDOUT, "stdout"),
                     bounded(stderr, STDERR, "stderr"),
                     bounded(cr, 4096, "launcher status"),
@@ -473,13 +485,7 @@ mod linux {
                 if status.is_empty() {
                     return Err("tool job launch failed".into());
                 }
-                if !exit.success() {
-                    return Err(format!(
-                        "tool exited {exit}: {}",
-                        String::from_utf8_lossy(&err)
-                    ));
-                }
-                serde_json::from_slice(&out).map_err(|e| format!("invalid tool JSON output: {e}"))
+                job_output(exit, &out, &err)
             };
             // The relay stops accepting frames on main exit. Success needs a
             // clean broker EOF, not just JSON. A ready terminal action result
@@ -524,6 +530,47 @@ mod linux {
                     .unwrap_err()
                     .contains(name));
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tool_catalog::{Manifest, Requirements};
+    use std::env::consts::{ARCH, OS};
+
+    #[test]
+    fn packages_run_only_on_their_declared_platform() {
+        for (platform, accepted) in [
+            (None, true),
+            (Some(OS.to_string()), true),
+            (Some(format!("{OS}-{ARCH}")), true),
+            (Some("plan9".to_string()), false),
+            (Some(format!("plan9-{ARCH}")), false),
+            (Some(format!("{OS}-pdp11")), false),
+        ] {
+            let package = Package {
+                manifest: Manifest {
+                    version: 1,
+                    name: "p".into(),
+                    description: String::new(),
+                    entrypoint: "run".into(),
+                    input_schema: Value::Null,
+                    output_schema: Value::Null,
+                    requirements: Requirements {
+                        platform: platform.clone(),
+                        ..Default::default()
+                    },
+                },
+                files: Vec::new(),
+                revision: String::new(),
+            };
+            let expected = match platform {
+                Some(os) if !accepted => Err(format!("incompatible package platform: {os}")),
+                _ => Ok(()),
+            };
+            assert_eq!(check_platform(&package), expected);
         }
     }
 }

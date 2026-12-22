@@ -8,12 +8,30 @@ fn attachment_errors_halt_with_the_actionable_local_message() {
 }
 
 #[test]
-fn resolve_agent_model_with_builtin_id_resolves_via_config() {
-    // `kimi-k3` must resolve to `openai::kimi-k3` before genai sees it, or
-    // AdapterKind::from_model defaults to Ollama.
+fn resolve_agent_model_cases() {
     let cfg = Config::default();
-    let out = resolve_agent_model(Some("kimi-k3"), &cfg, "default-fallback");
-    assert_eq!(out, "openai::kimi-k3");
+    for (stored, fallback, expected, why) in [
+        (
+            Some("kimi-k3"),
+            "default-fallback",
+            "openai::kimi-k3",
+            "a built-in id resolves first, else genai routes it to Ollama",
+        ),
+        (None, "claude-sonnet-4-6", "claude-sonnet-4-6", "unset"),
+        (Some(""), "claude-haiku-4-5", "claude-haiku-4-5", "empty"),
+        (
+            Some("openai::gpt-4o"),
+            "default",
+            "openai::gpt-4o",
+            "namespaced",
+        ),
+    ] {
+        assert_eq!(
+            resolve_agent_model(stored, &cfg, fallback),
+            expected,
+            "{why}"
+        );
+    }
 }
 
 #[test]
@@ -34,94 +52,48 @@ fn parked_sync_callers_do_not_consume_dispatch_slots() {
 }
 
 fn ready(id: &str, user_priority: bool) -> ReadyAgent {
+    let agent = serde_json::from_value(serde_json::json!({"id": id, "title": id,
+        "status": AgentStatus::Idle, "last_activity": 0, "created_at": 0,
+        "auto_terminate_after_callback": false, "is_skill_scout": false}))
+    .unwrap();
     ReadyAgent {
-        agent: Agent {
-            id: id.to_string(),
-            title: id.to_string(),
-            role: None,
-            workstream: None,
-            status: AgentStatus::Idle,
-            last_activity: 0,
-            parent_id: None,
-            idle_timeout_secs: None,
-            system_prompt: None,
-            model: None,
-            model_tier: None,
-            reasoning_effort: None,
-            created_at: 0,
-            auto_terminate_after_callback: false,
-            spawn_callback_id: None,
-            ephemeral_parent_id: None,
-            ephemeral_history_snapshot_rowid: None,
-            error_message: None,
-            is_skill_scout: false,
-            skill_scout_model: None,
-            skill_scout_reasoning_effort: None,
-            tool_scout_model: None,
-            tool_scout_reasoning_effort: None,
-            approval_scout_model: None,
-            approval_scout_reasoning_effort: None,
-            avatar_path: None,
-            avatar_source_path: None,
-            avatar_transform: None,
-        },
+        agent,
         user_priority,
     }
 }
 
-fn batch_ids(ready_list: Vec<ReadyAgent>, slots: usize) -> Vec<String> {
-    select_dispatch_batch(ready_list, slots, |r| r.user_priority)
-        .into_iter()
-        .map(|r| r.agent.id)
-        .collect()
-}
-
-/// Pins the cap bypass: a user priority message must dispatch even when
-/// every slot is taken — the saturated-canvas "sent but nothing happens" bug.
+/// A user priority message dispatches even when every slot is taken; machine
+/// urgency (agent sends, schedule fires) waits, or trigger fan-out swamps the
+/// host. Bypassed agents never spend a capped slot.
 #[test]
-fn user_priority_dispatches_with_zero_slots() {
-    assert_eq!(batch_ids(vec![ready("u", true)], 0), ["u"]);
-}
-
-/// Machine-generated urgent (agent sends, schedule fires) must NOT bypass
-/// the cap — unbounded trigger fan-out would swamp the host.
-#[test]
-fn non_user_urgent_respects_zero_slots() {
-    assert!(batch_ids(vec![ready("a", false)], 0).is_empty());
-    assert!(batch_ids(vec![ready("n", false)], 0).is_empty());
-}
-
-#[test]
-fn capped_agents_fill_slots_in_ready_order() {
-    let list = vec![ready("a", false), ready("b", false), ready("c", false)];
-    assert_eq!(batch_ids(list, 2), ["a", "b"]);
-}
-
-#[test]
-fn bypass_and_capped_combine_without_double_spending_slots() {
-    // "u" rides the bypass; both capped agents still fit in the 2 slots.
-    let list = vec![ready("a", false), ready("u", true), ready("b", false)];
-    assert_eq!(batch_ids(list, 2), ["u", "a", "b"]);
-}
-
-async fn memory_pool() -> SqlitePool {
-    let options = sqlx::sqlite::SqliteConnectOptions::new()
-        .filename(":memory:")
-        .create_if_missing(true)
-        .foreign_keys(true);
-    let pool = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(options)
-        .await
-        .expect("in-memory pool");
-    crate::db::run_migrations(&pool).await.expect("migrations");
-    pool
+fn user_priority_bypasses_the_cap_and_others_fill_slots_in_order() {
+    for (list, slots, expected) in [
+        (vec![("u", true)], 0, vec!["u"]),
+        (vec![("a", false)], 0, vec![]),
+        (vec![("a", false), ("u", true)], 0, vec!["u"]),
+        (
+            vec![("a", false), ("b", false), ("c", false)],
+            2,
+            vec!["a", "b"],
+        ),
+        (
+            vec![("a", false), ("u", true), ("b", false)],
+            2,
+            vec!["u", "a", "b"],
+        ),
+    ] {
+        let ready_list = list.iter().map(|(id, up)| ready(id, *up)).collect();
+        let ids: Vec<String> = select_dispatch_batch(ready_list, slots, |r| r.user_priority)
+            .into_iter()
+            .map(|r| r.agent.id)
+            .collect();
+        assert_eq!(ids, expected, "{list:?} with {slots} slots");
+    }
 }
 
 #[tokio::test]
 async fn held_expiry_cleanup_does_not_block_unrelated_ready_admission() {
-    let pool = memory_pool().await;
-    crate::db::ensure_system_user(&pool).await.unwrap();
+    let pool = crate::test_support::pool().await;
     let victim = db::create_agent(
         &pool,
         db::NewAgent {
@@ -202,28 +174,11 @@ async fn held_expiry_cleanup_does_not_block_unrelated_ready_admission() {
         .unwrap();
 }
 
-#[test]
-fn thin_candidates_keep_human_priority_bypass_at_zero_slots() {
-    let candidates = vec![
-        db::ReadyAgentCandidate {
-            id: "machine".into(),
-            user_priority: false,
-        },
-        db::ReadyAgentCandidate {
-            id: "human".into(),
-            user_priority: true,
-        },
-    ];
-    let batch = select_dispatch_batch(candidates, 0, |r| r.user_priority);
-    assert_eq!(batch.len(), 1);
-    assert_eq!(batch[0].id, "human");
-}
-
-fn test_turn_deps(
-    pool: SqlitePool,
-    config: Arc<Config>,
-    model_context: Arc<std::sync::RwLock<crate::config::ModelContextOverrides>>,
-) -> TurnDeps {
+async fn turn_rig(pool: SqlitePool) -> (TurnDeps, ResolvedTiers, Arc<SandboxPolicy>) {
+    let config = Arc::new(Config::default());
+    let tiers = db::get_tier_settings(&pool, &config, &Vec::new(), &Default::default())
+        .await
+        .expect("tiers");
     let provider_keys = Arc::new(std::sync::RwLock::new(
         crate::provider_keys::ProviderKeys::empty(),
     ));
@@ -231,13 +186,13 @@ fn test_turn_deps(
         crate::config::ModelOverridesMap::new(),
     ));
     let (events, _) = broadcast::channel::<SystemEvent>(16);
-    TurnDeps {
+    let deps = TurnDeps {
         pool: pool.clone(),
         config,
         events,
         protected_paths: Arc::new(ProtectedPaths::from_config(&[])),
         client: crate::config::build_client(models_overrides.clone(), provider_keys.clone()),
-        interrupt_map: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        interrupt_map: Default::default(),
         credential_key: Arc::new(crate::credentials::CredentialKey::from_secret(
             "test_cred_key_test_cred_key_test_cred_key_00000000",
         )),
@@ -246,13 +201,34 @@ fn test_turn_deps(
         watcher: crate::watcher::WatcherRuntime::new(),
         provider_keys,
         models_overrides,
-        model_context,
-        discovered_models: Arc::new(std::sync::RwLock::new(Vec::new())),
+        model_context: Default::default(),
+        discovered_models: Default::default(),
         scout_tracker: crate::skills::scout::new_tracker(),
         skills_prompt_cache: crate::skills::prompt_cache::new_cache(),
         sync_parked: crate::skills::sync_wait::new_parked(),
         github_token_cache: crate::github_app::GithubTokenCache::new(),
-    }
+    };
+    let sandbox = Arc::new(SandboxPolicy {
+        enabled: false,
+        allowed_roots: vec![],
+    });
+    (deps, tiers, sandbox)
+}
+
+/// A turn rig over a fresh pool and an agent pinned to `model`.
+async fn turn_fixture(model: &str) -> (TurnDeps, Agent, ResolvedTiers, Arc<SandboxPolicy>) {
+    let pool = crate::test_support::pool().await;
+    let agent = db::create_agent(
+        &pool,
+        db::NewAgent {
+            model: Some(model),
+            ..db::NewAgent::new("turn")
+        },
+    )
+    .await
+    .expect("create agent");
+    let (deps, tiers, sandbox) = turn_rig(pool).await;
+    (deps, agent, tiers, sandbox)
 }
 
 /// A settings write through the shared `model_context` Arc must land in
@@ -260,37 +236,14 @@ fn test_turn_deps(
 /// wiring to the global `config.context` fails here.
 #[tokio::test]
 async fn model_context_write_reaches_next_turn_executor_context() {
-    let pool = memory_pool().await;
-    let agent = crate::db::create_agent(
-        &pool,
-        crate::db::NewAgent {
-            model: Some("kimi-k2.6"),
-            ..crate::db::NewAgent::new("Turn")
-        },
-    )
-    .await
-    .expect("create agent");
-
-    let config = Arc::new(Config::default());
-    let tiers = crate::db::get_tier_settings(&pool, &config, &Vec::new(), &Default::default())
-        .await
-        .expect("tiers");
-    let model_context = Arc::new(std::sync::RwLock::new(
-        crate::config::ModelContextOverrides::new(),
-    ));
-    let deps = test_turn_deps(pool, config.clone(), model_context.clone());
-    let sandbox = Arc::new(SandboxPolicy {
-        enabled: false,
-        allowed_roots: vec![],
-    });
+    let (deps, agent, tiers, sandbox) = turn_fixture("kimi-k2.6").await;
 
     let ctx = build_turn_context(&deps, &agent, tiers.clone(), sandbox.clone(), None, None);
     assert_eq!(*ctx.model, "openai::kimi-k2.6");
-    assert_eq!(ctx.context_config, config.context);
+    assert_eq!(ctx.context_config, deps.config.context);
     assert_eq!(ctx.max_output_override, None);
 
-    // Settings-API-style write via a clone of the same Arc (AppState's view).
-    model_context.write().unwrap().insert(
+    deps.model_context.write().unwrap().insert(
         "openai::kimi-k2.6".to_string(),
         crate::config::ModelContextOverride {
             max_tokens: Some(131_072),
@@ -312,29 +265,7 @@ async fn model_context_write_reaches_next_turn_executor_context() {
 /// adapter's 64K/128K default, with no other test noticing.
 #[tokio::test]
 async fn turn_context_carries_the_discovered_output_cap() {
-    let pool = memory_pool().await;
-    let agent = crate::db::create_agent(
-        &pool,
-        crate::db::NewAgent {
-            model: Some("claude-opus-4-8"),
-            ..crate::db::NewAgent::new("capped")
-        },
-    )
-    .await
-    .expect("create agent");
-
-    let config = Arc::new(Config::default());
-    let tiers = crate::db::get_tier_settings(&pool, &config, &Vec::new(), &Default::default())
-        .await
-        .expect("tiers");
-    let model_context = Arc::new(std::sync::RwLock::new(
-        crate::config::ModelContextOverrides::new(),
-    ));
-    let deps = test_turn_deps(pool, config.clone(), model_context);
-    let sandbox = Arc::new(SandboxPolicy {
-        enabled: false,
-        allowed_roots: vec![],
-    });
+    let (deps, agent, tiers, sandbox) = turn_fixture("claude-opus-4-8").await;
 
     // Undiscovered: the static registry cap still has to reach the turn.
     let ctx = build_turn_context(&deps, &agent, tiers.clone(), sandbox.clone(), None, None);
@@ -359,29 +290,7 @@ async fn turn_context_carries_the_discovered_output_cap() {
 
 #[tokio::test]
 async fn turn_context_picks_up_new_discovery_limits_and_thinking_together() {
-    let pool = memory_pool().await;
-    let agent = crate::db::create_agent(
-        &pool,
-        crate::db::NewAgent {
-            model: Some("anthropic::claude-test"),
-            ..crate::db::NewAgent::new("uncapped")
-        },
-    )
-    .await
-    .expect("create agent");
-
-    let config = Arc::new(Config::default());
-    let tiers = crate::db::get_tier_settings(&pool, &config, &Vec::new(), &Default::default())
-        .await
-        .expect("tiers");
-    let model_context = Arc::new(std::sync::RwLock::new(
-        crate::config::ModelContextOverrides::new(),
-    ));
-    let deps = test_turn_deps(pool, config, model_context);
-    let sandbox = Arc::new(SandboxPolicy {
-        enabled: false,
-        allowed_roots: vec![],
-    });
+    let (deps, agent, tiers, sandbox) = turn_fixture("anthropic::claude-test").await;
 
     let next_turn =
         || build_turn_context(&deps, &agent, tiers.clone(), sandbox.clone(), None, None);
@@ -565,26 +474,7 @@ fn context_override_resolves_per_field_across_spellings() {
 
 #[tokio::test]
 async fn turn_context_matches_the_bare_discovery_for_namespaced_opus() {
-    let pool = memory_pool().await;
-    let model = "anthropic::claude-opus-5-5";
-    let agent = crate::db::create_agent(
-        &pool,
-        crate::db::NewAgent {
-            model: Some(model),
-            ..crate::db::NewAgent::new("discovery capped")
-        },
-    )
-    .await
-    .expect("create agent");
-    let config = Arc::new(Config::default());
-    let tiers = crate::db::get_tier_settings(&pool, &config, &Vec::new(), &Default::default())
-        .await
-        .expect("tiers");
-    let deps = test_turn_deps(pool, config, Default::default());
-    let sandbox = Arc::new(SandboxPolicy {
-        enabled: false,
-        allowed_roots: vec![],
-    });
+    let (deps, agent, tiers, sandbox) = turn_fixture("anthropic::claude-opus-5-5").await;
 
     let ctx = build_turn_context(&deps, &agent, tiers.clone(), sandbox.clone(), None, None);
     assert_eq!(ctx.max_output_tokens, None);
@@ -701,29 +591,6 @@ fn legacy_operator_tier_names_keep_adapter_and_account_routing() {
         entry.endpoint.as_deref(),
         Some("https://operator.invalid/v1")
     );
-}
-
-#[test]
-fn resolve_agent_model_none_returns_tier_default() {
-    let cfg = Config::default();
-    let out = resolve_agent_model(None, &cfg, "claude-sonnet-4-6");
-    assert_eq!(out, "claude-sonnet-4-6");
-}
-
-#[test]
-fn resolve_agent_model_empty_string_returns_tier_default() {
-    // Empty string is treated as "no override" — defensive against any
-    // future caller that fails to coerce empty to NULL at the column level.
-    let cfg = Config::default();
-    let out = resolve_agent_model(Some(""), &cfg, "claude-haiku-4-5");
-    assert_eq!(out, "claude-haiku-4-5");
-}
-
-#[test]
-fn resolve_agent_model_namespaced_passes_through() {
-    let cfg = Config::default();
-    let out = resolve_agent_model(Some("openai::gpt-4o"), &cfg, "default");
-    assert_eq!(out, "openai::gpt-4o");
 }
 
 #[test]
@@ -861,18 +728,7 @@ async fn attach_http_tool(pool: &SqlitePool, agent_id: &str, name: &str, tool: &
 }
 
 async fn turn_tool_names(pool: SqlitePool, agent: &Agent) -> Vec<String> {
-    let config = Arc::new(Config::default());
-    let tiers = crate::db::get_tier_settings(&pool, &config, &Vec::new(), &Default::default())
-        .await
-        .expect("tiers");
-    let model_context = Arc::new(std::sync::RwLock::new(
-        crate::config::ModelContextOverrides::new(),
-    ));
-    let deps = test_turn_deps(pool, config, model_context);
-    let sandbox = Arc::new(SandboxPolicy {
-        enabled: false,
-        allowed_roots: vec![],
-    });
+    let (deps, tiers, sandbox) = turn_rig(pool).await;
     let ctx = build_turn_context(&deps, agent, tiers, sandbox, None, None);
     let (tools, _, _, _) = ctx.build_tool_artifacts(agent).await;
     tools.iter().map(|t| t.name.to_string()).collect()
@@ -882,10 +738,8 @@ async fn turn_tool_names(pool: SqlitePool, agent: &Agent) -> Vec<String> {
 /// scheduled fork would run with an empty integration tool surface.
 #[tokio::test]
 async fn ephemeral_fork_turn_offers_parent_integration_tools() {
-    let pool = memory_pool().await;
-    let parent = crate::db::create_agent(&pool, crate::db::NewAgent::new("parent"))
-        .await
-        .unwrap();
+    let pool = crate::test_support::pool().await;
+    let parent = crate::test_support::agent(&pool, "parent").await;
     attach_http_tool(&pool, &parent.id, "telegram", "telegram_send_message").await;
     let fork = crate::db::create_ephemeral_agent(
         &pool,
@@ -912,10 +766,8 @@ async fn ephemeral_fork_turn_offers_parent_integration_tools() {
 /// Duplicate tool names 400 the whole LLM call; the second is dropped.
 #[tokio::test]
 async fn turn_tool_catalog_drops_duplicate_integration_tool_names() {
-    let pool = memory_pool().await;
-    let agent = crate::db::create_agent(&pool, crate::db::NewAgent::new("dup"))
-        .await
-        .unwrap();
+    let pool = crate::test_support::pool().await;
+    let agent = crate::test_support::agent(&pool, "dup").await;
     attach_http_tool(&pool, &agent.id, "first", "post_thing").await;
     attach_http_tool(&pool, &agent.id, "second", "post_thing").await;
     attach_http_tool(&pool, &agent.id, "shadow", "send_message").await;

@@ -1,4 +1,4 @@
-use super::super::{db_error, error_response, AppState};
+use super::super::{db_error, ApiError, AppState};
 use crate::db::{self, ReservedMessageError};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -14,14 +14,10 @@ const MAX_PER_USER: usize = 16;
 const MAX_PER_CANVAS: usize = 256;
 
 #[derive(Deserialize)]
-#[cfg_attr(test, derive(Serialize))]
 #[serde(deny_unknown_fields)]
 pub(super) struct ReservationRequest {
-    #[serde(
-        default,
-        deserialize_with = "deserialize_present_string",
-        skip_serializing_if = "Option::is_none"
-    )]
+    /// Absent is `None`; an explicit `null` is rejected.
+    #[serde(default, deserialize_with = "deserialize_present_string")]
     callback_id: Option<String>,
 }
 
@@ -40,19 +36,19 @@ where
 }
 
 pub(super) fn invalid() -> Response {
-    error_response(
-        StatusCode::BAD_REQUEST,
+    ApiError::bad_request(
         "reservation_invalid",
         "Reservation is missing, expired, used, or ineligible for this send",
     )
+    .into_response()
 }
 
 fn collision() -> Response {
-    error_response(
-        StatusCode::CONFLICT,
+    ApiError::conflict(
         "reservation_collision",
         "Reserved message ID already exists",
     )
+    .into_response()
 }
 
 pub(super) fn delivery_error(error: ReservedMessageError) -> Response {
@@ -113,11 +109,12 @@ impl Reservations {
                 Json(ReservationResponse { message_id }),
             )
                 .into_response(),
-            Err(IssueError::Capacity) => error_response(
+            Err(IssueError::Capacity) => ApiError::new(
                 StatusCode::TOO_MANY_REQUESTS,
                 "reservation_capacity",
                 "Too many pending message reservations",
-            ),
+            )
+            .into_response(),
             Err(IssueError::Collision) => collision(),
         }
     }
@@ -172,18 +169,16 @@ impl ReservationTable {
         callback: Option<&str>,
         now: Instant,
     ) -> bool {
-        let entries = &mut self.0;
-        if entries.get(message_id).is_some_and(|entry| {
+        let valid = self.0.get(message_id).is_some_and(|entry| {
             now < entry.expires_at
                 && entry.user == user
                 && entry.agent == agent
                 && entry.callback.as_deref() == callback
-        }) {
-            entries.remove(message_id);
-            true
-        } else {
-            false
+        });
+        if valid {
+            self.0.remove(message_id);
         }
+        valid
     }
 }
 
@@ -223,15 +218,17 @@ mod tests {
         assert!(!table.claim(&id, "user", "agent", None, now));
     }
 
-    proptest! {
-        #[test]
-        fn reservation_wire_round_trips(callback_id in prop::option::of(any::<String>())) {
-            let request = ReservationRequest { callback_id: callback_id.clone() };
-            let encoded = serde_json::to_value(request).unwrap();
-            let decoded: ReservationRequest = serde_json::from_value(encoded).unwrap();
-            prop_assert_eq!(decoded.callback_id, callback_id);
-        }
+    #[test]
+    fn reservation_request_rejects_null_and_unknown_fields() {
+        let parse = |v| serde_json::from_value::<ReservationRequest>(v).map(|r| r.callback_id);
+        assert_eq!(parse(serde_json::json!({})).unwrap(), None);
+        let id = parse(serde_json::json!({"callback_id": "c"})).unwrap();
+        assert_eq!(id.as_deref(), Some("c"));
+        assert!(parse(serde_json::json!({"callback_id": null})).is_err());
+        assert!(parse(serde_json::json!({"other": 1})).is_err());
+    }
 
+    proptest! {
         #[test]
         fn reservation_allows_one_exact_binding(
             attempts in prop::collection::vec((any::<bool>(), any::<bool>(), any::<bool>()), 0..32),

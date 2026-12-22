@@ -33,35 +33,30 @@ const OUTPUT_LIMIT: u64 = 64 * 1024 * 1024;
 
 // Block file-tool bypass of owner-only shell_read. OS isolation remains the
 // primary defense for arbitrary bash, just as for the existing credential paths.
-static ARTIFACTS: std::sync::OnceLock<Mutex<Vec<std::sync::Weak<tempfile::TempDir>>>> =
-    std::sync::OnceLock::new();
-pub(crate) fn private_artifact(path: &std::path::Path) -> bool {
-    let mut roots = ARTIFACTS.get_or_init(Default::default).lock().unwrap();
-    roots.retain(|root| root.strong_count() > 0);
-    roots
-        .iter()
-        .filter_map(std::sync::Weak::upgrade)
-        .any(|root| path.starts_with(root.path()))
+static ARTIFACTS: Mutex<Vec<std::sync::Weak<tempfile::TempDir>>> = Mutex::new(Vec::new());
+
+pub(crate) fn track_artifact(root: &Arc<tempfile::TempDir>) {
+    ARTIFACTS.lock().unwrap().push(Arc::downgrade(root));
 }
 
 #[cfg(test)]
-pub(crate) fn track_artifact_for_test(root: &Arc<tempfile::TempDir>) {
-    ARTIFACTS
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap()
-        .push(Arc::downgrade(root));
-}
+pub(crate) use track_artifact as track_artifact_for_test;
 
 /// Live private artifact roots, for inode checks that a path prefix misses.
 pub(crate) fn private_artifact_roots() -> Vec<std::path::PathBuf> {
-    let mut roots = ARTIFACTS.get_or_init(Default::default).lock().unwrap();
+    let mut roots = ARTIFACTS.lock().unwrap();
     roots.retain(|root| root.strong_count() > 0);
     roots
         .iter()
         .filter_map(std::sync::Weak::upgrade)
         .map(|root| root.path().to_path_buf())
         .collect()
+}
+
+pub(crate) fn private_artifact(path: &std::path::Path) -> bool {
+    private_artifact_roots()
+        .iter()
+        .any(|root| path.starts_with(root))
 }
 
 #[derive(Default)]
@@ -78,30 +73,26 @@ impl std::fmt::Debug for ShellRuntime {
     }
 }
 impl ShellRuntime {
-    pub(crate) fn prompt(&self, owner: &str) -> Vec<String> {
-        self.0
-            .live
-            .lock()
-            .unwrap()
-            .get(owner)
+    fn running(&self, owner: &str) -> Vec<Arc<Session>> {
+        let live = self.0.live.lock().unwrap();
+        live.get(owner)
             .into_iter()
             .flatten()
             .filter_map(std::sync::Weak::upgrade)
-            .filter(|s| s.managed.load(Ordering::SeqCst) && !s.done.load(Ordering::SeqCst))
+            .filter(|s| !s.done.load(Ordering::SeqCst))
+            .collect()
+    }
+    pub(crate) fn prompt(&self, owner: &str) -> Vec<String> {
+        self.running(owner)
+            .into_iter()
+            .filter(|s| s.managed.load(Ordering::SeqCst))
             .map(|s| s.prompt_state())
             .collect()
     }
     /// Leader pids of the owner's running shell sessions.
     pub(crate) fn live_leaders(&self, owner: &str) -> Vec<u32> {
-        self.0
-            .live
-            .lock()
-            .unwrap()
-            .get(owner)
-            .into_iter()
-            .flatten()
-            .filter_map(std::sync::Weak::upgrade)
-            .filter(|s| !s.done.load(Ordering::SeqCst))
+        self.running(owner)
+            .iter()
             .filter_map(|s| s.leader)
             .collect()
     }
@@ -363,11 +354,7 @@ impl Manager {
             sessions.remove(index).stop().await;
         }
         let artifact = Arc::new(tempfile::tempdir().map_err(|e| e.to_string())?);
-        ARTIFACTS
-            .get_or_init(Default::default)
-            .lock()
-            .unwrap()
-            .push(Arc::downgrade(&artifact));
+        track_artifact(&artifact);
         let file = tokio::fs::File::create(artifact.path().join("output"))
             .await
             .map_err(|e| e.to_string())?;
@@ -453,16 +440,8 @@ mod tests {
     }
     #[tokio::test]
     async fn completed_result_guard_cancellation_pushes_once_and_withholds_public_output() {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        db::run_migrations(&pool).await.unwrap();
-        db::ensure_system_user(&pool).await.unwrap();
-        let agent = db::create_agent(&pool, db::NewAgent::new("completed-shell"))
-            .await
-            .unwrap();
+        let pool = crate::test_support::pool().await;
+        let agent = crate::test_support::agent(&pool, "completed-shell").await;
         let (events, mut public) = tokio::sync::broadcast::channel(8);
         let session = Arc::new(Session {
             id: uuid::Uuid::new_v4().to_string(),

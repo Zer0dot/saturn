@@ -1,7 +1,7 @@
 //! Live workspace search. Ignore rules and directory listings use the same
 //! pinned, policy-checked opens as content; never let a walker reopen paths.
 use super::agent_fs::{open_search, with_agent_fs, OpenPolicy};
-use super::{read_file, ToolContext, ToolResult};
+use super::{read_file, ToolContext, ToolOut};
 use genai::chat::Tool;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use ignore::overrides::{Override, OverrideBuilder};
@@ -42,22 +42,15 @@ struct Query {
     _task_description: Option<String>,
 }
 
-pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
-    let query: Query = match serde_json::from_value(args.clone()) {
-        Ok(q) => q,
-        Err(e) => return ToolResult::Error(e.to_string()),
-    };
+pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolOut {
+    let query: Query = serde_json::from_value(args.clone()).map_err(|e| e.to_string())?;
     let workspace = read_file::resolve_path(ctx, "");
     let shared = ctx.shared_dir.map(Path::to_owned);
     let policy = OpenPolicy::of(ctx);
-    let result = with_agent_fs(ctx.config.bash.user.as_deref(), move || {
+    let mut page = with_agent_fs(ctx.config.bash.user.as_deref(), move || {
         query.run(workspace, shared, policy)
     })
-    .await;
-    let mut page = match result {
-        Ok(Ok(page)) => page,
-        Err(e) | Ok(Err(e)) => return ToolResult::Error(e),
-    };
+    .await??;
     let mut tracked = std::collections::HashMap::new();
     for hit in &mut page.hits {
         let (Some(path), Some(hash)) = (hit["path"].as_str(), hit["expected_hash"].as_str()) else {
@@ -76,7 +69,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
             hit.as_object_mut().unwrap().remove("expected_hash");
         }
     }
-    ToolResult::Success(
+    Ok(
         json!({"hits":page.hits,"next":page.next,"partial":page.partial || page.next.is_some(),"skipped":page.skipped}),
     )
 }

@@ -5,7 +5,8 @@ mod effect;
 pub(crate) use effect::{communication_text, EffectPin};
 pub(crate) mod communication_grants;
 
-use super::{ToolContext, ToolResult};
+use super::mcp_catalog::{discord, discord_destination::destination, slack, slack_status, Chat};
+use super::{Args, ToolContext, ToolError, ToolOut, ToolResult};
 #[path = "http_private_artifact.rs"]
 pub(crate) mod private_artifact;
 use crate::credentials::{self, AuthKind, CredentialKey};
@@ -15,6 +16,7 @@ use private_artifact as artifact;
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::time::Duration;
 
 pub(crate) fn communication_operation(node: &Integration) -> Option<&'static str> {
@@ -29,11 +31,10 @@ pub(crate) fn is_communication_sender(node: &Integration) -> bool {
 /// New configs use `body_schema` (augmented with URL placeholders); legacy
 /// configs use `payload_template`, scanned for its placeholders.
 pub fn derive_tool(node: &Integration) -> Option<Tool> {
-    let tool_name = node.config.get("tool_name")?.as_str()?;
+    let tool_name = node.config.opt_str("tool_name")?;
     let description = node
         .config
-        .get("tool_description")
-        .and_then(|v| v.as_str())
+        .opt_str("tool_description")
         .unwrap_or("Make an HTTP request");
 
     let description = if is_communication_sender(node) {
@@ -42,12 +43,7 @@ pub fn derive_tool(node: &Integration) -> Option<Tool> {
         Cow::Borrowed(description)
     };
 
-    let url_str = node
-        .config
-        .get("url")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    let url_placeholders = extract_placeholders(url_str);
+    let url_placeholders = extract_placeholders(node.config.opt_str("url").unwrap_or(""));
 
     if let Some(body_schema) = node.config.get("body_schema") {
         let mut schema = augment_schema_with_url_placeholders(body_schema, &url_placeholders);
@@ -69,11 +65,7 @@ pub fn derive_tool(node: &Integration) -> Option<Tool> {
         );
     }
 
-    let template = node
-        .config
-        .get("payload_template")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
+    let template = node.config.opt_str("payload_template").unwrap_or("");
     let mut all_placeholders = url_placeholders;
     for p in extract_placeholders(template) {
         if !all_placeholders.contains(&p) {
@@ -142,34 +134,28 @@ pub(crate) async fn exec_in_context(
 ) -> ToolResult {
     with_current_integration(ctx.pool, &catalog.id, effect, |node| async move {
         if changed_chat_policy(catalog, &node) {
-            return ToolResult::Error("Discord access changed; discard pending sends".into());
+            return Err("Discord access changed; discard pending sends".into());
         }
-        exec_current(
-            ctx,
-            &node,
-            args,
-            ctx.ephemeral_parent_id.unwrap_or(ctx.agent_id),
-            false,
-            effect,
-        )
-        .await
+        let grant_owner = ctx.ephemeral_parent_id.unwrap_or(ctx.agent_id);
+        exec_current(ctx, &node, args, grant_owner, false, effect).await
     })
     .await
+    .into()
 }
 
-async fn with_current_integration<F: std::future::Future<Output = ToolResult>>(
+async fn with_current_integration<F: std::future::Future<Output = ToolOut>>(
     pool: &SqlitePool,
     id: &str,
     effect: Option<&EffectPin>,
     run: impl FnOnce(Integration) -> F,
-) -> ToolResult {
+) -> ToolOut {
     let _guard = artifact::lock_policy(id).await;
     let node = match db::get_integration(pool, id).await {
         Ok(Some(node)) if node.kind == "http" => node,
-        _ => return ToolResult::Error("integration_unavailable".into()),
+        _ => return Err("integration_unavailable".into()),
     };
     if effect.is_some_and(|pin| !pin.matches(&node)) {
-        return ToolResult::Error("integration_target_changed".into());
+        return Err("integration_target_changed".into());
     }
     run(node).await
 }
@@ -189,7 +175,9 @@ pub(crate) async fn exec_brokered(ctx: &ToolContext<'_>, name: &str, args: &Valu
     else {
         return unavailable();
     };
-    exec_current(ctx, &current, args, ctx.agent_id, true, None).await
+    exec_current(ctx, &current, args, ctx.agent_id, true, None)
+        .await
+        .into()
 }
 
 async fn attached_http(ctx: &ToolContext<'_>, name: &str) -> Option<Integration> {
@@ -201,7 +189,7 @@ async fn attached_http(ctx: &ToolContext<'_>, name: &str) -> Option<Integration>
 }
 
 fn is_http_tool(row: &Integration, name: &str) -> bool {
-    row.kind == "http" && row.config.get("tool_name").and_then(Value::as_str) == Some(name)
+    row.kind == "http" && row.config.opt_str("tool_name") == Some(name)
 }
 
 async fn exec_current(
@@ -211,12 +199,8 @@ async fn exec_current(
     grant_owner: &str,
     brokered: bool,
     effect: Option<&EffectPin>,
-) -> ToolResult {
-    let mode = match artifact::mode(&node.config) {
-        Ok(mode) => mode,
-        Err(code) => return ToolResult::Error(code.into()),
-    };
-    if mode == artifact::HttpResponseMode::Inline {
+) -> ToolOut {
+    if artifact::mode(&node.config)? == artifact::HttpResponseMode::Inline {
         return exec_inner(
             node,
             args,
@@ -229,13 +213,8 @@ async fn exec_current(
         )
         .await;
     }
-    let workspace = match artifact::authorized_workspace(ctx, &node.config).await {
-        Ok(path) => path,
-        Err(code) => return ToolResult::Error(code.into()),
-    };
-    if let Err(code) = artifact::limit(&node.config) {
-        return ToolResult::Error(code.into());
-    }
+    let workspace = artifact::authorized_workspace(ctx, &node.config).await?;
+    artifact::limit(&node.config)?;
     match exec_inner(
         node,
         args,
@@ -248,21 +227,12 @@ async fn exec_current(
     )
     .await
     {
-        ToolResult::Error(_) if !brokered => {
-            ToolResult::Error("private_artifact_request_failed".into())
-        }
+        Err(_) if !brokered => Err("private_artifact_request_failed".into()),
         result => result,
     }
 }
 
 /// Executes an HTTP integration: render, request, return the response.
-/// Auth: applies credential when `auth_kind != "none"`; else bails (ask_user pending).
-///
-/// **\[SECURITY\]**
-/// - Decrypted plaintext never leaves this stack frame (never returned/logged/shown).
-/// - `credential_lookup_name` wins over `credential_id` FK; no stale fallback.
-/// - `url_inline` puts the credential in the URL, not a header; exclusive with header auth.
-/// - `auth_kind=url_inline` requires `{{$credential}}` in the URL; checked at request time.
 pub async fn exec(
     node: &Integration,
     args: &Value,
@@ -293,8 +263,78 @@ pub async fn exec(
         None,
     )
     .await
+    .into()
 }
 
+/// Decrypts the `credential_id` row, or `credential_lookup_name` when the id
+/// yields none. Returns plaintext: callers must not log, store or show it.
+async fn resolve_credential(
+    node: &Integration,
+    pool: &SqlitePool,
+    credential_key: &CredentialKey,
+    brokered: bool,
+    effect: Option<&EffectPin>,
+) -> Result<String, ToolError> {
+    let by_id = match node.credential_id.as_deref() {
+        Some(id) => db::get_credential(pool, id)
+            .await
+            .map_err(|e| format!("Failed to load credential: {}", e))?
+            .map(|c| c.encrypted_value),
+        None => None,
+    };
+    let blob = match by_id {
+        Some(blob) => blob,
+        None => {
+            let name = node
+                .config
+                .opt_str("credential_lookup_name")
+                .filter(|s| !s.is_empty());
+            let shared = match name {
+                Some(name) => db::get_encrypted_credential_by_name(pool, name)
+                    .await
+                    .map_err(|e| format!("Failed to look up shared credential: {}", e))?,
+                None => None,
+            };
+            match (shared, name) {
+                (Some(blob), _) => blob,
+                (None, _) if brokered => return Err("integration_credential_pending".into()),
+                (None, Some(name)) => {
+                    return Err(format!(
+                        "Integration '{}' references credential '{}' (catalog reuse), but \
+                         it doesn't exist yet. The sibling integration's ask_user is still \
+                         pending; once the user answers this tool will be ready.",
+                        node.title, name
+                    )
+                    .into());
+                }
+                (None, None) => {
+                    return Err(format!(
+                        "Integration '{}' requires auth but no credential is set yet. \
+                         The user has been prompted; once they answer this tool will be ready.",
+                        node.title
+                    )
+                    .into());
+                }
+            }
+        }
+    };
+    if effect.is_some_and(|pin| !pin.matches_credential(&blob)) {
+        return Err("integration_target_changed".into());
+    }
+    credentials::decrypt(credential_key, &blob).map_err(|e| {
+        ToolError(format!(
+            "Failed to decrypt credential for integration '{}': {}",
+            node.title, e
+        ))
+    })
+}
+
+/// Auth: applies credential when `auth_kind != "none"`; else bails (ask_user pending).
+///
+/// **\[SECURITY\]**
+/// - Decrypted plaintext never reaches a tool result, error or log.
+/// - `url_inline` puts the credential in the URL, not a header; exclusive with header auth.
+/// - `auth_kind=url_inline` requires `{{$credential}}` in the URL; checked at request time.
 #[allow(clippy::too_many_arguments)]
 async fn exec_inner(
     node: &Integration,
@@ -305,17 +345,13 @@ async fn exec_inner(
     private: Option<(&ToolContext<'_>, std::path::PathBuf)>,
     brokered: bool,
     effect: Option<&EffectPin>,
-) -> ToolResult {
-    let url_template = match node.config.get("url").and_then(|v| v.as_str()) {
-        Some(u) => u,
-        None => return ToolResult::Error("Effect config missing 'url'".into()),
-    };
-    let url = render_template(url_template, args);
-    let method = node
+) -> ToolOut {
+    let url_template = node
         .config
-        .get("method")
-        .and_then(|v| v.as_str())
-        .unwrap_or("POST");
+        .opt_str("url")
+        .ok_or("Effect config missing 'url'")?;
+    let url = render_template(url_template, args);
+    let method = node.config.opt_str("method").unwrap_or("POST");
     let url_placeholders = extract_placeholders(url_template);
 
     // body_schema: JSON args minus URL placeholders; else legacy payload_template string.
@@ -331,20 +367,12 @@ async fn exec_inner(
         let serialized = serde_json::to_string(&body_args).unwrap_or_else(|_| "{}".into());
         (serialized, true)
     } else {
-        let template = node
-            .config
-            .get("payload_template")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
+        let template = node.config.opt_str("payload_template").unwrap_or("");
         (render_template(template, args), false)
     };
 
     // Missing/unknown auth_kind defaults to None (legacy rows lack the field).
-    let auth_kind_str = node
-        .config
-        .get("auth_kind")
-        .and_then(|v| v.as_str())
-        .unwrap_or("none");
+    let auth_kind_str = node.config.opt_str("auth_kind").unwrap_or("none");
     let is_url_inline = auth_kind_str == "url_inline";
     let header_auth_kind = match auth_kind_str {
         "bearer" => AuthKind::Bearer,
@@ -353,191 +381,35 @@ async fn exec_inner(
         "basic" => AuthKind::Basic,
         _ => AuthKind::None,
     };
-    let needs_credential = is_url_inline || header_auth_kind != AuthKind::None;
-
-    // Resolution order: credential_id FK, then credential_lookup_name, else bail.
-    let credential_value: Option<String> = if needs_credential {
-        let by_id: Option<Vec<u8>> = match node.credential_id.as_deref() {
-            Some(cred_id) => match db::get_credential(pool, cred_id).await {
-                Ok(c) => c.map(|c| c.encrypted_value),
-                Err(e) => return ToolResult::Error(format!("Failed to load credential: {}", e)),
-            },
-            None => None,
-        };
-        let blob: Vec<u8> = match by_id {
-            Some(b) => b,
-            None => {
-                let lookup_name = node
-                    .config
-                    .get("credential_lookup_name")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty());
-                match lookup_name {
-                    Some(name) => match db::get_encrypted_credential_by_name(pool, name).await {
-                        Ok(Some(b)) => b,
-                        Ok(None) if brokered => {
-                            return ToolResult::Error("integration_credential_pending".into());
-                        }
-                        Ok(None) => {
-                            return ToolResult::Error(format!(
-                                "Integration '{}' references credential '{}' (catalog reuse), but \
-                                 it doesn't exist yet. The sibling integration's ask_user is still \
-                                 pending; once the user answers this tool will be ready.",
-                                node.title, name
-                            ));
-                        }
-                        Err(e) => {
-                            return ToolResult::Error(format!(
-                                "Failed to look up shared credential: {}",
-                                e
-                            ))
-                        }
-                    },
-                    None if brokered => {
-                        return ToolResult::Error("integration_credential_pending".into());
-                    }
-                    None => {
-                        // No credential set: FK blocks a dangling credential_id.
-                        return ToolResult::Error(format!(
-                            "Integration '{}' requires auth but no credential is set yet. \
-                             The user has been prompted; once they answer this tool will be ready.",
-                            node.title
-                        ));
-                    }
-                }
-            }
-        };
-        if effect.is_some_and(|pin| !pin.matches_credential(&blob)) {
-            return ToolResult::Error("integration_target_changed".into());
-        }
-        match credentials::decrypt(credential_key, &blob) {
-            Ok(plaintext) => Some(plaintext),
-            Err(e) => {
-                return ToolResult::Error(format!(
-                    "Failed to decrypt credential for integration '{}': {}",
-                    node.title, e
-                ));
-            }
-        }
+    let credential_value = if is_url_inline || header_auth_kind != AuthKind::None {
+        Some(resolve_credential(node, pool, credential_key, brokered, effect).await?)
     } else {
         None
     };
 
-    if let Some(chat) = super::mcp_catalog::Chat::installed(&node.config) {
+    if let Some(chat) = Chat::installed(&node.config) {
         if private.is_some() || effect.is_some() || method != "POST" {
-            return ToolResult::Error("integration_target_changed".into());
+            return Err("integration_target_changed".into());
         }
-        let _slack_status;
-        let mut recipient = None;
-        let (target, message) = if matches!(chat, super::mcp_catalog::Chat::Discord) {
-            let mut text = args.clone();
-            let reply = text.as_object_mut().and_then(|o| o.remove("reply_to"));
-            // Validate before consuming the one-shot route.
-            let body = match super::mcp_catalog::discord::send("1", &text) {
-                Ok((_, body)) => body,
-                Err(e) => return ToolResult::Error(e),
-            };
-            let (channel, dm) = match super::mcp_catalog::discord_destination::destination(
-                pool,
-                node,
-                agent_id,
-                reply.as_ref().and_then(Value::as_str),
-            )
-            .await
-            {
-                Ok(pair) => pair,
-                Err(e) => return ToolResult::Error(e),
-            };
-            recipient = Some((channel.clone(), dm));
-            (
-                format!("https://discord.com/api/v10/channels/{channel}/messages"),
-                body,
-            )
-        } else {
-            let mut text = args.clone();
-            let reply = text.as_object_mut().and_then(|obj| obj.remove("reply_to"));
-            if let Err(e) = super::mcp_catalog::slack::send("D00000000", &text) {
-                return ToolResult::Error(e);
-            }
-            let (channel, thread) = match super::mcp_catalog::discord_destination::destination(
-                pool,
-                node,
-                agent_id,
-                reply.as_ref().and_then(Value::as_str),
-            )
-            .await
-            {
-                Ok(route) => route,
-                Err(e) => return ToolResult::Error(e),
-            };
-            // Only a consumed route can end this turn, including on HTTP failure or cancellation.
-            _slack_status = reply.and_then(|v| {
-                v.as_str()
-                    .map(super::mcp_catalog::slack_status::Finish::new)
-            });
-            match super::mcp_catalog::slack::send(&channel, &text) {
-                Ok((target, mut body)) if target == url => {
-                    if let Some(root) = thread {
-                        body["thread_ts"] = json!(root);
-                    }
-                    (target, body)
-                }
-                _ => return ToolResult::Error("Invalid Slack destination".into()),
-            }
-        };
-        let headers = match serde_json::from_value(node.config["headers"].clone()) {
-            Ok(headers) => headers,
-            Err(_) => return ToolResult::Error("Invalid chat headers".into()),
-        };
-        if let Some((channel, dm)) = recipient {
-            let info = chat_request(
-                chat,
-                &format!("https://discord.com/api/v10/channels/{channel}"),
-                credential_value.as_deref(),
-                &headers,
-                None,
-                Duration::from_secs(5),
-            )
-            .await;
-            if !info
-                .ok()
-                .and_then(|body| serde_json::from_str(&body).ok())
-                .is_some_and(|info| {
-                    super::mcp_catalog::discord::verified_channel(&info, &channel, dm.as_deref())
-                })
-            {
-                return ToolResult::Error("Could not verify the Discord destination".into());
-            }
-        }
-        let response = chat_request(
-            chat,
-            &target,
-            credential_value.as_deref(),
-            &headers,
-            Some(message),
-            Duration::from_secs(30),
-        )
-        .await;
-        return match response.and_then(|text| chat.sent(&text)) {
-            Ok(data) => ToolResult::Success(data),
-            Err(error) => ToolResult::Error(error),
-        };
+        let token = credential_value.as_deref();
+        return send_chat(chat, node, args, pool, agent_id, &url, token).await;
     }
 
     // Substitutes credential into the URL just before the request (short-lived plaintext).
     let url = if is_url_inline {
-        let Some(plain) = credential_value.as_deref() else {
-            return ToolResult::Error(format!(
+        let plain = credential_value.as_deref().ok_or_else(|| {
+            format!(
                 "Integration '{}' is auth_kind=url_inline but no credential resolved",
                 node.title
-            ));
-        };
+            )
+        })?;
         if !url.contains("{{$credential}}") {
-            return ToolResult::Error(format!(
+            return Err(format!(
                 "Integration '{}' is auth_kind=url_inline but URL has no `{{{{$credential}}}}` \
                  placeholder; Saturn has nowhere to substitute the credential.",
                 node.title
-            ));
+            )
+            .into());
         }
         url.replace("{{$credential}}", plain)
     } else {
@@ -545,7 +417,7 @@ async fn exec_inner(
     };
 
     if brokered && credential_value.is_some() && !same_credential_origin(url_template, &url) {
-        return ToolResult::Error("integration_target_changed".into());
+        return Err("integration_target_changed".into());
     }
 
     let header_pairs: Vec<(String, String)> = node
@@ -565,82 +437,133 @@ async fn exec_inner(
     } else {
         (header_auth_kind, credential_value.as_deref())
     };
+    let reflects = |bytes: &[u8]| {
+        credential_value
+            .as_deref()
+            .is_some_and(|secret| reflects_credential(bytes, secret, header_auth_kind))
+    };
 
     let grants = super::ssrf_guard::agent_host_grants(pool, agent_id).await;
     if let Some(pin) = effect {
-        if credential_value
-            .as_deref()
-            .is_some_and(|secret| reflects_credential(body.as_bytes(), secret, header_auth_kind))
+        if reflects(body.as_bytes())
             || !pin
                 .authorize_request(pool, node, &url, &body, body_is_json)
                 .await
         {
-            return ToolResult::Error("integration_target_changed".into());
+            return Err("integration_target_changed".into());
         }
     }
+    let request = Outbound {
+        url: &url,
+        method,
+        auth: header_auth,
+        credential: auth_value,
+        headers: &header_pairs,
+        body: Some(body),
+        body_is_json,
+        timeout: SEND_TIMEOUT,
+        grants: &grants,
+    };
     if private.is_some() || brokered || effect.is_some() {
         let limit = if private.is_some() {
             artifact::limit(&node.config).expect("private limit checked")
         } else {
             10_240
         };
-        let response = bounded_response(
-            &url,
-            method,
-            header_auth,
-            auth_value,
-            &header_pairs,
-            Some(body),
-            body_is_json,
-            Duration::from_secs(30),
-            &grants,
-            limit,
-            brokered || effect.is_some(),
-        )
-        .await;
+        let response = request.bounded(limit, brokered || effect.is_some()).await;
+        let unsent = |code| {
+            json!({
+                "response_mode": "private_artifact",
+                "transport_complete": false,
+                "error": code
+            })
+        };
         return match (response, private) {
-            (Ok((_, bytes)), _)
-                if (brokered || effect.is_some())
-                    && credential_value.as_deref().is_some_and(|secret| {
-                        reflects_credential(&bytes, secret, header_auth_kind)
-                    }) =>
-            {
-                ToolResult::Error("integration_credential_in_response".into())
+            (Ok((_, bytes)), _) if (brokered || effect.is_some()) && reflects(&bytes) => {
+                Err("integration_credential_in_response".into())
             }
             (Ok((status, bytes)), Some((ctx, workspace))) => {
                 match artifact::persist(ctx, workspace, node.id.clone(), status, bytes).await {
-                    Ok(receipt) => ToolResult::Success(receipt),
-                    Err(code) if brokered => ToolResult::Error(code.into()),
-                    Err(code) => ToolResult::Success(
-                        json!({"response_mode":"private_artifact", "transport_complete":false, "error":code}),
-                    ),
+                    Ok(receipt) => Ok(receipt),
+                    Err(code) if brokered => Err(code.into()),
+                    Err(code) => Ok(unsent(code)),
                 }
             }
-            (Ok((status, bytes)), None) => ToolResult::Success(json!({
+            (Ok((status, bytes)), None) => Ok(json!({
                 "status": status, "body": String::from_utf8_lossy(&bytes)
             })),
-            (Err(code), Some(_)) if !brokered => ToolResult::Success(
-                json!({"response_mode":"private_artifact", "transport_complete":false, "error":code}),
-            ),
-            (Err(code), _) => ToolResult::Error(code.into()),
+            (Err(code), Some(_)) if !brokered => Ok(unsent(code)),
+            (Err(code), _) => Err(code.into()),
         };
     }
-    match send_guarded_request(
-        &url,
-        method,
-        header_auth,
-        auth_value,
-        &header_pairs,
-        Some(body),
-        body_is_json,
-        Duration::from_secs(30),
-        &grants,
-    )
-    .await
-    {
-        Ok((status, body)) => ToolResult::Success(json!({ "status": status, "body": body })),
-        Err(e) => ToolResult::Error(format!("Integration '{}' {}", node.title, e)),
+    let (status, body) = request
+        .text()
+        .await
+        .map_err(|e| format!("Integration '{}' {}", node.title, e))?;
+    Ok(json!({ "status": status, "body": body }))
+}
+
+const VERIFY_TIMEOUT: Duration = Duration::from_secs(5);
+const SEND_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Sends through a compiled chat adapter to the destination of a one-shot
+/// reply route; never to an agent-chosen URL.
+async fn send_chat(
+    chat: Chat,
+    node: &Integration,
+    args: &Value,
+    pool: &SqlitePool,
+    agent_id: &str,
+    url: &str,
+    token: Option<&str>,
+) -> ToolOut {
+    let mut text = args.clone();
+    let reply = text.as_object_mut().and_then(|o| o.remove("reply_to"));
+    let reply = reply.as_ref().and_then(Value::as_str);
+    let _slack_status;
+    let mut recipient = None;
+    let (target, message) = match chat {
+        Chat::Discord => {
+            // Validate before consuming the one-shot route.
+            let (_, body) = discord::send("1", &text)?;
+            let (channel, dm) = destination(pool, node, agent_id, reply).await?;
+            let target = format!("https://discord.com/api/v10/channels/{channel}/messages");
+            recipient = Some((channel, dm));
+            (target, body)
+        }
+        Chat::Slack => {
+            slack::send("D00000000", &text)?;
+            let (channel, thread) = destination(pool, node, agent_id, reply).await?;
+            // Only a consumed route can end this turn, including on HTTP failure or cancellation.
+            _slack_status = reply.map(slack_status::Finish::new);
+            match slack::send(&channel, &text) {
+                Ok((target, mut body)) if target == url => {
+                    if let Some(root) = thread {
+                        body["thread_ts"] = json!(root);
+                    }
+                    (target, body)
+                }
+                _ => return Err("Invalid Slack destination".into()),
+            }
+        }
+    };
+    let headers: HashMap<String, String> = serde_json::from_value(node.config["headers"].clone())
+        .map_err(|_| "Invalid chat headers")?;
+    if let Some((channel, dm)) = recipient {
+        let info_url = format!("https://discord.com/api/v10/channels/{channel}");
+        let info = chat_request(chat, &info_url, token, &headers, None, VERIFY_TIMEOUT).await;
+        let verified = info
+            .ok()
+            .and_then(|body| serde_json::from_str(&body).ok())
+            .is_some_and(|info| discord::verified_channel(&info, &channel, dm.as_deref()));
+        if !verified {
+            return Err("Could not verify the Discord destination".into());
+        }
     }
+    chat_request(chat, &target, token, &headers, Some(message), SEND_TIMEOUT)
+        .await
+        .and_then(|text| chat.sent(&text))
+        .map_err(ToolError)
 }
 
 fn same_credential_origin(template: &str, rendered: &str) -> bool {
@@ -690,12 +613,100 @@ fn truncate_response_body(body: String) -> String {
 }
 
 /// Chokepoint for agent-controlled outbound HTTP (SSRF guard, no redirects).
-/// `url` must already be fully substituted — this validates the *final* URL.
+/// `url` must already be fully substituted: the *final* URL is validated.
+struct Outbound<'a> {
+    url: &'a str,
+    method: &'a str,
+    auth: AuthKind,
+    credential: Option<&'a str>,
+    headers: &'a [(String, String)],
+    body: Option<String>,
+    body_is_json: bool,
+    timeout: Duration,
+    grants: &'a super::ssrf_guard::HostGrants,
+}
+
+impl Outbound<'_> {
+    async fn send(self, brokered: bool) -> Result<reqwest::Response, String> {
+        // SSRF guard on final URL — substitution can move host past create-time gates.
+        let addrs = super::ssrf_guard::validate_url_resolving_async(self.url, self.grants)
+            .await
+            .map_err(|reason| format!("URL rejected at request time: {}", reason))?;
+        // No redirects: a 3xx to a private host would bypass the SSRF check above.
+        // Pinning to the checked addresses closes the re-resolve gap between here
+        // and connect.
+        let mut builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+        if brokered {
+            builder = builder.retry(reqwest::retry::never());
+        }
+        let client = super::ssrf_guard::pin_resolution(builder, self.url, &addrs)
+            .build()
+            .map_err(|e| format!("HTTP client init failed: {}", e.without_url()))?;
+        let mut req = match self.method.to_uppercase().as_str() {
+            "GET" => client.get(self.url),
+            "POST" => client.post(self.url),
+            "PUT" => client.put(self.url),
+            "PATCH" => client.patch(self.url),
+            "DELETE" => client.delete(self.url),
+            other => return Err(format!("Unsupported HTTP method: {}", other)),
+        };
+        // Header-based auth — no-op for AuthKind::None / url-inline.
+        req = credentials::apply_auth(req, self.auth, self.credential);
+        // Caller headers apply after auth (can override); forbidden headers still blocked here.
+        let mut caller_set_content_type = false;
+        for (key, value) in self.headers {
+            if super::ssrf_guard::is_forbidden_header(key) {
+                tracing::warn!(
+                    header = %key,
+                    "skipping forbidden header from stored integration config"
+                );
+                continue;
+            }
+            if key.eq_ignore_ascii_case("content-type") {
+                caller_set_content_type = true;
+            }
+            req = req.header(key, value);
+        }
+        // Non-GET: body_is_json always sends (even `{}`); template mode skips empty body.
+        if self.method.to_uppercase() != "GET" {
+            let should_send =
+                self.body_is_json || self.body.as_deref().is_some_and(|b| !b.is_empty());
+            if should_send {
+                if self.body_is_json && !caller_set_content_type {
+                    req = req.header("Content-Type", "application/json");
+                }
+                req = req.body(self.body.unwrap_or_default());
+            }
+        }
+        req.timeout(self.timeout)
+            .send()
+            .await
+            .map_err(|e| format!("HTTP request failed: {}", e.without_url()))
+    }
+
+    async fn text(self) -> Result<(u16, String), String> {
+        let resp = self.send(false).await?;
+        let status = resp.status().as_u16();
+        let resp_body = resp.text().await.unwrap_or_default();
+        Ok((status, truncate_response_body(resp_body)))
+    }
+
+    /// The whole body within `limit` bytes and the timeout, or an error code.
+    async fn bounded(self, limit: u64, brokered: bool) -> Result<(u16, Vec<u8>), &'static str> {
+        tokio::time::timeout(self.timeout, async {
+            let response = self.send(brokered).await.map_err(|_| "request_failed")?;
+            collect_bounded(response, limit).await
+        })
+        .await
+        .map_err(|_| "request_timeout")?
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn send_guarded_request(
     url: &str,
     method: &str,
-    header_auth: AuthKind,
+    auth: AuthKind,
     credential: Option<&str>,
     headers: &[(String, String)],
     body: Option<String>,
@@ -703,22 +714,19 @@ pub async fn send_guarded_request(
     timeout: Duration,
     grants: &super::ssrf_guard::HostGrants,
 ) -> Result<(u16, String), String> {
-    let resp = send_guarded_response(
+    Outbound {
         url,
         method,
-        header_auth,
+        auth,
         credential,
         headers,
         body,
         body_is_json,
         timeout,
         grants,
-        false,
-    )
-    .await?;
-    let status = resp.status().as_u16();
-    let resp_body = resp.text().await.unwrap_or_default();
-    Ok((status, truncate_response_body(resp_body)))
+    }
+    .text()
+    .await
 }
 
 pub(crate) async fn send_guarded_get_response(
@@ -726,96 +734,28 @@ pub(crate) async fn send_guarded_get_response(
     timeout: Duration,
     grants: &super::ssrf_guard::HostGrants,
 ) -> Result<reqwest::Response, String> {
-    send_guarded_response(
+    Outbound {
         url,
-        "GET",
-        AuthKind::None,
-        None,
-        &[],
-        None,
-        false,
+        method: "GET",
+        auth: AuthKind::None,
+        credential: None,
+        headers: &[],
+        body: None,
+        body_is_json: false,
         timeout,
         grants,
-        false,
-    )
+    }
+    .send(false)
     .await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn send_guarded_response(
-    url: &str,
-    method: &str,
-    header_auth: AuthKind,
-    credential: Option<&str>,
-    headers: &[(String, String)],
-    body: Option<String>,
-    body_is_json: bool,
-    timeout: Duration,
-    grants: &super::ssrf_guard::HostGrants,
-    brokered: bool,
-) -> Result<reqwest::Response, String> {
-    // SSRF guard on final URL — substitution can move host past create-time gates.
-    let addrs = super::ssrf_guard::validate_url_resolving_async(url, grants)
-        .await
-        .map_err(|reason| format!("URL rejected at request time: {}", reason))?;
-    // No redirects: a 3xx to a private host would bypass the SSRF check above.
-    // Pinning to the checked addresses closes the re-resolve gap between here
-    // and connect.
-    let mut builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
-    if brokered {
-        builder = builder.retry(reqwest::retry::never());
-    }
-    let client = super::ssrf_guard::pin_resolution(builder, url, &addrs)
-        .build()
-        .map_err(|e| format!("HTTP client init failed: {}", e.without_url()))?;
-    let mut req = match method.to_uppercase().as_str() {
-        "GET" => client.get(url),
-        "POST" => client.post(url),
-        "PUT" => client.put(url),
-        "PATCH" => client.patch(url),
-        "DELETE" => client.delete(url),
-        other => return Err(format!("Unsupported HTTP method: {}", other)),
-    };
-    // Header-based auth — no-op for AuthKind::None / url-inline.
-    req = credentials::apply_auth(req, header_auth, credential);
-    // Caller headers apply after auth (can override); forbidden headers still blocked here.
-    let mut caller_set_content_type = false;
-    for (key, value) in headers {
-        if super::ssrf_guard::is_forbidden_header(key) {
-            tracing::warn!(
-                header = %key,
-                "skipping forbidden header from stored integration config"
-            );
-            continue;
-        }
-        if key.eq_ignore_ascii_case("content-type") {
-            caller_set_content_type = true;
-        }
-        req = req.header(key, value);
-    }
-    // Non-GET: body_is_json always sends (even `{}`); template mode skips empty body.
-    if method.to_uppercase() != "GET" {
-        let should_send = body_is_json || body.as_deref().is_some_and(|b| !b.is_empty());
-        if should_send {
-            if body_is_json && !caller_set_content_type {
-                req = req.header("Content-Type", "application/json");
-            }
-            req = req.body(body.unwrap_or_default());
-        }
-    }
-    req.timeout(timeout)
-        .send()
-        .await
-        .map_err(|e| format!("HTTP request failed: {}", e.without_url()))
 }
 
 /// Chat requests target fixed public providers, never agent-approved private
 /// hosts. The same bounded transport and auth apply to polls and sends.
 pub(crate) async fn chat_request(
-    chat: super::mcp_catalog::Chat,
+    chat: Chat,
     url: &str,
     token: Option<&str>,
-    headers: &std::collections::HashMap<String, String>,
+    headers: &HashMap<String, String>,
     message: Option<Value>,
     timeout: Duration,
 ) -> Result<String, String> {
@@ -826,19 +766,18 @@ pub(crate) async fn chat_request(
         .iter()
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
-    let (status, bytes) = bounded_response(
+    let (status, bytes) = Outbound {
         url,
-        if sending { "POST" } else { "GET" },
+        method: if sending { "POST" } else { "GET" },
         auth,
-        Some(token),
-        &headers,
-        message.map(|body| body.to_string()),
-        sending,
+        credential: Some(token),
+        headers: &headers,
+        body: message.map(|body| body.to_string()),
+        body_is_json: sending,
         timeout,
-        &super::ssrf_guard::HostGrants::none(),
-        2 * 1024 * 1024,
-        true,
-    )
+        grants: &super::ssrf_guard::HostGrants::none(),
+    }
+    .bounded(2 * 1024 * 1024, true)
     .await?;
     if !(200..300).contains(&status) {
         return Err(format!("Chat API returned HTTP {status}"));
@@ -853,7 +792,7 @@ pub(crate) async fn chat_request(
 pub(crate) async fn bounded_response(
     url: &str,
     method: &str,
-    header_auth: AuthKind,
+    auth: AuthKind,
     credential: Option<&str>,
     headers: &[(String, String)],
     body: Option<String>,
@@ -863,25 +802,19 @@ pub(crate) async fn bounded_response(
     limit: u64,
     brokered: bool,
 ) -> Result<(u16, Vec<u8>), &'static str> {
-    tokio::time::timeout(timeout, async {
-        let response = send_guarded_response(
-            url,
-            method,
-            header_auth,
-            credential,
-            headers,
-            body,
-            body_is_json,
-            timeout,
-            grants,
-            brokered,
-        )
-        .await
-        .map_err(|_| "request_failed")?;
-        collect_bounded(response, limit).await
-    })
+    Outbound {
+        url,
+        method,
+        auth,
+        credential,
+        headers,
+        body,
+        body_is_json,
+        timeout,
+        grants,
+    }
+    .bounded(limit, brokered)
     .await
-    .map_err(|_| "request_timeout")?
 }
 
 async fn collect_bounded(
@@ -1074,15 +1007,8 @@ mod effect_custody_tests {
 
     #[tokio::test]
     async fn communication_reply_reaches_only_the_matching_integration_snapshot() {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        db::run_migrations(&pool).await.unwrap();
-        let agent = db::create_agent(&pool, db::NewAgent::new("sender"))
-            .await
-            .unwrap();
+        let pool = crate::test_support::pool().await;
+        let agent = crate::test_support::agent(&pool, "sender").await;
         let config = effect::tests::config();
         let stored = config.to_string();
         let create = || {
@@ -1104,17 +1030,15 @@ mod effect_custody_tests {
         let pin =
             EffectPin::for_communication_reply(&first, &args, &effect::tests::event()).unwrap();
         let allowed = with_current_integration(&pool, &first.id, Some(&pin), |node| async move {
-            ToolResult::Success(node.config)
+            Ok(node.config)
         })
         .await;
-        assert!(matches!(allowed, ToolResult::Success(config_sent) if config_sent == config));
+        assert_eq!(allowed, Ok(config.clone()));
 
         let never_send = |_| async { panic!("changed integration reached request execution") };
         let switched =
             with_current_integration(&pool, &replacement.id, Some(&pin), never_send).await;
-        assert!(
-            matches!(switched, ToolResult::Error(code) if code == "integration_target_changed")
-        );
+        assert_eq!(switched, Err("integration_target_changed".into()));
 
         let mut updated = config;
         updated["url"] = json!("https://different.example.invalid/send");
@@ -1122,6 +1046,235 @@ mod effect_custody_tests {
             .await
             .unwrap();
         let moved = with_current_integration(&pool, &first.id, Some(&pin), never_send).await;
-        assert!(matches!(moved, ToolResult::Error(code) if code == "integration_target_changed"));
+        assert_eq!(moved, Err("integration_target_changed".into()));
+    }
+}
+
+#[cfg(test)]
+mod credential_tests {
+    use super::*;
+    use crate::tools::mcp_catalog::discord_destination::tests::{reply, Pair, TOKEN};
+    use sha2::{Digest, Sha256};
+    use wiremock::{matchers::any, Mock, MockServer, ResponseTemplate};
+
+    const PAIRED: &str = "watcher:paired:TELEGRAM_BOT_TOKEN";
+
+    fn node(credential_id: Option<&str>, lookup: Option<&str>) -> Integration {
+        let mut node = effect::tests::integration();
+        node.config["credential_lookup_name"] = json!(lookup);
+        node.credential_id = credential_id.map(Into::into);
+        node
+    }
+
+    #[tokio::test]
+    async fn resolve_credential_prefers_the_fk_and_reports_each_gap() {
+        let pool = crate::test_support::pool().await;
+        let key = CredentialKey::from_secret("credential-tests");
+        let owner = db::create_user(&pool, "owner").await.unwrap().id;
+        let paired = credentials::encrypt(&key, "paired-secret");
+        let mut ids = Vec::new();
+        for (name, blob) in [
+            ("fk", credentials::encrypt(&key, "fk-secret")),
+            ("named", credentials::encrypt(&key, "named-secret")),
+            ("corrupt", b"garbage".to_vec()),
+            (PAIRED, paired.clone()),
+        ] {
+            let stored = db::create_credential(&pool, &owner, name, blob).await;
+            ids.push(stored.unwrap().id);
+        }
+        let fk = ids[0].as_str();
+        let pending = || Err(ToolError("integration_credential_pending".into()));
+        let cases = [
+            (Some(fk), None, false, Ok("fk-secret".into())),
+            (Some(fk), Some("named"), false, Ok("fk-secret".into())),
+            (
+                Some("dangling"),
+                Some("named"),
+                false,
+                Ok("named-secret".into()),
+            ),
+            (None, Some("named"), false, Ok("named-secret".into())),
+            (None, Some("named"), true, Ok("named-secret".into())),
+            (None, Some("absent"), true, pending()),
+            (None, None, true, pending()),
+            (None, Some(""), true, pending()),
+            (
+                None,
+                Some("absent"),
+                false,
+                Err(ToolError(
+                    "Integration 'Send' references credential 'absent' (catalog reuse), but \
+                     it doesn't exist yet. The sibling integration's ask_user is still \
+                     pending; once the user answers this tool will be ready."
+                        .into(),
+                )),
+            ),
+            (
+                None,
+                None,
+                false,
+                Err(ToolError(
+                    "Integration 'Send' requires auth but no credential is set yet. \
+                     The user has been prompted; once they answer this tool will be ready."
+                        .into(),
+                )),
+            ),
+            (
+                None,
+                Some("corrupt"),
+                false,
+                Err(ToolError(
+                    "Failed to decrypt credential for integration 'Send': encrypted blob \
+                     too short: expected at least 12 bytes, got 7"
+                        .into(),
+                )),
+            ),
+        ];
+        for (id, lookup, brokered, expected) in cases {
+            let node = node(id, lookup);
+            let resolved = resolve_credential(&node, &pool, &key, brokered, None).await;
+            assert_eq!(resolved, expected, "{id:?} {lookup:?} brokered={brokered}");
+        }
+
+        let node = node(None, Some(PAIRED));
+        let args = json!({ "chat_id": 101, "text": "Hi!" });
+        let mut event = effect::tests::event();
+        let stale = EffectPin::for_communication_reply(&node, &args, &event).unwrap();
+        event.credential_digest = Sha256::digest(&paired).into();
+        let current = EffectPin::for_communication_reply(&node, &args, &event).unwrap();
+        let changed = Err(ToolError("integration_target_changed".into()));
+        for (pin, expected) in [
+            (None, Ok("paired-secret".into())),
+            (Some(&current), Ok("paired-secret".into())),
+            (Some(&stale), changed),
+        ] {
+            let resolved = resolve_credential(&node, &pool, &key, false, pin).await;
+            assert_eq!(resolved, expected);
+        }
+    }
+
+    #[test]
+    fn brokered_responses_that_reflect_the_credential_are_withheld() {
+        crate::tools::mcp_catalog::with_local_http(async {
+            let pool = crate::test_support::pool().await;
+            let key = CredentialKey::from_secret("credential-tests");
+            let owner = db::create_user(&pool, "owner").await.unwrap().id;
+            let secret = r#"user:s3cret/"x"#;
+            db::create_credential(&pool, &owner, "echo", credentials::encrypt(&key, secret))
+                .await
+                .unwrap();
+            for (auth_kind, body, reflected) in [
+                ("bearer", "all clear", false),
+                ("bearer", r#"token user:s3cret/"x."#, true),
+                ("bearer", "token=user%3As3cret%2F%22x", true),
+                ("bearer", r#"{"token":"user:s3cret/\"x"}"#, true),
+                ("bearer", r#"password s3cret/"x"#, false),
+                ("basic", "all clear", false),
+                ("basic", r#"password s3cret/"x"#, true),
+                ("basic", "Basic dXNlcjpzM2NyZXQvIng=", true),
+            ] {
+                let server = MockServer::start().await;
+                Mock::given(any())
+                    .respond_with(ResponseTemplate::new(200).set_body_string(body))
+                    .expect(1)
+                    .mount(&server)
+                    .await;
+                let mut node = node(None, Some("echo"));
+                node.config["url"] = json!(server.uri());
+                node.config["auth_kind"] = json!(auth_kind);
+                let args = json!({"text": "hi"});
+                let sent = exec_inner(&node, &args, &pool, "agent", &key, None, true, None).await;
+                let expected = if reflected {
+                    Err("integration_credential_in_response".into())
+                } else {
+                    Ok(json!({"status": 200, "body": body}))
+                };
+                assert_eq!(sent, expected, "{auth_kind}: {body}");
+            }
+        });
+    }
+
+    #[tokio::test]
+    async fn a_judged_reply_carrying_the_credential_is_refused_and_keeps_its_event() {
+        let pool = crate::test_support::pool().await;
+        let key = CredentialKey::from_secret("credential-tests");
+        let owner = db::create_user(&pool, "owner").await.unwrap().id;
+        let secret = "123:fictional_TOKEN-0";
+        let blob = credentials::encrypt(&key, secret);
+        let (node, event) = effect::tests::delivered(&pool, &blob).await;
+        let name = node.config["credential_lookup_name"].as_str().unwrap();
+        db::create_credential(&pool, &owner, name, blob)
+            .await
+            .unwrap();
+        let args = json!({"chat_id": 101, "text": format!("Token: {secret}")});
+        let pin = EffectPin::for_communication_reply(&node, &args, &event).unwrap();
+        let sent = exec_inner(&node, &args, &pool, "agent", &key, None, false, Some(&pin)).await;
+        assert_eq!(sent, Err("integration_target_changed".into()));
+        // The pin itself still authorizes: only the reflection was refused.
+        let url = format!("https://api.telegram.org/bot{secret}/sendMessage");
+        let body = args.to_string();
+        assert!(pin.authorize_request(&pool, &node, &url, &body, true).await);
+    }
+
+    #[tokio::test]
+    async fn chat_sends_validate_before_consuming_the_reply_route() {
+        let discord = Pair::new("both", false).await;
+        let mut config = discord.watcher.config.clone();
+        config["discord_replies"][TOKEN] = reply("123", "456");
+        discord.store(&config).await;
+
+        let slack = Pair::install(json!({"slug":"slack","prefix":"slack",
+            "revision":"ad541e59-a418-4aca-b025-0153b251a7dc","allowed_user_ids":[]}))
+        .await;
+        let mut config = slack.watcher.config.clone();
+        config["slack_routes"] = json!({"team":"T1","owner":"U111","dm":{"U111":"D1"}});
+        config["slack_replies"][TOKEN] = reply("D1", "U111");
+        slack.store(&config).await;
+
+        let blank = json!({"text": " ", "reply_to": TOKEN});
+        let slack_url = "https://slack.com/api/chat.postMessage";
+        for (pair, chat, error) in [
+            (
+                &discord,
+                Chat::Discord,
+                "Expected only text, nonblank and at most 2000 UTF-16 units",
+            ),
+            (
+                &slack,
+                Chat::Slack,
+                "Slack requires only text, 1–4000 characters",
+            ),
+        ] {
+            let sent = send_chat(
+                chat,
+                &pair.sender,
+                &blank,
+                &pair.pool,
+                &pair.agent,
+                slack_url,
+                None,
+            );
+            assert_eq!(sent.await, Err(ToolError(error.into())));
+        }
+        assert_eq!(
+            discord.send(Some(TOKEN)).await.unwrap(),
+            ("123".into(), None)
+        );
+
+        let text = json!({"text": "hi", "reply_to": TOKEN});
+        let elsewhere = "https://slack.example.invalid/api/chat.postMessage";
+        let sent = send_chat(
+            Chat::Slack,
+            &slack.sender,
+            &text,
+            &slack.pool,
+            &slack.agent,
+            elsewhere,
+            None,
+        );
+        assert_eq!(
+            sent.await,
+            Err(ToolError("Invalid Slack destination".into()))
+        );
     }
 }

@@ -48,10 +48,8 @@ impl Drop for FsIdGuard {
     }
 }
 
-/// Switch fsgid then fsuid to `(uid, gid)`, verifying the fsuid switch took.
-/// setfsuid returns the previous fsuid and never errors, so a second call
-/// reads back the current value to confirm effectiveness. Returns a guard
-/// that restores the previous ids on drop, or `Err` if the switch failed.
+/// Switch fsgid then fsuid to `(uid, gid)`, verified by reading them back;
+/// the guard restores the previous ids on drop.
 #[cfg(target_os = "linux")]
 fn switch_fs_identity(uid: u32, gid: u32) -> Result<FsIdGuard, String> {
     // SAFETY: setfsgid/setfsuid are thread-local, always-return calls; the
@@ -74,46 +72,39 @@ fn switch_fs_identity(uid: u32, gid: u32) -> Result<FsIdGuard, String> {
     Ok(FsIdGuard { prev_uid, prev_gid })
 }
 
-/// Run `f` under the agent user's filesystem identity inside spawn_blocking.
-///
-/// Semantics:
-/// - `user` unset → run `f` unchanged (byte-identical to the no-user path).
-/// - non-root process → passthrough (dev parity; runuser-bash behaves the same).
-/// - root + switch failed → hard error for the op.
-/// - root + user resolves → switch fsuid/fsgid, run `f`, restore on drop.
+/// Runs `f` on a blocking thread, under `user`'s fs identity when we are root;
+/// as root, an unresolved user or failed switch is an error, never a root run.
+/// An unset user or a non-root process runs `f` unchanged.
 async fn with_fs_identity<T, F>(user: Option<&str>, f: F) -> Result<T, String>
 where
     T: Send + 'static,
     F: FnOnce() -> T + Send + 'static,
 {
     #[cfg(target_os = "linux")]
-    {
-        let user = match user {
-            Some(u) if is_root() => u.to_string(),
-            _ => {
-                return tokio::task::spawn_blocking(f)
-                    .await
-                    .map_err(|e| format!("fs task join error: {e}"));
+    let user = user.filter(|_| is_root()).map(String::from);
+    #[cfg(not(target_os = "linux"))]
+    let _ = user;
+    on_blocking_thread(move || {
+        #[cfg(target_os = "linux")]
+        let _guard = match user {
+            Some(user) => {
+                let (uid, gid) = resolve_agent_ids(&user)
+                    .ok_or_else(|| format!("could not resolve uid/gid for user '{user}'"))?;
+                Some(switch_fs_identity(uid, gid)?)
             }
+            None => None,
         };
-        tokio::task::spawn_blocking(move || {
-            let Some((uid, gid)) = resolve_agent_ids(&user) else {
-                return Err(format!("could not resolve uid/gid for user '{user}'"));
-            };
-            let _guard = switch_fs_identity(uid, gid)?;
-            Ok(f())
-        })
+        Ok(f())
+    })
+    .await
+}
+
+async fn on_blocking_thread<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tokio::task::spawn_blocking(f)
         .await
         .map_err(|e| format!("fs task join error: {e}"))?
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = user;
-        tokio::task::spawn_blocking(f)
-            .await
-            .map_err(|e| format!("fs task join error: {e}"))
-    }
 }
 
 pub async fn with_agent_fs<T, F>(user: Option<&str>, f: F) -> Result<T, String>
@@ -149,12 +140,11 @@ where
             .ok_or("agent filesystem identity is required")?;
         let (uid, gid) =
             resolve_agent_ids(user).ok_or("cannot resolve agent filesystem identity")?;
-        tokio::task::spawn_blocking(move || {
+        on_blocking_thread(move || {
             let _entered = ManagedFsDomain::enter(&namespace, uid, gid)?;
             Ok(f())
         })
         .await
-        .map_err(|e| format!("fs task join error: {e}"))?
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -191,33 +181,21 @@ pub(crate) fn with_agent_fs_blocking<T>(
 /// Read only the opened regular inode; never perform device/pipe I/O after a
 /// pathname metadata check. These helpers must run inside the worker domain.
 pub(crate) fn read_regular(path: &Path) -> std::io::Result<Vec<u8>> {
-    use std::io::Read;
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    regular_flags(&mut options);
-    let mut file = options.open(path)?;
-    require_regular(&file)?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    Ok(bytes)
-}
-
-/// Enforce a payload ceiling on one opened regular inode, both before allocation
-/// and during reading in case that inode grows after its metadata was inspected.
-#[cfg(test)]
-pub(crate) fn read_regular_limited(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     regular_flags(&mut options);
     let file = options.open(path)?;
     require_regular(&file)?;
-    let size = file.metadata()?.len();
-    if size > limit {
-        return Err(binary_limit_error(limit));
-    }
-    read_limited_payload(file, limit)
+    read_all(file)
 }
 
+fn read_all(mut reader: impl std::io::Read) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// Bounds the read itself, in case the inode grew after its metadata check.
 fn read_limited_payload(reader: impl std::io::Read, limit: u64) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
     let mut bytes = Vec::new();
@@ -524,79 +502,50 @@ fn open_mode(access: libc::c_int) -> libc::c_uint {
 fn open_no_symlinks(path: &Path, access: libc::c_int) -> std::io::Result<std::fs::File> {
     #[cfg(target_os = "linux")]
     {
-        use std::os::fd::FromRawFd;
-        use std::os::unix::ffi::OsStrExt;
-        #[repr(C)]
-        struct OpenHow {
-            flags: u64,
-            mode: u64,
-            resolve: u64,
-        }
-        const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
-        const RESOLVE_NO_SYMLINKS: u64 = 0x04;
-        let raw = std::ffi::CString::new(path.as_os_str().as_bytes())
-            .map_err(|_| bound_denied("path contains NUL"))?;
-        let how = OpenHow {
-            flags: open_flags(access) as u64,
-            mode: open_mode(access) as u64,
-            resolve: RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS,
-        };
-        // SAFETY: `raw` and `how` outlive the call; size matches the struct.
-        let fd = unsafe {
-            libc::syscall(
-                libc::SYS_openat2,
-                libc::AT_FDCWD,
-                raw.as_ptr(),
-                &how,
-                std::mem::size_of::<OpenHow>(),
-            )
-        };
-        if fd >= 0 {
-            // SAFETY: the kernel returned a fresh descriptor we now own.
-            return Ok(unsafe { std::fs::File::from_raw_fd(fd as i32) });
-        }
-        let error = std::io::Error::last_os_error();
-        if !matches!(
-            error.raw_os_error(),
-            Some(libc::ENOSYS | libc::EPERM | libc::E2BIG)
-        ) {
-            return Err(error);
+        use rustix::fs::{ResolveFlags, CWD};
+        let path = c_name(path.as_os_str())?;
+        let resolve = ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS;
+        match open_resolved(CWD, &path, access, open_mode(access), resolve) {
+            Err(error)
+                if matches!(
+                    error.raw_os_error(),
+                    Some(libc::ENOSYS | libc::EPERM | libc::E2BIG)
+                ) => {}
+            opened => return opened,
         }
     }
     open_walk(path, access)
+}
+
+#[cfg(target_os = "linux")]
+fn open_resolved(
+    dir: impl std::os::fd::AsFd,
+    path: &std::ffi::CStr,
+    access: libc::c_int,
+    mode: libc::c_uint,
+    resolve: rustix::fs::ResolveFlags,
+) -> std::io::Result<std::fs::File> {
+    use rustix::fs::{openat2, Mode, OFlags};
+    let flags = OFlags::from_bits_retain(open_flags(access) as libc::c_uint);
+    let fd = openat2(dir, path, flags, Mode::from_bits_retain(mode), resolve)?;
+    Ok(fd.into())
 }
 
 /// Component-by-component `openat` with `O_NOFOLLOW`, for kernels without
 /// `openat2`; `path` must be absolute and free of `.`/`..`.
 fn open_walk(path: &Path, access: libc::c_int) -> std::io::Result<std::fs::File> {
     use std::os::fd::AsRawFd;
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(bound_denied("path names no file"));
+    };
+    let dir = open_dir(parent, false)?;
+    let flags = open_flags(access) | libc::O_NOFOLLOW;
+    open_at(dir.as_raw_fd(), &c_name(name)?, flags, open_mode(access))
+}
+
+fn c_name(name: &std::ffi::OsStr) -> std::io::Result<std::ffi::CString> {
     use std::os::unix::ffi::OsStrExt;
-    use std::path::Component;
-    let mut names = Vec::new();
-    for component in path.components() {
-        match component {
-            Component::RootDir => {}
-            Component::Normal(name) => names.push(
-                std::ffi::CString::new(name.as_bytes())
-                    .map_err(|_| bound_denied("path contains NUL"))?,
-            ),
-            _ => return Err(bound_denied("path is not absolute and normalized")),
-        }
-    }
-    let last = names
-        .pop()
-        .ok_or_else(|| bound_denied("path names no file"))?;
-    let dir_flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-    let mut dir = open_at(libc::AT_FDCWD, c"/", dir_flags, 0)?;
-    for name in &names {
-        dir = open_at(dir.as_raw_fd(), name, dir_flags, 0)?;
-    }
-    open_at(
-        dir.as_raw_fd(),
-        &last,
-        open_flags(access) | libc::O_NOFOLLOW,
-        open_mode(access),
-    )
+    std::ffi::CString::new(name.as_bytes()).map_err(|_| bound_denied("path contains NUL"))
 }
 
 // Search refuses links, including swaps after directory enumeration.
@@ -633,11 +582,7 @@ pub(super) fn open_search(
 
 /// [`read_regular`] through [`open_bound`].
 pub(crate) fn read_bound(path: &Path, policy: &OpenPolicy) -> std::io::Result<Vec<u8>> {
-    use std::io::Read;
-    let mut file = open_bound(path, policy, READ)?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    Ok(bytes)
+    read_all(open_bound(path, policy, READ)?)
 }
 
 pub(crate) fn read_bound_text(path: &Path, policy: &OpenPolicy) -> std::io::Result<String> {
@@ -677,13 +622,10 @@ pub(crate) struct Verified {
 
 /// [`read_bound_text`] that also records which inode was read.
 pub(crate) fn read_bound_verified(path: &Path, policy: &OpenPolicy) -> std::io::Result<Verified> {
-    use std::io::Read;
     use std::os::unix::fs::MetadataExt as _;
-    let mut file = open_bound(path, policy, READ)?;
+    let file = open_bound(path, policy, READ)?;
     let meta = file.metadata()?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    let contents = String::from_utf8(bytes)
+    let contents = String::from_utf8(read_all(&file)?)
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
     Ok(Verified {
         contents,
@@ -739,7 +681,6 @@ pub(crate) fn write_bound_new(
 ) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::fd::AsRawFd;
-    use std::os::unix::ffi::OsStrExt;
     let canonical = super::sandbox::safe_canonicalize(path)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::NotFound, e.to_string()))?;
     policy.check(&canonical)?;
@@ -753,10 +694,9 @@ pub(crate) fn write_bound_new(
         pin.check_parent(&dir.metadata()?)?;
         dir
     } else {
-        open_dir_creating(parent)?
+        open_dir(parent, true)?
     };
-    let name =
-        std::ffi::CString::new(name.as_bytes()).map_err(|_| bound_denied("path contains NUL"))?;
+    let name = c_name(name)?;
     let flags = open_flags(WRITE) | libc::O_EXCL | libc::O_NOFOLLOW;
     policy.check_retry_window()?;
     let mut file = match open_at(dir.as_raw_fd(), &name, flags, open_mode(WRITE)) {
@@ -771,23 +711,21 @@ pub(crate) fn write_bound_new(
     file.write_all(bytes)
 }
 
-/// Opens absolute, normalized `dir`, creating missing components with
-/// `mkdirat`; every component is opened `O_NOFOLLOW` beneath its parent.
-fn open_dir_creating(dir: &Path) -> std::io::Result<std::fs::File> {
+/// Opens absolute, normalized `dir` with every component opened `O_NOFOLLOW`
+/// beneath its parent; `create` makes missing components with `mkdirat`.
+fn open_dir(dir: &Path, create: bool) -> std::io::Result<std::fs::File> {
     use std::os::fd::AsRawFd;
-    use std::os::unix::ffi::OsStrExt;
     use std::path::Component;
     let dir_flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
     let mut current = open_at(libc::AT_FDCWD, c"/", dir_flags, 0)?;
     for component in dir.components() {
         let name = match component {
             Component::RootDir => continue,
-            Component::Normal(name) => std::ffi::CString::new(name.as_bytes())
-                .map_err(|_| bound_denied("path contains NUL"))?,
+            Component::Normal(name) => c_name(name)?,
             _ => return Err(bound_denied("path is not absolute and normalized")),
         };
         current = match open_at(current.as_raw_fd(), &name, dir_flags, 0) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(error) if create && error.kind() == std::io::ErrorKind::NotFound => {
                 // SAFETY: `name` is a valid C string; `current` is an open directory.
                 if unsafe { libc::mkdirat(current.as_raw_fd(), name.as_ptr(), 0o777) } != 0 {
                     let error = std::io::Error::last_os_error();
@@ -849,11 +787,8 @@ pub(crate) mod seam {
 }
 
 fn regular_flags(options: &mut std::fs::OpenOptions) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
-    }
+    use std::os::unix::fs::OpenOptionsExt;
+    options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
 }
 
 fn require_regular(file: &std::fs::File) -> std::io::Result<()> {
@@ -909,43 +844,19 @@ fn open_beneath(
 ) -> std::io::Result<std::fs::File> {
     #[cfg(target_os = "linux")]
     {
-        use std::os::fd::{AsRawFd, FromRawFd};
+        use rustix::fs::ResolveFlags;
         use std::os::unix::ffi::OsStrExt;
-        #[repr(C)]
-        struct OpenHow {
-            flags: u64,
-            mode: u64,
-            resolve: u64,
-        }
         let directory = std::fs::File::open(canonical_root)?;
         let relative =
             std::ffi::CString::new(relative.as_os_str().as_bytes()).map_err(|_| upload_denied())?;
-        let how = OpenHow {
-            flags: (libc::O_CLOEXEC
-                | libc::O_NOCTTY
-                | libc::O_NONBLOCK
-                | if write {
-                    libc::O_WRONLY | libc::O_CREAT
-                } else {
-                    libc::O_RDONLY
-                }) as u64,
-            mode: if write { 0o600 } else { 0 },
-            // BENEATH | NO_MAGICLINKS; writes additionally forbid ANY symlink.
-            resolve: 0x08 | 0x02 | if write { 0x04 } else { 0 },
+        // Writes additionally forbid ANY symlink.
+        let (access, mode, symlinks) = if write {
+            (WRITE, 0o600, ResolveFlags::NO_SYMLINKS)
+        } else {
+            (READ, 0, ResolveFlags::empty())
         };
-        let fd = unsafe {
-            libc::syscall(
-                libc::SYS_openat2,
-                directory.as_raw_fd(),
-                relative.as_ptr(),
-                &how,
-                std::mem::size_of::<OpenHow>(),
-            )
-        };
-        if fd < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        let file = unsafe { std::fs::File::from_raw_fd(fd as i32) };
+        let resolve = ResolveFlags::BENEATH | ResolveFlags::NO_MAGICLINKS | symlinks;
+        let file = open_resolved(&directory, &relative, access, mode, resolve)?;
         require_regular(&file)?;
         Ok(file)
     }
@@ -957,11 +868,8 @@ fn open_beneath(
         }
         let mut options = std::fs::OpenOptions::new();
         options.read(!write).write(write).create(write);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY);
-        }
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY);
         let file = options.open(canonical_root.join(relative))?;
         require_regular(&file)?;
         Ok(file)
@@ -976,11 +884,7 @@ fn upload_denied() -> std::io::Error {
 }
 
 pub(crate) fn read_upload(root: &Path, path: &Path) -> std::io::Result<Vec<u8>> {
-    use std::io::Read;
-    let mut file = open_upload(root, path, false)?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    Ok(bytes)
+    read_all(open_upload(root, path, false)?)
 }
 
 /// [`read_upload`] for an agent: the opened inode must not be protected.
@@ -989,9 +893,8 @@ pub(crate) fn read_upload_protected(
     path: &Path,
     protected: &super::protected::ProtectedPaths,
 ) -> std::io::Result<Vec<u8>> {
-    use std::io::Read;
     use std::os::unix::fs::MetadataExt as _;
-    let mut file = open_upload(root, path, false)?;
+    let file = open_upload(root, path, false)?;
     if protected.is_protected_canonical(&std::fs::canonicalize(path)?) {
         return Err(bound_denied("upload path is protected"));
     }
@@ -999,9 +902,7 @@ pub(crate) fn read_upload_protected(
     if meta.nlink() > 1 && protected.holds_inode(meta.dev(), meta.ino()) {
         return Err(bound_denied("file is a hard link to a protected path"));
     }
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    Ok(bytes)
+    read_all(file)
 }
 
 pub(crate) fn write_upload(root: &Path, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -1269,6 +1170,20 @@ impl Drop for FilesystemDomain {
 mod tests {
     use super::*;
 
+    fn open_policy(protected: &[String], approved: Option<ApprovedTarget>) -> OpenPolicy {
+        OpenPolicy {
+            sandbox: Default::default(),
+            protected: super::super::protected::ProtectedPaths::from_config(protected),
+            approved,
+            retry: None,
+        }
+    }
+
+    fn mkfifo(path: &Path) {
+        let name = c_name(path.as_os_str()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore = "mandatory disposable Docker kernel gate explicitly runs this test"]
     async fn managed_file_threads_restore_after_error_and_panic() {
@@ -1349,10 +1264,8 @@ mod tests {
         .unwrap();
         assert_eq!(std::fs::read("/app/Caddyfile").unwrap(), before);
         std::fs::remove_file(marker).unwrap();
-        println!("SATURN_FILE_THREAD_RESTORE_PROBE=PASS");
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn upload_open_pins_regular_inode_and_rejects_replaced_paths() {
         let temporary = tempfile::tempdir().unwrap();
@@ -1362,6 +1275,9 @@ mod tests {
         let outside = temporary.path().join("private.txt");
         std::fs::write(&outside, b"private sentinel").unwrap();
         write_upload(&root, &file, b"positive attachment").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
         assert_eq!(read_upload(&root, &file).unwrap(), b"positive attachment");
         std::fs::remove_file(&file).unwrap();
         std::os::unix::fs::symlink(&outside, &file).unwrap();
@@ -1372,12 +1288,9 @@ mod tests {
         std::os::unix::fs::symlink(temporary.path(), &link).unwrap();
         assert!(write_upload(&root, &link.join("private.txt"), b"denied").is_err());
         let fifo = root.join("pipe");
-        use std::os::unix::ffi::OsStrExt;
-        let fifo_name = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
-        assert_eq!(unsafe { libc::mkfifo(fifo_name.as_ptr(), 0o600) }, 0);
+        mkfifo(&fifo);
         assert!(read_upload(&root, &fifo).is_err());
         assert!(read_regular(Path::new("/dev/null")).is_err());
-        println!("SATURN_PINNED_UPLOAD_OPEN_PROBE=PASS");
     }
 
     #[test]
@@ -1389,13 +1302,7 @@ mod tests {
         let ws = tempfile::tempdir_in(artifact.path().parent().unwrap()).unwrap();
         let linked = std::fs::canonicalize(ws.path()).unwrap().join("peek");
         std::fs::hard_link(&output, &linked).unwrap();
-        let policy = OpenPolicy {
-            sandbox: Default::default(),
-            protected: Default::default(),
-            approved: None,
-            retry: None,
-        };
-        assert!(read_bound(&linked, &policy).is_err());
+        assert!(read_bound(&linked, &open_policy(&[], None)).is_err());
     }
 
     #[test]
@@ -1407,14 +1314,7 @@ mod tests {
         std::fs::create_dir_all(&state).unwrap();
         let secret = state.join("db");
         std::fs::write(&secret, "SECRET").unwrap();
-        let policy = OpenPolicy {
-            sandbox: Default::default(),
-            protected: super::super::protected::ProtectedPaths::from_config(&[state
-                .display()
-                .to_string()]),
-            approved: None,
-            retry: None,
-        };
+        let policy = open_policy(&[state.display().to_string()], None);
         let note = ws.join("note.txt");
         std::fs::write(&note, "ok").unwrap();
         assert_eq!(read_bound(&note, &policy).unwrap(), b"ok");
@@ -1437,6 +1337,8 @@ mod tests {
         assert!(open_walk(&note, READ).is_err());
         std::fs::write(ws.join("sub/db"), "ok").unwrap();
         assert!(open_walk(&ws.join("sub/db"), READ).is_ok());
+        assert!(open_walk(&ws.join("absent/x"), READ).is_err());
+        assert!(!ws.join("absent").exists());
         std::fs::rename(ws.join("sub"), root.join("moved")).unwrap();
         std::os::unix::fs::symlink(&state, ws.join("sub")).unwrap();
         assert!(read_bound(&ws.join("sub/db"), &policy).is_err());
@@ -1479,12 +1381,7 @@ mod tests {
             rules::evaluate_scoped("write_file", &json_args(&judged), &rules, &roots);
         assert!(matches!(verdict, rules::Verdict::Judge(_)));
         assert_eq!(judged_write, Some(ApprovedTarget::Exact(judged.clone())));
-        let policy = |approved| OpenPolicy {
-            sandbox: Default::default(),
-            protected: Default::default(),
-            approved,
-            retry: None,
-        };
+        let policy = |approved| open_policy(&[], approved);
         assert_eq!(read_bound(&note, &policy(within.clone())).unwrap(), b"ok");
         assert_eq!(
             read_bound(&judged, &policy(exact.clone())).unwrap(),
@@ -1508,12 +1405,13 @@ mod tests {
     #[test]
     fn limited_regular_reads_reject_oversized_metadata_and_bound_growth() {
         use std::io::{Seek, Write};
+        let policy = open_policy(&[], None);
         let temporary = tempfile::tempdir().unwrap();
         let path = temporary.path().join("bounded.bin");
         std::fs::write(&path, b"abcd").unwrap();
-        assert_eq!(read_regular_limited(&path, 4).unwrap(), b"abcd");
+        assert_eq!(read_bound_limited(&path, &policy, 4).unwrap(), b"abcd");
         assert_eq!(
-            read_regular_limited(&path, 3).unwrap_err().kind(),
+            read_bound_limited(&path, &policy, 3).unwrap_err().kind(),
             std::io::ErrorKind::InvalidData
         );
         // Small sparse file: rejection is decided on the opened inode metadata,
@@ -1522,7 +1420,7 @@ mod tests {
             .unwrap()
             .set_len(1024 * 1024)
             .unwrap();
-        assert!(read_regular_limited(&path, 16).is_err());
+        assert!(read_bound_limited(&path, &policy, 16).is_err());
         std::fs::write(&path, b"abcd").unwrap();
         let mut pinned = std::fs::File::open(&path).unwrap();
         assert_eq!(pinned.metadata().unwrap().len(), 4);
@@ -1549,13 +1447,18 @@ mod tests {
             consumed, 5,
             "even a continuously growing source reads only limit+1"
         );
-        #[cfg(unix)]
-        assert!(read_regular_limited(Path::new("/dev/null"), 16).is_err());
+        let fifo = temporary.path().join("pipe");
+        mkfifo(&fifo);
+        let refused = read_bound_limited(&fifo, &policy, 16).unwrap_err();
+        assert_eq!(refused.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            refused.to_string(),
+            "only regular files can be consumed or written"
+        );
     }
 
     #[test]
     fn resolve_ids_parses_current_user() {
-        // The invoking user always resolves; uid/gid match libc's view.
         let name = std::process::Command::new("/usr/bin/id")
             .arg("-un")
             .output()
@@ -1567,30 +1470,15 @@ mod tests {
         // SAFETY: getuid/getgid are always-successful, thread-safe reads.
         assert_eq!(uid, unsafe { libc::getuid() });
         assert_eq!(gid, unsafe { libc::getgid() });
-    }
-
-    #[test]
-    fn resolve_ids_unknown_user_is_none() {
         assert_eq!(resolve_agent_ids("nope_no_such_user_zzz_12345"), None);
     }
 
     #[tokio::test]
-    async fn passthrough_runs_closure_when_user_unset() {
-        let out = with_agent_fs(None, || 41 + 1).await.expect("passthrough");
-        assert_eq!(out, 42);
-    }
-
-    #[tokio::test]
-    async fn passthrough_when_non_root_even_with_user() {
-        // Under an unprivileged CI uid this exercises the non-root passthrough;
-        // as root it would error on an unresolvable user, so guard on euid.
-        if is_root() {
-            return;
+    async fn unset_user_or_non_root_runs_the_closure_unchanged() {
+        assert_eq!(with_agent_fs(None, || 41 + 1).await, Ok(42));
+        if !is_root() {
+            assert_eq!(with_agent_fs(Some("nobody"), || "ran").await, Ok("ran"));
         }
-        let out = with_agent_fs(Some("nobody"), || "ran".to_string())
-            .await
-            .expect("non-root passthrough ignores user");
-        assert_eq!(out, "ran");
     }
 
     // Root-only: proves files created through with_agent_fs are agent-owned.

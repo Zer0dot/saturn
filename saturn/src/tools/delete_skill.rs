@@ -4,12 +4,12 @@
 //!
 //! Soft-delete: dir moves to `_archived/`, index row drops; operator-recoverable.
 
-use super::{ToolContext, ToolResult};
+use super::{Args, ToolContext, ToolOut};
 use crate::db;
 use crate::events::{self, SystemEvent};
+use crate::skills;
 use crate::skills::load::OwnerGate;
 use crate::skills::ownership::Denial;
-use crate::skills::{self};
 use genai::chat::Tool;
 use serde_json::{json, Value};
 use std::path::Path;
@@ -31,60 +31,58 @@ pub fn tool() -> Tool {
         }))
 }
 
-pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
+pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolOut {
     if !ctx.skills.enabled {
-        return ToolResult::Error("Skill system is disabled on this canvas.".into());
+        return Err("Skill system is disabled on this canvas.".into());
     }
-    let Some(name) = args.get("name").and_then(|v| v.as_str()) else {
-        return ToolResult::Error("Missing 'name' (the skill to delete).".into());
-    };
+    let name = args
+        .opt_str("name")
+        .ok_or("Missing 'name' (the skill to delete).")?;
 
     let root = Path::new(&ctx.skills.dir);
     let lock = skills::storage::skill_lock(root, name);
     let _guard = lock.lock().await;
 
-    match skills::load::load_owner_gated(ctx.pool, name, ctx.agent_id, &ctx.skills.canvas_id).await
-    {
+    let canvas = &ctx.skills.canvas_id;
+    let gate = skills::load::load_owner_gated(ctx.pool, name, ctx.agent_id, canvas).await;
+    match gate {
         OwnerGate::Allowed(_) => {}
-        OwnerGate::NotFound => {
-            return ToolResult::Error(format!("No skill named '{}'.", name));
-        }
+        OwnerGate::NotFound => return Err(format!("No skill named '{}'.", name).into()),
         OwnerGate::Denied(Denial::OwnerActive) => {
-            return ToolResult::Error(format!(
-                "You don't own skill '{}' and its owner is still active. Only the owner can delete \
-                 it while they're alive.",
+            return Err(format!(
+                "You don't own skill '{}' and its owner is still active. Only the owner can \
+                 delete it while they're alive.",
                 name
-            ));
+            )
+            .into())
         }
         OwnerGate::Denied(Denial::OtherCanvas) => {
-            return ToolResult::Error(format!(
+            return Err(format!(
                 "Skill '{name}' belongs to another canvas and can't be deleted here."
-            ));
+            )
+            .into())
         }
-        OwnerGate::LookupDb(e) => {
-            return ToolResult::Error(format!("DB error looking up skill: {}", e))
-        }
+        OwnerGate::LookupDb(e) => return Err(format!("DB error looking up skill: {}", e).into()),
         OwnerGate::OwnershipDb(e) => {
-            return ToolResult::Error(format!("DB error checking ownership: {}", e))
+            return Err(format!("DB error checking ownership: {}", e).into())
         }
     }
 
     // Disk move BEFORE the index drop so "in the DB ⇒ exists on disk" holds;
     // ghost rows (disk lost out-of-band) have nothing to archive — still drop.
-    let archived = match skills::storage::soft_delete_skill_if_present(root, name) {
-        Ok(p) => p,
-        Err(e) => return ToolResult::Error(format!("Failed to archive skill: {}", e)),
-    };
+    let archived = skills::storage::soft_delete_skill_if_present(root, name)
+        .map_err(|e| format!("Failed to archive skill: {}", e))?;
     if let Err(e) = db::delete_skill(ctx.pool, name).await {
         let disk = if archived.is_some() {
             "Skill archived on disk"
         } else {
             "No skill files on disk"
         };
-        return ToolResult::Error(format!(
+        return Err(format!(
             "{} but index drop failed: {}. An operator may need to reconcile.",
             disk, e
-        ));
+        )
+        .into());
     }
 
     events::emit(
@@ -95,6 +93,37 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         },
     );
     info!(agent_id = %ctx.agent_id, skill = %name, archived = archived.is_some(), "delete_skill: removed");
+    Ok(json!({ "status": "deleted", "name": name }))
+}
 
-    ToolResult::Success(json!({ "status": "deleted", "name": name }))
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{agent, pool};
+    use crate::tools::test_rig::Rig;
+
+    #[tokio::test]
+    async fn a_live_owners_skill_survives_another_agents_delete() {
+        let pool = pool().await;
+        let (owner, other) = (agent(&pool, "Owner").await, agent(&pool, "Other").await);
+        let skills = tempfile::tempdir().unwrap();
+        let mut rig = Rig::new(&pool);
+        rig.config.skills.dir = skills.path().to_str().unwrap().into();
+        let args = json!({"name": "guide", "description": "A guide", "body": "steps"});
+        rig.run(&owner.id, "create_skill", &args).await.unwrap();
+
+        let args = json!({"name": "guide"});
+        let refused = rig.run(&other.id, "delete_skill", &args).await;
+        assert_eq!(
+            refused.unwrap_err().0,
+            "You don't own skill 'guide' and its owner is still active. Only the owner can \
+             delete it while they're alive."
+        );
+        assert!(db::get_skill(&pool, "guide").await.unwrap().is_some());
+        assert!(skills.path().join("guide/SKILL.md").exists());
+
+        rig.run(&owner.id, "delete_skill", &args).await.unwrap();
+        assert!(db::get_skill(&pool, "guide").await.unwrap().is_none());
+        assert!(!skills.path().join("guide").exists());
+    }
 }

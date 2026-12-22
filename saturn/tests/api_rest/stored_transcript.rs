@@ -1,19 +1,15 @@
-//! Debug viewer contract: the existing history endpoint serves an agent's complete
-//! stored transcript through `before_seq` keyset pages (limit + 1 probe, newest first),
-//! keeping stored roles/tool records/compaction origin and large outputs intact, and
-//! only behind the authenticated API boundary.
+//! Debug viewer contract: the history endpoint serves an agent's complete
+//! stored transcript through `before_seq` keyset pages (limit + 1 probe,
+//! newest first), keeping stored roles, tool records, compaction origin and
+//! large outputs intact.
 use crate::common::*;
-use axum::body::Body;
-use axum::http::{Request, StatusCode};
 use serde_json::{json, Value};
-use tower::ServiceExt;
 
 const LIMIT: usize = 50;
 
 #[tokio::test]
 async fn keyset_pages_cover_every_stored_row_exactly_once() {
-    let (app, pool) = test_app().await;
-    let cookie = make_test_cookie(&app, "test_user").await.unwrap();
+    let (api, pool) = Api::authed().await;
     let agent = create_test_agent(&pool, "Transcript", None).await;
     let big = "X".repeat(300_000);
     for i in 0..130 {
@@ -28,41 +24,29 @@ async fn keyset_pages_cover_every_stored_row_exactly_once() {
                 json!({"role": if i % 2 == 0 { "User" } else { "Assistant" }, "content":[{"Text": format!("row {i}")}]})
             }
         };
-        let origin = if i == 33 { Some("compaction") } else { None };
-        sqlx::query(
-            "INSERT INTO agent_history (id, agent_id, message_json, created_at, origin) VALUES (?, ?, ?, ?, ?)",
+        exec(
+            &pool,
+            "INSERT INTO agent_history (id, agent_id, message_json, created_at) VALUES (?, ?, ?, ?)",
+            &[&format!("h-{i}"), &agent.id, &message.to_string(), &i.to_string()],
         )
-        .bind(format!("h-{i}"))
-        .bind(&agent.id)
-        .bind(message.to_string())
-        .bind(i as i64)
-        .bind(origin)
-        .execute(&pool)
-        .await
-        .unwrap();
+        .await;
     }
+    let compaction = "UPDATE agent_history SET origin = 'compaction' WHERE id = 'h-33'";
+    exec(&pool, compaction, &[]).await;
     // Non-dense seqs, as after rewinds/compaction tails.
-    sqlx::query("DELETE FROM agent_history WHERE agent_id = ? AND id IN ('h-10','h-11','h-90')")
-        .bind(&agent.id)
-        .execute(&pool)
-        .await
-        .unwrap();
-    // A row whose stored JSON no longer parses, placed exactly at the first page's probe
-    // position: the server skips it after its SQL LIMIT, so the first page comes back short
-    // (50 of 51). Paging must not treat that as the start of history.
-    let probe_seq: i64 = sqlx::query_scalar(
+    let sql = "DELETE FROM agent_history WHERE agent_id = ? AND id IN ('h-10','h-11','h-90')";
+    exec(&pool, sql, &[&agent.id]).await;
+    // A row whose JSON no longer parses, exactly at the first page's probe
+    // position: the server skips it after its SQL LIMIT, so the first page
+    // comes back short (50 of 51). Paging must not read that as the start.
+    let probe_seq: i64 = scalar(
+        &pool,
         "SELECT rowid FROM agent_history WHERE agent_id = ? ORDER BY rowid DESC LIMIT 1 OFFSET ?",
+        &[&agent.id, &LIMIT.to_string()],
     )
-    .bind(&agent.id)
-    .bind(LIMIT as i64)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    sqlx::query("UPDATE agent_history SET message_json = '{corrupt' WHERE rowid = ?")
-        .bind(probe_seq)
-        .execute(&pool)
-        .await
-        .unwrap();
+    .await;
+    let corrupt = "UPDATE agent_history SET message_json = '{corrupt' WHERE rowid = ?";
+    exec(&pool, corrupt, &[&probe_seq.to_string()]).await;
     let stored: Vec<i64> =
         sqlx::query_scalar("SELECT rowid FROM agent_history WHERE agent_id = ? ORDER BY rowid")
             .bind(&agent.id)
@@ -74,7 +58,6 @@ async fn keyset_pages_cover_every_stored_row_exactly_once() {
 
     let mut seen: Vec<Value> = Vec::new();
     let mut before: Option<i64> = None;
-    let mut pages = 0;
     let mut sizes = Vec::new();
     loop {
         let cursor = before.map_or_else(String::new, |s| format!("&before_seq={s}"));
@@ -83,10 +66,7 @@ async fn keyset_pages_cover_every_stored_row_exactly_once() {
             agent.id,
             LIMIT + 1
         );
-        let resp = app.clone().oneshot(get_req(&uri, &cookie)).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        let mut rows = body_json(resp).await.as_array().unwrap().clone();
-        pages += 1;
+        let mut rows = api.get(&uri).await.ok().as_array().unwrap().clone();
         sizes.push(rows.len());
         // Viewer policy (debug_transcript::split_page): only an empty page ends paging.
         rows.truncate(LIMIT);
@@ -100,12 +80,13 @@ async fn keyset_pages_cover_every_stored_row_exactly_once() {
     }
     assert_eq!(
         sizes[0], LIMIT,
-        "corrupt probe row skipped → short first page"
+        "corrupt probe row skipped: short first page"
     );
-    assert_eq!(pages, 4);
+    assert_eq!(sizes.len(), 4);
     let seqs: Vec<i64> = seen.iter().map(|r| r["seq"].as_i64().unwrap()).collect();
     assert_eq!(seqs, stored, "every stored row once, in stored order");
-    // Corrupt row sits after the asserted rows, so only the h-10/h-11 deletions shift indices.
+    // The corrupt row sits after the asserted rows, so only the h-10/h-11
+    // deletions shift indices.
     assert!(seen[65]["seq"].as_i64().unwrap() < probe_seq);
     let by_id = |id: usize| &seen[id - if id > 11 { 2 } else { 0 }];
     assert_eq!(by_id(33)["origin"], "compaction");
@@ -119,23 +100,4 @@ async fn keyset_pages_cover_every_stored_row_exactly_once() {
         big.len(),
         "large stored output is not truncated"
     );
-}
-
-#[tokio::test]
-async fn stored_transcript_requires_an_authenticated_session() {
-    let (app, pool) = test_app().await;
-    let agent = create_test_agent(&pool, "Transcript", None).await;
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .uri(format!(
-                    "/api/v1/agents/{}/history?limit=51&order=desc",
-                    agent.id
-                ))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 }

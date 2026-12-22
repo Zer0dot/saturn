@@ -11,11 +11,7 @@ fn binary_history(parts: &[ContentPart], paths: &[String]) -> ChatMessage {
     let mut labels = paths.iter();
     let history = parts.iter().map(|part| match part {
         ContentPart::Binary(binary) => {
-            let label = labels
-                .next()
-                .map(String::as_str)
-                .or(binary.name.as_deref())
-                .unwrap_or("unnamed");
+            let label = labels.next().map_or(display_name(binary), String::as_str);
             ContentPart::Text(format!("[File: {label} ({})]", binary.content_type))
         }
         other => other.clone(),
@@ -54,22 +50,11 @@ pub(in crate::executor) fn tool_binary_history_references(
         ContentPart::Binary(binary) => {
             let source = source_paths.get(bin_idx).map(String::as_str);
             bin_idx += 1;
-            let name = binary.name.as_deref().unwrap_or("unnamed");
-            let reference = existing_binary_path(binary, uploads_dir, source)
-                .map(|path| {
-                    format!(
-                        "[File: {name} ({}) at {}]",
-                        binary.content_type,
-                        path.display()
-                    )
-                })
-                .unwrap_or_else(|| {
-                    format!(
-                        "[Historical attachment unavailable: {name} ({})]",
-                        binary.content_type
-                    )
-                });
-            ContentPart::Text(reference)
+            let (name, mime) = (display_name(binary), &binary.content_type);
+            ContentPart::Text(match existing_binary_path(binary, uploads_dir, source) {
+                Some(path) => format!("[File: {name} ({mime}) at {}]", path.display()),
+                None => unavailable(binary),
+            })
         }
         other => other.clone(),
     });
@@ -141,22 +126,19 @@ fn native_binary_part(
 fn binary_type_matches_content(content_type: &str, bytes: &[u8], model: MediaTarget<'_>) -> bool {
     match content_type.to_ascii_lowercase().as_str() {
         "application/pdf" => is_pdf_bytes(bytes),
-        "image/png" => match png::classify(bytes) {
-            Some(png::Frames::Static) => true,
-            Some(png::Frames::Animated) => animation_allowed(model, "image/png"),
-            None => false,
-        },
+        "image/png" => {
+            let animated = png::classify(bytes).map(|f| f == png::Frames::Animated);
+            frames_allowed(animated, model, "image/png")
+        }
         "image/jpeg" => bytes.starts_with(b"\xff\xd8\xff"),
-        "image/gif" => match gif::classify(bytes) {
-            Some(gif::Frames::Static) => true,
-            Some(gif::Frames::Animated) => animation_allowed(model, "image/gif"),
-            None => false,
-        },
-        "image/webp" => match webp::classify(bytes) {
-            Some(webp::Frames::Static) => true,
-            Some(webp::Frames::Animated) => animation_allowed(model, "image/webp"),
-            None => false,
-        },
+        "image/gif" => {
+            let animated = gif::classify(bytes).map(|f| f == gif::Frames::Animated);
+            frames_allowed(animated, model, "image/gif")
+        }
+        "image/webp" => {
+            let animated = webp::classify(bytes).map(|f| f == webp::Frames::Animated);
+            frames_allowed(animated, model, "image/webp")
+        }
         "audio/mpeg" => {
             bytes.starts_with(b"ID3")
                 || bytes
@@ -168,11 +150,14 @@ fn binary_type_matches_content(content_type: &str, bytes: &[u8], model: MediaTar
     }
 }
 
-fn animation_allowed(model: MediaTarget<'_>, mime: &str) -> bool {
-    matches!(
-        crate::media_capabilities::animation_mode(model, mime),
-        Some(crate::media_capabilities::AnimationMode::AnimatedAllowed)
-    )
+/// A complete still image, or an animation where the route allows one.
+fn frames_allowed(animated: Option<bool>, model: MediaTarget<'_>, mime: &str) -> bool {
+    use crate::media_capabilities::{animation_mode, AnimationMode};
+    match animated {
+        Some(true) => animation_mode(model, mime) == Some(AnimationMode::AnimatedAllowed),
+        Some(false) => true,
+        None => false,
+    }
 }
 
 fn is_pdf_bytes(bytes: &[u8]) -> bool {
@@ -193,6 +178,9 @@ pub(in crate::executor) fn normalize_replayed_binaries_for_provider<'m>(
     let model = model.into();
     let mut replaced = 0;
     for message in messages {
+        if message.content.binaries().is_empty() {
+            continue;
+        }
         let parts = std::mem::take(&mut message.content).into_parts();
         let normalized: Vec<ContentPart> = parts
             .into_iter()
@@ -201,15 +189,8 @@ pub(in crate::executor) fn normalize_replayed_binaries_for_provider<'m>(
                     native_binary_part(binary, model).unwrap_or_else(|binary| {
                         replaced += 1;
                         ContentPart::Text(
-                            verified_replayed_reference(&binary, uploads_dir).unwrap_or_else(
-                                || {
-                                    format!(
-                                        "[Historical attachment unavailable: {} ({})]",
-                                        binary.name.as_deref().unwrap_or("unnamed"),
-                                        binary.content_type
-                                    )
-                                },
-                            ),
+                            verified_replayed_reference(&binary, uploads_dir)
+                                .unwrap_or_else(|| unavailable(&binary)),
                         )
                     })
                 }
@@ -230,19 +211,10 @@ fn unsupported_binary_reference(
     uploads_dir: &str,
     source_path: Option<&str>,
 ) -> String {
-    existing_binary_reference(binary, uploads_dir, source_path).unwrap_or_else(|| {
-        let name = binary.name.clone().unwrap_or_else(|| "unnamed".to_string());
-        binary_reference_at_path(binary, &name)
-    })
-}
-
-fn existing_binary_reference(
-    binary: &genai::chat::Binary,
-    uploads_dir: &str,
-    source_path: Option<&str>,
-) -> Option<String> {
-    let path = existing_binary_path(binary, uploads_dir, source_path)?;
-    Some(binary_reference_at_path(binary, &path.to_string_lossy()))
+    match existing_binary_path(binary, uploads_dir, source_path) {
+        Some(path) => binary_reference_at_path(binary, &path.to_string_lossy()),
+        None => binary_reference_at_path(binary, display_name(binary)),
+    }
 }
 
 fn existing_binary_path(
@@ -251,21 +223,22 @@ fn existing_binary_path(
     source_path: Option<&str>,
 ) -> Option<std::path::PathBuf> {
     crate::tools::agent_fs::with_agent_fs_blocking(None, || {
-        existing_binary_path_in_domain(binary, uploads_dir, source_path)
+        match source_path.and_then(|path| std::fs::canonicalize(path).ok()) {
+            Some(path) => path.is_file().then_some(path),
+            None => contained_upload(uploads_dir, display_name(binary)),
+        }
     })
     .ok()
     .flatten()
 }
 
-fn existing_binary_path_in_domain(
-    binary: &genai::chat::Binary,
-    uploads_dir: &str,
-    source_path: Option<&str>,
-) -> Option<std::path::PathBuf> {
-    match source_path.and_then(|path| std::fs::canonicalize(path).ok()) {
-        Some(path) => path.is_file().then_some(path),
-        None => contained_upload(uploads_dir, binary.name.as_deref().unwrap_or("unnamed")),
-    }
+fn display_name(binary: &genai::chat::Binary) -> &str {
+    binary.name.as_deref().unwrap_or("unnamed")
+}
+
+fn unavailable(binary: &genai::chat::Binary) -> String {
+    let (name, mime) = (display_name(binary), &binary.content_type);
+    format!("[Historical attachment unavailable: {name} ({mime})]")
 }
 
 /// `name` as a regular file directly under `uploads_dir`, symlinks resolved.
@@ -278,40 +251,30 @@ fn contained_upload(uploads_dir: &str, name: &str) -> Option<std::path::PathBuf>
     (file.starts_with(&root) && file.is_file()).then_some(file)
 }
 
+/// A reference to the upload named like `binary`, only if its bytes match.
 fn verified_replayed_reference(binary: &genai::chat::Binary, uploads_dir: &str) -> Option<String> {
+    use base64::Engine as _;
+    let genai::chat::BinarySource::Base64(encoded) = &binary.source else {
+        return None;
+    };
     crate::tools::agent_fs::with_agent_fs_blocking(None, || {
-        verified_replayed_reference_in_domain(binary, uploads_dir)
+        let file = contained_upload(uploads_dir, binary.name.as_deref()?)?;
+        let size = std::fs::metadata(&file).ok()?.len() as usize;
+        if encoded.len() > size.div_ceil(3) * 4 + 4 {
+            return None;
+        }
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(encoded.as_bytes())
+            .ok()?;
+        let upload = crate::tools::agent_fs::read_upload(std::path::Path::new(uploads_dir), &file);
+        (bytes == upload.ok()?).then(|| binary_reference_at_path(binary, &file.to_string_lossy()))
     })
     .ok()
     .flatten()
 }
 
-fn verified_replayed_reference_in_domain(
-    binary: &genai::chat::Binary,
-    uploads_dir: &str,
-) -> Option<String> {
-    use base64::Engine as _;
-    let genai::chat::BinarySource::Base64(encoded) = &binary.source else {
-        return None;
-    };
-    let file = contained_upload(uploads_dir, binary.name.as_deref()?)?;
-    let size = std::fs::metadata(&file).ok()?.len() as usize;
-    if encoded.len() > size.div_ceil(3) * 4 + 4 {
-        return None;
-    }
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(encoded.as_bytes())
-        .ok()?;
-    if bytes
-        != crate::tools::agent_fs::read_upload(std::path::Path::new(uploads_dir), &file).ok()?
-    {
-        return None;
-    }
-    Some(binary_reference_at_path(binary, &file.to_string_lossy()))
-}
-
 fn binary_reference_at_path(binary: &genai::chat::Binary, path: &str) -> String {
-    let name = binary.name.clone().unwrap_or_else(|| "unnamed".to_string());
+    let name = display_name(binary);
     let mime = &binary.content_type;
     let how = if binary.is_image() || binary.is_audio() {
         format!(
@@ -341,6 +304,8 @@ fn shell_single_quote(s: &str) -> String {
 
 #[cfg(test)]
 mod anthropic_tests;
+#[cfg(test)]
+mod fixtures;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

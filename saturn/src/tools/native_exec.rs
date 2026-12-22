@@ -28,7 +28,7 @@ pub(crate) fn unused_port() -> Result<u16, String> {
         .map_err(|e| e.to_string())
 }
 
-/// The Landlock write policy bash and MCP children get, for sibling spawns.
+/// Applies the Landlock write policy to a child before exec; a no-op off Linux.
 pub(crate) fn confine(cmd: &mut tokio::process::Command, sandbox: &super::sandbox::SandboxPolicy) {
     #[cfg(target_os = "linux")]
     if sandbox.enabled {

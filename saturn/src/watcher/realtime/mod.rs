@@ -13,8 +13,8 @@ mod transport;
 
 use super::{
     credentials::resolve_poll_credentials,
-    outcome::{handle_error, handle_fire, Delivery},
-    poll::PollContext,
+    outcome::{handle_error, handle_fire, Delivery, Failure},
+    poll::{Poll, PollContext},
 };
 use crate::{
     api::integrations::{HttpPollConfig, WatcherConfig},
@@ -43,7 +43,7 @@ enum Event {
 }
 
 struct Binding<'a> {
-    ctx: &'a PollContext<'a>,
+    ctx: &'a PollContext,
     watcher: &'a Integration,
     target: &'a db::Agent,
     workspace: Option<&'a Path>,
@@ -53,39 +53,29 @@ struct Binding<'a> {
     fixture: Option<&'a str>,
 }
 
-pub(super) async fn run(
-    ctx: &PollContext<'_>,
-    watcher: &Integration,
-    target: &db::Agent,
-    cfg: &WatcherConfig,
-    workspace: Option<&Path>,
-    credentials: &[(String, String)],
-    chat: Chat,
-) {
+pub(super) async fn run(p: &Poll<'_>, credentials: &[(String, String)], chat: Chat) {
     let binding = Binding {
-        ctx,
-        watcher,
-        target,
-        workspace,
+        ctx: p.ctx,
+        watcher: p.watcher,
+        target: p.target,
+        workspace: p.workspace,
         credentials,
         chat,
         #[cfg(test)]
         fixture: None,
     };
-    if let Err(error) = binding.listen(cfg).await {
+    if let Err(error) = binding.listen(p.cfg).await {
         // A healthy connection can last hours. Base retry on disconnection,
         // not the original scheduler tick, and use the latest error streak.
         if let Ok(Some(mut current)) = binding.current().await {
             current.interval_seconds = current.interval_seconds.max(5);
+            let failure = Failure::new(error, "error", None);
             handle_error(
-                ctx.pool,
-                &watcher.id,
+                &p.ctx.pool,
+                &p.watcher.id,
                 &current,
                 now(),
-                error,
-                "error",
-                None,
-                None,
+                failure,
                 credentials,
             )
             .await;
@@ -158,7 +148,7 @@ impl Binding<'_> {
     // Recheck also on idle sockets: removal, retargeting, and token rotation
     // must retire the old session even if no provider traffic arrives.
     async fn current(&self) -> Result<Option<WatcherConfig>, String> {
-        let pool = self.ctx.pool;
+        let pool = &self.ctx.pool;
         let id = &self.watcher.id;
         let Some(row) = db::get_integration(pool, id)
             .await
@@ -179,7 +169,7 @@ impl Binding<'_> {
             return Ok(None);
         }
         let resolved =
-            resolve_poll_credentials(pool, self.ctx.credential_key, id, &cfg.credential_refs)
+            resolve_poll_credentials(pool, &self.ctx.credential_key, id, &cfg.credential_refs)
                 .await?;
         if resolved.plaintext != self.credentials {
             return Ok(None);
@@ -227,7 +217,7 @@ impl Binding<'_> {
         let cfg = self.current().await?.ok_or("Chat session changed")?;
         let now = now();
         db::update_watcher_after_poll(
-            self.ctx.pool,
+            &self.ctx.pool,
             &self.watcher.id,
             now,
             None,
@@ -351,7 +341,6 @@ impl Binding<'_> {
         let Some(next) = next else { return Ok(None) };
         let previous = hp.cursor.as_deref().ok_or("Missing chat cursor")?;
         let cfg = self.current().await?.ok_or("Chat session changed")?;
-        let ctx = self.ctx;
         if !cfg.persistent {
             return Err("Chat requires persistent delivery".into());
         }
@@ -363,31 +352,37 @@ impl Binding<'_> {
             {
                 return Err("Blocked credential in chat message".into());
             }
+            let poll = Poll {
+                ctx: self.ctx,
+                watcher: self.watcher,
+                target: self.target,
+                cfg: &cfg,
+                workspace: self.workspace,
+                now_secs: now(),
+            };
+            let delivery = Delivery::Chat {
+                previous,
+                next: &next,
+            };
             let delivered = handle_fire(
-                ctx.pool,
-                ctx.events,
-                ctx.config,
-                ctx.interrupt_map,
-                self.watcher,
-                self.target,
-                &cfg,
-                self.workspace,
+                &poll,
                 payload.as_bytes().to_vec(),
-                now(),
-                0,
+                Duration::ZERO,
                 self.credentials,
-                Some(Delivery::Chat {
-                    previous,
-                    next: &next,
-                }),
+                Some(delivery),
             )
             .await;
             if !delivered {
                 return Err("Chat inbox unavailable".into());
             }
         } else if !matches!(
-            db::advance_communication_poll_cursor(ctx.pool, &self.watcher.id, previous, &next)
-                .await,
+            db::advance_communication_poll_cursor(
+                &self.ctx.pool,
+                &self.watcher.id,
+                previous,
+                &next
+            )
+            .await,
             Ok(true)
         ) {
             return Err("Chat cursor changed".into());

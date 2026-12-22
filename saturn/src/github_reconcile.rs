@@ -29,53 +29,34 @@ pub struct ReconcileSnapshot {
     pub suspended: bool,
     /// Live installations needing an explicit pick (none stored, several live).
     pub candidates: Vec<InstallationSummary>,
-    pub fetched_at: i64,
 }
 
-/// A cached snapshot stamped with its fetch time.
-pub trait Stamped: Clone {
-    fn fetched_at(&self) -> i64;
-}
-
-impl Stamped for ReconcileSnapshot {
-    fn fetched_at(&self) -> i64 {
-        self.fetched_at
-    }
-}
-
-impl Stamped for PatSnapshot {
-    fn fetched_at(&self) -> i64 {
-        self.fetched_at
-    }
-}
-
-/// Process-lifetime snapshot cache. The lock is held across the refresh
-/// so a concurrent status burst collapses to one GitHub round-trip
-/// (same single-flight pattern as `GithubTokenCache::get_or_mint`).
+/// Process-lifetime snapshot cache stamped with its fetch time. The lock is
+/// held across the refresh so a status burst collapses to one round-trip.
 #[derive(Clone, Default)]
 pub struct TtlCache<T> {
-    inner: Arc<Mutex<Option<T>>>,
+    inner: Arc<Mutex<Option<(i64, T)>>>,
 }
 
-impl<T: Stamped + Default> TtlCache<T> {
+impl<T: Clone + Default> TtlCache<T> {
     pub fn new() -> Self {
         Self::default()
     }
 
-    async fn get_or_refresh<F>(&self, force: bool, now: i64, refresh: F) -> T
-    where
-        F: std::future::Future<Output = T>,
-    {
+    async fn get_or_refresh(
+        &self,
+        force: bool,
+        now: i64,
+        refresh: impl std::future::Future<Output = T>,
+    ) -> T {
         let mut guard = self.inner.lock().await;
-        if !force {
-            if let Some(s) = guard.as_ref() {
-                if now - s.fetched_at() < RECONCILE_TTL_SECS {
-                    return s.clone();
-                }
+        if let Some((fetched_at, snap)) = guard.as_ref() {
+            if !force && now - fetched_at < RECONCILE_TTL_SECS {
+                return snap.clone();
             }
         }
         let snap = refresh.await;
-        *guard = Some(snap.clone());
+        *guard = Some((now, snap.clone()));
         snap
     }
 
@@ -101,7 +82,7 @@ impl ReconcileCache {
             .await
     }
 
-    /// `get` with an injectable clock so TTL behavior is unit-testable.
+    /// `get` with an injectable clock.
     pub(crate) async fn get_at(
         &self,
         pool: &SqlitePool,
@@ -125,7 +106,6 @@ pub struct PatSnapshot {
     pub stale: bool,
     /// Fresh token-owner login when the probe succeeded.
     pub login: Option<String>,
-    pub fetched_at: i64,
 }
 
 impl PatReconcileCache {
@@ -141,7 +121,7 @@ impl PatReconcileCache {
             .await
     }
 
-    /// `get` with an injectable clock so TTL behavior is unit-testable.
+    /// `get` with an injectable clock.
     pub(crate) async fn get_at(
         &self,
         pool: &SqlitePool,
@@ -150,17 +130,14 @@ impl PatReconcileCache {
         force: bool,
         now: i64,
     ) -> PatSnapshot {
-        self.get_or_refresh(force, now, pat_probe_once(pool, api_base, token, now))
+        self.get_or_refresh(force, now, pat_probe_once(pool, api_base, token))
             .await
     }
 }
 
 /// One probe: validate the token, refresh the stored owner identity on drift.
-async fn pat_probe_once(pool: &SqlitePool, api_base: &str, token: &str, now: i64) -> PatSnapshot {
-    let mut snap = PatSnapshot {
-        fetched_at: now,
-        ..Default::default()
-    };
+async fn pat_probe_once(pool: &SqlitePool, api_base: &str, token: &str) -> PatSnapshot {
+    let mut snap = PatSnapshot::default();
     match github_app::fetch_pat_user(api_base, token).await {
         PatProbe::Valid(ident) => {
             if let Ok(Some(row)) = db::get_github_pat(pool).await {
@@ -192,10 +169,7 @@ async fn reconcile_once(
     events: &broadcast::Sender<SystemEvent>,
     now: i64,
 ) -> ReconcileSnapshot {
-    let mut snap = ReconcileSnapshot {
-        fetched_at: now,
-        ..Default::default()
-    };
+    let mut snap = ReconcileSnapshot::default();
 
     let info = match github_app::fetch_app(creds, now).await {
         AppProbe::Gone => {
@@ -352,133 +326,27 @@ async fn adopt(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::github_app::test_support::{app_creds, clock_lock, set_clock_offset};
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    use crate::github_app::test_support::TEST_KEY;
+    const TTL: i64 = RECONCILE_TTL_SECS;
 
-    fn creds_for(mock_uri: &str) -> AppCreds {
-        AppCreds {
-            app_id: "123456".into(),
-            slug: "saturn-app".into(),
-            private_key_pem: TEST_KEY.into(),
-            api_base: mock_uri.to_string(),
-            github_base: "https://github.com".into(),
-        }
-    }
-
-    async fn empty_pool() -> (tempfile::TempDir, SqlitePool) {
-        let dir = tempfile::tempdir().unwrap();
-        let cfg = crate::config::DatabaseConfig {
-            path: dir.path().join("t.db").to_string_lossy().into_owned(),
-            ..Default::default()
-        };
-        let pool = crate::create_pool(&cfg).await.unwrap();
-        crate::run_migrations(&pool).await.unwrap();
-        (dir, pool)
-    }
-
-    fn chan() -> broadcast::Sender<SystemEvent> {
-        broadcast::channel(16).0
-    }
-
-    #[tokio::test]
-    async fn pat_ttl_serves_cached_then_expires_and_classifies_stale() {
-        let server = MockServer::start().await;
-        // Two upstream probes expected: t=0 (miss) and t=TTL (expired).
-        Mock::given(method("GET"))
-            .and(path("/user"))
-            .respond_with(ResponseTemplate::new(500))
-            .expect(2)
-            .mount(&server)
-            .await;
-        let (_d, pool) = empty_pool().await;
-        let cache = PatReconcileCache::new();
-        let snap = cache.get_at(&pool, &server.uri(), "ghp_x", false, 0).await;
-        assert!(snap.stale, "5xx probe must classify as stale, not invalid");
-        assert!(!snap.invalid);
-        cache
-            .get_at(&pool, &server.uri(), "ghp_x", false, RECONCILE_TTL_SECS - 1)
-            .await;
-        cache
-            .get_at(&pool, &server.uri(), "ghp_x", false, RECONCILE_TTL_SECS)
-            .await;
-    }
-
-    #[tokio::test]
-    async fn pat_force_bypasses_ttl_and_invalidate_drops_snapshot() {
+    /// `expect` GETs of `route` answering `status`.
+    async fn probe_server(route: &str, status: u16, expect: u64) -> MockServer {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
-            .and(path("/user"))
-            .respond_with(ResponseTemplate::new(401))
-            .expect(3)
+            .and(path(route))
+            .respond_with(ResponseTemplate::new(status))
+            .expect(expect)
             .mount(&server)
             .await;
-        let (_d, pool) = empty_pool().await;
-        let cache = PatReconcileCache::new();
-        let snap = cache.get_at(&pool, &server.uri(), "ghp_x", false, 0).await;
-        assert!(snap.invalid, "definitive 401 must classify as invalid");
-        assert!(!snap.stale);
-        cache.get_at(&pool, &server.uri(), "ghp_x", true, 1).await;
-        cache.invalidate().await;
-        cache.get_at(&pool, &server.uri(), "ghp_x", false, 2).await;
+        server
     }
 
-    #[tokio::test]
-    async fn ttl_serves_cached_then_expires() {
-        let server = MockServer::start().await;
-        // Two upstream probes expected: t=0 (miss) and t=TTL (expired).
-        Mock::given(method("GET"))
-            .and(path("/app"))
-            .respond_with(ResponseTemplate::new(500))
-            .expect(2)
-            .mount(&server)
-            .await;
-        let (_d, pool) = empty_pool().await;
-        let creds = creds_for(&server.uri());
-        let cache = ReconcileCache::new();
-        let tx = chan();
-        cache.get_at(&pool, &creds, &tx, false, 0).await;
-        cache
-            .get_at(&pool, &creds, &tx, false, RECONCILE_TTL_SECS - 1)
-            .await;
-        cache
-            .get_at(&pool, &creds, &tx, false, RECONCILE_TTL_SECS)
-            .await;
-    }
-
-    #[tokio::test]
-    async fn force_bypasses_ttl_and_invalidate_drops_snapshot() {
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/app"))
-            .respond_with(ResponseTemplate::new(500))
-            .expect(3)
-            .mount(&server)
-            .await;
-        let (_d, pool) = empty_pool().await;
-        let creds = creds_for(&server.uri());
-        let cache = ReconcileCache::new();
-        let tx = chan();
-        cache.get_at(&pool, &creds, &tx, false, 0).await;
-        cache.get_at(&pool, &creds, &tx, true, 1).await;
-        cache.invalidate().await;
-        cache.get_at(&pool, &creds, &tx, false, 2).await;
-    }
-
-    #[tokio::test]
-    async fn gone_app_never_mutates_rows() {
-        let _serial = crate::github_app::test_support::clock_lock().lock().await;
-        crate::github_app::test_support::set_clock_offset(0);
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/app"))
-            .respond_with(ResponseTemplate::new(401))
-            .mount(&server)
-            .await;
-        let (_d, pool) = empty_pool().await;
+    async fn save_installation(pool: &SqlitePool) {
         db::save_github_installation(
-            &pool,
+            pool,
             42,
             "acme-org",
             Some("Organization"),
@@ -490,35 +358,89 @@ mod tests {
         )
         .await
         .unwrap();
-        let creds = creds_for(&server.uri());
-        let tx = chan();
+    }
+
+    #[tokio::test]
+    async fn ttl_cache_refreshes_on_miss_expiry_force_and_invalidate() {
+        let cache = TtlCache::<u32>::new();
+        let calls = std::cell::Cell::new(0);
+        let get = |force, now| {
+            cache.get_or_refresh(force, now, async {
+                calls.set(calls.get() + 1);
+                calls.get()
+            })
+        };
+        for (force, now, want) in [
+            (false, 0, 1),
+            (false, TTL - 1, 1),
+            (false, TTL, 2),
+            (true, TTL + 1, 3),
+            (false, TTL + 2, 3),
+        ] {
+            assert_eq!(get(force, now).await, want, "force={force} now={now}");
+        }
+        cache.invalidate().await;
+        assert_eq!(get(false, TTL + 2).await, 4);
+    }
+
+    /// Each cache makes three of these passes live: miss, forced, expired.
+    #[tokio::test]
+    async fn probes_classify_5xx_as_stale_and_401_as_invalid() {
+        let passes = [(false, 0), (false, TTL - 1), (true, 1), (false, TTL + 1)];
+        let pool = crate::test_support::pool().await;
+        for (status, stale, invalid) in [(500, true, false), (401, false, true)] {
+            let server = probe_server("/user", status, 3).await;
+            let (cache, uri) = (PatReconcileCache::new(), server.uri());
+            for (force, now) in passes {
+                let snap = cache.get_at(&pool, &uri, "ghp_x", force, now).await;
+                assert_eq!((snap.stale, snap.invalid), (stale, invalid), "{status}");
+            }
+        }
+
+        let server = probe_server("/app", 500, 3).await;
+        let (cache, creds) = (ReconcileCache::new(), app_creds(&server.uri()));
+        let tx = broadcast::channel(16).0;
+        for (force, now) in passes {
+            let snap = cache.get_at(&pool, &creds, &tx, force, now).await;
+            assert!(snap.stale && !snap.app_unreachable);
+        }
+    }
+
+    /// An ambiguous 401 (deleted vs bad key) must leave the row in place.
+    #[tokio::test]
+    async fn gone_app_never_mutates_rows() {
+        let _serial = clock_lock().lock().await;
+        set_clock_offset(0);
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/app"))
+            .respond_with(ResponseTemplate::new(401))
+            .mount(&server)
+            .await;
+        let pool = crate::test_support::pool().await;
+        save_installation(&pool).await;
+        let creds = app_creds(&server.uri());
         let snap = ReconcileCache::new()
-            .get_at(&pool, &creds, &tx, true, 0)
+            .get_at(&pool, &creds, &broadcast::channel(16).0, true, 0)
             .await;
         assert!(snap.app_unreachable);
         assert!(!snap.stale);
-        // Ambiguous 401 (deleted vs bad key): the row must survive.
         assert!(db::get_github_installation(&pool).await.unwrap().is_some());
-        crate::github_app::test_support::set_clock_offset(0);
+        set_clock_offset(0);
     }
 
     #[tokio::test]
     async fn skewed_clock_401_does_not_report_app_gone() {
-        let _serial = crate::github_app::test_support::clock_lock().lock().await;
-        crate::github_app::test_support::set_clock_offset(0);
+        let _serial = clock_lock().lock().await;
+        set_clock_offset(0);
         let now = 1_700_000_000;
         let server = MockServer::start().await;
         // Skewed-clock 401 (Date reveals GitHub's clock), then the live App.
+        let github_date = chrono::DateTime::from_timestamp(now + 600, 0).unwrap();
         Mock::given(method("GET"))
             .and(path("/app"))
             .respond_with(
-                ResponseTemplate::new(401).insert_header(
-                    "date",
-                    chrono::DateTime::from_timestamp(now + 600, 0)
-                        .unwrap()
-                        .to_rfc2822()
-                        .as_str(),
-                ),
+                ResponseTemplate::new(401).insert_header("date", github_date.to_rfc2822().as_str()),
             )
             .up_to_n_times(1)
             .mount(&server)
@@ -542,24 +464,11 @@ mod tests {
             )
             .mount(&server)
             .await;
-        let (_d, pool) = empty_pool().await;
-        db::save_github_installation(
-            &pool,
-            42,
-            "acme-org",
-            Some("Organization"),
-            "saturn-app",
-            "saturn-app[bot]",
-            Some(1),
-            Some("all"),
-            None,
-        )
-        .await
-        .unwrap();
-        let creds = creds_for(&server.uri());
-        let tx = chan();
+        let pool = crate::test_support::pool().await;
+        save_installation(&pool).await;
+        let creds = app_creds(&server.uri());
         let snap = ReconcileCache::new()
-            .get_at(&pool, &creds, &tx, true, now)
+            .get_at(&pool, &creds, &broadcast::channel(16).0, true, now)
             .await;
         assert!(
             !snap.app_unreachable,
@@ -567,6 +476,6 @@ mod tests {
         );
         assert!(!snap.stale);
         assert!(db::get_github_installation(&pool).await.unwrap().is_some());
-        crate::github_app::test_support::set_clock_offset(0);
+        set_clock_offset(0);
     }
 }

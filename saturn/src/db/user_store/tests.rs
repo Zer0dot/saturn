@@ -58,6 +58,16 @@ async fn seed_single_file_canvas(database: &DatabaseConfig, user: &str, skill_na
     pool.close().await;
 }
 
+/// Boots canvas `canvas` (database `<canvas>.db`) on the store in `dir`.
+async fn boot(dir: &std::path::Path, canvas: &str) -> SqlitePool {
+    let database = database(dir, &format!("{canvas}.db"));
+    open(&database, Some(&store(dir)), canvas).await.unwrap()
+}
+
+async fn int(pool: &SqlitePool, sql: &str) -> i64 {
+    sqlx::query_scalar(sql).fetch_one(pool).await.unwrap()
+}
+
 async fn main_tables(pool: &SqlitePool) -> Vec<String> {
     sqlx::query_scalar("SELECT name FROM main.sqlite_master WHERE type = 'table' ORDER BY name")
         .fetch_all(pool)
@@ -75,10 +85,7 @@ async fn user_names(pool: &SqlitePool) -> Vec<String> {
 #[tokio::test]
 async fn fresh_canvas_keeps_user_tables_only_in_the_store() {
     let dir = tempfile::tempdir().unwrap();
-    let database = database(dir.path(), "saturn.db");
-    let pool = open(&database, Some(&store(dir.path())), "default")
-        .await
-        .unwrap();
+    let pool = boot(dir.path(), "default").await;
 
     let main = main_tables(&pool).await;
     let in_store: Vec<String> =
@@ -99,21 +106,17 @@ async fn fresh_canvas_keeps_user_tables_only_in_the_store() {
     }
     // Unqualified SQL reaches the store.
     db::ensure_system_user(&pool).await.unwrap();
-    let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM us.users")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+    let stored = int(&pool, "SELECT COUNT(*) FROM us.users").await;
     assert_eq!(stored, 1);
 }
 
 #[tokio::test]
 async fn adoption_moves_existing_rows_and_reboots_change_nothing() {
     let dir = tempfile::tempdir().unwrap();
-    let database = database(dir.path(), "saturn.db");
+    let database = database(dir.path(), "default.db");
     seed_single_file_canvas(&database, "alice", "deploy").await;
-    let store = store(dir.path());
 
-    let pool = open(&database, Some(&store), "default").await.unwrap();
+    let pool = boot(dir.path(), "default").await;
     assert_eq!(user_names(&pool).await, ["alice", "system"]);
     let key = CredentialKey::from_secret("k");
     let keys = db::get_system_provider_keys(&pool, &key).await.unwrap();
@@ -126,10 +129,7 @@ async fn adoption_moves_existing_rows_and_reboots_change_nothing() {
             .unwrap();
     assert_eq!(canvas.as_deref(), Some("default"));
     // The canvas copy is kept under its legacy name, never dropped.
-    let kept: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM main.legacy_p2_users")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+    let kept = int(&pool, "SELECT COUNT(*) FROM main.legacy_p2_users").await;
     assert_eq!(kept, 2);
 
     let dump = |pool: SqlitePool| async move {
@@ -155,7 +155,7 @@ async fn adoption_moves_existing_rows_and_reboots_change_nothing() {
     };
     let first = dump(pool).await;
     for _ in 0..2 {
-        let pool = open(&database, Some(&store), "default").await.unwrap();
+        let pool = boot(dir.path(), "default").await;
         assert_eq!(dump(pool).await, first);
     }
 }
@@ -163,7 +163,7 @@ async fn adoption_moves_existing_rows_and_reboots_change_nothing() {
 #[tokio::test]
 async fn crash_between_copy_and_rename_is_finished_by_the_next_boot() {
     let dir = tempfile::tempdir().unwrap();
-    let database = database(dir.path(), "saturn.db");
+    let database = database(dir.path(), "default.db");
     seed_single_file_canvas(&database, "alice", "deploy").await;
     let store = store(dir.path());
 
@@ -177,16 +177,10 @@ async fn crash_between_copy_and_rename_is_finished_by_the_next_boot() {
     assert_eq!(user_names(&plain).await, ["alice", "system"]);
     plain.close().await;
 
-    let pool = open(&database, Some(&store), "default").await.unwrap();
+    let pool = boot(dir.path(), "default").await;
     assert_eq!(user_names(&pool).await, ["alice", "system"]);
-    let skills: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM skills")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    let creds: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM user_credentials")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+    let skills = int(&pool, "SELECT COUNT(*) FROM skills").await;
+    let creds = int(&pool, "SELECT COUNT(*) FROM user_credentials").await;
     assert_eq!((skills, creds), (1, 1));
     assert!(!main_tables(&pool).await.iter().any(|t| t == "users"));
 }
@@ -194,19 +188,15 @@ async fn crash_between_copy_and_rename_is_finished_by_the_next_boot() {
 #[tokio::test]
 async fn a_lost_store_is_rebuilt_from_the_legacy_tables() {
     let dir = tempfile::tempdir().unwrap();
-    let database = database(dir.path(), "saturn.db");
+    let database = database(dir.path(), "default.db");
     seed_single_file_canvas(&database, "alice", "deploy").await;
     let store = store(dir.path());
-    open(&database, Some(&store), "default")
-        .await
-        .unwrap()
-        .close()
-        .await;
+    boot(dir.path(), "default").await.close().await;
 
     for suffix in ["", "-wal", "-shm"] {
         let _ = std::fs::remove_file(format!("{store}{suffix}"));
     }
-    let pool = open(&database, Some(&store), "default").await.unwrap();
+    let pool = boot(dir.path(), "default").await;
     assert_eq!(user_names(&pool).await, ["alice", "system"]);
     assert!(db::get_github_pat(&pool).await.unwrap().is_some());
     assert!(db::get_skill(&pool, "deploy").await.unwrap().is_some());
@@ -214,31 +204,27 @@ async fn a_lost_store_is_rebuilt_from_the_legacy_tables() {
 
     // With the store intact, legacy rows are not replayed: a deleted
     // credential stays deleted.
-    let pool = open(&database, Some(&store), "default").await.unwrap();
+    let pool = boot(dir.path(), "default").await;
     db::clear_github_pat(&pool).await.unwrap();
     pool.close().await;
-    let pool = open(&database, Some(&store), "default").await.unwrap();
+    let pool = boot(dir.path(), "default").await;
     assert!(db::get_github_pat(&pool).await.unwrap().is_none());
 }
 
 #[tokio::test]
 async fn a_second_canvas_keeps_the_hosts_identity_and_adds_its_skills() {
     let dir = tempfile::tempdir().unwrap();
-    let store = store(dir.path());
     let a = database(dir.path(), "a.db");
     let b = database(dir.path(), "b.db");
     seed_single_file_canvas(&a, "alice", "deploy").await;
     seed_single_file_canvas(&b, "bob", "triage").await;
 
-    let pool_a = open(&a, Some(&store), "a").await.unwrap();
-    let pool_b = open(&b, Some(&store), "b").await.unwrap();
+    let pool_a = boot(dir.path(), "a").await;
+    let pool_b = boot(dir.path(), "b").await;
 
     // Users merge by id; credentials: first canvas in wins, nothing is mixed.
     assert_eq!(user_names(&pool_b).await, ["alice", "bob", "system"]);
-    let creds: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM user_credentials")
-        .fetch_one(&pool_b)
-        .await
-        .unwrap();
+    let creds = int(&pool_b, "SELECT COUNT(*) FROM user_credentials").await;
     assert_eq!(creds, 1);
     // B's own rows are still on disk in its canvas database.
     let kept: Vec<String> =
@@ -266,13 +252,9 @@ async fn a_second_canvas_keeps_the_hosts_identity_and_adds_its_skills() {
 #[tokio::test]
 async fn boot_refuses_a_store_newer_than_the_binary() {
     let dir = tempfile::tempdir().unwrap();
-    let database = database(dir.path(), "saturn.db");
+    let database = database(dir.path(), "default.db");
     let store = store(dir.path());
-    open(&database, Some(&store), "default")
-        .await
-        .unwrap()
-        .close()
-        .await;
+    boot(dir.path(), "default").await.close().await;
 
     let mut conn = store_options(&store, Duration::from_secs(5))
         .connect()
@@ -296,13 +278,9 @@ async fn boot_refuses_a_store_newer_than_the_binary() {
 #[tokio::test]
 async fn boot_refuses_a_canvas_table_that_shadows_the_store() {
     let dir = tempfile::tempdir().unwrap();
-    let database = database(dir.path(), "saturn.db");
+    let database = database(dir.path(), "default.db");
     let store = store(dir.path());
-    open(&database, Some(&store), "default")
-        .await
-        .unwrap()
-        .close()
-        .await;
+    boot(dir.path(), "default").await.close().await;
 
     // `adopted_tables` is store bookkeeping adoption never renames.
     let plain = db::create_pool(&database).await.unwrap();
@@ -322,13 +300,8 @@ async fn boot_refuses_a_canvas_table_that_shadows_the_store() {
 #[tokio::test]
 async fn store_write_completes_while_another_canvas_holds_its_write_lock() {
     let dir = tempfile::tempdir().unwrap();
-    let store = store(dir.path());
-    let pool_a = open(&database(dir.path(), "a.db"), Some(&store), "a")
-        .await
-        .unwrap();
-    let pool_b = open(&database(dir.path(), "b.db"), Some(&store), "b")
-        .await
-        .unwrap();
+    let pool_a = boot(dir.path(), "a").await;
+    let pool_b = boot(dir.path(), "b").await;
     db::ensure_system_user(&pool_a).await.unwrap();
 
     // SQLite takes the write lock on every attached database, so A's
@@ -398,7 +371,7 @@ async fn report_lock_waits(conn: &mut SqliteConnection) -> &'static LockWait {
 #[tokio::test]
 async fn skill_deletes_do_not_deadlock_with_a_canvas_writer() {
     let dir = tempfile::tempdir().unwrap();
-    let mut database = database(dir.path(), "saturn.db");
+    let mut database = database(dir.path(), "default.db");
     database.busy_timeout_secs = 2;
     database.max_connections = 2;
     let pool = open(&database, Some(&store(dir.path())), "default")
@@ -459,13 +432,8 @@ async fn skill_deletes_do_not_deadlock_with_a_canvas_writer() {
 #[tokio::test]
 async fn sessions_and_skill_names_are_shared_between_canvases() {
     let dir = tempfile::tempdir().unwrap();
-    let store = store(dir.path());
-    let pool_a = open(&database(dir.path(), "a.db"), Some(&store), "a")
-        .await
-        .unwrap();
-    let pool_b = open(&database(dir.path(), "b.db"), Some(&store), "b")
-        .await
-        .unwrap();
+    let pool_a = boot(dir.path(), "a").await;
+    let pool_b = boot(dir.path(), "b").await;
 
     // A session first seen (and later revoked) on A is the same row on B.
     use db::SessionCheck;
@@ -506,13 +474,7 @@ async fn sessions_and_skill_names_are_shared_between_canvases() {
 #[tokio::test]
 async fn attachment_to_a_skill_missing_from_the_catalog_is_ignored() {
     let dir = tempfile::tempdir().unwrap();
-    let pool = open(
-        &database(dir.path(), "saturn.db"),
-        Some(&store(dir.path())),
-        "default",
-    )
-    .await
-    .unwrap();
+    let pool = boot(dir.path(), "default").await;
     sqlx::query(
         "INSERT INTO agents (id, title, status, last_activity, created_at) \
          VALUES ('a1', 't', 'idle', 0, 0)",
@@ -538,13 +500,8 @@ async fn attachment_to_a_skill_missing_from_the_catalog_is_ignored() {
 #[tokio::test]
 async fn generation_moves_on_credential_writes_from_any_canvas() {
     let dir = tempfile::tempdir().unwrap();
-    let store = store(dir.path());
-    let pool_a = open(&database(dir.path(), "a.db"), Some(&store), "a")
-        .await
-        .unwrap();
-    let pool_b = open(&database(dir.path(), "b.db"), Some(&store), "b")
-        .await
-        .unwrap();
+    let pool_a = boot(dir.path(), "a").await;
+    let pool_b = boot(dir.path(), "b").await;
     db::ensure_system_user(&pool_a).await.unwrap();
 
     let before = generation(&pool_b).await.unwrap();
@@ -569,11 +526,8 @@ async fn generation_moves_on_credential_writes_from_any_canvas() {
 #[tokio::test]
 async fn users_are_merged_by_id_into_a_store_that_already_booted() {
     let dir = tempfile::tempdir().unwrap();
-    let store = store(dir.path());
     // The destination host has booted: its store already holds `system`.
-    let host = open(&database(dir.path(), "host.db"), Some(&store), "host")
-        .await
-        .unwrap();
+    let host = boot(dir.path(), "host").await;
     db::ensure_system_user(&host).await.unwrap();
     let carol = db::create_user(&host, "carol").await.unwrap();
 
@@ -592,7 +546,7 @@ async fn users_are_merged_by_id_into_a_store_that_already_booted() {
         .unwrap();
     seeded.close().await;
 
-    let pool_b = open(&b, Some(&store), "b").await.unwrap();
+    let pool_b = boot(dir.path(), "b").await;
     assert_eq!(user_names(&pool_b).await, ["bob", "carol", "system"]);
     let adopted: String = sqlx::query_scalar("SELECT id FROM users WHERE display_name = 'bob'")
         .fetch_one(&host)
@@ -607,10 +561,7 @@ async fn users_are_merged_by_id_into_a_store_that_already_booted() {
 #[tokio::test]
 async fn adopted_sessions_keep_their_revocations() {
     let dir = tempfile::tempdir().unwrap();
-    let store = store(dir.path());
-    let host = open(&database(dir.path(), "host.db"), Some(&store), "host")
-        .await
-        .unwrap();
+    let host = boot(dir.path(), "host").await;
     // The host saw `shared` and still believes it live.
     sqlx::query(
         "INSERT INTO sessions (nonce, identity, issued_at, last_seen_at, revoked_at) \
@@ -633,7 +584,7 @@ async fn adopted_sessions_keep_their_revocations() {
     .unwrap();
     seeded.close().await;
 
-    let pool_b = open(&b, Some(&store), "b").await.unwrap();
+    let pool_b = boot(dir.path(), "b").await;
     let rows: Vec<(String, i64, Option<i64>)> =
         sqlx::query_as("SELECT nonce, issued_at, revoked_at FROM sessions ORDER BY nonce")
             .fetch_all(&pool_b)
@@ -663,13 +614,8 @@ async fn adopted_sessions_keep_their_revocations() {
 #[tokio::test]
 async fn refresh_lease_is_exclusive_across_canvases() {
     let dir = tempfile::tempdir().unwrap();
-    let store = store(dir.path());
-    let pool_a = open(&database(dir.path(), "a.db"), Some(&store), "a")
-        .await
-        .unwrap();
-    let pool_b = open(&database(dir.path(), "b.db"), Some(&store), "b")
-        .await
-        .unwrap();
+    let pool_a = boot(dir.path(), "a").await;
+    let pool_b = boot(dir.path(), "b").await;
 
     let held = acquire_refresh_lease(&pool_a, "test-owner").await.unwrap();
     assert!(held.is_some());
@@ -726,10 +672,7 @@ const USER_REFS: &str = "\
 #[tokio::test]
 async fn a_different_user_with_a_taken_name_is_adopted_under_a_suffixed_name() {
     let dir = tempfile::tempdir().unwrap();
-    let store = store(dir.path());
-    let host = open(&database(dir.path(), "host.db"), Some(&store), "host")
-        .await
-        .unwrap();
+    let host = boot(dir.path(), "host").await;
     db::ensure_system_user(&host).await.unwrap();
     let host_alice = db::create_user(&host, "alice").await.unwrap();
     let shared = db::create_user(&host, "carol").await.unwrap();
@@ -809,7 +752,7 @@ async fn a_different_user_with_a_taken_name_is_adopted_under_a_suffixed_name() {
     }
     seeded.close().await;
 
-    let pool_b = open(&b, Some(&store), "b").await.unwrap();
+    let pool_b = boot(dir.path(), "b").await;
 
     let shortened = format!(
         "{}-2",
@@ -828,18 +771,7 @@ async fn a_different_user_with_a_taken_name_is_adopted_under_a_suffixed_name() {
         shortened.as_str(),
         long.as_str(),
     ];
-    assert_eq!(
-        user_names(&pool_b).await,
-        [
-            "Alice-2",
-            "alice",
-            "alice-4",
-            "carol",
-            "system",
-            shortened.as_str(),
-            long.as_str()
-        ]
-    );
+    assert_eq!(user_names(&pool_b).await, expected);
     let name_of = |id: String| {
         let pool = pool_b.clone();
         async move {
@@ -869,20 +801,14 @@ async fn a_different_user_with_a_taken_name_is_adopted_under_a_suffixed_name() {
 
     // A reboot adopts nothing twice.
     pool_b.close().await;
-    let pool_b = open(&b, Some(&store), "b").await.unwrap();
+    let pool_b = boot(dir.path(), "b").await;
     assert_eq!(user_names(&pool_b).await, expected);
 }
 
 #[tokio::test]
 async fn a_fresh_store_has_the_canvas_registry_and_the_default_canvas() {
     let dir = tempfile::tempdir().unwrap();
-    let pool = open(
-        &database(dir.path(), "saturn.db"),
-        Some(&store(dir.path())),
-        "default",
-    )
-    .await
-    .unwrap();
+    let pool = boot(dir.path(), "default").await;
     for table in [
         "canvases",
         "canvas_members",
@@ -908,17 +834,8 @@ async fn a_fresh_store_has_the_canvas_registry_and_the_default_canvas() {
 
     // The registry lives only in the store, so a second boot (which runs
     // the shadow guard again) finds nothing to refuse or to redo.
-    let pool = open(
-        &database(dir.path(), "saturn.db"),
-        Some(&store(dir.path())),
-        "default",
-    )
-    .await
-    .unwrap();
-    let canvases: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM us.canvases")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+    let pool = boot(dir.path(), "default").await;
+    let canvases = int(&pool, "SELECT COUNT(*) FROM us.canvases").await;
     assert_eq!(canvases, 1);
 }
 
@@ -997,13 +914,7 @@ async fn canvas_lifecycle_upgrades_preserve_previous_registry_rows() {
             .await
             .unwrap();
         pending.rollback().await.unwrap();
-        assert_eq!(
-            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM claude_auth")
-                .fetch_one(&mut conn)
-                .await
-                .unwrap(),
-            1
-        );
+        assert_eq!(count(&mut conn, "claude_auth").await.unwrap(), 1);
         conn.close().await.unwrap();
 
         for _ in 0..2 {
@@ -1037,14 +948,15 @@ async fn canvas_lifecycle_upgrades_preserve_previous_registry_rows() {
         .fetch_one(&mut conn)
         .await
         .unwrap());
-        assert_eq!(sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM canvases WHERE (id='default' AND access='open') OR (id='live' AND name='Existing team' AND ordinal=2 AND created_at=42)")
-            .fetch_one(&mut conn).await.unwrap(), 2);
-        assert_eq!(sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM canvas_members WHERE canvas_id='live' AND user_id='alice' AND role='owner'")
-            .fetch_one(&mut conn).await.unwrap(), 1);
-        assert_eq!(sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM canvas_invites WHERE token_hash='test-hash' AND canvas_id='live'")
-            .fetch_one(&mut conn).await.unwrap(), 1);
-        assert_eq!(sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM retired_canvases WHERE id='retired' AND ordinal=1 AND quarantined_at IS NULL")
-            .fetch_one(&mut conn).await.unwrap(), i64::from(previous >= 3));
+        for (rows, expected) in [
+            ("canvases WHERE (id='default' AND access='open') OR (id='live' AND name='Existing team' AND ordinal=2 AND created_at=42)", 2),
+            ("canvas_members WHERE canvas_id='live' AND user_id='alice' AND role='owner'", 1),
+            ("canvas_invites WHERE token_hash='test-hash' AND canvas_id='live'", 1),
+            ("retired_canvases WHERE id='retired' AND ordinal=1 AND quarantined_at IS NULL", i64::from(previous >= 3)),
+            ("canvas_import_receipts", 0),
+        ] {
+            assert_eq!(count(&mut conn, rows).await.unwrap(), expected, "{rows}");
+        }
         let pending_scan: Vec<(i64, i64, i64, String)> = sqlx::query_as(
             "EXPLAIN QUERY PLAN SELECT id FROM retired_canvases
              WHERE quarantined_at IS NULL AND id > ? ORDER BY id LIMIT ?",
@@ -1057,45 +969,26 @@ async fn canvas_lifecycle_upgrades_preserve_previous_registry_rows() {
         assert!(pending_scan
             .iter()
             .any(|row| row.3.contains("retired_canvas_pending")));
-        assert_eq!(
-            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM canvas_import_receipts")
-                .fetch_one(&mut conn)
-                .await
-                .unwrap(),
-            0
-        );
     }
-}
-
-async fn verifier_rows(pool: &SqlitePool) -> i64 {
-    sqlx::query_scalar("SELECT COUNT(*) FROM us.key_verifier")
-        .fetch_one(pool)
-        .await
-        .unwrap()
 }
 
 #[tokio::test]
 async fn a_shared_store_refuses_a_runtime_with_other_secrets() {
     let dir = tempfile::tempdir().unwrap();
-    let pool = open(
-        &database(dir.path(), "saturn.db"),
-        Some(&store(dir.path())),
-        "default",
-    )
-    .await
-    .unwrap();
+    let pool = boot(dir.path(), "default").await;
     let keys = KeyTags::new("credentials-key", "session-secret");
+    let recorded = || int(&pool, "SELECT COUNT(*) FROM us.key_verifier");
 
     // A store nobody asked to share is neither recorded nor checked.
     verify_keys(&pool, &keys, false).await.unwrap();
-    assert_eq!(verifier_rows(&pool).await, 0);
+    assert_eq!(recorded().await, 0);
     verify_keys(&pool, &KeyTags::new("other", "other"), false)
         .await
         .unwrap();
 
     // The first runtime given the store explicitly records its secrets.
     verify_keys(&pool, &keys, true).await.unwrap();
-    assert_eq!(verifier_rows(&pool).await, 1);
+    assert_eq!(recorded().await, 1);
     let stored: String = sqlx::query_scalar("SELECT credentials_tag FROM us.key_verifier")
         .fetch_one(&pool)
         .await
@@ -1115,19 +1008,13 @@ async fn a_shared_store_refuses_a_runtime_with_other_secrets() {
             ));
         }
     }
-    assert_eq!(verifier_rows(&pool).await, 1);
+    assert_eq!(recorded().await, 1);
 }
 
 #[tokio::test]
 async fn creating_a_canvas_registers_it_with_its_owner() {
     let dir = tempfile::tempdir().unwrap();
-    let pool = open(
-        &database(dir.path(), "saturn.db"),
-        Some(&store(dir.path())),
-        "default",
-    )
-    .await
-    .unwrap();
+    let pool = boot(dir.path(), "default").await;
 
     let first = db::create_canvas(&pool, "Research", "ada").await.unwrap();
     let second = db::create_canvas(&pool, "Research", "ada").await.unwrap();
@@ -1199,13 +1086,7 @@ async fn creating_a_canvas_registers_it_with_its_owner() {
 #[tokio::test]
 async fn a_host_holds_at_most_the_canvas_limit() {
     let dir = tempfile::tempdir().unwrap();
-    let pool = open(
-        &database(dir.path(), "saturn.db"),
-        Some(&store(dir.path())),
-        "default",
-    )
-    .await
-    .unwrap();
+    let pool = boot(dir.path(), "default").await;
     for n in 1..db::MAX_CANVASES {
         db::create_canvas(&pool, &format!("canvas {n}"), "ada")
             .await
@@ -1299,7 +1180,7 @@ async fn a_canvas_with_other_secrets_is_refused_before_anything_is_adopted() {
 #[tokio::test]
 async fn inactive_login_copy_only_blocks_names_during_store_recovery() {
     let dir = tempfile::tempdir().unwrap();
-    let database = database(dir.path(), "fixture.sqlite");
+    let database = database(dir.path(), "default.db");
     let store = store(dir.path());
     let pool = db::create_pool(&database).await.unwrap();
     db::run_migrations_through(&pool, 46).await.unwrap();
@@ -1317,7 +1198,7 @@ async fn inactive_login_copy_only_blocks_names_during_store_recovery() {
     sqlx::query("INSERT INTO adopted_tables VALUES ('default','custom_providers',1), ('default','custom_models',1)")
         .execute(&mut conn).await.unwrap();
     conn.close().await.unwrap();
-    let pool = open(&database, Some(&store), "default").await.unwrap();
+    let pool = boot(dir.path(), "default").await;
     assert_eq!(
         db::all_custom_model_names(&pool).await.unwrap(),
         ["anthropic::claude-offline"]

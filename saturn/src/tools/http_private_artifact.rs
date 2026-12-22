@@ -345,18 +345,9 @@ mod tests {
 
     #[tokio::test]
     async fn stale_snapshot_publication_fails_after_private_enable() {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        crate::db::run_migrations(&pool).await.unwrap();
-        let alice = crate::db::create_agent(&pool, crate::db::NewAgent::new("alice"))
-            .await
-            .unwrap();
-        let bob = crate::db::create_agent(&pool, crate::db::NewAgent::new("bob"))
-            .await
-            .unwrap();
+        let pool = crate::test_support::pool().await;
+        let alice = crate::test_support::agent(&pool, "alice").await;
+        let bob = crate::test_support::agent(&pool, "bob").await;
         let stale = json!({"response_mode":"inline"});
         let row = crate::db::create_integration(
             &pool,

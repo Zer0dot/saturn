@@ -1,11 +1,12 @@
 use super::{
-    error_response, import_error, insufficient_storage, sync_upload, upload_deadline,
-    upload_parse_error, upload_timeout, write_file, AppState, CanvasMultipart,
+    insufficient_storage, upload_deadline, upload_parse_error, upload_timeout, write_file,
+    AppState, CanvasMultipart,
 };
-use crate::api::{auth::CurrentUser, canvases};
+use crate::api::{auth::CurrentUser, canvases, ApiError};
 use crate::backup::{
     self,
     import_new::{self, ImportError, Upload},
+    BackupError,
 };
 use crate::db;
 use axum::extract::State;
@@ -15,39 +16,32 @@ use axum::Json;
 use sha2::{Digest, Sha256};
 use std::os::unix::fs::OpenOptionsExt;
 
+const UNAVAILABLE: &str = "This runtime cannot create a separate canvas";
+
 pub(super) async fn import_as_new(
     State(state): State<AppState>,
     CurrentUser(user): CurrentUser,
     headers: HeaderMap,
     multipart: CanvasMultipart,
-) -> Response {
-    let Some(key) = headers
+) -> Result<Response, ApiError> {
+    let key = import_key(&headers)?;
+    canvases::require_registry(&state, UNAVAILABLE).await?;
+    if !db::may_create_canvas(&state.pool, &user.id).await? {
+        return Err(ImportError::Denied.into());
+    }
+    import_new::run_owned(run_import(state, user.id, key, multipart))
+        .await
+        .map_err(|error| ImportError::Io(std::io::Error::other(error)))?
+}
+
+fn import_key(headers: &HeaderMap) -> Result<String, ApiError> {
+    headers
         .get("idempotency-key")
         .and_then(|value| value.to_str().ok())
         .and_then(|value| uuid::Uuid::parse_str(value).ok())
         .filter(|key| !key.is_nil())
-    else {
-        return error_response(
-            StatusCode::BAD_REQUEST,
-            "invalid_import_key",
-            "Import requires a request ID",
-        );
-    };
-    let key = key.to_string();
-    match db::user_store::is_attached(&state.pool).await {
-        Ok(true) => {}
-        Ok(false) => return unavailable(),
-        Err(error) => return crate::api::db_error(error),
-    }
-    match db::may_create_canvas(&state.pool, &user.id).await {
-        Ok(true) => {}
-        Ok(false) => return publication_error(ImportError::Denied),
-        Err(error) => return crate::api::db_error(error),
-    }
-    match import_new::run_owned(run_import(state, user.id, key, multipart)).await {
-        Ok(response) => response,
-        Err(error) => publication_error(ImportError::Io(std::io::Error::other(error))),
-    }
+        .map(|key| key.to_string())
+        .ok_or_else(|| ApiError::bad_request("invalid_import_key", "Import requires a request ID"))
 }
 
 async fn run_import(
@@ -55,12 +49,10 @@ async fn run_import(
     creator: String,
     key: String,
     multipart: CanvasMultipart,
-) -> Response {
-    let upload = match Upload::start(&state.config, &state.pool).await {
-        Ok(Some(upload)) => upload,
-        Ok(None) => return unavailable(),
-        Err(error) => return publication_error(error),
-    };
+) -> Result<Response, ApiError> {
+    let upload = Upload::start(&state.config, &state.pool)
+        .await?
+        .ok_or_else(|| ApiError::not_found("canvases_unavailable", UNAVAILABLE))?;
     // Open the path before the timed stream. If the timeout drops an async
     // write, it can still target only this old inode, not a reused path.
     let archive = upload.archive_path();
@@ -77,7 +69,7 @@ async fn run_import(
         Ok(output) => output,
         Err(error) => {
             let _ = upload.clear(&state.pool).await;
-            return publication_error(ImportError::Io(error));
+            return Err(ImportError::Io(error).into());
         }
     };
     let max = state.config.canvas_import_upload_limit() as u64;
@@ -85,18 +77,15 @@ async fn run_import(
         upload_deadline(max),
         read_body(multipart, volume, output, max),
     )
-    .await;
+    .await
+    .unwrap_or_else(|_| Err(upload_timeout()));
     let (name, hash) = match body {
-        Ok(Ok(body)) => body,
-        result => {
+        Ok(body) => body,
+        Err(error) => {
             if let Err(error) = upload.clear(&state.pool).await {
                 tracing::warn!(%error, "canvas import upload scratch cleanup pending");
             }
-            return match result {
-                Err(_) => upload_timeout(),
-                Ok(Err(response)) => response,
-                Ok(Ok(_)) => unreachable!(),
-            };
+            return Err(error);
         }
     };
     let request = import_new::Request {
@@ -107,18 +96,15 @@ async fn run_import(
         archive_sha256: &hash,
         max_expanded_bytes: state.config.canvas_import_expanded_limit(),
     };
-    match upload.finish(&state.pool, request).await {
-        Ok(result) => {
-            let canvas = result.canvas;
-            let status = if result.created {
-                StatusCode::CREATED
-            } else {
-                StatusCode::OK
-            };
-            (status, Json(serde_json::json!({"id": canvas.id, "name": canvas.name, "path": canvas.path()}))).into_response()
-        }
-        Err(error) => publication_error(error),
-    }
+    let result = upload.finish(&state.pool, request).await?;
+    let status = if result.created {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    let canvas = result.canvas;
+    let body = serde_json::json!({"id": canvas.id, "name": canvas.name, "path": canvas.path()});
+    Ok((status, Json(body)).into_response())
 }
 
 async fn read_body(
@@ -126,7 +112,7 @@ async fn read_body(
     volume: std::fs::File,
     mut output: tokio::fs::File,
     max: u64,
-) -> Result<(String, String), Response> {
+) -> Result<(String, String), ApiError> {
     let mut name = None;
     let mut hash = None;
     while let Some(mut field) = multipart
@@ -164,8 +150,7 @@ async fn read_body(
                 hash = Some(hex::encode(sha.finalize()));
             }
             _ => {
-                return Err(error_response(
-                    StatusCode::BAD_REQUEST,
+                return Err(ApiError::bad_request(
                     "invalid_archive",
                     "Provide one canvas name and one archive file",
                 ))
@@ -173,58 +158,44 @@ async fn read_body(
         }
     }
     let name = name.ok_or_else(canvases::invalid_name)?;
-    let hash = hash.ok_or_else(|| {
-        error_response(
-            StatusCode::BAD_REQUEST,
-            "invalid_archive",
-            "Choose a canvas archive file",
-        )
-    })?;
-    sync_upload(&output).await?;
+    let hash = hash
+        .ok_or_else(|| ApiError::bad_request("invalid_archive", "Choose a canvas archive file"))?;
+    // Catch a delayed allocation failure before any publication.
+    output.sync_data().await.map_err(BackupError::Io)?;
     Ok((name, hash))
 }
 
-fn unavailable() -> Response {
-    error_response(
-        StatusCode::NOT_FOUND,
-        "canvases_unavailable",
-        "This runtime cannot create a separate canvas",
-    )
-}
-
-fn publication_error(error: ImportError) -> Response {
-    match error {
-        ImportError::Busy => error_response(
-            StatusCode::CONFLICT,
-            "import_busy",
-            "Another canvas import is running. Try again shortly.",
-        ),
-        ImportError::Conflict => error_response(
-            StatusCode::CONFLICT,
-            "import_conflict",
-            "This request was already used for a different or removed canvas",
-        ),
-        ImportError::Limit => error_response(
-            StatusCode::CONFLICT,
-            "canvas_limit",
-            "This host has reached its canvas limit",
-        ),
-        ImportError::Denied => error_response(
-            StatusCode::FORBIDDEN,
-            "not_canvas_member",
-            "Only member sessions may create a canvas",
-        ),
-        ImportError::Archive(error) => import_error(error),
-        ImportError::Db(error) if backup::sqlite_storage_full(&error) => insufficient_storage(),
-        ImportError::Db(error) => crate::api::db_error(error),
-        ImportError::Io(error) if backup::io_storage_full(&error) => insufficient_storage(),
-        ImportError::Io(error) => {
-            tracing::warn!(%error, "new canvas publication could not be confirmed");
-            error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "import_unconfirmed",
-                "Canvas import was not confirmed. Retry the same request.",
-            )
+impl From<ImportError> for ApiError {
+    fn from(error: ImportError) -> Self {
+        match error {
+            ImportError::Busy => ApiError::conflict(
+                "import_busy",
+                "Another canvas import is running. Try again shortly.",
+            ),
+            ImportError::Conflict => ApiError::conflict(
+                "import_conflict",
+                "This request was already used for a different or removed canvas",
+            ),
+            ImportError::Limit => {
+                ApiError::conflict("canvas_limit", "This host has reached its canvas limit")
+            }
+            ImportError::Denied => ApiError::new(
+                StatusCode::FORBIDDEN,
+                "not_canvas_member",
+                "Only member sessions may create a canvas",
+            ),
+            ImportError::Archive(error) => error.into(),
+            ImportError::Db(error) if backup::sqlite_storage_full(&error) => insufficient_storage(),
+            ImportError::Db(error) => error.into(),
+            ImportError::Io(error) if backup::io_storage_full(&error) => insufficient_storage(),
+            ImportError::Io(error) => {
+                tracing::warn!(%error, "new canvas publication could not be confirmed");
+                ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "import_unconfirmed",
+                    "Canvas import was not confirmed. Retry the same request.",
+                )
+            }
         }
     }
 }
@@ -236,6 +207,51 @@ mod tests {
     use axum::extract::{FromRequest, Request};
     use bytes::Bytes;
     use futures::stream;
+
+    #[test]
+    fn import_requires_a_real_uuid_request_id() {
+        let mut headers = HeaderMap::new();
+        for value in [
+            None,
+            Some("nope"),
+            Some("00000000-0000-0000-0000-000000000000"),
+        ] {
+            if let Some(value) = value {
+                headers.insert("idempotency-key", value.parse().unwrap());
+            }
+            let error = import_key(&headers).unwrap_err();
+            assert_eq!(error.status, StatusCode::BAD_REQUEST, "{value:?}");
+            assert_eq!(error.code, "invalid_import_key", "{value:?}");
+        }
+        let id = "7f0e8c1e-5b1a-4c58-9d3e-0a6f1f2b3c4d";
+        headers.insert("idempotency-key", id.to_uppercase().parse().unwrap());
+        assert_eq!(import_key(&headers).unwrap(), id);
+    }
+
+    #[test]
+    fn import_failures_keep_their_status_and_code() {
+        let io = |kind| ImportError::Io(std::io::Error::from(kind));
+        for (error, status, code) in [
+            (ImportError::Busy, 409, "import_busy"),
+            (ImportError::Conflict, 409, "import_conflict"),
+            (ImportError::Limit, 409, "canvas_limit"),
+            (ImportError::Denied, 403, "not_canvas_member"),
+            (ImportError::Db(sqlx::Error::RowNotFound), 500, "db_error"),
+            (
+                io(std::io::ErrorKind::StorageFull),
+                507,
+                "insufficient_storage",
+            ),
+            (
+                io(std::io::ErrorKind::BrokenPipe),
+                500,
+                "import_unconfirmed",
+            ),
+        ] {
+            let error = ApiError::from(error);
+            assert_eq!((error.status.as_u16(), error.code.as_str()), (status, code));
+        }
+    }
 
     #[tokio::test]
     async fn new_canvas_upload_streams_exact_file_and_name_in_either_order() {

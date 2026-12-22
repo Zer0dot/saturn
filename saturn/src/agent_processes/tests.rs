@@ -174,21 +174,10 @@ mod live {
         panic!("process {} never exited", child.id());
     }
 
-    async fn pool() -> SqlitePool {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        db::run_migrations(&pool).await.unwrap();
-        pool
-    }
-
-    async fn agent(pool: &SqlitePool) -> String {
-        db::create_agent(pool, db::NewAgent::new("bg"))
-            .await
-            .unwrap()
-            .id
+    async fn rig() -> (SqlitePool, String) {
+        let pool = crate::test_support::pool().await;
+        let id = crate::test_support::agent(&pool, "bg").await.id;
+        (pool, id)
     }
 
     fn shell_command(script: &str, marker: &str) -> Command {
@@ -245,21 +234,32 @@ mod live {
         list(pool, agent).await.iter().map(|p| p.pid).collect()
     }
 
-    async fn wait_for(pool: &SqlitePool, agent: &str, count: usize) -> Vec<AgentProcess> {
-        for _ in 0..100 {
+    /// Lists `agent`'s processes until `done` holds, polling `tries` times.
+    async fn until(
+        pool: &SqlitePool,
+        agent: &str,
+        tries: usize,
+        done: impl Fn(&[AgentProcess]) -> bool,
+    ) -> Option<Vec<AgentProcess>> {
+        for _ in 0..tries {
             let listed = list(pool, agent).await;
-            if listed.len() >= count {
-                return listed;
+            if done(&listed) {
+                return Some(listed);
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        list(pool, agent).await
+        None
+    }
+
+    async fn wait_for(pool: &SqlitePool, agent: &str) {
+        until(pool, agent, 100, |listed| !listed.is_empty())
+            .await
+            .expect("process never attributed");
     }
 
     #[tokio::test]
     async fn runtime_spawned_app_is_never_attributed_or_reaped() {
-        let pool = pool().await;
-        let id = agent(&pool).await;
+        let (pool, id) = rig().await;
         let mut spawned = Spawned::default();
         let mine = spawned.add(
             Command::new("sleep")
@@ -282,14 +282,13 @@ mod live {
 
     #[tokio::test]
     async fn term_ignoring_tree_is_killed_after_grace_including_new_forks() {
-        let pool = pool().await;
-        let id = agent(&pool).await;
+        let (pool, id) = rig().await;
         let mut spawned = Spawned::default();
         spawned.add(shell(
             "trap '' TERM; while :; do sleep 0.05; done",
             &marker(&pool, &id).await.unwrap(),
         ));
-        wait_for(&pool, &id, 1).await;
+        wait_for(&pool, &id).await;
         let started = std::time::Instant::now();
         reap_with(&pool, &id, Scope::All, Duration::from_millis(300), None).await;
         let status = exited(&mut spawned.0[0]).await;
@@ -304,14 +303,13 @@ mod live {
 
     #[tokio::test]
     async fn guarded_reap_skips_sigkill_when_the_agent_wakes_mid_grace() {
-        let pool = pool().await;
-        let id = agent(&pool).await;
+        let (pool, id) = rig().await;
         let mut spawned = Spawned::default();
         let pid = spawned.add(shell(
             "trap '' TERM; while :; do sleep 0.05; done",
             &marker(&pool, &id).await.unwrap(),
         ));
-        wait_for(&pool, &id, 1).await;
+        wait_for(&pool, &id).await;
         let agent = db::get_agent(&pool, &id).await.unwrap().unwrap();
         let guard = Guard {
             status: agent.status.clone(),
@@ -345,8 +343,7 @@ mod live {
 
     #[tokio::test]
     async fn readable_unmarked_and_terminal_children_make_their_host_unreapable() {
-        let pool = pool().await;
-        let id = agent(&pool).await;
+        let (pool, id) = rig().await;
         let m = marker(&pool, &id).await.unwrap();
         let mut spawned = Spawned::default();
         if !have("script") {
@@ -374,8 +371,7 @@ mod live {
             eprintln!("skipped: perl unavailable");
             return;
         }
-        let pool = pool().await;
-        let id = agent(&pool).await;
+        let (pool, id) = rig().await;
         let mut spawned = Spawned::default();
         // A fork already has the marker before exec. Only the child can confirm
         // PR_SET_DUMPABLE succeeded, so don't use attribution as a readiness signal.
@@ -418,8 +414,7 @@ mod live {
 
     #[tokio::test]
     async fn a_kept_process_keeps_its_flag_while_briefly_unattributed() {
-        let pool = pool().await;
-        let id = agent(&pool).await;
+        let (pool, id) = rig().await;
         let dir = tempfile::tempdir().unwrap();
         let go = dir.path().join("go");
         let mut spawned = Spawned::default();
@@ -431,36 +426,23 @@ mod live {
             ),
             &marker(&pool, &id).await.unwrap(),
         ));
-        wait_for(&pool, &id, 1).await;
+        wait_for(&pool, &id).await;
         assert!(set_kept(&pool, &id, &[pid], true).await.unwrap().is_empty());
         std::fs::write(&go, "").unwrap();
-        let mut hidden = false;
-        for _ in 0..100 {
-            if !pids(&pool, &id).await.contains(&pid) {
-                hidden = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        assert!(hidden, "the host was never unattributed");
-        let mut back = None;
-        for _ in 0..150 {
-            back = list(&pool, &id).await.into_iter().find(|p| p.pid == pid);
-            if back.is_some() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        let listed = |l: &[AgentProcess]| l.iter().any(|p| p.pid == pid);
+        let hidden = until(&pool, &id, 100, |l| !listed(l)).await;
+        assert!(hidden.is_some(), "the host was never unattributed");
+        let back = until(&pool, &id, 150, listed).await;
+        let back = back.and_then(|l| l.into_iter().find(|p| p.pid == pid));
         assert!(back.expect("re-attributed after exec").kept);
     }
 
     #[tokio::test]
     async fn kept_flags_persist_in_the_database() {
-        let pool = pool().await;
-        let id = agent(&pool).await;
+        let (pool, id) = rig().await;
         let mut spawned = Spawned::default();
         let pid = spawned.add(shell("sleep 300", &marker(&pool, &id).await.unwrap()));
-        wait_for(&pool, &id, 1).await;
+        wait_for(&pool, &id).await;
         assert!(set_kept(&pool, &id, &[pid], true).await.unwrap().is_empty());
         let stored = db::get_setting(&pool, &kept_key(&id))
             .await

@@ -1,65 +1,43 @@
-//! Runs the agent-namespace script's own unit tests, so CI covers it too.
+//! Runs the agent-namespace and RTK adapter scripts' own unit tests, so CI
+//! covers them too.
 
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Output};
 
-fn repo_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+fn run_script(path: &str) -> Option<Output> {
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("saturn/ always has a parent")
-        .to_path_buf()
+        .join(path);
+    assert!(script.is_file(), "missing {}", script.display());
+    Command::new("python3").arg(&script).output().ok()
 }
 
-#[test]
-fn agent_ns_script_unit_tests_pass() {
-    let tests = repo_root().join("docker/tests/agent_ns_test.py");
-    assert!(tests.is_file(), "missing {}", tests.display());
-
-    let Ok(out) = Command::new("python3").arg(&tests).output() else {
-        // CI always has python3; a local skip must not read as coverage.
-        assert!(std::env::var_os("CI").is_none(), "python3 missing in CI");
-        eprintln!("skipping: no python3 on PATH");
-        return;
-    };
+#[track_caller]
+fn assert_passed(out: Output, what: &str) {
     assert!(
         out.status.success(),
-        "agent-ns.py unit tests failed:\n{}\n{}",
+        "{what} unit tests failed:\n{}\n{}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),
     );
 }
 
+/// The test imports `agent-ns.py`, so a syntax error in it fails here too.
 #[test]
-fn agent_ns_script_compiles() {
-    let script = repo_root().join("docker/agent-ns.py");
-    let Ok(out) = Command::new("python3")
-        .arg("-m")
-        .arg("py_compile")
-        .arg(&script)
-        .output()
-    else {
+fn agent_ns_script_unit_tests_pass() {
+    let Some(out) = run_script("docker/tests/agent_ns_test.py") else {
         // CI always has python3; a local skip must not read as coverage.
         assert!(std::env::var_os("CI").is_none(), "python3 missing in CI");
         eprintln!("skipping: no python3 on PATH");
         return;
     };
-    assert!(
-        out.status.success(),
-        "agent-ns.py does not compile:\n{}",
-        String::from_utf8_lossy(&out.stderr),
-    );
+    assert_passed(out, "agent-ns.py");
 }
 
 #[test]
 fn rtk_adapter_unit_tests_pass() {
-    let out = Command::new("python3")
-        .arg(repo_root().join("docker/tests/rtk_filter_test.py"))
-        .output()
-        .expect("RTK adapter tests require python3");
-    assert!(
-        out.status.success(),
-        "RTK adapter tests failed:\n{}\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr),
-    );
+    let out =
+        run_script("docker/tests/rtk_filter_test.py").expect("RTK adapter tests require python3");
+    assert_passed(out, "RTK adapter");
 }

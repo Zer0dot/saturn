@@ -36,25 +36,15 @@ pub enum ValidationError {
 /// Skill name regex check: lowercase kebab-case, ≤ 64 chars. Matches
 /// Claude's command-name convention.
 pub fn validate_skill_name(name: &str) -> Result<(), ValidationError> {
-    if name.is_empty() || name.len() > 64 {
+    let valid = name.len() <= 64
+        && name.starts_with(|c: char| c.is_ascii_lowercase())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+    if !valid {
         return Err(ValidationError::BadName {
             name: name.to_string(),
         });
-    }
-    let mut chars = name.chars();
-    let first = chars.next().unwrap();
-    if !first.is_ascii_lowercase() {
-        return Err(ValidationError::BadName {
-            name: name.to_string(),
-        });
-    }
-    for c in chars {
-        let ok = c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-';
-        if !ok {
-            return Err(ValidationError::BadName {
-                name: name.to_string(),
-            });
-        }
     }
     Ok(())
 }
@@ -156,20 +146,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn name_accepts_lowercase_kebab() {
-        assert!(validate_skill_name("release-notes").is_ok());
-        assert!(validate_skill_name("a").is_ok());
-        assert!(validate_skill_name("a1-b2-c3").is_ok());
-    }
-
-    #[test]
-    fn name_rejects_uppercase_underscore_leading_digit_too_long() {
-        assert!(validate_skill_name("Release-Notes").is_err());
-        assert!(validate_skill_name("release_notes").is_err());
-        assert!(validate_skill_name("1-leading-digit").is_err());
-        assert!(validate_skill_name("").is_err());
-        let too_long = "a".repeat(65);
-        assert!(validate_skill_name(&too_long).is_err());
+    fn names_are_short_ascii_lowercase_kebab() {
+        let (longest, too_long) = ("a".repeat(64), "a".repeat(65));
+        for (name, ok) in [
+            ("release-notes", true),
+            ("a", true),
+            ("a1-b2-c3", true),
+            (longest.as_str(), true),
+            ("Release-Notes", false),
+            ("release_notes", false),
+            ("1-leading-digit", false),
+            ("", false),
+            (too_long.as_str(), false),
+            ("a/b", false),
+            ("a.b", false),
+            ("..", false),
+            ("é", false),
+            ("aé", false),
+        ] {
+            assert_eq!(validate_skill_name(name).is_ok(), ok, "{name:?}");
+        }
     }
 
     #[test]

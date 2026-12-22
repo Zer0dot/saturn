@@ -3,30 +3,33 @@
 //! classifier downcasts), the backoff state machine, and the mid-turn
 //! `reconnecting` status plumbing.
 
+use axum::http::StatusCode;
 use futures::StreamExt;
-use saturn::db::{self, AgentStatus};
+use saturn::api::AppState;
+use saturn::config::ModelConfig;
+use saturn::db::{self, Agent, AgentStatus};
 use saturn::events::SystemEvent;
 use saturn::executor::llm_retry::{
     enter_reconnecting, exit_reconnecting, llm_failure_backoff, RetryState, MAX_AUTOMATIC_RETRIES,
 };
-use saturn::executor::ExecutorError;
+use saturn::executor::{ExecutorContext, ExecutorError};
 use saturn::interrupt::InterruptCause;
+use saturn::provider_keys::ProviderName;
+use serde_json::{json, Value};
+use sqlx::SqlitePool;
 use std::io::{Read, Write};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::sync::{broadcast, watch};
+use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
 
-fn client_for(base_url: String) -> genai::Client {
-    let resolver = genai::resolver::ServiceTargetResolver::from_resolver_fn(
-        move |mut t: genai::ServiceTarget| {
-            t.endpoint = genai::resolver::Endpoint::from_owned(base_url.clone());
-            t.auth = genai::resolver::AuthData::from_single("test-key".to_string());
-            Ok(t)
-        },
-    );
-    genai::Client::builder()
-        .with_service_target_resolver(resolver)
-        .build()
-        .expect("genai client builds")
-}
+use crate::common::{
+    agent_row, create_test_agent, create_test_message, drain, exec, llm_client, openai_chat_sse,
+    openai_tool_call, scalar, test_app_with_config_and_state, test_config, test_executor,
+    test_pool, wait_until, Api, Reply, WAIT_DEADLINE,
+};
+use crate::support::{app_as, set_executing};
 
 /// One-shot fake provider: accept a connection, read the request, write
 /// `response` verbatim, close. Returns the base URL to point genai at.
@@ -35,8 +38,7 @@ fn spawn_one_shot_server(response: Vec<u8>) -> String {
     let port = listener.local_addr().unwrap().port();
     std::thread::spawn(move || {
         if let Ok((mut sock, _)) = listener.accept() {
-            sock.set_read_timeout(Some(std::time::Duration::from_millis(500)))
-                .ok();
+            sock.set_read_timeout(Some(Duration::from_millis(500))).ok();
             let mut buf = [0u8; 65536];
             let mut seen = Vec::new();
             // Read until end-of-headers (request bodies here are tiny and
@@ -63,9 +65,12 @@ fn spawn_one_shot_server(response: Vec<u8>) -> String {
 
 /// Drive a streaming chat call and return the first error it surfaces —
 /// genai connects lazily, so even connect failures arrive as stream items.
-async fn first_stream_error(client: &genai::Client) -> genai::Error {
+async fn first_stream_error(endpoint: &str) -> genai::Error {
     let req = genai::chat::ChatRequest::new(vec![genai::chat::ChatMessage::user("hi")]);
-    match client.exec_chat_stream("claude-test", req, None).await {
+    match llm_client(endpoint)
+        .exec_chat_stream("claude-test", req, None)
+        .await
+    {
         Err(e) => e,
         Ok(mut resp) => loop {
             match resp.stream.next().await {
@@ -77,28 +82,17 @@ async fn first_stream_error(client: &genai::Client) -> genai::Error {
     }
 }
 
-fn http_response(status_line: &str, body: &str) -> Vec<u8> {
-    format!(
-        "HTTP/1.1 {status_line}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-        body.len()
-    )
-    .into_bytes()
-}
-
 /// Content-length larger than what's sent, then close: the reqwest body
 /// error is the reported "error decoding payload" failure mode.
 async fn mid_body_cut_error() -> genai::Error {
-    let response = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: 65536\r\n\r\nevent: message_start\ndata: {\"ty"
-        .as_bytes()
-        .to_vec();
-    let url = spawn_one_shot_server(response);
-    first_stream_error(&client_for(url)).await
+    let response = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: 65536\r\n\r\nevent: message_start\ndata: {\"ty";
+    first_stream_error(&spawn_one_shot_server(response.into())).await
 }
 
 fn overloaded_stream_error() -> genai::Error {
     genai::Error::ChatResponse {
         model_iden: genai::ModelIden::new(genai::adapter::AdapterKind::Anthropic, "claude-test"),
-        body: serde_json::json!({"type":"error","error":{"type":"overloaded_error"}}),
+        body: json!({"type":"error","error":{"type":"overloaded_error"}}),
     }
 }
 
@@ -106,23 +100,172 @@ async fn transport_error() -> genai::Error {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     drop(listener);
-    first_stream_error(&client_for(format!("http://127.0.0.1:{port}/"))).await
+    first_stream_error(&format!("http://127.0.0.1:{port}/")).await
 }
 
-async fn set_executing(pool: &sqlx::SqlitePool, id: &str) {
-    db::transition_agent_status(pool, id, AgentStatus::Idle, AgentStatus::Executing)
+async fn executing_agent(pool: &SqlitePool, title: &str) -> Agent {
+    let agent = create_test_agent(pool, title, None).await;
+    set_executing(pool, &agent.id).await;
+    agent
+}
+
+async fn reconnecting_agent(pool: &SqlitePool, title: &str) -> Agent {
+    let agent = executing_agent(pool, title).await;
+    enter_reconnecting(pool, &broadcast::channel(16).0, &agent.id).await;
+    agent
+}
+
+/// One `llm_failure_backoff` call with no interrupt and a throwaway channel.
+async fn backoff(
+    pool: &SqlitePool,
+    agent: &Agent,
+    error: genai::Error,
+    state: &mut RetryState,
+) -> Result<Option<InterruptCause>, ExecutorError> {
+    let events = broadcast::channel(64).0;
+    let (_interrupt, mut interrupts) = watch::channel(None);
+    llm_failure_backoff(pool, &events, &agent.id, error, state, &mut interrupts).await
+}
+
+async fn processed(pool: &SqlitePool, message_id: &str) -> bool {
+    let message = db::get_message(pool, message_id).await.unwrap();
+    message.expect("message exists").processed
+}
+
+/// Every history entry of `agent` serialized, for substring checks.
+async fn history_json(pool: &SqlitePool, agent: &str) -> Vec<String> {
+    let entries = db::get_history_entries(pool, agent, 20, 0, db::HistoryOrder::Asc)
+        .await
+        .unwrap();
+    entries.iter().map(Value::to_string).collect()
+}
+
+fn mentions(history: &[String], text: &str) -> bool {
+    history.iter().any(|entry| entry.contains(text))
+}
+
+async fn finalize(
+    state: &AppState,
+    agent: &Agent,
+    model: Option<&str>,
+    error: &ExecutorError,
+) -> Option<bool> {
+    saturn::dispatcher::finalize_terminal_outcome_with_binding(
+        &state.pool,
+        &state.events,
+        &state.config.workspace,
+        &state.interrupt_map,
+        &agent.id,
+        model,
+        None,
+        false,
+        error,
+    )
+    .await
+}
+
+fn executor(state: &AppState, model: &str, endpoint: &str) -> ExecutorContext {
+    test_executor(state, &state.config.resolve_model(model), endpoint)
+}
+
+/// Executor for the `old`/`new` config models without a stored OpenAI key, so
+/// only their `api_key_env` auth can pass the BYOK gate.
+fn switch_executor(state: &AppState, model: &str, endpoint: &str) -> ExecutorContext {
+    let ctx = executor(state, model, endpoint);
+    let mut keys = state.provider_keys.write().unwrap();
+    keys.remove(ProviderName::OpenAI);
+    ctx
+}
+
+/// Executor for a single-turn retry test: skills off, small compaction bar.
+fn retry_executor(state: &AppState, model: &str, endpoint: &str) -> ExecutorContext {
+    let mut ctx = executor(state, model, endpoint);
+    ctx.skills_config.enabled = false;
+    ctx.context_config.compact_threshold = 100_000;
+    ctx
+}
+
+/// App with OpenAI-adapter models `old` and `new` at `endpoint`, a logged-in
+/// user, and `title` pinned to `old`.
+async fn two_model_app(endpoint: &str, title: &str) -> (Api, AppState, Agent) {
+    let mut config = test_config();
+    for name in ["old", "new"] {
+        let model = ModelConfig {
+            adapter: "openai".into(),
+            model_name: name.into(),
+            endpoint: Some(endpoint.into()),
+            api_key_env: Some("MODEL_SWITCH_TEST_KEY".into()),
+            byok_provider: None,
+        };
+        config.models.insert(name.into(), model);
+    }
+    let (api, state) = app_as(config, &format!("{title}-user")).await;
+    let new = db::NewAgent {
+        model: Some("old"),
+        ..db::NewAgent::new(title)
+    };
+    let agent = db::create_agent(&state.pool, new).await.unwrap();
+    (api, state, agent)
+}
+
+async fn put_new_model(api: &Api, agent: &Agent) -> Reply {
+    let uri = format!("/api/v1/agents/{}", agent.id);
+    api.put(&uri, json!({"model":"new"})).await
+}
+
+/// Registers a live interrupt sender for `agent`, as the dispatcher does.
+fn register_interrupt(state: &AppState, agent: &Agent) -> watch::Receiver<Option<InterruptCause>> {
+    let (sender, receiver) = watch::channel(None);
+    let mut interrupts = state.interrupt_map.lock().unwrap();
+    interrupts.insert(agent.id.clone(), sender.into());
+    receiver
+}
+
+async fn wait_for_status(state: &AppState, agent: &Agent, status: AgentStatus, what: &str) {
+    wait_until(what, WAIT_DEADLINE, || async {
+        agent_row(&state.pool, &agent.id).await.status == status
+    })
+    .await;
+}
+
+/// Ends the interrupted turn and runs the next one on the stored model.
+async fn next_turn(state: &AppState, agent: &Agent, endpoint: &str) {
+    assert!(db::transition_turn_end_to_idle(&state.pool, &agent.id)
+        .await
+        .unwrap());
+    let updated = agent_row(&state.pool, &agent.id).await;
+    let model = updated.model.clone().unwrap();
+    let (_keep, interrupts) = watch::channel(None);
+    switch_executor(state, &model, endpoint)
+        .execute(updated, interrupts)
         .await
         .unwrap();
 }
 
+async fn serve(router: axum::Router) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/v1/", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    endpoint
+}
+
+fn sse(body: String) -> ResponseTemplate {
+    ResponseTemplate::new(200)
+        .insert_header("content-type", "text/event-stream")
+        .set_body_string(body)
+}
+
+fn requested_model(body: &[u8]) -> String {
+    let body: Value = serde_json::from_slice(body).unwrap();
+    body["model"].as_str().unwrap().to_string()
+}
+
 #[tokio::test]
 async fn transport_failure_enters_reconnecting_and_retries() {
-    let pool = crate::common::test_pool().await;
-    let agent = crate::common::create_test_agent(&pool, "worker", None).await;
-    set_executing(&pool, &agent.id).await;
-
+    let pool = test_pool().await;
+    let agent = executing_agent(&pool, "worker").await;
     let (tx, mut rx) = broadcast::channel::<SystemEvent>(64);
-    let (_itx, mut irx) = watch::channel::<Option<InterruptCause>>(None);
+    let (_itx, mut irx) = watch::channel(None);
     let mut state = RetryState::default();
 
     let out = llm_failure_backoff(
@@ -139,165 +282,70 @@ async fn transport_failure_enters_reconnecting_and_retries() {
     assert!(out.is_none(), "transport failure must signal retry");
     assert!(state.entered_reconnecting);
     assert_eq!(state.attempt, 1);
-    let row = db::get_agent(&pool, &agent.id).await.unwrap().unwrap();
-    assert_eq!(row.status, AgentStatus::Reconnecting);
-    let mut saw = false;
-    while let Ok(ev) = rx.try_recv() {
-        if let SystemEvent::AgentStatusChanged { ref id, ref status } = ev {
-            if id == &agent.id && status == "reconnecting" {
-                saw = true;
-            }
+    assert_eq!(
+        agent_row(&pool, &agent.id).await.status,
+        AgentStatus::Reconnecting
+    );
+    assert!(
+        drain(&mut rx).iter().any(|ev| matches!(ev,
+            SystemEvent::AgentStatusChanged { id, status }
+                if *id == agent.id && status == "reconnecting")),
+        "AgentStatusChanged{{reconnecting}} must fire"
+    );
+}
+
+/// Every retryable class surfaces its LLM error once the budget is spent:
+/// deterministic mid-body killers re-bill each retry and must not loop.
+#[tokio::test]
+async fn exhausted_retry_budget_surfaces_the_llm_error() {
+    let pool = test_pool().await;
+    for (error, executing, why) in [
+        (transport_error().await, false, "connect failure"),
+        (transport_error().await, true, "billed transport failure"),
+        (
+            mid_body_cut_error().await,
+            true,
+            "post-connect transport failure",
+        ),
+        (overloaded_stream_error(), true, "server overload"),
+    ] {
+        let agent = create_test_agent(&pool, why, None).await;
+        if executing {
+            set_executing(&pool, &agent.id).await;
         }
+        let mut state = RetryState {
+            attempt: MAX_AUTOMATIC_RETRIES,
+            ..Default::default()
+        };
+        let res = backoff(&pool, &agent, error, &mut state).await;
+        assert!(matches!(res, Err(ExecutorError::Llm(_))), "{why}: {res:?}");
     }
-    assert!(saw, "AgentStatusChanged{{reconnecting}} must fire");
-}
-
-#[tokio::test]
-async fn connect_failures_stop_after_three_retries() {
-    let pool = crate::common::test_pool().await;
-    let agent = crate::common::create_test_agent(&pool, "worker", None).await;
-    let (tx, _rx) = broadcast::channel::<SystemEvent>(64);
-    let (_itx, mut irx) = watch::channel::<Option<InterruptCause>>(None);
-    let mut state = RetryState {
-        attempt: MAX_AUTOMATIC_RETRIES,
-        ..Default::default()
-    };
-    let out = llm_failure_backoff(
-        &pool,
-        &tx,
-        &agent.id,
-        transport_error().await,
-        &mut state,
-        &mut irx,
-    )
-    .await;
-    assert!(matches!(out, Err(ExecutorError::Llm(_))));
-}
-
-#[tokio::test]
-async fn billed_transport_failures_are_bounded() {
-    // Deterministic mid-body killers (proxy write timeout) re-bill every
-    // retry: once over budget the failure must surface, not loop forever.
-    let pool = crate::common::test_pool().await;
-    let agent = crate::common::create_test_agent(&pool, "worker", None).await;
-    set_executing(&pool, &agent.id).await;
-
-    let (tx, _rx) = broadcast::channel::<SystemEvent>(64);
-    let (_itx, mut irx) = watch::channel::<Option<InterruptCause>>(None);
-    let mut state = RetryState {
-        attempt: MAX_AUTOMATIC_RETRIES,
-        ..Default::default()
-    };
-
-    let res = llm_failure_backoff(
-        &pool,
-        &tx,
-        &agent.id,
-        transport_error().await,
-        &mut state,
-        &mut irx,
-    )
-    .await;
-    assert!(
-        matches!(res, Err(ExecutorError::Llm(_))),
-        "over-budget billed-transport failure must surface the LLM error"
-    );
-}
-
-#[tokio::test]
-async fn post_connect_transport_is_billed_even_without_progress() {
-    // A first-byte/mid-body killer bills input tokens with zero streamed
-    // content; only connect-phase failures are provably free to retry.
-    let pool = crate::common::test_pool().await;
-    let agent = crate::common::create_test_agent(&pool, "worker", None).await;
-    set_executing(&pool, &agent.id).await;
-
-    let (tx, _rx) = broadcast::channel::<SystemEvent>(64);
-    let (_itx, mut irx) = watch::channel::<Option<InterruptCause>>(None);
-    let mut state = RetryState {
-        attempt: MAX_AUTOMATIC_RETRIES,
-        ..Default::default()
-    };
-
-    let res = llm_failure_backoff(
-        &pool,
-        &tx,
-        &agent.id,
-        mid_body_cut_error().await,
-        &mut state,
-        &mut irx,
-    )
-    .await;
-    assert!(
-        matches!(res, Err(ExecutorError::Llm(_))),
-        "post-connect transport failure must consume the billed budget"
-    );
-}
-
-#[tokio::test]
-async fn server_budget_exhaustion_becomes_fatal() {
-    let pool = crate::common::test_pool().await;
-    let agent = crate::common::create_test_agent(&pool, "worker", None).await;
-    set_executing(&pool, &agent.id).await;
-
-    let (tx, _rx) = broadcast::channel::<SystemEvent>(64);
-    let (_itx, mut irx) = watch::channel::<Option<InterruptCause>>(None);
-    let mut state = RetryState {
-        attempt: MAX_AUTOMATIC_RETRIES,
-        ..Default::default()
-    };
-
-    let res = llm_failure_backoff(
-        &pool,
-        &tx,
-        &agent.id,
-        overloaded_stream_error(),
-        &mut state,
-        &mut irx,
-    )
-    .await;
-    assert!(
-        matches!(res, Err(ExecutorError::Llm(_))),
-        "exhausted server budget must surface the LLM error"
-    );
 }
 
 #[tokio::test]
 async fn authentication_errors_halt_without_reconnecting() {
-    let pool = crate::common::test_pool().await;
-    let agent = crate::common::create_test_agent(&pool, "worker", None).await;
-    set_executing(&pool, &agent.id).await;
-    let (tx, _rx) = broadcast::channel::<SystemEvent>(64);
-    let (_itx, mut irx) = watch::channel::<Option<InterruptCause>>(None);
+    let pool = test_pool().await;
+    let agent = executing_agent(&pool, "worker").await;
     let mut state = RetryState::default();
     let err = genai::Error::RequiresApiKey {
         model_iden: genai::ModelIden::new(genai::adapter::AdapterKind::Anthropic, "claude-test"),
     };
-    let res = llm_failure_backoff(&pool, &tx, &agent.id, err, &mut state, &mut irx).await;
-    assert!(
-        matches!(res, Err(saturn::executor::ExecutorError::Llm(_))),
-        "{res:?}"
-    );
+    let res = backoff(&pool, &agent, err, &mut state).await;
+    assert!(matches!(res, Err(ExecutorError::Llm(_))), "{res:?}");
     assert!(!state.entered_reconnecting);
     assert_eq!(state.attempt, 0);
     assert_eq!(
-        db::get_agent(&pool, &agent.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .status,
+        agent_row(&pool, &agent.id).await.status,
         AgentStatus::Executing
     );
 }
 
 #[tokio::test]
 async fn latched_interrupt_short_circuits_backoff_wait() {
-    let pool = crate::common::test_pool().await;
-    let agent = crate::common::create_test_agent(&pool, "worker", None).await;
-    set_executing(&pool, &agent.id).await;
-
+    let pool = test_pool().await;
+    let agent = executing_agent(&pool, "worker").await;
     let (tx, _rx) = broadcast::channel::<SystemEvent>(64);
-    let (itx, mut irx) = watch::channel::<Option<InterruptCause>>(None);
+    let (itx, mut irx) = watch::channel(None);
     itx.send(Some(InterruptCause::OperatorStop)).unwrap();
     // Consume the change notification: the latched-value check must catch it.
     irx.borrow_and_update();
@@ -308,7 +356,7 @@ async fn latched_interrupt_short_circuits_backoff_wait() {
     };
 
     let out = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
+        Duration::from_secs(5),
         llm_failure_backoff(
             &pool,
             &tx,
@@ -324,37 +372,28 @@ async fn latched_interrupt_short_circuits_backoff_wait() {
     assert_eq!(out, Some(InterruptCause::OperatorStop));
 }
 
+/// The interrupt lands WHILE the backoff sleep is pending (the `changed()`
+/// select arm); the 50ms jitter floor guarantees the sleep is still pending.
+/// No paused clock: auto-advance trips sqlx's acquire timeout.
 #[tokio::test]
 async fn live_interrupt_during_backoff_sleep_wakes_immediately() {
-    // Interrupt lands WHILE the backoff sleep is pending (the `changed()`
-    // select arm, not the pre-sleep latch). The signal fires microseconds
-    // in; the 50ms jitter floor guarantees the sleep is still pending.
-    // (No paused clock — auto-advance trips sqlx's acquire timeout.)
-    let pool = crate::common::test_pool().await;
-    let agent = crate::common::create_test_agent(&pool, "worker", None).await;
-    set_executing(&pool, &agent.id).await;
+    let pool = test_pool().await;
+    let agent = executing_agent(&pool, "worker").await;
     let err = transport_error().await;
-
     let (tx, _rx) = broadcast::channel::<SystemEvent>(64);
-    let (itx, irx) = watch::channel::<Option<InterruptCause>>(None);
+    let (itx, mut irx) = watch::channel(None);
 
-    let agent_id = agent.id.clone();
     let handle = tokio::spawn(async move {
-        let mut state = RetryState {
-            attempt: 0,
-            ..Default::default()
-        };
-        let mut irx = irx;
-        llm_failure_backoff(&pool, &tx, &agent_id, err, &mut state, &mut irx).await
+        let mut state = RetryState::default();
+        llm_failure_backoff(&pool, &tx, &agent.id, err, &mut state, &mut irx).await
     });
-
     // Let the backoff register its sleep + watch before signaling.
     for _ in 0..8 {
         tokio::task::yield_now().await;
     }
     itx.send(Some(InterruptCause::OperatorStop)).unwrap();
 
-    let out = tokio::time::timeout(std::time::Duration::from_secs(10), handle)
+    let out = tokio::time::timeout(Duration::from_secs(10), handle)
         .await
         .expect("interrupt must beat the up-to-60s backoff sleep")
         .unwrap()
@@ -364,17 +403,18 @@ async fn live_interrupt_during_backoff_sleep_wakes_immediately() {
 
 #[tokio::test]
 async fn exit_reconnecting_restores_executing_and_emits() {
-    let pool = crate::common::test_pool().await;
-    let agent = crate::common::create_test_agent(&pool, "worker", None).await;
-    set_executing(&pool, &agent.id).await;
-
+    let pool = test_pool().await;
+    let agent = executing_agent(&pool, "worker").await;
     let (tx, mut rx) = broadcast::channel::<SystemEvent>(64);
     enter_reconnecting(&pool, &tx, &agent.id).await;
     exit_reconnecting(&pool, &tx, &agent.id).await;
 
-    let row = db::get_agent(&pool, &agent.id).await.unwrap().unwrap();
-    assert_eq!(row.status, AgentStatus::Executing);
-    let statuses: Vec<String> = std::iter::from_fn(|| rx.try_recv().ok())
+    assert_eq!(
+        agent_row(&pool, &agent.id).await.status,
+        AgentStatus::Executing
+    );
+    let statuses: Vec<String> = drain(&mut rx)
+        .into_iter()
         .filter_map(|ev| match ev {
             SystemEvent::AgentStatusChanged { id, status } if id == agent.id => Some(status),
             _ => None,
@@ -383,41 +423,27 @@ async fn exit_reconnecting_restores_executing_and_emits() {
     assert_eq!(statuses, ["reconnecting", "executing"]);
 }
 
+/// A turn dying out of a backoff must halt a reconnecting agent too, or it
+/// strands mid-turn forever.
 #[tokio::test]
 async fn reconnecting_agent_can_be_halted_into_errored() {
-    // Turn dies out of a backoff (fatal/budget): the halt path must cover
-    // the Reconnecting status too, or the agent strands mid-turn forever.
-    let pool = crate::common::test_pool().await;
-    let agent = crate::common::create_test_agent(&pool, "worker", None).await;
-    set_executing(&pool, &agent.id).await;
+    let pool = test_pool().await;
+    let agent = reconnecting_agent(&pool, "worker").await;
     let (tx, _rx) = broadcast::channel::<SystemEvent>(16);
-    enter_reconnecting(&pool, &tx, &agent.id).await;
-
     let ok = saturn::dispatcher::halt_agent_on_llm_error(&pool, &tx, &agent.id, "boom").await;
     assert!(ok);
-    let row = db::get_agent(&pool, &agent.id).await.unwrap().unwrap();
-    assert_eq!(row.status, AgentStatus::Errored);
+    assert_eq!(
+        agent_row(&pool, &agent.id).await.status,
+        AgentStatus::Errored
+    );
 }
 
 #[tokio::test]
 async fn turn_end_to_idle_covers_both_mid_turn_statuses() {
-    let pool = crate::common::test_pool().await;
-
-    let executing = crate::common::create_test_agent(&pool, "a", None).await;
-    set_executing(&pool, &executing.id).await;
-    assert!(db::transition_turn_end_to_idle(&pool, &executing.id)
-        .await
-        .unwrap());
-
-    let reconnecting = crate::common::create_test_agent(&pool, "b", None).await;
-    set_executing(&pool, &reconnecting.id).await;
-    let (tx, _rx) = broadcast::channel::<SystemEvent>(16);
-    enter_reconnecting(&pool, &tx, &reconnecting.id).await;
-    assert!(db::transition_turn_end_to_idle(&pool, &reconnecting.id)
-        .await
-        .unwrap());
-
-    let terminated = crate::common::create_test_agent(&pool, "c", None).await;
+    let pool = test_pool().await;
+    let executing = executing_agent(&pool, "a").await;
+    let reconnecting = reconnecting_agent(&pool, "b").await;
+    let terminated = create_test_agent(&pool, "c", None).await;
     db::transition_agent_status(
         &pool,
         &terminated.id,
@@ -426,337 +452,102 @@ async fn turn_end_to_idle_covers_both_mid_turn_statuses() {
     )
     .await
     .unwrap();
+
+    for agent in [&executing, &reconnecting] {
+        let ended = db::transition_turn_end_to_idle(&pool, &agent.id).await;
+        assert!(ended.unwrap(), "{}", agent.title);
+        assert_eq!(agent_row(&pool, &agent.id).await.status, AgentStatus::Idle);
+    }
     assert!(
         !db::transition_turn_end_to_idle(&pool, &terminated.id)
             .await
             .unwrap(),
         "terminated agents must not be revived by turn-end"
     );
-
-    for id in [&executing.id, &reconnecting.id] {
-        let row = db::get_agent(&pool, id).await.unwrap().unwrap();
-        assert_eq!(row.status, AgentStatus::Idle);
-    }
 }
 
+/// Process death mid-backoff must not strand agents in 'reconnecting'.
 #[tokio::test]
 async fn boot_reset_covers_reconnecting_agents() {
-    // Process death mid-backoff must not strand agents in 'reconnecting'.
-    let pool = crate::common::test_pool().await;
-    let agent = crate::common::create_test_agent(&pool, "worker", None).await;
-    set_executing(&pool, &agent.id).await;
-    let (tx, _rx) = broadcast::channel::<SystemEvent>(16);
-    enter_reconnecting(&pool, &tx, &agent.id).await;
-
-    let reset = db::reset_stuck_executing_agents(&pool).await.unwrap();
-    assert_eq!(reset, 1);
-    let row = db::get_agent(&pool, &agent.id).await.unwrap().unwrap();
-    assert_eq!(row.status, AgentStatus::Idle);
+    let pool = test_pool().await;
+    let agent = reconnecting_agent(&pool, "worker").await;
+    assert_eq!(db::reset_stuck_executing_agents(&pool).await.unwrap(), 1);
+    assert_eq!(agent_row(&pool, &agent.id).await.status, AgentStatus::Idle);
 }
 
+/// A reconnecting agent still occupies its dispatch slot — otherwise an
+/// outage would let the dispatcher over-dispatch every ready agent.
 #[tokio::test]
 async fn concurrency_count_includes_reconnecting() {
-    // A reconnecting agent still occupies its dispatch slot — otherwise an
-    // outage would let the dispatcher over-dispatch every ready agent.
-    let pool = crate::common::test_pool().await;
-    let a = crate::common::create_test_agent(&pool, "a", None).await;
-    set_executing(&pool, &a.id).await;
-    let b = crate::common::create_test_agent(&pool, "b", None).await;
-    set_executing(&pool, &b.id).await;
-    let (tx, _rx) = broadcast::channel::<SystemEvent>(16);
-    enter_reconnecting(&pool, &tx, &b.id).await;
-
+    let pool = test_pool().await;
+    executing_agent(&pool, "a").await;
+    reconnecting_agent(&pool, "b").await;
     assert_eq!(db::count_executing_agents(&pool).await.unwrap(), 2);
-}
-
-#[derive(Clone)]
-struct ModelSwitchResponder {
-    seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
-}
-
-impl wiremock::Respond for ModelSwitchResponder {
-    fn respond(&self, request: &wiremock::Request) -> wiremock::ResponseTemplate {
-        let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
-        let model = body["model"].as_str().unwrap().to_string();
-        self.seen.lock().unwrap().push(model.clone());
-        if model == "old" {
-            return wiremock::ResponseTemplate::new(503)
-                .set_body_json(serde_json::json!({"error":{"message":"retry me"}}));
-        }
-
-        let frame = |delta: serde_json::Value, finish: Option<&str>| {
-            serde_json::json!({
-                "id": "switch-ok",
-                "object": "chat.completion.chunk",
-                "created": 0,
-                "model": model,
-                "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
-            })
-        };
-        let body = [
-            format!(
-                "data: {}\n\n",
-                frame(serde_json::json!({"role":"assistant"}), None)
-            ),
-            format!(
-                "data: {}\n\n",
-                frame(serde_json::json!({"content":"new model answer"}), None)
-            ),
-            format!("data: {}\n\n", frame(serde_json::json!({}), Some("stop"))),
-            format!(
-                "data: {}\n\n",
-                serde_json::json!({
-                    "id": "switch-ok", "object": "chat.completion.chunk",
-                    "created": 0, "model": model, "choices": [],
-                    "usage": {"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}
-                })
-            ),
-            "data: [DONE]\n\n".to_string(),
-        ]
-        .concat();
-        wiremock::ResponseTemplate::new(200)
-            .insert_header("content-type", "text/event-stream")
-            .set_body_string(body)
-    }
-}
-
-fn switching_executor(
-    state: &saturn::api::AppState,
-    model: &str,
-    endpoint: String,
-) -> saturn::executor::ExecutorContext {
-    let resolver = genai::resolver::ServiceTargetResolver::from_resolver_fn(
-        move |mut target: genai::ServiceTarget| {
-            target.endpoint = genai::resolver::Endpoint::from_owned(endpoint.clone());
-            target.auth = genai::resolver::AuthData::from_single("test-key");
-            Ok(target)
-        },
-    );
-    let client = genai::Client::builder()
-        .with_service_target_resolver(resolver)
-        .build()
-        .expect("genai client builds");
-    let sandbox = std::sync::Arc::new(
-        saturn::tools::sandbox::SandboxPolicy::from_config(&state.config.tools.sandbox).unwrap(),
-    );
-    saturn::executor::ExecutorContext {
-        pool: state.pool.clone(),
-        model: std::sync::Arc::new(state.config.resolve_model(model)),
-        reasoning_effort: std::sync::Arc::new("off".into()),
-        tools_config: state.config.tools.clone(),
-        workspace_config: state.config.workspace.clone(),
-        mcp_config: state.config.mcp.clone(),
-        limits_config: state.config.limits.clone(),
-        skills_config: state.config.skills.clone(),
-        api_config: state.config.api.clone(),
-        context_config: state.config.context.clone(),
-        max_output_tokens: None,
-        max_output_override: None,
-        uploads_dir: state.config.uploads.dir.clone(),
-        events: state.events.clone(),
-        sandbox,
-        protected_paths: std::sync::Arc::new(
-            saturn::tools::protected::ProtectedPaths::from_config(&[]),
-        ),
-        client,
-        resolved_tiers: std::sync::Arc::new(state.tiers.read().unwrap().clone()),
-        workspace_dir: None,
-        shared_dir: None,
-        credential_key: state.credential_key.clone(),
-        mcp: state.mcp.clone(),
-        interrupt_map: state.interrupt_map.clone(),
-        provider_keys: state.provider_keys.clone(),
-        models_overrides: state.models_overrides.clone(),
-        model_context: Default::default(),
-        discovered_models: Default::default(),
-        scout_tracker: saturn::skills::scout::new_tracker(),
-        skills_prompt_cache: saturn::skills::prompt_cache::new_cache(),
-        sync_parked: saturn::skills::sync_wait::new_parked(),
-        demos: Default::default(),
-        watcher_runtime: state.watcher.clone(),
-        github_config: state.config.github.clone(),
-        github_token_cache: saturn::github_app::GithubTokenCache::new(),
-        token_ratio: Default::default(),
-        selfhost_native: false,
-        config: Default::default(),
-    }
 }
 
 #[tokio::test]
 async fn reconnect_model_change_retries_same_batch_only_on_new_model() {
-    use axum::http::Method;
-    use saturn::config::ModelConfig;
-    use tower::ServiceExt;
-    use wiremock::matchers::method;
-
-    let server = wiremock::MockServer::start().await;
-    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    wiremock::Mock::given(method("POST"))
-        .respond_with(ModelSwitchResponder { seen: seen.clone() })
+    let server = MockServer::start().await;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    Mock::given(method("POST"))
+        .respond_with(move |request: &wiremock::Request| {
+            let model = requested_model(&request.body);
+            log.lock().unwrap().push(model.clone());
+            if model == "old" {
+                return ResponseTemplate::new(503)
+                    .set_body_json(json!({"error":{"message":"retry me"}}));
+            }
+            sse(openai_chat_sse("new model answer", &[]))
+        })
         .mount(&server)
         .await;
-
-    let mut config = crate::common::test_config();
-    for name in ["old", "new"] {
-        config.models.insert(
-            name.into(),
-            ModelConfig {
-                adapter: "openai".into(),
-                model_name: name.into(),
-                endpoint: Some(format!("{}/v1/", server.uri())),
-                api_key_env: Some("MODEL_SWITCH_TEST_KEY".into()),
-                byok_provider: None,
-            },
-        );
-    }
-    let (app, state) = crate::common::test_app_with_config_and_state(config).await;
-    let cookie = crate::common::make_test_cookie(&app, "model-switcher")
-        .await
-        .unwrap();
-    let agent = db::create_agent(
-        &state.pool,
-        db::NewAgent {
-            model: Some("old"),
-            ..db::NewAgent::new("switcher")
-        },
-    )
-    .await
-    .unwrap();
-    let message = crate::common::create_test_message(&state.pool, &agent.id, "answer once").await;
+    let endpoint = format!("{}/v1/", server.uri());
+    let (api, state, agent) = two_model_app(&endpoint, "switcher").await;
+    let message = create_test_message(&state.pool, &agent.id, "answer once").await;
     set_executing(&state.pool, &agent.id).await;
 
-    let (interrupt_tx, interrupt_rx) = watch::channel(None);
-    state
-        .interrupt_map
-        .lock()
-        .unwrap()
-        .insert(agent.id.clone(), interrupt_tx.into());
-    let first_ctx = switching_executor(&state, "old", format!("{}/v1/", server.uri()));
+    let interrupts = register_interrupt(&state, &agent);
+    let first_ctx = switch_executor(&state, "old", &endpoint);
     let first_agent = agent.clone();
-    let first = tokio::spawn(async move { first_ctx.execute(first_agent, interrupt_rx).await });
+    let first = tokio::spawn(async move { first_ctx.execute(first_agent, interrupts).await });
+    let what = "old-model failure must enter reconnecting";
+    wait_for_status(&state, &agent, AgentStatus::Reconnecting, what).await;
 
-    tokio::time::timeout(std::time::Duration::from_secs(3), async {
-        loop {
-            if db::get_agent(&state.pool, &agent.id)
-                .await
-                .unwrap()
-                .unwrap()
-                .status
-                == AgentStatus::Reconnecting
-            {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("old-model failure must enter reconnecting");
-
-    let response = app
-        .oneshot(crate::common::json_req(
-            Method::PUT,
-            &format!("/api/v1/agents/{}", agent.id),
-            &cookie,
-            &serde_json::json!({"model":"new"}),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(response.status(), axum::http::StatusCode::OK);
-    let body = crate::common::body_json(response).await;
+    let body = put_new_model(&api, &agent).await.ok();
     assert_eq!(body["model"], "new", "PUT reports the selected model");
-
-    tokio::time::timeout(std::time::Duration::from_secs(3), first)
+    tokio::time::timeout(Duration::from_secs(3), first)
         .await
         .expect("model mutation must cancel the reconnect backoff")
         .unwrap()
         .unwrap();
     assert!(
-        !db::get_message(&state.pool, &message.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .processed,
+        !processed(&state.pool, &message.id).await,
         "the interrupted batch must remain queued for the new model"
     );
     assert_eq!(seen.lock().unwrap().as_slice(), ["old"]);
 
-    assert!(db::transition_turn_end_to_idle(&state.pool, &agent.id)
-        .await
-        .unwrap());
-    let updated = db::get_agent(&state.pool, &agent.id)
-        .await
-        .unwrap()
-        .unwrap();
-    let (_keep, next_interrupt) = watch::channel(None);
-    switching_executor(
-        &state,
-        updated.model.as_deref().unwrap(),
-        format!("{}/v1/", server.uri()),
-    )
-    .execute(updated, next_interrupt)
-    .await
-    .unwrap();
-
+    next_turn(&state, &agent, &endpoint).await;
     assert_eq!(seen.lock().unwrap().as_slice(), ["old", "new"]);
     assert!(
-        db::get_message(&state.pool, &message.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .processed,
+        processed(&state.pool, &message.id).await,
         "the successful new-model attempt consumes the original batch"
     );
-    let history = db::get_history_entries(&state.pool, &agent.id, 20, 0, db::HistoryOrder::Asc)
-        .await
-        .unwrap();
+    let history = history_json(&state.pool, &agent.id).await;
     assert_eq!(
-        history
-            .iter()
-            .filter(|entry| entry.to_string().contains("answer once"))
-            .count(),
+        history.iter().filter(|e| e.contains("answer once")).count(),
         1,
         "re-dispatch must reuse, not duplicate, the user history row"
     );
     assert!(
-        history
-            .iter()
-            .any(|entry| entry.to_string().contains("new model answer")),
+        mentions(&history, "new model answer"),
         "the new model's answer must land"
     );
 }
 
 #[tokio::test]
 async fn errored_agent_model_change_resumes_without_manual_retry() {
-    use axum::http::Method;
-    use saturn::config::ModelConfig;
-    use tower::ServiceExt;
-
-    let mut config = crate::common::test_config();
-    for name in ["old", "new"] {
-        config.models.insert(
-            name.into(),
-            ModelConfig {
-                adapter: "openai".into(),
-                model_name: name.into(),
-                endpoint: Some("http://127.0.0.1:1/v1/".into()),
-                api_key_env: Some("MODEL_SWITCH_TEST_KEY".into()),
-                byok_provider: None,
-            },
-        );
-    }
-    let (app, state) = crate::common::test_app_with_config_and_state(config).await;
-    let cookie = crate::common::make_test_cookie(&app, "errored-model-switcher")
-        .await
-        .unwrap();
-    let agent = db::create_agent(
-        &state.pool,
-        db::NewAgent {
-            model: Some("old"),
-            ..db::NewAgent::new("errored-switcher")
-        },
-    )
-    .await
-    .unwrap();
+    let (api, state, agent) = two_model_app("http://127.0.0.1:1/v1/", "errored-switcher").await;
     set_executing(&state.pool, &agent.id).await;
     assert!(
         db::set_agent_errored(&state.pool, &agent.id, "LLM error: old model refused")
@@ -764,279 +555,97 @@ async fn errored_agent_model_change_resumes_without_manual_retry() {
             .unwrap()
     );
 
-    let response = app
-        .oneshot(crate::common::json_req(
-            Method::PUT,
-            &format!("/api/v1/agents/{}", agent.id),
-            &cookie,
-            &serde_json::json!({"model":"new"}),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(response.status(), axum::http::StatusCode::OK);
-    let body = crate::common::body_json(response).await;
+    let body = put_new_model(&api, &agent).await.ok();
     assert_eq!(body["model"], "new");
     assert_eq!(body["status"], "idle");
     assert!(body["error_message"].is_null());
-
-    let stored = db::get_agent(&state.pool, &agent.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let stored = agent_row(&state.pool, &agent.id).await;
     assert_eq!(stored.status, AgentStatus::Idle);
     assert_eq!(stored.model.as_deref(), Some("new"));
     assert!(stored.error_message.is_none());
 }
 
-#[derive(Clone)]
-struct FinalizationRaceProvider {
-    old_requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    progress_sent: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
-}
-
-fn openai_frames(model: &str, text: &str) -> String {
-    let frame = |delta: serde_json::Value, finish: Option<&str>| {
-        serde_json::json!({
-            "id": "race-ok", "object": "chat.completion.chunk", "created": 0,
-            "model": model,
-            "choices": [{"index":0,"delta":delta,"finish_reason":finish}],
-        })
-    };
-    [
-        format!(
-            "data: {}\n\n",
-            frame(serde_json::json!({"role":"assistant"}), None)
-        ),
-        format!(
-            "data: {}\n\n",
-            frame(serde_json::json!({"content":text}), None)
-        ),
-        format!("data: {}\n\n", frame(serde_json::json!({}), Some("stop"))),
-        format!(
-            "data: {}\n\n",
-            serde_json::json!({
-                "id":"race-ok", "object":"chat.completion.chunk", "created":0,
-                "model":model, "choices":[],
-                "usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}
-            })
-        ),
-        "data: [DONE]\n\n".into(),
-    ]
-    .concat()
-}
-
-async fn finalization_race_provider(
-    axum::extract::State(state): axum::extract::State<FinalizationRaceProvider>,
-    request: axum::extract::Request,
-) -> axum::response::Response {
-    use axum::body::Body;
-    use axum::response::IntoResponse;
-
-    let bytes = axum::body::to_bytes(request.into_body(), 2_000_000)
-        .await
-        .unwrap();
-    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    let model = body["model"].as_str().unwrap().to_string();
-    state.seen.lock().unwrap().push(model.clone());
-    if model == "old"
-        && state
-            .old_requests
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-            == 0
-    {
-        return (
-            axum::http::StatusCode::SERVICE_UNAVAILABLE,
-            axum::Json(serde_json::json!({"error":{"message":"retry me"}})),
-        )
-            .into_response();
-    }
-
-    let text = if model == "old" {
-        state
-            .progress_sent
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        "stale old answer"
-    } else {
-        "fresh new answer"
-    };
-    axum::response::Response::builder()
-        .header("content-type", "text/event-stream")
-        .body(Body::from(openai_frames(&model, text)))
-        .unwrap()
-}
-
 #[tokio::test]
 async fn model_put_linearizes_before_recovered_old_attempt_finalization() {
-    use axum::http::Method;
-    use saturn::config::ModelConfig;
-    use tower::ServiceExt;
-
-    let provider_state = FinalizationRaceProvider {
-        old_requests: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        progress_sent: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        seen: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
-    };
-    let provider = axum::Router::new()
-        .fallback(finalization_race_provider)
-        .with_state(provider_state.clone());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let endpoint = format!("http://{}/v1/", listener.local_addr().unwrap());
-    let provider_task = tokio::spawn(async move { axum::serve(listener, provider).await.unwrap() });
-
-    let mut config = crate::common::test_config();
-    for name in ["old", "new"] {
-        config.models.insert(
-            name.into(),
-            ModelConfig {
-                adapter: "openai".into(),
-                model_name: name.into(),
-                endpoint: Some(endpoint.clone()),
-                api_key_env: Some("MODEL_SWITCH_TEST_KEY".into()),
-                byok_provider: None,
-            },
-        );
-    }
-    let (app, state) = crate::common::test_app_with_config_and_state(config).await;
-    let cookie = crate::common::make_test_cookie(&app, "finalization-racer-user")
-        .await
-        .unwrap();
-    let agent = db::create_agent(
-        &state.pool,
-        db::NewAgent {
-            model: Some("old"),
-            ..db::NewAgent::new("finalization-racer")
-        },
-    )
-    .await
-    .unwrap();
-    let message = crate::common::create_test_message(&state.pool, &agent.id, "race once").await;
-    set_executing(&state.pool, &agent.id).await;
-    let (interrupt_tx, interrupt_rx) = watch::channel(None);
-    state
-        .interrupt_map
-        .lock()
-        .unwrap()
-        .insert(agent.id.clone(), interrupt_tx.into());
-    let first_ctx = switching_executor(&state, "old", endpoint.clone());
-    let first_agent = agent.clone();
-    let first = tokio::spawn(async move { first_ctx.execute(first_agent, interrupt_rx).await });
-
-    tokio::time::timeout(std::time::Duration::from_secs(3), async {
-        loop {
-            if db::get_agent(&state.pool, &agent.id)
-                .await
-                .unwrap()
-                .unwrap()
-                .status
-                == AgentStatus::Reconnecting
-            {
-                break;
+    let server = MockServer::start().await;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let progress_sent = Arc::new(AtomicBool::new(false));
+    let (log, progress) = (seen.clone(), progress_sent.clone());
+    let old_requests = AtomicUsize::new(0);
+    Mock::given(method("POST"))
+        .respond_with(move |request: &wiremock::Request| {
+            let model = requested_model(&request.body);
+            log.lock().unwrap().push(model.clone());
+            if model != "old" {
+                return sse(openai_chat_sse("fresh new answer", &[]));
             }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("first old request must enter reconnecting");
+            if old_requests.fetch_add(1, Ordering::SeqCst) == 0 {
+                return ResponseTemplate::new(503)
+                    .set_body_json(json!({"error":{"message":"retry me"}}));
+            }
+            progress.store(true, Ordering::SeqCst);
+            sse(openai_chat_sse("stale old answer", &[]))
+        })
+        .mount(&server)
+        .await;
+    let endpoint = format!("{}/v1/", server.uri());
+    let (api, state, agent) = two_model_app(&endpoint, "finalization-racer").await;
+    let message = create_test_message(&state.pool, &agent.id, "race once").await;
+    set_executing(&state.pool, &agent.id).await;
+    let interrupts = register_interrupt(&state, &agent);
+    let first_ctx = switch_executor(&state, "old", &endpoint);
+    let first_agent = agent.clone();
+    let first = tokio::spawn(async move { first_ctx.execute(first_agent, interrupts).await });
+    let what = "first old request must enter reconnecting";
+    wait_for_status(&state, &agent, AgentStatus::Reconnecting, what).await;
 
     let gate = saturn::interrupt::lock_finalization(&state.interrupt_map, &agent.id)
         .await
         .unwrap();
-    let put_app = app.clone();
-    let put_id = agent.id.clone();
-    let put = tokio::spawn(async move {
-        put_app
-            .oneshot(crate::common::json_req(
-                Method::PUT,
-                &format!("/api/v1/agents/{put_id}"),
-                &cookie,
-                &serde_json::json!({"model":"new"}),
-            ))
-            .await
-            .unwrap()
-    });
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-
-    tokio::time::timeout(std::time::Duration::from_secs(3), async {
-        while !provider_state
-            .progress_sent
-            .load(std::sync::atomic::Ordering::SeqCst)
-        {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("old retry must recover and produce a final response");
-    tokio::time::timeout(std::time::Duration::from_secs(3), async {
-        loop {
-            if db::get_agent(&state.pool, &agent.id)
-                .await
-                .unwrap()
-                .unwrap()
-                .status
-                == AgentStatus::Executing
-            {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("real stream progress must restore executing before finalization");
+    let (put_api, put_agent) = (api.clone(), agent.clone());
+    let put = tokio::spawn(async move { put_new_model(&put_api, &put_agent).await });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    wait_until(
+        "old retry must recover and produce a final response",
+        WAIT_DEADLINE,
+        || async { progress_sent.load(Ordering::SeqCst) },
+    )
+    .await;
+    let what = "real stream progress must restore executing before finalization";
+    wait_for_status(&state, &agent, AgentStatus::Executing, what).await;
 
     drop(gate);
-    let response = put.await.unwrap();
-    assert_eq!(response.status(), axum::http::StatusCode::OK);
-    tokio::time::timeout(std::time::Duration::from_secs(3), first)
+    put.await.unwrap().is(StatusCode::OK);
+    tokio::time::timeout(Duration::from_secs(3), first)
         .await
         .expect("stale old finalization must yield to the model PUT")
         .unwrap()
         .unwrap();
     assert!(
-        !db::get_message(&state.pool, &message.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .processed,
+        !processed(&state.pool, &message.id).await,
         "the recovered old attempt must not consume the batch"
     );
-    let history = db::get_history_entries(&state.pool, &agent.id, 20, 0, db::HistoryOrder::Asc)
-        .await
-        .unwrap();
     assert!(
-        !history
-            .iter()
-            .any(|entry| entry.to_string().contains("stale old answer")),
+        !mentions(
+            &history_json(&state.pool, &agent.id).await,
+            "stale old answer"
+        ),
         "the old answer must not persist after the accepted model change"
     );
 
-    assert!(db::transition_turn_end_to_idle(&state.pool, &agent.id)
-        .await
-        .unwrap());
-    let updated = db::get_agent(&state.pool, &agent.id)
-        .await
-        .unwrap()
-        .unwrap();
-    let (_keep, next_interrupt) = watch::channel(None);
-    switching_executor(&state, "new", endpoint)
-        .execute(updated, next_interrupt)
-        .await
-        .unwrap();
-    assert_eq!(
-        provider_state.seen.lock().unwrap().as_slice(),
-        ["old", "old", "new"]
-    );
-    provider_task.abort();
+    next_turn(&state, &agent, &endpoint).await;
+    assert_eq!(seen.lock().unwrap().as_slice(), ["old", "old", "new"]);
 }
 
 #[derive(Clone)]
 struct FatalRaceProvider {
-    old_requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    fatal_started: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    release_fatal: std::sync::Arc<tokio::sync::Notify>,
-    seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    old_requests: Arc<AtomicUsize>,
+    fatal_started: Arc<AtomicBool>,
+    release_fatal: Arc<tokio::sync::Notify>,
+    seen: Arc<Mutex<Vec<String>>>,
 }
 
+/// Old: three 503s, then a 400 held until `release_fatal`; new: a reply.
 async fn fatal_race_provider(
     axum::extract::State(state): axum::extract::State<FatalRaceProvider>,
     request: axum::extract::Request,
@@ -1046,278 +655,125 @@ async fn fatal_race_provider(
     let bytes = axum::body::to_bytes(request.into_body(), 2_000_000)
         .await
         .unwrap();
-    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    let model = body["model"].as_str().unwrap().to_string();
+    let model = requested_model(&bytes);
     state.seen.lock().unwrap().push(model.clone());
-    if model == "old" {
-        let attempt = state
-            .old_requests
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        if attempt < 3 {
-            return (
-                axum::http::StatusCode::SERVICE_UNAVAILABLE,
-                axum::Json(serde_json::json!({"error":{"message":"retry me"}})),
-            )
-                .into_response();
-        }
-        if attempt == 3 {
-            state
-                .fatal_started
-                .store(true, std::sync::atomic::Ordering::SeqCst);
-            state.release_fatal.notified().await;
-        }
-        return (
-            axum::http::StatusCode::BAD_REQUEST,
-            axum::Json(serde_json::json!({"error":{"message":"old fatal"}})),
-        )
-            .into_response();
+    if model != "old" {
+        let body = openai_chat_sse("fresh after stale fatal", &[]);
+        return ([("content-type", "text/event-stream")], body).into_response();
     }
-
-    axum::response::Response::builder()
-        .header("content-type", "text/event-stream")
-        .body(axum::body::Body::from(openai_frames(
-            &model,
-            "fresh after stale fatal",
-        )))
-        .unwrap()
+    let attempt = state.old_requests.fetch_add(1, Ordering::SeqCst);
+    if attempt < 3 {
+        let body = axum::Json(json!({"error":{"message":"retry me"}}));
+        return (StatusCode::SERVICE_UNAVAILABLE, body).into_response();
+    }
+    if attempt == 3 {
+        state.fatal_started.store(true, Ordering::SeqCst);
+        state.release_fatal.notified().await;
+    }
+    let body = axum::Json(json!({"error":{"message":"old fatal"}}));
+    (StatusCode::BAD_REQUEST, body).into_response()
 }
 
 #[tokio::test]
 async fn accepted_model_put_supersedes_recovered_old_fatal_response() {
-    use axum::http::Method;
-    use saturn::config::ModelConfig;
-    use tower::ServiceExt;
-
     let provider_state = FatalRaceProvider {
-        old_requests: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        fatal_started: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        release_fatal: std::sync::Arc::new(tokio::sync::Notify::new()),
-        seen: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+        old_requests: Default::default(),
+        fatal_started: Default::default(),
+        release_fatal: Default::default(),
+        seen: Default::default(),
     };
-    let provider = axum::Router::new()
+    let router = axum::Router::new()
         .fallback(fatal_race_provider)
         .with_state(provider_state.clone());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let endpoint = format!("http://{}/v1/", listener.local_addr().unwrap());
-    let provider_task = tokio::spawn(async move { axum::serve(listener, provider).await.unwrap() });
-
-    let mut config = crate::common::test_config();
-    for name in ["old", "new"] {
-        config.models.insert(
-            name.into(),
-            ModelConfig {
-                adapter: "openai".into(),
-                model_name: name.into(),
-                endpoint: Some(endpoint.clone()),
-                api_key_env: Some("MODEL_SWITCH_TEST_KEY".into()),
-                byok_provider: None,
-            },
-        );
-    }
-    let (app, state) = crate::common::test_app_with_config_and_state(config).await;
-    let cookie = crate::common::make_test_cookie(&app, "fatal-racer-user")
-        .await
-        .unwrap();
-    let agent = db::create_agent(
-        &state.pool,
-        db::NewAgent {
-            model: Some("old"),
-            ..db::NewAgent::new("fatal-racer")
-        },
-    )
-    .await
-    .unwrap();
-    let message = crate::common::create_test_message(&state.pool, &agent.id, "survive fatal").await;
+    let endpoint = serve(router).await;
+    let (api, state, agent) = two_model_app(&endpoint, "fatal-racer").await;
+    let message = create_test_message(&state.pool, &agent.id, "survive fatal").await;
     set_executing(&state.pool, &agent.id).await;
-    let (interrupt_tx, interrupt_rx) = watch::channel(None);
-    state
-        .interrupt_map
-        .lock()
-        .unwrap()
-        .insert(agent.id.clone(), interrupt_tx.into());
-    let first_ctx = switching_executor(&state, "old", endpoint.clone());
+    let interrupts = register_interrupt(&state, &agent);
+    let first_ctx = switch_executor(&state, "old", &endpoint);
     let first_agent = agent.clone();
-    let first = tokio::spawn(async move { first_ctx.execute(first_agent, interrupt_rx).await });
+    let first = tokio::spawn(async move { first_ctx.execute(first_agent, interrupts).await });
 
-    tokio::time::timeout(std::time::Duration::from_secs(12), async {
-        while !provider_state
-            .fatal_started
-            .load(std::sync::atomic::Ordering::SeqCst)
-        {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("old retry must reach its pending fatal response");
+    wait_until(
+        "old retry must reach its pending fatal response",
+        Duration::from_secs(30),
+        || async { provider_state.fatal_started.load(Ordering::SeqCst) },
+    )
+    .await;
     assert_eq!(
-        db::get_agent(&state.pool, &agent.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .status,
+        agent_row(&state.pool, &agent.id).await.status,
         AgentStatus::Reconnecting
     );
 
     provider_state.release_fatal.notify_one();
-    let old_error = tokio::time::timeout(std::time::Duration::from_secs(3), first)
+    let old_error = tokio::time::timeout(Duration::from_secs(3), first)
         .await
         .expect("old fatal classification must finish")
         .unwrap()
         .expect_err("old fatal response must reach the deferred terminal boundary");
-    let before_put = db::get_history_entries(&state.pool, &agent.id, 20, 0, db::HistoryOrder::Asc)
-        .await
-        .unwrap();
     assert!(
-        !before_put
-            .iter()
-            .any(|entry| entry.to_string().contains("could not be completed")),
+        !mentions(
+            &history_json(&state.pool, &agent.id).await,
+            "could not be completed"
+        ),
         "classification must not publish before the gated terminal boundary"
     );
 
-    let response = app
-        .oneshot(crate::common::json_req(
-            Method::PUT,
-            &format!("/api/v1/agents/{}", agent.id),
-            &cookie,
-            &serde_json::json!({"model":"new"}),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    put_new_model(&api, &agent).await.is(StatusCode::OK);
     assert!(
-        saturn::dispatcher::finalize_terminal_outcome_with_binding(
-            &state.pool,
-            &state.events,
-            &state.config.workspace,
-            &state.interrupt_map,
-            &agent.id,
-            Some("old"),
-            None,
-            false,
-            &old_error,
-        )
-        .await
-        .is_none(),
+        finalize(&state, &agent, Some("old"), &old_error)
+            .await
+            .is_none(),
         "PUT committed after classification must stale the deferred outcome"
     );
     state.interrupt_map.lock().unwrap().remove(&agent.id);
 
-    assert!(
-        !db::get_message(&state.pool, &message.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .processed
-    );
+    assert!(!processed(&state.pool, &message.id).await);
     assert_ne!(
-        db::get_agent(&state.pool, &agent.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .status,
+        agent_row(&state.pool, &agent.id).await.status,
         AgentStatus::Errored,
         "the stale old fatal response must not halt the agent"
     );
-    let history = db::get_history_entries(&state.pool, &agent.id, 20, 0, db::HistoryOrder::Asc)
-        .await
-        .unwrap();
     assert!(
-        !history
-            .iter()
-            .any(|entry| entry.to_string().contains("old fatal")),
+        !mentions(&history_json(&state.pool, &agent.id).await, "old fatal"),
         "the superseded fatal response must not leave a terminal notice"
     );
 
-    assert!(db::transition_turn_end_to_idle(&state.pool, &agent.id)
-        .await
-        .unwrap());
-    let updated = db::get_agent(&state.pool, &agent.id)
-        .await
-        .unwrap()
-        .unwrap();
-    let (_keep, next_interrupt) = watch::channel(None);
-    switching_executor(&state, "new", endpoint)
-        .execute(updated, next_interrupt)
-        .await
-        .unwrap();
+    next_turn(&state, &agent, &endpoint).await;
     assert_eq!(
         provider_state.seen.lock().unwrap().as_slice(),
         ["old", "old", "old", "old", "new"]
     );
-    provider_task.abort();
 }
 
 #[tokio::test]
 async fn terminal_stop_beats_model_put_and_old_fatal_boundary() {
-    use axum::http::Method;
-    use saturn::config::ModelConfig;
-    use tower::ServiceExt;
-
-    let mut config = crate::common::test_config();
-    for name in ["old", "new"] {
-        config.models.insert(
-            name.into(),
-            ModelConfig {
-                adapter: "openai".into(),
-                model_name: name.into(),
-                endpoint: Some("http://127.0.0.1:1/v1/".into()),
-                api_key_env: Some("MODEL_SWITCH_TEST_KEY".into()),
-                byok_provider: None,
-            },
-        );
-    }
-    let (app, state) = crate::common::test_app_with_config_and_state(config).await;
-    let cookie = crate::common::make_test_cookie(&app, "terminal-racer-user")
-        .await
-        .unwrap();
-    let agent = db::create_agent(
-        &state.pool,
-        db::NewAgent {
-            model: Some("old"),
-            ..db::NewAgent::new("terminal-racer")
-        },
-    )
-    .await
-    .unwrap();
-    let message =
-        crate::common::create_test_message(&state.pool, &agent.id, "stop this batch").await;
+    let endpoint = "http://127.0.0.1:1/v1/";
+    let (api, state, agent) = two_model_app(endpoint, "terminal-racer").await;
+    let message = create_test_message(&state.pool, &agent.id, "stop this batch").await;
     set_executing(&state.pool, &agent.id).await;
     let (events, _events_rx) = broadcast::channel(32);
     enter_reconnecting(&state.pool, &events, &agent.id).await;
-
-    let (interrupt_tx, mut interrupt_rx) = watch::channel(None);
-    state
-        .interrupt_map
-        .lock()
-        .unwrap()
-        .insert(agent.id.clone(), interrupt_tx.into());
+    let mut interrupts = register_interrupt(&state, &agent);
     saturn::interrupt::signal(
         &state.interrupt_map,
         &agent.id,
         InterruptCause::OperatorStop,
     );
 
-    let response = app
-        .oneshot(crate::common::json_req(
-            Method::PUT,
-            &format!("/api/v1/agents/{}", agent.id),
-            &cookie,
-            &serde_json::json!({"model":"new"}),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    put_new_model(&api, &agent).await.is(StatusCode::OK);
     assert_eq!(
-        saturn::executor::llm_retry::latched_interrupt(&interrupt_rx),
+        saturn::executor::llm_retry::latched_interrupt(&interrupts),
         Some(InterruptCause::OperatorStop),
         "ModelChanged must not replace the terminal stop"
     );
 
-    let fatal_url = spawn_one_shot_server(http_response(
-        "400 Bad Request",
-        r#"{"error":{"type":"invalid_request_error"}}"#,
-    ));
-    let fatal = first_stream_error(&client_for(fatal_url)).await;
+    let body = r#"{"error":{"type":"invalid_request_error"}}"#;
+    let response = format!(
+        "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let fatal = first_stream_error(&spawn_one_shot_server(response.into_bytes())).await;
     let mut retry = RetryState {
         entered_reconnecting: true,
         ..Default::default()
@@ -1328,60 +784,44 @@ async fn terminal_stop_beats_model_put_and_old_fatal_boundary() {
         &agent.id,
         fatal,
         &mut retry,
-        &mut interrupt_rx,
+        &mut interrupts,
     )
     .await
     .unwrap();
     assert_eq!(outcome, Some(InterruptCause::OperatorStop));
 
-    let updated = db::get_agent(&state.pool, &agent.id)
-        .await
-        .unwrap()
-        .unwrap();
-    switching_executor(&state, "new", "http://127.0.0.1:1/v1/".into())
-        .execute(updated, interrupt_rx)
+    let updated = agent_row(&state.pool, &agent.id).await;
+    switch_executor(&state, "new", endpoint)
+        .execute(updated, interrupts)
         .await
         .unwrap();
     assert!(
-        db::get_message(&state.pool, &message.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .processed,
+        processed(&state.pool, &message.id).await,
         "OperatorStop must consume rather than revive the interrupted batch"
     );
-    let history = db::get_history_entries(&state.pool, &agent.id, 20, 0, db::HistoryOrder::Asc)
-        .await
-        .unwrap();
+    let history = history_json(&state.pool, &agent.id).await;
     assert!(
-        history
-            .iter()
-            .any(|entry| entry.to_string().contains("Turn stopped by operator")),
+        mentions(&history, "Turn stopped by operator"),
         "terminal stop framing must survive the competing model change"
     );
     assert!(
-        !history
-            .iter()
-            .any(|entry| entry.to_string().contains("could not be completed")),
+        !mentions(&history, "could not be completed"),
         "the old fatal outcome must not replace the terminal interrupt"
     );
 }
 
 fn anthropic_refusal_frames() -> String {
-    [
-        ("message_start", serde_json::json!({"type":"message_start", "message":{"id":"refusal", "type":"message", "role":"assistant", "model":"claude-test", "content":[], "usage":{"input_tokens":1,"output_tokens":0}}})),
-        ("message_delta", serde_json::json!({"type":"message_delta", "delta":{"stop_reason":"refusal"}, "usage":{"output_tokens":0}})),
-        ("message_stop", serde_json::json!({"type":"message_stop"})),
-    ].into_iter().map(|(event, data)| format!("event: {event}\ndata: {data}\n\n")).collect()
+    crate::common::sse_events(&[
+        json!({"type":"message_start", "message":{"id":"refusal", "type":"message", "role":"assistant", "model":"claude-test", "content":[], "usage":{"input_tokens":1,"output_tokens":0}}}),
+        json!({"type":"message_delta", "delta":{"stop_reason":"refusal"}, "usage":{"output_tokens":0}}),
+        json!({"type":"message_stop"}),
+    ])
 }
 
+/// Transient failures get four attempts with a byte-identical request;
+/// 400/401/parse get one; the provider error body is never stored.
 #[tokio::test]
 async fn transient_failures_get_four_attempts_and_preserve_the_request() {
-    use std::sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc,
-    };
-    use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
     for failure in [
         "resolve", "400", "401", "503", "parse", "eof", "refusal", "mixed",
     ] {
@@ -1402,30 +842,20 @@ async fn transient_failures_get_four_attempts_and_preserve_the_request() {
                     failure
                 };
                 match kind {
-                    "refusal" => ResponseTemplate::new(200)
-                        .insert_header("content-type", "text/event-stream")
-                        .set_body_string(anthropic_refusal_frames()),
-                    "parse" => ResponseTemplate::new(200)
-                        .insert_header("content-type", "text/event-stream")
-                        .set_body_string("data: {invalid-json\n\n"),
-                    "eof" => ResponseTemplate::new(200)
-                        .insert_header("content-type", "text/event-stream")
-                        .set_body_string(""),
+                    "refusal" => sse(anthropic_refusal_frames()),
+                    "parse" => sse("data: {invalid-json\n\n".into()),
+                    "eof" => sse(String::new()),
                     code => ResponseTemplate::new(code.parse::<u16>().unwrap()).set_body_json(
-                        serde_json::json!({"error":{"message":"refused"},"echo":"PRIVATE-ERROR-BODY"}),
+                        json!({"error":{"message":"refused"},"echo":"PRIVATE-ERROR-BODY"}),
                     ),
                 }
             })
             .mount(&server)
             .await;
-        let (_app, state) =
-            crate::common::test_app_with_config_and_state(crate::common::test_config()).await;
-        let agent = crate::common::create_test_agent(&state.pool, "retry-all", None).await;
-        let message =
-            crate::common::create_test_message(&state.pool, &agent.id, "preserve this request")
-                .await;
-        set_executing(&state.pool, &agent.id).await;
-        let mut ctx = switching_executor(&state, model, format!("{}/", server.uri()));
+        let (_app, state) = test_app_with_config_and_state(test_config()).await;
+        let agent = executing_agent(&state.pool, "retry-all").await;
+        let message = create_test_message(&state.pool, &agent.id, "preserve this request").await;
+        let mut ctx = retry_executor(&state, model, &format!("{}/", server.uri()));
         if failure == "resolve" {
             let attempts = attempts.clone();
             let resolver = genai::resolver::ServiceTargetResolver::from_resolver_fn(
@@ -1439,20 +869,11 @@ async fn transient_failures_get_four_attempts_and_preserve_the_request() {
                 .build()
                 .unwrap();
         }
-        ctx.skills_config.enabled = false;
-        ctx.context_config.compact_threshold = 100_000;
-        for provider in [
-            saturn::provider_keys::ProviderName::OpenAI,
-            saturn::provider_keys::ProviderName::Anthropic,
-        ] {
-            ctx.provider_keys
-                .write()
-                .unwrap()
-                .set(provider, "fixture-key".into());
-        }
         let (_sender, receiver) = watch::channel(None);
-        let result = ctx.execute(agent.clone(), receiver).await;
-        let error = result.expect_err(failure);
+        let error = ctx
+            .execute(agent.clone(), receiver)
+            .await
+            .expect_err(failure);
         match failure {
             "refusal" => assert!(matches!(error, ExecutorError::Refusal { .. }), "{error:?}"),
             "eof" | "mixed" => assert!(
@@ -1468,96 +889,69 @@ async fn transient_failures_get_four_attempts_and_preserve_the_request() {
         };
         assert_eq!(attempts.load(Ordering::SeqCst), expected, "{failure}");
         let requests = server.received_requests().await.unwrap();
-        assert_eq!(
-            requests.len(),
-            if failure == "resolve" { 0 } else { expected }
-        );
+        let sent = if failure == "resolve" { 0 } else { expected };
+        assert_eq!(requests.len(), sent, "{failure}");
         for request in requests.iter().skip(1) {
             assert_eq!(
                 request.body, requests[0].body,
                 "{failure}: retry changed prompt/model"
             );
-            assert_eq!(
-                request.headers.get("authorization"),
-                requests[0].headers.get("authorization")
-            );
-            assert_eq!(
-                request.headers.get("x-api-key"),
-                requests[0].headers.get("x-api-key")
-            );
+            for header in ["authorization", "x-api-key"] {
+                assert_eq!(
+                    request.headers.get(header),
+                    requests[0].headers.get(header),
+                    "{failure}: {header}"
+                );
+            }
         }
-        assert!(
-            !db::get_message(&state.pool, &message.id)
-                .await
-                .unwrap()
-                .unwrap()
-                .processed
-        );
+        assert!(!processed(&state.pool, &message.id).await, "{failure}");
         let history = db::get_history_messages(&state.pool, &agent.id)
             .await
             .unwrap();
-        assert!(!serde_json::to_string(&history)
-            .unwrap()
-            .contains("PRIVATE-ERROR-BODY"));
+        assert!(
+            !serde_json::to_string(&history)
+                .unwrap()
+                .contains("PRIVATE-ERROR-BODY"),
+            "{failure}"
+        );
     }
 }
 
 #[tokio::test]
 async fn fourth_provider_attempt_can_complete_without_replaying_a_tool() {
-    use std::sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc,
-    };
-    use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+    let (_app, state) = test_app_with_config_and_state(test_config()).await;
+    let target = create_test_agent(&state.pool, "recipient", None).await;
+    let args = json!({"to_agent":target.id,"payload":"one effect only"});
+    let tool_round = openai_chat_sse(
+        "",
+        &[openai_tool_call(0, "call_once", "send_message", args)],
+    );
     let server = MockServer::start().await;
     let attempts = Arc::new(AtomicUsize::new(0));
     let count = attempts.clone();
-    let (_app, state) =
-        crate::common::test_app_with_config_and_state(crate::common::test_config()).await;
-    let target = crate::common::create_test_agent(&state.pool, "recipient", None).await;
-    let target_id = target.id.clone();
-    Mock::given(method("POST")).respond_with(move |_: &wiremock::Request| {
-        let number = count.fetch_add(1, Ordering::SeqCst);
-        let body = match number {
-            0 => {
-                let delta = serde_json::json!({"tool_calls":[{"index":0,"id":"call_once","type":"function","function":{"name":"send_message","arguments":serde_json::json!({"to_agent":target_id,"payload":"one effect only"}).to_string()}}]});
-                format!("data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
-                    serde_json::json!({"id":"tool", "object":"chat.completion.chunk","choices":[{"index":0,"delta":delta,"finish_reason":null}]}),
-                    serde_json::json!({"id":"tool", "object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}))
+    Mock::given(method("POST"))
+        .respond_with(
+            move |_: &wiremock::Request| match count.fetch_add(1, Ordering::SeqCst) {
+                0 => sse(tool_round.clone()),
+                1..=3 => {
+                    ResponseTemplate::new(503).set_body_json(json!({"error":{"message":"retry"}}))
+                }
+                _ => sse(openai_chat_sse("completed after retries", &[])),
             },
-            1..=3 => return ResponseTemplate::new(503).set_body_json(serde_json::json!({"error":{"message":"retry"}})),
-            _ => openai_frames("gpt-4o", "completed after retries"),
-        };
-        ResponseTemplate::new(200).insert_header("content-type", "text/event-stream").set_body_string(body)
-    }).mount(&server).await;
-    let agent = crate::common::create_test_agent(&state.pool, "sender", None).await;
-    let message =
-        crate::common::create_test_message(&state.pool, &agent.id, "send once then answer").await;
-    set_executing(&state.pool, &agent.id).await;
-    let mut ctx = switching_executor(&state, "gpt-4o", format!("{}/", server.uri()));
+        )
+        .mount(&server)
+        .await;
+    let agent = executing_agent(&state.pool, "sender").await;
+    let message = create_test_message(&state.pool, &agent.id, "send once then answer").await;
+    let mut ctx = executor(&state, "gpt-4o", &format!("{}/", server.uri()));
     ctx.skills_config.enabled = false;
-    ctx.provider_keys.write().unwrap().set(
-        saturn::provider_keys::ProviderName::OpenAI,
-        "fixture-key".into(),
-    );
     let (_sender, receiver) = watch::channel(None);
     ctx.execute(agent, receiver).await.unwrap();
+
     assert_eq!(attempts.load(Ordering::SeqCst), 5);
-    let delivered: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM messages WHERE to_agent = ? AND payload = ?")
-            .bind(&target.id)
-            .bind("one effect only")
-            .fetch_one(&state.pool)
-            .await
-            .unwrap();
-    assert_eq!(delivered, 1);
-    assert!(
-        db::get_message(&state.pool, &message.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .processed
-    );
+    let sql = "SELECT COUNT(*) FROM messages WHERE to_agent = ? AND payload = 'one effect only'";
+    assert_eq!(scalar::<i64>(&state.pool, sql, &[&target.id]).await, 1);
+    assert!(processed(&state.pool, &message.id).await);
     let requests = server.received_requests().await.unwrap();
     for request in &requests[2..] {
         assert_eq!(request.body, requests[1].body);
@@ -1566,42 +960,21 @@ async fn fourth_provider_attempt_can_complete_without_replaying_a_tool() {
 
 #[tokio::test]
 async fn attachment_read_recovers_at_setup_before_a_single_provider_dispatch() {
-    use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .insert_header("content-type", "text/event-stream")
-                .set_body_string(openai_frames("gpt-4o", "attachment received")),
-        )
-        .expect(1)
-        .mount(&server)
-        .await;
-    let (_app, state) =
-        crate::common::test_app_with_config_and_state(crate::common::test_config()).await;
-    let agent = crate::common::create_test_agent(&state.pool, "attachment-retry", None).await;
-    let message =
-        crate::common::create_test_message(&state.pool, &agent.id, "read the attachment").await;
+    let server = crate::common::mock_llm(vec![openai_chat_sse("attachment received", &[])]).await;
+    let (_app, state) = test_app_with_config_and_state(test_config()).await;
+    let agent = create_test_agent(&state.pool, "attachment-retry", None).await;
+    let message = create_test_message(&state.pool, &agent.id, "read the attachment").await;
     let uploads = tempfile::tempdir().unwrap();
     let path = uploads.path().join("delayed.txt");
-    sqlx::query("UPDATE messages SET attachments = ? WHERE id = ?")
-        .bind(serde_json::json!([path]).to_string())
-        .bind(&message.id)
-        .execute(&state.pool)
-        .await
-        .unwrap();
-    let mut ctx = switching_executor(&state, "gpt-4o", format!("{}/", server.uri()));
+    let attachments = json!([path]).to_string();
+    let sql = "UPDATE messages SET attachments = ? WHERE id = ?";
+    exec(&state.pool, sql, &[&attachments, &message.id]).await;
+    let mut ctx = retry_executor(&state, "gpt-4o", &format!("{}/", server.uri()));
     ctx.uploads_dir = uploads.path().to_string_lossy().into_owned();
-    ctx.skills_config.enabled = false;
-    ctx.context_config.compact_threshold = 100_000;
-    ctx.provider_keys.write().unwrap().set(
-        saturn::provider_keys::ProviderName::OpenAI,
-        "fixture".into(),
-    );
     let mut events = ctx.events.subscribe();
     let id = agent.id.clone();
     let restore = tokio::spawn(async move {
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(5), async {
             while let Ok(event) = events.recv().await {
                 if matches!(event, SystemEvent::AgentProviderError { id: ref failed_id, retrying: true, .. } if failed_id == &id) {
                     std::fs::write(path, "attachment restored after first read failure").unwrap();
@@ -1614,6 +987,7 @@ async fn attachment_read_recovers_at_setup_before_a_single_provider_dispatch() {
     let (_sender, receiver) = watch::channel(None);
     ctx.execute(agent, receiver).await.unwrap();
     restore.await.unwrap();
+
     let requests = server.received_requests().await.unwrap();
     assert_eq!(requests.len(), 1);
     let body = String::from_utf8_lossy(&requests[0].body);
@@ -1629,32 +1003,18 @@ async fn attachment_read_recovers_at_setup_before_a_single_provider_dispatch() {
         body.contains(&digest),
         "request must reference the successfully read attachment bytes"
     );
-    let persisted: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM agent_history WHERE message_id = ?")
-            .bind(&message.id)
-            .fetch_one(&state.pool)
-            .await
-            .unwrap();
+    let sql = "SELECT COUNT(*) FROM agent_history WHERE message_id = ?";
     assert_eq!(
-        persisted, 1,
+        scalar::<i64>(&state.pool, sql, &[&message.id]).await,
+        1,
         "setup recovery must not replay message persistence"
     );
-    assert!(
-        db::get_message(&state.pool, &message.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .processed
-    );
+    assert!(processed(&state.pool, &message.id).await);
 }
 
 #[tokio::test]
 async fn post_turn_summary_exhaustion_surfaces_without_replaying_the_completed_turn() {
-    use std::sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc,
-    };
-    use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+    use saturn::context::CompactionError;
     for failure in ["503", "refusal"] {
         let server = MockServer::start().await;
         let (turns, summaries) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
@@ -1662,27 +1022,26 @@ async fn post_turn_summary_exhaustion_surfaces_without_replaying_the_completed_t
         let answer = "x ".repeat(30_000);
         let response_text = answer.clone();
         Mock::given(method("POST")).respond_with(move |request: &wiremock::Request| {
-            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            let body: Value = serde_json::from_slice(&request.body).unwrap();
             if body["stream"] == true {
                 assert_eq!(summary_count.load(Ordering::SeqCst), 0, "summary failure must happen only after the completed turn");
                 turn_count.fetch_add(1, Ordering::SeqCst);
-                return ResponseTemplate::new(200).insert_header("content-type", "text/event-stream").set_body_string(openai_frames("gpt-4o", &response_text));
+                return sse(openai_chat_sse(&response_text, &[]));
             }
             assert_eq!(turn_count.load(Ordering::SeqCst), 1, "no pre/in-turn summary request");
             summary_count.fetch_add(1, Ordering::SeqCst);
             if failure == "refusal" {
-                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                ResponseTemplate::new(200).set_body_json(json!({
                     "id":"refusal", "object":"chat.completion", "model":"gpt-4o",
                     "choices":[{"index":0,"message":{"role":"assistant","content":null},"finish_reason":"refusal"}],
                     "usage":{"prompt_tokens":1,"completion_tokens":0,"total_tokens":1}
                 }))
             } else {
-                ResponseTemplate::new(503).set_body_json(serde_json::json!({"error":{"message":"fixture"}}))
+                ResponseTemplate::new(503).set_body_json(json!({"error":{"message":"fixture"}}))
             }
         }).mount(&server).await;
-        let (_app, state) =
-            crate::common::test_app_with_config_and_state(crate::common::test_config()).await;
-        let agent = crate::common::create_test_agent(&state.pool, "post-turn-retry", None).await;
+        let (_app, state) = test_app_with_config_and_state(test_config()).await;
+        let agent = create_test_agent(&state.pool, "post-turn-retry", None).await;
         for row in [
             genai::chat::ChatMessage::user("older question"),
             genai::chat::ChatMessage::assistant("older answer"),
@@ -1691,20 +1050,15 @@ async fn post_turn_summary_exhaustion_surfaces_without_replaying_the_completed_t
                 .await
                 .unwrap();
         }
-        let message =
-            crate::common::create_test_message(&state.pool, &agent.id, "answer once").await;
+        let message = create_test_message(&state.pool, &agent.id, "answer once").await;
         set_executing(&state.pool, &agent.id).await;
         let uploads = tempfile::tempdir().unwrap();
-        let mut ctx = switching_executor(&state, "gpt-4o", format!("{}/", server.uri()));
+        let mut ctx = executor(&state, "gpt-4o", &format!("{}/", server.uri()));
         ctx.uploads_dir = uploads.path().to_string_lossy().into_owned();
         ctx.skills_config.enabled = false;
         ctx.context_config.max_tokens = 1_000_000;
         ctx.context_config.compact_threshold = 20_000;
         ctx.context_config.compact_tail_tokens = 100;
-        ctx.provider_keys.write().unwrap().set(
-            saturn::provider_keys::ProviderName::OpenAI,
-            "fixture".into(),
-        );
         let (_sender, receiver) = watch::channel(None);
         let result = ctx.execute(agent.clone(), receiver).await;
         assert_eq!(turns.load(Ordering::SeqCst), 1);
@@ -1719,56 +1073,27 @@ async fn post_turn_summary_exhaustion_surfaces_without_replaying_the_completed_t
             match failure {
                 "refusal" => matches!(
                     error,
-                    ExecutorError::Compaction(saturn::context::CompactionError::Refusal { .. })
+                    ExecutorError::Compaction(CompactionError::Refusal { .. })
                 ),
-                _ => matches!(
-                    error,
-                    ExecutorError::Compaction(saturn::context::CompactionError::Llm(_))
-                ),
+                _ => matches!(error, ExecutorError::Compaction(CompactionError::Llm(_))),
             },
             "{failure}: {error:?}"
         );
-        assert_eq!(turns.load(Ordering::SeqCst), 1);
-        assert_eq!(summaries.load(Ordering::SeqCst), 4);
-        assert!(
-            db::get_message(&state.pool, &message.id)
-                .await
-                .unwrap()
-                .unwrap()
-                .processed
-        );
+        assert!(processed(&state.pool, &message.id).await);
         let history = db::get_history_messages(&state.pool, &agent.id)
             .await
             .unwrap();
-        let answers: Vec<_> = history
-            .iter()
-            .filter(|row| {
-                row.role == genai::chat::ChatRole::Assistant
-                    && row.content.first_text() == Some(answer.as_str())
-            })
-            .collect();
-        assert_eq!(answers.len(), 1);
-        assert_eq!(answers[0].content.first_text(), Some(answer.as_str()));
+        let answers = history.iter().filter(|row| {
+            row.role == genai::chat::ChatRole::Assistant
+                && row.content.first_text() == Some(answer.as_str())
+        });
+        assert_eq!(answers.count(), 1, "{failure}");
+        let halted = finalize(&state, &agent, agent.model.as_deref(), &error).await;
+        assert_eq!(halted, Some(true));
         assert_eq!(
-            saturn::dispatcher::finalize_terminal_outcome_with_binding(
-                &state.pool,
-                &state.events,
-                &state.config.workspace,
-                &state.interrupt_map,
-                &agent.id,
-                agent.model.as_deref(),
-                None,
-                false,
-                &error,
-            )
-            .await,
-            Some(true)
+            agent_row(&state.pool, &agent.id).await.status,
+            AgentStatus::Errored
         );
-        let halted = db::get_agent(&state.pool, &agent.id)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(halted.status, AgentStatus::Errored);
         let requests = server.received_requests().await.unwrap();
         for request in &requests[2..] {
             assert_eq!(request.body, requests[1].body);
@@ -1778,66 +1103,32 @@ async fn post_turn_summary_exhaustion_surfaces_without_replaying_the_completed_t
 
 #[tokio::test]
 async fn exhausted_accepted_batch_database_read_halts_instead_of_resetting_the_budget() {
-    let server = wiremock::MockServer::start().await;
-    let (_app, state) =
-        crate::common::test_app_with_config_and_state(crate::common::test_config()).await;
-    let agent = crate::common::create_test_agent(&state.pool, "database-retry", None).await;
-    let message =
-        crate::common::create_test_message(&state.pool, &agent.id, "do not reclaim forever").await;
+    let server = MockServer::start().await;
+    let (_app, state) = test_app_with_config_and_state(test_config()).await;
+    let agent = create_test_agent(&state.pool, "database-retry", None).await;
+    let message = create_test_message(&state.pool, &agent.id, "do not reclaim forever").await;
     let (claim, receiver) =
         saturn::dispatcher::claim_dispatch_turn(&state.pool, &state.interrupt_map, &agent.id)
             .await
             .unwrap()
             .unwrap();
     assert_eq!(claim.messages()[0].id, message.id);
-    let mut ctx = switching_executor(&state, "gpt-4o", format!("{}/", server.uri()));
-    ctx.skills_config.enabled = false;
-    ctx.context_config.compact_threshold = 100_000;
-    ctx.provider_keys.write().unwrap().set(
-        saturn::provider_keys::ProviderName::OpenAI,
-        "fixture".into(),
-    );
+    let ctx = retry_executor(&state, "gpt-4o", &format!("{}/", server.uri()));
     // Persistent failure in the real prompt-setup DB read. History/agent storage
     // remains available so terminal status and queue retention are observable.
-    sqlx::query("DROP TABLE settings")
-        .execute(&state.pool)
-        .await
-        .unwrap();
+    exec(&state.pool, "DROP TABLE settings", &[]).await;
     let error = ctx
         .execute_claimed(agent.clone(), receiver, claim)
         .await
         .unwrap_err();
     assert!(matches!(error, ExecutorError::Database(_)), "{error:?}");
+    let halted = finalize(&state, &agent, agent.model.as_deref(), &error).await;
+    assert_eq!(halted, Some(true));
     assert_eq!(
-        saturn::dispatcher::finalize_terminal_outcome_with_binding(
-            &state.pool,
-            &state.events,
-            &state.config.workspace,
-            &state.interrupt_map,
-            &agent.id,
-            agent.model.as_deref(),
-            None,
-            false,
-            &error,
-        )
-        .await,
-        Some(true)
-    );
-    assert_eq!(
-        db::get_agent(&state.pool, &agent.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .status,
+        agent_row(&state.pool, &agent.id).await.status,
         AgentStatus::Errored
     );
-    assert!(
-        !db::get_message(&state.pool, &message.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .processed
-    );
+    assert!(!processed(&state.pool, &message.id).await);
     assert!(
         saturn::dispatcher::claim_dispatch_turn(&state.pool, &state.interrupt_map, &agent.id)
             .await
@@ -1854,7 +1145,6 @@ async fn exhausted_accepted_batch_database_read_halts_instead_of_resetting_the_b
 #[tokio::test]
 async fn interrupted_retry_persists_only_the_current_attempts_partial_reply() {
     use axum::body::{Body, Bytes};
-    use std::sync::{Arc, Mutex};
 
     let failed_text = "discarded text ".repeat(8);
     let failed_reasoning = "discarded reasoning ".repeat(8);
@@ -1875,24 +1165,21 @@ async fn interrupted_retry_persists_only_the_current_attempts_partial_reply() {
                     .unwrap();
                 let attempt = {
                     let mut requests = requests.lock().unwrap();
-                    let attempt = requests.len();
                     requests.push(body);
-                    attempt
+                    requests.len() - 1
                 };
                 assert!(attempt < 2, "the interrupt must prevent another attempt");
-                let frame = |delta: serde_json::Value| {
-                    format!(
-                        "data: {}\n\n",
-                        serde_json::json!({
-                            "id":"partial", "object":"chat.completion.chunk", "model":"gpt-4o",
-                            "choices":[{"index":0,"delta":delta,"finish_reason":null}],
-                        })
-                    )
+                let frame = |delta: Value| {
+                    let chunk = json!({
+                        "id":"partial", "object":"chat.completion.chunk", "model":"gpt-4o",
+                        "choices":[{"index":0,"delta":delta,"finish_reason":null}],
+                    });
+                    format!("data: {chunk}\n\n")
                 };
                 let frames = [
-                    frame(serde_json::json!({"role":"assistant"})),
-                    frame(serde_json::json!({"content":texts[attempt]})),
-                    frame(serde_json::json!({"reasoning_content":reasoning[attempt]})),
+                    frame(json!({"role":"assistant"})),
+                    frame(json!({"content":texts[attempt]})),
+                    frame(json!({"reasoning_content":reasoning[attempt]})),
                 ]
                 .concat();
                 let body = if attempt == 0 {
@@ -1910,22 +1197,12 @@ async fn interrupted_retry_persists_only_the_current_attempts_partial_reply() {
             }
         }
     });
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let endpoint = format!("http://{}/v1/", listener.local_addr().unwrap());
-    let provider_task = tokio::spawn(async move { axum::serve(listener, provider).await.unwrap() });
+    let endpoint = serve(provider).await;
 
-    let (_app, state) =
-        crate::common::test_app_with_config_and_state(crate::common::test_config()).await;
-    let agent = crate::common::create_test_agent(&state.pool, "partial-retry", None).await;
-    let message = crate::common::create_test_message(&state.pool, &agent.id, "answer once").await;
-    set_executing(&state.pool, &agent.id).await;
-    let mut ctx = switching_executor(&state, "gpt-4o", endpoint);
-    ctx.skills_config.enabled = false;
-    ctx.context_config.compact_threshold = 100_000;
-    ctx.provider_keys.write().unwrap().set(
-        saturn::provider_keys::ProviderName::OpenAI,
-        "fixture-key".into(),
-    );
+    let (_app, state) = test_app_with_config_and_state(test_config()).await;
+    let agent = executing_agent(&state.pool, "partial-retry").await;
+    let message = create_test_message(&state.pool, &agent.id, "answer once").await;
+    let ctx = retry_executor(&state, "gpt-4o", &endpoint);
     let mut events = state.events.subscribe();
     let (interrupt_tx, interrupt_rx) = watch::channel(None);
     let running_agent = agent.clone();
@@ -1971,21 +1248,14 @@ async fn interrupted_retry_persists_only_the_current_attempts_partial_reply() {
             }
             _ => None,
         };
-        if let Some(observed) = observed {
-            timeline.push(observed);
-        }
+        timeline.extend(observed);
         current_reasoning_arrived
     };
-    tokio::time::timeout(crate::common::WAIT_DEADLINE, async {
+    tokio::time::timeout(WAIT_DEADLINE, async {
         loop {
             let event = match events.recv().await {
                 Ok(event) => event,
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(count)) => {
-                    panic!("provider event receiver lagged by {count} events");
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                    panic!("provider event channel closed before interrupt");
-                }
+                Err(e) => panic!("provider event receiver failed before interrupt: {e}"),
             };
             if observe(event) {
                 interrupt_tx
@@ -1998,21 +1268,9 @@ async fn interrupted_retry_persists_only_the_current_attempts_partial_reply() {
     })
     .await
     .expect("the retry must stream real progress and respond to the priority interrupt");
-    loop {
-        match events.try_recv() {
-            Ok(event) => {
-                observe(event);
-            }
-            Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
-            Err(tokio::sync::broadcast::error::TryRecvError::Lagged(count)) => {
-                panic!("provider event receiver lagged by {count} events after interrupt");
-            }
-            Err(tokio::sync::broadcast::error::TryRecvError::Closed) => {
-                panic!("provider event channel closed after interrupt");
-            }
-        }
+    for event in drain(&mut events) {
+        observe(event);
     }
-    provider_task.abort();
     assert_eq!(
         timeline,
         [
@@ -2060,11 +1318,5 @@ async fn interrupted_retry_persists_only_the_current_attempts_partial_reply() {
     let stored = serde_json::to_string(&history).unwrap();
     assert!(!stored.contains(&failed_text));
     assert!(!stored.contains(&failed_reasoning));
-    assert!(
-        db::get_message(&state.pool, &message.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .processed
-    );
+    assert!(processed(&state.pool, &message.id).await);
 }

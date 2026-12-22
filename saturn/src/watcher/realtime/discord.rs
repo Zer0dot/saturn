@@ -40,8 +40,9 @@ fn gateway(info: &Value) -> Result<&'static str, String> {
 
 fn snowflake(value: &Value) -> Option<&str> {
     let id = value.as_str()?;
-    let n = id.parse::<u64>().ok()?;
-    (n != 0 && n.to_string() == id).then_some(id)
+    crate::tools::mcp_catalog::discord::snowflake(id)
+        .is_ok()
+        .then_some(id)
 }
 
 fn accepts(ctx: &Session<'_>, message: &Value) -> bool {
@@ -188,14 +189,10 @@ async fn listen(
 
 #[cfg(test)]
 mod tests {
+    use super::super::transport::pair;
     use super::*;
-    use tokio::{
-        net::{TcpListener, TcpStream},
-        sync::mpsc,
-    };
-    use tokio_tungstenite::{
-        accept_async, client_async, tungstenite::protocol::CloseFrame, MaybeTlsStream,
-    };
+    use tokio::sync::mpsc;
+    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 
     proptest::proptest! {
         #[test]
@@ -215,24 +212,6 @@ mod tests {
             let info = json!({"url":format!("wss://gateway.discord.gg{suffix}"),"session_start_limit":{"remaining":remaining}});
             proptest::prop_assert_eq!(gateway(&info).is_ok(), remaining > 1 && matches!(suffix.as_str(), ""|"/"));
         }
-    }
-
-    async fn pair() -> (Socket, Socket) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        tokio::join!(
-            async {
-                let stream = TcpStream::connect(address).await.unwrap();
-                client_async(format!("ws://{address}/"), MaybeTlsStream::Plain(stream))
-                    .await
-                    .unwrap()
-                    .0
-            },
-            async {
-                let (stream, _) = listener.accept().await.unwrap();
-                accept_async(MaybeTlsStream::Plain(stream)).await.unwrap()
-            }
-        )
     }
 
     fn context() -> Session<'static> {

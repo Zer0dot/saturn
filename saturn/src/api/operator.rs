@@ -1,4 +1,4 @@
-use super::{error_response, AppState};
+use super::{ApiError, AppState};
 use axum::extract::{Request, State};
 use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::middleware::Next;
@@ -66,20 +66,37 @@ fn fingerprint(token: &str) -> String {
     hex::encode(Sha256::digest(token.as_bytes()))
 }
 
-pub(super) fn forbidden() -> Response {
-    error_response(
+/// The configured operator token; shorter than 32 bytes authorizes nothing.
+fn operator_token(config: &crate::config::Config) -> Option<&str> {
+    config
+        .selfhost
+        .operator_token
+        .as_deref()
+        .filter(|t| t.len() >= 32)
+}
+
+fn authority_required() -> ApiError {
+    ApiError::new(
         StatusCode::FORBIDDEN,
         "human_authority_required",
         "Open Saturn from the trusted launcher to authorize this browser",
     )
 }
 
-pub(super) fn origin_rejected() -> Response {
-    error_response(
+fn foreign_origin() -> ApiError {
+    ApiError::new(
         StatusCode::FORBIDDEN,
         "management_origin_required",
         "Management requests must come from the Saturn browser origin",
     )
+}
+
+pub(super) fn forbidden() -> Response {
+    authority_required().into_response()
+}
+
+pub(super) fn origin_rejected() -> Response {
+    foreign_origin().into_response()
 }
 
 fn single_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
@@ -233,19 +250,15 @@ async fn exchange(
     jar: SignedCookieJar,
     headers: HeaderMap,
     Json(body): Json<ExchangeRequest>,
-) -> Response {
+) -> Result<(SignedCookieJar, StatusCode), ApiError> {
     if !same_origin(&state, &headers, &Method::POST, false) {
-        return origin_rejected();
+        return Err(foreign_origin());
     }
-    let Some(expected) = state.config.selfhost.operator_token.as_deref() else {
-        return forbidden();
-    };
-    if expected.len() < 32 || !bool::from(body.token.as_bytes().ct_eq(expected.as_bytes())) {
-        return forbidden();
+    let expected = operator_token(&state.config).ok_or_else(authority_required)?;
+    if !bool::from(body.token.as_bytes().ct_eq(expected.as_bytes())) {
+        return Err(authority_required());
     }
-    let Some(origin) = request_origin(&state, &headers) else {
-        return origin_rejected();
-    };
+    let origin = request_origin(&state, &headers).ok_or_else(foreign_origin)?;
     let now = chrono::Utc::now().timestamp();
     let capability = Capability {
         origin,
@@ -260,7 +273,7 @@ async fn exchange(
         MAX_AGE,
         capability.origin.starts_with("https://"),
     );
-    (jar.add(cookie), StatusCode::NO_CONTENT).into_response()
+    Ok((jar.add(cookie), StatusCode::NO_CONTENT))
 }
 
 fn authority_cookie(
@@ -283,13 +296,7 @@ fn authority_cookie(
 }
 
 fn valid_authority(state: &AppState, headers: &HeaderMap, capability: &Capability) -> bool {
-    let Some(token) = state
-        .config
-        .selfhost
-        .operator_token
-        .as_deref()
-        .filter(|t| t.len() >= 32)
-    else {
+    let Some(token) = operator_token(&state.config) else {
         return false;
     };
     capability.expires > chrono::Utc::now().timestamp()
@@ -355,65 +362,50 @@ async fn canvas_session(
     jar: SignedCookieJar,
     headers: HeaderMap,
     Json(body): Json<CanvasSessionRequest>,
-) -> Response {
+) -> Result<Response, ApiError> {
     use crate::db;
 
     if !same_origin(&state, &headers, &Method::POST, false) {
-        return origin_rejected();
+        return Err(foreign_origin());
     }
     let Some(mut authority) = launcher_authority(&state, &headers)
         .filter(|authority| is_loopback_http(&authority.origin))
     else {
-        return forbidden();
+        return Err(authority_required());
     };
     let canvas = body.canvas_id;
+    let unknown = || ApiError::not_found("unknown_canvas", "unknown canvas");
     if canvas == db::DEFAULT_CANVAS_ID
         || !(1..=64).contains(&canvas.len())
         || !canvas
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
     {
-        return error_response(StatusCode::NOT_FOUND, "unknown_canvas", "unknown canvas");
+        return Err(unknown());
     }
-    match db::user_store::is_attached(&state.pool).await {
-        Ok(true) => {}
-        Ok(false) => return forbidden(),
-        Err(error) => return super::db_error(error),
+    if !db::user_store::is_attached(&state.pool).await? {
+        return Err(authority_required());
     }
-    match db::canvas_registered(&state.pool, &canvas).await {
-        Ok(true) => {}
-        Ok(false) => {
-            return error_response(StatusCode::NOT_FOUND, "unknown_canvas", "unknown canvas")
-        }
-        Err(error) => return super::db_error(error),
+    if !db::canvas_registered(&state.pool, &canvas).await? {
+        return Err(unknown());
     }
     if let Some(invite) = body.invite {
-        let invalid = || {
-            error_response(
-                StatusCode::NOT_FOUND,
-                "invalid_invite",
-                "this invite is not valid",
-            )
-        };
+        let invalid = || ApiError::not_found("invalid_invite", "this invite is not valid");
         if invite.is_empty() || invite.len() > 1024 {
-            return invalid();
+            return Err(invalid());
         }
-        // The existing transaction checks the target and inviter, spends the
-        // invite once, and inserts only the normal `member` role.
-        match db::accept_canvas_invite(&state.pool, &canvas, &invite, &user.id).await {
-            Ok(true) => {}
-            Ok(false) => return invalid(),
-            Err(error) => return super::db_error(error),
+        // The transaction checks the target and inviter, spends the invite
+        // once, and inserts only the normal `member` role.
+        if !db::accept_canvas_invite(&state.pool, &canvas, &invite, &user.id).await? {
+            return Err(invalid());
         }
     }
-    match registered_member(&state.pool, &canvas, &user.id).await {
-        Ok(true) => {}
-        Ok(false) => return super::auth::not_canvas_member(),
-        Err(error) => return super::db_error(error),
+    if !registered_member(&state.pool, &canvas, &user.id).await? {
+        return Ok(super::auth::not_canvas_member());
     }
     let max_age = authority.expires - chrono::Utc::now().timestamp();
     if max_age <= 0 {
-        return forbidden();
+        return Err(authority_required());
     }
     authority.path_prefix = format!("/c/{canvas}");
     let cookie = authority_cookie(
@@ -427,7 +419,7 @@ async fn canvas_session(
         max_age,
         false,
     );
-    (jar.add(cookie), StatusCode::NO_CONTENT).into_response()
+    Ok((jar.add(cookie), StatusCode::NO_CONTENT).into_response())
 }
 
 #[cfg(not(feature = "hosted"))]
@@ -489,13 +481,7 @@ fn trusted_tailnet_ingress(state: &AppState, headers: &HeaderMap) -> bool {
         if !state.config.selfhost.managed_vm || state.config.api.external_base_url.is_none() {
             return false;
         }
-        let Some(token) = state
-            .config
-            .selfhost
-            .operator_token
-            .as_deref()
-            .filter(|t| t.len() >= 32)
-        else {
+        let Some(token) = operator_token(&state.config) else {
             return false;
         };
         let expected = hex::encode(Sha256::digest(format!("saturn-tailnet-ingress\0{token}")));
@@ -518,17 +504,14 @@ pub async fn require_authority(
         return origin_rejected();
     }
     // Existing identity middleware must validate the human session first.
-    if launcher_authority(&state, req.headers()).is_some()
-        || trusted_edge(&state, req.headers())
-        || trusted_tailnet_ingress(&state, req.headers())
-    {
+    if has_callback_authority(&state, req.headers()) {
         return next.run(req).await;
     }
     #[cfg(not(feature = "hosted"))]
     match check_canvas_grant(&state, req.headers(), req.extensions().get()).await {
         Ok(true) => return next.run(req).await,
         Ok(false) => {}
-        Err(error) => return super::db_error(error),
+        Err(error) => return ApiError::from(error).into_response(),
     }
     forbidden()
 }
@@ -574,6 +557,19 @@ pub async fn reject_foreign_origin(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn operator_token_shorter_than_32_bytes_authorizes_nothing() {
+        for (token, usable) in [
+            (None, false),
+            (Some("a".repeat(31)), false),
+            (Some("a".repeat(32)), true),
+        ] {
+            let mut config = crate::config::Config::default();
+            config.selfhost.operator_token = token.clone();
+            assert_eq!(operator_token(&config).is_some(), usable, "{token:?}");
+        }
+    }
 
     #[test]
     fn origin_parser_rejects_opaque_and_embedded_credentials() {

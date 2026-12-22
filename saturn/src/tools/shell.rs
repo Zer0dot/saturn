@@ -1,5 +1,5 @@
 //! Agent-owned handle access. Never resolve another owner's handle, even if known.
-use super::{ToolContext, ToolResult};
+use super::{Args, ToolContext, ToolOut};
 use genai::chat::Tool;
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -13,56 +13,38 @@ pub fn definitions() -> Vec<Tool> {
     ]
 }
 
-pub async fn exec(ctx: &ToolContext<'_>, name: &str, args: &Value) -> ToolResult {
+pub async fn exec(ctx: &ToolContext<'_>, name: &str, args: &Value) -> ToolOut {
     let manager = ctx.workspace.shells.manager();
     if name == "shell_list" {
-        return ToolResult::Success(json!({"handles":manager.list(ctx.agent_id).await}));
+        return Ok(json!({"handles":manager.list(ctx.agent_id).await}));
     }
-    let Some(id) = args.get("handle").and_then(Value::as_str) else {
-        return ToolResult::Error("Missing handle".into());
-    };
-    let Some(session) = manager.lookup(ctx.agent_id, id).await else {
-        return ToolResult::Error("Unknown shell handle (possibly evicted or runtime restarted); verify effects before retrying".into());
-    };
-    let result = match name {
+    let id = args.opt_str("handle").ok_or("Missing handle")?;
+    let session = manager.lookup(ctx.agent_id, id).await.ok_or(
+        "Unknown shell handle (possibly evicted or runtime restarted); verify effects before retrying",
+    )?;
+    match name {
         "shell_read" => {
             let wait = args.get("wait_ms").map(Value::as_u64).unwrap_or(Some(0));
             let offset = args.get("offset").map(Value::as_u64).unwrap_or(Some(0));
-            match (wait, offset) {
-                (Some(wait @ 0..=20_000), Some(offset)) => {
-                    session.wait(Duration::from_millis(wait)).await;
-                    session
-                        .read(
-                            offset,
-                            args.get("stream")
-                                .and_then(Value::as_str)
-                                .unwrap_or("merged"),
-                        )
-                        .await
-                }
-                _ => Err("wait_ms must be 0..20000 and offset a nonnegative byte offset".into()),
-            }
+            let (Some(wait @ 0..=20_000), Some(offset)) = (wait, offset) else {
+                return Err("wait_ms must be 0..20000 and offset a nonnegative byte offset".into());
+            };
+            session.wait(Duration::from_millis(wait)).await;
+            let stream = args.opt_str("stream").unwrap_or("merged");
+            Ok(session.read(offset, stream).await?)
         }
-        "shell_write" => match args.get("input").and_then(Value::as_str) {
-            Some(input) => match session.write(input).await {
-                Ok(()) => {
-                    if args.get("eof").and_then(Value::as_bool) == Some(true) {
-                        session.close_stdin().await;
-                    }
-                    Ok(session.snapshot())
-                }
-                Err(e) => Err(e),
-            },
-            None => Err("Missing input".into()),
-        },
+        "shell_write" => {
+            let input = args.opt_str("input").ok_or("Missing input")?;
+            session.write(input).await?;
+            if args.opt_bool("eof") == Some(true) {
+                session.close_stdin().await;
+            }
+            Ok(session.snapshot())
+        }
         "shell_kill" => {
             session.stop().await;
             Ok(session.snapshot())
         }
         _ => Err("Unknown shell operation".into()),
-    };
-    match result {
-        Ok(value) => ToolResult::Success(value),
-        Err(error) => ToolResult::Error(error),
     }
 }

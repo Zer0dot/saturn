@@ -3,7 +3,7 @@
 //! Lists watchers visible to the caller (created or attached); used to pick
 //! the right `integration_id` for updates, or audit what will wake the agent.
 
-use super::{ToolContext, ToolResult};
+use super::{integration_auth::visible_integrations, ToolContext, ToolOut};
 use crate::api::integrations::WatcherConfig;
 use crate::db;
 use genai::chat::Tool;
@@ -36,31 +36,11 @@ pub fn tool() -> Tool {
         }))
 }
 
-pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
-    let creator_only = args
-        .get("creator_only")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-
-    let watchers =
-        match db::list_integrations_of_kind_visible_to_agent(ctx.pool, "watcher", ctx.agent_id)
-            .await
-        {
-            Ok(w) => w,
-            Err(e) => return ToolResult::Error(format!("DB error: {}", e)),
-        };
-
+pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolOut {
+    let watchers = visible_integrations(ctx, "watcher", args).await?;
     let mut out = Vec::with_capacity(watchers.len());
-    for w in watchers {
-        let is_creator = w.created_by_kind == "agent" && w.created_by_id == ctx.agent_id;
-        if creator_only && !is_creator {
-            continue;
-        }
-
-        let agents = match db::get_agents_for_integration(ctx.pool, &w.id).await {
-            Ok(agents) => agents,
-            Err(e) => return ToolResult::Error(format!("DB error: {e}")),
-        };
+    for (w, is_creator) in watchers {
+        let agents = db::get_agents_for_integration(ctx.pool, &w.id).await?;
         let attached_agents: Vec<_> = agents
             .iter()
             .map(|agent| {
@@ -140,7 +120,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     }
 
     let count = out.len();
-    ToolResult::Success(json!({ "watchers": out, "count": count }))
+    Ok(json!({ "watchers": out, "count": count }))
 }
 
 /// Per-watcher JSON.
@@ -213,28 +193,16 @@ fn watcher_summary(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::integrations::{HttpPollConfig, WatcherRequest};
 
     fn base_cfg() -> WatcherConfig {
-        WatcherConfig {
-            poll_command: String::new(),
-            interval_seconds: 0,
-            on_fire_message: "fired".into(),
-            timeout_seconds: 35,
-            description: None,
-            persistent: false,
-            priority: false,
-            enabled: true,
-            last_polled_at: None,
-            consecutive_errors: 0,
-            last_errors: vec![],
-            last_errors_version: 1,
-            credential_refs: vec![],
-            last_poll_outcome: None,
-            last_poll_output: None,
-            last_poll_duration_ms: None,
-            http_poll: None,
-        }
+        serde_json::from_value(json!({
+            "poll_command": "",
+            "interval_seconds": 0,
+            "on_fire_message": "fired",
+            "timeout_seconds": 35,
+            "last_errors_version": 1,
+        }))
+        .unwrap()
     }
 
     #[test]
@@ -243,14 +211,14 @@ mod tests {
         cfg.last_errors_version = 0;
         cfg.last_errors = vec!["historic-secret-never-public".into()];
         let shown = watcher_summary("id", "watcher", None, None, &cfg, true);
-        assert_eq!(shown["last_errors"], serde_json::json!([]));
+        assert_eq!(shown["last_errors"], json!([]));
         assert!(!shown.to_string().contains("historic-secret-never-public"));
 
         cfg.last_errors_version = 1;
         let rewritten = watcher_summary("id", "watcher", None, None, &cfg, true);
         assert_eq!(
             rewritten["last_errors"],
-            serde_json::json!(["historic-secret-never-public"])
+            json!(["historic-secret-never-public"])
         );
     }
 
@@ -261,47 +229,37 @@ mod tests {
         let v = watcher_summary("id1", "w", None, None, &cfg, true);
         assert_eq!(v["mode"], "shell");
         assert_eq!(v["poll_command"], "curl https://example.com");
-        assert!(
-            v.get("http_poll").is_none(),
-            "shell watcher must not carry an http_poll summary"
-        );
+        assert!(v.get("http_poll").is_none());
     }
 
     #[test]
     fn http_poll_watcher_reports_mode_and_request_not_empty_poll_command() {
         let mut cfg = base_cfg();
-        cfg.http_poll = Some(Box::new(HttpPollConfig {
-            request: WatcherRequest {
-                url: "https://api.telegram.org/bot{{$credential}}/getUpdates?offset={{cursor}}"
-                    .into(),
-                method: "GET".into(),
-                headers: std::collections::HashMap::new(),
-                body: None,
+        cfg.http_poll = serde_json::from_value(json!({
+            "request": {
+                "url": "https://api.telegram.org/bot{{$credential}}/getUpdates?offset={{cursor}}",
+                "method": "GET",
             },
-            post_process: "cat".into(),
-            ack_request: Some(WatcherRequest {
-                url: "https://api.telegram.org/bot{{$credential}}/setMessageReaction".into(),
-                method: "POST".into(),
-                headers: std::collections::HashMap::new(),
-                body: None,
-            }),
-            cursor: Some("42".into()),
-        }));
+            "post_process": "cat",
+            "ack_request": {
+                "url": "https://api.telegram.org/bot{{$credential}}/setMessageReaction",
+                "method": "POST",
+            },
+            "cursor": "42",
+        }))
+        .unwrap();
         let v = watcher_summary("id2", "tg", None, None, &cfg, true);
 
         assert_eq!(v["mode"], "http_poll");
-        assert!(
-            v.get("poll_command").is_none(),
-            "http_poll watcher must not surface a (misleading) empty poll_command"
-        );
+        // http_poll watchers omit the unused empty poll_command; it would mislead.
+        assert!(v.get("poll_command").is_none());
         let hp = &v["http_poll"];
+        // The request shows the placeholder, never a resolved secret.
         assert_eq!(
             hp["request"],
             "GET https://api.telegram.org/bot{{$credential}}/getUpdates?offset={{cursor}}"
         );
         assert_eq!(hp["cursor"], "42");
         assert_eq!(hp["has_ack"], true);
-        // The request shows the placeholder, never a resolved secret.
-        assert!(hp["request"].as_str().unwrap().contains("{{$credential}}"));
     }
 }

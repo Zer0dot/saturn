@@ -1,9 +1,42 @@
 use crate::db::models::*;
-use sqlx::SqlitePool;
+use sqlx::{SqliteConnection, SqlitePool};
 
 use super::{new_id, now};
 
 const USER_COLUMNS: &str = "id, display_name, timezone, created_at";
+
+async fn find_user<'e>(
+    executor: impl sqlx::SqliteExecutor<'e>,
+    column: &'static str,
+    value: &str,
+) -> Result<Option<User>, sqlx::Error> {
+    let sql = format!("SELECT {USER_COLUMNS} FROM users WHERE {column} = ?");
+    let row: Option<UserRow> = sqlx::query_as(&sql)
+        .bind(value)
+        .fetch_optional(executor)
+        .await?;
+    Ok(row.map(row_to_user))
+}
+
+async fn insert_user(
+    conn: &mut SqliteConnection,
+    id: String,
+    display_name: &str,
+) -> Result<User, sqlx::Error> {
+    let created_at = now();
+    sqlx::query("INSERT INTO users (id, display_name, created_at) VALUES (?, ?, ?)")
+        .bind(&id)
+        .bind(display_name)
+        .bind(created_at)
+        .execute(conn)
+        .await?;
+    Ok(User {
+        id,
+        display_name: display_name.to_string(),
+        timezone: None,
+        created_at,
+    })
+}
 
 fn row_to_user(r: UserRow) -> User {
     User {
@@ -64,44 +97,20 @@ pub async fn create_user(pool: &SqlitePool, display_name: &str) -> Result<User, 
     if !name_available_on(&mut tx, display_name, None).await? {
         return Err(name_collision("users.display_name"));
     }
-    let id = new_id();
-    let ts = now();
-
-    sqlx::query("INSERT INTO users (id, display_name, created_at) VALUES (?, ?, ?)")
-        .bind(&id)
-        .bind(display_name)
-        .bind(ts)
-        .execute(&mut *tx)
-        .await?;
-
+    let user = insert_user(&mut tx, new_id(), display_name).await?;
     tx.commit().await?;
-    Ok(User {
-        id,
-        display_name: display_name.to_string(),
-        timezone: None,
-        created_at: ts,
-    })
+    Ok(user)
 }
 
 pub async fn get_user(pool: &SqlitePool, id: &str) -> Result<Option<User>, sqlx::Error> {
-    let sql = format!("SELECT {USER_COLUMNS} FROM users WHERE id = ?");
-    let row = sqlx::query_as::<_, UserRow>(&sql)
-        .bind(id)
-        .fetch_optional(pool)
-        .await?;
-    Ok(row.map(row_to_user))
+    find_user(pool, "id", id).await
 }
 
 pub async fn get_user_by_name(
     pool: &SqlitePool,
     display_name: &str,
 ) -> Result<Option<User>, sqlx::Error> {
-    let sql = format!("SELECT {USER_COLUMNS} FROM users WHERE display_name = ?");
-    let row = sqlx::query_as::<_, UserRow>(&sql)
-        .bind(display_name)
-        .fetch_optional(pool)
-        .await?;
-    Ok(row.map(row_to_user))
+    find_user(pool, "display_name", display_name).await
 }
 
 /// Stored display name of a non-system user matching `display_name` ignoring
@@ -144,11 +153,10 @@ pub const SYSTEM_USER_ID: &str = "system";
 
 /// Seed the sentinel system user row if missing. Idempotent.
 pub async fn ensure_system_user(pool: &SqlitePool) -> Result<(), sqlx::Error> {
-    let ts = now();
     sqlx::query("INSERT OR IGNORE INTO users (id, display_name, created_at) VALUES (?, ?, ?)")
         .bind(SYSTEM_USER_ID)
         .bind(SYSTEM_USER_ID)
-        .bind(ts)
+        .bind(now())
         .execute(pool)
         .await?;
     Ok(())
@@ -180,33 +188,17 @@ pub async fn create_user_with_id(
         return Err(CreateUserWithIdError::SentinelId);
     }
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    let existing =
-        sqlx::query_as::<_, UserRow>(&format!("SELECT {USER_COLUMNS} FROM users WHERE id = ?"))
-            .bind(id)
-            .fetch_optional(&mut *tx)
-            .await?;
-    if let Some(row) = existing {
-        return Ok(row_to_user(row));
+    if let Some(user) = find_user(&mut *tx, "id", id).await? {
+        return Ok(user);
     }
     if !name_available_on(&mut tx, display_name, None).await? {
         return Err(CreateUserWithIdError::DisplayNameTaken(
             display_name.to_owned(),
         ));
     }
-    let ts = now();
-    sqlx::query("INSERT INTO users (id, display_name, created_at) VALUES (?, ?, ?)")
-        .bind(id)
-        .bind(display_name)
-        .bind(ts)
-        .execute(&mut *tx)
-        .await?;
+    let user = insert_user(&mut tx, id.to_string(), display_name).await?;
     tx.commit().await?;
-    Ok(User {
-        id: id.to_string(),
-        display_name: display_name.to_string(),
-        timezone: None,
-        created_at: ts,
-    })
+    Ok(user)
 }
 
 /// Updates display_name (true if a row changed); UNIQUE violations surface
@@ -235,33 +227,15 @@ pub async fn create_or_get_user_by_name(
     display_name: &str,
 ) -> Result<User, sqlx::Error> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    let existing = sqlx::query_as::<_, UserRow>(&format!(
-        "SELECT {USER_COLUMNS} FROM users WHERE display_name = ?"
-    ))
-    .bind(display_name)
-    .fetch_optional(&mut *tx)
-    .await?;
-    if let Some(row) = existing {
-        return Ok(row_to_user(row));
+    if let Some(user) = find_user(&mut *tx, "display_name", display_name).await? {
+        return Ok(user);
     }
     if !name_available_on(&mut tx, display_name, None).await? {
         return Err(name_collision("users.display_name"));
     }
-    let id = new_id();
-    let ts = now();
-    sqlx::query("INSERT INTO users (id, display_name, created_at) VALUES (?, ?, ?)")
-        .bind(&id)
-        .bind(display_name)
-        .bind(ts)
-        .execute(&mut *tx)
-        .await?;
+    let user = insert_user(&mut tx, new_id(), display_name).await?;
     tx.commit().await?;
-    Ok(User {
-        id,
-        display_name: display_name.to_string(),
-        timezone: None,
-        created_at: ts,
-    })
+    Ok(user)
 }
 
 pub async fn list_users(pool: &SqlitePool) -> Result<Vec<User>, sqlx::Error> {

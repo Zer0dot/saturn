@@ -6,13 +6,13 @@ use serde_json::Value;
 use sqlx::SqlitePool;
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex};
 use tokio::sync::Mutex as AsyncMutex;
 
-use super::{http_integration, registry, ToolContext, ToolResult};
+use super::{http_integration, registry, Args, ToolContext, ToolResult};
 
 type FileLocks = Mutex<HashMap<String, Arc<AsyncMutex<()>>>>;
-static FILE_LOCKS: OnceLock<FileLocks> = OnceLock::new();
+static FILE_LOCKS: LazyLock<FileLocks> = LazyLock::new(Default::default);
 
 /// Validates tool_name format; rejects `mcp_` prefix — reserved for MCP
 /// dispatch (`mcp_<name>_<tool>`) to avoid colliding with `execute_tool`.
@@ -52,30 +52,25 @@ pub async fn validate_http_integration_tool_name(
             tool_name
         ));
     }
-    // Duplicate tool_name here would silently shadow entries in dispatch table.
+    // A duplicate tool_name would silently shadow an entry at dispatch.
     if let Ok(existing) = crate::db::get_integrations_for_agent(pool, agent_id).await {
-        for existing_int in &existing {
-            let existing_name = existing_int
-                .config
-                .get("tool_name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            if existing_name == tool_name {
-                return Err(format!(
-                    "You already have an integration with tool_name '{}'",
-                    tool_name
-                ));
-            }
+        if existing
+            .iter()
+            .any(|row| row.config.opt_str("tool_name") == Some(tool_name))
+        {
+            return Err(format!(
+                "You already have an integration with tool_name '{}'",
+                tool_name
+            ));
         }
     }
     Ok(())
 }
 
-/// Get or create a per-path async mutex serializing file writes. Sweeps
-/// unreferenced entries every 64 map insertions to bound growth.
+/// Per-path async mutex serializing file writes. Unreferenced entries are
+/// swept whenever the map size is a multiple of 64.
 pub(crate) fn file_lock(path: &str) -> Arc<AsyncMutex<()>> {
-    let locks = FILE_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut map = locks.lock().unwrap();
+    let mut map = FILE_LOCKS.lock().unwrap();
     let arc = map
         .entry(path.to_string())
         .or_insert_with(|| Arc::new(AsyncMutex::new(())))
@@ -181,7 +176,7 @@ pub(crate) async fn execute_tool_with_activity(
     match ctx
         .injected_integrations
         .iter()
-        .find(|n| n.config.get("tool_name").and_then(|v| v.as_str()) == Some(name))
+        .find(|n| n.config.opt_str("tool_name") == Some(name))
     {
         // Host grants follow the integration: a fork runs the parent's
         // injected tools, so it must read the parent's approvals or an
@@ -256,8 +251,96 @@ async fn call_mcp(
 }
 
 #[cfg(test)]
+pub(crate) mod fixture {
+    use crate::events::SystemEvent;
+    use crate::tools::{ToolContext, ToolError, ToolOut, ToolResult};
+    use serde_json::Value;
+    use tokio::sync::broadcast;
+
+    /// Owns everything a [`ToolContext`] borrows, for tool-level tests.
+    pub(crate) struct Fixture {
+        pub(crate) pool: sqlx::SqlitePool,
+        config: crate::config::Config,
+        tiers: crate::config::ResolvedTiers,
+        pub(crate) events: broadcast::Sender<SystemEvent>,
+        key: crate::credentials::CredentialKey,
+        mcp: crate::mcp::McpSupervisor,
+        mcp_map: std::collections::HashMap<String, (String, String)>,
+        interrupts: crate::InterruptMap,
+        parked: crate::skills::sync_wait::SyncParked,
+        watchers: crate::watcher::WatcherRuntime,
+        sandbox: crate::tools::sandbox::SandboxPolicy,
+        protected: crate::tools::protected::ProtectedPaths,
+    }
+
+    impl Fixture {
+        pub(crate) async fn new() -> Self {
+            Self::with_pool(crate::test_support::pool().await)
+        }
+
+        pub(crate) fn with_pool(pool: sqlx::SqlitePool) -> Self {
+            let config = crate::config::Config::default();
+            Self {
+                tiers: config.resolve_tiers().unwrap(),
+                config,
+                events: broadcast::channel(64).0,
+                key: crate::credentials::CredentialKey::from_secret("tool fixture"),
+                mcp: crate::mcp::McpSupervisor::new(pool.clone(), Default::default()),
+                mcp_map: Default::default(),
+                interrupts: Default::default(),
+                parked: crate::skills::sync_wait::new_parked(),
+                watchers: crate::watcher::WatcherRuntime::new(),
+                sandbox: Default::default(),
+                protected: Default::default(),
+                pool,
+            }
+        }
+
+        pub(crate) fn ctx<'a>(&'a self, agent_id: &'a str) -> ToolContext<'a> {
+            ToolContext {
+                pool: &self.pool,
+                agent_id,
+                config: &self.config.tools,
+                workspace: &self.config.workspace,
+                limits: &self.config.limits,
+                skills: &self.config.skills,
+                mcp_config: &self.config.mcp,
+                api: &self.config.api,
+                events: &self.events,
+                sandbox: &self.sandbox,
+                protected_paths: &self.protected,
+                uploads_dir: "",
+                injected_integrations: &[],
+                resolved_tiers: &self.tiers,
+                workspace_dir: None,
+                shared_dir: None,
+                github: None,
+                github_config: &self.config.github,
+                credential_key: &self.key,
+                mcp: &self.mcp,
+                demos: Default::default(),
+                mcp_namespace_map: &self.mcp_map,
+                ephemeral_parent_id: None,
+                is_skill_scout: false,
+                interrupt_map: &self.interrupts,
+                sync_parked: &self.parked,
+                watcher_runtime: &self.watchers,
+            }
+        }
+
+        pub(crate) async fn run(&self, agent_id: &str, tool: &str, args: Value) -> ToolOut {
+            match super::execute_tool(&self.ctx(agent_id), tool, &args).await {
+                ToolResult::Success(value) => Ok(value),
+                ToolResult::Error(error) => Err(ToolError(error)),
+                ToolResult::SuccessWithBinary(..) => panic!("{tool} returned binary"),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
-    use super::{finish, repair_stringified_args};
+    use super::{finish, fixture::Fixture, repair_stringified_args};
     use crate::tools::{execute_tool, ToolContext, ToolError, ToolOut, ToolResult};
     use serde_json::json;
 
@@ -270,42 +353,8 @@ mod tests {
 
     #[tokio::test]
     async fn dispatch_reaches_each_hand_wired_handler_and_the_fork_gate() {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        crate::db::run_migrations(&pool).await.unwrap();
-        let config = crate::config::Config::default();
-        let mut ctx = ToolContext {
-            pool: &pool,
-            agent_id: "no-such-agent",
-            config: &config.tools,
-            workspace: &config.workspace,
-            limits: &config.limits,
-            skills: &config.skills,
-            mcp_config: &config.mcp,
-            api: &config.api,
-            events: &tokio::sync::broadcast::channel(16).0,
-            sandbox: &Default::default(),
-            protected_paths: &Default::default(),
-            uploads_dir: "",
-            injected_integrations: &[],
-            resolved_tiers: &config.resolve_tiers().unwrap(),
-            workspace_dir: None,
-            shared_dir: None,
-            github: None,
-            github_config: &config.github,
-            credential_key: &crate::credentials::CredentialKey::from_secret("dispatch test"),
-            mcp: &crate::mcp::McpSupervisor::new(pool.clone(), Default::default()),
-            demos: Default::default(),
-            mcp_namespace_map: &Default::default(),
-            ephemeral_parent_id: None,
-            is_skill_scout: false,
-            interrupt_map: &Default::default(),
-            sync_parked: &crate::skills::sync_wait::new_parked(),
-            watcher_runtime: &crate::watcher::WatcherRuntime::new(),
-        };
+        let f = Fixture::new().await;
+        let mut ctx = f.ctx("no-such-agent");
         for (name, expected) in [
             (
                 "request_tool_approval",

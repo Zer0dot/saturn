@@ -127,9 +127,10 @@ pub async fn fork_skill(
         ),
     ];
     files.extend(supporting);
-    let actual = files.iter().fold(0u64, |total, (_, content)| {
-        total.saturating_add(content.len() as u64)
-    });
+    let actual = files
+        .iter()
+        .map(|(_, content)| content.len() as u64)
+        .fold(0, u64::saturating_add);
     if actual > request.max_size_bytes {
         return Err(ForkError::TooLarge {
             actual,

@@ -1,10 +1,13 @@
 //! Remote MCP over Streamable HTTP with OAuth 2.1, end to end against a mock
 //! authorization server and a mock MCP server (both wiremock on loopback).
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::http::{Method, StatusCode};
 use base64::Engine as _;
+use saturn::api::AppState;
 use saturn::db;
 use saturn::events::SystemEvent;
 use saturn::mcp::remote::{oauth::Grant, waiters};
@@ -12,11 +15,11 @@ use saturn::mcp::remote::{RemoteAuthMode, RemoteSpec};
 use saturn::mcp::{McpError, McpSupervisor, McpTiming};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use tower::ServiceExt;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
-use crate::common;
+use super::support::{seed_attached, status_of};
+use crate::common::{self, drain, exec, scalar, Api, Reply};
 mod google;
 
 #[derive(Clone, Default)]
@@ -83,14 +86,15 @@ impl Respond for McpEndpoint {
     }
 }
 
+fn form(body: &[u8]) -> HashMap<String, String> {
+    url::form_urlencoded::parse(body).into_owned().collect()
+}
+
 struct TokenEndpoint(Provider);
 
 impl Respond for TokenEndpoint {
     fn respond(&self, req: &Request) -> ResponseTemplate {
-        let form: std::collections::HashMap<String, String> =
-            url::form_urlencoded::parse(&req.body)
-                .into_owned()
-                .collect();
+        let form = form(&req.body);
         let issue = |access: &str, refresh: &str| {
             self.0.valid.lock().unwrap().clear();
             self.0.valid.lock().unwrap().push(access.to_string());
@@ -122,7 +126,7 @@ impl Respond for TokenEndpoint {
                 if form.get("refresh_token").map(String::as_str) == Some("rt-1") =>
             {
                 *self.0.refreshes.lock().unwrap() += 1;
-                issue("at-2", "rt-2").set_delay(std::time::Duration::from_millis(150))
+                issue("at-2", "rt-2").set_delay(Duration::from_millis(150))
             }
             _ => ResponseTemplate::new(400).set_body_json(json!({"error": "invalid_grant"})),
         }
@@ -133,12 +137,8 @@ struct RevokeEndpoint(Provider);
 
 impl Respond for RevokeEndpoint {
     fn respond(&self, req: &Request) -> ResponseTemplate {
-        let form: std::collections::HashMap<String, String> =
-            url::form_urlencoded::parse(&req.body)
-                .into_owned()
-                .collect();
-        if let Some(token) = form.get("token") {
-            self.0.revoked.lock().unwrap().push(token.clone());
+        if let Some(token) = form(&req.body).remove("token") {
+            self.0.revoked.lock().unwrap().push(token);
         }
         ResponseTemplate::new(200)
     }
@@ -231,20 +231,14 @@ async fn mocks_with(
 }
 
 async fn remote_row(pool: &sqlx::SqlitePool, url: &str) -> (db::Agent, db::Integration) {
-    let agent =
-        common::create_test_agent(pool, &format!("linear-user-{}", uuid::Uuid::new_v4()), None)
-            .await;
+    let title = format!("linear-user-{}", uuid::Uuid::new_v4());
+    let agent = common::create_test_agent(pool, &title, None).await;
     let config = json!({
         "kind": "mcp", "server_target": url, "server_kind": "http",
         "available_tools": [], "status": "connecting",
         "credential_status": "n_a", "auth": "oauth"
     });
-    let row = db::create_attached_integration(
-        pool,
-        &db::NewAttachedIntegration::by_agent("mcp", "linear", &config.to_string(), &agent.id),
-    )
-    .await
-    .unwrap();
+    let row = seed_attached(pool, "mcp", &agent.id, "linear", config).await;
     (agent, row)
 }
 
@@ -258,9 +252,27 @@ fn spec(id: &str, url: &str) -> RemoteSpec {
     }
 }
 
+/// App plus an `owner` session; `announcing` wires MCP to the app's events.
+async fn app_as_owner(announcing: bool) -> (axum::Router, AppState, String) {
+    let (mut app, mut state) = common::test_app_with_config_and_state(common::test_config()).await;
+    if announcing {
+        let events = state.events.clone();
+        state.mcp = McpSupervisor::with_events(state.pool.clone(), Default::default(), events);
+        app = saturn::api::router(state.clone());
+    }
+    let cookie = common::make_test_cookie(&app, "owner").await.unwrap();
+    (app, state, cookie)
+}
+
+/// A tool-path connect that must park the row for authorization.
+async fn park(state: &AppState, row: &db::Integration, url: &str) {
+    let parked = state.mcp.register_remote_for_tool(spec(&row.id, url)).await;
+    assert!(matches!(parked, Err(McpError::NeedsAuthorization(_))));
+}
+
 /// POST authorize; returns (authorization URL, browser nonce cookie pair).
 async fn authorize(app: &axum::Router, cookie: &str, id: &str) -> (url::Url, String) {
-    read_authorization(authorize_request(app, cookie, id, None).await).await
+    read_authorization(authorize_request(app, cookie, id, None).await)
 }
 
 async fn authorize_request(
@@ -268,36 +280,25 @@ async fn authorize_request(
     cookie: &str,
     id: &str,
     agent_id: Option<&str>,
-) -> axum::response::Response {
+) -> Reply {
     let mut url = format!("/api/v1/integrations/{id}/mcp/authorize");
     if let Some(agent_id) = agent_id {
         url.push_str(&format!("?agent_id={agent_id}"));
     }
-    app.clone()
-        .oneshot(common::req(Method::POST, &url, cookie))
-        .await
-        .unwrap()
+    Api::new(app, cookie).call(Method::POST, &url, None).await
 }
 
-async fn read_authorization(response: axum::response::Response) -> (url::Url, String) {
-    assert_eq!(response.headers()["cache-control"], "no-store");
-    let set_cookie = response
-        .headers()
-        .get("set-cookie")
-        .map(|v| v.to_str().unwrap().to_string());
-    let status = response.status();
-    let body = common::body_json(response).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    let nonce = set_cookie.expect("nonce cookie");
+fn read_authorization(reply: Reply) -> (url::Url, String) {
+    assert_eq!(reply.header("cache-control"), "no-store");
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text);
+    let nonce = reply.header("set-cookie");
     assert!(
         nonce.contains("HttpOnly") && nonce.contains("SameSite=Lax"),
         "{nonce}"
     );
     let pair = nonce.split(';').next().unwrap().to_string();
-    (
-        url::Url::parse(body["authorization_url"].as_str().unwrap()).unwrap(),
-        pair,
-    )
+    let url = reply.body["authorization_url"].as_str().unwrap();
+    (url::Url::parse(url).unwrap(), pair)
 }
 
 fn param(url: &url::Url, key: &str) -> String {
@@ -307,37 +308,40 @@ fn param(url: &url::Url, key: &str) -> String {
         .unwrap_or_default()
 }
 
-async fn callback(app: &axum::Router, cookie: &str, query: &str) -> (StatusCode, String) {
-    let response = app
-        .clone()
-        .oneshot(common::get_req(
-            &format!("/api/v1/mcp/oauth/callback?{query}"),
-            cookie,
-        ))
-        .await
-        .unwrap();
-    let status = response.status();
-    let bytes = http_body_util::BodyExt::collect(response.into_body())
-        .await
-        .unwrap()
-        .to_bytes();
-    (status, String::from_utf8_lossy(&bytes).to_string())
+/// Arms `provider` with `auth`'s PKCE challenge; returns the callback query.
+fn redeemable(provider: &Provider, auth: &url::Url) -> String {
+    *provider.challenge.lock().unwrap() = Some(param(auth, "code_challenge"));
+    format!("code=good-code&state={}", param(auth, "state"))
 }
 
-async fn status_of(pool: &sqlx::SqlitePool, id: &str) -> String {
-    db::get_integration(pool, id).await.unwrap().unwrap().config["status"]
-        .as_str()
-        .unwrap_or_default()
-        .to_string()
+async fn callback(app: &axum::Router, cookie: &str, query: &str) -> (StatusCode, String) {
+    let uri = format!("/api/v1/mcp/oauth/callback?{query}");
+    let reply = Api::new(app, cookie).get(&uri).await;
+    (reply.status, reply.text)
+}
+
+async fn next_message(
+    pool: &sqlx::SqlitePool,
+    agent: &str,
+    workstream: Option<&str>,
+) -> Option<db::Message> {
+    db::get_next_message(pool, agent, workstream).await.unwrap()
+}
+
+/// The stored OAuth record, decrypted.
+async fn stored_grant(pool: &sqlx::SqlitePool, id: &str) -> String {
+    let (blob, _) = db::get_mcp_oauth_record(pool, id).await.unwrap().unwrap();
+    saturn::credentials::decrypt(&common::test_credential_key(), &blob).unwrap()
 }
 
 #[tokio::test]
 async fn oauth_flow_discovers_registers_exchanges_refreshes_and_revokes() {
     let mocks = mocks(None).await;
-    let (app, state) = common::test_app_with_config_and_state(common::test_config()).await;
-    let cookie = common::make_test_cookie(&app, "owner").await.unwrap();
+    let (app, state, cookie) = app_as_owner(false).await;
+    let owner = Api::new(&app, &cookie);
     let pool = state.pool.clone();
     let (agent, row) = remote_row(&pool, &mocks.mcp_url).await;
+    let detail = format!("/api/v1/integrations/{}", row.id);
 
     let (events, mut rx) = tokio::sync::broadcast::channel(32);
     let announcing = McpSupervisor::with_events(pool.clone(), Default::default(), events);
@@ -346,37 +350,24 @@ async fn oauth_flow_discovers_registers_exchanges_refreshes_and_revokes() {
         .await;
     assert!(matches!(parked, Err(McpError::NeedsAuthorization(ref m)) if m.contains("Authorize")));
     assert_eq!(status_of(&pool, &row.id).await, "needs_authorization");
-    let mut announced = false;
-    while let Ok(event) = rx.try_recv() {
-        if let SystemEvent::IntegrationAuthorizationRequired {
-            id,
-            agent_id,
-            integration_name: name,
-            inline,
-        } = event
-        {
-            assert_eq!(
-                (id.as_str(), agent_id.as_str(), name.as_str()),
-                (row.id.as_str(), agent.id.as_str(), "linear")
-            );
-            assert!(!inline);
-            announced = true;
-        }
-    }
-    assert!(
+    let announced: Vec<_> = drain(&mut rx)
+        .into_iter()
+        .filter_map(|event| match event {
+            SystemEvent::IntegrationAuthorizationRequired {
+                id,
+                agent_id,
+                integration_name,
+                inline,
+            } => Some((id, agent_id, integration_name, inline)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
         announced,
+        [(row.id.clone(), agent.id.clone(), "linear".into(), false)],
         "integration.authorization_required must be emitted"
     );
-    let listed = common::body_json(
-        app.clone()
-            .oneshot(common::get_req(
-                &format!("/api/v1/integrations/{}", row.id),
-                &cookie,
-            ))
-            .await
-            .unwrap(),
-    )
-    .await;
+    let listed = owner.get(&detail).await.body;
     assert_eq!(listed["status"], "needs_authorization", "{listed}");
 
     let (auth_url, nonce) = authorize(&app, &cookie, &row.id).await;
@@ -390,43 +381,29 @@ async fn oauth_flow_discovers_registers_exchanges_refreshes_and_revokes() {
         param(&auth_url, "redirect_uri"),
         "http://localhost/api/v1/mcp/oauth/callback"
     );
-    *mocks.provider.challenge.lock().unwrap() = Some(param(&auth_url, "code_challenge"));
+    let query = redeemable(&mocks.provider, &auth_url);
     let state_param = param(&auth_url, "state");
+    let browser = format!("{cookie}; {nonce}");
 
-    let (status, page) = callback(
-        &app,
-        &format!("{cookie}; {nonce}"),
-        &format!("code=good-code&state={state_param}"),
-    )
-    .await;
+    let (status, page) = callback(&app, &browser, &query).await;
     assert_eq!(status, StatusCode::OK, "{page}");
     assert_eq!(status_of(&pool, &row.id).await, "connected");
     let tools = state.mcp.list_tools(&row.id).await.unwrap();
     assert_eq!(tools[0].name, "echo");
-    assert!(db::get_next_message(&pool, &agent.id, None)
-        .await
-        .unwrap()
-        .is_none());
+    assert!(next_message(&pool, &agent.id, None).await.is_none());
 
-    let blob = db::get_mcp_oauth_record(&pool, &row.id)
+    let (blob, _) = db::get_mcp_oauth_record(&pool, &row.id)
         .await
         .unwrap()
-        .unwrap()
-        .0;
+        .unwrap();
     let raw = String::from_utf8_lossy(&blob);
     assert!(!raw.contains("at-1") && !raw.contains("rt-1") && !raw.contains("client-1"));
-    let plain = saturn::credentials::decrypt(&common::test_credential_key(), &blob).unwrap();
     assert!(
-        plain.contains("at-1"),
+        stored_grant(&pool, &row.id).await.contains("at-1"),
         "record must hold the grant, encrypted"
     );
 
-    let replay = callback(
-        &app,
-        &format!("{cookie}; {nonce}"),
-        &format!("code=good-code&state={state_param}"),
-    )
-    .await;
+    let replay = callback(&app, &browser, &query).await;
     assert_eq!(replay.0, StatusCode::BAD_REQUEST, "a state redeems once");
 
     mocks.provider.valid.lock().unwrap().clear();
@@ -438,36 +415,14 @@ async fn oauth_flow_discovers_registers_exchanges_refreshes_and_revokes() {
     let shown = serde_json::to_string(&result).unwrap();
     assert!(shown.contains("echo:hi"));
     assert_eq!(*mocks.provider.refreshes.lock().unwrap(), 1);
-    let plain = saturn::credentials::decrypt(
-        &common::test_credential_key(),
-        &db::get_mcp_oauth_record(&pool, &row.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .0,
-    )
-    .unwrap();
+    let plain = stored_grant(&pool, &row.id).await;
     assert!(plain.contains("at-2") && plain.contains("rt-2"));
 
+    let stored = db::get_integration(&pool, &row.id).await.unwrap().unwrap();
     let surfaces = [
-        db::get_integration(&pool, &row.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .config
-            .to_string(),
+        stored.config.to_string(),
         shown,
-        common::body_json(
-            app.clone()
-                .oneshot(common::get_req(
-                    &format!("/api/v1/integrations/{}", row.id),
-                    &cookie,
-                ))
-                .await
-                .unwrap(),
-        )
-        .await
-        .to_string(),
+        owner.get(&detail).await.text,
     ];
     for surface in surfaces {
         for secret in ["at-1", "at-2", "rt-1", "rt-2", &state_param] {
@@ -475,29 +430,14 @@ async fn oauth_flow_discovers_registers_exchanges_refreshes_and_revokes() {
         }
     }
 
-    let deleted = app
-        .clone()
-        .oneshot(common::req(
-            Method::DELETE,
-            &format!("/api/v1/integrations/{}", row.id),
-            &cookie,
-        ))
-        .await
-        .unwrap();
-    assert!(deleted.status().is_success(), "{}", deleted.status());
+    let deleted = owner.delete(&detail).await;
+    assert!(deleted.status.is_success(), "{}", deleted.status);
     let revoked = mocks.provider.revoked.lock().unwrap().clone();
     assert_eq!(revoked, vec!["rt-2".to_string(), "at-2".to_string()]);
     assert!(db::get_mcp_oauth_record(&pool, &row.id)
         .await
         .unwrap()
         .is_none());
-}
-
-async fn app_with_announcing_mcp() -> (axum::Router, saturn::api::AppState) {
-    let (_, mut state) = common::test_app_with_config_and_state(common::test_config()).await;
-    state.mcp =
-        McpSupervisor::with_events(state.pool.clone(), Default::default(), state.events.clone());
-    (saturn::api::router(state.clone()), state)
 }
 
 async fn record_waiters(pool: &sqlx::SqlitePool, integration: &str, agents: &[&str]) {
@@ -509,18 +449,30 @@ async fn record_waiters(pool: &sqlx::SqlitePool, integration: &str, agents: &[&s
 }
 
 async fn waiter_count(pool: &sqlx::SqlitePool, integration: &str) -> i64 {
-    sqlx::query_scalar("SELECT COUNT(*) FROM mcp_authorization_waiters WHERE integration_id = ?")
-        .bind(integration)
-        .fetch_one(pool)
-        .await
-        .unwrap()
+    let sql = "SELECT COUNT(*) FROM mcp_authorization_waiters WHERE integration_id = ?";
+    scalar(pool, sql, &[integration]).await
+}
+
+/// `inline` of each queued authorization-required event for `row`.
+fn inline_flags(
+    events: &mut tokio::sync::broadcast::Receiver<SystemEvent>,
+    row: &str,
+) -> Vec<bool> {
+    drain(events)
+        .into_iter()
+        .filter_map(|event| match event {
+            SystemEvent::IntegrationAuthorizationRequired { id, inline, .. } if id == row => {
+                Some(inline)
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 #[tokio::test]
 async fn inline_oauth_requires_same_viewer_and_current_persistent_agent_reach() {
     let mocks = mocks(None).await;
-    let (app, state) = app_with_announcing_mcp().await;
-    let owner = common::make_test_cookie(&app, "owner").await.unwrap();
+    let (app, state, owner) = app_as_owner(true).await;
     let other_viewer = common::make_test_cookie(&app, "other").await.unwrap();
     let pool = &state.pool;
     let (agent, row) = remote_row(pool, &mocks.mcp_url).await;
@@ -533,23 +485,12 @@ async fn inline_oauth_requires_same_viewer_and_current_persistent_agent_reach() 
     db::create_agent_integration(pool, &fork.id, &row.id)
         .await
         .unwrap();
-    assert_eq!(
-        authorize_request(&app, &owner, &row.id, Some(&agent.id))
-            .await
-            .status(),
-        StatusCode::CONFLICT,
-    );
+    authorize_request(&app, &owner, &row.id, Some(&agent.id))
+        .await
+        .is(StatusCode::CONFLICT);
     let mut events = state.events.subscribe();
-    assert!(matches!(
-        state
-            .mcp
-            .register_remote_for_tool(spec(&row.id, &mocks.mcp_url))
-            .await,
-        Err(McpError::NeedsAuthorization(_))
-    ));
-    assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(
-        event, SystemEvent::IntegrationAuthorizationRequired { id, inline: true, .. } if id == row.id
-    )));
+    park(&state, &row, &mocks.mcp_url).await;
+    assert!(inline_flags(&mut events, &row.id).contains(&true));
     assert!(matches!(
         state.mcp.call_tool_for_agent(&row.id, "echo", None).await,
         Err(McpError::NeedsAuthorization(_))
@@ -559,24 +500,17 @@ async fn inline_oauth_requires_same_viewer_and_current_persistent_agent_reach() 
         Err(McpError::NotRegistered(_))
     ));
     let without_operator = owner.split(';').next().unwrap();
-    let denied = authorize_request(&app, without_operator, &row.id, Some(&agent.id)).await;
-    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
-    assert_eq!(
-        common::body_json(denied).await["code"],
-        "human_authority_required"
-    );
+    authorize_request(&app, without_operator, &row.id, Some(&agent.id))
+        .await
+        .code(StatusCode::FORBIDDEN, "human_authority_required");
     for denied in [&offscope.id, &fork.id] {
-        assert_eq!(
-            authorize_request(&app, &owner, &row.id, Some(denied))
-                .await
-                .status(),
-            StatusCode::NOT_FOUND,
-        );
+        authorize_request(&app, &owner, &row.id, Some(denied))
+            .await
+            .is(StatusCode::NOT_FOUND);
     }
     let (auth, nonce) =
-        read_authorization(authorize_request(&app, &owner, &row.id, Some(&agent.id)).await).await;
-    *mocks.provider.challenge.lock().unwrap() = Some(param(&auth, "code_challenge"));
-    let query = format!("code=good-code&state={}", param(&auth, "state"));
+        read_authorization(authorize_request(&app, &owner, &row.id, Some(&agent.id)).await);
+    let query = redeemable(&mocks.provider, &auth);
     let (status, _) = callback(&app, &format!("{other_viewer}; {nonce}"), &query).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     db::detach_or_delete_integration(pool, &agent.id, &row.id)
@@ -591,29 +525,19 @@ async fn inline_oauth_requires_same_viewer_and_current_persistent_agent_reach() 
         .unwrap();
     record_waiters(pool, &row.id, &[&fork.id]).await;
     assert_eq!(waiter_count(pool, &row.id).await, 0);
-    sqlx::query(
-        "CREATE TRIGGER require_replayable_grant BEFORE UPDATE ON mcp_oauth
+    let replayable = "CREATE TRIGGER require_replayable_grant BEFORE UPDATE ON mcp_oauth
         WHEN (SELECT json_extract(config, '$.status') FROM integrations
               WHERE id = NEW.integration_id) != 'connecting'
-        BEGIN SELECT RAISE(ABORT, 'grant would be skipped after restart'); END",
-    )
-    .execute(pool)
-    .await
-    .unwrap();
+        BEGIN SELECT RAISE(ABORT, 'grant would be skipped after restart'); END";
+    exec(pool, replayable, &[]).await;
     let (status, page) = callback(&app, &format!("{owner}; {nonce}"), &query).await;
     assert_eq!(status, StatusCode::OK, "{page}");
     assert_eq!(status_of(pool, &row.id).await, "connected");
     assert_eq!(waiter_count(pool, &row.id).await, 0);
-    assert!(db::get_next_message(pool, &agent.id, None)
+    assert!(next_message(pool, &agent.id, None).await.is_some());
+    authorize_request(&app, &owner, &row.id, Some(&agent.id))
         .await
-        .unwrap()
-        .is_some());
-    assert_eq!(
-        authorize_request(&app, &owner, &row.id, Some(&agent.id))
-            .await
-            .status(),
-        StatusCode::CONFLICT,
-    );
+        .is(StatusCode::CONFLICT);
 }
 
 #[tokio::test]
@@ -632,35 +556,16 @@ async fn inline_oauth_state_cannot_be_redeemed_from_another_canvas() {
         common::test_app_on_user_store(common::test_config(), dir.path(), &store, "other-canvas")
             .await;
     let cookie = common::make_test_cookie(&first, "owner").await.unwrap();
-    assert_eq!(
-        second
-            .clone()
-            .oneshot(common::get_req("/api/v1/me", &cookie))
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::OK
-    );
+    Api::new(&second, &cookie).get("/api/v1/me").await.ok();
 
     let (agent, row) = remote_row(&state.pool, &mocks.mcp_url).await;
-    assert!(matches!(
-        state
-            .mcp
-            .register_remote_for_tool(spec(&row.id, &mocks.mcp_url))
-            .await,
-        Err(McpError::NeedsAuthorization(_))
-    ));
-    assert_eq!(
-        authorize_request(&second, &cookie, &row.id, Some(&agent.id))
-            .await
-            .status(),
-        StatusCode::NOT_FOUND
-    );
+    park(&state, &row, &mocks.mcp_url).await;
+    authorize_request(&second, &cookie, &row.id, Some(&agent.id))
+        .await
+        .is(StatusCode::NOT_FOUND);
     let (auth, nonce) =
-        read_authorization(authorize_request(&first, &cookie, &row.id, Some(&agent.id)).await)
-            .await;
-    *mocks.provider.challenge.lock().unwrap() = Some(param(&auth, "code_challenge"));
-    let query = format!("code=good-code&state={}", param(&auth, "state"));
+        read_authorization(authorize_request(&first, &cookie, &row.id, Some(&agent.id)).await);
+    let query = redeemable(&mocks.provider, &auth);
     let browser = format!("{cookie}; {nonce}");
     let (status, page) = callback(&second, &browser, &query).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -679,7 +584,7 @@ async fn inline_oauth_state_cannot_be_redeemed_from_another_canvas() {
 async fn reconnect_only_suppresses_authorization_toasts_for_reachable_waiters() {
     for (has_waiter, detach) in [(false, false), (true, false), (true, true)] {
         let mocks = mocks(None).await;
-        let (_, state) = app_with_announcing_mcp().await;
+        let (_, state, _) = app_as_owner(true).await;
         quick(&state.mcp);
         let pool = &state.pool;
         let (agent, row) = remote_row(pool, &mocks.mcp_url).await;
@@ -716,52 +621,38 @@ async fn reconnect_only_suppresses_authorization_toasts_for_reachable_waiters() 
         })
         .await
         .unwrap();
-        assert_eq!(inline, has_waiter && !detach);
-        assert_eq!(status_of(pool, &row.id).await, "needs_authorization");
+        let label = format!("waiter {has_waiter}, detached {detach}");
+        assert_eq!(inline, has_waiter && !detach, "{label}");
+        let status = status_of(pool, &row.id).await;
+        assert_eq!(status, "needs_authorization", "{label}");
     }
 }
 
 #[tokio::test]
 async fn inline_callback_does_not_keep_a_waiter_if_saving_the_grant_fails() {
     let mocks = mocks(None).await;
-    let (app, state) = common::test_app_with_config_and_state(common::test_config()).await;
-    let cookie = common::make_test_cookie(&app, "owner").await.unwrap();
+    let (app, state, cookie) = app_as_owner(false).await;
     let pool = &state.pool;
     let (agent, row) = remote_row(pool, &mocks.mcp_url).await;
-    assert!(matches!(
-        state
-            .mcp
-            .register_remote_for_tool(spec(&row.id, &mocks.mcp_url))
-            .await,
-        Err(McpError::NeedsAuthorization(_))
-    ));
+    park(&state, &row, &mocks.mcp_url).await;
     let (auth, nonce) =
-        read_authorization(authorize_request(&app, &cookie, &row.id, Some(&agent.id)).await).await;
-    *mocks.provider.challenge.lock().unwrap() = Some(param(&auth, "code_challenge"));
-    let query = format!("code=good-code&state={}", param(&auth, "state"));
-    sqlx::query(
-        "CREATE TRIGGER refuse_grant BEFORE UPDATE ON mcp_oauth
-                BEGIN SELECT RAISE(ABORT, 'injected grant write failure'); END",
-    )
-    .execute(pool)
-    .await
-    .unwrap();
+        read_authorization(authorize_request(&app, &cookie, &row.id, Some(&agent.id)).await);
+    let query = redeemable(&mocks.provider, &auth);
+    let refuse = "CREATE TRIGGER refuse_grant BEFORE UPDATE ON mcp_oauth
+        BEGIN SELECT RAISE(ABORT, 'injected grant write failure'); END";
+    exec(pool, refuse, &[]).await;
     let (status, _) = callback(&app, &format!("{cookie}; {nonce}"), &query).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(waiter_count(pool, &row.id).await, 0);
     assert_eq!(status_of(pool, &row.id).await, "needs_authorization");
-    assert!(db::get_next_message(pool, &agent.id, None)
-        .await
-        .unwrap()
-        .is_none());
+    assert!(next_message(pool, &agent.id, None).await.is_none());
 }
 
 #[tokio::test]
 async fn authorization_waiters_drain_only_after_connection_and_preserve_workstream() {
     let mocks = mocks(None).await;
-    let (app, state) = common::test_app_with_config_and_state(common::test_config()).await;
+    let (app, state, cookie) = app_as_owner(false).await;
     quick(&state.mcp);
-    let cookie = common::make_test_cookie(&app, "owner").await.unwrap();
     let pool = &state.pool;
     let (agent, row) = remote_row(pool, &mocks.mcp_url).await;
     let detached = common::create_test_agent(pool, "detached", None).await;
@@ -775,13 +666,7 @@ async fn authorization_waiters_drain_only_after_connection_and_preserve_workstre
     db::set_agent_workstream(pool, &agent.id, Some("work"))
         .await
         .unwrap();
-    assert!(matches!(
-        state
-            .mcp
-            .register_remote_for_tool(spec(&row.id, &mocks.mcp_url))
-            .await,
-        Err(McpError::NeedsAuthorization(_))
-    ));
+    park(&state, &row, &mocks.mcp_url).await;
     record_waiters(
         pool,
         &row.id,
@@ -797,17 +682,13 @@ async fn authorization_waiters_drain_only_after_connection_and_preserve_workstre
         .unwrap();
 
     let (auth, nonce) = authorize(&app, &cookie, &row.id).await;
-    *mocks.provider.challenge.lock().unwrap() = Some(param(&auth, "code_challenge"));
+    let query = redeemable(&mocks.provider, &auth);
     *mocks.provider.mcp_unavailable.lock().unwrap() = true;
-    let query = format!("code=good-code&state={}", param(&auth, "state"));
     let (status, page) = callback(&app, &format!("{cookie}; {nonce}"), &query).await;
     assert_eq!(status, StatusCode::OK, "{page}");
     assert!(page.contains("connecting failed"), "{page}");
     state.mcp.notify_authorization_waiters(&row.id).await;
-    assert!(db::get_next_message(pool, &agent.id, Some("work"))
-        .await
-        .unwrap()
-        .is_none());
+    assert!(next_message(pool, &agent.id, Some("work")).await.is_none());
     assert_eq!(waiter_count(pool, &row.id).await, 3);
 
     *mocks.provider.mcp_unavailable.lock().unwrap() = false;
@@ -823,10 +704,7 @@ async fn authorization_waiters_drain_only_after_connection_and_preserve_workstre
         .unwrap()
         .iter()
         .any(|ready| ready.agent.id == agent.id));
-    let notice = db::get_next_message(pool, &agent.id, Some("work"))
-        .await
-        .unwrap()
-        .unwrap();
+    let notice = next_message(pool, &agent.id, Some("work")).await.unwrap();
     assert_eq!(notice.sender, db::MessageSender::System);
     assert_eq!(notice.msg_type, db::MessageType::System);
     assert_eq!(notice.urgency, db::Urgency::Normal);
@@ -834,42 +712,23 @@ async fn authorization_waiters_drain_only_after_connection_and_preserve_workstre
     assert!(notice.payload.contains(&row.id));
     assert!(notice.payload.contains("No earlier tool call was retried"));
     for agent in [&detached, &terminated, &newcomer] {
-        assert!(db::get_next_message(pool, &agent.id, None)
-            .await
-            .unwrap()
-            .is_none());
+        assert!(next_message(pool, &agent.id, None).await.is_none());
     }
 
     record_waiters(pool, &row.id, &[&newcomer.id, &newcomer.id]).await;
-    sqlx::query(
-        "CREATE TRIGGER refuse_waiter_drain BEFORE DELETE ON mcp_authorization_waiters
-                BEGIN SELECT RAISE(ABORT, 'injected waiter deletion failure'); END",
-    )
-    .execute(pool)
-    .await
-    .unwrap();
+    let refuse = "CREATE TRIGGER refuse_waiter_drain BEFORE DELETE ON mcp_authorization_waiters
+        BEGIN SELECT RAISE(ABORT, 'injected waiter deletion failure'); END";
+    exec(pool, refuse, &[]).await;
     state.mcp.notify_authorization_waiters(&row.id).await;
     assert_eq!(waiter_count(pool, &row.id).await, 1);
-    assert!(db::get_next_message(pool, &newcomer.id, None)
-        .await
-        .unwrap()
-        .is_none());
-    sqlx::query("DROP TRIGGER refuse_waiter_drain")
-        .execute(pool)
-        .await
-        .unwrap();
+    assert!(next_message(pool, &newcomer.id, None).await.is_none());
+    exec(pool, "DROP TRIGGER refuse_waiter_drain", &[]).await;
     state.mcp.notify_authorization_waiters(&row.id).await;
     state.mcp.notify_authorization_waiters(&row.id).await;
     assert_eq!(waiter_count(pool, &row.id).await, 0);
-    let notice = db::get_next_message(pool, &newcomer.id, None)
-        .await
-        .unwrap()
-        .unwrap();
+    let notice = next_message(pool, &newcomer.id, None).await.unwrap();
     db::mark_message_processed(pool, &notice.id).await.unwrap();
-    assert!(db::get_next_message(pool, &newcomer.id, None)
-        .await
-        .unwrap()
-        .is_none());
+    assert!(next_message(pool, &newcomer.id, None).await.is_none());
     let requests = mocks._mcp.received_requests().await.unwrap();
     assert!(!requests
         .iter()
@@ -880,52 +739,29 @@ async fn authorization_waiters_drain_only_after_connection_and_preserve_workstre
 #[tokio::test]
 async fn callbacks_with_wrong_expired_or_foreign_state_are_refused() {
     let mocks = mocks(None).await;
-    let (app, state) = common::test_app_with_config_and_state(common::test_config()).await;
-    let cookie = common::make_test_cookie(&app, "owner").await.unwrap();
+    let (app, state, cookie) = app_as_owner(false).await;
     let pool = state.pool.clone();
     let (_, row) = remote_row(&pool, &mocks.mcp_url).await;
-    let granted = || async {
-        let blob = db::get_mcp_oauth_record(&pool, &row.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .0;
-        saturn::credentials::decrypt(&common::test_credential_key(), &blob)
-            .unwrap()
-            .contains("at-1")
-    };
+    let granted = || async { stored_grant(&pool, &row.id).await.contains("at-1") };
 
     let (auth_url, nonce) = authorize(&app, &cookie, &row.id).await;
-    *mocks.provider.challenge.lock().unwrap() = Some(param(&auth_url, "code_challenge"));
+    let query = redeemable(&mocks.provider, &auth_url);
     let state_param = param(&auth_url, "state");
+    let browser = format!("{cookie}; {nonce}");
 
-    let (status, page) = callback(
-        &app,
-        &format!("{cookie}; {nonce}"),
-        "code=good-code&state=forged",
-    )
-    .await;
+    let (status, page) = callback(&app, &browser, "code=good-code&state=forged").await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(page.contains("unknown"), "{page}");
 
-    let (status, page) = callback(
-        &app,
-        &cookie,
-        &format!("code=good-code&state={state_param}"),
-    )
-    .await;
+    let (status, page) = callback(&app, &cookie, &query).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "missing browser nonce");
     assert!(page.contains("different browser"), "{page}");
-    let (status, page) = callback(
-        &app,
-        &cookie,
-        &format!("error=redirect_uri_mismatch&state={state_param}"),
-    )
-    .await;
+    let mismatch = format!("error=redirect_uri_mismatch&state={state_param}");
+    let (status, page) = callback(&app, &cookie, &mismatch).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(page.contains("exact redirect URI"));
 
-    let (status, _) = callback(&app, &nonce, &format!("code=good-code&state={state_param}")).await;
+    let (status, _) = callback(&app, &nonce, &query).await;
     assert_eq!(
         status,
         StatusCode::FORBIDDEN,
@@ -933,12 +769,7 @@ async fn callbacks_with_wrong_expired_or_foreign_state_are_refused() {
     );
     assert!(!granted().await, "no refused callback may mint a grant");
 
-    let (status, page) = callback(
-        &app,
-        &format!("{cookie}; {nonce}"),
-        &format!("code=good-code&state={state_param}"),
-    )
-    .await;
+    let (status, page) = callback(&app, &browser, &query).await;
     assert_eq!(
         status,
         StatusCode::OK,
@@ -947,44 +778,24 @@ async fn callbacks_with_wrong_expired_or_foreign_state_are_refused() {
     assert!(granted().await);
 
     let (auth_url, nonce) = authorize(&app, &cookie, &row.id).await;
-    sqlx::query("UPDATE mcp_oauth_states SET expires_at = 0")
-        .execute(&pool)
-        .await
-        .unwrap();
-    let (status, page) = callback(
-        &app,
-        &format!("{cookie}; {nonce}"),
-        &format!("code=good-code&state={}", param(&auth_url, "state")),
-    )
-    .await;
+    exec(&pool, "UPDATE mcp_oauth_states SET expires_at = 0", &[]).await;
+    let query = format!("code=good-code&state={}", param(&auth_url, "state"));
+    let (status, page) = callback(&app, &format!("{cookie}; {nonce}"), &query).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(page.contains("expired"), "{page}");
 }
 
 #[tokio::test]
-async fn metadata_pointing_at_private_addresses_is_refused() {
-    let mocks = mocks(Some("https://169.254.169.254/")).await;
-    let (app, state) = common::test_app_with_config_and_state(common::test_config()).await;
-    let cookie = common::make_test_cookie(&app, "owner").await.unwrap();
-    let (_, row) = remote_row(&state.pool, &mocks.mcp_url).await;
-    let response = app
-        .clone()
-        .oneshot(common::req(
-            Method::POST,
-            &format!("/api/v1/integrations/{}/mcp/authorize", row.id),
-            &cookie,
-        ))
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
-    let body = common::body_json(response).await;
-    assert!(
-        body["error"]
-            .as_str()
-            .unwrap()
-            .contains("not a public address"),
-        "{body}"
-    );
+async fn authorization_refuses_private_or_oversized_metadata() {
+    let private = mocks(Some("https://169.254.169.254/")).await;
+    let endless = endless_body_server(64).await;
+    for (url, expected) in [
+        (&private.mcp_url, "not a public address"),
+        (&endless, "exceeds"),
+    ] {
+        let error = refused_authorization(url).await;
+        assert!(error.contains(expected), "{url}: {error}");
+    }
 }
 
 #[tokio::test]
@@ -1002,50 +813,32 @@ async fn a_non_loopback_server_on_a_private_address_never_connects() {
 
 #[tokio::test]
 async fn bearer_and_stdio_integrations_cannot_be_authorized() {
-    let (app, pool, cookie) = common::test_app_authed().await;
+    let (api, pool) = Api::authed().await;
     let agent = common::create_test_agent(&pool, "a", None).await;
     let config = json!({"kind": "mcp", "server_target": "https://mcp.example/mcp",
         "server_kind": "http", "status": "pending_credentials",
         "credential_status": "missing", "auth": "bearer"});
-    let row = db::create_attached_integration(
-        &pool,
-        &db::NewAttachedIntegration::by_agent("mcp", "b", &config.to_string(), &agent.id),
-    )
-    .await
-    .unwrap();
-    let response = app
-        .oneshot(common::req(
-            Method::POST,
-            &format!("/api/v1/integrations/{}/mcp/authorize", row.id),
-            &cookie,
-        ))
+    let row = seed_attached(&pool, "mcp", &agent.id, "b", config).await;
+    let uri = format!("/api/v1/integrations/{}/mcp/authorize", row.id);
+    api.call(Method::POST, &uri, None)
         .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::CONFLICT);
+        .is(StatusCode::CONFLICT);
 }
 
-async fn connect_with_grant(
-    mocks: &Mocks,
-) -> (axum::Router, saturn::api::AppState, db::Integration) {
-    let (app, state) = app_with_announcing_mcp().await;
-    let cookie = common::make_test_cookie(&app, "owner").await.unwrap();
+async fn connect_with_grant(mocks: &Mocks) -> (AppState, db::Integration) {
+    let (app, state, cookie) = app_as_owner(true).await;
     let (_, row) = remote_row(&state.pool, &mocks.mcp_url).await;
     let (auth_url, nonce) = authorize(&app, &cookie, &row.id).await;
-    *mocks.provider.challenge.lock().unwrap() = Some(param(&auth_url, "code_challenge"));
-    let (status, page) = callback(
-        &app,
-        &format!("{cookie}; {nonce}"),
-        &format!("code=good-code&state={}", param(&auth_url, "state")),
-    )
-    .await;
+    let query = redeemable(&mocks.provider, &auth_url);
+    let (status, page) = callback(&app, &format!("{cookie}; {nonce}"), &query).await;
     assert_eq!(status, StatusCode::OK, "{page}");
-    (app, state, row)
+    (state, row)
 }
 
 #[tokio::test]
 async fn concurrent_tool_calls_see_the_same_parked_authorization_state() {
     let mocks = mocks(None).await;
-    let (_app, state, row) = connect_with_grant(&mocks).await;
+    let (state, row) = connect_with_grant(&mocks).await;
     db::take_mcp_oauth_record(&state.pool, &row.id)
         .await
         .unwrap();
@@ -1058,21 +851,13 @@ async fn concurrent_tool_calls_see_the_same_parked_authorization_state() {
         );
     }
     assert_eq!(status_of(&state.pool, &row.id).await, "needs_authorization");
-    let announcements: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
-        .filter_map(|event| match event {
-            SystemEvent::IntegrationAuthorizationRequired { id, inline, .. } if id == row.id => {
-                Some(inline)
-            }
-            _ => None,
-        })
-        .collect();
-    assert_eq!(announcements, [true]);
+    assert_eq!(inline_flags(&mut events, &row.id), [true]);
 }
 
 #[tokio::test]
 async fn concurrent_refreshes_rotate_the_refresh_token_once() {
     let mocks = mocks(None).await;
-    let (_app, state, row) = connect_with_grant(&mocks).await;
+    let (state, row) = connect_with_grant(&mocks).await;
     let key = (*common::test_credential_key()).clone();
     let mut grants = Vec::new();
     for _ in 0..6 {
@@ -1096,25 +881,17 @@ async fn concurrent_refreshes_rotate_the_refresh_token_once() {
 async fn oauth_record_writes_are_compare_and_swap() {
     let pool = common::test_pool().await;
     let (_, row) = remote_row(&pool, "https://mcp.example/mcp").await;
-    assert!(db::put_mcp_oauth_record(&pool, &row.id, b"a", None)
-        .await
-        .unwrap());
-    assert!(!db::put_mcp_oauth_record(&pool, &row.id, b"b", None)
-        .await
-        .unwrap());
+    let put =
+        |blob: &'static [u8], version| db::put_mcp_oauth_record(&pool, &row.id, blob, version);
+    assert!(put(b"a", None).await.unwrap());
+    assert!(!put(b"b", None).await.unwrap());
     let (_, version) = db::get_mcp_oauth_record(&pool, &row.id)
         .await
         .unwrap()
         .unwrap();
+    assert!(put(b"c", Some(version)).await.unwrap());
     assert!(
-        db::put_mcp_oauth_record(&pool, &row.id, b"c", Some(version))
-            .await
-            .unwrap()
-    );
-    assert!(
-        !db::put_mcp_oauth_record(&pool, &row.id, b"d", Some(version))
-            .await
-            .unwrap(),
+        !put(b"d", Some(version)).await.unwrap(),
         "a stale writer must not clobber a newer grant"
     );
     let (blob, _) = db::get_mcp_oauth_record(&pool, &row.id)
@@ -1124,23 +901,13 @@ async fn oauth_record_writes_are_compare_and_swap() {
     assert_eq!(blob, b"c");
 }
 
-async fn refused_authorization(mocks: &Mocks) -> String {
-    let (app, state) = common::test_app_with_config_and_state(common::test_config()).await;
-    let cookie = common::make_test_cookie(&app, "owner").await.unwrap();
-    let (_, row) = remote_row(&state.pool, &mocks.mcp_url).await;
-    let response = app
-        .oneshot(common::req(
-            Method::POST,
-            &format!("/api/v1/integrations/{}/mcp/authorize", row.id),
-            &cookie,
-        ))
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
-    common::body_json(response).await["error"]
-        .as_str()
-        .unwrap_or_default()
-        .to_string()
+/// The 502 error an authorize attempt against `url` returns.
+async fn refused_authorization(url: &str) -> String {
+    let (app, state, cookie) = app_as_owner(false).await;
+    let (_, row) = remote_row(&state.pool, url).await;
+    let reply = authorize_request(&app, &cookie, &row.id, None).await;
+    assert_eq!(reply.status, StatusCode::BAD_GATEWAY, "{}", reply.text);
+    reply.body["error"].as_str().unwrap_or_default().to_string()
 }
 
 #[tokio::test]
@@ -1152,13 +919,13 @@ async fn metadata_must_bind_issuer_resource_and_pkce_and_split_origins_need_iss(
         meta["authorization_endpoint"] = json!(format!("{elsewhere_uri}/authorize"));
     })
     .await;
-    let error = refused_authorization(&mixup).await;
+    let error = refused_authorization(&mixup.mcp_url).await;
     assert!(error.contains("does not send `iss`"), "{error}");
     let split_token = mocks_with(None, |meta, _| {
         meta["token_endpoint"] = json!(format!("{elsewhere_uri}/token"));
     })
     .await;
-    let error = refused_authorization(&split_token).await;
+    let error = refused_authorization(&split_token.mcp_url).await;
     assert!(error.contains("does not send `iss`"), "{error}");
 
     let split = mocks_with(None, |meta, _| {
@@ -1172,28 +939,14 @@ async fn metadata_must_bind_issuer_resource_and_pkce_and_split_origins_need_iss(
         .respond_with(TokenEndpoint(split.provider.clone()))
         .mount(&elsewhere)
         .await;
-    let (app, state) = common::test_app_with_config_and_state(common::test_config()).await;
-    let cookie = common::make_test_cookie(&app, "owner").await.unwrap();
+    let (app, state, cookie) = app_as_owner(false).await;
     let (_, row) = remote_row(&state.pool, &split.mcp_url).await;
     let (auth_url, nonce) = authorize(&app, &cookie, &row.id).await;
-    *split.provider.challenge.lock().unwrap() = Some(param(&auth_url, "code_challenge"));
-    let (status, page) = callback(
-        &app,
-        &format!("{cookie}; {nonce}"),
-        &format!(
-            "code=good-code&state={}&iss={}",
-            param(&auth_url, "state"),
-            split._auth.uri()
-        ),
-    )
-    .await;
+    let query = redeemable(&split.provider, &auth_url);
+    let query = format!("{query}&iss={}", split._auth.uri());
+    let (status, page) = callback(&app, &format!("{cookie}; {nonce}"), &query).await;
     assert_eq!(status, StatusCode::OK, "{page}");
-    let blob = db::get_mcp_oauth_record(&state.pool, &row.id)
-        .await
-        .unwrap()
-        .unwrap()
-        .0;
-    let plain = saturn::credentials::decrypt(&common::test_credential_key(), &blob).unwrap();
+    let plain = stored_grant(&state.pool, &row.id).await;
     assert!(
         plain.contains("at-1"),
         "the split token endpoint minted the grant"
@@ -1206,16 +959,9 @@ async fn metadata_must_bind_issuer_resource_and_pkce_and_split_origins_need_iss(
     let plain_mocks = mocks(None).await;
     let (_, row) = remote_row(&state.pool, &plain_mocks.mcp_url).await;
     let (auth_url, nonce) = authorize(&app, &cookie, &row.id).await;
-    *plain_mocks.provider.challenge.lock().unwrap() = Some(param(&auth_url, "code_challenge"));
-    let (status, page) = callback(
-        &app,
-        &format!("{cookie}; {nonce}"),
-        &format!(
-            "code=good-code&state={}&iss=https://evil.example",
-            param(&auth_url, "state")
-        ),
-    )
-    .await;
+    let query = redeemable(&plain_mocks.provider, &auth_url);
+    let query = format!("{query}&iss=https://evil.example");
+    let (status, page) = callback(&app, &format!("{cookie}; {nonce}"), &query).await;
     assert_eq!(
         status,
         StatusCode::BAD_REQUEST,
@@ -1224,21 +970,21 @@ async fn metadata_must_bind_issuer_resource_and_pkce_and_split_origins_need_iss(
     assert!(page.contains("different authorization server"), "{page}");
 
     let other_issuer = mocks_with(None, |meta, _| meta["issuer"] = json!(elsewhere_uri)).await;
-    let error = refused_authorization(&other_issuer).await;
+    let error = refused_authorization(&other_issuer.mcp_url).await;
     assert!(error.contains("claims issuer"), "{error}");
 
     let other_resource = mocks_with(None, |_, prm| {
         prm["resource"] = json!("https://other.example/mcp");
     })
     .await;
-    let error = refused_authorization(&other_resource).await;
+    let error = refused_authorization(&other_resource.mcp_url).await;
     assert!(error.contains("not this server"), "{error}");
 
     let no_pkce = mocks_with(None, |meta, _| {
         meta["code_challenge_methods_supported"] = json!(["plain"]);
     })
     .await;
-    let error = refused_authorization(&no_pkce).await;
+    let error = refused_authorization(&no_pkce.mcp_url).await;
     assert!(error.contains("S256"), "{error}");
 }
 
@@ -1248,8 +994,7 @@ async fn callback_issuer_must_name_the_bound_authorization_server() {
         meta["authorization_response_iss_parameter_supported"] = json!(true);
     })
     .await;
-    let (app, state) = common::test_app_with_config_and_state(common::test_config()).await;
-    let cookie = common::make_test_cookie(&app, "owner").await.unwrap();
+    let (app, state, cookie) = app_as_owner(false).await;
     let (_, row) = remote_row(&state.pool, &mocks.mcp_url).await;
     let issuer = mocks._auth.uri();
     for (iss, expected) in [
@@ -1258,8 +1003,7 @@ async fn callback_issuer_must_name_the_bound_authorization_server() {
         (Some(issuer.as_str()), StatusCode::OK),
     ] {
         let (auth_url, nonce) = authorize(&app, &cookie, &row.id).await;
-        *mocks.provider.challenge.lock().unwrap() = Some(param(&auth_url, "code_challenge"));
-        let mut query = format!("code=good-code&state={}", param(&auth_url, "state"));
+        let mut query = redeemable(&mocks.provider, &auth_url);
         if let Some(iss) = iss {
             query.push_str(&format!("&iss={iss}"));
         }
@@ -1273,7 +1017,7 @@ async fn callback_issuer_must_name_the_bound_authorization_server() {
 
 #[derive(Clone, Default)]
 struct OpenMcp {
-    slow: Option<(&'static str, std::time::Duration)>,
+    slow: Option<(&'static str, Duration)>,
     failures_left: Arc<Mutex<u32>>,
     huge_call: bool,
     huge_sse: bool,
@@ -1348,25 +1092,23 @@ async fn open_server(server: OpenMcp) -> (MockServer, String) {
 
 fn quick(supervisor: &McpSupervisor) {
     supervisor.set_timing(McpTiming {
-        handshake: std::time::Duration::from_secs(1),
-        call: std::time::Duration::from_secs(1),
-        retry_backoff: vec![std::time::Duration::from_millis(100)],
+        handshake: Duration::from_secs(1),
+        call: Duration::from_secs(1),
+        retry_backoff: vec![Duration::from_millis(100)],
     });
 }
 
 async fn wait_for_status(pool: &sqlx::SqlitePool, id: &str, wanted: &str) {
-    for _ in 0..100 {
-        if status_of(pool, id).await == wanted {
-            return;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
-    panic!("{id} never reached {wanted}: {}", status_of(pool, id).await);
+    let what = format!("{id} reaching {wanted}");
+    common::wait_until(&what, common::WAIT_DEADLINE, || async move {
+        status_of(pool, id).await == wanted
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn a_hung_tool_listing_or_call_is_bounded() {
-    let slow = std::time::Duration::from_secs(10);
+    let slow = Duration::from_secs(10);
     let (_list, list_url) = open_server(OpenMcp {
         slow: Some(("tools/list", slow)),
         ..Default::default()
@@ -1382,7 +1124,7 @@ async fn a_hung_tool_listing_or_call_is_bounded() {
         .await
         .unwrap_err();
     assert!(err.to_string().contains("timeout"), "{err}");
-    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    assert!(started.elapsed() < Duration::from_secs(5));
     db::delete_integration(&pool, &row.id).await.unwrap();
 
     let (_call, call_url) = open_server(OpenMcp {
@@ -1401,59 +1143,36 @@ async fn a_hung_tool_listing_or_call_is_bounded() {
         .await
         .unwrap_err();
     assert!(matches!(err, McpError::CallTimeout(1)), "{err}");
-    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    assert!(started.elapsed() < Duration::from_secs(5));
 }
 
 #[tokio::test]
-async fn oversized_messages_are_refused() {
-    let (_server, url) = open_server(OpenMcp {
-        huge_call: true,
-        ..Default::default()
-    })
-    .await;
-    let pool = common::test_pool().await;
-    let supervisor = McpSupervisor::new(pool.clone(), Default::default());
-    supervisor.set_timing(McpTiming {
-        call: std::time::Duration::from_secs(60),
-        ..McpTiming::default()
-    });
-    let (_, row) = remote_row(&pool, &url).await;
-    supervisor
-        .register_remote(spec(&row.id, &url))
-        .await
-        .unwrap();
-    let err = supervisor
-        .call_tool(&row.id, "echo", None)
-        .await
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains("exceeds"), "{err}");
-}
-
-#[tokio::test]
-async fn an_oversized_sse_event_is_refused() {
-    let (_server, url) = open_server(OpenMcp {
-        huge_sse: true,
-        ..Default::default()
-    })
-    .await;
-    let pool = common::test_pool().await;
-    let supervisor = McpSupervisor::new(pool.clone(), Default::default());
-    supervisor.set_timing(McpTiming {
-        call: std::time::Duration::from_secs(60),
-        ..McpTiming::default()
-    });
-    let (_, row) = remote_row(&pool, &url).await;
-    supervisor
-        .register_remote(spec(&row.id, &url))
-        .await
-        .unwrap();
-    let err = supervisor
-        .call_tool(&row.id, "echo", None)
-        .await
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains("exceeds"), "{err}");
+async fn oversized_messages_and_sse_events_are_refused() {
+    for (label, sse) in [("json body", false), ("sse event", true)] {
+        let (_server, url) = open_server(OpenMcp {
+            huge_call: !sse,
+            huge_sse: sse,
+            ..Default::default()
+        })
+        .await;
+        let pool = common::test_pool().await;
+        let supervisor = McpSupervisor::new(pool.clone(), Default::default());
+        supervisor.set_timing(McpTiming {
+            call: Duration::from_secs(60),
+            ..McpTiming::default()
+        });
+        let (_, row) = remote_row(&pool, &url).await;
+        supervisor
+            .register_remote(spec(&row.id, &url))
+            .await
+            .unwrap();
+        let err = supervisor
+            .call_tool(&row.id, "echo", None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("exceeds"), "{label}: {err}");
+    }
 }
 
 #[tokio::test]
@@ -1485,25 +1204,14 @@ async fn failed_connects_retry_with_backoff_for_oauth_and_bearer_servers() {
     let config = json!({"kind": "mcp", "server_target": bearer_url, "server_kind": "http",
         "status": "connecting", "credential_status": "set", "auth": "bearer",
         "env_var_names": ["MCP_BEARER_TOKEN"]});
-    let bearer = db::create_attached_integration(
-        &pool,
-        &db::NewAttachedIntegration::by_agent("mcp", "static", &config.to_string(), &agent.id),
-    )
-    .await
-    .unwrap();
-    sqlx::query("INSERT INTO users (id, display_name, created_at) VALUES ('u1', 'u1', 0)")
-        .execute(&pool)
+    let bearer = seed_attached(&pool, "mcp", &agent.id, "static", config).await;
+    common::insert_user(&pool, "u1", "u1").await;
+    let key = common::test_credential_key();
+    let name = format!("mcp:{}:MCP_BEARER_TOKEN", bearer.id);
+    let blob = saturn::credentials::encrypt(&key, "static-1");
+    db::create_credential(&pool, "u1", &name, blob)
         .await
         .unwrap();
-    let key = common::test_credential_key();
-    db::create_credential(
-        &pool,
-        "u1",
-        &format!("mcp:{}:MCP_BEARER_TOKEN", bearer.id),
-        saturn::credentials::encrypt(&key, "static-1"),
-    )
-    .await
-    .unwrap();
     let bearer_spec = saturn::mcp::remote::spec_from_row(&pool, &key, &bearer)
         .await
         .unwrap();
@@ -1514,7 +1222,7 @@ async fn failed_connects_retry_with_backoff_for_oauth_and_bearer_servers() {
 #[tokio::test]
 async fn replay_does_not_wait_for_a_hung_server() {
     let (_hung, hung_url) = open_server(OpenMcp {
-        slow: Some(("initialize", std::time::Duration::from_secs(30))),
+        slow: Some(("initialize", Duration::from_secs(30))),
         ..Default::default()
     })
     .await;
@@ -1524,15 +1232,10 @@ async fn replay_does_not_wait_for_a_hung_server() {
     let agent = common::create_test_agent(&pool, "other-user", None).await;
     let config = json!({"kind": "mcp", "server_target": open_url, "server_kind": "http",
         "status": "connecting", "credential_status": "n_a", "auth": "oauth"});
-    let open = db::create_attached_integration(
-        &pool,
-        &db::NewAttachedIntegration::by_agent("mcp", "open", &config.to_string(), &agent.id),
-    )
-    .await
-    .unwrap();
+    let open = seed_attached(&pool, "mcp", &agent.id, "open", config).await;
     let supervisor = McpSupervisor::new(pool.clone(), Default::default());
     supervisor.set_timing(McpTiming {
-        handshake: std::time::Duration::from_secs(20),
+        handshake: Duration::from_secs(20),
         ..McpTiming::default()
     });
     saturn::mcp::replay_existing_integrations(
@@ -1548,7 +1251,7 @@ async fn replay_does_not_wait_for_a_hung_server() {
 #[tokio::test]
 async fn deleting_during_connect_drops_the_connection() {
     let (_server, url) = open_server(OpenMcp {
-        slow: Some(("initialize", std::time::Duration::from_millis(500))),
+        slow: Some(("initialize", Duration::from_millis(500))),
         ..Default::default()
     })
     .await;
@@ -1561,7 +1264,7 @@ async fn deleting_during_connect_drops_the_connection() {
         let spec = spec(&row.id, &url);
         async move { supervisor.register_remote(spec).await }
     });
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
     db::delete_integration(&pool, &row.id).await.unwrap();
     assert!(connecting.await.unwrap().is_err());
     assert!(matches!(
@@ -1600,32 +1303,9 @@ async fn endless_body_server(chunks: usize) -> String {
 }
 
 #[tokio::test]
-async fn streamed_oversized_oauth_metadata_is_cut_off() {
-    let url = endless_body_server(64).await;
-    let (app, state) = common::test_app_with_config_and_state(common::test_config()).await;
-    let cookie = common::make_test_cookie(&app, "owner").await.unwrap();
-    let (_, row) = remote_row(&state.pool, &url).await;
-    let response = app
-        .oneshot(common::req(
-            Method::POST,
-            &format!("/api/v1/integrations/{}/mcp/authorize", row.id),
-            &cookie,
-        ))
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
-    let error = common::body_json(response).await["error"]
-        .as_str()
-        .unwrap_or_default()
-        .to_string();
-    assert!(error.contains("exceeds"), "{error}");
-}
-
-#[tokio::test]
 async fn a_link_from_before_the_registration_changed_cannot_be_redeemed() {
     let mocks = mocks(None).await;
-    let (app, state) = common::test_app_with_config_and_state(common::test_config()).await;
-    let cookie = common::make_test_cookie(&app, "owner").await.unwrap();
+    let (app, state, cookie) = app_as_owner(false).await;
     let (_, row) = remote_row(&state.pool, &mocks.mcp_url).await;
     let (stale_url, stale_nonce) = authorize(&app, &cookie, &row.id).await;
 
@@ -1649,13 +1329,8 @@ async fn a_link_from_before_the_registration_changed_cannot_be_redeemed() {
         .await;
     authorize(&app, &cookie, &row.id).await;
 
-    *mocks.provider.challenge.lock().unwrap() = Some(param(&stale_url, "code_challenge"));
-    let (status, page) = callback(
-        &app,
-        &format!("{cookie}; {stale_nonce}"),
-        &format!("code=good-code&state={}", param(&stale_url, "state")),
-    )
-    .await;
+    let query = redeemable(&mocks.provider, &stale_url);
+    let (status, page) = callback(&app, &format!("{cookie}; {stale_nonce}"), &query).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(page.contains("changed"), "{page}");
 }
@@ -1663,7 +1338,7 @@ async fn a_link_from_before_the_registration_changed_cannot_be_redeemed() {
 #[tokio::test]
 async fn an_unavailable_token_endpoint_does_not_force_reauthorization() {
     let mocks = mocks(None).await;
-    let (_app, state, row) = connect_with_grant(&mocks).await;
+    let (state, row) = connect_with_grant(&mocks).await;
     let key = (*common::test_credential_key()).clone();
     let grant = Grant::load(&state.pool, &key, &row.id, &mocks.mcp_url)
         .await
@@ -1688,7 +1363,7 @@ async fn deleting_stops_the_retry_loop_at_once() {
     let pool = common::test_pool().await;
     let supervisor = McpSupervisor::new(pool.clone(), Default::default());
     supervisor.set_timing(McpTiming {
-        retry_backoff: vec![std::time::Duration::from_secs(3600)],
+        retry_backoff: vec![Duration::from_secs(3600)],
         ..McpTiming::default()
     });
     let (_, row) = remote_row(&pool, &url).await;
@@ -1698,13 +1373,13 @@ async fn deleting_stops_the_retry_loop_at_once() {
         .is_err());
     assert!(supervisor.is_retrying(&row.id));
     supervisor.deregister(&row.id).await;
-    for _ in 0..50 {
-        if !supervisor.is_retrying(&row.id) {
-            return;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    panic!("retry loop still running after deregister");
+    let stopped = || async { !supervisor.is_retrying(&row.id) };
+    common::wait_until(
+        "retry loop stops on deregister",
+        Duration::from_secs(1),
+        stopped,
+    )
+    .await;
 }
 
 fn public_client_input(setup: &Value, scope: &str) -> Value {
@@ -1726,34 +1401,22 @@ async fn pre_registered_public_client_grants_only_selected_scope_and_reconnects(
         resource["scopes_supported"] = json!(["labels.readonly", "send", "delete"]);
     })
     .await;
-    let (app, state) = app_with_announcing_mcp().await;
-    let cookie = common::make_test_cookie(&app, "owner").await.unwrap();
+    let (app, state, cookie) = app_as_owner(true).await;
+    let owner = Api::new(&app, &cookie);
     let (agent, mut row) = remote_row(&state.pool, &mocks.mcp_url).await;
     row.config["oauth_guide"] = json!({
         "client_url":"https://example.com/clients", "steps":["Create a web client"],
         "recommended_scopes":["labels.readonly"]
     });
-    db::update_integration(
-        &state.pool,
-        &row.id,
-        None,
-        Some(&row.config.to_string()),
-        None,
-    )
-    .await
-    .unwrap();
-    assert!(matches!(
-        state
-            .mcp
-            .register_remote_for_tool(spec(&row.id, &mocks.mcp_url))
-            .await,
-        Err(McpError::NeedsAuthorization(_))
-    ));
+    let config = row.config.to_string();
+    db::update_integration(&state.pool, &row.id, None, Some(&config), None)
+        .await
+        .unwrap();
+    park(&state, &row, &mocks.mcp_url).await;
     let response = authorize_request(&app, &cookie, &row.id, Some(&agent.id)).await;
-    assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(response.headers()["cache-control"], "no-store");
-    assert!(!response.headers().contains_key("set-cookie"));
-    let setup = &common::body_json(response).await["setup"];
+    assert_eq!(response.header("cache-control"), "no-store");
+    assert!(!response.headers.contains_key("set-cookie"));
+    let setup = response.ok()["setup"].clone();
     assert_eq!(setup["server"], mocks.mcp_url);
     assert_eq!(setup["issuer"], format!("{}/", mocks._auth.uri()));
     assert_eq!(
@@ -1771,11 +1434,7 @@ async fn pre_registered_public_client_grants_only_selected_scope_and_reconnects(
         "/api/v1/integrations/{}/mcp/authorize?agent_id={}",
         row.id, agent.id
     );
-    let post = |input: &Value| {
-        app.clone()
-            .oneshot(common::json_req(Method::POST, &url, &cookie, input))
-    };
-    let mut input = public_client_input(setup, "labels.readonly");
+    let mut input = public_client_input(&setup, "labels.readonly");
     for (field, value) in [
         ("scopes", json!(["labels.readonly send"])),
         ("scopes", json!(["other"])),
@@ -1785,33 +1444,24 @@ async fn pre_registered_public_client_grants_only_selected_scope_and_reconnects(
     ] {
         let mut invalid = input.clone();
         invalid[field] = value;
-        let response = post(&invalid).await.unwrap();
-        assert!(!response.status().is_success(), "{field}");
-        assert!(!common::body_json(response)
-            .await
-            .to_string()
-            .contains("unexpected_field"));
+        let response = owner.post(&url, invalid).await;
+        assert!(!response.status.is_success(), "{field}");
+        assert!(!response.text.contains("unexpected_field"), "{field}");
     }
     assert!(db::get_mcp_oauth_record(&state.pool, &row.id)
         .await
         .unwrap()
         .is_none());
-    let (auth, _) = read_authorization(post(&input).await.unwrap()).await;
+    let (auth, _) = read_authorization(owner.post(&url, input.clone()).await);
     assert_eq!(param(&auth, "scope"), "labels.readonly");
     assert_eq!(param(&auth, "redirect_uri"), setup["redirect_uri"]);
-    let retry =
-        common::body_json(authorize_request(&app, &cookie, &row.id, Some(&agent.id)).await).await;
-    assert_eq!(retry["setup"]["client_saved"], true);
-    assert!(!retry.to_string().contains("client-1"));
+    let retry = authorize_request(&app, &cookie, &row.id, Some(&agent.id)).await;
+    assert_eq!(retry.body["setup"]["client_saved"], true);
+    assert!(!retry.text.contains("client-1"));
     input.as_object_mut().unwrap().remove("client_id");
-    let (auth, nonce) = read_authorization(post(&input).await.unwrap()).await;
-    *mocks.provider.challenge.lock().unwrap() = Some(param(&auth, "code_challenge"));
-    let (status, page) = callback(
-        &app,
-        &format!("{cookie}; {nonce}"),
-        &format!("code=good-code&state={}", param(&auth, "state")),
-    )
-    .await;
+    let (auth, nonce) = read_authorization(owner.post(&url, input).await);
+    let query = redeemable(&mocks.provider, &auth);
+    let (status, page) = callback(&app, &format!("{cookie}; {nonce}"), &query).await;
     assert_eq!(status, StatusCode::OK, "{page}");
     assert_eq!(status_of(&state.pool, &row.id).await, "connected");
     mocks.provider.valid.lock().unwrap().clear();
@@ -1829,8 +1479,7 @@ async fn pre_registered_public_client_grants_only_selected_scope_and_reconnects(
         .mount(&mocks._mcp)
         .await;
     let response = authorize_request(&app, &cookie, &row.id, None).await;
-    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
-    assert!(common::body_json(response).await.get("setup").is_none());
+    assert!(response.is(StatusCode::BAD_GATEWAY).get("setup").is_none());
 }
 
 #[tokio::test]
@@ -1847,25 +1496,19 @@ async fn confidential_client_setup_requires_credentials_and_never_registers() {
         ]);
     })
     .await;
-    let (app, state) = app_with_announcing_mcp().await;
-    let cookie = common::make_test_cookie(&app, "owner").await.unwrap();
+    let (app, state, cookie) = app_as_owner(true).await;
     let (_, row) = remote_row(&state.pool, &mocks.mcp_url).await;
-    let body = common::body_json(authorize_request(&app, &cookie, &row.id, None).await).await;
+    let body = authorize_request(&app, &cookie, &row.id, None).await.body;
     let setup = &body["setup"];
     assert_eq!(setup["secret_required"], true);
     assert_eq!(setup["secret_supported"], true);
     assert!(body.get("authorization_url").is_none());
-    let request = common::json_req(
-        Method::POST,
-        &format!("/api/v1/integrations/{}/mcp/authorize", row.id),
-        &cookie,
-        &public_client_input(
-            setup,
-            "https://www.googleapis.com/auth/gmail.labels.readonly",
-        ),
-    );
-    let response = app.oneshot(request).await.unwrap();
-    assert!(!response.status().is_success());
+    let scope = "https://www.googleapis.com/auth/gmail.labels.readonly";
+    let uri = format!("/api/v1/integrations/{}/mcp/authorize", row.id);
+    let response = Api::new(&app, &cookie)
+        .post(&uri, public_client_input(setup, scope))
+        .await;
+    assert!(!response.status.is_success());
     assert!(mocks
         ._auth
         .received_requests()
@@ -1894,36 +1537,26 @@ async fn malformed_scope_metadata_cannot_offer_default_access() {
             resource["scopes_supported"] = bad.clone();
         })
         .await;
-        assert!(refused_authorization(&mocks).await.contains("scope list"));
+        let error = refused_authorization(&mocks.mcp_url).await;
+        assert!(error.contains("scope list"), "{bad}: {error}");
     }
 }
 
 #[tokio::test]
 async fn desktop_launch_binds_the_provider_callback_to_the_external_browser() {
     let mocks = mocks(None).await;
-    let (app, state) = app_with_announcing_mcp().await;
-    let owner = common::make_test_cookie(&app, "owner").await.unwrap();
+    let (app, state, owner) = app_as_owner(true).await;
     let (agent, row) = remote_row(&state.pool, &mocks.mcp_url).await;
-    assert!(matches!(
-        state
-            .mcp
-            .register_remote_for_tool(spec(&row.id, &mocks.mcp_url))
-            .await,
-        Err(McpError::NeedsAuthorization(_))
-    ));
+    park(&state, &row, &mocks.mcp_url).await;
     let path = format!(
         "/api/v1/integrations/{}/mcp/authorize?desktop=true&agent_id={}",
         row.id, agent.id
     );
-    let start = app
-        .clone()
-        .oneshot(common::req(Method::POST, &path, &owner))
-        .await
-        .unwrap();
-    assert_eq!(start.status(), StatusCode::OK);
-    assert!(!start.headers().contains_key("set-cookie"));
-    assert_eq!(start.headers()["cache-control"], "no-store");
-    let start = common::body_json(start).await;
+    let anon = Api::anon(&app);
+    let start = Api::new(&app, &owner).call(Method::POST, &path, None).await;
+    assert!(!start.headers.contains_key("set-cookie"));
+    assert_eq!(start.header("cache-control"), "no-store");
+    let start = start.ok();
     let (launch, ticket) = start["authorization_url"]
         .as_str()
         .unwrap()
@@ -1935,49 +1568,30 @@ async fn desktop_launch_binds_the_provider_callback_to_the_external_browser() {
         .bytes()
         .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
     assert_eq!(start["server"], "127.0.0.1");
-    let landing = app
-        .clone()
-        .oneshot(common::get_req(launch, ""))
-        .await
-        .unwrap();
-    assert_eq!(landing.status(), StatusCode::OK);
-    assert_eq!(landing.headers()["referrer-policy"], "no-referrer");
-    assert_eq!(landing.headers()["cache-control"], "no-store");
-    assert!(!landing.headers().contains_key("set-cookie"));
-    let redeem = |cookie: &str| {
-        app.clone().oneshot(common::json_req(
-            Method::POST,
-            launch,
-            cookie,
-            &json!({"ticket": ticket}),
-        ))
-    };
-    let mut foreign = common::json_req(Method::POST, launch, "", &json!({"ticket": ticket}));
+    let landing = anon.get(launch).await;
+    assert_eq!(landing.status, StatusCode::OK);
+    assert_eq!(landing.header("referrer-policy"), "no-referrer");
+    assert_eq!(landing.header("cache-control"), "no-store");
+    assert!(!landing.headers.contains_key("set-cookie"));
+    let redeem = || common::json_req(Method::POST, launch, "", &json!({"ticket": ticket}));
+    let mut foreign = redeem();
     foreign
         .headers_mut()
         .insert("origin", "https://foreign.example".parse().unwrap());
-    assert_eq!(
-        app.clone().oneshot(foreign).await.unwrap().status(),
-        StatusCode::FORBIDDEN
-    );
-    let response = redeem("").await.unwrap();
-    assert_eq!(response.headers().get_all("set-cookie").iter().count(), 1);
-    let (auth, nonce) = read_authorization(response).await;
+    anon.send(foreign).await.is(StatusCode::FORBIDDEN);
+    let response = anon.send(redeem()).await;
+    assert_eq!(response.headers.get_all("set-cookie").iter().count(), 1);
+    let (auth, nonce) = read_authorization(response);
     assert!(nonce.starts_with(&format!("saturn_mcp_oauth_{}=", row.id)));
-    assert_eq!(
-        app.clone()
-            .oneshot(common::req(Method::POST, &path, &nonce))
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::UNAUTHORIZED
-    );
-    assert_eq!(redeem("").await.unwrap().status(), StatusCode::GONE);
+    Api::new(&app, &nonce)
+        .call(Method::POST, &path, None)
+        .await
+        .is(StatusCode::UNAUTHORIZED);
+    anon.send(redeem()).await.is(StatusCode::GONE);
     assert!(auth
         .as_str()
         .starts_with(&format!("{}/authorize?", mocks._auth.uri())));
-    *mocks.provider.challenge.lock().unwrap() = Some(param(&auth, "code_challenge"));
-    let query = format!("code=good-code&state={}", param(&auth, "state"));
+    let query = redeemable(&mocks.provider, &auth);
     assert_eq!(
         callback(&app, &owner, &query).await.0,
         StatusCode::BAD_REQUEST

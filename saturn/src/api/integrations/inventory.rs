@@ -1,6 +1,6 @@
 //! Canvas inventory is metadata, not a config/credential/test-output dump.
 use super::derive_status;
-use crate::api::{db_error, AppState};
+use crate::api::{ApiError, AppState};
 use crate::db;
 use axum::{
     extract::{Path, State},
@@ -11,7 +11,7 @@ use axum::{
 use serde::Serialize;
 
 #[derive(Serialize)]
-struct InventoryEntry {
+pub(super) struct InventoryEntry {
     id: String,
     kind: String,
     name: String,
@@ -41,19 +41,15 @@ pub(super) async fn list_embeds(
     State(state): State<AppState>,
     Path(agent_id): Path<String>,
     headers: HeaderMap,
-) -> Response {
-    let agent = match crate::api::require_agent(&state.pool, &agent_id).await {
-        Ok(agent) => agent,
-        Err(response) => return response,
-    };
+) -> Result<Response, ApiError> {
+    let agent = db::get_agent(&state.pool, &agent_id)
+        .await?
+        .ok_or_else(ApiError::agent_not_found)?;
     let auth_supported = agent.status != db::AgentStatus::Terminated
         && agent.ephemeral_parent_id.is_none()
         && !crate::tools::ssrf_guard::running_on_fly()
         && crate::api::operator::has_callback_authority(&state, &headers);
-    let rows = match db::get_integrations_for_agent(&state.pool, &agent_id).await {
-        Ok(rows) => rows,
-        Err(e) => return db_error(e),
-    };
+    let rows = db::get_integrations_for_agent(&state.pool, &agent_id).await?;
     let entries = rows
         .into_iter()
         .map(|row| EmbedEntry {
@@ -73,32 +69,23 @@ pub(super) async fn list_embeds(
             kind: row.kind,
         })
         .collect::<Vec<_>>();
-    ([(header::CACHE_CONTROL, "no-store")], Json(entries)).into_response()
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(entries)).into_response())
 }
 
-pub(super) async fn list_inventory(State(state): State<AppState>) -> Response {
-    let rows = match db::list_integrations(&state.pool).await {
-        Ok(rows) => rows,
-        Err(e) => return db_error(e),
-    };
+pub(super) async fn list_inventory(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<InventoryEntry>>, ApiError> {
+    let rows = db::list_integrations(&state.pool).await?;
     let ids = rows.iter().map(|row| row.id.clone()).collect::<Vec<_>>();
-    let mut associations = match db::list_agents_for_integrations(&state.pool, &ids).await {
-        Ok(rows) => rows,
-        Err(e) => return db_error(e),
-    };
+    let mut associations = db::list_agents_for_integrations(&state.pool, &ids).await?;
     let entries = rows
         .into_iter()
         .map(|row| {
             let diagnostics = diagnostics(&row);
-            let artifact_owner_id = (row.config.get("response_mode").and_then(|v| v.as_str())
-                == Some("private_artifact"))
-            .then(|| {
-                row.config
-                    .get("artifact_owner_id")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_owned)
-            })
-            .flatten();
+            let artifact_owner_id = row.config["artifact_owner_id"]
+                .as_str()
+                .filter(|_| row.config["response_mode"] == "private_artifact")
+                .map(str::to_owned);
             InventoryEntry {
                 agents: associations.remove(&row.id).unwrap_or_default(),
                 status: derive_status(&row.kind, &row.config),
@@ -119,7 +106,7 @@ pub(super) async fn list_inventory(State(state): State<AppState>) -> Response {
             }
         })
         .collect::<Vec<_>>();
-    Json(entries).into_response()
+    Ok(Json(entries))
 }
 
 pub(super) fn diagnostics(row: &db::Integration) -> Vec<(String, String)> {
@@ -187,4 +174,34 @@ pub(super) fn diagnostics(row: &db::Integration) -> Vec<(String, String)> {
         facts.push(("response_mode".into(), value.to_owned()));
     }
     facts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn inventory_exposes_owner_only_for_private_artifact_rows() {
+        let state = crate::api::demos::app_state().await;
+        let agent = crate::test_support::agent(&state.pool, "owner").await;
+        for mode in ["private_artifact", "inline"] {
+            let config = serde_json::json!({"response_mode": mode, "artifact_owner_id": agent.id});
+            let config = config.to_string();
+            let new = db::NewAttachedIntegration::by_agent("http", mode, &config, &agent.id);
+            db::create_attached_integration(&state.pool, &new)
+                .await
+                .unwrap();
+        }
+        let Json(entries) = list_inventory(State(state)).await.unwrap();
+        assert_eq!(entries.len(), 2);
+        for entry in entries {
+            let expected = (entry.name == "private_artifact").then_some(agent.id.as_str());
+            assert_eq!(
+                entry.artifact_owner_id.as_deref(),
+                expected,
+                "{}",
+                entry.name
+            );
+        }
+    }
 }

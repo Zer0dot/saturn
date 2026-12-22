@@ -17,13 +17,11 @@ const INSTANCE_KEY: &str = "agent_process_instance";
 const KEPT_PREFIX: &str = "agent_kept_processes:";
 const TERM_GRACE: Duration = Duration::from_secs(3);
 const POLL: Duration = Duration::from_millis(50);
-#[cfg(target_os = "linux")]
 const COMMAND_CHARS: usize = 120;
 const NOTE_ENTRIES: usize = 3;
 const NOTE_PREFIX: &str = "[runtime] Your background processes";
 const NOTE_EXITED: &str = "[runtime] Your background processes have all exited.";
 /// Session servers a user may share after an agent started them (by comm).
-#[cfg(target_os = "linux")]
 const SHARED_SERVERS: &[&str] = &[
     "tmux",
     "tmux: server",
@@ -147,7 +145,6 @@ pub fn cached_marker(pool: &SqlitePool, agent_id: &str) -> Option<String> {
 }
 
 #[derive(Debug, Clone)]
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 enum Env {
     Unreadable,
     Readable {
@@ -157,7 +154,6 @@ enum Env {
 }
 
 #[derive(Debug, Clone)]
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 struct Proc {
     ppid: u32,
     pgrp: u32,
@@ -371,7 +367,7 @@ fn shared_hosts(
     hosts
 }
 
-#[cfg(target_os = "linux")]
+/// Empty where procfs is absent, which makes every operation a no-op.
 fn scan() -> HashMap<u32, Proc> {
     let Ok(dir) = std::fs::read_dir("/proc") else {
         return HashMap::new();
@@ -406,12 +402,6 @@ fn scan() -> HashMap<u32, Proc> {
         .collect()
 }
 
-#[cfg(not(target_os = "linux"))]
-fn scan() -> HashMap<u32, Proc> {
-    HashMap::new()
-}
-
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[derive(Debug, PartialEq)]
 struct Stat {
     zombie: bool,
@@ -422,12 +412,10 @@ struct Stat {
     start: u64,
 }
 
-#[cfg(target_os = "linux")]
 fn read_stat(pid: u32) -> Option<Stat> {
     parse_stat(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
 }
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn parse_stat(stat: &str) -> Option<Stat> {
     // comm may contain spaces and parens; fields resume after the last ')'.
     let fields: Vec<&str> = stat
@@ -445,7 +433,6 @@ fn parse_stat(stat: &str) -> Option<Stat> {
     })
 }
 
-#[cfg(target_os = "linux")]
 fn read_env(pid: u32) -> Env {
     let Ok(environ) = std::fs::read(format!("/proc/{pid}/environ")) else {
         return Env::Unreadable;
@@ -463,7 +450,6 @@ fn read_env(pid: u32) -> Env {
     Env::Readable { marker, display }
 }
 
-#[cfg(target_os = "linux")]
 fn command_line(pid: u32) -> String {
     let raw = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
     let joined = raw
@@ -481,12 +467,6 @@ fn command_line(pid: u32) -> String {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
-fn command_line(_pid: u32) -> String {
-    String::new()
-}
-
-#[cfg(target_os = "linux")]
 fn clock() -> (f64, f64) {
     // SAFETY: sysconf has no preconditions.
     let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as f64;
@@ -495,11 +475,6 @@ fn clock() -> (f64, f64) {
         .and_then(|s| s.split_whitespace().next()?.parse().ok())
         .unwrap_or(0.0);
     (ticks, uptime)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn clock() -> (f64, f64) {
-    (100.0, 0.0)
 }
 
 async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
@@ -587,9 +562,8 @@ pub async fn list(pool: &SqlitePool, agent_id: &str) -> Vec<AgentProcess> {
     let Some((listed, still)) = scanned else {
         return Vec::new();
     };
-    // Flags each live kept-tree member, so a descendant stays kept after its
-    // kept ancestor exits (double-fork). A flag goes only once its process
-    // dies: a kept process briefly unattributed must not lose it.
+    // Flag each live kept-tree member: it stays kept if its ancestor exits.
+    // Only death clears a flag, never a process briefly unattributed.
     let mut fresh = still;
     fresh.extend(listed.iter().filter(|p| p.kept).map(|p| (p.pid, p.start)));
     if fresh != kept {
@@ -645,14 +619,8 @@ fn descendants(live: &[AgentProcess], root: u32) -> HashSet<Identity> {
     tree
 }
 
-#[cfg(target_os = "linux")]
 fn alive((pid, start): Identity) -> bool {
     read_stat(pid).is_some_and(|stat| !stat.zombie && stat.start == start)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn alive(_: Identity) -> bool {
-    false
 }
 
 /// Signals through a pidfd opened before the identity check, so the check
@@ -903,25 +871,14 @@ async fn awaiting_work(pool: &SqlitePool, agent_id: &str) -> bool {
     .unwrap_or(true)
 }
 
-/// Reaps terminated or deleted agents' processes and, once an agent has been idle for
-/// `idle_secs` (0 disables) since the later of its last activity and
-/// `started_at`, its unkept ones. Agents with a pending ask or inbox are not
-/// idle. Returns (agent id, processes reaped).
+/// Reaps processes of terminated or deleted agents, and unkept ones of agents
+/// idle for `idle_secs` (0 disables) since `started_at` or later activity. A
+/// pending ask or inbox is not idle. Returns (agent id, processes reaped).
 pub async fn sweep(
     pool: &SqlitePool,
     now: i64,
     started_at: i64,
     idle_secs: u64,
-) -> Vec<(String, usize)> {
-    sweep_with(pool, now, started_at, idle_secs, TERM_GRACE).await
-}
-
-pub(crate) async fn sweep_with(
-    pool: &SqlitePool,
-    now: i64,
-    started_at: i64,
-    idle_secs: u64,
-    grace: Duration,
 ) -> Vec<(String, usize)> {
     let Ok(instance) = instance(pool).await else {
         return Vec::new();
@@ -955,7 +912,7 @@ pub(crate) async fn sweep_with(
                     status: agent.status,
                     last_activity: agent.last_activity,
                 };
-                reap_with(pool, &owner, Scope::Unkept, grace, Some(guard)).await
+                reap_with(pool, &owner, Scope::Unkept, TERM_GRACE, Some(guard)).await
             }
             _ => continue,
         };

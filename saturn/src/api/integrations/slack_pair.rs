@@ -1,12 +1,12 @@
 use super::AppState;
 use crate::{
-    api::{auth::CurrentUser, db_error, error_response},
+    api::{auth::CurrentUser, ApiError},
     db,
 };
 use axum::{
     extract::{Path, State},
     http::{header, StatusCode},
-    response::{IntoResponse, Response},
+    response::IntoResponse,
     Json,
 };
 use serde_json::{json, Value};
@@ -16,11 +16,9 @@ pub(super) async fn issue(
     State(state): State<AppState>,
     Path((agent, watcher)): Path<(String, String)>,
     CurrentUser(user): CurrentUser,
-) -> Response {
-    let response = issue_for_owner(&state.pool, &agent, &watcher, &user.id)
-        .await
-        .unwrap_or_else(db_error);
-    ([(header::CACHE_CONTROL, "no-store")], response).into_response()
+) -> impl IntoResponse {
+    let response = issue_for_owner(&state.pool, &agent, &watcher, &user.id).await;
+    ([(header::CACHE_CONTROL, "no-store")], response)
 }
 
 pub(super) fn supports_pairing(config: &Value) -> bool {
@@ -39,7 +37,7 @@ async fn issue_for_owner(
     agent: &str,
     watcher: &str,
     user: &str,
-) -> Result<Response, sqlx::Error> {
+) -> Result<Json<Value>, ApiError> {
     // Serialize owner checks and code rotation with redemption.
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let Some(sqlx::types::Json(config)) = sqlx::query_scalar::<_, sqlx::types::Json<Value>>(
@@ -54,17 +52,12 @@ async fn issue_for_owner(
     .fetch_optional(&mut *tx)
     .await?
     else {
-        return Ok(error_response(
-            StatusCode::NOT_FOUND,
-            "not_found",
-            "Active watcher not found",
-        ));
+        return Err(ApiError::not_found("not_found", "Active watcher not found"));
     };
     if !supports_pairing(&config)
         || db::watcher_has_unaccepted_credentials(&mut *tx, watcher).await?
     {
-        return Ok(error_response(
-            StatusCode::CONFLICT,
+        return Err(ApiError::conflict(
             "slack_not_ready",
             "Enable Slack and complete both token prompts. Reinstall legacy watchers.",
         ));
@@ -74,14 +67,14 @@ async fn issue_for_owner(
         .map(Vec::as_slice)
         .unwrap_or_default();
     let denied = || {
-        error_response(
+        ApiError::new(
             StatusCode::FORBIDDEN,
             "slack_owner_required",
             "Only the owner of both Slack tokens can pair this watcher",
         )
     };
     if user == db::SYSTEM_USER_ID || refs.len() != 2 {
-        return Ok(denied());
+        return Err(denied());
     }
     for name in ["SLACK_APP_TOKEN", "SLACK_BOT_TOKEN"] {
         let lookup = format!("watcher:{watcher}:{name}");
@@ -91,19 +84,18 @@ async fn issue_for_owner(
                 .fetch_all(&mut *tx)
                 .await?;
         let [(id, owner)] = rows.as_slice() else {
-            return Ok(denied());
+            return Err(denied());
         };
         if owner != user
             || !refs.contains(
                 &json!({"name":name,"source_credential_id":id,"source_credential_name":lookup}),
             )
         {
-            return Ok(denied());
+            return Err(denied());
         }
     }
     if config.get("slack_routes").is_some() {
-        return Ok(error_response(
-            StatusCode::CONFLICT,
+        return Err(ApiError::conflict(
             "slack_already_paired",
             "Slack is already paired",
         ));
@@ -116,5 +108,27 @@ async fn issue_for_owner(
     sqlx::query("UPDATE integrations SET config = json_set(config, '$.slack_pair', json(?)), updated_at = ? WHERE id = ?")
         .bind(pair.to_string()).bind(issued).bind(watcher).execute(&mut *tx).await?;
     tx.commit().await?;
-    Ok(Json(json!({"code":code,"expires":expires})).into_response())
+    Ok(Json(json!({"code":code,"expires":expires})))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn error_replies_are_no_store_too() {
+        let state = crate::api::demos::app_state().await;
+        let user = db::User {
+            id: "owner".into(),
+            display_name: "Owner".into(),
+            timezone: None,
+            created_at: 0,
+        };
+        let path = Path(("agent".to_string(), "watcher".to_string()));
+        let response = issue(State(state), path, CurrentUser(user))
+            .await
+            .into_response();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    }
 }

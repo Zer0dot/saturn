@@ -7,7 +7,7 @@ mod media;
 
 use super::github_auth::GithubAccess;
 use crate::db::{Agent, AttachedSkill, Message, MessageSender, MessageType};
-use genai::chat::{ChatMessage, ChatRole, ContentPart, MessageContent, ToolCall, ToolResponse};
+use genai::chat::{ChatMessage, ContentPart, MessageContent, ToolCall, ToolResponse};
 pub(super) use media::{
     normalize_replayed_binaries_for_provider, prepare_binaries_for_provider, split_binary_message,
     tool_binary_history_references,
@@ -182,52 +182,35 @@ pub(super) fn build_system_prompt(
         prompt.push_str(&format!("Current workstream: {}\n", ws));
     }
     let workspace = workspace_dir.is_some() && shared_dir.is_some();
-    let sections = [
+    let workdir = if workspace {
+        "shared workspace"
+    } else {
+        "working directory"
+    };
+    let mut sections = vec![
         directives(agent.parent_id.is_none()).to_string(),
-        how_to_work(
-            if workspace {
-                "shared workspace"
-            } else {
-                "working directory"
-            },
-            auto_approval,
-        ),
-        if workspace {
-            let native = crate::tools::agent_ns::is_native();
-            let cleanup = if crate::tools::recursive_remove_available() {
-                "\n- Private cleanup: `recursive_remove`."
-            } else {
-                ""
-            };
-            format!(
-                "{WORKSPACE}{cleanup}\n\n{GIT_FLOW}\n\n{}",
-                machine_block(native)
-            )
-        } else {
-            LEGACY_ENVIRONMENT.to_string()
-        },
+        how_to_work(workdir, auto_approval),
     ];
-    for section in sections {
-        prompt.push('\n');
-        prompt.push_str(&section);
-        prompt.push('\n');
-    }
-    // GITHUB only in workspace mode, where private worktrees run gh/git.
     if workspace {
-        prompt.push('\n');
-        prompt.push_str(github_section(github).trim_start_matches('\n'));
-        prompt.push('\n');
+        let cleanup = if crate::tools::recursive_remove_available() {
+            "\n- Private cleanup: `recursive_remove`."
+        } else {
+            ""
+        };
+        let machine = machine_block(crate::tools::agent_ns::is_native());
+        sections.push(format!("{WORKSPACE}{cleanup}\n\n{GIT_FLOW}\n\n{machine}"));
+        // GITHUB only in workspace mode, where private worktrees run gh/git.
+        sections.push(github_section(github));
+    } else {
+        sections.push(LEGACY_ENVIRONMENT.to_string());
     }
-    for section in [
+    sections.extend([
         ADDRESSING.to_string(),
         COORDINATION.to_string(),
         files_block(uploads_dir),
-    ] {
-        prompt.push('\n');
-        prompt.push_str(&section);
-        prompt.push('\n');
-    }
-    prompt.truncate(prompt.trim_end().len());
+    ]);
+    prompt.push('\n');
+    prompt.push_str(&sections.join("\n\n"));
     prompt
 }
 
@@ -264,7 +247,7 @@ fn github_section(github: &GithubAccess) -> String {
                 ),
             };
             format!(
-                "\n\nGITHUB:\n\
+                "GITHUB:\n\
                  {header} `gh` CLI and `git push`/`git pull` over HTTPS work directly — no \
                  extra setup.\n\
                  {scope_line}\n\
@@ -277,13 +260,13 @@ fn github_section(github: &GithubAccess) -> String {
             )
         }
         GithubAccess::NoRepositories { account_login } => format!(
-            "\n\nGITHUB:\n\
+            "GITHUB:\n\
              A GitHub App is installed on @{account_login}, but no repositories are open to you \
              on this canvas, so `gh` CLI and `git push` to GitHub will fail. Call \
              `request_github_repo` to ask the user to grant one."
         ),
         GithubAccess::Unavailable => String::from(
-            "\n\nGITHUB:\n\
+            "GITHUB:\n\
              Saturn provides no GitHub credential this turn. Do local work first. If authorized \
              GitHub delivery is blocked by missing access, `ask_user` once to connect GitHub in \
              settings and provide a patch meanwhile. Never bypass repository restrictions.",
@@ -379,55 +362,38 @@ pub(super) fn build_user_content(
         return Ok(vec![ContentPart::Text(text)]);
     }
 
+    let resolve = |path: &str| resolve_attachment_in_uploads(path, uploads_dir, protected);
     let has_markers =
         (1..=attachments.len()).any(|i| text.contains(&format!("[attachment:{}]", i)));
-
-    if has_markers {
-        let mut result_parts: Vec<ContentPart> = Vec::new();
-        let mut pos = 0;
-        while pos < text.len() {
-            if let Some(start) = text[pos..].find("[attachment:") {
-                let abs_start = pos + start;
-                if let Some(end) = text[abs_start..].find(']') {
-                    let marker = &text[abs_start..abs_start + end + 1];
-                    let n: usize = marker[12..marker.len() - 1].parse().unwrap_or(0);
-                    let before = &text[pos..abs_start];
-                    if !before.trim().is_empty() {
-                        result_parts.push(ContentPart::Text(before.to_string()));
-                    }
-                    // Markers are 1-indexed.
-                    if n >= 1 && n <= attachments.len() {
-                        result_parts.extend(resolve_attachment_in_uploads(
-                            &attachments[n - 1],
-                            uploads_dir,
-                            protected,
-                        )?);
-                    }
-                    pos = abs_start + end + 1;
-                } else {
-                    result_parts.push(ContentPart::Text(text[pos..].to_string()));
-                    break;
-                }
-            } else {
-                let remaining = &text[pos..];
-                if !remaining.trim().is_empty() {
-                    result_parts.push(ContentPart::Text(remaining.to_string()));
-                }
-                break;
-            }
-        }
-        Ok(result_parts)
-    } else {
+    if !has_markers {
         let mut parts = vec![ContentPart::Text(text)];
-        for path_str in attachments {
-            parts.extend(resolve_attachment_in_uploads(
-                path_str,
-                uploads_dir,
-                protected,
-            )?);
+        for path in attachments {
+            parts.extend(resolve(path)?);
         }
-        Ok(parts)
+        return Ok(parts);
     }
+    let mut parts = Vec::new();
+    let mut rest = text.as_str();
+    while let Some(start) = rest.find("[attachment:") {
+        let Some(end) = rest[start..].find(']').map(|len| start + len) else {
+            parts.push(ContentPart::Text(rest.to_string()));
+            return Ok(parts);
+        };
+        let before = &rest[..start];
+        if !before.trim().is_empty() {
+            parts.push(ContentPart::Text(before.to_string()));
+        }
+        // Markers are 1-indexed; out-of-range or unparseable ones are dropped.
+        let n: usize = rest[start + "[attachment:".len()..end].parse().unwrap_or(0);
+        if let Some(path) = n.checked_sub(1).and_then(|i| attachments.get(i)) {
+            parts.extend(resolve(path)?);
+        }
+        rest = &rest[end + 1..];
+    }
+    if !rest.trim().is_empty() {
+        parts.push(ContentPart::Text(rest.to_string()));
+    }
+    Ok(parts)
 }
 
 /// Consume queued mutable paths ONLY in the enforced worker filesystem. The
@@ -482,21 +448,13 @@ pub(super) fn build_assistant_message_with_tools_and_reasoning(
 
 /// Build a tool results message containing tool_response blocks.
 pub(super) fn build_tool_results_message(responses: Vec<ToolResponse>) -> ChatMessage {
-    let parts: Vec<ContentPart> = responses
-        .into_iter()
-        .map(ContentPart::ToolResponse)
-        .collect();
-    ChatMessage {
-        role: ChatRole::Tool,
-        content: MessageContent::from_parts(parts),
-        options: None,
-    }
+    ChatMessage::tool(MessageContent::from_tool_responses(responses))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::{Agent, AgentStatus};
+    use crate::db::Agent;
     use crate::github_app::GithubAuth;
     use std::path::Path;
 
@@ -517,6 +475,46 @@ mod tests {
         assert!(resolve_attachment_in_uploads(path, root, &Default::default()).is_ok());
     }
 
+    /// The parts of a system message carrying `payload` and files in `dir`.
+    fn attached_parts(payload: &str, dir: &Path, files: &[&str]) -> Vec<ContentPart> {
+        let paths = files
+            .iter()
+            .map(|name| dir.join(name).display().to_string());
+        let message = Message {
+            id: "message".into(),
+            sender: MessageSender::System,
+            to_agent: "agent".into(),
+            msg_type: MessageType::Standard,
+            urgency: crate::db::Urgency::Normal,
+            workstream: None,
+            payload: payload.into(),
+            callback_id: None,
+            processed: false,
+            created_at: 0,
+            attachments: Some(paths.collect()),
+        };
+        let uploads = dir.to_str().unwrap();
+        build_user_content(&message, "system", None, uploads, &Default::default()).unwrap()
+    }
+
+    #[test]
+    fn attachment_markers_expand_in_place_and_invalid_ones_vanish() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["one.txt", "two.txt"] {
+            std::fs::write(dir.path().join(name), name).unwrap();
+        }
+        let payload = "a [attachment:2] b [attachment:1] c \
+                       [attachment:9][attachment:0][attachment:x] d";
+        let parts = attached_parts(payload, dir.path(), &["one.txt", "two.txt"]);
+        let texts: Vec<&str> = parts.iter().map(|part| part.as_text().unwrap()).collect();
+        let [head, two, " b ", one, " c ", " d"] = texts[..] else {
+            panic!("unexpected parts: {texts:?}");
+        };
+        assert!(head.ends_with("\na "), "{head}");
+        assert!(two.starts_with("[File: two.txt "), "{two}");
+        assert!(one.starts_with("[File: one.txt "), "{one}");
+    }
+
     #[test]
     fn unterminated_attachment_markers_preserve_utf8_suffix_and_part_order() {
         let dir = tempfile::tempdir().unwrap();
@@ -529,27 +527,8 @@ mod tests {
             file.display()
         );
         for suffix in ["é [attachment:", "🙂 [attachment:2", "中文 [attachment:尾"] {
-            let message = Message {
-                id: "message".into(),
-                sender: MessageSender::System,
-                to_agent: "agent".into(),
-                msg_type: MessageType::Standard,
-                urgency: crate::db::Urgency::Normal,
-                workstream: None,
-                payload: format!("before [attachment:1]{suffix}"),
-                callback_id: None,
-                processed: false,
-                created_at: 0,
-                attachments: Some(vec![file.to_string_lossy().into_owned()]),
-            };
-            let parts = build_user_content(
-                &message,
-                "system",
-                None,
-                dir.path().to_str().unwrap(),
-                &Default::default(),
-            )
-            .unwrap();
+            let payload = format!("before [attachment:1]{suffix}");
+            let parts = attached_parts(&payload, dir.path(), &["note.txt"]);
             assert_eq!(parts.len(), 3);
             assert!(matches!(&parts[0], ContentPart::Text(t) if t.ends_with("before ")));
             assert!(matches!(&parts[1], ContentPart::Text(t) if t == &expected_attachment));
@@ -613,53 +592,61 @@ mod tests {
         assert_eq!(part_kinds(&no_text), vec!["call"]);
     }
 
-    fn auth_with(effective: Option<Vec<String>>) -> GithubAuth {
+    fn auth() -> GithubAuth {
         GithubAuth {
             token: "ghs_x".into(),
             account_login: "acme".into(),
             bot_login: "saturn-app[bot]".into(),
             bot_email: "1+saturn-app[bot]@users.noreply.github.com".into(),
-            effective_repos: effective,
+            effective_repos: None,
             pat: false,
         }
     }
 
     #[test]
-    fn github_section_unrestricted_says_every_repo() {
-        let s = github_section(&GithubAccess::Granted(auth_with(None)));
-        assert!(s.contains("every repository the App is installed on"));
-        assert!(!s.contains("request_github_repo"));
-    }
-
-    #[test]
-    fn github_section_pat_discloses_token_auth_and_owner_identity() {
-        let auth = GithubAuth {
-            token: "ghp_x".into(),
-            account_login: "octocat".into(),
-            bot_login: "octocat".into(),
-            bot_email: "7+octocat@users.noreply.github.com".into(),
-            effective_repos: None,
-            pat: true,
+    fn github_section_discloses_auth_scope_and_how_to_ask_for_more() {
+        let granted = |effective_repos, pat| {
+            GithubAccess::Granted(GithubAuth {
+                effective_repos,
+                pat,
+                ..auth()
+            })
         };
-        let s = github_section(&GithubAccess::Granted(auth));
-        assert!(s.contains("personal access token"));
-        assert!(s.contains("every repository the token can reach"));
-        assert!(!s.contains("GitHub App installed on"));
-        assert!(!s.contains("request_github_repo"));
-    }
-
-    #[test]
-    fn github_section_restricted_lists_repos_and_request_tool() {
-        let s = github_section(&GithubAccess::Granted(auth_with(Some(vec![
-            "acme/alpha".into(),
-            "acme/beta".into(),
-        ]))));
-        assert!(s.contains("acme/alpha"));
-        assert!(s.contains("acme/beta"));
-        assert!(
-            s.contains("request_github_repo"),
-            "restricted agents must be told how to request more access"
-        );
+        let restricted = Some(vec!["acme/alpha".to_string(), "acme/beta".to_string()]);
+        let no_repos = GithubAccess::NoRepositories {
+            account_login: "acme".into(),
+        };
+        let cases: [(GithubAccess, &[&str], &[&str]); 4] = [
+            (
+                granted(None, false),
+                &["every repository the App is installed on"],
+                &["request_github_repo"],
+            ),
+            (
+                granted(None, true),
+                &[
+                    "personal access token",
+                    "every repository the token can reach",
+                ],
+                &["GitHub App installed on", "request_github_repo"],
+            ),
+            (
+                granted(restricted, false),
+                &["acme/alpha", "acme/beta", "request_github_repo"],
+                &[],
+            ),
+            (no_repos, &["@acme", "request_github_repo"], &[]),
+        ];
+        for (access, present, absent) in cases {
+            let section = github_section(&access);
+            assert_all(&section, present);
+            for needle in absent {
+                assert!(
+                    !section.contains(needle),
+                    "unexpected {needle:?}: {section}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -668,21 +655,10 @@ mod tests {
         let no_repos = GithubAccess::NoRepositories {
             account_login: "acme".into(),
         };
-        let render =
-            |dir, access| build_system_prompt(&agent, dir, dir, access, TEST_UPLOADS_DIR, false);
         let unavailable = &GithubAccess::Unavailable;
-        assert_eq!(render(None, unavailable), render(None, &no_repos));
-        let ws = Some(Path::new("/workspace"));
-        assert_ne!(render(ws, unavailable), render(ws, &no_repos));
-    }
-
-    #[test]
-    fn github_section_without_repositories_points_at_request_tool() {
-        let s = github_section(&GithubAccess::NoRepositories {
-            account_login: "acme".into(),
-        });
-        assert!(s.contains("@acme"));
-        assert!(s.contains("request_github_repo"));
+        let prompt = |ws, access| render(&agent, ws, access, TEST_UPLOADS_DIR, false);
+        assert_eq!(prompt(false, unavailable), prompt(false, &no_repos));
+        assert_ne!(prompt(true, unavailable), prompt(true, &no_repos));
     }
 
     /// Docker-shape uploads dir for prompt tests — fixed length so token-
@@ -690,159 +666,88 @@ mod tests {
     const TEST_UPLOADS_DIR: &str = "/data/uploads";
 
     fn stub_agent() -> Agent {
-        Agent {
-            id: "a1".into(),
-            title: "alpha".into(),
-            role: None,
-            workstream: None,
-            status: AgentStatus::Idle,
-            last_activity: 0,
-            parent_id: None,
-            idle_timeout_secs: None,
-            system_prompt: None,
-            model: None,
-            model_tier: None,
-            reasoning_effort: None,
-            created_at: 0,
-            auto_terminate_after_callback: false,
-            spawn_callback_id: None,
-            ephemeral_parent_id: None,
-            ephemeral_history_snapshot_rowid: None,
-            error_message: None,
-            is_skill_scout: false,
-            skill_scout_model: None,
-            skill_scout_reasoning_effort: None,
-            tool_scout_model: None,
-            tool_scout_reasoning_effort: None,
-            approval_scout_model: None,
-            approval_scout_reasoning_effort: None,
-            avatar_path: None,
-            avatar_source_path: None,
-            avatar_transform: None,
-        }
+        serde_json::from_value(serde_json::json!({
+            "id": "a1",
+            "title": "alpha",
+            "status": "idle",
+            "last_activity": 0,
+            "created_at": 0,
+            "auto_terminate_after_callback": false,
+            "is_skill_scout": false,
+        }))
+        .unwrap()
     }
 
-    /// Ephemeral forks must produce a byte-identical system prompt to their
-    /// target — the prompt-cache guarantee (Anthropic prefix cache hits
-    /// across recent turns and sibling forks). Fork-specific guidance lives
-    /// as a `from_label='system'` history row instead. Locks the contract:
-    /// fails if a future edit appends a fork-only block or diverges any
-    /// agent field `build_system_prompt` reads.
+    /// The prompt in workspace mode (fixed agent dirs) or legacy mode.
+    fn render(
+        agent: &Agent,
+        workspace: bool,
+        github: &GithubAccess,
+        uploads_dir: &str,
+        auto: bool,
+    ) -> String {
+        if !workspace {
+            return build_system_prompt(agent, None, None, github, uploads_dir, auto);
+        }
+        let ws = Some(Path::new("/workspace/agents/a1"));
+        let shared = Some(Path::new("/workspace/shared"));
+        build_system_prompt(agent, ws, shared, github, uploads_dir, auto)
+    }
+
     #[test]
     fn auto_approval_line_renders_only_in_auto_mode() {
         let github = &GithubAccess::Unavailable;
         let line = AUTO_APPROVAL.trim_end();
-        for ws in [None, Some(Path::new("/workspace/agents/a1"))] {
-            let shared = ws.map(|_| Path::new("/workspace/shared"));
-            let render = |auto| {
-                build_system_prompt(&stub_agent(), ws, shared, github, TEST_UPLOADS_DIR, auto)
-            };
-            assert!(render(true).contains(&format!("while you wait.\n{line}\n- Verify")));
-            assert!(!render(false).contains("Auto mode reviews"));
+        for ws in [false, true] {
+            let prompt = |auto| render(&stub_agent(), ws, github, TEST_UPLOADS_DIR, auto);
+            assert!(prompt(true).contains(&format!("while you wait.\n{line}\n- Verify")));
+            assert!(!prompt(false).contains("Auto mode reviews"));
         }
     }
 
+    /// Ephemeral forks must render a byte-identical system prompt to their
+    /// target: the prompt cache depends on it. Fork guidance is a history row.
     #[test]
     fn build_system_prompt_is_byte_identical_for_fork_vs_target() {
         let target = stub_agent();
-        // Fork inherits all identity fields build_system_prompt reads; the
-        // ephemeral-only fields that differ aren't consumed by it.
         let fork = Agent {
             id: "fork-distinct-id".into(),
-            title: target.title.clone(),
-            role: target.role.clone(),
-            workstream: target.workstream.clone(),
-            status: target.status.clone(),
-            last_activity: target.last_activity,
-            parent_id: target.parent_id.clone(),
             idle_timeout_secs: Some(0),
-            system_prompt: target.system_prompt.clone(),
-            model: target.model.clone(),
-            model_tier: target.model_tier.clone(),
-            reasoning_effort: target.reasoning_effort.clone(),
-            created_at: target.created_at,
             auto_terminate_after_callback: true,
-            spawn_callback_id: None,
             ephemeral_parent_id: Some(target.id.clone()),
             ephemeral_history_snapshot_rowid: Some(42),
-            error_message: None,
-            is_skill_scout: false,
-            skill_scout_model: None,
-            skill_scout_reasoning_effort: None,
-            tool_scout_model: None,
-            tool_scout_reasoning_effort: None,
-            approval_scout_model: None,
-            approval_scout_reasoning_effort: None,
-            avatar_path: None,
-            avatar_source_path: None,
-            avatar_transform: None,
+            ..target.clone()
         };
-
+        let github = &GithubAccess::Unavailable;
         for auto in [false, true] {
-            let github = &GithubAccess::Unavailable;
             assert_eq!(
                 build_system_prompt(&target, None, None, github, TEST_UPLOADS_DIR, auto),
                 build_system_prompt(&fork, None, None, github, TEST_UPLOADS_DIR, auto),
-                "legacy-mode system prompt must be byte-identical for fork and target — prompt cache depends on this"
+                "legacy-mode system prompt must be byte-identical for fork and target"
             );
         }
-
         let ws = Path::new("/workspace/agents/x");
         let fork_ws = Path::new("/workspace/agents/fork-distinct-id");
-        let sd = Path::new("/workspace/shared");
+        let sd = Some(Path::new("/workspace/shared"));
         assert_eq!(
-            build_system_prompt(
-                &target,
-                Some(ws),
-                Some(sd),
-                &GithubAccess::Unavailable,
-                TEST_UPLOADS_DIR,
-                false
-            ),
-            build_system_prompt(
-                &fork,
-                Some(fork_ws),
-                Some(sd),
-                &GithubAccess::Unavailable,
-                TEST_UPLOADS_DIR,
-                false
-            ),
+            build_system_prompt(&target, Some(ws), sd, github, TEST_UPLOADS_DIR, false),
+            build_system_prompt(&fork, Some(fork_ws), sd, github, TEST_UPLOADS_DIR, false),
             "workspace-mode system prompt must be byte-identical for fork and target"
         );
     }
 
-    /// FILES block must template the configured uploads dir, not hard-code
-    /// one — a mismatch between the prompt's claimed dir and the actual
-    /// serving dir makes every agent-generated file invisible to the user.
+    /// The FILES block names the serving uploads dir; a mismatch hides every
+    /// agent-generated file from the user.
     #[test]
     fn prompt_files_block_names_configured_uploads_dir() {
-        let a = stub_agent();
         let custom = "/srv/saturn-custom-uploads";
-
-        for prompt in [
-            build_system_prompt(&a, None, None, &GithubAccess::Unavailable, custom, false),
-            build_system_prompt(
-                &a,
-                Some(Path::new("/workspace/agents/a1")),
-                Some(Path::new("/workspace/shared")),
-                &GithubAccess::Unavailable,
-                custom,
-                false,
-            ),
-        ] {
-            assert!(
-                prompt.contains("FILES:"),
-                "FILES block must appear in both modes"
-            );
-            assert!(
-                prompt.contains(custom),
-                "FILES block must name the configured uploads dir ({custom}); got:\n{prompt}"
-            );
-            // Regression lock: a re-introduced hard-coded path fails here.
+        for ws in [false, true] {
+            let prompt = render(&stub_agent(), ws, &GithubAccess::Unavailable, custom, false);
+            assert!(prompt.contains("FILES:"), "FILES block in both modes");
+            assert!(prompt.contains(custom), "configured uploads dir:\n{prompt}");
             assert!(
                 !prompt.contains("/app/uploads"),
-                "FILES block must not hard-code `/app/uploads` when the configured \
-                 dir is something else; got:\n{prompt}"
+                "hard-coded dir:\n{prompt}"
             );
         }
     }
@@ -862,14 +767,7 @@ mod tests {
         let github = GithubAccess::NoRepositories {
             account_login: "octo".into(),
         };
-        let ws = build_system_prompt(
-            &stub_agent(),
-            Some(Path::new("/workspace/agents/a1")),
-            Some(Path::new("/workspace/shared")),
-            &github,
-            TEST_UPLOADS_DIR,
-            false,
-        );
+        let ws = render(&stub_agent(), true, &github, TEST_UPLOADS_DIR, false);
         for prompt in [legacy_prompt(), workspace_prompt(), ws.clone()] {
             assert!(!prompt.contains("\n\n\n"), "double blank line:\n{prompt}");
             assert!(!prompt.ends_with(char::is_whitespace));
@@ -878,7 +776,6 @@ mod tests {
         let order = ["WORKSPACE:", "MACHINE:", "\n\nGITHUB:\n", "ADDRESSING:"];
         let pos: Vec<usize> = order.iter().map(|s| ws.find(s).expect(s)).collect();
         assert!(pos.windows(2).all(|w| w[0] < w[1]), "section order {pos:?}");
-        assert!(ws.contains(""));
     }
 
     #[test]
@@ -909,10 +806,9 @@ mod tests {
     fn spawned_agent_gets_assignment_directive_not_ownership() {
         let mut child = stub_agent();
         child.parent_id = Some("parent".into());
-        let prompt = build_system_prompt(
+        let prompt = render(
             &child,
-            None,
-            None,
+            false,
             &GithubAccess::Unavailable,
             TEST_UPLOADS_DIR,
             false,
@@ -921,81 +817,57 @@ mod tests {
         assert!(!prompt.contains("own the outcome"));
     }
 
+    /// Tool routing, coordination, the one closed ask-first list, and apps.
     #[test]
-    fn prompt_routes_human_questions_and_agent_replies_through_tools() {
+    fn both_prompts_keep_the_working_contracts() {
+        let contracts: [&[&str]; 4] = [
+            &[
+                "No agent sees it",
+                "a question in plain text never reaches the user",
+                "forked to answer a question, your reply text is the answer",
+                "`From:` line",
+                "no reply is required",
+                "send_message(callback_id=...)",
+            ],
+            &[
+                "search_agents",
+                "Read-only questions go through `ask_agent`",
+                "must remember the exchange",
+                "processed one per turn",
+                "cannot terminate agents",
+                "agent cap",
+                "auto_terminate_after_callback=true",
+                "list_pending_callbacks",
+                "don't poll",
+                "[trigger:watcher:",
+                "Never ask the user to paste a secret",
+                "list_common_integrations",
+                "search_integrations",
+                "entire prompt",
+                "create_watcher",
+            ],
+            &[
+                "explicit authorization",
+                "does not extend to releasing or deploying",
+                "force-pushing",
+                "`git reset --hard` on a shared repository",
+                "`rm -rf` on shared paths or another agent's files",
+                "deleting integrations or credentials another agent created",
+                "Everything else in scope, just do.",
+                "pushing to the default branch, releasing, or deploying",
+            ],
+            &[
+                "`publish_app`",
+                "you cannot see",
+                "headless browser",
+                "relative paths",
+            ],
+        ];
         for prompt in both_prompts() {
-            assert_all(
-                &prompt,
-                &[
-                    "No agent sees it",
-                    "a question in plain text never reaches the user",
-                    "forked to answer a question, your reply text is the answer",
-                    "`From:` line",
-                    "no reply is required",
-                    "send_message(callback_id=...)",
-                ],
-            );
-        }
-    }
-
-    #[test]
-    fn prompt_keeps_coordination_contracts() {
-        for prompt in both_prompts() {
-            assert_all(
-                &prompt,
-                &[
-                    "search_agents",
-                    "Read-only questions go through `ask_agent`",
-                    "must remember the exchange",
-                    "processed one per turn",
-                    "cannot terminate agents",
-                    "agent cap",
-                    "auto_terminate_after_callback=true",
-                    "list_pending_callbacks",
-                    "don't poll",
-                    "[trigger:watcher:",
-                    "Never ask the user to paste a secret",
-                    "list_common_integrations",
-                    "search_integrations",
-                    "entire prompt",
-                    "create_watcher",
-                ],
-            );
-        }
-    }
-
-    #[test]
-    fn prompt_has_one_closed_ask_first_list() {
-        for prompt in both_prompts() {
-            assert_all(
-                &prompt,
-                &[
-                    "explicit authorization",
-                    "does not extend to releasing or deploying",
-                    "force-pushing",
-                    "`git reset --hard` on a shared repository",
-                    "`rm -rf` on shared paths or another agent's files",
-                    "deleting integrations or credentials another agent created",
-                    "Everything else in scope, just do.",
-                ],
-            );
+            for needles in contracts {
+                assert_all(&prompt, needles);
+            }
             assert_eq!(prompt.matches("ask before going beyond them").count(), 1);
-            assert!(prompt.contains("pushing to the default branch, releasing, or deploying"));
-        }
-    }
-
-    #[test]
-    fn prompt_tells_agent_it_cannot_see_published_apps() {
-        for prompt in both_prompts() {
-            assert_all(
-                &prompt,
-                &[
-                    "`publish_app`",
-                    "you cannot see",
-                    "headless browser",
-                    "relative paths",
-                ],
-            );
         }
     }
 
@@ -1037,35 +909,17 @@ mod tests {
 
     #[test]
     fn bash_tool_description_does_not_claim_repository_root_default() {
-        // Paired with the test above: the `bash` tool description wrongly
-        // claimed "repository root" as the working_dir default, causing
-        // the `cd <workspace> &&` anti-pattern. Locks the wrong claim's
-        // absence and the fresh-shell/no-`cd`-persistence explanation.
         let defs = crate::tools::get_tool_definitions();
         let tool = defs
             .iter()
             .find(|t| t.name.as_str() == "bash")
             .expect("bash tool must be registered");
         let desc = tool.description.as_deref().unwrap_or_default();
-
-        assert!(
-            !desc.contains("repository root"),
-            "bash tool description must not claim the working_dir default is \
-             'repository root' — it's the agent's private workspace; got:\n{}",
-            desc
-        );
-        assert!(
-            desc.contains("fresh shell"),
-            "bash tool description must explain that each call spawns a fresh \
-             shell so `cd` doesn't persist — without this, agents fall back to \
-             `cd <path> &&` prefixes; got:\n{}",
-            desc
-        );
+        assert!(!desc.contains("repository root"), "{desc}");
+        assert!(desc.contains("fresh shell"), "{desc}");
         assert!(
             desc.contains("private workspace") || desc.contains("working_dir"),
-            "bash tool description must name the actual default behavior \
-             (private workspace) or point at the working_dir param; got:\n{}",
-            desc
+            "{desc}"
         );
     }
 
@@ -1076,10 +930,9 @@ mod tests {
     const SCOUT_TOOL_DESCRIPTIONS_CEILING: usize = 185;
 
     fn workspace_prompt() -> String {
-        build_system_prompt(
+        render(
             &stub_agent(),
-            Some(Path::new("/workspace/agents/a1")),
-            Some(Path::new("/workspace/shared")),
+            true,
             &GithubAccess::Unavailable,
             TEST_UPLOADS_DIR,
             true,
@@ -1087,10 +940,9 @@ mod tests {
     }
 
     fn legacy_prompt() -> String {
-        build_system_prompt(
+        render(
             &stub_agent(),
-            None,
-            None,
+            false,
             &GithubAccess::Unavailable,
             TEST_UPLOADS_DIR,
             true,
@@ -1106,33 +958,21 @@ mod tests {
     }
 
     #[test]
-    fn baseline_print_token_counts() {
-        // Run with `cargo test --lib -- --nocapture baseline_print` to print
-        // current numbers. Always passes — diagnostic only.
-        let legacy = crate::context::count_tokens(&legacy_prompt());
-        let workspace = crate::context::count_tokens(&workspace_prompt());
-        let tools = tool_description_tokens(&crate::tools::get_tool_definitions());
-        eprintln!(
-            "[density-pass baselines] legacy={legacy} workspace={workspace} default_tools={tools}"
-        );
-    }
-
-    #[test]
-    fn system_prompt_legacy_token_budget() {
-        let tokens = crate::context::count_tokens(&legacy_prompt());
-        assert!(
-            tokens <= SYSTEM_PROMPT_LEGACY_CEILING,
-            "legacy system prompt regressed to {tokens} tokens (ceiling {SYSTEM_PROMPT_LEGACY_CEILING})"
-        );
-    }
-
-    #[test]
-    fn system_prompt_workspace_token_budget() {
-        let tokens = crate::context::count_tokens(&workspace_prompt());
-        assert!(
-            tokens <= SYSTEM_PROMPT_WORKSPACE_CEILING,
-            "workspace system prompt regressed to {tokens} tokens (ceiling {SYSTEM_PROMPT_WORKSPACE_CEILING})"
-        );
+    fn system_prompt_token_budgets() {
+        for (prompt, ceiling, mode) in [
+            (legacy_prompt(), SYSTEM_PROMPT_LEGACY_CEILING, "legacy"),
+            (
+                workspace_prompt(),
+                SYSTEM_PROMPT_WORKSPACE_CEILING,
+                "workspace",
+            ),
+        ] {
+            let tokens = crate::context::count_tokens(&prompt);
+            assert!(
+                tokens <= ceiling,
+                "{mode} system prompt regressed to {tokens} tokens (ceiling {ceiling})"
+            );
+        }
     }
 
     #[test]
@@ -1207,9 +1047,10 @@ mod tests {
         assert!(section.contains("use_skill"));
         assert!(section.contains("detach_skill"));
         assert!(section.contains("create_skill"));
-        // Attach/detach visibility is compact-gated; the prompt must say so.
-        assert!(section.contains("compaction"));
-        // Agents must know the scout system exists (user may ask about it).
+        assert!(
+            section.contains("compaction"),
+            "attach/detach is compact-gated"
+        );
         assert!(section.contains("skill scout"));
         assert!(section.contains("[Skill scout]"));
     }

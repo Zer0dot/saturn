@@ -56,15 +56,8 @@ mod tests {
 
     #[tokio::test]
     async fn only_unconsumed_recent_events_from_the_accepted_unambiguous_batch_are_scoped() {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        db::run_migrations(&pool).await.unwrap();
-        let agent = db::create_agent(&pool, db::NewAgent::new("receiver"))
-            .await
-            .unwrap();
+        let pool = crate::test_support::pool().await;
+        let agent = crate::test_support::agent(&pool, "receiver").await;
         let watcher = db::create_integration(
             &pool,
             "watcher",

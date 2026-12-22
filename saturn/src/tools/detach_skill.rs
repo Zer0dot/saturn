@@ -6,7 +6,7 @@
 //! floor (anti-thrash). On the ephemeral deny-list with a scout carve-out.
 
 use super::create_skill::resolve_author;
-use super::{ToolContext, ToolResult};
+use super::{Args, ToolContext, ToolOut};
 use crate::db::{self, AttachedBy};
 use crate::events::{self, SystemEvent};
 use genai::chat::Tool;
@@ -31,13 +31,16 @@ pub fn tool() -> Tool {
         }))
 }
 
-pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
+pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolOut {
     if !ctx.skills.enabled {
-        return ToolResult::Error("Skill system is disabled on this canvas.".into());
+        return Err("Skill system is disabled on this canvas.".into());
     }
-    let Some(name) = args.get("name").and_then(|v| v.as_str()) else {
-        return ToolResult::Error("Missing 'name' (the attached skill to detach).".into());
-    };
+    let name = args
+        .opt_str("name")
+        .ok_or("Missing 'name' (the attached skill to detach).")?;
+    let user_pinned =
+        || format!("Skill '{name}' was attached by the user; only the user can detach it.");
+    let is_user = |meta: &db::SkillAttachmentMeta| meta.attached_by == AttachedBy::User.as_str();
 
     let target = resolve_author(ctx.is_skill_scout, ctx.agent_id, ctx.ephemeral_parent_id);
     let now = chrono::Utc::now().timestamp();
@@ -49,12 +52,11 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     if ctx.is_skill_scout
         && crate::interrupt::terminal_signal_pending(ctx.interrupt_map, ctx.agent_id)
     {
-        return ToolResult::Error("Skill scout turn was stopped.".into());
+        return Err("Skill scout turn was stopped.".into());
     }
     let detached = if ctx.is_skill_scout {
         let rationale = args
-            .get("rationale")
-            .and_then(|v| v.as_str())
+            .opt_str("rationale")
             .map(str::trim)
             .filter(|value| {
                 !value.is_empty()
@@ -63,13 +65,9 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
                     && !value.chars().any(|character| {
                         character.is_control() || matches!(character, '\u{2028}' | '\u{2029}')
                     })
-            });
-        let Some(rationale) = rationale else {
-            return ToolResult::Error(
-                "Skill Scout detach needs one control-free rationale line (1–300 characters, at most 500 UTF-8 bytes).".into(),
-            );
-        };
-        match db::scout_detach_skill(
+            })
+            .ok_or("Skill Scout detach needs one control-free rationale line (1–300 characters, at most 500 UTF-8 bytes).")?;
+        let outcome = db::scout_detach_skill(
             ctx.pool,
             ctx.agent_id,
             target,
@@ -78,51 +76,38 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
             now,
             ctx.skills.scout.detach_min_age_secs,
         )
-        .await
-        {
+        .await;
+        match outcome {
             Ok(db::ScoutDetachOutcome::Detached) => Ok(true),
             Ok(db::ScoutDetachOutcome::Missing) => Ok(false),
-            Ok(db::ScoutDetachOutcome::UserPinned) => {
-                return ToolResult::Error(format!(
-                    "Skill '{}' was attached by the user; only the user can detach it.",
-                    name
-                ));
-            }
+            Ok(db::ScoutDetachOutcome::UserPinned) => return Err(user_pinned().into()),
             Ok(db::ScoutDetachOutcome::TooRecent) => {
-                return ToolResult::Error(
+                return Err(
                     "This attachment is too recent to detach; retain it for a later review.".into(),
-                );
+                )
             }
             Ok(db::ScoutDetachOutcome::RecentlyUsed) => {
-                return ToolResult::Error(
+                return Err(
                     "This skill was used recently; retain it for active or near-term work.".into(),
-                );
+                )
             }
             Ok(db::ScoutDetachOutcome::InvalidRun) => {
-                return ToolResult::Error("Skill scout run is no longer active.".into());
+                return Err("Skill scout run is no longer active.".into())
             }
             Err(e) => Err(e),
         }
     } else {
-        let meta = match db::get_skill_attachment(ctx.pool, target, name).await {
-            Ok(Some(meta)) => meta,
-            Ok(None) => return ToolResult::Error(format!("Skill '{}' is not attached.", name)),
-            Err(e) => return ToolResult::Error(format!("DB error reading attachment: {}", e)),
-        };
-        if meta.attached_by == AttachedBy::User.as_str() {
-            return ToolResult::Error(format!(
-                "Skill '{}' was attached by the user; only the user can detach it.",
-                name
-            ));
+        let meta = db::get_skill_attachment(ctx.pool, target, name)
+            .await
+            .map_err(|e| format!("DB error reading attachment: {e}"))?
+            .ok_or_else(|| format!("Skill '{name}' is not attached."))?;
+        if is_user(&meta) {
+            return Err(user_pinned().into());
         }
+        // A user attachment may have replaced ours since the read above.
         match db::detach_skill_unless_user(ctx.pool, target, name).await {
             Ok(false) => match db::get_skill_attachment(ctx.pool, target, name).await {
-                Ok(Some(meta)) if meta.attached_by == AttachedBy::User.as_str() => {
-                    return ToolResult::Error(format!(
-                        "Skill '{}' was attached by the user; only the user can detach it.",
-                        name
-                    ));
-                }
+                Ok(Some(meta)) if is_user(&meta) => return Err(user_pinned().into()),
                 Ok(_) => Ok(false),
                 Err(error) => Err(error),
             },
@@ -142,13 +127,66 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
                 },
             );
             info!(agent_id = %target, skill = %name, by = detached_by, "detach_skill: detached");
-            ToolResult::Success(json!({
+            Ok(json!({
                 "status": "detached",
                 "skill": name,
                 "note": "Removed from the SKILLS prompt section; the catalog skill remains."
             }))
         }
-        Ok(false) => ToolResult::Error(format!("Skill '{}' is not attached.", name)),
-        Err(e) => ToolResult::Error(format!("DB error detaching skill: {}", e)),
+        Ok(false) => Err(format!("Skill '{name}' is not attached.").into()),
+        Err(e) => Err(format!("DB error detaching skill: {e}").into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tools::dispatch::fixture::Fixture;
+
+    #[tokio::test]
+    async fn an_agent_detaches_its_own_skill_but_not_a_user_pinned_one() {
+        let f = Fixture::new().await;
+        let agent = crate::test_support::agent(&f.pool, "me").await.id;
+        for (name, attached_by, expected) in [
+            (
+                "mine",
+                Some(AttachedBy::SelfAttached),
+                Ok(json!({
+                    "status": "detached",
+                    "skill": "mine",
+                    "note": "Removed from the SKILLS prompt section; the catalog skill remains."
+                })),
+            ),
+            (
+                "absent",
+                None,
+                Err("Skill 'absent' is not attached.".into()),
+            ),
+            (
+                "pinned",
+                Some(AttachedBy::User),
+                Err("Skill 'pinned' was attached by the user; only the user can detach it.".into()),
+            ),
+        ] {
+            if let Some(by) = attached_by {
+                assert!(db::attach_skill(&f.pool, &agent, name, by, 0)
+                    .await
+                    .unwrap());
+            }
+            let mut events = f.events.subscribe();
+            let result = f.run(&agent, "detach_skill", json!({"name": name})).await;
+            assert_eq!(result, expected);
+            let kept = db::get_skill_attachment(&f.pool, &agent, name)
+                .await
+                .unwrap();
+            assert_eq!(kept.is_some(), name == "pinned", "{name}");
+            let event = events.try_recv().ok().map(|e| json!(e));
+            let detached = json!(SystemEvent::SkillDetached {
+                agent_id: agent.clone(),
+                skill_name: name.into(),
+                detached_by: "self".into(),
+            });
+            assert_eq!(event, (name == "mine").then_some(detached), "{name}");
+        }
     }
 }

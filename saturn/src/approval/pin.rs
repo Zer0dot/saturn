@@ -126,21 +126,19 @@ fn fingerprint(meta: &std::fs::Metadata) -> Fingerprint {
     (meta.dev(), meta.ino(), meta.size(), mtime, ctime_ns(meta))
 }
 
-/// Protected roots plus the inodes beneath them, scanned once per walk, so a
-/// symlink or hard link into them is refused before any byte is read.
+/// Protected roots plus the inodes beneath them, scanned at the first hard
+/// link, so a symlink or hard link into them is refused before any byte is read.
 pub struct Guard<'p> {
     protected: &'p ProtectedPaths,
-    /// `None` when a root is unreadable or too large to scan: every hard
-    /// link then counts as protected.
-    inodes: Option<HashSet<(u64, u64)>>,
+    /// Holds `None` when a root is unreadable or too large to scan: every
+    /// hard link then counts as protected.
+    inodes: std::sync::OnceLock<Option<HashSet<(u64, u64)>>>,
 }
 
 impl<'p> Guard<'p> {
     pub fn new(protected: &'p ProtectedPaths) -> Self {
-        Self {
-            protected,
-            inodes: protected_inodes(protected),
-        }
+        let inodes = std::sync::OnceLock::new();
+        Self { protected, inodes }
     }
 
     /// `Err` when `path` (resolved as `canonical`, or freshly) or the inode
@@ -159,6 +157,7 @@ impl<'p> Guard<'p> {
         let linked = followed.nlink() > 1
             && self
                 .inodes
+                .get_or_init(|| protected_inodes(self.protected))
                 .as_ref()
                 .is_none_or(|set| set.contains(&(followed.dev(), followed.ino())));
         if self.protected.is_protected_canonical(&canonical) || linked {
@@ -573,6 +572,12 @@ mod tests {
         build(&[dir.to_path_buf()], &[], previous, i64::MAX)
     }
 
+    fn within(limits: Limits, dir: &Path, previous: Option<&Manifest>) -> Manifest {
+        let guard = Guard::new(&NO_PROTECTED);
+        let dirs = [dir.to_path_buf()];
+        build_within(limits, &guard, &dirs, &[], previous, i64::MAX)
+    }
+
     #[test]
     fn every_file_in_scope_is_pinned_whatever_it_looks_like() {
         let dir = tempfile::tempdir().unwrap();
@@ -710,34 +715,19 @@ mod tests {
         for i in 0..20 {
             std::fs::write(dir.path().join(format!("{i}.js")), "x".repeat(100)).unwrap();
         }
-        let dirs = [dir.path().to_path_buf()];
         let approved = manifest(dir.path(), None);
         let tight = Limits {
             entries: 1_000,
             hash_bytes: 150,
             ..LIMITS
         };
-        let rebuilt = build_within(
-            tight,
-            &Guard::new(&NO_PROTECTED),
-            &dirs,
-            &[],
-            Some(&approved),
-            i64::MAX,
-        );
+        let rebuilt = within(tight, dir.path(), Some(&approved));
         assert_eq!(rebuilt.error, None);
         assert_eq!(approved.drift(&rebuilt), None);
         for i in 0..2 {
             std::fs::write(dir.path().join(format!("{i}.js")), "y".repeat(100)).unwrap();
         }
-        let rebuilt = build_within(
-            tight,
-            &Guard::new(&NO_PROTECTED),
-            &dirs,
-            &[],
-            Some(&approved),
-            i64::MAX,
-        );
+        let rebuilt = within(tight, dir.path(), Some(&approved));
         assert!(rebuilt.error.unwrap().contains("changed content to hash"));
     }
 
@@ -747,17 +737,6 @@ mod tests {
         for i in 0..5 {
             std::fs::write(dir.path().join(format!("{i}.js")), "x").unwrap();
         }
-        let dirs = [dir.path().to_path_buf()];
-        let small = |limits| {
-            build_within(
-                limits,
-                &Guard::new(&NO_PROTECTED),
-                &dirs,
-                &[],
-                None,
-                i64::MAX,
-            )
-        };
         for limits in [
             Limits {
                 entries: 3,
@@ -768,7 +747,7 @@ mod tests {
                 ..LIMITS
             },
         ] {
-            let capped = small(limits);
+            let capped = within(limits, dir.path(), None);
             assert!(capped.error.is_some());
             let fine = manifest(dir.path(), None);
             assert!(capped.drift(&fine).unwrap().contains("could not be pinned"));
@@ -801,12 +780,40 @@ mod tests {
         std::os::unix::fs::symlink(secret.path(), &link).unwrap();
         assert!(built(&dirs, &[]).error.is_some());
         std::fs::remove_file(&link).unwrap();
+        std::fs::write(ws.join("a"), "ok").unwrap();
+        std::fs::hard_link(ws.join("a"), ws.join("a.hard")).unwrap();
+        assert_eq!(built(&dirs, &[]).error, None);
         std::fs::hard_link(secret.path().join("db"), ws.join("db.hard")).unwrap();
         let hard = built(&dirs, &[]);
         assert!(hard
             .error
             .unwrap()
             .contains("db.hard reaches a protected path"));
+    }
+
+    #[test]
+    fn an_unscannable_protected_root_refuses_every_hard_link() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let ws = tempfile::tempdir().unwrap();
+        let secret = tempfile::tempdir().unwrap();
+        let hidden = secret.path().join("hidden");
+        std::fs::create_dir(&hidden).unwrap();
+        std::fs::write(ws.path().join("a"), "ok").unwrap();
+        let protected = ProtectedPaths::from_config(&[secret.path().display().to_string()]);
+        let dirs = [ws.path().to_path_buf()];
+        let built = || build_guarded(&protected, &dirs, &[], None, i64::MAX).error;
+        std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let readable = std::fs::read_dir(&hidden).is_ok();
+        let single = built();
+        std::fs::hard_link(ws.path().join("a"), ws.path().join("a.hard")).unwrap();
+        let linked = built();
+        std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(single, None);
+        assert_eq!(built(), None);
+        if readable {
+            return eprintln!("skipped: running with CAP_DAC_READ_SEARCH");
+        }
+        assert!(linked.unwrap().contains("reaches a protected path"));
     }
 
     #[cfg(unix)]

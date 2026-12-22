@@ -112,11 +112,7 @@ fn provider_message(error: &genai::Error) -> Option<String> {
         }
         _ => None,
     }?;
-    let masked = crate::approval::redact::text(&raw);
-    let clean = masked.split_whitespace().collect::<Vec<_>>().join(" ");
-    if clean.is_empty() {
-        return None;
-    }
+    let clean = one_line(&crate::approval::redact::text(&raw))?;
     Some(match clean.char_indices().nth(MAX_PROVIDER_MESSAGE_CHARS) {
         Some((cut, _)) => format!("{}…", &clean[..cut]),
         None => clean,
@@ -148,8 +144,12 @@ fn response_excerpt(error: &genai::Error) -> Option<String> {
         genai::Error::NoChatResponse { .. } => "the reply had no content".to_string(),
         _ => return None,
     };
-    let clean = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    (!clean.is_empty()).then(|| crate::util::truncate(&clean, MAX_RESPONSE_EXCERPT_CHARS))
+    one_line(&raw).map(|clean| crate::util::truncate(&clean, MAX_RESPONSE_EXCERPT_CHARS))
+}
+
+fn one_line(text: &str) -> Option<String> {
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!line.is_empty()).then_some(line)
 }
 
 fn json_error_text(body: &serde_json::Value) -> Option<String> {
@@ -206,11 +206,7 @@ pub async fn note_api_error(
     } else {
         format!("[Provider error: {detail}. The turn could not be completed.]")
     };
-    let row = genai::chat::ChatMessage {
-        role: genai::chat::ChatRole::System,
-        content: genai::chat::MessageContent::from_text(text),
-        options: None,
-    };
+    let row = genai::chat::ChatMessage::system(text);
     match db::append_history_message(pool, agent_id, &row, None, Some("system")).await {
         Ok(appended) => {
             super::utilities::emit_history_entry(events_tx, agent_id, &row, "system", &appended)
@@ -232,20 +228,12 @@ const BACKOFF_CAP_MS: u64 = 60_000;
 const BACKOFF_FLOOR_MS: u64 = 50;
 
 /// Full-jitter backoff: uniform in [floor, min(cap, base * 2^attempt)].
-/// Jitter decorrelates 100+ agents that all fail (and recover) in the same
-/// instant — deterministic backoff would stampede the provider on recovery.
+/// Jitter keeps agents that fail together from stampeding the provider.
 pub fn backoff_delay(attempt: u32) -> Duration {
     let ceiling = BACKOFF_CAP_MS.min(BACKOFF_BASE_MS.saturating_mul(1u64 << attempt.min(16)));
     Duration::from_millis(
         rand::thread_rng().gen_range(BACKOFF_FLOOR_MS..=ceiling.max(BACKOFF_FLOOR_MS)),
     )
-}
-
-/// True for events proving the provider actually responded. genai's
-/// `Start` is synthetic — emitted on first poll BEFORE any I/O — so it
-/// must not count as progress (it would exit `reconnecting` prematurely).
-pub fn is_stream_progress(ev: &genai::chat::ChatStreamEvent) -> bool {
-    !matches!(ev, genai::chat::ChatStreamEvent::Start)
 }
 
 /// One budget shared by nested recovery paths; successful calls do not refill it.
@@ -256,6 +244,8 @@ pub struct RetryState {
 }
 
 impl RetryState {
+    /// genai's `Start` is synthetic (sent before any I/O), so it is no proof
+    /// the provider answered and must not end `reconnecting`.
     pub(super) async fn observe_stream(
         &mut self,
         pool: &SqlitePool,
@@ -263,7 +253,7 @@ impl RetryState {
         agent_id: &str,
         event: &genai::chat::ChatStreamEvent,
     ) {
-        if is_stream_progress(event) {
+        if !matches!(event, genai::chat::ChatStreamEvent::Start) {
             self.progress(pool, events, agent_id).await;
         }
     }
@@ -281,56 +271,39 @@ impl RetryState {
     }
 }
 
-/// CAS Executing→Reconnecting + SSE. A lost CAS (raced terminate) skips
-/// the event; DB errors degrade to a warn — never kill the turn over it.
+/// CAS Executing→Reconnecting + SSE.
 pub async fn enter_reconnecting(
     pool: &SqlitePool,
     events_tx: &broadcast::Sender<SystemEvent>,
     agent_id: &str,
 ) {
-    match db::transition_agent_status(
-        pool,
-        agent_id,
-        db::AgentStatus::Executing,
-        db::AgentStatus::Reconnecting,
-    )
-    .await
-    {
-        Ok(true) => events::emit(
-            events_tx,
-            SystemEvent::AgentStatusChanged {
-                id: agent_id.to_string(),
-                status: "reconnecting".to_string(),
-            },
-        ),
-        Ok(false) => {}
-        Err(e) => warn!(agent_id, error = %e, "failed to persist reconnecting status"),
-    }
+    use db::AgentStatus::{Executing, Reconnecting};
+    transition(pool, events_tx, agent_id, Executing, Reconnecting).await;
 }
 
-/// CAS Reconnecting→Executing + SSE; no-op when terminate won the race.
+/// CAS Reconnecting→Executing + SSE.
 pub async fn exit_reconnecting(
     pool: &SqlitePool,
     events_tx: &broadcast::Sender<SystemEvent>,
     agent_id: &str,
 ) {
-    match db::transition_agent_status(
-        pool,
-        agent_id,
-        db::AgentStatus::Reconnecting,
-        db::AgentStatus::Executing,
-    )
-    .await
-    {
-        Ok(true) => events::emit(
-            events_tx,
-            SystemEvent::AgentStatusChanged {
-                id: agent_id.to_string(),
-                status: "executing".to_string(),
-            },
-        ),
+    use db::AgentStatus::{Executing, Reconnecting};
+    transition(pool, events_tx, agent_id, Reconnecting, Executing).await;
+}
+
+/// A lost CAS (terminate won the race) emits nothing; a DB error only warns,
+/// never killing the turn.
+async fn transition(
+    pool: &SqlitePool,
+    events_tx: &broadcast::Sender<SystemEvent>,
+    agent_id: &str,
+    from: db::AgentStatus,
+    to: db::AgentStatus,
+) {
+    match db::transition_agent_status(pool, agent_id, from, to.clone()).await {
+        Ok(true) => events::emit(events_tx, SystemEvent::status_changed(agent_id, to)),
         Ok(false) => {}
-        Err(e) => warn!(agent_id, error = %e, "failed to restore executing status"),
+        Err(e) => warn!(agent_id, error = %e, status = to.as_str(), "failed to persist status"),
     }
 }
 
@@ -485,15 +458,26 @@ mod tests {
     use genai::ModelIden;
     use serde_json::json;
 
+    /// An executing agent, its events channel and a fresh retry budget.
+    async fn fixture() -> (
+        SqlitePool,
+        db::Agent,
+        broadcast::Sender<SystemEvent>,
+        broadcast::Receiver<SystemEvent>,
+        RetryState,
+    ) {
+        let pool = crate::test_support::pool().await;
+        let agent = crate::test_support::agent(&pool, "Scribe").await;
+        use db::AgentStatus::{Executing, Idle};
+        let executing = db::transition_agent_status(&pool, &agent.id, Idle, Executing).await;
+        assert!(executing.unwrap());
+        let (tx, rx) = broadcast::channel(64);
+        (pool, agent, tx, rx, RetryState::default())
+    }
+
     #[tokio::test]
     async fn notice_lands_as_a_system_row_the_fork_cannot_answer_with() {
-        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
-        db::run_migrations(&pool).await.unwrap();
-        let agent = db::create_agent(&pool, db::NewAgent::new("Scribe"))
-            .await
-            .unwrap();
-        let (tx, _rx) = broadcast::channel::<SystemEvent>(8);
-
+        let (pool, agent, tx, _rx, _) = fixture().await;
         note_api_error(&pool, &tx, &agent.id, "503 UNAVAILABLE", true).await;
 
         let rows = db::get_history_entries(&pool, &agent.id, 10, 0, db::HistoryOrder::Asc)
@@ -509,25 +493,8 @@ mod tests {
     #[tokio::test]
     async fn retry_loop_posts_one_notice_per_reconnecting_episode() {
         use genai::chat::{ChatStreamEvent, StreamChunk};
-
-        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
-        db::run_migrations(&pool).await.unwrap();
-        let agent = db::create_agent(&pool, db::NewAgent::new("Scribe"))
-            .await
-            .unwrap();
-        // Executing agent so the enter/exit CAS transitions are real.
-        db::transition_agent_status(
-            &pool,
-            &agent.id,
-            db::AgentStatus::Idle,
-            db::AgentStatus::Executing,
-        )
-        .await
-        .unwrap();
-        let (tx, mut rx) = broadcast::channel::<SystemEvent>(64);
+        let (pool, agent, tx, mut rx, mut state) = fixture().await;
         let (itx, mut irx) = watch::channel::<Option<InterruptCause>>(None);
-        let mut state = RetryState::default();
-
         for failure in 1..=3 {
             let mut backoff = Box::pin(llm_failure_backoff(
                 &pool,
@@ -592,23 +559,8 @@ mod tests {
     /// Collapsing retry notices must not swallow the terminal one.
     #[tokio::test]
     async fn give_up_notice_posts_even_after_a_collapsed_episode() {
-        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
-        db::run_migrations(&pool).await.unwrap();
-        let agent = db::create_agent(&pool, db::NewAgent::new("Scribe"))
-            .await
-            .unwrap();
-        db::transition_agent_status(
-            &pool,
-            &agent.id,
-            db::AgentStatus::Idle,
-            db::AgentStatus::Executing,
-        )
-        .await
-        .unwrap();
-        let (tx, _rx) = broadcast::channel::<SystemEvent>(64);
+        let (pool, agent, tx, _rx, mut state) = fixture().await;
         let (itx, mut irx) = watch::channel::<Option<InterruptCause>>(None);
-        let mut state = RetryState::default();
-
         let signal = itx.clone();
         let wake = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(1)).await;
@@ -668,14 +620,8 @@ mod tests {
 
     #[tokio::test]
     async fn mixed_errors_share_exactly_three_retries() {
-        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
-        db::run_migrations(&pool).await.unwrap();
-        let agent = db::create_agent(&pool, db::NewAgent::new("Scribe"))
-            .await
-            .unwrap();
-        let (tx, _rx) = broadcast::channel(64);
+        let (pool, agent, tx, _rx, mut state) = fixture().await;
         let (_itx, mut irx) = watch::channel(None);
-        let mut state = RetryState::default();
         for error in [http_error(429), http_error(503), http_error(500)] {
             assert!(
                 llm_failure_backoff(&pool, &tx, &agent.id, error, &mut state, &mut irx)
@@ -701,14 +647,8 @@ mod tests {
 
     #[tokio::test]
     async fn safe_reads_and_provider_failures_share_one_budget() {
-        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
-        db::run_migrations(&pool).await.unwrap();
-        let agent = db::create_agent(&pool, db::NewAgent::new("Scribe"))
-            .await
-            .unwrap();
-        let (tx, _rx) = broadcast::channel(64);
+        let (pool, agent, tx, _rx, mut state) = fixture().await;
         let (_itx, mut irx) = watch::channel(None);
-        let mut state = RetryState::default();
         let mut reads = 0;
         let result = retry_operation(
             &pool,
@@ -739,7 +679,7 @@ mod tests {
 
     #[tokio::test]
     async fn every_latched_control_prevents_safe_operation_dispatch() {
-        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        let pool = crate::test_support::pool().await;
         let (events, _rx) = broadcast::channel(8);
         for cause in [
             InterruptCause::OperatorStop,
@@ -979,14 +919,8 @@ mod tests {
 
     #[tokio::test]
     async fn non_retryable_failure_gives_up_without_entering_reconnecting() {
-        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
-        db::run_migrations(&pool).await.unwrap();
-        let agent = db::create_agent(&pool, db::NewAgent::new("Scribe"))
-            .await
-            .unwrap();
-        let (tx, _rx) = broadcast::channel(64);
+        let (pool, agent, tx, _rx, mut state) = fixture().await;
         let (_itx, mut irx) = watch::channel(None);
-        let mut state = RetryState::default();
         let error =
             llm_failure_backoff(&pool, &tx, &agent.id, http_error(401), &mut state, &mut irx)
                 .await
@@ -1010,25 +944,7 @@ mod tests {
     }
 
     fn http_error(code: u16) -> genai::Error {
-        genai::Error::HttpError {
-            status: reqwest013::StatusCode::from_u16(code).unwrap(),
-            canonical_reason: String::new(),
-            body: String::new(),
-            headers: Default::default(),
-        }
-    }
-
-    #[test]
-    fn synthetic_start_is_not_progress() {
-        // genai emits Start on first poll before any I/O; counting it as
-        // progress would exit `reconnecting` while the network is still dead.
-        use genai::chat::ChatStreamEvent;
-        assert!(!is_stream_progress(&ChatStreamEvent::Start));
-        assert!(is_stream_progress(&ChatStreamEvent::Chunk(
-            genai::chat::StreamChunk {
-                content: String::new()
-            }
-        )));
+        http_body_error(code, "")
     }
 
     #[test]

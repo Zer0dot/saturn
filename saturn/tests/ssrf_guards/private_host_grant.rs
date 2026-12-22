@@ -2,57 +2,43 @@
 //! guard for that agent only, hard-denied addresses stay shut regardless, and
 //! the `request_private_host` approval callback is what writes the grant.
 
-use crate::common::*;
+use super::support::{grant, guard_for};
+use crate::common::{create_test_agent, test_pool, Api};
+use axum::http::{Method, StatusCode};
 use saturn::tools::ssrf_guard::{agent_host_grants, validate_url_for_ssrf, HostGrants};
-
-/// Runs the guard as `agent_id` would see it — grants loaded from the DB.
-async fn guard_for(pool: &sqlx::SqlitePool, agent_id: &str, url: &str) -> Result<(), String> {
-    let grants = agent_host_grants(pool, agent_id).await;
-    validate_url_for_ssrf(url, &grants)
-}
+use serde_json::json;
 
 #[tokio::test]
 async fn grant_opens_private_host_for_that_agent_only() {
-    let (_app, pool, _cookie) = test_app_authed().await;
+    let pool = test_pool().await;
     let granted = create_test_agent(&pool, "granted", None).await;
     let other = create_test_agent(&pool, "other", None).await;
-
+    let url = "http://10.0.0.5/status";
     assert!(
-        guard_for(&pool, &granted.id, "http://10.0.0.5/status")
-            .await
-            .is_err(),
+        guard_for(&pool, &granted.id, url).await.is_err(),
         "private host must be blocked before approval"
     );
 
-    saturn::db::add_agent_host_grant(&pool, &granted.id, "10.0.0.5", &["10.0.0.5".to_string()])
-        .await
-        .unwrap();
+    grant(&pool, &granted.id, "10.0.0.5", &["10.0.0.5"]).await;
 
     assert!(
-        guard_for(&pool, &granted.id, "http://10.0.0.5/status")
-            .await
-            .is_ok(),
+        guard_for(&pool, &granted.id, url).await.is_ok(),
         "approved agent must reach the granted host"
     );
     assert!(
-        guard_for(&pool, &other.id, "http://10.0.0.5/status")
-            .await
-            .is_err(),
+        guard_for(&pool, &other.id, url).await.is_err(),
         "grant must not leak to another agent on the same canvas"
     );
 }
 
+/// Grants the approval flow would never mint prove the hard-deny check runs
+/// ahead of the grant lookup rather than beside it.
 #[tokio::test]
 async fn grant_never_unblocks_loopback_or_metadata() {
-    let (_app, pool, _cookie) = test_app_authed().await;
+    let pool = test_pool().await;
     let agent = create_test_agent(&pool, "forger", None).await;
-
-    // Write grants the approval flow would never mint, to prove the hard-deny
-    // check runs ahead of the grant lookup rather than beside it.
     for host in ["127.0.0.1", "169.254.169.254", "100.100.100.200"] {
-        saturn::db::add_agent_host_grant(&pool, &agent.id, host, &[host.to_string()])
-            .await
-            .unwrap();
+        grant(&pool, &agent.id, host, &[host]).await;
         let err = guard_for(&pool, &agent.id, &format!("http://{host}/"))
             .await
             .expect_err("hard-denied address must reject despite a grant row");
@@ -63,16 +49,12 @@ async fn grant_never_unblocks_loopback_or_metadata() {
     }
 }
 
+/// The same name resolving elsewhere (DNS rebinding) must not inherit a grant.
 #[tokio::test]
 async fn grant_is_pinned_to_the_resolved_address() {
-    let (_app, pool, _cookie) = test_app_authed().await;
+    let pool = test_pool().await;
     let agent = create_test_agent(&pool, "pinned", None).await;
-
-    // Approval recorded for one address; the same name resolving elsewhere
-    // (DNS rebinding) must not inherit it.
-    saturn::db::add_agent_host_grant(&pool, &agent.id, "10.0.0.5", &["10.0.0.5".to_string()])
-        .await
-        .unwrap();
+    grant(&pool, &agent.id, "10.0.0.5", &["10.0.0.5"]).await;
 
     assert!(guard_for(&pool, &agent.id, "http://10.0.0.5/")
         .await
@@ -87,18 +69,10 @@ async fn grant_is_pinned_to_the_resolved_address() {
 
 #[tokio::test]
 async fn grants_round_trip_through_the_db() {
-    let (_app, pool, _cookie) = test_app_authed().await;
+    let pool = test_pool().await;
     let agent = create_test_agent(&pool, "rt", None).await;
-
-    saturn::db::add_agent_host_grant(
-        &pool,
-        &agent.id,
-        // Mixed case in — lowercased out, so URL-parser hosts match.
-        "NAS.Internal",
-        &["10.1.2.3".to_string(), "10.1.2.4".to_string()],
-    )
-    .await
-    .unwrap();
+    // Mixed case in, lowercased out, so URL-parser hosts match.
+    grant(&pool, &agent.id, "NAS.Internal", &["10.1.2.3", "10.1.2.4"]).await;
 
     let rows = saturn::db::get_agent_host_grants(&pool, &agent.id)
         .await
@@ -106,10 +80,7 @@ async fn grants_round_trip_through_the_db() {
     assert_eq!(rows.len(), 2);
     assert!(rows.iter().all(|g| g.host == "nas.internal"));
 
-    // Re-approving the same pair must not duplicate the row.
-    saturn::db::add_agent_host_grant(&pool, &agent.id, "nas.internal", &["10.1.2.3".to_string()])
-        .await
-        .unwrap();
+    grant(&pool, &agent.id, "nas.internal", &["10.1.2.3"]).await;
     let rows = saturn::db::get_agent_host_grants(&pool, &agent.id)
         .await
         .unwrap();
@@ -118,9 +89,8 @@ async fn grants_round_trip_through_the_db() {
 
 #[tokio::test]
 async fn empty_grants_match_pre_approval_behavior() {
-    let (_app, pool, _cookie) = test_app_authed().await;
+    let pool = test_pool().await;
     let agent = create_test_agent(&pool, "nogrants", None).await;
-
     assert!(agent_host_grants(&pool, &agent.id).await.is_empty());
     for url in [
         "http://10.0.0.1/",
@@ -140,15 +110,10 @@ async fn empty_grants_match_pre_approval_behavior() {
 /// persist a private URL onto — someone else's integration.
 #[tokio::test]
 async fn integration_routes_reject_a_foreign_agent_in_the_path() {
-    use axum::body::Body;
-    use axum::http::{Method, Request};
-    use tower::ServiceExt;
-
-    let (app, pool, cookie) = test_app_authed().await;
+    let (api, pool) = Api::authed().await;
     let owner = create_test_agent(&pool, "owner", None).await;
     let stranger = create_test_agent(&pool, "stranger", None).await;
-
-    let body = serde_json::json!({
+    let body = json!({
         "kind": "http",
         "name": "probe",
         "url": "https://example.com/hook",
@@ -159,54 +124,24 @@ async fn integration_routes_reject_a_foreign_agent_in_the_path() {
         "tool_name": "probe_tool",
         "tool_description": "probe"
     });
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri(format!("/api/v1/agents/{}/integrations", owner.id))
-                .header("content-type", "application/json")
-                .header("Cookie", &cookie)
-                .body(Body::from(body.to_string()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 201, "owner should be able to create");
-    let created: serde_json::Value = serde_json::from_slice(
-        &axum::body::to_bytes(resp.into_body(), 1 << 20)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    let int_id = created["id"].as_str().unwrap().to_string();
+    let uri = format!("/api/v1/agents/{}/integrations", owner.id);
+    let created = api.post(&uri, body).await.is(StatusCode::CREATED);
+    let int_id = created["id"].as_str().unwrap();
 
+    let patch = json!({"config_patch": {"kind": "http"}});
     for (method, suffix) in [
         (Method::PUT, ""),
         (Method::POST, "/test"),
         (Method::DELETE, ""),
     ] {
-        let resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method(method.clone())
-                    .uri(format!(
-                        "/api/v1/agents/{}/integrations/{int_id}{suffix}",
-                        stranger.id
-                    ))
-                    .header("content-type", "application/json")
-                    .header("Cookie", &cookie)
-                    .body(Body::from(
-                        serde_json::json!({"config_patch": {"kind": "http"}}).to_string(),
-                    ))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let uri = format!(
+            "/api/v1/agents/{}/integrations/{int_id}{suffix}",
+            stranger.id
+        );
+        let reply = api.call(method.clone(), &uri, Some(patch.clone())).await;
         assert_eq!(
-            resp.status(),
-            404,
+            reply.status,
+            StatusCode::NOT_FOUND,
             "{method} on a foreign agent's integration must 404"
         );
     }

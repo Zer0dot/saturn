@@ -70,11 +70,17 @@ fn selected(envelope: &Value, team: &str, bot: &str) -> bool {
                 .iter()
                 .any(|a| a["team_id"] == team && a["user_id"] == bot && a["is_bot"] == true)
         })
-        && event["type"] == "message"
         && event["channel_type"] == "im"
         && event["channel"]
             .as_str()
             .is_some_and(|id| valid_id(id, "D"))
+        && human_message_root(event, team, bot).is_some()
+}
+
+/// Thread root of a text message sent by a human of `team`; None for bots,
+/// guests from other workspaces, edits and malformed events.
+pub(super) fn human_message_root<'a>(event: &'a Value, team: &str, bot: &str) -> Option<&'a str> {
+    let human = event["type"] == "message"
         && event["user"]
             .as_str()
             .is_some_and(|id| valid_id(id, "UW") && id != bot && id != "USLACKBOT")
@@ -85,11 +91,11 @@ fn selected(envelope: &Value, team: &str, bot: &str) -> bool {
             .iter()
             .all(|key| event[*key].is_null())
         && event.get("hidden").is_none_or(|v| v == false)
-        && event["text"].as_str().is_some_and(|s| !s.trim().is_empty())
-        && thread(event).is_some()
+        && event["text"].as_str().is_some_and(|s| !s.trim().is_empty());
+    human.then(|| thread(event)).flatten()
 }
 
-pub(super) fn thread(event: &Value) -> Option<&str> {
+fn thread(event: &Value) -> Option<&str> {
     use crate::tools::mcp_catalog::slack::timestamp;
     let ts = event["ts"].as_str().filter(|t| timestamp(t))?;
     match event.get("thread_ts") {
@@ -160,13 +166,10 @@ async fn listen(
 
 #[cfg(test)]
 mod tests {
+    use super::super::transport::pair;
     use super::*;
     use proptest::prelude::*;
-    use tokio::{
-        net::{TcpListener, TcpStream},
-        sync::mpsc,
-    };
-    use tokio_tungstenite::{accept_async, client_async, MaybeTlsStream, WebSocketStream};
+    use tokio::sync::mpsc;
 
     const TEAM: &str = "T0123456789";
     const BOT: &str = "U0987654321";
@@ -246,25 +249,6 @@ mod tests {
             msg["payload"]["event"][key] = value;
             assert!(!selected(&msg, TEAM, BOT), "{key}");
         }
-    }
-
-    async fn pair() -> (Socket, WebSocketStream<TcpStream>) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let client = async {
-            let stream = TcpStream::connect(listener.local_addr().unwrap())
-                .await
-                .unwrap();
-            client_async("ws://localhost/link/", MaybeTlsStream::Plain(stream))
-                .await
-                .unwrap()
-                .0
-        };
-        let server = async {
-            accept_async(listener.accept().await.unwrap().0)
-                .await
-                .unwrap()
-        };
-        tokio::join!(client, server)
     }
 
     fn text(v: Value) -> Message {

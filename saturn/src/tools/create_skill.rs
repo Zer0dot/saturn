@@ -6,7 +6,7 @@
 //! ≥0.5) warns, overridable with `force: true`. On the ephemeral deny-list.
 
 use super::skill_body::{resolve_body, select_body_source};
-use super::{ToolContext, ToolResult};
+use super::{Args, ToolContext, ToolOut};
 use crate::db::{self, Skill};
 use crate::events::{self, SystemEvent};
 use crate::skills::load::SupportingFileError;
@@ -88,129 +88,99 @@ pub fn tool() -> Tool {
         }))
 }
 
-pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
+pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolOut {
     if !ctx.skills.enabled {
-        return ToolResult::Error("Skill system is disabled on this canvas.".into());
+        return Err("Skill system is disabled on this canvas.".into());
     }
-
-    let Some(name) = args.get("name").and_then(|v| v.as_str()) else {
-        return ToolResult::Error("Missing 'name' (the skill identifier).".into());
-    };
-    let Some(description) = args.get("description").and_then(|v| v.as_str()) else {
-        return ToolResult::Error("Missing 'description'.".into());
-    };
-    let (body_source, strip_yaml_frontmatter) = match select_body_source(args, true) {
-        Ok(selected) => selected,
-        Err(e) => return ToolResult::Error(e),
-    };
-    let when_to_use = args.get("when_to_use").and_then(|v| v.as_str());
-    let argument_hint = args.get("argument_hint").and_then(|v| v.as_str());
-    let effort = args.get("effort").and_then(|v| v.as_str());
-    let model = args.get("model").and_then(|v| v.as_str());
-    let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
-    let allowed_tools: Vec<String> = args
-        .get("allowed_tools")
-        .and_then(|v| v.as_array())
-        .map(|a| {
-            a.iter()
-                .filter_map(|t| t.as_str().map(String::from))
-                .collect()
-        })
-        .unwrap_or_default();
-
-    if let Err(e) = skills::validate::validate_skill_name(name) {
-        return ToolResult::Error(e.to_string());
-    }
+    let name = args
+        .opt_str("name")
+        .ok_or("Missing 'name' (the skill identifier).")?;
+    let description = args
+        .opt_str("description")
+        .ok_or("Missing 'description'.")?;
+    let (body_source, strip_yaml_frontmatter) = select_body_source(args, true)?;
+    let force = args.bool_or("force", false);
+    let allowed_tools = args.str_list("allowed_tools");
+    skills::validate::validate_skill_name(name).map_err(|e| e.to_string())?;
 
     // Frontmatter: normal skills only (no disable_model_invocation/user_invocable).
     let mut fm = skills::models::Frontmatter {
         name: Some(name.to_string()),
         description: Some(description.to_string()),
-        when_to_use: when_to_use.map(String::from),
-        argument_hint: argument_hint.map(String::from),
-        model: model.map(String::from),
-        effort: effort.map(String::from),
+        when_to_use: args.opt_str("when_to_use").map(String::from),
+        argument_hint: args.opt_str("argument_hint").map(String::from),
+        model: args.opt_str("model").map(String::from),
+        effort: args.opt_str("effort").map(String::from),
         ..Default::default()
     };
     if !allowed_tools.is_empty() {
         fm.allowed_tools = Some(serde_norway::Value::Sequence(
             allowed_tools
-                .iter()
-                .map(|t| serde_norway::Value::String(t.clone()))
+                .into_iter()
+                .map(serde_norway::Value::String)
                 .collect(),
         ));
     }
-    if let Err(e) = skills::validate::validate_frontmatter(&fm, Some(name)) {
-        return ToolResult::Error(e.to_string());
-    }
+    skills::validate::validate_frontmatter(&fm, Some(name)).map_err(|e| e.to_string())?;
 
-    match db::get_skill(ctx.pool, name).await {
-        Ok(Some(_)) => {
-            return ToolResult::Error(format!(
-                "A skill named '{}' already exists. Use `update_skill` to change it (if you own it \
-                 or its owner is gone).",
-                name
-            ));
-        }
-        Ok(None) => {}
-        Err(e) => return ToolResult::Error(format!("DB error checking for collision: {}", e)),
+    let existing = db::get_skill(ctx.pool, name)
+        .await
+        .map_err(|e| format!("DB error checking for collision: {}", e))?;
+    if existing.is_some() {
+        return Err(format!(
+            "A skill named '{}' already exists. Use `update_skill` to change it (if you own it \
+             or its owner is gone).",
+            name
+        )
+        .into());
     }
 
     if !force {
-        match db::list_skills(ctx.pool).await {
-            Ok(existing) => {
-                let new_grams = similarity::trigrams(description);
-                let mut matches: Vec<Value> = Vec::new();
-                for s in &existing {
-                    let score =
-                        similarity::jaccard_sets(&new_grams, &similarity::trigrams(&s.description));
-                    if score >= SIMILARITY_THRESHOLD {
-                        matches.push(json!({
-                            "name": s.name,
-                            "description": s.description,
-                            "similarity": (score * 100.0).round() / 100.0,
-                        }));
-                    }
-                }
-                if !matches.is_empty() {
-                    return ToolResult::Success(json!({
-                        "status": "not_created",
-                        "warning": "similar_skill_exists",
-                        "matches": matches,
-                        "note": "One or more existing skills have a very similar description. \
-                                 Invoke a match with `use_skill` if it already covers your need, \
-                                 or re-call `create_skill` with `force: true` to author anyway."
-                    }));
-                }
+        let existing = db::list_skills(ctx.pool)
+            .await
+            .map_err(|e| format!("DB error during similarity check: {}", e))?;
+        let new_grams = similarity::trigrams(description);
+        let mut matches: Vec<Value> = Vec::new();
+        for s in &existing {
+            let score = similarity::jaccard_sets(&new_grams, &similarity::trigrams(&s.description));
+            if score >= SIMILARITY_THRESHOLD {
+                matches.push(json!({
+                    "name": s.name,
+                    "description": s.description,
+                    "similarity": (score * 100.0).round() / 100.0,
+                }));
             }
-            Err(e) => return ToolResult::Error(format!("DB error during similarity check: {}", e)),
+        }
+        if !matches.is_empty() {
+            return Ok(json!({
+                "status": "not_created",
+                "warning": "similar_skill_exists",
+                "matches": matches,
+                "note": "One or more existing skills have a very similar description. \
+                         Invoke a match with `use_skill` if it already covers your need, \
+                         or re-call `create_skill` with `force: true` to author anyway."
+            }));
         }
     }
 
-    let body = match resolve_body(
+    let body = resolve_body(
         body_source,
         strip_yaml_frontmatter,
         ctx.workspace_dir,
         ctx.shared_dir,
         ctx.config.bash.user.as_deref(),
     )
-    .await
-    {
-        Ok(Some(body)) => body,
-        Ok(None) => unreachable!("create_skill requires a body source"),
-        Err(e) => return ToolResult::Error(e),
-    };
+    .await?
+    .expect("create_skill requires a body source");
 
     let root = Path::new(&ctx.skills.dir);
-    if let Err(e) = skills::storage::ensure_root(root) {
-        return ToolResult::Error(format!("Failed to initialize skills storage: {}", e));
-    }
+    skills::storage::ensure_root(root)
+        .map_err(|e| format!("Failed to initialize skills storage: {}", e))?;
 
     let lock = skills::storage::skill_lock(root, name);
     let _guard = lock.lock().await;
 
     let author = resolve_author(ctx.is_skill_scout, ctx.agent_id, ctx.ephemeral_parent_id);
-
     let now = chrono::Utc::now().timestamp();
     let sidecar = skills::models::SaturnSidecar {
         created_by_agent_id: Some(author.to_string()),
@@ -220,39 +190,32 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     };
 
     // Validate and measure the complete serialized directory before publishing it.
-    let files = match args.get("files").and_then(|v| v.as_array()) {
+    let files = match args.get("files").and_then(Value::as_array) {
         Some(files) => {
-            match skills::load::parse_supporting_files(files, &ctx.skills.allowed_file_extensions) {
-                Ok(files) => files,
-                Err(error) => return ToolResult::Error(supporting_file_error(error)),
-            }
+            skills::load::parse_supporting_files(files, &ctx.skills.allowed_file_extensions)
+                .map_err(supporting_file_error)?
         }
         None => Vec::new(),
     };
-    let skill_md = match skills::storage::render_skill_md(&fm, &body) {
-        Ok(skill_md) => skill_md,
-        Err(error) => return ToolResult::Error(format!("Failed to serialize skill: {error}")),
-    };
-    let sidecar_yaml = match serde_norway::to_string(&sidecar) {
-        Ok(sidecar_yaml) => sidecar_yaml,
-        Err(error) => return ToolResult::Error(format!("Failed to serialize skill: {error}")),
-    };
+    let skill_md = skills::storage::render_skill_md(&fm, &body)
+        .map_err(|error| format!("Failed to serialize skill: {error}"))?;
+    let sidecar_yaml = serde_norway::to_string(&sidecar)
+        .map_err(|error| format!("Failed to serialize skill: {error}"))?;
     let file_replacements: Vec<_> = files.iter().map(|file| (file.path, file.content)).collect();
-    match skills::storage::skill_total_size_after_update(
+    let total = skills::storage::skill_total_size_after_update(
         root,
         name,
         &skill_md,
         &sidecar_yaml,
         &file_replacements,
-    ) {
-        Ok(total) if total > ctx.skills.max_skill_size_bytes => {
-            return ToolResult::Error(format!(
-                "Skill exceeds the {}-byte size cap ({} bytes).",
-                ctx.skills.max_skill_size_bytes, total
-            ));
-        }
-        Ok(_) => {}
-        Err(error) => return ToolResult::Error(format!("Failed to measure skill size: {error}")),
+    )
+    .map_err(|error| format!("Failed to measure skill size: {error}"))?;
+    if total > ctx.skills.max_skill_size_bytes {
+        return Err(format!(
+            "Skill exceeds the {}-byte size cap ({} bytes).",
+            ctx.skills.max_skill_size_bytes, total
+        )
+        .into());
     }
 
     let _finalization = if ctx.is_skill_scout {
@@ -260,31 +223,30 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     } else {
         None
     };
-    if ctx.is_skill_scout
-        && crate::interrupt::terminal_signal_pending(ctx.interrupt_map, ctx.agent_id)
-    {
-        return ToolResult::Error("Skill scout turn was stopped.".into());
-    }
     if ctx.is_skill_scout {
-        match db::scout_is_live(ctx.pool, ctx.agent_id, author).await {
-            Ok(true) => {}
-            Ok(false) => return ToolResult::Error("Skill scout run is no longer active.".into()),
-            Err(e) => return ToolResult::Error(format!("DB error checking scout: {e}")),
+        if crate::interrupt::terminal_signal_pending(ctx.interrupt_map, ctx.agent_id) {
+            return Err("Skill scout turn was stopped.".into());
+        }
+        let live = db::scout_is_live(ctx.pool, ctx.agent_id, author)
+            .await
+            .map_err(|e| format!("DB error checking scout: {e}"))?;
+        if !live {
+            return Err("Skill scout run is no longer active.".into());
         }
     }
     // Claim the catalog name first: it is unique across every canvas sharing
     // the user store, so the loser must not touch the shared skills dir.
     let row: Skill = skills::index::skill_row_from_parts(name, &fm, &sidecar, name, now);
     let canvas = ctx.skills.canvas_id.as_str();
-    match db::claim_skill(ctx.pool, &row, canvas).await {
-        Ok(true) => {}
-        Ok(false) => {
-            return ToolResult::Error(format!(
-                "A skill named '{name}' already exists (skill name already exists). Use \
-                 `update_skill` to change it (if you own it or its owner is gone)."
-            ));
-        }
-        Err(error) => return ToolResult::Error(format!("Failed to index skill: {error}")),
+    let claimed = db::claim_skill(ctx.pool, &row, canvas)
+        .await
+        .map_err(|error| format!("Failed to index skill: {error}"))?;
+    if !claimed {
+        return Err(format!(
+            "A skill named '{name}' already exists (skill name already exists). Use \
+             `update_skill` to change it (if you own it or its owner is gone)."
+        )
+        .into());
     }
     if let Err(error) = skills::storage::write_new_skill_atomically(
         root,
@@ -293,15 +255,8 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         &sidecar_yaml,
         &file_replacements,
     ) {
-        return ToolResult::Error(
-            release_claim(
-                ctx.pool,
-                &row,
-                canvas,
-                format!("Failed to write skill: {error}"),
-            )
-            .await,
-        );
+        let message = format!("Failed to write skill: {error}");
+        return Err(release_claim(ctx.pool, &row, canvas, message).await.into());
     }
 
     let indexed = if ctx.is_skill_scout {
@@ -315,19 +270,15 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         Ok(attached) => attached,
         Err(error) => {
             let rollback = skills::storage::remove_new_skill(root, name);
-            let message = release_claim(
-                ctx.pool,
-                &row,
-                canvas,
-                format!("Failed to index skill: {error}"),
-            )
-            .await;
-            return ToolResult::Error(match rollback {
+            let message = format!("Failed to index skill: {error}");
+            let message = release_claim(ctx.pool, &row, canvas, message).await;
+            return Err(match rollback {
                 Ok(()) => message,
                 Err(rollback) => format!(
                     "{message}; additionally failed to remove unpublished skill: {rollback}"
                 ),
-            });
+            }
+            .into());
         }
     };
 
@@ -342,15 +293,11 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     // Auto-attach to the author (parent, for scouts): a freshly-authored
     // skill belongs in its creator's loadout. Best-effort — the skill stands
     // without the attachment.
-    let attached_by = if ctx.is_skill_scout {
-        crate::db::AttachedBy::Scout
+    let (attached_by, attach_result) = if ctx.is_skill_scout {
+        (db::AttachedBy::Scout, Ok(attached_in_commit))
     } else {
-        crate::db::AttachedBy::SelfAttached
-    };
-    let attach_result = if ctx.is_skill_scout {
-        Ok(attached_in_commit)
-    } else {
-        db::attach_skill(ctx.pool, author, name, attached_by, now).await
+        let by = db::AttachedBy::SelfAttached;
+        (by, db::attach_skill(ctx.pool, author, name, by, now).await)
     };
     let attached = matches!(&attach_result, Ok(true));
     match attach_result {
@@ -369,7 +316,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     }
     info!(agent_id = %ctx.agent_id, author = %author, skill = %name, "create_skill: authored");
 
-    ToolResult::Success(json!({
+    Ok(json!({
         "attached": attached,
         "status": "created",
         "name": name,
@@ -388,7 +335,38 @@ async fn release_claim(pool: &db::SqlitePool, row: &Skill, canvas: &str, error: 
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_author;
+    use super::*;
+    use crate::test_support::{agent, pool};
+    use crate::tools::test_rig::Rig;
+
+    #[tokio::test]
+    async fn oversized_and_near_duplicate_skills_are_not_created() {
+        let pool = pool().await;
+        let caller = agent(&pool, "Caller").await;
+        let skills = tempfile::tempdir().unwrap();
+        let mut rig = Rig::new(&pool);
+        rig.config.skills.dir = skills.path().to_str().unwrap().into();
+        rig.config.skills.max_skill_size_bytes = 2000;
+        let skill = |name: &str, body: &str, force: bool| json!({"name": name, "description": "Write release notes", "body": body, "force": force});
+        let create = |args: Value| {
+            let (rig, id) = (&rig, &caller.id);
+            async move { rig.run(id, "create_skill", &args).await }
+        };
+
+        let refused = create(skill("big", &"x".repeat(2000), false)).await;
+        let refused = refused.unwrap_err().0;
+        assert!(refused.starts_with("Skill exceeds the 2000-byte size cap ("));
+        assert!(db::get_skill(&pool, "big").await.unwrap().is_none());
+
+        let first = create(skill("notes", "steps", false)).await.unwrap();
+        assert_eq!(first["status"], "created");
+        let similar = create(skill("notes-two", "steps", false)).await.unwrap();
+        assert_eq!(similar["warning"], "similar_skill_exists");
+        assert_eq!(similar["matches"][0]["name"], "notes");
+        assert!(db::get_skill(&pool, "notes-two").await.unwrap().is_none());
+        let forced = create(skill("notes-two", "steps", true)).await.unwrap();
+        assert_eq!(forced["status"], "created");
+    }
 
     #[test]
     fn scout_attributes_to_parent_not_the_fork() {

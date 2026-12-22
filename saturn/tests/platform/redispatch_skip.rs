@@ -6,14 +6,19 @@
 
 use std::sync::Arc;
 
-use genai::chat::ChatMessage;
+use genai::chat::{ChatMessage, ChatRole};
 use saturn::config::{Config, ResolvedTiers};
 use saturn::db;
 use saturn::executor::ExecutorContext;
 use saturn::tools::protected::ProtectedPaths;
 use saturn::tools::sandbox::SandboxPolicy;
+use sqlx::SqlitePool;
+use wiremock::MockServer;
 
-use crate::common::{create_test_agent, create_test_message, test_pool};
+use crate::common::{
+    agent_row, ask_callback, callback_row, create_test_agent, create_test_message, fork,
+    llm_client, run_turn, say, scalar, test_pool,
+};
 
 fn test_tiers(model: &str) -> ResolvedTiers {
     ResolvedTiers {
@@ -30,26 +35,11 @@ fn test_tiers(model: &str) -> ResolvedTiers {
     }
 }
 
-/// Minimal executor wired to a mock LLM endpoint that must never be hit.
-pub(super) fn executor_for(
-    pool: sqlx::SqlitePool,
-    endpoint: String,
-    model: &str,
-) -> ExecutorContext {
+/// Executor over a bare `pool` with every tier pinned to `model`, no stored
+/// provider keys, and every provider call sent to `endpoint`.
+pub(super) fn executor_for(pool: SqlitePool, endpoint: String, model: &str) -> ExecutorContext {
     let config = Config::default();
-    let resolver = genai::resolver::ServiceTargetResolver::from_resolver_fn(
-        move |mut target: genai::ServiceTarget| {
-            target.endpoint = genai::resolver::Endpoint::from_owned(endpoint.clone());
-            target.auth = genai::resolver::AuthData::from_single("test-key");
-            Ok(target)
-        },
-    );
-    let client = genai::Client::builder()
-        .with_service_target_resolver(resolver)
-        .build()
-        .expect("genai client builds");
-    let sandbox =
-        Arc::new(SandboxPolicy::from_config(&config.tools.sandbox).expect("sandbox policy"));
+    let sandbox = || SandboxPolicy::from_config(&config.tools.sandbox).expect("sandbox policy");
     ExecutorContext {
         pool: pool.clone(),
         model: Arc::new(model.to_string()),
@@ -65,9 +55,9 @@ pub(super) fn executor_for(
         max_output_override: None,
         uploads_dir: config.uploads.dir.clone(),
         events: tokio::sync::broadcast::channel(64).0,
-        sandbox: sandbox.clone(),
+        sandbox: Arc::new(sandbox()),
         protected_paths: Arc::new(ProtectedPaths::from_config(&[])),
-        client,
+        client: llm_client(&endpoint),
         resolved_tiers: Arc::new(test_tiers(model)),
         workspace_dir: None,
         shared_dir: None,
@@ -75,7 +65,7 @@ pub(super) fn executor_for(
         mcp: saturn::mcp::McpSupervisor::new(
             pool,
             saturn::mcp::McpSpawnConfig {
-                sandbox: SandboxPolicy::from_config(&config.tools.sandbox).expect("sandbox"),
+                sandbox: sandbox(),
                 run_as_user: None,
                 ..Default::default()
             },
@@ -98,69 +88,79 @@ pub(super) fn executor_for(
     }
 }
 
+/// [`executor_for`] on an Ollama-adapter model, which passes the BYOK gate
+/// without a provider key.
+pub(super) fn ollama_executor(pool: &SqlitePool, server: &MockServer) -> ExecutorContext {
+    executor_for(
+        pool.clone(),
+        format!("{}/", server.uri()),
+        "ollama::llama3.2",
+    )
+}
+
+/// What a prior attempt persisted before dying: each message as the user row
+/// anchored to its id, then `answer` as the assistant's reply.
+async fn persisted_answer(pool: &SqlitePool, agent_id: &str, asked: &[&db::Message], answer: &str) {
+    for message in asked {
+        let user = ChatMessage::user(message.payload.as_str());
+        db::append_history_message(
+            pool,
+            agent_id,
+            &user,
+            Some(&message.id),
+            Some("user:u1:Test"),
+        )
+        .await
+        .unwrap();
+    }
+    say(pool, agent_id, ChatRole::Assistant, answer).await;
+}
+
+async fn processed(pool: &SqlitePool, message_id: &str) -> i64 {
+    let sql = "SELECT processed FROM messages WHERE id = ?";
+    scalar(pool, sql, &[message_id]).await
+}
+
+/// The trailing assistant answer belongs to an urgency-jumped priority
+/// message delivered AFTER this batch — it did not answer the batch. The
+/// executor must run the LLM (here: fail against the empty mock) rather than
+/// silently consuming the message as answered.
 #[tokio::test]
 async fn later_delivery_defeats_the_skip() {
-    // The trailing assistant answer belongs to an urgency-jumped priority
-    // message delivered AFTER this batch — it did not answer the batch.
-    // The executor must run the LLM (here: fail against the empty mock)
-    // rather than silently consuming the message as answered.
     let pool = test_pool().await;
-    let server = wiremock::MockServer::start().await;
+    let server = MockServer::start().await;
     let agent = create_test_agent(&pool, "noskip-agent", None).await;
     let stale = create_test_message(&pool, &agent.id, "original question").await;
     let priority = create_test_message(&pool, &agent.id, "urgent interjection").await;
-
-    db::append_history_message(
+    persisted_answer(
         &pool,
         &agent.id,
-        &ChatMessage::user("original question"),
-        Some(&stale.id),
-        Some("user:u1:Test"),
+        &[&stale, &priority],
+        "answer to the interjection",
     )
-    .await
-    .unwrap();
-    db::append_history_message(
-        &pool,
-        &agent.id,
-        &ChatMessage::user("urgent interjection"),
-        Some(&priority.id),
-        Some("user:u1:Test"),
-    )
-    .await
-    .unwrap();
-    db::append_history_message(
-        &pool,
-        &agent.id,
-        &ChatMessage::assistant("answer to the interjection"),
-        None,
-        Some("self"),
-    )
-    .await
-    .unwrap();
+    .await;
     db::mark_messages_processed(&pool, std::slice::from_ref(&priority.id))
         .await
         .unwrap();
 
-    assert!(
-        db::has_delivery_after_batch(&pool, &agent.id, std::slice::from_ref(&stale.id))
-            .await
-            .unwrap(),
-        "priority delivery after the batch must register"
-    );
-    assert!(
-        !db::has_delivery_after_batch(&pool, &agent.id, std::slice::from_ref(&priority.id))
-            .await
-            .unwrap(),
-        "nothing was delivered after the priority message"
-    );
+    for (batch, expected, why) in [
+        (
+            &stale,
+            true,
+            "priority delivery after the batch must register",
+        ),
+        (
+            &priority,
+            false,
+            "nothing was delivered after the priority message",
+        ),
+    ] {
+        let after = db::has_delivery_after_batch(&pool, &agent.id, std::slice::from_ref(&batch.id));
+        assert_eq!(after.await.unwrap(), expected, "{why}");
+    }
 
-    let ctx = executor_for(
-        pool.clone(),
-        format!("{}/", server.uri()),
-        "ollama::llama3.2",
-    );
     let (_tx, rx) = tokio::sync::watch::channel(None);
-    let result = ctx.execute(agent.clone(), rx).await;
+    let result = ollama_executor(&pool, &server).execute(agent, rx).await;
     assert!(
         result.is_err(),
         "executor must attempt the LLM (empty mock → error), not skip"
@@ -169,65 +169,32 @@ async fn later_delivery_defeats_the_skip() {
         !server.received_requests().await.unwrap().is_empty(),
         "an LLM request must have been issued"
     );
-    let processed: i64 = sqlx::query_scalar("SELECT processed FROM messages WHERE id = ?")
-        .bind(&stale.id)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert_eq!(processed, 0, "the stale message must stay unconsumed");
+    assert_eq!(
+        processed(&pool, &stale.id).await,
+        0,
+        "the stale message must stay unconsumed"
+    );
 }
 
 #[tokio::test]
 async fn answered_redispatch_skips_llm_and_marks_processed() {
     let pool = test_pool().await;
-    let server = wiremock::MockServer::start().await;
+    let server = MockServer::start().await;
     let agent = create_test_agent(&pool, "skip-agent", None).await;
     let message = create_test_message(&pool, &agent.id, "what is 2+2?").await;
+    persisted_answer(&pool, &agent.id, &[&message], "4").await;
 
-    // Prior attempt persisted the user turn (idempotency anchor) and a
-    // complete answer, then died before mark-processed.
-    db::append_history_message(
-        &pool,
-        &agent.id,
-        &ChatMessage::user("what is 2+2?"),
-        Some(&message.id),
-        Some("user:u1:Test"),
-    )
-    .await
-    .unwrap();
-    db::append_history_message(
-        &pool,
-        &agent.id,
-        &ChatMessage::assistant("4"),
-        None,
-        Some("self"),
-    )
-    .await
-    .unwrap();
+    run_turn(&ollama_executor(&pool, &server), &agent).await;
 
-    // Ollama-adapter model: passes the BYOK gate without a provider key.
-    let ctx = executor_for(
-        pool.clone(),
-        format!("{}/", server.uri()),
-        "ollama::llama3.2",
+    assert_eq!(
+        processed(&pool, &message.id).await,
+        1,
+        "message must be consumed without an LLM call"
     );
-    let (_tx, rx) = tokio::sync::watch::channel(None);
-    ctx.execute(agent.clone(), rx)
-        .await
-        .expect("skip path must complete cleanly");
-
-    let processed: i64 = sqlx::query_scalar("SELECT processed FROM messages WHERE id = ?")
-        .bind(&message.id)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert_eq!(processed, 1, "message must be consumed without an LLM call");
     assert!(
         server.received_requests().await.unwrap().is_empty(),
         "no LLM request may be issued for an already-answered batch"
     );
-
-    // No new rows: the stored answer stands as-is.
     let history = db::get_history_messages(&pool, &agent.id).await.unwrap();
     assert_eq!(history.len(), 2, "skip must not append history rows");
 }
@@ -238,80 +205,27 @@ async fn answered_redispatch_skips_llm_and_marks_processed() {
 #[tokio::test]
 async fn redispatch_of_an_answered_fork_still_delivers_its_answer() {
     let pool = test_pool().await;
-    let server = wiremock::MockServer::start().await;
+    let server = MockServer::start().await;
     let asker = create_test_agent(&pool, "asker", None).await;
     let target = create_test_agent(&pool, "target", None).await;
-    let fork = db::create_ephemeral_agent(
-        &pool,
-        &target.title,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        &target.id,
-        None,
-    )
-    .await
-    .unwrap();
-    let callback = db::create_callback(
-        &pool,
-        db::NewCallback {
-            question: Some("where are the tapes?"),
-            ..db::NewCallback::new(
-                &db::MessageSender::Agent(asker.id.clone()),
-                Some(&fork.id),
-                60,
-            )
-        },
-    )
-    .await
-    .unwrap();
+    let fork = fork(&pool, &target.title, &target, None).await;
+    let asker = db::MessageSender::Agent(asker.id);
+    let question = "where are the tapes?";
+    let callback = ask_callback(&pool, &asker, Some(&fork.id), 60, question).await;
     db::set_agent_spawn_callback_id(&pool, &fork.id, &callback.id)
         .await
         .unwrap();
-    let message = create_test_message(&pool, &fork.id, "where are the tapes?").await;
+    let message = create_test_message(&pool, &fork.id, question).await;
+    persisted_answer(&pool, &fork.id, &[&message], "in the basement").await;
 
-    // Prior attempt persisted the question and the fork's answer, then died.
-    db::append_history_message(
-        &pool,
-        &fork.id,
-        &ChatMessage::user("where are the tapes?"),
-        Some(&message.id),
-        Some("user:u1:Test"),
-    )
-    .await
-    .unwrap();
-    db::append_history_message(
-        &pool,
-        &fork.id,
-        &ChatMessage::assistant("in the basement"),
-        None,
-        Some("self"),
-    )
-    .await
-    .unwrap();
-
-    let ctx = executor_for(
-        pool.clone(),
-        format!("{}/", server.uri()),
-        "ollama::llama3.2",
-    );
-    let fork = db::get_agent(&pool, &fork.id).await.unwrap().unwrap();
-    let (_tx, rx) = tokio::sync::watch::channel(None);
-    ctx.execute(fork.clone(), rx)
-        .await
-        .expect("skip path must complete cleanly");
+    let fork = agent_row(&pool, &fork.id).await;
+    run_turn(&ollama_executor(&pool, &server), &fork).await;
 
     assert!(
         server.received_requests().await.unwrap().is_empty(),
         "no LLM request may be issued for an already-answered batch"
     );
-    let resolved = db::get_callback(&pool, &callback.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let resolved = callback_row(&pool, &callback.id).await;
     assert_eq!(
         resolved.status,
         db::CallbackStatus::Fulfilled,
@@ -321,6 +235,6 @@ async fn redispatch_of_an_answered_fork_still_delivers_its_answer() {
         resolved.response_payload.as_deref(),
         Some("in the basement")
     );
-    let reaped = db::get_agent(&pool, &fork.id).await.unwrap().unwrap();
+    let reaped = agent_row(&pool, &fork.id).await;
     assert_eq!(reaped.status, db::AgentStatus::Terminated);
 }

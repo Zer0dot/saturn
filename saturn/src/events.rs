@@ -2,15 +2,8 @@ use crate::db::{Agent, AgentStatus, Callback, MessageSender};
 use serde::Serialize;
 use tokio::sync::broadcast;
 
-/// Actor for integration lifecycle events. Runtime changes carry no user or
-/// agent identity.
-#[derive(Clone, Debug, Serialize)]
-#[serde(tag = "kind", content = "id", rename_all = "snake_case")]
-pub enum IntegrationActor {
-    User(String),
-    Agent(String),
-    System,
-}
+/// Actor for integration lifecycle events; the same wire shape as a sender.
+pub type IntegrationActor = MessageSender;
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -21,16 +14,12 @@ pub enum SystemEvent {
         event: Box<SystemEvent>,
     },
     AgentSpawned {
-        /// Persistent agent whose history was inherited; None on persistent spawns.
-        /// Visualizer uses this to decide orbital-satellite vs canvas-citizen
-        /// rendering without a follow-up `/graph` round-trip.
+        /// The persistent agent this ephemeral fork was taken from; None otherwise.
         ephemeral_parent_id: Option<String>,
         id: String,
         parent_id: Option<String>,
         title: String,
         role: Option<String>,
-        /// Set when the spawn already carries an avatar (duplicate); rides
-        /// along so clients need no `/graph` round-trip (mirrors AgentRestored).
         avatar_path: Option<String>,
     },
     AgentUpdated {
@@ -41,15 +30,10 @@ pub enum SystemEvent {
         id: String,
         reason: String,
     },
-    /// Terminated agent restored to `idle` via `POST /agents/{id}/restore`.
-    /// Mirrors `AgentSpawned`'s fields so the visualizer re-adds the node
-    /// without a `/graph` round-trip; id + history persist, workspace is fresh.
     AgentRestored {
         id: String,
         title: String,
         role: Option<String>,
-        // Authoritative on restore: fresh clients re-add the node from this
-        // event alone, so the avatar must ride along.
         avatar_path: Option<String>,
     },
     AgentStatusChanged {
@@ -66,11 +50,9 @@ pub enum SystemEvent {
     },
     MessageSent {
         id: String,
-        /// Typed sender: Agent(id)/User(id)/System, serialized as `{"kind","id"}`.
         sender: MessageSender,
         to: String,
         msg_type: String,
-        /// `"normal"` or `"priority"` — orthogonal to `msg_type`.
         urgency: String,
         payload: String,
         created_at: i64,
@@ -84,8 +66,7 @@ pub enum SystemEvent {
     MessageDeleted {
         id: String,
         agent_id: String,
-        /// Open string enum (snake_case): `user_deleted` (DELETE endpoint) or
-        /// `cleared` (bulk clear) today; treat as a hint, not a fixed set.
+        /// Open set: `user_deleted` or `cleared` today.
         reason: String,
     },
     CallbackCreated {
@@ -95,11 +76,7 @@ pub enum SystemEvent {
     },
     CallbackFulfilled {
         id: String,
-        /// Responder's answer, same as the callback's `response_payload` column.
-        /// Mirrors `UserCallbackFulfilled.response` so one handler renders both
-        /// agent-asker and user-asker answers.
         response: String,
-        /// Options echoed from the original ask call; empty for free-form callbacks.
         options: Vec<String>,
     },
     CallbackFailed {
@@ -118,20 +95,17 @@ pub enum SystemEvent {
         agent_id: String,
         summary_len: usize,
     },
-    /// History rows `seq >= from_seq` were deleted; clients drop cached
-    /// history and refetch (same contract as `agent.compaction_completed`).
+    /// History rows `seq >= from_seq` were deleted; clients refetch.
     HistoryReverted {
         agent_id: String,
         from_seq: i64,
         deleted: u64,
     },
-    /// Compaction attempt failed; the agent keeps its uncompacted history.
     CompactionFailed {
         agent_id: String,
         reason: String,
     },
-    /// Skill mutation events. `agent_id` is None for operator/REST-driven
-    /// mutations, Some(id) when an agent used create/update/delete_skill.
+    /// `agent_id` is None for operator/REST-driven skill mutations.
     SkillCreated {
         agent_id: Option<String>,
         skill_name: String,
@@ -144,21 +118,16 @@ pub enum SystemEvent {
         agent_id: Option<String>,
         skill_name: String,
     },
-    /// `use_skill` invocation. `fork_id` set in ephemeral mode (execution
-    /// fork's id), None in persistent mode (body injected into caller's turn).
     SkillInvoked {
         caller_id: String,
         skill_name: String,
         ephemeral: bool,
         fork_id: Option<String>,
     },
-    /// Skill scout dispatched for `agent_id`. Correlate with `SkillCreated`
-    /// sharing the same `agent_id` to read the scout's hit rate.
     SkillScoutRan {
         agent_id: String,
     },
-    /// A skill entered/left an agent's prompt-visibility set. `attached_by`
-    /// is `scout`/`self`/`user`; detach carries who removed it the same way.
+    /// `attached_by`/`detached_by` is `scout`, `self` or `user`.
     SkillAttached {
         agent_id: String,
         skill_name: String,
@@ -180,8 +149,6 @@ pub enum SystemEvent {
         id: String,
         error_message: String,
     },
-    /// Provider call failed. `retrying` distinguishes a transient failure the
-    /// executor is re-issuing from one that ended the turn.
     AgentProviderError {
         id: String,
         detail: String,
@@ -210,9 +177,6 @@ pub enum SystemEvent {
         agent_id: String,
         content: String,
     },
-    /// Reasoning/thinking delta, separate from `AgentStreamChunk` so the UI
-    /// renders it distinctly. Finalized reasoning lands in history as a
-    /// `ReasoningContent` part on `agent.history_updated`.
     AgentReasoningChunk {
         agent_id: String,
         content: String,
@@ -224,26 +188,15 @@ pub enum SystemEvent {
         agent_id: String,
         agent_title: String,
         callback_id: String,
-        /// Single question for a one-question ask; empty string for a batch
-        /// (2+ questions — read `sub_questions` instead).
+        /// Empty for a batch; each `sub_questions` entry carries its own.
         question: String,
-        /// Options for the single-question case; empty for free-form or batch
-        /// (per-question options live on each `sub_questions` entry).
         options: Vec<String>,
-        /// Batched ask (2+ questions answered as one unit); empty for a
-        /// single-question ask (use `question`/`options` instead). Each entry
-        /// has its own question+options; the agent gets one combined response.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         sub_questions: Vec<crate::db::SubQuestion>,
-        /// If set, only this user_id can answer. None = any user (broadcast).
         target_user: Option<String>,
-        /// Callback intent, or None for a plain ask. Only `_credential` suffixes
-        /// require masked input. `github_repo_grant` is an ordinary options ask.
+        /// Only `_credential` purposes require masked input.
         purpose: Option<String>,
     },
-    /// Agent asked another agent via an ephemeral fork. Visualizer renders the
-    /// fork as an orbital satellite plus a transient "asked" edge, fading on
-    /// the matching `CallbackFulfilled`/`CallbackFailed` + `AgentTerminated`.
     AgentAskAgent {
         asker_id: String,
         target_id: String,
@@ -254,9 +207,6 @@ pub enum SystemEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         exchange_id: Option<String>,
     },
-    /// User-as-asker mirror of `AgentAskAgent` (`POST /agents/:id/ask`); the
-    /// "asked" edge originates at the user node. `user_id` lets clients filter
-    /// their own asks (forward-compat with per-user SSE gating).
     UserAskAgent {
         user_id: String,
         target_id: String,
@@ -267,9 +217,6 @@ pub enum SystemEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         exchange_id: Option<String>,
     },
-    /// Schedule-fire-as-fork mirror of `AgentAskAgent`/`UserAskAgent`; emitted
-    /// when an ephemeral schedule spawns a fork against the target. Groups
-    /// under the target's "asked" tab alongside agent/user-asker answers.
     ScheduleFireForked {
         schedule_id: String,
         target_id: String,
@@ -277,8 +224,6 @@ pub enum SystemEvent {
         callback_id: String,
         message: String,
     },
-    /// Watcher-fire mirror of `ScheduleFireForked`; emitted when an ephemeral
-    /// watcher fire (`persistent: false`, default) forks the target.
     WatcherFireForked {
         watcher_id: String,
         target_id: String,
@@ -286,23 +231,18 @@ pub enum SystemEvent {
         callback_id: String,
         message: String,
     },
-    /// User-as-asker mirror of `CallbackFulfilled`; carries the response
-    /// inline so the UI renders it without a follow-up fetch. Also persisted
-    /// to `response_payload` for users reconnecting after the event fired.
     UserCallbackFulfilled {
         callback_id: String,
         user_id: String,
         response: String,
         options: Vec<String>,
     },
-    /// User-as-asker mirror of `CallbackFailed`: fires when the fork (or its
-    /// cascade chain) terminates unanswered, or inbox-deletion rejects it.
     UserCallbackFailed {
         callback_id: String,
         user_id: String,
         reason: String,
     },
-    /// `by_user_id: None` = reconcile-initiated (GitHub-side change, no actor).
+    /// `by_user_id` is None when a reconcile observed a GitHub-side change.
     GithubConnected {
         github_login: String,
         by_user_id: Option<String>,
@@ -310,33 +250,25 @@ pub enum SystemEvent {
     GithubDisconnected {
         by_user_id: Option<String>,
     },
-    /// The instance self-provisioned its GitHub App via the manifest flow. Lets
-    /// other sessions refresh the connect panel out of the NOT_PROVISIONED state.
     GithubAppProvisioned {
         owner_login: Option<String>,
         by_user_id: String,
     },
-    /// The instance forgot its self-provisioned GitHub App (full reset). Lets
-    /// other sessions refresh the connect panel back to NOT_PROVISIONED.
     GithubAppDeprovisioned {
         by_user_id: String,
     },
-    /// A GitHub personal access token was saved or replaced (PAT auth active).
     GithubPatUpdated {
         login: String,
         by_user_id: String,
     },
-    /// The stored GitHub PAT was forgotten; auth falls back to the App.
     GithubPatCleared {
         by_user_id: String,
     },
-    /// The active GitHub auth method flipped: `mode` is `"app"` | `"pat"`.
+    /// `mode` is `app` or `pat`.
     GithubAuthModeChanged {
         mode: String,
         by_user_id: String,
     },
-    /// New integration created via `/agents/{id}/integrations`. The `by`
-    /// field carries typed creator provenance (User or Agent).
     IntegrationCreated {
         id: String,
         agent_id: String,
@@ -356,9 +288,7 @@ pub enum SystemEvent {
         kind: String,
         by: IntegrationActor,
     },
-    /// Private-host reach granted or revoked for one agent. `host` only — the
-    /// approved addresses are an implementation detail of the guard, and the
-    /// event fans out to every subscriber.
+    /// Carries the host only: approved addresses never reach subscribers.
     HostGrantGranted {
         agent_id: String,
         host: String,
@@ -367,19 +297,14 @@ pub enum SystemEvent {
         agent_id: String,
         host: String,
     },
-    /// Agent unhooked from an integration that still exists for others;
-    /// distinct from `IntegrationDeleted` (row gone). Emitted by
-    /// `delete_schedule` when other agents stay attached.
+    /// The agent left an integration that still exists for others.
     IntegrationDetached {
         id: String,
         agent_id: String,
         kind: String,
         by: IntegrationActor,
     },
-    /// A trigger (schedule/webhook/watcher) delivered a message — to the
-    /// target's inbox on persistent fires, to a spawned fork on ephemeral
-    /// ones (`agent_id` is then the fork). Emitted by the scheduler, webhook
-    /// receiver, and watcher runtime.
+    /// `agent_id` is the spawned fork on an ephemeral fire.
     TriggerFired {
         integration_id: String,
         agent_id: String,
@@ -393,7 +318,6 @@ pub enum SystemEvent {
         kind: String,
         reason: String,
     },
-    /// A remote MCP server needs the user to click Authorize; carries no secrets.
     IntegrationAuthorizationRequired {
         id: String,
         agent_id: String,
@@ -401,84 +325,55 @@ pub enum SystemEvent {
         #[serde(skip_serializing_if = "std::ops::Not::not")]
         inline: bool,
     },
-    /// BYOK key set/removed via `/api/v1/provider-keys`. Wire carries provider
-    /// and user only — the value is NEVER included (API never echoes it back).
-    /// Visualizer refreshes the settings panel inline without re-polling.
+    /// Never carries the key value.
     ProviderKeyUpdated {
-        /// Canonical provider name, matching `POST /api/v1/provider-keys`.
         provider: String,
-        /// `"set"` (POST upsert) or `"removed"` (DELETE).
+        /// `set` or `removed`.
         kind: String,
-        /// Operator user id; lets the UI show "set by Alice 2m ago" without a
-        /// follow-up `/users` round-trip.
         set_by_user_id: String,
     },
-    /// Dispatchable model set (`GET /api/v1/models`) may have changed;
-    /// `provider` names the mutated slot. Every mutator of that set must
-    /// emit this event.
+    /// Every mutator of the dispatchable model set must emit this.
     ModelsUpdated {
-        /// BYOK provider slot mutated; matches paired `ProviderKeyUpdated.provider`.
         provider: String,
     },
-    /// Per-tier model alias set (POST) or reverted (DELETE) via
-    /// `/api/v1/settings/tier-models`; `model = None` means revert-to-default.
     SettingsTierModelsUpdated {
-        /// `"cheap"` / `"normal"` / `"powerful"`.
         tier: String,
-        /// Alias as POSTed, or None when DELETEd (reverts to saturn.toml default).
+        /// None when the tier reverted to its default.
         model: Option<String>,
-        /// Tier's resulting effort; absent when not adjustable.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         effort: Option<String>,
         set_by_user_id: String,
     },
-    /// The background Codex token refresh was authoritatively rejected
-    /// (400/401) and the stored credential latched `refresh_failed`. Mounted
-    /// Settings must close authenticated actions (Refresh models) instead of
-    /// discovering the invalidation as a 409 on click.
+    /// The stored Codex credential latched `refresh_failed`.
     CodexAuthInvalidated {},
-    /// The default-tier selector changed via `POST /api/v1/settings/models/default`.
     SettingsDefaultTierUpdated {
-        /// `"cheap"` / `"normal"` / `"powerful"`.
         tier: String,
         set_by_user_id: String,
     },
-    /// The global default reasoning effort changed via
-    /// `POST /api/v1/settings/reasoning-effort`.
     SettingsReasoningEffortUpdated {
-        /// `"off"` / `"low"` / `"medium"` / `"high"` / `"xhigh"` / `"max"`.
         value: String,
         set_by_user_id: String,
     },
-    /// Web-search key set/removed or provider selected via `/api/v1/web-search`.
-    /// Wire never carries the key value. `selected` is the post-mutation
-    /// effective provider so clients update without a follow-up GET.
+    /// Never carries the key value; `selected` is the effective provider.
     WebSearchUpdated {
-        /// The mutated/selected provider ("tavily"/"exa").
         provider: String,
-        /// `"key_set"` / `"key_removed"` / `"provider_selected"`.
+        /// `key_set`, `key_removed` or `provider_selected`.
         kind: String,
-        /// Effective provider after the mutation; `null` when no key remains.
         selected: Option<String>,
         set_by_user_id: String,
     },
-    /// Dispatcher concurrency cap set (POST) or reverted to the config
-    /// default (DELETE) via `/api/v1/settings/dispatcher-cap`; `value` is
-    /// the post-mutation effective cap either way.
+    /// `value` is the effective cap after the set or revert.
     SettingsDispatcherCapUpdated {
         value: usize,
         set_by_user_id: String,
     },
-    /// Per-model context override set (POST) or removed (DELETE) via
-    /// `/api/v1/settings/model-context`; `override` is `null` on removal.
+    /// `override` is `null` on removal.
     SettingsModelContextUpdated {
-        /// Resolved genai model string (canonical override key).
         model: String,
         #[serde(rename = "override")]
         override_config: Option<crate::config::ModelContextOverride>,
         set_by_user_id: String,
     },
-    /// Auto mode blocked a tool call; the agent got a tool error instead.
     ToolBlocked {
         agent_id: String,
         tool: String,
@@ -567,7 +462,6 @@ impl SystemEvent {
         }
     }
 
-    /// SSE event name (e.g. "agent.spawned")
     pub fn event_name(&self) -> &'static str {
         match self {
             Self::ForViewer { event, .. } => event.event_name(),
@@ -645,8 +539,7 @@ impl SystemEvent {
     }
 }
 
-/// Fire-and-forget emit; silently dropped if no subscribers (logged so drops
-/// are diagnosable). `RUST_LOG=saturn::events=debug` traces every event.
+/// Fire-and-forget; a send with no subscribers is logged and dropped.
 pub fn emit(tx: &broadcast::Sender<SystemEvent>, event: SystemEvent) {
     let name = event.event_name();
     tracing::debug!(event = name, subscribers = tx.receiver_count(), "emit");
@@ -682,10 +575,8 @@ pub fn emit_message_sent_with_payload(
     );
 }
 
-/// Serialize a ChatMessage as an `AgentHistoryUpdated` entry stamped with the
-/// persisted row's `seq` + `created_at`, so the SSE payload matches a later
-/// REST fetch (clients dedup on `seq`). `None` when it isn't a JSON object:
-/// skip the emit, since clients silently drop a bare `null` entry.
+/// An `AgentHistoryUpdated` entry stamped with the persisted row identity
+/// (clients dedup on `seq`); None when it is not a JSON object.
 pub fn history_entry_json(
     message: &genai::chat::ChatMessage,
     from_label: &str,
@@ -701,8 +592,6 @@ pub fn history_entry_json(
     stamp_history_entry(value, from_label, row)
 }
 
-/// Stamp identity/`from` onto a serialized entry; `None` if it isn't a JSON
-/// object.
 fn stamp_history_entry(
     mut entry: serde_json::Value,
     from_label: &str,
@@ -718,9 +607,7 @@ fn stamp_history_entry(
     Some(entry)
 }
 
-/// Builds the `[trigger:<kind>:<integration_id>]\n` prefix for every
-/// inbound trigger message (schedule/watcher/webhook). Format MUST stay
-/// consistent across all three — this helper is the single source.
+/// `[trigger:<kind>:<integration_id>]\n`, parsed back by `HistoryOrigin`.
 pub fn build_trigger_prefix(kind: &str, integration_id: &str) -> String {
     format!("[trigger:{}:{}]\n", kind, integration_id)
 }
@@ -730,80 +617,71 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// Locks the provider-error wire shape; the client keys its toast on it.
     #[test]
-    fn agent_provider_error_wire_shape() {
-        let event = SystemEvent::AgentProviderError {
-            id: "a1".to_string(),
-            detail: "503 UNAVAILABLE".to_string(),
-            retrying: true,
+    fn settings_and_provider_error_wire_shapes() {
+        let context = crate::config::ModelContextOverride {
+            max_tokens: Some(131_072),
+            compact_threshold: None,
+            retain_percent: Some(20),
+            max_output_tokens: None,
         };
-        assert_eq!(event.event_name(), "agent.provider_error");
-        assert_eq!(
-            serde_json::to_value(&event).unwrap(),
-            json!({
-                "type": "agent_provider_error",
-                "id": "a1",
-                "detail": "503 UNAVAILABLE",
-                "retrying": true
-            })
-        );
+        for (event, name, expected) in [
+            (
+                SystemEvent::AgentProviderError {
+                    id: "a1".into(),
+                    detail: "503 UNAVAILABLE".into(),
+                    retrying: true,
+                },
+                "agent.provider_error",
+                json!({"type": "agent_provider_error", "id": "a1",
+                    "detail": "503 UNAVAILABLE", "retrying": true}),
+            ),
+            (
+                SystemEvent::SettingsDispatcherCapUpdated {
+                    value: 12,
+                    set_by_user_id: "user-xyz".into(),
+                },
+                "settings.dispatcher_cap_updated",
+                json!({"type": "settings_dispatcher_cap_updated", "value": 12,
+                    "set_by_user_id": "user-xyz"}),
+            ),
+            (
+                SystemEvent::SettingsModelContextUpdated {
+                    model: "openai::kimi-k2.6".into(),
+                    override_config: Some(context),
+                    set_by_user_id: "user-xyz".into(),
+                },
+                "settings.model_context_updated",
+                json!({"type": "settings_model_context_updated", "model": "openai::kimi-k2.6",
+                    "override": {"max_tokens": 131072, "retain_percent": 20},
+                    "set_by_user_id": "user-xyz"}),
+            ),
+            (
+                SystemEvent::SettingsModelContextUpdated {
+                    model: "claude-sonnet-4-6".into(),
+                    override_config: None,
+                    set_by_user_id: "user-xyz".into(),
+                },
+                "settings.model_context_updated",
+                json!({"type": "settings_model_context_updated", "model": "claude-sonnet-4-6",
+                    "override": null, "set_by_user_id": "user-xyz"}),
+            ),
+        ] {
+            assert_eq!(event.event_name(), name);
+            assert_eq!(wire(event), expected);
+        }
     }
 
-    /// Locks the dispatcher-cap settings event wire shape.
-    #[test]
-    fn settings_dispatcher_cap_updated_wire_shape() {
-        let event = SystemEvent::SettingsDispatcherCapUpdated {
-            value: 12,
-            set_by_user_id: "user-xyz".to_string(),
-        };
-        assert_eq!(event.event_name(), "settings.dispatcher_cap_updated");
-        let payload = serde_json::to_value(&event).unwrap();
-        assert_eq!(
-            payload,
-            json!({
-                "type": "settings_dispatcher_cap_updated",
-                "value": 12,
-                "set_by_user_id": "user-xyz"
-            })
-        );
-    }
-
-    /// Locks the model-context settings event wire shape (SSE name + type
-    /// tag + sparse `override` object) — the visualizer keys off both.
-    #[test]
-    fn settings_model_context_updated_wire_shape() {
-        let event = SystemEvent::SettingsModelContextUpdated {
-            model: "openai::kimi-k2.6".to_string(),
-            override_config: Some(crate::config::ModelContextOverride {
-                max_tokens: Some(131_072),
-                compact_threshold: None,
-                retain_percent: Some(20),
-                max_output_tokens: None,
-            }),
-            set_by_user_id: "user-xyz".to_string(),
-        };
-        assert_eq!(event.event_name(), "settings.model_context_updated");
-        let payload = serde_json::to_value(&event).unwrap();
-        assert_eq!(
-            payload,
-            json!({
-                "type": "settings_model_context_updated",
-                "model": "openai::kimi-k2.6",
-                "override": { "max_tokens": 131072, "retain_percent": 20 },
-                "set_by_user_id": "user-xyz"
-            })
-        );
-
-        let removed = SystemEvent::SettingsModelContextUpdated {
-            model: "claude-sonnet-4-6".to_string(),
-            override_config: None,
-            set_by_user_id: "user-xyz".to_string(),
-        };
-        assert_eq!(
-            serde_json::to_value(&removed).unwrap()["override"],
-            serde_json::Value::Null
-        );
+    fn row(seq: i64, created_at: i64) -> crate::db::AppendedHistoryRow {
+        crate::db::AppendedHistoryRow {
+            seq,
+            created_at,
+            message_id: None,
+            msg_type: None,
+            origin: crate::history_projection::HistoryOrigin::Runtime,
+            task_labels: Default::default(),
+            integration_ids: Vec::new(),
+        }
     }
 
     /// The entry must carry the persisted row's `seq`/`created_at` verbatim,
@@ -811,46 +689,20 @@ mod tests {
     #[test]
     fn history_entry_json_stamps_persisted_row_identity() {
         let msg = genai::chat::ChatMessage::user("hello");
-        let row = crate::db::AppendedHistoryRow {
-            seq: 42,
-            created_at: 1_700_000_123,
-            message_id: None,
-            msg_type: None,
-            origin: crate::history_projection::HistoryOrigin::Runtime,
-            task_labels: Default::default(),
-            integration_ids: Vec::new(),
-        };
-        let entry = history_entry_json(&msg, "system", &row).expect("object entry stamps");
+        let entry = history_entry_json(&msg, "system", &row(42, 1_700_000_123)).unwrap();
         assert_eq!(entry.get("seq"), Some(&json!(42)));
         assert_eq!(entry.get("created_at"), Some(&json!(1_700_000_123)));
         assert_eq!(entry.get("from"), Some(&json!("system")));
-        assert!(
-            entry
-                .get("content")
-                .map(|c| c.to_string())
-                .unwrap_or_default()
-                .contains("hello"),
-            "message content must survive serialization"
-        );
+        assert!(entry["content"].to_string().contains("hello"));
     }
 
-    /// A non-object serialization must yield `None` so the caller skips the
-    /// emit; clients silently drop a bare `null`/scalar entry.
+    /// Clients silently drop a bare `null`/scalar entry, so none is emitted.
     #[test]
     fn stamp_history_entry_skips_non_object_instead_of_broadcasting_null() {
-        let row = crate::db::AppendedHistoryRow {
-            seq: 7,
-            created_at: 1_700_000_000,
-            message_id: None,
-            msg_type: None,
-            origin: crate::history_projection::HistoryOrigin::Runtime,
-            task_labels: Default::default(),
-            integration_ids: Vec::new(),
-        };
+        let row = row(7, 1_700_000_000);
         assert!(stamp_history_entry(serde_json::Value::Null, "system", &row).is_none());
         assert!(stamp_history_entry(json!("scalar"), "system", &row).is_none());
-        let stamped =
-            stamp_history_entry(json!({"role": "user"}), "self", &row).expect("an object stamps");
+        let stamped = stamp_history_entry(json!({"role": "user"}), "self", &row).unwrap();
         assert_eq!(stamped.get("seq"), Some(&json!(7)));
         assert_eq!(stamped.get("from"), Some(&json!("self")));
     }
@@ -937,16 +789,14 @@ mod tests {
                 "callback_id": "cb-1", "question": "Q?", "options": ["y", "n"],
                 "target_user": "u-1", "purpose": "integration_credential"})
         );
-        let batch = callback(
-            agent,
-            json!({"sub_questions": [{"question": "Size?", "options": []}]}),
-        );
+        let subs = json!([{"question": "Color?", "options": ["red", "blue"]},
+            {"question": "Size?", "options": []}]);
+        let batch = callback(agent, json!({"sub_questions": subs}));
         assert_eq!(
             wire(SystemEvent::ask_user("a-1", "Agent", &batch)),
             json!({"type": "agent_ask_user", "agent_id": "a-1", "agent_title": "Agent",
                 "callback_id": "cb-1", "question": "", "options": [],
-                "sub_questions": [{"question": "Size?", "options": []}],
-                "target_user": null, "purpose": null})
+                "sub_questions": subs, "target_user": null, "purpose": null})
         );
     }
 
@@ -965,131 +815,19 @@ mod tests {
     }
 
     #[test]
-    fn integration_actor_user_serializes_with_kind_and_id() {
-        assert_eq!(
-            serde_json::to_value(IntegrationActor::User("u1".into())).unwrap(),
-            json!({"kind": "user", "id": "u1"})
-        );
-    }
-
-    #[test]
-    fn integration_actor_agent_serializes_with_kind_and_id() {
-        assert_eq!(
-            serde_json::to_value(IntegrationActor::Agent("a1".into())).unwrap(),
-            json!({"kind": "agent", "id": "a1"})
-        );
-    }
-
-    /// Builds a sample `AgentAskUser` payload for the wire-shape tests below.
-    fn ask_user_payload(purpose: Option<String>) -> serde_json::Value {
-        serde_json::to_value(SystemEvent::AgentAskUser {
-            agent_id: "agt-1".into(),
-            agent_title: "Test Agent".into(),
-            callback_id: "cb-1".into(),
-            question: "Provide a value".into(),
-            options: vec![],
-            sub_questions: vec![],
-            target_user: None,
-            purpose,
-        })
-        .unwrap()
-    }
-
-    /// Purpose must serialize as JSON null (not absent) for plain ask_user —
-    /// keeps the wire contract identical to REST `/callbacks/pending`.
-    #[test]
-    fn agent_ask_user_serializes_purpose_null_for_plain_question() {
-        let payload = ask_user_payload(None);
-        assert_eq!(payload["purpose"], serde_json::Value::Null);
-        assert!(
-            payload.as_object().unwrap().contains_key("purpose"),
-            "purpose key must be present even when null"
-        );
-    }
-
-    /// Single-question ask omits `sub_questions` from the wire for existing-client compat.
-    #[test]
-    fn agent_ask_user_omits_sub_questions_when_empty() {
-        let payload = ask_user_payload(None);
-        assert!(
-            !payload.as_object().unwrap().contains_key("sub_questions"),
-            "single-question ask must not emit a sub_questions key"
-        );
-    }
-
-    /// Batched ask serializes `sub_questions` as {question,options}[], one form.
-    #[test]
-    fn agent_ask_user_serializes_sub_questions_for_batch() {
-        let payload = serde_json::to_value(SystemEvent::AgentAskUser {
-            agent_id: "agt-1".into(),
-            agent_title: "Test Agent".into(),
-            callback_id: "cb-1".into(),
-            question: String::new(),
-            options: vec![],
-            sub_questions: vec![
-                crate::db::SubQuestion {
-                    question: "Color?".into(),
-                    options: vec!["red".into(), "blue".into()],
-                },
-                crate::db::SubQuestion {
-                    question: "Size?".into(),
-                    options: vec![],
-                },
-            ],
-            target_user: None,
-            purpose: None,
-        })
-        .unwrap();
-        let subs = payload["sub_questions"].as_array().unwrap();
-        assert_eq!(subs.len(), 2);
-        assert_eq!(subs[0]["question"], "Color?");
-        assert_eq!(subs[0]["options"][1], "blue");
-        assert_eq!(subs[1]["question"], "Size?");
-        assert!(subs[1]["options"].as_array().unwrap().is_empty());
-    }
-
-    #[test]
-    fn agent_ask_user_serializes_purpose_integration_credential() {
-        let payload = ask_user_payload(Some(
-            crate::db::CredentialPurpose::Integration
-                .as_str()
-                .to_string(),
-        ));
-        assert_eq!(payload["purpose"], "integration_credential");
-    }
-
-    #[test]
-    fn agent_ask_user_serializes_purpose_mcp_credential() {
-        let payload =
-            ask_user_payload(Some(crate::db::CredentialPurpose::Mcp.as_str().to_string()));
-        assert_eq!(payload["purpose"], "mcp_credential");
-    }
-
-    #[test]
-    fn agent_ask_user_serializes_purpose_watcher_credential() {
-        let payload = ask_user_payload(Some(
-            crate::db::CredentialPurpose::Watcher.as_str().to_string(),
-        ));
-        assert_eq!(payload["purpose"], "watcher_credential");
-    }
-
-    /// Snapshots the full wire shape so contract drift (rename, type bump,
-    /// accidental skip_serializing) fails loudly.
-    #[test]
-    fn agent_ask_user_full_wire_shape_for_credential_ask() {
-        let payload = ask_user_payload(Some("integration_credential".to_string()));
-        assert_eq!(
-            payload,
-            json!({
-                "type": "agent_ask_user",
-                "agent_id": "agt-1",
-                "agent_title": "Test Agent",
-                "callback_id": "cb-1",
-                "question": "Provide a value",
-                "options": [],
-                "target_user": null,
-                "purpose": "integration_credential"
-            })
-        );
+    fn integration_actor_serializes_as_kind_and_id() {
+        for (actor, expected) in [
+            (
+                IntegrationActor::User("u1".into()),
+                json!({"kind": "user", "id": "u1"}),
+            ),
+            (
+                IntegrationActor::Agent("a1".into()),
+                json!({"kind": "agent", "id": "a1"}),
+            ),
+            (IntegrationActor::System, json!({"kind": "system"})),
+        ] {
+            assert_eq!(serde_json::to_value(actor).unwrap(), expected);
+        }
     }
 }

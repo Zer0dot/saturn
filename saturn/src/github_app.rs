@@ -1,39 +1,26 @@
-//! GitHub App authentication.
-//!
-//! Installation tokens are minted scoped to exactly the installed repos
-//! (unlike OAuth's all-or-nothing `repo` scope), so agent `bash` can't reach
-//! a repo outside the installation. Minted via a short-lived RS256 App JWT;
-//! [`GithubTokenCache`] caches the ~1h token, re-minting near expiry, from
-//! [`AppCreds`] resolved per call from the encrypted `github_app` DB row or
-//! config/env.
+//! GitHub App authentication: installation tokens scoped to exactly the
+//! installed repos, minted with a short-lived RS256 App JWT and cached in
+//! [`GithubTokenCache`] until near expiry.
 
 use crate::config::GithubConfig;
 use crate::credentials::CredentialKey;
+use futures::future::{BoxFuture, FutureExt, Shared, WeakShared};
 use reqwest::Method;
 use serde::Deserialize;
 use sqlx::SqlitePool;
 use std::collections::HashMap;
-use std::future::Future;
-use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
-use tokio::sync::{Mutex, Notify};
-use tokio::task::AbortHandle;
 
-/// App identity + signing key this instance authenticates as; decrypted PEM
-/// lives only here, redacted in `Debug`, never copied into `GithubConfig`.
+/// App identity + signing key; the decrypted PEM lives only here, redacted
+/// in `Debug`, never copied into `GithubConfig`.
 #[derive(Clone)]
 pub struct AppCreds {
-    /// Numeric App id (the JWT `iss`), as a string for signing.
+    /// Numeric App id (the JWT `iss`).
     pub app_id: String,
-    /// App slug — install URL + `{slug}[bot]` commit identity.
     pub slug: String,
-    /// App private key (PEM), decrypted.
     pub private_key_pem: String,
-    /// REST API base (github.com or a test mock).
     pub api_base: String,
-    /// github.com base (the install-URL host).
     pub github_base: String,
 }
 
@@ -49,19 +36,15 @@ impl std::fmt::Debug for AppCreds {
     }
 }
 
-/// Outcome of [`resolve_app_credentials`].
 pub enum Resolve {
-    /// Usable App credentials (from the DB registration or from config/env).
     Resolved(AppCreds),
-    /// `github_app` row exists but its key won't decrypt. Hard stop — never
-    /// falls back to config, which could mint tokens as a different App.
+    /// The row won't decrypt or read. Never falls back to config, which could
+    /// mint tokens as a different App.
     Unreadable,
-    /// No App provisioned anywhere — the feature is simply off.
     NotProvisioned,
 }
 
-/// Resolve App credentials: DB `github_app` row takes precedence over
-/// config/env; an undecryptable row hard stops instead of falling back.
+/// The DB `github_app` row wins over config/env.
 pub async fn resolve_app_credentials(
     pool: &SqlitePool,
     cfg: &GithubConfig,
@@ -108,9 +91,8 @@ pub struct CapturedApp {
     pub owner_login: Option<String>,
 }
 
-/// Build the GitHub App manifest server-side, so permissions/URLs can't be
-/// tampered client-side. Permissions are the canvas minimum (contents/PRs/
-/// issues write + `metadata:read`); `hook_attributes` omitted — no webhooks.
+/// GitHub App manifest, built server-side so permissions/URLs can't be
+/// tampered with; minimal permissions and no webhooks.
 pub fn build_app_manifest(install_callback_url: &str, app_url: &str) -> serde_json::Value {
     let redirect_url =
         install_callback_url.replace("/auth/github/callback", "/auth/github/app/callback");
@@ -174,12 +156,22 @@ fn gh_req(
         .timeout(Duration::from_secs(timeout_secs))
 }
 
-/// Exchange a single-use manifest `code` for the new App's credentials.
-/// `code` IS the auth — unauthenticated POST, no App JWT.
-///
-/// SECURITY: never log `code` or the response (carries the private key).
-/// Errors surface HTTP status only — not `reqwest`'s error `Display` (embeds
-/// the code in the URL) nor the response body.
+/// Decode a 2xx body, else `"{what} returned {status}: {body}"`.
+async fn gh_json<T: serde::de::DeserializeOwned>(
+    resp: reqwest::Response,
+    what: &str,
+) -> Result<T, String> {
+    let status = resp.status();
+    if !status.is_success() {
+        let text = resp.text().await.unwrap_or_default();
+        return Err(format!("{what} returned {status}: {text}"));
+    }
+    resp.json().await.map_err(|e| format!("decode failed: {e}"))
+}
+
+/// Exchange a single-use manifest `code` (itself the auth) for the App.
+/// SECURITY: never log `code` or the response (it carries the private key);
+/// errors carry the status only, since reqwest's `Display` embeds the URL.
 pub async fn exchange_manifest_code(api_base: &str, code: &str) -> Result<CapturedApp, String> {
     let url = format!("{api_base}/app-manifests/{code}/conversions");
     let resp = gh_req(Method::POST, &url, 15)
@@ -238,26 +230,20 @@ pub async fn store_captured_app(
     Ok(())
 }
 
-/// Resolved GitHub auth for the bash tool + system prompt: installation token
-/// (or PAT) plus commit identity. `token` is redacted in `Debug`, never
-/// serialized.
+/// GitHub auth for the bash tool + system prompt; `token` is redacted in
+/// `Debug` and never serialized.
 #[derive(Clone)]
 pub struct GithubAuth {
-    /// Installation access token (short-lived) or the PAT. Injected as `GH_TOKEN`.
+    /// Installation token or PAT, injected as `GH_TOKEN`.
     pub token: String,
-    /// Account the credential acts on — the installed org/user (App) or the
-    /// token owner (PAT). Shown to the agent.
+    /// Installed org/user (App) or token owner (PAT).
     pub account_login: String,
-    /// Git author/committer name: `"{app_slug}[bot]"` (App) or the token
-    /// owner's login (PAT).
+    /// `"{app_slug}[bot]"` (App) or the token owner's login (PAT).
     pub bot_login: String,
-    /// `noreply` commit email for the acting account.
     pub bot_email: String,
-    /// Repos this agent can act on: `None` = full installation,
-    /// `Some` = restricted set (canvas pool ∪ this agent's extras).
-    /// Always `None` under PAT auth — a PAT can't be down-scoped.
+    /// `None` = full installation (always under a PAT, which can't be
+    /// down-scoped); `Some` = canvas pool ∪ this agent's extras.
     pub effective_repos: Option<Vec<String>>,
-    /// True when `token` is a personal access token, not an App token.
     pub pat: bool,
 }
 
@@ -285,7 +271,6 @@ pub struct InstallationMeta {
     pub bot_user_id: Option<i64>,
 }
 
-/// Current epoch seconds; isolated so tests can inject `now`.
 pub(crate) fn now_secs() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -302,7 +287,7 @@ struct AppClaims {
 
 /// Mint a short-lived RS256 App JWT. `iat` is backdated 60s for clock skew;
 /// `exp` is 9 minutes out (GitHub rejects > 10).
-pub fn mk_app_jwt(app_id: &str, private_key_pem: &str, now: i64) -> Result<String, String> {
+fn mk_app_jwt(app_id: &str, private_key_pem: &str, now: i64) -> Result<String, String> {
     use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
     let claims = AppClaims {
         iat: now - 60,
@@ -315,15 +300,11 @@ pub fn mk_app_jwt(app_id: &str, private_key_pem: &str, now: i64) -> Result<Strin
         .map_err(|e| format!("failed to sign App JWT: {e}"))
 }
 
-/// GitHub-minus-local clock offset (secs), learned from `Date` response
-/// headers. A drifted host clock (e.g. a microVM after host sleep) makes
-/// GitHub 401 every JWT while all other TLS traffic still works; minting
-/// time claims on GitHub's clock instead of ours absorbs that.
+/// GitHub-minus-local clock offset (secs) from `Date` headers: a drifted host
+/// clock (a microVM after host sleep) makes GitHub 401 every JWT.
 static GITHUB_CLOCK_OFFSET_SECS: std::sync::atomic::AtomicI64 =
     std::sync::atomic::AtomicI64::new(0);
 
-/// Local `now` shifted onto GitHub's clock for JWT time claims and
-/// token-expiry comparisons.
 fn github_now(now: i64) -> i64 {
     now + GITHUB_CLOCK_OFFSET_SECS.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -393,10 +374,9 @@ pub(crate) fn is_scope_rejection(error: &str) -> bool {
     error.starts_with(SCOPE_REJECTED)
 }
 
-/// Mint an installation access token, restricted to `repository_ids` when
-/// `Some` (numeric ids, so a rename can't drop a repo from scope), full
-/// installation when `None`. Returns `(token, expires_at_epoch_secs)`.
-pub async fn mint_installation_token(
+/// `(token, expires_at)` restricted to `repository_ids` (numeric, so a rename
+/// can't drop a repo from scope), or the full installation when `None`.
+async fn mint_installation_token(
     creds: &AppCreds,
     installation_id: i64,
     repository_ids: Option<&[i64]>,
@@ -416,19 +396,11 @@ pub async fn mint_installation_token(
     })
     .await?;
 
-    if !resp.status().is_success() {
-        let status = resp.status();
+    if repository_ids.is_some() && resp.status() == reqwest::StatusCode::UNPROCESSABLE_ENTITY {
         let text = resp.text().await.unwrap_or_default();
-        if repository_ids.is_some() && status == reqwest::StatusCode::UNPROCESSABLE_ENTITY {
-            return Err(format!("{SCOPE_REJECTED}: {text}"));
-        }
-        return Err(format!("token mint returned {status}: {text}"));
+        return Err(format!("{SCOPE_REJECTED}: {text}"));
     }
-
-    let parsed: InstallationTokenResp = resp
-        .json()
-        .await
-        .map_err(|e| format!("decode failed: {e}"))?;
+    let parsed: InstallationTokenResp = gh_json(resp, "token mint").await?;
     let expires_at = parse_rfc3339_secs(&parsed.expires_at)?;
     Ok((parsed.token, expires_at))
 }
@@ -453,8 +425,7 @@ struct BotUser {
     id: i64,
 }
 
-/// Fetch installation metadata + the `{slug}[bot]` account id at connect time,
-/// keeping the per-turn auth resolver free of extra GitHub calls.
+/// Installation metadata + the `{slug}[bot]` account id, fetched at connect time.
 pub async fn fetch_installation(
     creds: &AppCreds,
     installation_id: i64,
@@ -465,15 +436,7 @@ pub async fn fetch_installation(
         gh_req(Method::GET, &url, 15).bearer_auth(jwt)
     })
     .await?;
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        return Err(format!("installation fetch returned {status}: {text}"));
-    }
-    let inst: InstallationResp = resp
-        .json()
-        .await
-        .map_err(|e| format!("decode failed: {e}"))?;
+    let inst: InstallationResp = gh_json(resp, "installation fetch").await?;
 
     // Best-effort: failure falls back to a slug-only email, not a failed connect.
     let jwt = mk_app_jwt(&creds.app_id, &creds.private_key_pem, github_now(now))?;
@@ -502,7 +465,6 @@ async fn fetch_bot_user_id(creds: &AppCreds, jwt: &str, bot_login: &str) -> Opti
     resp.json::<BotUser>().await.ok().map(|u| u.id)
 }
 
-/// Parse an RFC3339 timestamp to epoch seconds.
 fn parse_rfc3339_secs(s: &str) -> Result<i64, String> {
     chrono::DateTime::parse_from_rfc3339(s)
         .map(|dt| dt.timestamp())
@@ -516,85 +478,9 @@ struct CachedToken {
 }
 
 type MintResult = Result<CachedToken, String>;
-type MintFuture = Pin<Box<dyn Future<Output = MintResult> + Send>>;
+type MintFuture = BoxFuture<'static, MintResult>;
 type TokenMinter = dyn Fn(AppCreds, i64, Vec<i64>, i64) -> MintFuture + Send + Sync;
 
-struct MintFlight {
-    outcome: Mutex<Option<MintResult>>,
-    settled: Notify,
-    // Incremented while the cache lock is held, so a zero-waiter cleanup
-    // cannot race a new joiner into waiting on an aborted flight.
-    waiters: AtomicUsize,
-    aborted: AtomicBool,
-    mint_abort: StdMutex<Option<AbortHandle>>,
-}
-
-struct FlightWaiterGuard {
-    cache: GithubTokenCache,
-    key: String,
-    flight: Arc<MintFlight>,
-}
-
-impl Drop for FlightWaiterGuard {
-    fn drop(&mut self) {
-        if self.flight.waiters.fetch_sub(1, Ordering::SeqCst) != 1 {
-            return;
-        }
-
-        // The final waiter owns cancellation only while this exact flight is
-        // still current. A concurrent join increments under this same lock;
-        // it either keeps the live flight or creates a new one after removal.
-        #[cfg(test)]
-        self.cache.pause_final_waiter_cleanup();
-        let mut state = self.cache.inner.lock().expect("token cache mutex poisoned");
-        if state
-            .flights
-            .get(&self.key)
-            .is_some_and(|current| Arc::ptr_eq(current, &self.flight))
-            && self.flight.waiters.load(Ordering::SeqCst) == 0
-        {
-            state.flights.remove(&self.key);
-            self.flight.aborted.store(true, Ordering::SeqCst);
-            if let Some(abort) = self
-                .flight
-                .mint_abort
-                .lock()
-                .expect("mint abort mutex poisoned")
-                .as_ref()
-            {
-                abort.abort();
-            }
-        }
-    }
-}
-
-impl MintFlight {
-    fn new() -> Self {
-        Self {
-            outcome: Mutex::new(None),
-            settled: Notify::new(),
-            waiters: AtomicUsize::new(0),
-            aborted: AtomicBool::new(false),
-            mint_abort: StdMutex::new(None),
-        }
-    }
-
-    fn attach_abort(&self, abort: AbortHandle) {
-        *self.mint_abort.lock().expect("mint abort mutex poisoned") = Some(abort);
-    }
-
-    async fn wait(&self) -> MintResult {
-        loop {
-            let notified = self.settled.notified();
-            if let Some(outcome) = self.outcome.lock().await.clone() {
-                return outcome;
-            }
-            notified.await;
-        }
-    }
-}
-
-/// Stable repo-set cache key: `"ALL"` for empty, else sorted deduped ids.
 fn normalize_repository_ids(repository_ids: &[i64]) -> Vec<i64> {
     let mut ids = repository_ids.to_vec();
     ids.sort_unstable();
@@ -602,17 +488,13 @@ fn normalize_repository_ids(repository_ids: &[i64]) -> Vec<i64> {
     ids
 }
 
+/// Repo-set cache key of normalized ids: `"ALL"` for empty, else joined.
 fn repos_key(repository_ids: &[i64]) -> String {
-    let repository_ids = normalize_repository_ids(repository_ids);
     if repository_ids.is_empty() {
-        "ALL".to_string()
-    } else {
-        repository_ids
-            .iter()
-            .map(i64::to_string)
-            .collect::<Vec<_>>()
-            .join(",")
+        return "ALL".to_string();
     }
+    let ids: Vec<String> = repository_ids.iter().map(i64::to_string).collect();
+    ids.join(",")
 }
 
 fn token_key(installation_id: i64, repository_ids: &[i64]) -> String {
@@ -622,28 +504,21 @@ fn token_key(installation_id: i64, repository_ids: &[i64]) -> String {
 #[derive(Default)]
 struct TokenCacheState {
     tokens: HashMap<String, CachedToken>,
-    flights: HashMap<String, Arc<MintFlight>>,
+    // Weak: dropping the last waiter drops the mint, which then never caches.
+    flights: HashMap<String, WeakShared<MintFuture>>,
 }
 
-/// Process-lifetime App-token cache with outcome-bearing per-scope flights.
+/// Process-lifetime App-token cache; callers of one scope share one mint.
 #[derive(Clone)]
 pub struct GithubTokenCache {
     inner: Arc<StdMutex<TokenCacheState>>,
     minter: Arc<TokenMinter>,
-    #[cfg(test)]
-    final_waiter_hook: Arc<StdMutex<Option<Arc<FinalWaiterHook>>>>,
-}
-
-#[cfg(test)]
-struct FinalWaiterHook {
-    decremented: std::sync::mpsc::SyncSender<()>,
-    resume: StdMutex<std::sync::mpsc::Receiver<()>>,
 }
 
 impl Default for GithubTokenCache {
     fn default() -> Self {
         Self {
-            inner: Arc::new(StdMutex::new(TokenCacheState::default())),
+            inner: Arc::default(),
             minter: Arc::new(|creds, installation_id, repository_ids, now| {
                 Box::pin(async move {
                     let scope = (!repository_ids.is_empty()).then_some(repository_ids.as_slice());
@@ -652,8 +527,6 @@ impl Default for GithubTokenCache {
                     Ok(CachedToken { token, expires_at })
                 })
             }),
-            #[cfg(test)]
-            final_waiter_hook: Arc::new(StdMutex::new(None)),
         }
     }
 }
@@ -667,10 +540,10 @@ impl GithubTokenCache {
     pub(crate) fn with_test_minter<F, Fut>(minter: F) -> Self
     where
         F: Fn(AppCreds, i64, Vec<i64>, i64) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<(String, i64), String>> + Send + 'static,
+        Fut: std::future::Future<Output = Result<(String, i64), String>> + Send + 'static,
     {
         Self {
-            inner: Arc::new(StdMutex::new(TokenCacheState::default())),
+            inner: Arc::default(),
             minter: Arc::new(move |creds, installation_id, repository_ids, now| {
                 let future = minter(creds, installation_id, repository_ids, now);
                 Box::pin(async move {
@@ -679,104 +552,48 @@ impl GithubTokenCache {
                         .map(|(token, expires_at)| CachedToken { token, expires_at })
                 })
             }),
-            final_waiter_hook: Arc::new(StdMutex::new(None)),
         }
     }
 
     #[cfg(test)]
-    fn set_final_waiter_hook(&self, hook: Option<Arc<FinalWaiterHook>>) {
-        *self
-            .final_waiter_hook
-            .lock()
-            .expect("final waiter hook mutex poisoned") = hook;
-    }
-
-    #[cfg(test)]
-    fn pause_final_waiter_cleanup(&self) {
-        let hook = self
-            .final_waiter_hook
-            .lock()
-            .expect("final waiter hook mutex poisoned")
-            .clone();
-        if let Some(hook) = hook {
-            hook.decremented
-                .send(())
-                .expect("test must await decrement");
-            hook.resume
-                .lock()
-                .expect("final waiter resume mutex poisoned")
-                .recv()
-                .expect("test must release final waiter cleanup");
-        }
-    }
-
-    #[cfg(test)]
-    async fn test_waiter_count(&self, installation_id: i64, repository_ids: &[i64]) -> usize {
-        let ids = normalize_repository_ids(repository_ids);
-        let key = token_key(installation_id, &ids);
+    fn test_flight(&self, repository_ids: &[i64]) -> Option<Shared<MintFuture>> {
         let state = self.inner.lock().expect("token cache mutex poisoned");
-        state
-            .flights
-            .get(&key)
-            .map_or(0, |flight| flight.waiters.load(Ordering::SeqCst))
+        state.flights.get(&token_key(7, repository_ids))?.upgrade()
     }
 
     #[cfg(test)]
-    async fn test_has_flight(&self, installation_id: i64, repository_ids: &[i64]) -> bool {
-        let key = token_key(installation_id, &normalize_repository_ids(repository_ids));
-        self.inner
-            .lock()
-            .expect("token cache mutex poisoned")
-            .flights
-            .contains_key(&key)
+    fn test_waiter_count(&self, repository_ids: &[i64]) -> usize {
+        let flight = self.test_flight(repository_ids);
+        flight.and_then(|f| f.strong_count()).map_or(0, |n| n - 1)
     }
 
     #[cfg(test)]
-    async fn test_cached_token(
+    fn test_cached_token(&self, repository_ids: &[i64]) -> Option<String> {
+        let state = self.inner.lock().expect("token cache mutex poisoned");
+        let key = token_key(7, repository_ids);
+        state.tokens.get(&key).map(|cached| cached.token.clone())
+    }
+
+    fn start_flight(
         &self,
+        creds: &AppCreds,
         installation_id: i64,
-        repository_ids: &[i64],
-    ) -> Option<String> {
-        let key = token_key(installation_id, &normalize_repository_ids(repository_ids));
-        self.inner
-            .lock()
-            .expect("token cache mutex poisoned")
-            .tokens
-            .get(&key)
-            .map(|token| token.token.clone())
-    }
-
-    async fn valid_token(&self, key: &str, gh_now: i64) -> Option<String> {
-        let state = self.inner.lock().expect("token cache mutex poisoned");
-        state
-            .tokens
-            .get(key)
-            .and_then(|cached| (cached.expires_at - gh_now > 60).then(|| cached.token.clone()))
-    }
-
-    async fn complete_flight(&self, key: String, flight: Arc<MintFlight>, outcome: MintResult) {
-        *flight.outcome.lock().await = Some(outcome.clone());
-        {
-            let mut state = self.inner.lock().expect("token cache mutex poisoned");
-            // A cancelled final waiter removes its flight before aborting the
-            // detached task. Never cache a result after that ownership loss.
-            if !flight.aborted.load(Ordering::SeqCst) {
-                if let Ok(token) = &outcome {
-                    state
-                        .tokens
-                        .retain(|_, cached| cached.expires_at - github_now(now_secs()) > 60);
-                    state.tokens.insert(key.clone(), token.clone());
-                }
-            }
-            if state
-                .flights
-                .get(&key)
-                .is_some_and(|current| Arc::ptr_eq(current, &flight))
-            {
-                state.flights.remove(&key);
-            }
-        }
-        flight.settled.notify_waiters();
+        repository_ids: Vec<i64>,
+        now: i64,
+        key: String,
+    ) -> Shared<MintFuture> {
+        let (minter, inner, creds) = (self.minter.clone(), self.inner.clone(), creds.clone());
+        let flight: MintFuture = Box::pin(async move {
+            let token = minter(creds, installation_id, repository_ids, now).await?;
+            let mut state = inner.lock().expect("token cache mutex poisoned");
+            let gh_now = github_now(now_secs());
+            state
+                .tokens
+                .retain(|_, cached| cached.expires_at - gh_now > 60);
+            state.tokens.insert(key, token.clone());
+            Ok(token)
+        });
+        flight.shared()
     }
 
     /// Return a valid token for one installation and normalized repository scope.
@@ -788,60 +605,34 @@ impl GithubTokenCache {
         repository_ids: &[i64],
     ) -> Result<String, String> {
         let now = now_secs();
-        let gh_now = github_now(now);
         let repository_ids = normalize_repository_ids(repository_ids);
         let key = token_key(installation_id, &repository_ids);
-        if let Some(token) = self.valid_token(&key, gh_now).await {
-            return Ok(token);
-        }
-
-        let (flight, leader) = {
+        let flight = {
             let mut state = self.inner.lock().expect("token cache mutex poisoned");
             if let Some(cached) = state.tokens.get(&key) {
-                if cached.expires_at - gh_now > 60 {
+                if cached.expires_at - github_now(now) > 60 {
                     return Ok(cached.token.clone());
                 }
             }
-            let selected = match state.flights.get(&key) {
-                Some(flight) => (flight.clone(), false),
+            let running = state.flights.get(&key).and_then(WeakShared::upgrade);
+            match running.filter(|flight| flight.peek().is_none()) {
+                Some(flight) => flight,
                 None => {
-                    let flight = Arc::new(MintFlight::new());
-                    state.flights.insert(key.clone(), flight.clone());
-                    (flight, true)
+                    let flight =
+                        self.start_flight(creds, installation_id, repository_ids, now, key.clone());
+                    state.flights.retain(|_, weak| weak.upgrade().is_some());
+                    let weak = flight.downgrade().expect("a fresh flight is unpolled");
+                    state.flights.insert(key, weak);
+                    flight
                 }
-            };
-            // Acquire before releasing the state-selection critical section:
-            // final-waiter cleanup and joins then cannot orphan a newcomer.
-            selected.0.waiters.fetch_add(1, Ordering::SeqCst);
-            selected
+            }
         };
-        let waiter = FlightWaiterGuard {
-            cache: self.clone(),
-            key: key.clone(),
-            flight: flight.clone(),
-        };
-
-        if leader {
-            let cache = self.clone();
-            let creds = creds.clone();
-            let key = key.clone();
-            let flight_for_task = flight.clone();
-            let minter = self.minter.clone();
-            let handle = tokio::spawn(async move {
-                let outcome = minter(creds, installation_id, repository_ids, now).await;
-                cache.complete_flight(key, flight_for_task, outcome).await;
-            });
-            flight.attach_abort(handle.abort_handle());
-        }
-
-        let outcome = flight.wait().await;
-        drop(waiter);
-        outcome.map(|cached| cached.token)
+        flight.await.map(|cached| cached.token)
     }
 }
 
 /// A repository the App is installed on — the universe the canvas pool draws from.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct RepoInfo {
     pub id: i64,
     pub full_name: String,
@@ -849,18 +640,11 @@ pub struct RepoInfo {
 
 #[derive(Deserialize)]
 struct InstallationReposPage {
-    repositories: Vec<RepoEntry>,
+    repositories: Vec<RepoInfo>,
 }
 
-#[derive(Deserialize)]
-struct RepoEntry {
-    id: i64,
-    full_name: String,
-}
-
-/// List every repository the App is installed on, paging 100/page. Mints its
-/// own full-scope token (bypassing the shared cache, so a settings-page
-/// listing can't evict the agents' pool-scoped token).
+/// Every repository the App is installed on. Mints its own uncached
+/// full-scope token so a listing can't evict the agents' pool-scoped one.
 pub async fn list_installation_repositories(
     creds: &AppCreds,
     installation_id: i64,
@@ -868,7 +652,6 @@ pub async fn list_installation_repositories(
 ) -> Result<Vec<RepoInfo>, String> {
     let (token, _) = mint_installation_token(creds, installation_id, None, now).await?;
     let mut out = Vec::new();
-    // 50-page cap guards runaway pagination; `truncated` flags a silent cutoff.
     let mut truncated = true;
     for page in 1..=50 {
         let url = format!(
@@ -880,20 +663,9 @@ pub async fn list_installation_repositories(
             .send()
             .await
             .map_err(|e| format!("request failed: {e}"))?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
-            return Err(format!("repo list returned {status}: {text}"));
-        }
-        let parsed: InstallationReposPage = resp
-            .json()
-            .await
-            .map_err(|e| format!("decode failed: {e}"))?;
+        let parsed: InstallationReposPage = gh_json(resp, "repo list").await?;
         let n = parsed.repositories.len();
-        out.extend(parsed.repositories.into_iter().map(|r| RepoInfo {
-            id: r.id,
-            full_name: r.full_name,
-        }));
+        out.extend(parsed.repositories);
         if n < 100 {
             truncated = false;
             break;
@@ -902,9 +674,8 @@ pub async fn list_installation_repositories(
     if truncated {
         tracing::warn!(
             count = out.len(),
-            "GitHub installation has more repositories than the {}-repo listing cap; \
-             some repos are omitted from the pool picker",
-            out.len()
+            "GitHub installation has more repositories than the listing cap; \
+             some repos are omitted from the pool picker"
         );
     }
     Ok(out)
@@ -968,9 +739,10 @@ pub async fn fetch_app(creds: &AppCreds, now: i64) -> AppProbe {
 }
 
 /// Token owner from `GET /user`, captured when a PAT is saved or probed.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct PatIdentity {
     pub login: String,
+    #[serde(rename = "id", default)]
     pub user_id: Option<i64>,
 }
 
@@ -983,13 +755,6 @@ pub enum PatProbe {
     Invalid,
     /// Transport error, rate limit, 5xx, or decode failure — act on nothing.
     Indeterminate(String),
-}
-
-#[derive(Deserialize)]
-struct PatUserResp {
-    login: String,
-    #[serde(default)]
-    id: Option<i64>,
 }
 
 /// Probe `GET /user` with a PAT. Only 401 maps to `Invalid` — every other
@@ -1011,11 +776,8 @@ pub async fn fetch_pat_user(api_base: &str, token: &str) -> PatProbe {
     if !status.is_success() {
         return PatProbe::Indeterminate(format!("user probe returned {status}"));
     }
-    match resp.json::<PatUserResp>().await {
-        Ok(u) => PatProbe::Valid(PatIdentity {
-            login: u.login,
-            user_id: u.id,
-        }),
+    match resp.json::<PatIdentity>().await {
+        Ok(identity) => PatProbe::Valid(identity),
         Err(e) => PatProbe::Indeterminate(format!("decode failed: {e}")),
     }
 }
@@ -1115,6 +877,17 @@ pub(crate) mod test_support {
         super::GITHUB_CLOCK_OFFSET_SECS.store(secs, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// App `123456` (`saturn-app`) signing with [`TEST_KEY`] against `api_base`.
+    pub(crate) fn app_creds(api_base: &str) -> super::AppCreds {
+        super::AppCreds {
+            app_id: "123456".into(),
+            slug: "saturn-app".into(),
+            private_key_pem: TEST_KEY.into(),
+            api_base: api_base.to_string(),
+            github_base: "https://github.com".into(),
+        }
+    }
+
     // Throwaway 2048-bit RSA key, generated solely for these tests.
     pub(crate) const TEST_KEY: &str = "-----BEGIN PRIVATE KEY-----\n\
 MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQDAN+c2EN/RD7Vg\n\
@@ -1148,20 +921,11 @@ X008IIZD51/mmlfr6+6FKQeB\n\
 
 #[cfg(test)]
 mod tests {
-    use super::test_support::TEST_KEY;
+    use super::test_support::{app_creds, TEST_KEY};
     use super::*;
-    use wiremock::matchers::{method, path};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use wiremock::matchers::{method, path, path_regex};
     use wiremock::{Mock, MockServer, ResponseTemplate};
-
-    fn cfg_for(mock_uri: &str) -> AppCreds {
-        AppCreds {
-            app_id: "123456".into(),
-            slug: "saturn-app".into(),
-            private_key_pem: TEST_KEY.into(),
-            api_base: mock_uri.to_string(),
-            github_base: "https://github.com".into(),
-        }
-    }
 
     fn decode_segment(seg: &str) -> serde_json::Value {
         use base64::Engine;
@@ -1169,6 +933,51 @@ mod tests {
             .decode(seg)
             .expect("base64url");
         serde_json::from_slice(&bytes).expect("json")
+    }
+
+    /// Server whose every access-token mint answers 201 with `token`.
+    async fn token_server(token: &str, expires_at: &str) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"^/app/installations/\d+/access_tokens$"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "token": token,
+                "expires_at": expires_at,
+            })))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    /// JWT claims of the `index`th request's bearer token.
+    async fn jwt_claims(server: &MockServer, index: usize) -> serde_json::Value {
+        let reqs = server.received_requests().await.unwrap();
+        let auth = reqs[index].headers.get("authorization").unwrap();
+        let jwt = auth.to_str().unwrap().strip_prefix("Bearer ").unwrap();
+        decode_segment(jwt.split('.').nth(1).unwrap())
+    }
+
+    fn spawn_mint(
+        cache: &GithubTokenCache,
+        creds: &AppCreds,
+        ids: &'static [i64],
+    ) -> tokio::task::JoinHandle<Result<String, String>> {
+        let (cache, creds) = (cache.clone(), creds.clone());
+        tokio::spawn(async move { cache.get_or_mint(&creds, 7, ids).await })
+    }
+
+    /// Cache plus its mint count; `mint` gets the zero-based call and first repo.
+    fn counting_cache<F, Fut>(mint: F) -> (GithubTokenCache, Arc<AtomicUsize>)
+    where
+        F: Fn(usize, i64) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Result<(String, i64), String>> + Send + 'static,
+    {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let cache = GithubTokenCache::with_test_minter(move |_, _, scope, _| {
+            mint(counter.fetch_add(1, Ordering::SeqCst), scope[0])
+        });
+        (cache, calls)
     }
 
     #[test]
@@ -1235,25 +1044,12 @@ mod tests {
             .mount(&server)
             .await;
 
-        let probe = fetch_app(&cfg_for(&server.uri()), now).await;
+        let probe = fetch_app(&app_creds(&server.uri()), now).await;
         assert!(matches!(probe, AppProbe::Live(_)), "got {probe:?}");
 
         // Retry JWT must carry time claims on GitHub's clock (now + 600).
-        let reqs = server.received_requests().await.unwrap();
-        assert_eq!(reqs.len(), 2);
-        let auth = reqs[1]
-            .headers
-            .get("authorization")
-            .unwrap()
-            .to_str()
-            .unwrap();
-        let claims = decode_segment(
-            auth.strip_prefix("Bearer ")
-                .expect("bearer prefix")
-                .split('.')
-                .nth(1)
-                .unwrap(),
-        );
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+        let claims = jwt_claims(&server, 1).await;
         assert_eq!(claims["iat"].as_i64().unwrap(), now + 600 - 60);
         assert_eq!(claims["exp"].as_i64().unwrap(), now + 600 + 540);
         test_support::set_clock_offset(0);
@@ -1270,7 +1066,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(401).insert_header("date", http_date(now).as_str()))
             .mount(&server)
             .await;
-        let probe = fetch_app(&cfg_for(&server.uri()), now).await;
+        let probe = fetch_app(&app_creds(&server.uri()), now).await;
         assert!(matches!(probe, AppProbe::Gone), "got {probe:?}");
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
@@ -1297,7 +1093,7 @@ mod tests {
             })))
             .mount(&server)
             .await;
-        let (token, _) = mint_installation_token(&cfg_for(&server.uri()), 42, None, now)
+        let (token, _) = mint_installation_token(&app_creds(&server.uri()), 42, None, now)
             .await
             .expect("mint");
         assert_eq!(token, "ghs_after_skew");
@@ -1306,81 +1102,69 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mint_sends_app_jwt_and_parses_expiry() {
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/app/installations/42/access_tokens"))
-            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
-                "token": "ghs_minted",
-                "expires_at": "2026-06-17T01:00:00Z",
-            })))
-            .mount(&server)
-            .await;
-
-        let cfg = cfg_for(&server.uri());
+    async fn mint_sends_app_jwt_parses_expiry_and_scopes_to_repository_ids() {
+        let server = token_server("ghs_minted", "2026-06-17T01:00:00Z").await;
+        let cfg = app_creds(&server.uri());
         let (token, expires_at) = mint_installation_token(&cfg, 42, None, 1_000_000)
             .await
             .expect("mint");
         assert_eq!(token, "ghs_minted");
         // 2026-06-17T01:00:00Z == 1781658000
         assert_eq!(expires_at, 1_781_658_000);
+        assert_eq!(jwt_claims(&server, 0).await["iss"], "123456");
 
-        let reqs = server.received_requests().await.unwrap();
-        let auth = reqs[0]
-            .headers
-            .get("authorization")
-            .unwrap()
-            .to_str()
-            .unwrap();
-        let jwt = auth.strip_prefix("Bearer ").expect("bearer prefix");
-        let claims = decode_segment(jwt.split('.').nth(1).unwrap());
-        assert_eq!(claims["iss"], "123456");
-    }
-
-    #[tokio::test]
-    async fn mint_scopes_to_repository_ids_when_given() {
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/app/installations/42/access_tokens"))
-            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
-                "token": "ghs_scoped",
-                "expires_at": "2026-06-17T01:00:00Z",
-            })))
-            .mount(&server)
-            .await;
-
-        let cfg = cfg_for(&server.uri());
-        let ids = vec![555_i64, 777];
-        mint_installation_token(&cfg, 42, Some(&ids), 1_000_000)
+        mint_installation_token(&cfg, 42, Some(&[555, 777]), 1_000_000)
             .await
             .expect("mint");
-
         let reqs = server.received_requests().await.unwrap();
-        let body: serde_json::Value = serde_json::from_slice(&reqs[0].body).unwrap();
+        for req in &reqs {
+            assert_eq!(req.url.path(), "/app/installations/42/access_tokens");
+        }
+        let full: serde_json::Value = serde_json::from_slice(&reqs[0].body).unwrap();
+        assert_eq!(full, serde_json::json!({}));
+        let body: serde_json::Value = serde_json::from_slice(&reqs[1].body).unwrap();
         assert_eq!(body["repository_ids"], serde_json::json!([555, 777]));
-        // Full-installation field must be absent when scoping.
         assert!(body.get("repositories").is_none());
     }
 
     #[test]
     fn repos_key_is_order_independent_and_dedups() {
-        assert_eq!(repos_key(&[]), "ALL");
-        assert_eq!(repos_key(&[3, 1, 2]), repos_key(&[2, 3, 1]));
-        assert_eq!(repos_key(&[5, 5, 1]), "1,5");
+        let key = |ids: &[i64]| repos_key(&normalize_repository_ids(ids));
+        assert_eq!(key(&[]), "ALL");
+        assert_eq!(key(&[3, 1, 2]), key(&[2, 3, 1]));
+        assert_eq!(key(&[5, 5, 1]), "1,5");
     }
 
     #[tokio::test]
-    async fn mint_surfaces_http_error() {
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .respond_with(ResponseTemplate::new(404).set_body_string("not found"))
+    async fn http_errors_name_the_call_and_only_a_scoped_422_rejects_the_scope() {
+        for (status, scope, prefix) in [
+            (404, None, "token mint returned 404"),
+            (422, None, "token mint returned 422"),
+            (404, Some(&[1][..]), "token mint returned 404"),
+            (422, Some(&[1][..]), SCOPE_REJECTED),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(status).set_body_string("nope"))
+                .mount(&server)
+                .await;
+            let err = mint_installation_token(&app_creds(&server.uri()), 42, scope, 1_000_000)
+                .await
+                .unwrap_err();
+            assert!(err.starts_with(prefix) && err.ends_with(": nope"), "{err}");
+            assert_eq!(is_scope_rejection(&err), prefix == SCOPE_REJECTED, "{err}");
+        }
+
+        let server = token_server("ghs_list", "2099-01-01T00:00:00Z").await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(500))
             .mount(&server)
             .await;
-        let cfg = cfg_for(&server.uri());
-        let err = mint_installation_token(&cfg, 42, None, 1_000_000)
-            .await
-            .unwrap_err();
-        assert!(err.contains("404"), "error should carry status: {err}");
+        let creds = app_creds(&server.uri());
+        let err = fetch_installation(&creds, 42, 1_000_000).await.err();
+        assert!(err.unwrap().starts_with("installation fetch returned 500"));
+        let err = list_installation_repositories(&creds, 42, 1_000_000).await;
+        assert!(err.unwrap_err().starts_with("repo list returned 500"));
     }
 
     #[tokio::test]
@@ -1403,7 +1187,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let cfg = cfg_for(&server.uri());
+        let cfg = app_creds(&server.uri());
         let meta = fetch_installation(&cfg, 42, 1_000_000)
             .await
             .expect("fetch");
@@ -1415,62 +1199,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cache_reuses_token_within_ttl_but_remints_when_stale() {
-        // Far-future expiry: second call must hit the cache (1 mint total).
-        let fresh = MockServer::start().await;
-        Mock::given(method("POST"))
-            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
-                "token": "ghs_fresh",
-                "expires_at": "2099-01-01T00:00:00Z",
-            })))
-            .mount(&fresh)
-            .await;
-        let cfg = cfg_for(&fresh.uri());
+    async fn cache_reuses_token_per_installation_and_scope_until_near_expiry() {
+        let fresh = token_server("ghs_fresh", "2099-01-01T00:00:00Z").await;
+        let cfg = app_creds(&fresh.uri());
         let cache = GithubTokenCache::new();
+        let mints = || async { fresh.received_requests().await.unwrap().len() };
         assert_eq!(cache.get_or_mint(&cfg, 7, &[]).await.unwrap(), "ghs_fresh");
         assert_eq!(cache.get_or_mint(&cfg, 7, &[]).await.unwrap(), "ghs_fresh");
-        assert_eq!(fresh.received_requests().await.unwrap().len(), 1);
-
-        // A different installation id forces a re-mint even though one is cached.
+        assert_eq!(mints().await, 1);
         assert_eq!(cache.get_or_mint(&cfg, 8, &[]).await.unwrap(), "ghs_fresh");
-        assert_eq!(fresh.received_requests().await.unwrap().len(), 2);
-    }
-
-    #[tokio::test]
-    async fn cache_remints_when_repo_scope_changes() {
-        let fresh = MockServer::start().await;
-        Mock::given(method("POST"))
-            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
-                "token": "ghs_pool",
-                "expires_at": "2099-01-01T00:00:00Z",
-            })))
-            .mount(&fresh)
-            .await;
-        let cfg = cfg_for(&fresh.uri());
+        assert_eq!(mints().await, 2, "another installation re-mints");
         let cache = GithubTokenCache::new();
-        // Pool [1,2] caches; same pool (reordered) reuses; a different pool re-mints.
         cache.get_or_mint(&cfg, 7, &[1, 2]).await.unwrap();
         cache.get_or_mint(&cfg, 7, &[2, 1]).await.unwrap();
-        assert_eq!(fresh.received_requests().await.unwrap().len(), 1);
+        assert_eq!(mints().await, 3, "a reordered pool reuses the scope");
         cache.get_or_mint(&cfg, 7, &[1, 2, 3]).await.unwrap();
-        assert_eq!(fresh.received_requests().await.unwrap().len(), 2);
-        // Widening back to the full installation also re-mints.
+        assert_eq!(mints().await, 4, "a different pool re-mints");
         cache.get_or_mint(&cfg, 7, &[]).await.unwrap();
-        assert_eq!(fresh.received_requests().await.unwrap().len(), 3);
-    }
+        assert_eq!(
+            mints().await,
+            5,
+            "widening to the full installation re-mints"
+        );
 
-    #[tokio::test]
-    async fn cache_remints_when_token_near_expiry() {
-        // Already-expired token: every call must re-mint (no caching benefit).
-        let stale = MockServer::start().await;
-        Mock::given(method("POST"))
-            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
-                "token": "ghs_stale",
-                "expires_at": "2000-01-01T00:00:00Z",
-            })))
-            .mount(&stale)
-            .await;
-        let cfg = cfg_for(&stale.uri());
+        let stale = token_server("ghs_stale", "2000-01-01T00:00:00Z").await;
+        let cfg = app_creds(&stale.uri());
         let cache = GithubTokenCache::new();
         cache.get_or_mint(&cfg, 7, &[]).await.unwrap();
         cache.get_or_mint(&cfg, 7, &[]).await.unwrap();
@@ -1479,16 +1232,7 @@ mod tests {
 
     #[tokio::test]
     async fn list_repositories_pages_and_parses() {
-        let server = MockServer::start().await;
-        // Token mint (full scope) for the listing call.
-        Mock::given(method("POST"))
-            .and(path("/app/installations/42/access_tokens"))
-            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
-                "token": "ghs_list",
-                "expires_at": "2099-01-01T00:00:00Z",
-            })))
-            .mount(&server)
-            .await;
+        let server = token_server("ghs_list", "2099-01-01T00:00:00Z").await;
         Mock::given(method("GET"))
             .and(path("/installation/repositories"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -1501,7 +1245,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let cfg = cfg_for(&server.uri());
+        let cfg = app_creds(&server.uri());
         let repos = list_installation_repositories(&cfg, 42, 1_000_000)
             .await
             .expect("list");
@@ -1520,18 +1264,6 @@ mod tests {
         );
     }
 
-    async fn empty_pool() -> (tempfile::TempDir, SqlitePool) {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("t.db");
-        let cfg = crate::config::DatabaseConfig {
-            path: path.to_string_lossy().into_owned(),
-            ..Default::default()
-        };
-        let pool = crate::create_pool(&cfg).await.unwrap();
-        crate::run_migrations(&pool).await.unwrap();
-        (dir, pool)
-    }
-
     fn cred_key() -> CredentialKey {
         CredentialKey::from_secret("unit-test-credential-key-32-bytes-minimum")
     }
@@ -1544,19 +1276,6 @@ mod tests {
             private_key: Some(TEST_KEY.into()),
             callback_url: Some("http://localhost/cb".into()),
             post_auth_redirect: Some("http://localhost/".into()),
-            github_base: "https://github.com".into(),
-            api_base: "https://api.github.com".into(),
-            ..Default::default()
-        }
-    }
-
-    fn bare_config() -> GithubConfig {
-        GithubConfig {
-            app_id: None,
-            app_slug: None,
-            private_key: None,
-            callback_url: None,
-            post_auth_redirect: None,
             github_base: "https://github.com".into(),
             api_base: "https://api.github.com".into(),
             ..Default::default()
@@ -1672,14 +1391,14 @@ mod tests {
 
     #[tokio::test]
     async fn resolve_not_provisioned_when_nothing_set() {
-        let (_d, pool) = empty_pool().await;
-        let r = resolve_app_credentials(&pool, &bare_config(), &cred_key()).await;
+        let pool = crate::test_support::pool().await;
+        let r = resolve_app_credentials(&pool, &GithubConfig::default(), &cred_key()).await;
         assert!(matches!(r, Resolve::NotProvisioned));
     }
 
     #[tokio::test]
     async fn resolve_falls_back_to_config_when_no_row() {
-        let (_d, pool) = empty_pool().await;
+        let pool = crate::test_support::pool().await;
         match resolve_app_credentials(&pool, &config_with_app(), &cred_key()).await {
             Resolve::Resolved(c) => {
                 assert_eq!(c.app_id, "999");
@@ -1695,7 +1414,7 @@ mod tests {
 
     #[tokio::test]
     async fn resolve_prefers_db_row_over_config() {
-        let (_d, pool) = empty_pool().await;
+        let pool = crate::test_support::pool().await;
         let key = cred_key();
         store_captured_app(
             &pool,
@@ -1719,7 +1438,7 @@ mod tests {
 
     #[tokio::test]
     async fn store_captured_app_encrypts_every_secret_round_trip() {
-        let (_d, pool) = empty_pool().await;
+        let pool = crate::test_support::pool().await;
         let key = cred_key();
         store_captured_app(&pool, &key, &captured(7, "app"), "manifest", None)
             .await
@@ -1756,7 +1475,7 @@ mod tests {
 
     #[tokio::test]
     async fn resolve_unreadable_on_key_mismatch_never_falls_back() {
-        let (_d, pool) = empty_pool().await;
+        let pool = crate::test_support::pool().await;
         store_captured_app(&pool, &cred_key(), &captured(1, "s"), "manifest", None)
             .await
             .unwrap();
@@ -1780,7 +1499,7 @@ mod tests {
             })))
             .mount(&server)
             .await;
-        match fetch_app(&cfg_for(&server.uri()), 1_000_000).await {
+        match fetch_app(&app_creds(&server.uri()), 1_000_000).await {
             AppProbe::Live(info) => {
                 assert_eq!(info.slug, "saturn-app");
                 assert_eq!(info.owner_login.as_deref(), Some("acme-org"));
@@ -1798,7 +1517,7 @@ mod tests {
                 .respond_with(ResponseTemplate::new(gone_status))
                 .mount(&server)
                 .await;
-            let probe = fetch_app(&cfg_for(&server.uri()), 1_000_000).await;
+            let probe = fetch_app(&app_creds(&server.uri()), 1_000_000).await;
             assert!(
                 matches!(probe, AppProbe::Gone),
                 "{gone_status} must be Gone"
@@ -1810,13 +1529,13 @@ mod tests {
             .respond_with(ResponseTemplate::new(500))
             .mount(&server)
             .await;
-        let probe = fetch_app(&cfg_for(&server.uri()), 1_000_000).await;
+        let probe = fetch_app(&app_creds(&server.uri()), 1_000_000).await;
         assert!(
             matches!(probe, AppProbe::Indeterminate(_)),
             "5xx must be Indeterminate, never Gone"
         );
         // Unroutable host: transport error, likewise never Gone.
-        let probe = fetch_app(&cfg_for("http://127.0.0.1:1"), 1_000_000).await;
+        let probe = fetch_app(&app_creds("http://127.0.0.1:1"), 1_000_000).await;
         assert!(matches!(probe, AppProbe::Indeterminate(_)));
     }
 
@@ -1840,7 +1559,7 @@ mod tests {
             ])))
             .mount(&server)
             .await;
-        let list = list_app_installations(&cfg_for(&server.uri()), 1_000_000)
+        let list = list_app_installations(&app_creds(&server.uri()), 1_000_000)
             .await
             .expect("list");
         assert_eq!(
@@ -1890,7 +1609,7 @@ mod tests {
             ])))
             .mount(&server)
             .await;
-        let list = list_app_installations(&cfg_for(&server.uri()), 1_000_000)
+        let list = list_app_installations(&app_creds(&server.uri()), 1_000_000)
             .await
             .expect("list");
         assert_eq!(list.len(), 101);
@@ -1906,42 +1625,25 @@ mod tests {
                 .respond_with(ResponseTemplate::new(status))
                 .mount(&server)
                 .await;
-            let r = delete_installation(&cfg_for(&server.uri()), 42, 1_000_000).await;
+            let r = delete_installation(&app_creds(&server.uri()), 42, 1_000_000).await;
             assert_eq!(r.is_ok(), ok, "status {status}");
         }
     }
 
     #[tokio::test]
     async fn cache_does_not_serialize_mints_for_distinct_scopes() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use tokio::sync::Barrier;
-
-        let calls = Arc::new(AtomicUsize::new(0));
-        let both_entered = Arc::new(Barrier::new(3));
-        let cache = GithubTokenCache::with_test_minter({
-            let calls = calls.clone();
-            let both_entered = both_entered.clone();
-            move |_, _, scope, _| {
-                let calls = calls.clone();
-                let both_entered = both_entered.clone();
-                async move {
-                    calls.fetch_add(1, Ordering::SeqCst);
-                    both_entered.wait().await;
-                    Ok((format!("token-{}", scope[0]), i64::MAX))
-                }
+        let both_entered = Arc::new(tokio::sync::Barrier::new(3));
+        let entered = both_entered.clone();
+        let (cache, calls) = counting_cache(move |_, repo| {
+            let entered = entered.clone();
+            async move {
+                entered.wait().await;
+                Ok((format!("token-{repo}"), i64::MAX))
             }
         });
-        let cfg = cfg_for("http://unused");
-        let a = tokio::spawn({
-            let cache = cache.clone();
-            let cfg = cfg.clone();
-            async move { cache.get_or_mint(&cfg, 7, &[1]).await }
-        });
-        let b = tokio::spawn({
-            let cache = cache.clone();
-            let cfg = cfg.clone();
-            async move { cache.get_or_mint(&cfg, 7, &[2]).await }
-        });
+        let cfg = app_creds("http://unused");
+        let a = spawn_mint(&cache, &cfg, &[1]);
+        let b = spawn_mint(&cache, &cfg, &[2]);
         tokio::time::timeout(std::time::Duration::from_secs(1), both_entered.wait())
             .await
             .expect("distinct scopes must enter their mints concurrently");
@@ -1953,7 +1655,7 @@ mod tests {
     async fn wait_for_waiters(cache: &GithubTokenCache, expected: usize) {
         tokio::time::timeout(std::time::Duration::from_secs(1), async {
             loop {
-                if cache.test_waiter_count(7, &[1, 2]).await == expected {
+                if cache.test_waiter_count(&[1, 2]) == expected {
                     return;
                 }
                 tokio::task::yield_now().await;
@@ -1973,37 +1675,22 @@ mod tests {
 
     #[tokio::test]
     async fn last_waiter_cancellation_reaps_mint_without_late_cache_and_allows_retry() {
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-        use tokio::sync::Barrier;
-
-        let calls = Arc::new(AtomicUsize::new(0));
-        let entered = Arc::new(Barrier::new(2));
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let cache = GithubTokenCache::with_test_minter({
-            let calls = calls.clone();
-            let entered = entered.clone();
-            let cancelled = cancelled.clone();
-            move |_, _, _, _| {
-                let calls = calls.clone();
-                let entered = entered.clone();
-                let cancelled = cancelled.clone();
-                async move {
-                    if calls.fetch_add(1, Ordering::SeqCst) == 0 {
-                        let _drop_signal = DropSignal(cancelled);
-                        entered.wait().await;
-                        std::future::pending::<Result<(String, i64), String>>().await
-                    } else {
-                        Ok(("retry-token".into(), i64::MAX))
-                    }
+        let entered = Arc::new(tokio::sync::Barrier::new(2));
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let shared = (entered.clone(), cancelled.clone());
+        let (cache, calls) = counting_cache(move |call, _| {
+            let (entered, cancelled) = shared.clone();
+            async move {
+                if call == 0 {
+                    let _drop_signal = DropSignal(cancelled);
+                    entered.wait().await;
+                    std::future::pending::<()>().await;
                 }
+                Ok(("retry-token".into(), i64::MAX))
             }
         });
-        let creds = cfg_for("http://unused");
-        let waiter = tokio::spawn({
-            let cache = cache.clone();
-            let creds = creds.clone();
-            async move { cache.get_or_mint(&creds, 7, &[1, 2]).await }
-        });
+        let creds = app_creds("http://unused");
+        let waiter = spawn_mint(&cache, &creds, &[1, 2]);
         tokio::time::timeout(std::time::Duration::from_secs(1), entered.wait())
             .await
             .expect("mint entered deterministic barrier");
@@ -2018,83 +1705,17 @@ mod tests {
         })
         .await
         .expect("last waiter must cancel and reap detached mint");
-        assert!(!cache.test_has_flight(7, &[1, 2]).await);
-        assert_eq!(cache.test_cached_token(7, &[1, 2]).await, None);
+        assert!(cache.test_flight(&[1, 2]).is_none());
+        assert_eq!(cache.test_cached_token(&[1, 2]), None);
         assert_eq!(
             cache.get_or_mint(&creds, 7, &[2, 1]).await.unwrap(),
             "retry-token"
         );
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         assert_eq!(
-            cache.test_cached_token(7, &[1, 2]).await.as_deref(),
+            cache.test_cached_token(&[1, 2]).as_deref(),
             Some("retry-token")
         );
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn renewed_waiter_after_final_decrement_keeps_shared_mint_alive() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::mpsc::sync_channel;
-        use tokio::sync::{Barrier, Semaphore};
-
-        let calls = Arc::new(AtomicUsize::new(0));
-        let entered = Arc::new(Barrier::new(2));
-        let release = Arc::new(Semaphore::new(0));
-        let cache = GithubTokenCache::with_test_minter({
-            let calls = calls.clone();
-            let entered = entered.clone();
-            let release = release.clone();
-            move |_, _, _, _| {
-                let calls = calls.clone();
-                let entered = entered.clone();
-                let release = release.clone();
-                async move {
-                    calls.fetch_add(1, Ordering::SeqCst);
-                    entered.wait().await;
-                    release.acquire().await.unwrap().forget();
-                    Ok(("shared-token".to_string(), i64::MAX))
-                }
-            }
-        });
-        let creds = cfg_for("http://unused");
-        let leader = tokio::spawn({
-            let cache = cache.clone();
-            let creds = creds.clone();
-            async move { cache.get_or_mint(&creds, 7, &[1, 2]).await }
-        });
-        entered.wait().await;
-
-        let (decremented_tx, decremented_rx) = sync_channel(1);
-        let (resume_tx, resume_rx) = sync_channel(1);
-        cache.set_final_waiter_hook(Some(Arc::new(FinalWaiterHook {
-            decremented: decremented_tx,
-            resume: StdMutex::new(resume_rx),
-        })));
-        leader.abort();
-        decremented_rx
-            .recv()
-            .expect("final decrement must pause before cache cleanup");
-
-        let follower = tokio::spawn({
-            let cache = cache.clone();
-            let creds = creds.clone();
-            async move { cache.get_or_mint(&creds, 7, &[2, 1]).await }
-        });
-        wait_for_waiters(&cache, 1).await;
-        cache.set_final_waiter_hook(None);
-        resume_tx.send(()).expect("release final cleanup");
-        assert!(leader.await.unwrap_err().is_cancelled());
-
-        release.add_permits(1);
-        assert_eq!(
-            tokio::time::timeout(std::time::Duration::from_secs(1), follower)
-                .await
-                .expect("renewed waiter must not hang")
-                .unwrap()
-                .unwrap(),
-            "shared-token"
-        );
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
@@ -2104,8 +1725,6 @@ mod tests {
         use axum::response::{IntoResponse, Response};
         use axum::routing::post;
         use axum::Router;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::Mutex as StdMutex;
         use tokio::sync::{Barrier, Semaphore};
 
         #[derive(Clone)]
@@ -2149,25 +1768,20 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
         let cache = GithubTokenCache::new();
-        let creds = cfg_for(&format!("http://{address}"));
-        let first = tokio::spawn({
-            let cache = cache.clone();
-            let creds = creds.clone();
-            async move { cache.get_or_mint(&creds, 7, &[2, 1]).await }
-        });
+        let creds = app_creds(&format!("http://{address}"));
+        let first = spawn_mint(&cache, &creds, &[2, 1]);
         state.entered.wait().await;
-        let second = tokio::spawn({
-            let cache = cache.clone();
-            let creds = creds.clone();
-            async move { cache.get_or_mint(&creds, 7, &[1, 2]).await }
-        });
+        let second = spawn_mint(&cache, &creds, &[1, 2]);
         wait_for_waiters(&cache, 2).await;
+        // A lingering waiter keeps the failed flight upgradable.
+        let held = cache.test_flight(&[1, 2]).expect("flight is running");
         state.release.add_permits(1);
         let first_error = first.await.unwrap().unwrap_err();
         let second_error = second.await.unwrap().unwrap_err();
         assert_eq!(first_error, second_error);
         assert!(first_error.contains("500"));
         assert_eq!(state.calls.load(Ordering::SeqCst), 1);
+        assert!(held.peek().is_some_and(|result| result.is_err()));
 
         assert_eq!(
             cache.get_or_mint(&creds, 7, &[1, 2]).await.unwrap(),
@@ -2186,40 +1800,21 @@ mod tests {
 
     #[tokio::test]
     async fn cancelling_leading_waiter_does_not_cancel_shared_mint() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use tokio::sync::{Barrier, Semaphore};
-
-        let calls = Arc::new(AtomicUsize::new(0));
-        let entered = Arc::new(Barrier::new(2));
-        let release = Arc::new(Semaphore::new(0));
-        let cache = GithubTokenCache::with_test_minter({
-            let calls = calls.clone();
-            let entered = entered.clone();
-            let release = release.clone();
-            move |_, _, _, _| {
-                let calls = calls.clone();
-                let entered = entered.clone();
-                let release = release.clone();
-                async move {
-                    calls.fetch_add(1, Ordering::SeqCst);
-                    entered.wait().await;
-                    release.acquire().await.unwrap().forget();
-                    Ok(("shared-token".to_string(), i64::MAX))
-                }
+        let entered = Arc::new(tokio::sync::Barrier::new(2));
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+        let shared = (entered.clone(), release.clone());
+        let (cache, calls) = counting_cache(move |_, _| {
+            let (entered, release) = shared.clone();
+            async move {
+                entered.wait().await;
+                release.acquire().await.unwrap().forget();
+                Ok(("shared-token".into(), i64::MAX))
             }
         });
-        let creds = cfg_for("http://unused");
-        let leader = tokio::spawn({
-            let cache = cache.clone();
-            let creds = creds.clone();
-            async move { cache.get_or_mint(&creds, 7, &[1, 2]).await }
-        });
+        let creds = app_creds("http://unused");
+        let leader = spawn_mint(&cache, &creds, &[1, 2]);
         entered.wait().await;
-        let follower = tokio::spawn({
-            let cache = cache.clone();
-            let creds = creds.clone();
-            async move { cache.get_or_mint(&creds, 7, &[2, 1]).await }
-        });
+        let follower = spawn_mint(&cache, &creds, &[2, 1]);
         wait_for_waiters(&cache, 2).await;
         leader.abort();
         assert!(leader.await.unwrap_err().is_cancelled());

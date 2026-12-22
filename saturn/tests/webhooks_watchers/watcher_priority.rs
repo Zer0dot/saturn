@@ -1,189 +1,118 @@
 //! Persisted priority tool contract, catalog installation, and curated REST visibility.
-use saturn::config::Config;
+use crate::common::{create_test_agent, exec, exec_tool, scalar, test_pool, Api, ToolResultExt};
+use crate::support::*;
+use saturn::api::integrations::WatcherConfig;
 use saturn::db;
-use saturn::tools::{execute_tool, ToolContext, ToolResult};
+use saturn::tools::ToolResult;
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
-use std::collections::HashMap;
-use tokio::sync::broadcast;
 
-pub(super) async fn call(pool: &SqlitePool, agent_id: &str, tool: &str, args: Value) -> ToolResult {
-    let config = Config::default();
-    let ctx = ToolContext {
-        pool,
-        agent_id,
-        config: &config.tools,
-        workspace: &config.workspace,
-        limits: &config.limits,
-        skills: &config.skills,
-        mcp_config: &config.mcp,
-        api: &config.api,
-        events: &broadcast::channel(32).0,
-        sandbox: &Default::default(),
-        protected_paths: &Default::default(),
-        uploads_dir: ".",
-        injected_integrations: &[],
-        resolved_tiers: &config.resolve_tiers().unwrap(),
-        workspace_dir: None,
-        shared_dir: None,
-        github: None,
-        github_config: &config.github,
-        credential_key: &saturn::credentials::CredentialKey::from_secret("synthetic-test-key"),
-        mcp: &saturn::mcp::McpSupervisor::new(pool.clone(), Default::default()),
-        demos: Default::default(),
-        mcp_namespace_map: &HashMap::new(),
-        ephemeral_parent_id: None,
-        is_skill_scout: false,
-        interrupt_map: &Default::default(),
-        sync_parked: &saturn::skills::sync_wait::new_parked(),
-        watcher_runtime: &saturn::watcher::WatcherRuntime::new(),
-    };
-    execute_tool(&ctx, tool, &args).await
-}
-
-fn success(result: ToolResult) -> Value {
-    match result {
-        ToolResult::Success(value) => value,
-        ToolResult::Error(error) => panic!("expected success: {error}"),
-        _ => panic!("unexpected binary success"),
-    }
-}
-fn failure(result: ToolResult) {
-    match result {
-        ToolResult::Error(error) => assert!(error.contains("requires persistent: true"), "{error}"),
-        _ => panic!("expected validation error, got success"),
-    }
-}
 async fn owner(pool: &SqlitePool) -> String {
-    crate::common::create_test_agent(pool, "owner", None)
-        .await
-        .id
+    create_test_agent(pool, "owner", None).await.id
 }
 async fn create(pool: &SqlitePool, agent: &str, extra: Value) -> Value {
-    let mut args = json!({"name":"watch", "poll_command":"echo event", "interval_seconds":30, "on_fire_message":"handle {stdout}"});
+    let mut args = json!({
+        "name": "watch", "poll_command": "echo event",
+        "interval_seconds": 30, "on_fire_message": "handle {stdout}",
+    });
     args.as_object_mut()
         .unwrap()
         .extend(extra.as_object().unwrap().clone());
-    success(call(pool, agent, "create_watcher", args).await)
+    exec_tool(pool, agent, "create_watcher", args).await.ok()
 }
 #[tokio::test]
 async fn priority_requires_persistent_before_creation_side_effects() {
-    let pool = crate::common::test_pool().await;
+    let pool = test_pool().await;
     let agent = owner(&pool).await;
-    failure(call(&pool,&agent,"create_watcher",json!({"name":"invalid","poll_command":"echo event","interval_seconds":30,"on_fire_message":"event", "priority":true, "env_credentials_to_collect":[{"name":"TOKEN","prompt":"synthetic prompt"}]})).await);
+    let args = json!({
+        "name": "invalid", "poll_command": "echo event",
+        "interval_seconds": 30, "on_fire_message": "event", "priority": true,
+        "env_credentials_to_collect": [{"name": "TOKEN", "prompt": "synthetic prompt"}],
+    });
+    let error = exec_tool(&pool, &agent, "create_watcher", args).await.err();
+    assert!(error.contains("requires persistent: true"), "{error}");
     assert!(db::get_integrations_for_agent(&pool, &agent)
         .await
         .unwrap()
         .is_empty());
-    let callbacks: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM callbacks")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert_eq!(callbacks, 0);
+    assert_eq!(
+        scalar::<i64>(&pool, "SELECT COUNT(*) FROM callbacks", &[]).await,
+        0
+    );
 }
+/// Every update validates the effective (persistent, priority) pair and either
+/// commits it whole or changes nothing; `list_watchers` reports the stored pair.
 #[tokio::test]
 async fn create_update_list_persist_priority_and_validate_effective_pair_atomically() {
-    let pool = crate::common::test_pool().await;
+    let pool = test_pool().await;
     let agent = owner(&pool).await;
     let created = create(&pool, &agent, json!({})).await;
     let id = created["integration_id"].as_str().unwrap();
-    let before = db::get_integration(&pool, id).await.unwrap().unwrap();
-    assert_eq!(before.config["priority"], false);
-    assert_eq!(before.config["persistent"], false);
-    failure(
-        call(
-            &pool,
-            &agent,
-            "update_watcher",
-            json!({"integration_id":id,"priority":true,"description":"must not commit"}),
-        )
-        .await,
-    );
+    let initial = integration_row(&pool, id).await.config;
     assert_eq!(
-        db::get_integration(&pool, id)
+        (&initial["persistent"], &initial["priority"]),
+        (&json!(false), &json!(false))
+    );
+    for (mut args, accepted, persistent, priority) in [
+        (
+            json!({"priority":true,"description":"must not commit"}),
+            false,
+            false,
+            false,
+        ),
+        (json!({"persistent":true,"priority":true}), true, true, true),
+        (json!({"persistent":false}), false, true, true),
+        (json!({"priority":false}), true, true, false),
+        (json!({"persistent":false}), true, false, false),
+        (json!({"persistent":true,"priority":true}), true, true, true),
+        (
+            json!({"persistent":false,"priority":false}),
+            true,
+            false,
+            false,
+        ),
+    ] {
+        let before = integration_row(&pool, id).await.config;
+        args["integration_id"] = json!(id);
+        let result = exec_tool(&pool, &agent, "update_watcher", args.clone()).await;
+        let after = integration_row(&pool, id).await.config;
+        let outcome = match result {
+            ToolResult::Error(error) => Err(error),
+            other => Ok(other.ok()),
+        };
+        assert_eq!(outcome.is_ok(), accepted, "{args}: {outcome:?}");
+        if let Err(error) = outcome {
+            assert!(
+                error.contains("requires persistent: true"),
+                "{args}: {error}"
+            );
+            assert_eq!(after, before, "rejected update commits nothing: {args}");
+        }
+        let pair = (json!(persistent), json!(priority));
+        assert_eq!(
+            (after["persistent"].clone(), after["priority"].clone()),
+            pair,
+            "{args}"
+        );
+        let listed = exec_tool(&pool, &agent, "list_watchers", json!({}))
             .await
-            .unwrap()
-            .unwrap()
-            .config,
-        before.config
-    );
-    success(
-        call(
-            &pool,
-            &agent,
-            "update_watcher",
-            json!({"integration_id":id,"persistent":true,"priority":true}),
-        )
-        .await,
-    );
-    failure(
-        call(
-            &pool,
-            &agent,
-            "update_watcher",
-            json!({"integration_id":id,"persistent":false}),
-        )
-        .await,
-    );
-    let listed = success(call(&pool, &agent, "list_watchers", json!({})).await);
-    assert_eq!(listed["watchers"][0]["priority"], true);
-    assert_eq!(listed["watchers"][0]["persistent"], true);
-    success(
-        call(
-            &pool,
-            &agent,
-            "update_watcher",
-            json!({"integration_id":id,"priority":false}),
-        )
-        .await,
-    );
-    let normal = db::get_integration(&pool, id).await.unwrap().unwrap();
-    assert_eq!(normal.config["priority"], false);
-    assert_eq!(normal.config["persistent"], true);
-    success(
-        call(
-            &pool,
-            &agent,
-            "update_watcher",
-            json!({"integration_id":id,"persistent":false}),
-        )
-        .await,
-    );
-    success(
-        call(
-            &pool,
-            &agent,
-            "update_watcher",
-            json!({"integration_id":id,"persistent":true,"priority":true}),
-        )
-        .await,
-    );
-    success(
-        call(
-            &pool,
-            &agent,
-            "update_watcher",
-            json!({"integration_id":id,"persistent":false,"priority":false}),
-        )
-        .await,
-    );
+            .ok();
+        let shown = &listed["watchers"][0];
+        assert_eq!(
+            (shown["persistent"].clone(), shown["priority"].clone()),
+            pair,
+            "{args}"
+        );
+    }
 }
 #[tokio::test]
 async fn explicit_priority_create_round_trips_and_legacy_json_stays_normal() {
-    let pool = crate::common::test_pool().await;
+    let pool = test_pool().await;
     let agent = owner(&pool).await;
     let created = create(&pool, &agent, json!({"persistent":true,"priority":true})).await;
-    let id = created["integration_id"].as_str().unwrap();
-    let cfg: saturn::api::integrations::WatcherConfig = serde_json::from_value(
-        db::get_integration(&pool, id)
-            .await
-            .unwrap()
-            .unwrap()
-            .config,
-    )
-    .unwrap();
+    let cfg = fetch_config(&pool, created["integration_id"].as_str().unwrap()).await;
     assert!(cfg.priority && cfg.persistent);
-    let legacy: saturn::api::integrations::WatcherConfig = serde_json::from_value(
+    let legacy: WatcherConfig = serde_json::from_value(
         json!({"poll_command":"true","interval_seconds":30,"on_fire_message":"legacy"}),
     )
     .unwrap();
@@ -191,17 +120,12 @@ async fn explicit_priority_create_round_trips_and_legacy_json_stays_normal() {
 }
 #[tokio::test]
 async fn catalog_install_defaults_to_real_receiver_priority_with_single_credential_prompt() {
-    let pool = crate::common::test_pool().await;
+    let pool = test_pool().await;
     let agent = owner(&pool).await;
-    success(
-        call(
-            &pool,
-            &agent,
-            "install_common_integration",
-            json!({"slug":"telegram","name_prefix":"custom-prefix"}),
-        )
-        .await,
-    );
+    let install = json!({"slug":"telegram","name_prefix":"custom-prefix"});
+    exec_tool(&pool, &agent, "install_common_integration", install)
+        .await
+        .ok();
     let rows = db::get_integrations_for_agent(&pool, &agent).await.unwrap();
     let watcher = rows.iter().find(|i| i.kind == "watcher").unwrap();
     assert_eq!(watcher.config["persistent"], true);
@@ -211,32 +135,20 @@ async fn catalog_install_defaults_to_real_receiver_priority_with_single_credenti
         json!({"slug":"telegram","watcher_delivery_version":1})
     );
     assert!(watcher.next_fire_at.is_none());
-    let prompts: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM callbacks WHERE purpose='watcher_credential'")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert_eq!(prompts, 1);
+    let prompts = "SELECT COUNT(*) FROM callbacks WHERE purpose='watcher_credential'";
+    assert_eq!(scalar::<i64>(&pool, prompts, &[]).await, 1);
     let http = rows.iter().find(|i| i.kind == "http").unwrap();
     assert_eq!(
         http.config["credential_lookup_name"],
         format!("watcher:{}:TELEGRAM_BOT_TOKEN", watcher.id)
     );
     assert!(watcher.config.to_string().contains("{{$credential}}"));
-    success(
-        call(
-            &pool,
-            &agent,
-            "update_watcher",
-            json!({"integration_id":watcher.id,"priority":false}),
-        )
-        .await,
-    );
-    db::run_migrations(&pool).await.unwrap();
-    let after = db::get_integration(&pool, &watcher.id)
+    let opt_out = json!({"integration_id":watcher.id,"priority":false});
+    exec_tool(&pool, &agent, "update_watcher", opt_out)
         .await
-        .unwrap()
-        .unwrap();
+        .ok();
+    db::run_migrations(&pool).await.unwrap();
+    let after = integration_row(&pool, &watcher.id).await;
     assert_eq!(after.config["priority"], false);
     assert_eq!(
         after.config["catalog_origin"],
@@ -245,24 +157,11 @@ async fn catalog_install_defaults_to_real_receiver_priority_with_single_credenti
 }
 #[tokio::test]
 async fn curated_api_detail_exposes_priority_without_credentials() {
-    use axum::{body::Body, http::Request};
-    use tower::ServiceExt;
-    let (app, pool, cookie) = crate::common::test_app_authed().await;
+    let (api, pool) = Api::authed().await;
     let agent = owner(&pool).await;
     let created = create(&pool, &agent, json!({"persistent":true,"priority":true})).await;
     let id = created["integration_id"].as_str().unwrap();
-    let response = app
-        .oneshot(
-            Request::builder()
-                .uri(format!("/api/v1/integrations/{id}"))
-                .header("Cookie", cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert!(response.status().is_success());
-    let body = crate::common::body_json(response).await;
+    let body = api.get(&format!("/api/v1/integrations/{id}")).await.ok();
     assert!(body["fields"]
         .as_array()
         .unwrap()
@@ -273,15 +172,10 @@ async fn curated_api_detail_exposes_priority_without_credentials() {
 
 /// Construct the exact pre-feature catalog pair, without touching a provider.
 async fn legacy_pair(pool: &SqlitePool, agent: &str) -> (String, String) {
-    success(
-        call(
-            pool,
-            agent,
-            "install_common_integration",
-            json!({"slug":"telegram", "name_prefix":"renamed-not-telegram"}),
-        )
-        .await,
-    );
+    let install = json!({"slug":"telegram", "name_prefix":"renamed-not-telegram"});
+    exec_tool(pool, agent, "install_common_integration", install)
+        .await
+        .ok();
     let rows = db::get_integrations_for_agent(pool, agent).await.unwrap();
     let watcher = rows.iter().find(|i| i.kind == "watcher").unwrap();
     let http = rows.iter().find(|i| i.kind == "http").unwrap();
@@ -289,15 +183,7 @@ async fn legacy_pair(pool: &SqlitePool, agent: &str) -> (String, String) {
     let user = db::create_user(pool, "synthetic-telegram-owner")
         .await
         .unwrap();
-    let key = crate::common::test_credential_key();
-    let credential = db::create_credential(
-        pool,
-        &user.id,
-        &name,
-        saturn::credentials::encrypt(&key, "synthetic-never-real-token"),
-    )
-    .await
-    .unwrap();
+    let credential = seed_credential(pool, &user.id, &name, "synthetic-never-real-token").await;
     let mut config = watcher.config.clone();
     // Neither half of a pre-migration install had a catalog pairing marker.
     let mut sender = http.config.clone();
@@ -316,7 +202,11 @@ async fn legacy_pair(pool: &SqlitePool, agent: &str) -> (String, String) {
     config["persistent"] = json!(false);
     config["enabled"] = json!(false);
     config["http_poll"]["cursor"] = json!("987654");
-    config["credential_refs"] = json!([{"name":"TELEGRAM_BOT_TOKEN", "source_credential_id":credential.id,"source_credential_name":name}]);
+    config["credential_refs"] = json!([{
+        "name": "TELEGRAM_BOT_TOKEN",
+        "source_credential_id": credential,
+        "source_credential_name": name,
+    }]);
     config["last_polled_at"] = json!(123);
     config["last_errors"] = json!(["safe diagnostic"]);
     config["last_poll_outcome"] = json!("no_fire");
@@ -332,27 +222,27 @@ async fn legacy_pair(pool: &SqlitePool, agent: &str) -> (String, String) {
     db::set_integration_next_fire_at(pool, &watcher.id, 9_999_999_999)
         .await
         .unwrap();
-    sqlx::query("DELETE FROM schema_migrations WHERE id = 30")
-        .execute(pool)
-        .await
-        .unwrap();
+    exec(pool, "DELETE FROM schema_migrations WHERE id = 30", &[]).await;
     (watcher.id.clone(), http.id.clone())
+}
+
+async fn credential_rows(pool: &SqlitePool) -> Vec<(String, Vec<u8>)> {
+    sqlx::query_as("SELECT id, encrypted_value FROM credentials")
+        .fetch_all(pool)
+        .await
+        .unwrap()
 }
 
 #[tokio::test]
 async fn stock_telegram_upgrade_is_once_only_and_preserves_all_unrelated_bytes_and_state() {
-    let pool = crate::common::test_pool().await;
+    let pool = test_pool().await;
     let agent = owner(&pool).await;
     let (id, http) = legacy_pair(&pool, &agent).await;
-    let before = db::get_integration(&pool, &id).await.unwrap().unwrap();
-    let sender_before = db::get_integration(&pool, &http).await.unwrap().unwrap();
-    let credentials_before: Vec<(String, Vec<u8>)> =
-        sqlx::query_as("SELECT id, encrypted_value FROM credentials")
-            .fetch_all(&pool)
-            .await
-            .unwrap();
+    let before = integration_row(&pool, &id).await;
+    let sender_before = integration_row(&pool, &http).await;
+    let credentials_before = credential_rows(&pool).await;
     db::run_migrations(&pool).await.unwrap();
-    let after = db::get_integration(&pool, &id).await.unwrap().unwrap();
+    let after = integration_row(&pool, &id).await;
     let mut expected = before.config.clone();
     expected["persistent"] = json!(true);
     expected["priority"] = json!(true);
@@ -362,41 +252,21 @@ async fn stock_telegram_upgrade_is_once_only_and_preserves_all_unrelated_bytes_a
     normalized_after["config"] = before.config.clone();
     assert_eq!(normalized_after, serde_json::to_value(&before).unwrap());
     assert_eq!(
-        serde_json::to_value(db::get_integration(&pool, &http).await.unwrap().unwrap()).unwrap(),
+        serde_json::to_value(integration_row(&pool, &http).await).unwrap(),
         serde_json::to_value(sender_before).unwrap()
     );
-    let credentials_after: Vec<(String, Vec<u8>)> =
-        sqlx::query_as("SELECT id, encrypted_value FROM credentials")
-            .fetch_all(&pool)
-            .await
-            .unwrap();
-    assert_eq!(credentials_after, credentials_before);
+    assert_eq!(credential_rows(&pool).await, credentials_before);
     // User opt-out after migration must survive every future restart (and a
     // defensive migration-marker replay): provenance + explicit priority pin it.
-    success(
-        call(
-            &pool,
-            &agent,
-            "update_watcher",
-            json!({"integration_id":id,"priority":false,"persistent":false}),
-        )
-        .await,
-    );
-    let opted_out = db::get_integration(&pool, &id).await.unwrap().unwrap();
-    db::run_migrations(&pool).await.unwrap();
-    sqlx::query("DELETE FROM schema_migrations WHERE id = 30")
-        .execute(&pool)
+    let opt_out = json!({"integration_id":id,"priority":false,"persistent":false});
+    exec_tool(&pool, &agent, "update_watcher", opt_out)
         .await
-        .unwrap();
+        .ok();
+    let opted_out = integration_row(&pool, &id).await;
     db::run_migrations(&pool).await.unwrap();
-    assert_eq!(
-        db::get_integration(&pool, &id)
-            .await
-            .unwrap()
-            .unwrap()
-            .config,
-        opted_out.config
-    );
+    exec(&pool, "DELETE FROM schema_migrations WHERE id = 30", &[]).await;
+    db::run_migrations(&pool).await.unwrap();
+    assert_eq!(integration_row(&pool, &id).await.config, opted_out.config);
 }
 
 #[tokio::test]
@@ -424,19 +294,11 @@ async fn telegram_upgrade_leaves_custom_unprovable_and_explicit_opt_out_watchers
         "sender_owner",
         "extra_target",
     ] {
-        let pool = crate::common::test_pool().await;
+        let pool = test_pool().await;
         let agent = owner(&pool).await;
         let (id, http) = legacy_pair(&pool, &agent).await;
-        let mut watcher = db::get_integration(&pool, &id)
-            .await
-            .unwrap()
-            .unwrap()
-            .config;
-        let mut sender = db::get_integration(&pool, &http)
-            .await
-            .unwrap()
-            .unwrap()
-            .config;
+        let mut watcher = integration_row(&pool, &id).await.config;
+        let mut sender = integration_row(&pool, &http).await.config;
         match case {
             "shell" => {
                 watcher["http_poll"] = Value::Null;
@@ -468,36 +330,23 @@ async fn telegram_upgrade_leaves_custom_unprovable_and_explicit_opt_out_watchers
                     json!("watcher:other:TELEGRAM_BOT_TOKEN")
             }
             "missing_credential" => {
-                sqlx::query("DELETE FROM credentials")
-                    .execute(&pool)
-                    .await
-                    .unwrap();
+                exec(&pool, "DELETE FROM credentials", &[]).await;
             }
             "missing_sender" => {
-                sqlx::query("DELETE FROM agent_integrations WHERE integration_id=?")
-                    .bind(&http)
-                    .execute(&pool)
-                    .await
-                    .unwrap();
-                sqlx::query("DELETE FROM integrations WHERE id=?")
-                    .bind(&http)
-                    .execute(&pool)
-                    .await
-                    .unwrap();
+                let detach = "DELETE FROM agent_integrations WHERE integration_id=?";
+                exec(&pool, detach, &[&http]).await;
+                exec(&pool, "DELETE FROM integrations WHERE id=?", &[&http]).await;
             }
             "sender_credential" => {
                 sender["credential_lookup_name"] = json!("watcher:other:TELEGRAM_BOT_TOKEN")
             }
             "sender_template" => sender["body_schema"] = json!({"type":"object"}),
             "sender_owner" => {
-                sqlx::query("UPDATE integrations SET created_by_id='different-owner' WHERE id=?")
-                    .bind(&http)
-                    .execute(&pool)
-                    .await
-                    .unwrap();
+                let reown = "UPDATE integrations SET created_by_id='different-owner' WHERE id=?";
+                exec(&pool, reown, &[&http]).await;
             }
             "extra_target" => {
-                let other = crate::common::create_test_agent(&pool, "other", None).await;
+                let other = create_test_agent(&pool, "other", None).await;
                 db::create_agent_integration(&pool, &other.id, &id)
                     .await
                     .unwrap();
@@ -512,9 +361,9 @@ async fn telegram_upgrade_leaves_custom_unprovable_and_explicit_opt_out_watchers
                 .await
                 .unwrap();
         }
-        let before = db::get_integration(&pool, &id).await.unwrap().unwrap();
+        let before = integration_row(&pool, &id).await;
         db::run_migrations(&pool).await.unwrap();
-        let after = db::get_integration(&pool, &id).await.unwrap().unwrap();
+        let after = integration_row(&pool, &id).await;
         assert_eq!(
             serde_json::to_value(after).unwrap(),
             serde_json::to_value(before).unwrap(),

@@ -5,7 +5,7 @@
 //!   no re-register — tools surface next turn.
 //! - **schedule**/**webhook**: no namespace — just joins the trigger's fanout list.
 
-use super::{ToolContext, ToolResult};
+use super::{Args, ToolContext, ToolOut, ToolResult};
 use crate::{
     db,
     events::{self, IntegrationActor, SystemEvent},
@@ -34,15 +34,11 @@ pub fn tool() -> Tool {
         }))
 }
 
-pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
-    let Some(integration_id) = args.get("integration_id").and_then(|v| v.as_str()) else {
-        return ToolResult::Error("Missing 'integration_id'".into());
-    };
-
-    attach(
+pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolOut {
+    connect(
         ctx.pool,
         ctx.agent_id,
-        integration_id,
+        args.req_str("integration_id")?,
         ctx.events,
         ctx.mcp,
         IntegrationActor::Agent(ctx.agent_id.to_owned()),
@@ -60,21 +56,28 @@ pub(crate) async fn attach(
     mcp: &crate::mcp::McpSupervisor,
     by: IntegrationActor,
 ) -> ToolResult {
-    let integration = match db::get_integration(pool, integration_id).await {
-        Ok(Some(i)) => i,
-        Ok(None) => {
-            return ToolResult::Error(format!("Integration '{}' not found", integration_id))
-        }
-        Err(e) => return ToolResult::Error(format!("DB error: {}", e)),
-    };
+    connect(pool, agent_id, integration_id, events, mcp, by)
+        .await
+        .into()
+}
 
-    let existing = match db::get_integrations_for_agent(pool, agent_id).await {
-        Ok(rows) => rows,
-        Err(e) => return ToolResult::Error(format!("DB error checking existing: {}", e)),
-    };
+async fn connect(
+    pool: &sqlx::SqlitePool,
+    agent_id: &str,
+    integration_id: &str,
+    events: &tokio::sync::broadcast::Sender<SystemEvent>,
+    mcp: &crate::mcp::McpSupervisor,
+    by: IntegrationActor,
+) -> ToolOut {
+    let integration = db::get_integration(pool, integration_id)
+        .await?
+        .ok_or_else(|| format!("Integration '{}' not found", integration_id))?;
+    let existing = db::get_integrations_for_agent(pool, agent_id)
+        .await
+        .map_err(|e| format!("DB error checking existing: {}", e))?;
 
     if existing.iter().any(|i| i.id == integration.id) {
-        return ToolResult::Success(json!({
+        return Ok(json!({
             "status": "already_connected",
             "integration_id": integration_id,
             "kind": integration.kind,
@@ -87,19 +90,11 @@ pub(crate) async fn attach(
     // Kind-specific collision checks. Each kind has its own namespace.
     let success_payload: Value = match integration.kind.as_str() {
         "http" => {
-            let tool_name = match integration.config.get("tool_name").and_then(|v| v.as_str()) {
-                Some(name) if !name.is_empty() => name,
-                _ => {
-                    return ToolResult::Error(
-                        "HTTP integration's config is missing 'tool_name'; the integration row may be corrupt".into(),
-                    )
-                }
-            };
-            if let Err(msg) =
-                super::validate_http_integration_tool_name(pool, agent_id, tool_name).await
-            {
-                return ToolResult::Error(msg);
-            }
+            let tool_name = integration
+                .config
+                .nonempty_str("tool_name")
+                .map_err(|_| "HTTP integration's config is missing 'tool_name'; the integration row may be corrupt")?;
+            super::validate_http_integration_tool_name(pool, agent_id, tool_name).await?;
             json!({
                 "status": "connected",
                 "kind": "http",
@@ -115,45 +110,36 @@ pub(crate) async fn attach(
         }
         "mcp" => {
             // MCP namespace collision: `mcp_<title>_*` must be unique per agent.
-            for e in &existing {
-                if e.kind == "mcp" && e.title == integration.title {
-                    return ToolResult::Error(format!(
-                        "You already have an MCP integration named '{}' attached. Two MCP \
-                         integrations with the same name on one agent would produce ambiguous \
-                         `mcp_{}_*` tool names. Detach the existing one first or pick a different \
-                         integration to attach.",
-                        integration.title, integration.title
-                    ));
-                }
+            if existing
+                .iter()
+                .any(|e| e.kind == "mcp" && e.title == integration.title)
+            {
+                return Err(format!(
+                    "You already have an MCP integration named '{}' attached. Two MCP \
+                     integrations with the same name on one agent would produce ambiguous \
+                     `mcp_{}_*` tool names. Detach the existing one first or pick a different \
+                     integration to attach.",
+                    integration.title, integration.title
+                )
+                .into());
             }
             let clashes =
                 super::create_mcp_integration::clashing_tool_names(mcp, &existing, &integration)
                     .await;
             if !clashes.is_empty() {
-                return ToolResult::Error(format!(
+                return Err(format!(
                     "Attaching '{}' would give two MCP integrations the same tool name ({}). \
                      Detach the other integration first.",
                     integration.title,
                     clashes.join(", ")
-                ));
+                )
+                .into());
             }
             // Surface status: tools ready now, or upstream still collecting credentials.
-            let status = integration
+            let status = integration.config.opt_str("status").unwrap_or("unknown");
+            let tool_names: Vec<String> = integration
                 .config
-                .get("status")
-                .and_then(|v| v.as_str())
-                .unwrap_or("unknown");
-            let available_tools: Vec<String> = integration
-                .config
-                .get("available_tools")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| v.as_str().map(String::from))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let tool_names: Vec<String> = available_tools
+                .str_list("available_tools")
                 .iter()
                 .map(|t| format!("mcp_{}_{}", integration.title, t))
                 .collect();
@@ -194,44 +180,39 @@ pub(crate) async fn attach(
         }
         "schedule" | "webhook" => {
             // Triggers just add the agent to the fanout list — no tool namespace/collision.
-            let kind_label = if integration.kind == "schedule" {
-                "schedule"
-            } else {
-                "webhook"
-            };
             json!({
                 "status": "connected",
                 "kind": integration.kind,
                 "integration_id": integration_id,
                 "message": format!(
                     "Attached to {} integration '{}'. You'll receive its trigger messages in your inbox.",
-                    kind_label, integration.title
+                    integration.kind, integration.title
                 ),
             })
         }
         other => {
-            return ToolResult::Error(format!(
+            return Err(format!(
                 "Unsupported integration kind '{}'. Known: http / mcp / schedule / webhook",
                 other
-            ))
+            )
+            .into())
         }
     };
 
-    if let Err(e) = db::create_agent_integration(pool, agent_id, integration_id).await {
-        return ToolResult::Error(format!("Failed to attach: {}", e));
-    }
-
+    db::create_agent_integration(pool, agent_id, integration_id)
+        .await
+        .map_err(|e| format!("Failed to attach: {}", e))?;
     events::emit(
         events,
-        SystemEvent::IntegrationUpdated {
-            id: integration.id,
-            agent_id: agent_id.to_owned(),
-            kind: integration.kind,
-            fields_changed: vec!["attachments".into()],
+        SystemEvent::integration_updated(
+            integration.id,
+            agent_id,
+            integration.kind,
+            ["attachments"],
             by,
-        },
+        ),
     );
-    ToolResult::Success(success_payload)
+    Ok(success_payload)
 }
 
 #[cfg(test)]
@@ -240,15 +221,8 @@ mod tests {
 
     #[tokio::test]
     async fn agent_membership_event_is_emitted_only_for_a_new_attachment() {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        db::run_migrations(&pool).await.unwrap();
-        let agent = db::create_agent(&pool, db::NewAgent::new("Target"))
-            .await
-            .unwrap();
+        let pool = crate::test_support::pool().await;
+        let agent = crate::test_support::agent(&pool, "Target").await;
         let integration = db::create_integration(
             &pool, "webhook", "webhook", "Inbox", "{}", true, "shared", "agent", &agent.id,
         )

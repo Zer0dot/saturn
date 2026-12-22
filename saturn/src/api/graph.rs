@@ -1,7 +1,6 @@
-use super::{db_error, AppState};
+use super::{ApiError, AppState};
 use crate::db;
 use axum::extract::{Query, State};
-use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Json;
 
@@ -21,16 +20,14 @@ struct GraphResponse {
     edges: Vec<db::GraphEdge>,
 }
 
-async fn get_graph(State(state): State<AppState>, Query(query): Query<GraphQuery>) -> Response {
-    let result = if query.nodes_only {
-        db::get_graph_nodes(&state.pool)
-            .await
-            .map(|nodes| (nodes, Vec::new()))
+async fn get_graph(
+    State(state): State<AppState>,
+    Query(query): Query<GraphQuery>,
+) -> Result<Json<GraphResponse>, ApiError> {
+    let (nodes, edges) = if query.nodes_only {
+        (db::get_graph_nodes(&state.pool).await?, Vec::new())
     } else {
-        db::get_graph_data(&state.pool).await
+        db::get_graph_data(&state.pool).await?
     };
-    match result {
-        Ok((nodes, edges)) => Json(GraphResponse { nodes, edges }).into_response(),
-        Err(e) => db_error(e),
-    }
+    Ok(Json(GraphResponse { nodes, edges }))
 }

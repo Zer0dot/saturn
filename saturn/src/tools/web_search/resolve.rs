@@ -71,12 +71,10 @@ pub async fn resolve(
         })
         .collect();
 
-    let keyed = |p: SearchProvider| {
-        providers
-            .iter()
-            .any(|st| st.provider == p && st.key.is_some())
+    let mut state = WebSearchState {
+        providers,
+        selected: None,
     };
-
     let stored = db::get_setting(pool, db::WEB_SEARCH_PROVIDER_KEY).await?;
     let stored = stored.and_then(|s| match s.parse::<SearchProvider>() {
         Ok(p) => Some(p),
@@ -90,23 +88,11 @@ pub async fn resolve(
         }
     });
 
-    let selected = stored
-        .filter(|p| keyed(*p))
-        .or_else(|| {
-            cfg.provider
-                .parse::<SearchProvider>()
-                .ok()
-                .filter(|p| keyed(*p))
-        })
-        .or_else(|| {
-            providers
-                .iter()
-                .find(|st| st.key.is_some())
-                .map(|st| st.provider)
-        });
-
-    Ok(WebSearchState {
-        providers,
-        selected,
-    })
+    let keyed = |p: &SearchProvider| state.has_key(*p);
+    let first_keyed = state.providers.iter().find(|st| st.key.is_some());
+    state.selected = stored
+        .filter(keyed)
+        .or_else(|| cfg.provider.parse::<SearchProvider>().ok().filter(keyed))
+        .or(first_keyed.map(|st| st.provider));
+    Ok(state)
 }

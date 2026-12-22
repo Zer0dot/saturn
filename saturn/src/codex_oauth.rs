@@ -12,8 +12,7 @@ use serde::Deserialize;
 pub const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 const ISSUER: &str = "https://auth.openai.com";
 
-/// Where the flow talks to. Production values are the consts below; tests
-/// point them at a local fake so the callback path can be driven end to end.
+/// Where the flow talks to; tests point it at a local fake.
 #[derive(Debug, Clone)]
 pub struct Endpoints {
     pub issuer: String,
@@ -122,9 +121,8 @@ pub struct AccountClaims {
     pub plan: Option<String>,
 }
 
-/// Reads the `https://api.openai.com/auth` claim out of an id_token payload.
-/// The JWT is not verified — it arrived over TLS from the token endpoint and
-/// nothing security-relevant hangs off these two fields.
+/// Reads the `https://api.openai.com/auth` claim of an id_token. Unverified:
+/// it arrived over TLS from the token endpoint and the fields are display-only.
 pub fn parse_account_claims(id_token: &str) -> AccountClaims {
     let Some(payload) = id_token.split('.').nth(1) else {
         return AccountClaims::default();
@@ -142,8 +140,8 @@ pub fn parse_account_claims(id_token: &str) -> AccountClaims {
     }
 }
 
-/// Bounded client: an unbounded call would pin the callback listener (and
-/// port 1455) open, or stall the refresh loop's tick.
+/// Bounded: an unbounded call would pin the callback listener (and port
+/// 1455) open, or stall the refresh loop's tick.
 fn http_client() -> reqwest::Client {
     reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
@@ -152,29 +150,24 @@ fn http_client() -> reqwest::Client {
         .expect("reqwest client builds with static config")
 }
 
-async fn success_body(resp: reqwest::Response) -> Result<String, CodexError> {
+async fn send_json<T: serde::de::DeserializeOwned>(
+    request: reqwest::RequestBuilder,
+) -> Result<T, CodexError> {
+    let http = |e: reqwest::Error| CodexError::Http(e.to_string());
+    let resp = request.send().await.map_err(http)?;
     let status = resp.status();
-    let body = resp
-        .text()
-        .await
-        .map_err(|e| CodexError::Http(e.to_string()))?;
+    let body = resp.text().await.map_err(http)?;
     if !status.is_success() {
         return Err(CodexError::Status {
             status: status.as_u16(),
         });
     }
-    Ok(body)
+    serde_json::from_str(&body).map_err(|e| CodexError::Malformed(e.to_string()))
 }
 
 async fn post_token(endpoints: &Endpoints, form: &[(&str, &str)]) -> Result<TokenSet, CodexError> {
-    let resp = http_client()
-        .post(format!("{}/oauth/token", endpoints.issuer))
-        .form(form)
-        .send()
-        .await
-        .map_err(|e| CodexError::Http(e.to_string()))?;
-    let body = success_body(resp).await?;
-    serde_json::from_str(&body).map_err(|e| CodexError::Malformed(e.to_string()))
+    let request = http_client().post(format!("{}/oauth/token", endpoints.issuer));
+    send_json(request.form(form)).await
 }
 
 pub async fn exchange_code(
@@ -271,15 +264,8 @@ async fn fetch_models_inner(
         "{}models?client_version={MODELS_CLIENT_VERSION}",
         endpoints.base_url
     );
-    let resp = http_client()
-        .get(url)
-        .bearer_auth(access_token)
-        .send()
-        .await
-        .map_err(|e| CodexError::Http(e.to_string()))?;
-    let body = success_body(resp).await?;
     let parsed: ModelsResponse =
-        serde_json::from_str(&body).map_err(|e| CodexError::Malformed(e.to_string()))?;
+        send_json(http_client().get(url).bearer_auth(access_token)).await?;
     Ok(parsed.models.into_iter().map(|m| m.slug).collect())
 }
 
@@ -288,20 +274,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn authorize_url_carries_the_registered_redirect_and_pkce_method() {
+    fn authorize_url_carries_the_registered_redirect_pkce_and_percent_scopes() {
         let url = authorize_url(&Endpoints::default(), "chal", "st4te");
         assert!(url.starts_with("https://auth.openai.com/oauth/authorize?"));
-        assert!(url.contains(&format!("client_id={CLIENT_ID}")));
-        assert!(url.contains("code_challenge=chal"));
-        assert!(url.contains("code_challenge_method=S256"));
-        assert!(url.contains("state=st4te"));
-        assert!(url.contains("redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback"));
-    }
-
-    #[test]
-    fn authorize_url_encodes_scope_spaces_as_percent_twenty() {
-        let url = authorize_url(&Endpoints::default(), "c", "s");
-        assert!(url.contains("scope=openid%20profile%20email%20offline_access"));
+        for part in [
+            &format!("client_id={CLIENT_ID}"),
+            "code_challenge=chal",
+            "code_challenge_method=S256",
+            "state=st4te",
+            "redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback",
+            "scope=openid%20profile%20email%20offline_access",
+        ] {
+            assert!(url.contains(part), "{part} missing from {url}");
+        }
         assert!(
             !url.contains('+'),
             "form-encoding would break the scope list"
@@ -309,7 +294,7 @@ mod tests {
     }
 
     #[test]
-    fn account_claims_read_the_openai_auth_namespace() {
+    fn account_claims_read_the_openai_auth_namespace_and_tolerate_garbage() {
         let payload = serde_json::json!({
             "https://api.openai.com/auth": {
                 "chatgpt_account_id": "acc-1",
@@ -320,16 +305,10 @@ mod tests {
         let claims = parse_account_claims(&format!("header.{encoded}.sig"));
         assert_eq!(claims.account_id.as_deref(), Some("acc-1"));
         assert_eq!(claims.plan.as_deref(), Some("plus"));
-    }
-
-    #[test]
-    fn account_claims_tolerate_a_garbage_id_token() {
-        assert_eq!(parse_account_claims("not-a-jwt"), AccountClaims::default());
-        assert_eq!(parse_account_claims("a.!!!.c"), AccountClaims::default());
-        assert_eq!(
-            parse_account_claims(&format!("a.{}.c", URL_SAFE_NO_PAD.encode("[]"))),
-            AccountClaims::default()
-        );
+        let not_an_object = format!("a.{}.c", URL_SAFE_NO_PAD.encode("[]"));
+        for garbage in ["not-a-jwt", "a.!!!.c", &not_an_object] {
+            assert_eq!(parse_account_claims(garbage), AccountClaims::default());
+        }
     }
 
     #[test]
@@ -353,11 +332,11 @@ mod tests {
     }
 
     #[test]
-    fn provider_status_errors_do_not_expose_response_bodies() {
-        let error = CodexError::Status { status: 429 };
-        let rendered = error.to_string();
-        assert!(rendered.contains("429"));
-        assert!(!rendered.contains("secret-provider-payload"));
+    fn provider_status_errors_render_only_the_status() {
+        assert_eq!(
+            CodexError::Status { status: 429 }.to_string(),
+            "codex oauth rejected the request with status 429"
+        );
     }
 
     #[test]

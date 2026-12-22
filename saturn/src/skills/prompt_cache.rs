@@ -51,30 +51,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cold_key_needs_build_then_reuses() {
+    fn section_stays_frozen_until_invalidated() {
         let c = new_cache();
         assert!(needs_build(&c, "a"));
         store(&c, "a", "SECTION-V1".into());
         assert!(!needs_build(&c, "a"));
         assert_eq!(cached_section(&c, "a").as_deref(), Some("SECTION-V1"));
-    }
-
-    /// A skill/attachment change renders differently in the DB, but the
-    /// frozen section holds until a compaction invalidates it — mutations
-    /// must never bust the prompt-cache prefix.
-    #[test]
-    fn frozen_section_does_not_reflect_changes_until_invalidated() {
-        let c = new_cache();
-        store(&c, "a", "OLD".into());
-        assert!(!needs_build(&c, "a"));
-        assert_eq!(cached_section(&c, "a").as_deref(), Some("OLD"));
-    }
-
-    #[test]
-    fn invalidate_forces_rebuild() {
-        let c = new_cache();
-        store(&c, "a", "X".into());
-        assert!(!needs_build(&c, "a"));
         invalidate(&c, "a");
         assert!(needs_build(&c, "a"));
     }

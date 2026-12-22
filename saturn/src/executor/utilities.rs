@@ -15,14 +15,11 @@ use replay::{
     normalize_replayed_reasoning, normalize_tool_rounds, sanitize_tool_call_ids_for_provider,
 };
 
-/// Anthropic's only documented server-side fallback target; carries no
-/// refusal classifier itself.
+/// Anthropic's server-side fallback target; it has no refusal classifier.
 const ANTHROPIC_REFUSAL_FALLBACK_MODEL: &str = "claude-opus-4-8";
 
-/// True when a captured stop reason is a classifier decline: HTTP 200,
-/// `stop_reason:"refusal"`, empty content. Terminal here — the server-side
-/// fallback (when configured) already declined too. Must halt the agent, not
-/// fall through to the silent empty-completion path.
+/// A classifier decline (HTTP 200, `stop_reason:"refusal"`, empty content).
+/// Must halt the agent, not fall through to the empty-completion path.
 pub(crate) fn is_refusal_stop(reason: Option<&genai::chat::StopReason>) -> bool {
     reason.is_some_and(|r| r.raw() == "refusal")
 }
@@ -32,14 +29,12 @@ pub(super) fn is_truncated_stop(reason: Option<&genai::chat::StopReason>) -> boo
     matches!(reason, Some(genai::chat::StopReason::MaxTokens(_)))
 }
 
-/// Appended as a `system` history row after a turn the provider cut short, so
-/// the next turn can continue instead of treating the fragment as finished.
+/// Appended after a turn the provider cut short so the next turn continues.
 pub(super) const TRUNCATED_TURN_NOTICE: &str =
     "[Your previous reply hit the model's output-token limit and was cut off \
      mid-answer. Continue from where it stopped; keep replies shorter.]";
 
-/// The notice as a history row. User role keeps it out of the model's voice
-/// and out of Anthropic's cached top-level system prompt.
+/// User role keeps it out of the model's voice and the cached system prompt.
 pub(crate) fn truncation_notice() -> ChatMessage {
     ChatMessage {
         role: genai::chat::ChatRole::User,
@@ -80,15 +75,9 @@ pub(super) fn stub_cut_off_tool_calls(
     cut_off
 }
 
-/// Provider-shaped ChatOptions: adaptive-thinking shim, refusal fallback,
-/// reasoning effort, and the streaming capture flags (ignored by `exec_chat`).
-/// `effort`: off/low/medium/high/xhigh/max; Moonshot thinking-by-default
-/// models need explicit `thinking:{type:disabled}` for "off" (other providers
-/// leave it unset — OpenAI 400s on it); `supports_disable` skips that for
-/// models that themselves 400 on `disabled` (e.g. kimi-k2.7-code).
-///
-/// Carries no output reservation — reach for [`ExecutorContext::chat_options`]
-/// instead so every LLM call this turn makes is bounded identically.
+/// Provider-shaped ChatOptions without an output reservation (see
+/// [`ExecutorContext::chat_options`]). "off" sends Moonshot's explicit
+/// disable only when `supports_disable`; OpenAI 400s on it.
 pub fn provider_chat_options(
     effort: &str,
     provider: Option<crate::provider_keys::ProviderName>,
@@ -99,18 +88,15 @@ pub fn provider_chat_options(
         .with_capture_content(true)
         .with_capture_tool_calls(true)
         .with_capture_reasoning_content(true);
-    // Shim models: send an explicit adaptive body via extra_body (merged in,
-    // wins over genai's derived thinking config) and skip reasoning_effort so
-    // genai can't also emit a conflicting legacy body. `display:summarized`
-    // is required — these models default to empty reasoning text otherwise.
+    // No reasoning_effort here, or genai adds a conflicting legacy body;
+    // without `display:summarized` these models return empty reasoning.
     if crate::config::anthropic_needs_adaptive_shim(model) {
         let mut body =
             serde_json::json!({"thinking": {"type": "adaptive", "display": "summarized"}});
         if let Some(kw) = anthropic_effort_keyword(effort) {
             body["output_config"] = serde_json::json!({ "effort": kw });
         }
-        // Classifier models: decline is re-served by the fallback model in
-        // the same call. Beta header must ride with `fallbacks` or it 400s.
+        // The beta header must ride with `fallbacks` or the request 400s.
         if crate::config::anthropic_wants_refusal_fallback(model) {
             body["fallbacks"] = serde_json::json!([{ "model": ANTHROPIC_REFUSAL_FALLBACK_MODEL }]);
             return opts
@@ -124,7 +110,6 @@ pub fn provider_chat_options(
     }
     match crate::config::parse_reasoning_effort(effort) {
         Some(e) => {
-            // Only adapters with extended effort tiers may receive xhigh/max.
             use genai::adapter::AdapterKind;
             use genai::chat::ReasoningEffort;
             let extended_effort = matches!(
@@ -182,10 +167,8 @@ pub fn with_openrouter_reasoning_off(
     opts.with_extra_body(body)
 }
 
-/// Map a Saturn effort keyword to the Anthropic `output_config.effort` value.
-/// `None` (off/unset/unknown) omits effort — adaptive thinking then defaults
-/// to the model's own effort. For shim models "off" keeps adaptive: Fable and
-/// Mythos 400 on an explicit disable; the rest stay adaptive as safe default.
+/// Anthropic `output_config.effort`; `None` leaves adaptive thinking at the
+/// model's default, since some shim models 400 on an explicit disable.
 fn anthropic_effort_keyword(effort: &str) -> Option<&'static str> {
     match effort.trim().to_ascii_lowercase().as_str() {
         "minimal" | "low" => Some("low"),
@@ -208,8 +191,7 @@ pub(super) fn prepare_request_messages(
     super::prompt_cache::with_cache_breakpoints(messages)
 }
 
-/// Per-tool-response char cap (~7.5K tokens). Keep cap x typical parallel
-/// calls < `max_tokens - compact_threshold`.
+/// Per-tool-response char cap; cap x parallel calls must fit the headroom.
 const MAX_TOOL_RESPONSE_CHARS: usize = 30_000;
 
 /// Synthetic tool_result pairing a mid-tool interrupt's unmatched tool_use.
@@ -275,10 +257,8 @@ pub(super) fn cap_tool_response(content: String, tool_name: &str) -> String {
     .to_string()
 }
 
-/// Per-turn dedup gate for `send_message`: returns `Some(error_msg)` past
-/// `cap` same-target sends in one turn, else bumps the counter and returns
-/// `None`. Pure — dispatch swaps in a synthetic `ToolResult::Error` on
-/// `Some`, skipping `execute_tool` entirely.
+/// Per-turn `send_message` cap per target: `Some(error)` past `cap`, else
+/// counts the send.
 pub(super) fn check_send_message_dup_cap(
     counter: &mut HashMap<String, u32>,
     tool_name: &str,
@@ -305,8 +285,7 @@ pub(super) fn check_send_message_dup_cap(
     None
 }
 
-/// Fingerprint of a tool call for the identical-failure breaker: hash of
-/// name + serialized args (byte-stable for identical wire payloads).
+/// Identical-failure breaker key: hash of name + serialized args.
 pub(super) fn args_fingerprint(name: &str, args: &serde_json::Value) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -315,9 +294,7 @@ pub(super) fn args_fingerprint(name: &str, args: &serde_json::Value) -> u64 {
     h.finish()
 }
 
-/// Per-turn breaker for identical failing tool calls: `Some(error)` once a
-/// (name, args) fingerprint has failed `cap` consecutive times — dispatch is
-/// skipped so a stuck model can't burn every round on one dead call.
+/// `Some(error)` once a call fingerprint failed `cap` consecutive times.
 pub(super) fn check_failed_call_cap(
     counter: &HashMap<u64, u32>,
     fp: u64,
@@ -333,8 +310,7 @@ pub(super) fn check_failed_call_cap(
     })
 }
 
-/// Records a dispatch outcome for the breaker: an error bumps the
-/// fingerprint's count, success clears it (only consecutive failures trip).
+/// Only consecutive failures count: a success clears the fingerprint.
 pub(super) fn record_tool_outcome(counter: &mut HashMap<u64, u32>, fp: u64, failed: bool) {
     if failed {
         *counter.entry(fp).or_insert(0) += 1;
@@ -364,32 +340,22 @@ pub(super) fn emit_history_entry(
 /// Output reservation for a normal turn: thinking + text + tool calls.
 pub const TURN_MAX_OUTPUT_TOKENS: u32 = 64_000;
 
-/// Output reservation for a compaction call. The summary itself is short, but
-/// models whose thinking can't be disabled (Fable) spend this budget thinking
-/// first — too tight and the response truncates before any text is emitted.
+/// Output reservation for a compaction call; always-thinking models spend
+/// it before any summary text.
 pub const COMPACTION_MAX_OUTPUT_TOKENS: u32 = 32_000;
 
 /// Floor for any reservation — below this even a refusal notice won't fit.
 pub const MIN_OUTPUT_TOKENS: u32 = 1_024;
 
-/// True when this model always gets an explicit output reservation. Only
-/// Anthropic needs one (`input + max_tokens` must fit the window); other
-/// adapters get one only from a known cap, since some (DeepSeek) reject any
-/// value above their own output cap.
+/// Anthropic always needs a reservation (`input + max_tokens` must fit);
+/// others get one only from a known cap, as some reject values above it.
 fn reserves_output(model: &str) -> bool {
     use genai::adapter::AdapterKind;
     matches!(AdapterKind::from_model(model), Ok(AdapterKind::Anthropic))
 }
 
-/// Clamp an output reservation to the headroom the compaction threshold
-/// guarantees. Anthropic counts `input + max_tokens` against the context
-/// window, so an unclamped reservation turns a near-threshold prompt into a
-/// hard 400 before a single token is generated.
-///
-/// Window headroom says nothing about how much the model will emit: an older
-/// model caps output far below it (8K on claude-3-5), and a reservation over
-/// that cap is its own 400. Callers must clamp with the model's own limit —
-/// see [`output_reservation`].
+/// Output reservation clamped to the compaction threshold's headroom.
+/// Callers must also clamp to the model's own cap ([`output_reservation`]).
 pub fn output_budget(context_config: &ContextConfig, ceiling: u32) -> u32 {
     let headroom = context_config
         .max_tokens
@@ -487,15 +453,10 @@ impl ExecutorContext {
     /// `(provider_input_budget, input_budget)` from one options build.
     pub(super) fn round_budgets(&self) -> (usize, usize) {
         let provider = self.provider_input_budget();
-        (
-            provider,
-            provider.saturating_sub(self.request_framing_tokens()),
-        )
+        (provider, provider.saturating_sub(*REQUEST_FRAMING_TOKENS))
     }
 
-    /// What the provider accepts, in counted tokens: the window minus the
-    /// turn's output reservation. Only the final, framed request is checked
-    /// against it.
+    /// The window minus the turn's output reservation, in counted tokens.
     pub(super) fn provider_input_budget(&self) -> usize {
         self.token_ratio.counted(
             self.context_config.max_tokens.saturating_sub(
@@ -506,14 +467,8 @@ impl ExecutorContext {
         )
     }
 
-    /// Upper bound on the tokens the outgoing request adds to the history.
-    fn request_framing_tokens(&self) -> usize {
-        crate::context::count_history_tokens(&[ChatMessage::user(CONTINUE_PROMPT)])
-    }
-
-    /// Counted token count at which compaction runs. A configured threshold
-    /// above the input budget would leave a band where requests are rejected
-    /// before compaction is ever tried, so the budget caps it.
+    /// Counted tokens at which compaction runs, capped by the input budget
+    /// so requests are never rejected before compaction is tried.
     pub(super) fn compaction_trigger(&self, input_budget: usize) -> usize {
         self.token_ratio
             .counted(self.context_config.compact_threshold)
@@ -591,10 +546,7 @@ impl ExecutorContext {
     }
 
     pub(super) fn cache_affinity(&self, options: ChatOptions, identity: &str) -> ChatOptions {
-        let overrides = self
-            .models_overrides
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
+        let overrides = self.overrides();
         let endpoint = overrides
             .get(self.model.as_str())
             .and_then(|entry| entry.endpoint.as_deref());
@@ -603,13 +555,8 @@ impl ExecutorContext {
 
     /// Provider shim at a given effort; shared by both builders below.
     fn provider_options(&self, effort: &str) -> ChatOptions {
-        let dispatch_provider = {
-            let overrides = self
-                .models_overrides
-                .read()
-                .unwrap_or_else(|e| e.into_inner());
-            crate::config::resolve_dispatch_provider(&overrides, self.model.as_str())
-        };
+        let dispatch_provider =
+            crate::config::resolve_dispatch_provider(&self.overrides(), self.model.as_str());
         let supports_disable = crate::config::model_supports_thinking_disable(self.model.as_str());
         provider_chat_options(
             effort,
@@ -619,12 +566,12 @@ impl ExecutorContext {
         )
     }
 
-    fn on_codex_endpoint(&self) -> bool {
-        let overrides = self
-            .models_overrides
+    pub(super) fn overrides(
+        &self,
+    ) -> std::sync::RwLockReadGuard<'_, crate::config::ModelOverridesMap> {
+        self.models_overrides
             .read()
-            .unwrap_or_else(|e| e.into_inner());
-        routes_to_codex(&overrides, self.model.as_str())
+            .unwrap_or_else(|e| e.into_inner())
     }
 
     fn with_reservation(
@@ -640,7 +587,7 @@ impl ExecutorContext {
             reported: self.max_output_tokens,
             user: self.max_output_override,
             effort,
-            codex: self.on_codex_endpoint(),
+            codex: routes_to_codex(&self.overrides(), self.model.as_str()),
         };
         match output_reservation(&limits, purpose, ceiling) {
             Some(reservation) => opts.with_max_tokens(reservation),
@@ -772,9 +719,8 @@ impl ExecutorContext {
         outcome
     }
 
-    /// Options for a compaction call: the turn's provider shim (classifier
-    /// models need its refusal fallback) at effort "off" — on pre-effort
-    /// Anthropic models an effort derives a `budget_tokens` near `max_tokens`.
+    /// The turn's provider shim at effort "off": on pre-effort Anthropic
+    /// models an effort derives a `budget_tokens` near `max_tokens`.
     pub fn compaction_chat_options(&self) -> ChatOptions {
         self.with_reservation(
             self.provider_options("off"),
@@ -784,9 +730,8 @@ impl ExecutorContext {
         )
     }
 
-    /// Make loaded history safe for the outgoing provider: repair tool rounds,
-    /// normalize legacy binaries, then rewrite strict Anthropic call ids. Must
-    /// run before both turn requests and compaction requests.
+    /// Repairs tool rounds, normalizes binaries, then rewrites call ids for
+    /// Anthropic. Runs before both turn and compaction requests.
     pub(super) fn normalize_history_for_provider(
         agent_id: &str,
         messages: &mut Vec<ChatMessage>,
@@ -830,8 +775,7 @@ impl ExecutorContext {
         }
     }
 
-    /// Persists the notice with its `AgentHistoryUpdated` emit. Labeled
-    /// `system` so a fork never answers with it as the agent's own words.
+    /// Labeled `system` so a fork never answers with it.
     pub(super) async fn append_truncation_notice(&self, agent_id: &str) -> Result<(), sqlx::Error> {
         self.history_append_and_emit(agent_id, &truncation_notice(), None, "system")
             .await
@@ -883,9 +827,13 @@ impl ExecutorContext {
 const CONTINUE_PROMPT: &str =
     "[The previous turn ended without a reply. Continue where you left off, or wrap up.]";
 
-/// Anthropic 400s when the final message is assistant-role ("prefill") — a
-/// mid-turn WholeReplace compaction leaves exactly [system, summary]. Appends
-/// a synthetic continuation turn to the outgoing request only, never history.
+/// Upper bound on the tokens the outgoing request adds to the history.
+static REQUEST_FRAMING_TOKENS: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+    crate::context::count_history_tokens(&[ChatMessage::user(CONTINUE_PROMPT)])
+});
+
+/// Anthropic 400s on a trailing assistant ("prefill"); appends a continue
+/// turn to the outgoing request only, never to history.
 pub(super) fn ensure_trailing_user(mut messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
     if matches!(
         messages.last().map(|m| &m.role),
@@ -896,9 +844,7 @@ pub(super) fn ensure_trailing_user(mut messages: Vec<ChatMessage>) -> Vec<ChatMe
     messages
 }
 
-/// True when a re-dispatched batch needs no LLM call: nothing new was
-/// appended and the last message is a completed assistant answer (no pending
-/// tool_use). A trailing user/tool row means the turn died unanswered.
+/// Whether the last message is a completed assistant answer (no tool_use).
 pub(super) fn batch_already_answered(messages: &[ChatMessage]) -> bool {
     let Some(last) = messages.last() else {
         return false;
@@ -911,9 +857,7 @@ pub(super) fn batch_already_answered(messages: &[ChatMessage]) -> bool {
             .any(|p| matches!(p, ContentPart::ToolCall(_)))
 }
 
-/// Assistant turn to persist when a silent-merge interrupt caught partial
-/// output mid-stream, keeping user/assistant alternation. `None` when
-/// nothing streamed or the cause isn't silent-merge; reasoning-only saves.
+/// Partial output a silent-merge interrupt persists; reasoning-only counts.
 pub(super) fn partial_turn_to_save(
     cause: InterruptCause,
     full_text: &str,

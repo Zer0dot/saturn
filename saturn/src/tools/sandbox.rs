@@ -8,21 +8,12 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 use tokio::process::Command;
 
-/// Allowlist for `oneshot` children: shell + locale + timezone only;
-/// PATH-resolved tooling reaches its runtime through PATH alone.
-pub const SAFE_ENV_FORWARD_ONESHOT: &[&str] = &[
-    "PATH",     // shell needs this to resolve `git`, `gh`, `npm`, etc.
-    "HOME",     // many tools read ~/.gitconfig, ~/.npmrc, etc.
-    "LANG",     // UTF-8 locale handling
-    "LC_ALL",   // overrides for above
-    "LC_CTYPE", // character encoding
-    "TERM",     // terminal type for tools that probe it
-    "TZ",       // timezone for tools that format dates
-];
+/// Allowlist for `oneshot` children; tooling reaches its runtime via PATH.
+pub const SAFE_ENV_FORWARD_ONESHOT: &[&str] =
+    &["PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TZ"];
 
-/// Allowlist for MCP children: oneshot list + language-runtime vars MCP
-/// servers need to resolve their interpreter (e.g. `NVM_DIR` for npx-Node).
-/// Per-integration secrets land in `spec.env`, applied after this scrub.
+/// Allowlist for MCP children: the oneshot list plus the Node and Python
+/// variables servers need to find their interpreter.
 pub const SAFE_ENV_FORWARD_MCP: &[&str] = &[
     "PATH",
     "HOME",
@@ -31,12 +22,10 @@ pub const SAFE_ENV_FORWARD_MCP: &[&str] = &[
     "LC_CTYPE",
     "TERM",
     "TZ",
-    // Language-runtime resolution (Node):
     "NODE_PATH",
     "NPM_CONFIG_PREFIX",
     "NVM_DIR",
     "PNPM_HOME",
-    // Language-runtime resolution (Python):
     "PYTHONPATH",
     "VIRTUAL_ENV",
 ];
@@ -77,34 +66,24 @@ impl SandboxPolicy {
     /// cwd if `allowed_paths` is empty.
     pub fn from_config(config: &SandboxConfig) -> Result<Self, SandboxError> {
         if !config.enabled {
-            return Ok(Self {
-                enabled: false,
-                allowed_roots: Vec::new(),
-            });
+            return Ok(Self::default());
         }
-
-        let mut roots = Vec::new();
-
-        if config.allowed_paths.is_empty() {
-            let cwd = std::env::current_dir().map_err(|e| SandboxError::Canonicalize {
-                path: ".".into(),
-                source: e,
-            })?;
-            roots.push(cwd);
+        let canonicalize_error = |path: &str, source| SandboxError::Canonicalize {
+            path: path.to_string(),
+            source,
+        };
+        let allowed_roots = if config.allowed_paths.is_empty() {
+            vec![std::env::current_dir().map_err(|e| canonicalize_error(".", e))?]
         } else {
-            for p in &config.allowed_paths {
-                let canonical =
-                    std::fs::canonicalize(p).map_err(|e| SandboxError::Canonicalize {
-                        path: p.clone(),
-                        source: e,
-                    })?;
-                roots.push(canonical);
-            }
-        }
-
+            config
+                .allowed_paths
+                .iter()
+                .map(|p| std::fs::canonicalize(p).map_err(|e| canonicalize_error(p, e)))
+                .collect::<Result<_, _>>()?
+        };
         Ok(Self {
             enabled: true,
-            allowed_roots: roots,
+            allowed_roots,
         })
     }
 
@@ -116,13 +95,13 @@ impl SandboxPolicy {
         }
 
         let canonical = safe_canonicalize(path)?;
-
-        for root in &self.allowed_roots {
-            if canonical.starts_with(root) {
-                return Ok(());
-            }
+        if self
+            .allowed_roots
+            .iter()
+            .any(|root| canonical.starts_with(root))
+        {
+            return Ok(());
         }
-
         Err(SandboxError::PathOutsideRoot {
             path: path.display().to_string(),
         })
@@ -178,9 +157,9 @@ pub fn apply_landlock(policy: &SandboxPolicy) -> Result<(), SandboxError> {
 
     let mut ruleset = Ruleset::default()
         .handle_access(write_access)
-        .map_err(|e| SandboxError::Setup(format!("Failed to create ruleset: {}", e)))?
+        .map_err(|e| SandboxError::Setup(format!("Failed to create ruleset: {e}")))?
         .create()
-        .map_err(|e| SandboxError::Setup(format!("Failed to create ruleset: {}", e)))?;
+        .map_err(|e| SandboxError::Setup(format!("Failed to create ruleset: {e}")))?;
 
     // Writable: allowed roots, /tmp, tool caches — blocks system writes only.
     let home = std::env::var("HOME").unwrap_or_default();
@@ -207,18 +186,18 @@ pub fn apply_landlock(policy: &SandboxPolicy) -> Result<(), SandboxError> {
     for path in &rw_paths {
         if path.exists() {
             let fd = PathFd::new(path)
-                .map_err(|e| SandboxError::Setup(format!("Failed to open {:?}: {}", path, e)))?;
+                .map_err(|e| SandboxError::Setup(format!("Failed to open {path:?}: {e}")))?;
             ruleset = ruleset
                 .add_rule(PathBeneath::new(fd, write_access))
                 .map_err(|e| {
-                    SandboxError::Setup(format!("Failed to add write rule for {:?}: {}", path, e))
+                    SandboxError::Setup(format!("Failed to add write rule for {path:?}: {e}"))
                 })?;
         }
     }
 
     let status = ruleset
         .restrict_self()
-        .map_err(|e| SandboxError::Setup(format!("Failed to enforce Landlock: {}", e)))?;
+        .map_err(|e| SandboxError::Setup(format!("Failed to enforce Landlock: {e}")))?;
 
     match status.ruleset {
         RulesetStatus::FullyEnforced => {}
@@ -303,141 +282,58 @@ pub fn filter_seatbelt_warnings(stderr: &str) -> String {
 mod tests {
     use super::*;
 
-    fn policy_with_root(root: &Path) -> SandboxPolicy {
-        SandboxPolicy {
+    #[test]
+    fn validate_path_keeps_paths_inside_the_allowed_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let policy = SandboxPolicy {
             enabled: true,
             allowed_roots: vec![root.to_path_buf()],
+        };
+        std::fs::write(root.join("test.txt"), "hello").unwrap();
+        std::os::unix::fs::symlink("/etc/passwd", root.join("escape")).unwrap();
+        for (path, allowed) in [
+            (root.join("test.txt"), true),
+            (root.join("new_file.txt"), true),
+            (root.join("a/b/c/new.html"), true),
+            (PathBuf::from("/etc/passwd"), false),
+            (root.join("escape"), false),
+            (root.join("subdir/../../etc/passwd"), false),
+        ] {
+            assert_eq!(policy.validate_path(&path).is_ok(), allowed, "{path:?}");
+        }
+        let disabled = SandboxPolicy::default();
+        for path in ["/etc/passwd", "/root/.ssh/id_rsa"] {
+            assert!(disabled.validate_path(Path::new(path)).is_ok(), "{path}");
         }
     }
 
     #[test]
-    fn path_within_root_ok() {
+    fn safe_canonicalize_joins_a_missing_suffix_to_its_resolved_ancestor() {
         let dir = tempfile::tempdir().unwrap();
-        let policy = policy_with_root(dir.path());
-        let file = dir.path().join("test.txt");
-        std::fs::write(&file, "hello").unwrap();
-        assert!(policy.validate_path(&file).is_ok());
-    }
-
-    #[test]
-    fn path_outside_root_rejected() {
-        let dir = tempfile::tempdir().unwrap();
-        let policy = policy_with_root(dir.path());
-        let outside = Path::new("/etc/passwd");
-        assert!(policy.validate_path(outside).is_err());
-    }
-
-    #[test]
-    fn symlink_escape_rejected() {
-        let dir = tempfile::tempdir().unwrap();
-        let policy = policy_with_root(dir.path());
-
-        let link_path = dir.path().join("escape");
-        std::os::unix::fs::symlink("/etc/passwd", &link_path).unwrap();
-
-        assert!(policy.validate_path(&link_path).is_err());
-    }
-
-    #[test]
-    fn dot_dot_escape_rejected() {
-        let dir = tempfile::tempdir().unwrap();
-        let policy = policy_with_root(dir.path());
-
-        let escape_path = dir
-            .path()
-            .join("subdir")
-            .join("..")
-            .join("..")
-            .join("etc")
-            .join("passwd");
-        assert!(policy.validate_path(&escape_path).is_err());
-    }
-
-    #[test]
-    fn new_file_valid_parent_ok() {
-        let dir = tempfile::tempdir().unwrap();
-        let policy = policy_with_root(dir.path());
-
-        let new_file = dir.path().join("new_file.txt");
-        assert!(policy.validate_path(&new_file).is_ok());
-    }
-
-    #[test]
-    fn new_file_in_missing_nested_dirs_ok() {
-        // write_file creates parent dirs, so validation must accept a path
-        // whose immediate parent doesn't exist yet.
-        let dir = tempfile::tempdir().unwrap();
-        let policy = policy_with_root(dir.path());
-
-        let nested = dir.path().join("a").join("b").join("c").join("new.html");
-        assert!(policy.validate_path(&nested).is_ok());
-    }
-
-    #[test]
-    fn safe_canonicalize_missing_nested_suffix_joins_existing_ancestor() {
-        let dir = tempfile::tempdir().unwrap();
-        let nested = dir.path().join("windtunnel").join("index.html");
-        let canonical = safe_canonicalize(&nested).unwrap();
-        let expected = std::fs::canonicalize(dir.path())
-            .unwrap()
-            .join("windtunnel")
-            .join("index.html");
-        assert_eq!(canonical, expected);
-    }
-
-    #[test]
-    fn safe_canonicalize_resolves_symlinked_ancestor_of_missing_path() {
-        let dir = tempfile::tempdir().unwrap();
-        let real = dir.path().join("real");
-        std::fs::create_dir(&real).unwrap();
-        let link = dir.path().join("link");
-        std::os::unix::fs::symlink(&real, &link).unwrap();
-
-        let via_link = link.join("new").join("file.txt");
-        let canonical = safe_canonicalize(&via_link).unwrap();
-        let expected = std::fs::canonicalize(&real)
-            .unwrap()
-            .join("new")
-            .join("file.txt");
-        assert_eq!(canonical, expected);
-    }
-
-    #[test]
-    fn safe_canonicalize_rejects_parent_dir_in_missing_suffix() {
-        let dir = tempfile::tempdir().unwrap();
+        let real = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir(real.join("real")).unwrap();
+        std::os::unix::fs::symlink(real.join("real"), dir.path().join("link")).unwrap();
+        for (path, expected) in [
+            ("windtunnel/index.html", real.join("windtunnel/index.html")),
+            ("link/new/file.txt", real.join("real/new/file.txt")),
+        ] {
+            assert_eq!(safe_canonicalize(&dir.path().join(path)).unwrap(), expected);
+        }
         let escape = dir.path().join("missing").join("..").join("evil.txt");
         assert!(safe_canonicalize(&escape).is_err());
     }
 
     #[test]
-    fn disabled_allows_everything() {
-        let policy = SandboxPolicy {
-            enabled: false,
-            allowed_roots: Vec::new(),
-        };
-        assert!(policy.validate_path(Path::new("/etc/passwd")).is_ok());
-        assert!(policy.validate_path(Path::new("/root/.ssh/id_rsa")).is_ok());
-    }
-
-    #[test]
-    fn from_config_defaults_to_cwd() {
-        let config = SandboxConfig {
+    fn from_config_defaults_to_cwd_and_stays_off_when_disabled() {
+        let mut config = SandboxConfig {
             enabled: true,
             allowed_paths: Vec::new(),
         };
         let policy = SandboxPolicy::from_config(&config).unwrap();
         assert!(policy.enabled);
-        assert_eq!(policy.allowed_roots.len(), 1);
-        assert_eq!(policy.allowed_roots[0], std::env::current_dir().unwrap());
-    }
-
-    #[test]
-    fn from_config_disabled() {
-        let config = SandboxConfig {
-            enabled: false,
-            allowed_paths: Vec::new(),
-        };
-        let policy = SandboxPolicy::from_config(&config).unwrap();
-        assert!(!policy.enabled);
+        assert_eq!(policy.allowed_roots, [std::env::current_dir().unwrap()]);
+        config.enabled = false;
+        assert!(!SandboxPolicy::from_config(&config).unwrap().enabled);
     }
 }

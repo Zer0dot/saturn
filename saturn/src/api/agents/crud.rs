@@ -1,15 +1,20 @@
-use super::validate::{invalid_reasoning_effort_error, unknown_model_error};
-use super::ListAgentsQuery;
+use super::validate::{
+    invalid_reasoning_effort_error, mutation_error, unknown_model_error, validate_tier_binding,
+};
+use super::{append_notice, ListAgentsQuery};
 use crate::api::{
-    db_error, ensure_agent_exists, error_response, require_agent, require_live_agent, AppState,
+    ensure_agent_exists, require_live_agent, require_live_persistent_agent, ApiError, AppState,
 };
 use crate::db::{self, AgentStatus};
 use crate::events::{self, SystemEvent};
+use crate::lifecycle::{self, StopError};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use genai::chat::ChatMessage;
+use serde_json::json;
+use std::path::PathBuf;
 
 #[derive(serde::Deserialize)]
 pub(super) struct CreateAgentRequest {
@@ -64,15 +69,33 @@ pub(super) struct UpdateAgentRequest {
     avatar_transform: Option<Option<db::AvatarTransform>>,
 }
 
-async fn validate_new_title(pool: &sqlx::SqlitePool, title: &str) -> Result<(), Response> {
-    db::validate_agent_title(title)
-        .map_err(|msg| error_response(StatusCode::BAD_REQUEST, "invalid_title", &msg))?;
-    db::check_agent_name_available(pool, title)
-        .await
-        .map_err(|msg| error_response(StatusCode::CONFLICT, "name_collision", &msg))
+async fn agent_or_404(pool: &sqlx::SqlitePool, id: &str) -> Result<db::Agent, ApiError> {
+    db::get_agent(pool, id)
+        .await?
+        .ok_or_else(ApiError::agent_not_found)
 }
 
-async fn check_agent_cap(state: &AppState) -> Result<(), Response> {
+fn agent_dir(state: &AppState, id: &str) -> PathBuf {
+    PathBuf::from(&state.config.workspace.root)
+        .join("agents")
+        .join(id)
+}
+
+fn halted_on_compaction(agent: &db::Agent) -> bool {
+    agent
+        .error_message
+        .as_deref()
+        .is_some_and(|m| m.contains(crate::dispatcher::COMPACTION_HALT_MESSAGE))
+}
+
+async fn validate_new_title(pool: &sqlx::SqlitePool, title: &str) -> Result<(), ApiError> {
+    db::validate_agent_title(title).map_err(|msg| ApiError::bad_request("invalid_title", msg))?;
+    db::check_agent_name_available(pool, title)
+        .await
+        .map_err(|msg| ApiError::conflict("name_collision", msg))
+}
+
+async fn check_agent_cap(state: &AppState) -> Result<(), ApiError> {
     let limits = &state.config.limits;
     if !limits.enabled {
         return Ok(());
@@ -80,11 +103,11 @@ async fn check_agent_cap(state: &AppState) -> Result<(), Response> {
     db::check_persistent_agent_cap(&state.pool, limits.max_persistent_agents)
         .await
         .map_err(|error| match error {
-            db::AgentCapError::Database(e) => db_error(e),
-            e @ db::AgentCapError::Reached { .. } => error_response(
+            db::AgentCapError::Database(e) => e.into(),
+            e @ db::AgentCapError::Reached { .. } => ApiError::new(
                 StatusCode::TOO_MANY_REQUESTS,
                 "agent_cap_reached",
-                &e.to_string(),
+                e.to_string(),
             ),
         })
 }
@@ -92,53 +115,31 @@ async fn check_agent_cap(state: &AppState) -> Result<(), Response> {
 pub(super) async fn create_agent_handler(
     State(state): State<AppState>,
     Json(body): Json<CreateAgentRequest>,
-) -> Response {
-    // 0 = immortal.
-    let idle_timeout_secs = Some(body.idle_timeout_secs.unwrap_or(0));
+) -> Result<Response, ApiError> {
+    validate_new_title(&state.pool, &body.title).await?;
+    check_agent_cap(&state).await?;
 
-    if let Err(response) = validate_new_title(&state.pool, &body.title).await {
-        return response;
-    }
-    if let Err(response) = check_agent_cap(&state).await {
-        return response;
-    }
-
-    // `model` remains a concrete/operator pin; explicit tiers use model_tier.
-    // `model` is an `adapter::model` or `[models.*]` alias —
-    // stored verbatim, resolved at turn time so config edits apply retroactively.
+    // `model` is stored verbatim and resolved at turn time; tiers use model_tier.
     if let Some(m) = body.model.as_deref() {
         if !state.is_valid_model_value(m) {
-            return unknown_model_error(m);
+            return Err(unknown_model_error(m));
         }
     }
-
     if let Some(tier) = body.model_tier.as_deref() {
-        if !matches!(tier, "cheap" | "normal" | "powerful") {
-            return error_response(
-                StatusCode::BAD_REQUEST,
-                "invalid_model_tier",
-                "Expected cheap, normal or powerful",
-            );
-        }
-        if body.model.is_some() {
-            return error_response(
-                StatusCode::BAD_REQUEST,
-                "conflicting_model_binding",
-                "Set model or model_tier, not both",
-            );
-        }
+        validate_tier_binding(tier, body.model.is_some())?;
     }
     if let Some(e) = body.reasoning_effort.as_deref() {
         if !crate::config::is_valid_reasoning_effort(e) {
-            return invalid_reasoning_effort_error("reasoning_effort");
+            return Err(invalid_reasoning_effort_error("reasoning_effort"));
         }
     }
 
-    let agent = match db::create_agent(
+    let agent = db::create_agent(
         &state.pool,
         db::NewAgent {
             role: body.role.as_deref(),
-            idle_timeout_secs,
+            // 0 = immortal.
+            idle_timeout_secs: Some(body.idle_timeout_secs.unwrap_or(0)),
             system_prompt: body.system_prompt.as_deref(),
             model: body.model.as_deref(),
             model_tier: body.model_tier.as_deref(),
@@ -147,46 +148,28 @@ pub(super) async fn create_agent_handler(
         },
     )
     .await
-    {
-        Ok(a) => a,
-        Err(e) => return super::validate::mutation_error(e),
-    };
-
-    announce_new_agent(&state, agent, "new").await
+    .map_err(mutation_error)?;
+    Ok(announce_new_agent(&state, agent, "new").await)
 }
 
 pub(super) async fn update_agent_handler(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Json(mut body): Json<UpdateAgentRequest>,
-) -> Response {
+) -> Result<Response, ApiError> {
     let agent = match require_live_agent(&state.pool, &id, "Cannot update a terminated agent").await
     {
         Ok(a) => a,
-        Err(resp) => return resp,
+        Err(resp) => return Ok(resp),
     };
 
     // Normalize the mutually exclusive pair before locking/comparing changes.
     if let Some(Some(tier)) = body.model_tier.as_ref() {
-        if !matches!(tier.as_str(), "cheap" | "normal" | "powerful") {
-            return error_response(
-                StatusCode::BAD_REQUEST,
-                "invalid_model_tier",
-                "Expected cheap, normal or powerful",
-            );
-        }
-        if body.model.as_ref().is_some_and(Option::is_some) {
-            return error_response(
-                StatusCode::BAD_REQUEST,
-                "conflicting_model_binding",
-                "Set model or model_tier, not both",
-            );
-        }
+        validate_tier_binding(tier, body.model.as_ref().is_some_and(Option::is_some))?;
         body.model = Some(None);
     } else if body.model.is_some() {
         body.model_tier = Some(None);
     }
-    let old_title = agent.title.clone();
     let model_changing = body
         .model
         .as_ref()
@@ -195,40 +178,29 @@ pub(super) async fn update_agent_handler(
             .model_tier
             .as_ref()
             .is_some_and(|tier| tier.as_deref() != agent.model_tier.as_deref());
-    let title_changing = body
-        .title
-        .as_ref()
-        .map(|t| t != &old_title)
-        .unwrap_or(false);
-
-    // `None` = field omitted (no change); compare with absent == empty.
+    // An omitted prompt is no change; an absent stored one compares as empty.
     let system_prompt_changing = body
         .system_prompt
         .as_deref()
-        .map(|new| new != agent.system_prompt.as_deref().unwrap_or(""))
-        .unwrap_or(false);
+        .is_some_and(|new| new != agent.system_prompt.as_deref().unwrap_or(""));
 
     // Validate only on change — a no-op PUT must not collide with itself.
-    if title_changing {
-        let new_title = body.title.as_deref().unwrap();
-        if let Err(msg) = db::validate_agent_title(new_title) {
-            return error_response(StatusCode::BAD_REQUEST, "invalid_title", &msg);
-        }
-        if let Err(msg) =
-            db::check_agent_name_available_except(&state.pool, new_title, Some(&id)).await
-        {
-            return error_response(StatusCode::CONFLICT, "name_collision", &msg);
-        }
+    let new_title = body.title.as_deref().filter(|t| *t != agent.title);
+    let title_changing = new_title.is_some();
+    if let Some(new_title) = new_title {
+        db::validate_agent_title(new_title)
+            .map_err(|msg| ApiError::bad_request("invalid_title", msg))?;
+        db::check_agent_name_available_except(&state.pool, new_title, Some(&id))
+            .await
+            .map_err(|msg| ApiError::conflict("name_collision", msg))?;
     }
 
-    // Reject model typos synchronously, not as an errored next dispatch.
     // `null` clears to the tier default, so only a concrete value validates.
     if let Some(Some(m)) = body.model.as_ref() {
         if !state.is_valid_model_value(m) {
-            return unknown_model_error(m);
+            return Err(unknown_model_error(m));
         }
     }
-
     for (field, effort) in [
         ("reasoning_effort", &body.reasoning_effort),
         (
@@ -246,11 +218,10 @@ pub(super) async fn update_agent_handler(
     ] {
         if let Some(Some(e)) = effort {
             if !crate::config::is_valid_reasoning_effort(e) {
-                return invalid_reasoning_effort_error(field);
+                return Err(invalid_reasoning_effort_error(field));
             }
         }
     }
-
     for model in [
         &body.skill_scout_model,
         &body.tool_scout_model,
@@ -258,7 +229,7 @@ pub(super) async fn update_agent_handler(
     ] {
         let Some(Some(m)) = model else { continue };
         if m != "@chat" && !state.is_valid_scout_model(m) {
-            return unknown_model_error(m);
+            return Err(unknown_model_error(m));
         }
     }
 
@@ -281,22 +252,14 @@ pub(super) async fn update_agent_handler(
         avatar_transform: body.avatar_transform,
     };
 
-    let was_reconnecting = agent.status == AgentStatus::Reconnecting;
-    let update_result = if model_changing {
+    let result = if model_changing {
         let _finalization = crate::interrupt::lock_finalization(&state.interrupt_map, &id).await;
-        let current_status = match db::get_agent(&state.pool, &id).await {
-            Ok(Some(current)) => current.status,
-            Ok(None) => {
-                return error_response(StatusCode::NOT_FOUND, "not_found", "Agent not found")
-            }
-            Err(error) => return db_error(error),
-        };
-        let interrupts_active_turn = was_reconnecting
+        let current_status = agent_or_404(&state.pool, &id).await?.status;
+        let interrupts_active_turn = agent.status == AgentStatus::Reconnecting
             || current_status == AgentStatus::Reconnecting
             || (current_status == AgentStatus::Executing
                 && crate::interrupt::is_compacting(&state.interrupt_map, &id));
-        let result =
-            db::update_agent_with_model_tier(&state.pool, &id, &fields, model_tier.clone()).await;
+        let result = db::update_agent_with_model_tier(&state.pool, &id, &fields, model_tier).await;
         if interrupts_active_turn && matches!(result, Ok(Some(_))) {
             crate::interrupt::signal(
                 &state.interrupt_map,
@@ -306,144 +269,105 @@ pub(super) async fn update_agent_handler(
         }
         result
     } else {
-        db::update_agent_with_model_tier(&state.pool, &id, &fields, model_tier.clone()).await
+        db::update_agent_with_model_tier(&state.pool, &id, &fields, model_tier).await
     };
+    let mut updated = result
+        .map_err(mutation_error)?
+        .ok_or_else(ApiError::agent_not_found)?;
 
-    match update_result {
-        Ok(Some(mut updated)) => {
-            if updated.title != agent.title
-                || updated.role != agent.role
-                || updated.system_prompt != agent.system_prompt
-                || updated.model != agent.model
-                || updated.model_tier != agent.model_tier
-                || updated.reasoning_effort != agent.reasoning_effort
-                || updated.skill_scout_model != agent.skill_scout_model
-                || updated.skill_scout_reasoning_effort != agent.skill_scout_reasoning_effort
-                || updated.tool_scout_model != agent.tool_scout_model
-                || updated.tool_scout_reasoning_effort != agent.tool_scout_reasoning_effort
-                || updated.approval_scout_model != agent.approval_scout_model
-                || updated.approval_scout_reasoning_effort != agent.approval_scout_reasoning_effort
-                || updated.idle_timeout_secs != agent.idle_timeout_secs
-                || updated.avatar_path != agent.avatar_path
-                || updated.avatar_source_path != agent.avatar_source_path
-                || updated.avatar_transform != agent.avatar_transform
-            {
+    if updated.title != agent.title
+        || updated.role != agent.role
+        || updated.system_prompt != agent.system_prompt
+        || updated.model != agent.model
+        || updated.model_tier != agent.model_tier
+        || updated.reasoning_effort != agent.reasoning_effort
+        || updated.skill_scout_model != agent.skill_scout_model
+        || updated.skill_scout_reasoning_effort != agent.skill_scout_reasoning_effort
+        || updated.tool_scout_model != agent.tool_scout_model
+        || updated.tool_scout_reasoning_effort != agent.tool_scout_reasoning_effort
+        || updated.approval_scout_model != agent.approval_scout_model
+        || updated.approval_scout_reasoning_effort != agent.approval_scout_reasoning_effort
+        || updated.idle_timeout_secs != agent.idle_timeout_secs
+        || updated.avatar_path != agent.avatar_path
+        || updated.avatar_source_path != agent.avatar_source_path
+        || updated.avatar_transform != agent.avatar_transform
+    {
+        events::emit(
+            &state.events,
+            SystemEvent::AgentUpdated {
+                id: updated.id.clone(),
+                title: updated.title.clone(),
+            },
+        );
+    }
+    if model_changing
+        && updated.status == AgentStatus::Errored
+        && updated.ephemeral_parent_id.is_none()
+        && !halted_on_compaction(&updated)
+    {
+        match db::clear_agent_error(&state.pool, &id).await {
+            Ok(true) => {
+                updated.status = AgentStatus::Idle;
+                updated.error_message = None;
                 events::emit(
                     &state.events,
-                    SystemEvent::AgentUpdated {
-                        id: updated.id.clone(),
-                        title: updated.title.clone(),
-                    },
+                    SystemEvent::status_changed(id.clone(), AgentStatus::Idle),
                 );
             }
-            if model_changing
-                && updated.status == AgentStatus::Errored
-                && updated.ephemeral_parent_id.is_none()
-                && !updated.error_message.as_deref().is_some_and(|message| {
-                    message.contains(crate::dispatcher::COMPACTION_HALT_MESSAGE)
-                })
-            {
-                match db::clear_agent_error(&state.pool, &id).await {
-                    Ok(true) => {
-                        updated.status = AgentStatus::Idle;
-                        updated.error_message = None;
-                        events::emit(
-                            &state.events,
-                            SystemEvent::AgentStatusChanged {
-                                id: id.clone(),
-                                status: "idle".to_string(),
-                            },
-                        );
-                    }
-                    Ok(false) => {}
-                    Err(e) => tracing::warn!(
-                        agent_id = %id,
-                        error = %e,
-                        "Failed to resume errored agent after model change"
-                    ),
-                }
-            }
-
-            // On rename, inject a system notice so the LLM adopts its new name.
-            if title_changing {
-                let notice = format!(
-                    "[SYSTEM NOTICE] Your name has been changed from \"{}\" to \"{}\". Use the new name going forward.",
-                    old_title, updated.title,
-                );
-                let msg = ChatMessage::user(notice);
-                match db::append_history_message(
-                    &state.pool,
-                    &updated.id,
-                    &msg,
-                    None,
-                    Some("system"),
-                )
-                .await
-                {
-                    Ok(row) => {
-                        if let Some(entry) = events::history_entry_json(&msg, "system", &row) {
-                            events::emit(
-                                &state.events,
-                                SystemEvent::AgentHistoryUpdated {
-                                    agent_id: updated.id.clone(),
-                                    entry,
-                                },
-                            );
-                        }
-                    }
-                    Err(e) => {
-                        tracing::warn!(agent_id = %updated.id, error = %e, "Failed to append rename notice to history");
-                    }
-                }
-            }
-            // Passive notice only, no dispatch; skip ephemeral forks (fan-out parity).
-            if system_prompt_changing && updated.ephemeral_parent_id.is_none() {
-                crate::api::settings::post_system_prompt_changed_notice(&state, &updated.id).await;
-            }
-            Json(updated).into_response()
+            Ok(false) => {}
+            Err(e) => tracing::warn!(
+                agent_id = %id,
+                error = %e,
+                "Failed to resume errored agent after model change"
+            ),
         }
-        Ok(None) => error_response(StatusCode::NOT_FOUND, "not_found", "Agent not found"),
-        Err(e) => super::validate::mutation_error(e),
     }
+    // A rename notice so the LLM adopts its new name.
+    if title_changing {
+        let notice = format!(
+            "[SYSTEM NOTICE] Your name has been changed from \"{}\" to \"{}\". Use the new name going forward.",
+            agent.title, updated.title,
+        );
+        append_notice(&state, &updated.id, ChatMessage::user(notice)).await;
+    }
+    // Passive notice only, no dispatch; skip ephemeral forks (fan-out parity).
+    if system_prompt_changing && updated.ephemeral_parent_id.is_none() {
+        crate::api::settings::post_system_prompt_changed_notice(&state, &updated.id).await;
+    }
+    Ok(Json(updated).into_response())
 }
 
 pub(super) async fn list_agents(
     State(state): State<AppState>,
     Query(query): Query<ListAgentsQuery>,
-) -> Response {
+) -> Result<impl IntoResponse, ApiError> {
     let status_filter = query
         .status
         .as_deref()
         .and_then(|s| s.parse::<AgentStatus>().ok());
-    // Unparseable status filter → 400, not a silently unfiltered list.
     if query.status.is_some() && status_filter.is_none() {
-        return error_response(
-            StatusCode::BAD_REQUEST,
+        return Err(ApiError::bad_request(
             "invalid_status",
             "Invalid status filter. Use: idle, executing, reconnecting, errored, terminated",
-        );
+        ));
     }
-
     let include_terminated = status_filter.is_some() || query.include_terminated;
-
-    match db::list_agents(&state.pool, status_filter, include_terminated).await {
-        Ok(agents) => Json(agents).into_response(),
-        Err(e) => db_error(e),
-    }
+    let agents = db::list_agents(&state.pool, status_filter, include_terminated).await?;
+    Ok(Json(agents))
 }
 
-pub(super) async fn get_agent(State(state): State<AppState>, Path(id): Path<String>) -> Response {
-    match require_agent(&state.pool, &id).await {
-        Ok(agent) => Json(agent).into_response(),
-        Err(resp) => resp,
-    }
+pub(super) async fn get_agent(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    Ok(Json(agent_or_404(&state.pool, &id).await?))
 }
 
 pub(super) async fn stop_agent_handler(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Response {
-    match crate::lifecycle::stop_agent(
+) -> Result<impl IntoResponse, ApiError> {
+    let outcome = lifecycle::stop_agent(
         &state.pool,
         &state.events,
         &state.config.workspace,
@@ -451,37 +375,31 @@ pub(super) async fn stop_agent_handler(
         &id,
     )
     .await
-    {
-        Ok(outcome) => Json(serde_json::json!({
-            "stopped": true,
-            "was_executing": outcome.was_executing,
-            "obligations_failed": outcome.obligations_failed,
-        }))
-        .into_response(),
-        Err(crate::lifecycle::StopError::NotFound) => {
-            error_response(StatusCode::NOT_FOUND, "not_found", "Agent not found")
-        }
-        Err(crate::lifecycle::StopError::AlreadyTerminated) => error_response(
-            StatusCode::CONFLICT,
+    .map_err(|error| match error {
+        StopError::NotFound => ApiError::agent_not_found(),
+        StopError::AlreadyTerminated => ApiError::conflict(
             "already_terminated",
             "Agent is terminated and cannot be stopped",
         ),
-        Err(crate::lifecycle::StopError::Db(e)) => db_error(e),
-    }
+        StopError::Db(e) => e.into(),
+    })?;
+    Ok(Json(json!({
+        "stopped": true,
+        "was_executing": outcome.was_executing,
+        "obligations_failed": outcome.obligations_failed,
+    })))
 }
 
-/// STOP ALL — best-effort `stop_agent` across every non-terminated agent.
-/// Emits one `AgentsStoppedAll` on top of the per-agent `AgentStopped` events.
-pub(super) async fn stop_all_handler(State(state): State<AppState>) -> Response {
-    let agents = match db::list_agents(&state.pool, None, false).await {
-        Ok(a) => a,
-        Err(e) => return db_error(e),
-    };
-
+/// Best-effort `stop_agent` across every non-terminated agent, then one
+/// `AgentsStoppedAll` on top of the per-agent `AgentStopped` events.
+pub(super) async fn stop_all_handler(
+    State(state): State<AppState>,
+) -> Result<impl IntoResponse, ApiError> {
+    let agents = db::list_agents(&state.pool, None, false).await?;
     let mut stopped = 0usize;
     let mut obligations_failed_total = 0usize;
     for agent in &agents {
-        match crate::lifecycle::stop_agent(
+        match lifecycle::stop_agent(
             &state.pool,
             &state.events,
             &state.config.workspace,
@@ -494,39 +412,31 @@ pub(super) async fn stop_all_handler(State(state): State<AppState>) -> Response 
                 stopped += 1;
                 obligations_failed_total += outcome.obligations_failed;
             }
-            Err(crate::lifecycle::StopError::AlreadyTerminated) => {
-                // Race: agent terminated between list and stop. Treat as skip.
-            }
+            // Terminated between the list and the stop.
+            Err(StopError::AlreadyTerminated) => {}
             Err(e) => {
                 tracing::warn!(agent_id = %agent.id, error = %e, "stop_all: per-agent stop failed");
             }
         }
     }
-
     events::emit(&state.events, SystemEvent::AgentsStoppedAll { stopped });
-
-    Json(serde_json::json!({
+    Ok(Json(json!({
         "stopped": stopped,
         "obligations_failed_total": obligations_failed_total,
-    }))
-    .into_response()
+    })))
 }
 
 /// Canvas-wide drain, ordered: Pass 1 fails every outbound ask/user callback
 /// (cascading `callback_failed` into responder inboxes); Pass 2 drains all
 /// inboxes, sweeping those cascades (dedup-guarded). Pause the dispatcher first.
-pub(super) async fn clear_all_handler(State(state): State<AppState>) -> Response {
-    let agents = match db::list_agents(&state.pool, None, false).await {
-        Ok(a) => a,
-        Err(e) => return db_error(e),
-    };
-
+pub(super) async fn clear_all_handler(
+    State(state): State<AppState>,
+) -> Result<impl IntoResponse, ApiError> {
+    let agents = db::list_agents(&state.pool, None, false).await?;
     let mut outbound_callbacks_failed: usize = 0;
     let mut awaiting_user_callbacks_failed: usize = 0;
-
-    // Pass 1: cascade-fail every agent's outbound obligations.
     for agent in &agents {
-        match crate::lifecycle::fail_outgoing_asks_and_emit(
+        match lifecycle::fail_outgoing_asks_and_emit(
             &state.pool,
             &state.events,
             &state.config.workspace,
@@ -543,11 +453,9 @@ pub(super) async fn clear_all_handler(State(state): State<AppState>) -> Response
             ),
         }
         awaiting_user_callbacks_failed +=
-            crate::lifecycle::fail_user_callbacks_and_emit(&state.pool, &state.events, &agent.id)
-                .await;
+            lifecycle::fail_user_callbacks_and_emit(&state.pool, &state.events, &agent.id).await;
     }
 
-    // Pass 2: drain every inbox (cascade byproducts + pre-existing work).
     let mut messages_deleted_total: u64 = 0;
     let mut inbound_callbacks_failed: u64 = 0;
     let mut auto_terminated_forks: u64 = 0;
@@ -577,16 +485,14 @@ pub(super) async fn clear_all_handler(State(state): State<AppState>) -> Response
             auto_terminated_forks,
         },
     );
-
-    Json(serde_json::json!({
+    Ok(Json(json!({
         "agents_cleared": agents.len(),
         "messages_deleted_total": messages_deleted_total,
         "outbound_callbacks_failed": outbound_callbacks_failed,
         "awaiting_user_callbacks_failed": awaiting_user_callbacks_failed,
         "inbound_callbacks_failed": inbound_callbacks_failed,
         "auto_terminated_forks": auto_terminated_forks,
-    }))
-    .into_response()
+    })))
 }
 
 /// Clear `Errored` so the dispatcher re-picks the agent up. The unprocessed
@@ -595,38 +501,48 @@ pub(super) async fn clear_all_handler(State(state): State<AppState>) -> Response
 pub(super) async fn retry_agent_handler(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Response {
-    let agent = match require_agent(&state.pool, &id).await {
-        Ok(agent) => agent,
-        Err(resp) => return resp,
-    };
-
-    // Ephemeral forks are terminated on LLM error (spawn callback failed),
-    // never parked errored — a retried fork would be an unreapable ghost.
+) -> Result<impl IntoResponse, ApiError> {
+    let agent = agent_or_404(&state.pool, &id).await?;
+    // Forks are terminated on LLM error, never parked; a retried one is a ghost.
     if agent.ephemeral_parent_id.is_some() {
-        return error_response(
-            StatusCode::CONFLICT,
+        return Err(ApiError::conflict(
             "not_retryable",
             "Ephemeral forks cannot be retried",
-        );
+        ));
     }
-
     if agent.status != AgentStatus::Errored {
-        return error_response(
-            StatusCode::CONFLICT,
+        return Err(ApiError::conflict(
             "not_errored",
             "Agent is not in the errored state; retry only applies to errored agents",
-        );
+        ));
     }
 
-    // Only a compaction halt earns truncation. Every other cause (missing
-    // key, provider 5xx) leaves a history compaction can still summarize —
-    // dropping rows there would destroy recoverable context.
-    let halted_on_compaction = agent
-        .error_message
-        .as_deref()
-        .is_some_and(|m| m.contains(crate::dispatcher::COMPACTION_HALT_MESSAGE));
+    // Only a compaction halt earns truncation; any other cause leaves a history
+    // compaction can still summarize.
+    let dropped = if halted_on_compaction(&agent) {
+        let budget = retry_history_budget(&state, &agent).await;
+        crate::context::force_truncate_to_budget(&state.pool, &id, budget, &state.events).await?
+    } else {
+        0
+    };
 
+    if !db::clear_agent_error(&state.pool, &id).await? {
+        return Err(ApiError::conflict(
+            "not_errored",
+            "Agent left the errored state before retry could clear it",
+        ));
+    }
+    events::emit(
+        &state.events,
+        SystemEvent::status_changed(id, AgentStatus::Idle),
+    );
+    Ok(Json(
+        json!({ "retried": true, "history_rows_dropped": dropped }),
+    ))
+}
+
+/// History budget for a retried turn, in counted tokens.
+async fn retry_history_budget(state: &AppState, agent: &db::Agent) -> usize {
     let (model, context_config) = {
         let overrides = state
             .model_context
@@ -651,55 +567,15 @@ pub(super) async fn retry_agent_handler(
         );
         (model, context_config)
     };
-    // The guard measures history + system prompt + tool schemas, so budgeting
-    // history at the whole threshold leaves the retried turn tripping it
-    // again; halving what the schemas leave covers the rest, which isn't
-    // measurable here. The floor keeps a threshold under the fixed overhead
-    // from wiping a history that truncation could never have rescued anyway.
-    let reading_agent = crate::context::calibration::reading_agent(&agent);
+    // The guard also counts the prompt and tool schemas, so halve what the
+    // schemas leave; the floor keeps a tiny threshold from wiping everything.
+    let reading_agent = crate::context::calibration::reading_agent(agent);
     let ratio = crate::context::calibration::TokenRatio::for_agent(reading_agent, &model);
     ratio.restore(&state.pool, reading_agent, &model).await;
-    let history_budget = {
-        let schemas = crate::context::count_tools_def_tokens(&crate::tools::get_tool_definitions());
-        // Thresholds are provider tokens; the history is counted in cl100k.
-        let threshold = ratio.counted(context_config.compact_threshold);
-        (threshold.saturating_sub(schemas) / 2).max(threshold / 4)
-    };
-    let dropped = if !halted_on_compaction {
-        0
-    } else {
-        match crate::context::force_truncate_to_budget(
-            &state.pool,
-            &id,
-            history_budget,
-            &state.events,
-        )
-        .await
-        {
-            Ok(n) => n,
-            Err(e) => return db_error(e),
-        }
-    };
-
-    match db::clear_agent_error(&state.pool, &id).await {
-        Ok(true) => {
-            events::emit(
-                &state.events,
-                SystemEvent::AgentStatusChanged {
-                    id: id.clone(),
-                    status: "idle".to_string(),
-                },
-            );
-            Json(serde_json::json!({ "retried": true, "history_rows_dropped": dropped }))
-                .into_response()
-        }
-        Ok(false) => error_response(
-            StatusCode::CONFLICT,
-            "not_errored",
-            "Agent left the errored state before retry could clear it",
-        ),
-        Err(e) => db_error(e),
-    }
+    let schemas = crate::context::count_tools_def_tokens(crate::tools::builtin_definitions(true));
+    // Thresholds are provider tokens; the history is counted in cl100k.
+    let threshold = ratio.counted(context_config.compact_threshold);
+    (threshold.saturating_sub(schemas) / 2).max(threshold / 4)
 }
 
 /// Restore a terminated persistent agent to `idle`: history kept, inbox
@@ -708,52 +584,30 @@ pub(super) async fn retry_agent_handler(
 pub(super) async fn restore_agent_handler(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Response {
+) -> Result<impl IntoResponse, ApiError> {
     let _workspace_guard = crate::workspace::lock_agent_workspace(&id).await;
-    let agent = match require_agent(&state.pool, &id).await {
-        Ok(agent) => agent,
-        Err(resp) => return resp,
-    };
-
-    // Ephemeral forks answer one question and die — never revivable.
-    match db::is_revivable(&state.pool, &id).await {
-        Ok(true) => {}
-        Ok(false) => {
-            return error_response(
-                StatusCode::CONFLICT,
-                "not_revivable",
-                "Agent cannot be restored (ephemeral forks are not revivable)",
-            )
-        }
-        Err(e) => return db_error(e),
+    let agent = agent_or_404(&state.pool, &id).await?;
+    if agent.ephemeral_parent_id.is_some() {
+        return Err(ApiError::conflict(
+            "not_revivable",
+            "Agent cannot be restored (ephemeral forks are not revivable)",
+        ));
     }
-
     if agent.status != AgentStatus::Terminated {
-        return error_response(
-            StatusCode::CONFLICT,
+        return Err(ApiError::conflict(
             "not_terminated",
             "Agent is not terminated; restore only applies to terminated agents",
-        );
+        ));
     }
+    check_agent_cap(&state).await?;
 
-    // Restore counts against the persistent-agent cap like a fresh spawn.
-    if let Err(response) = check_agent_cap(&state).await {
-        return response;
-    }
+    // Drain BEFORE flipping to idle, or the dispatcher re-picks the stale backlog.
+    crate::api::messages::clear_inbox_inner(&state, &id).await?;
 
-    // Drain the inbox BEFORE flipping to idle, or the dispatcher re-picks
-    // the stale backlog immediately. Cascade is idempotent.
-    if let Err(e) = crate::api::messages::clear_inbox_inner(&state, &id).await {
-        return db_error(e);
-    }
-
-    // A failed or cancelled earlier cleanup must not leave old private files
-    // in a newly restored workspace. The per-id lock also waits for an
-    // already-running cleanup before the status flips back to idle.
+    // Old private files must not survive into the restored workspace; the
+    // per-id lock also waits for a cleanup that is still running.
     if state.config.workspace.enabled {
-        let dir = std::path::PathBuf::from(&state.config.workspace.root)
-            .join("agents")
-            .join(&id);
+        let dir = agent_dir(&state, &id);
         let cleaned = match std::fs::symlink_metadata(&dir) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
             Ok(_) => crate::workspace::remove_agent_dir(&dir, &id),
@@ -761,38 +615,26 @@ pub(super) async fn restore_agent_handler(
         };
         if !cleaned {
             tracing::warn!(agent_id = %id, "restore: stale workspace cleanup failed; retry required");
-            return error_response(
+            return Err(ApiError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "workspace_cleanup_failed",
                 "Could not clear the old private workspace; retry restore",
-            );
+            ));
         }
     }
 
-    match db::restore_agent(&state.pool, &id).await {
-        Ok(true) => {}
-        Ok(false) => {
-            return error_response(
-                StatusCode::CONFLICT,
-                "not_terminated",
-                "Agent left the terminated state before restore could complete",
-            )
-        }
-        Err(e) => return db_error(e),
+    if !db::restore_agent(&state.pool, &id).await? {
+        return Err(ApiError::conflict(
+            "not_terminated",
+            "Agent left the terminated state before restore could complete",
+        ));
     }
+    // Restore may have renamed the agent to avoid a title collision.
+    let agent = agent_or_404(&state.pool, &id).await?;
 
-    let agent = match require_agent(&state.pool, &id).await {
-        Ok(agent) => agent,
-        Err(resp) => return resp,
-    };
-
-    // Workspace was removed on termination; recreate empty for file tools.
     if state.config.workspace.enabled {
-        let agent_dir = std::path::PathBuf::from(&state.config.workspace.root)
-            .join("agents")
-            .join(&agent.id);
         if let Err(e) = crate::workspace::ensure_agent_owned_dir(
-            &agent_dir,
+            &agent_dir(&state, &agent.id),
             state.config.tools.bash.user.as_deref(),
         ) {
             tracing::warn!(
@@ -807,21 +649,17 @@ pub(super) async fn restore_agent_handler(
         &state.events,
         SystemEvent::AgentRestored {
             id: agent.id.clone(),
-            title: agent.title.clone(),
-            role: agent.role.clone(),
-            avatar_path: agent.avatar_path.clone(),
+            title: agent.title,
+            role: agent.role,
+            avatar_path: agent.avatar_path,
         },
     );
     // Must follow `AgentRestored` so status-only consumers see an existing node.
     events::emit(
         &state.events,
-        SystemEvent::AgentStatusChanged {
-            id: agent.id,
-            status: AgentStatus::Idle.as_str().to_string(),
-        },
+        SystemEvent::status_changed(agent.id, AgentStatus::Idle),
     );
-
-    Json(serde_json::json!({ "restored": true })).into_response()
+    Ok(Json(json!({ "restored": true })))
 }
 
 #[derive(serde::Deserialize)]
@@ -836,12 +674,11 @@ async fn copy_title(
     requested: Option<String>,
     base: &str,
     noun: &str,
-) -> Result<String, Response> {
+) -> Result<String, ApiError> {
     if let Some(title) = requested {
         validate_new_title(pool, &title).await?;
         return Ok(title);
     }
-
     for n in 1..=99u32 {
         let suffix = if n == 1 {
             format!(" ({noun})")
@@ -849,20 +686,16 @@ async fn copy_title(
             format!(" ({noun} {n})")
         };
         let candidate = db::suffixed_agent_title(base, &suffix);
-        // Auto-derived names still need validation (suffix trim can empty it out).
+        // The suffix trim can empty an auto-derived name.
         if db::validate_agent_title(&candidate).is_err() {
             continue;
         }
-        // Retry on taken; bail on DB error — don't mask a 500 as 409.
-        match db::is_agent_name_available(pool, &candidate).await {
-            Ok(true) => return Ok(candidate),
-            Ok(false) => continue,
-            Err(e) => return Err(db_error(e)),
+        // A DB error is a 500, never masked as a 409.
+        if db::is_agent_name_available(pool, &candidate).await? {
+            return Ok(candidate);
         }
     }
-    // All 99 suffixes taken — surface a clean conflict.
-    Err(error_response(
-        StatusCode::CONFLICT,
+    Err(ApiError::conflict(
         "name_collision",
         "Could not derive a free name; pass an explicit title",
     ))
@@ -875,93 +708,71 @@ pub(super) async fn continue_conversation_handler(
     State(state): State<AppState>,
     Path(fork_id): Path<String>,
     Json(body): Json<ContinueConversationRequest>,
-) -> Response {
+) -> Result<Response, ApiError> {
     let exchange = match db::get_ask_exchange(&state.pool, &fork_id).await {
         Ok(exchange) => Some(exchange),
         Err(db::AskExchangeError::NotAsk) => None,
-        Err(error) => return super::ask_exchange::exchange_error(error),
+        Err(error) => return Err(error.into()),
     };
     if let Some(exchange) = &exchange {
         if let Some(id) = &exchange.state.promoted_agent_id {
-            return match db::get_agent(&state.pool, id).await {
-                Ok(Some(agent)) => (StatusCode::CREATED, Json(agent)).into_response(),
-                Ok(None) => error_response(
-                    StatusCode::NOT_FOUND,
-                    "not_found",
-                    "Continued agent not found",
-                ),
-                Err(error) => db_error(error),
-            };
+            let agent = db::get_agent(&state.pool, id)
+                .await?
+                .ok_or_else(|| ApiError::not_found("not_found", "Continued agent not found"))?;
+            return Ok((StatusCode::CREATED, Json(agent)).into_response());
         }
         if exchange
             .turns
             .last()
             .is_some_and(|turn| turn.status == db::CallbackStatus::Pending)
         {
-            return super::ask_exchange::exchange_error(db::AskExchangeError::Pending);
+            return Err(db::AskExchangeError::Pending.into());
         }
     }
     let source_fork_id = exchange
         .as_ref()
         .map(|e| e.state.latest_fork_id.as_str())
         .unwrap_or(&fork_id);
-    let fork = match db::get_agent(&state.pool, source_fork_id).await {
-        Ok(Some(a)) => a,
-        Ok(None) => return error_response(StatusCode::NOT_FOUND, "not_found", "Ask not found"),
-        Err(e) => return db_error(e),
-    };
-
+    let fork = db::get_agent(&state.pool, source_fork_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("not_found", "Ask not found"))?;
     // Only an ephemeral fork carries a snapshot to materialize from.
     if fork.ephemeral_parent_id.is_none() {
-        return error_response(
-            StatusCode::BAD_REQUEST,
+        return Err(ApiError::bad_request(
             "not_a_fork",
             "Only an ephemeral ask can be continued into a new agent",
-        );
+        ));
     }
 
     let (agent, created) = if exchange.is_some() {
         if let Some(title) = &body.title {
-            if let Err(msg) = db::validate_agent_title(title) {
-                return error_response(StatusCode::BAD_REQUEST, "invalid_title", &msg);
-            }
+            db::validate_agent_title(title)
+                .map_err(|msg| ApiError::bad_request("invalid_title", msg))?;
         }
-        match db::promote_ask_exchange(
+        let limits = &state.config.limits;
+        db::promote_ask_exchange(
             &state.pool,
             &fork_id,
             body.title.as_deref(),
-            state
-                .config
-                .limits
-                .enabled
-                .then_some(state.config.limits.max_persistent_agents),
+            limits.enabled.then_some(limits.max_persistent_agents),
         )
         .await
-        {
-            Ok(result) => result,
-            Err(db::AskExchangeError::Database(error)) => {
-                return super::validate::mutation_error(error)
-            }
-            Err(error) => return super::ask_exchange::exchange_error(error),
-        }
+        .map_err(|error| match error {
+            db::AskExchangeError::Database(error) => mutation_error(error),
+            error => error.into(),
+        })?
     } else {
-        let title = match copy_title(&state.pool, body.title, &fork.title, "continued").await {
-            Ok(title) => title,
-            Err(response) => return response,
-        };
-        if let Err(response) = check_agent_cap(&state).await {
-            return response;
-        }
-        match db::materialize_persistent_fork(&state.pool, &fork, &title).await {
-            Ok(agent) => (agent, true),
-            Err(error) => return super::validate::mutation_error(error),
-        }
+        let title = copy_title(&state.pool, body.title, &fork.title, "continued").await?;
+        check_agent_cap(&state).await?;
+        let agent = db::materialize_persistent_fork(&state.pool, &fork, &title)
+            .await
+            .map_err(mutation_error)?;
+        (agent, true)
     };
     if !created {
-        return (StatusCode::CREATED, Json(agent)).into_response();
+        return Ok((StatusCode::CREATED, Json(agent)).into_response());
     }
-
-    announce_new_agent(&state, agent, "continued").await
+    Ok(announce_new_agent(&state, agent, "continued").await)
 }
 
 #[derive(serde::Deserialize)]
@@ -981,8 +792,8 @@ pub(super) async fn duplicate_agent_handler(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Json(body): Json<DuplicateAgentRequest>,
-) -> Response {
-    let source = match crate::api::require_live_persistent_agent(
+) -> Result<Response, ApiError> {
+    let source = match require_live_persistent_agent(
         &state.pool,
         &id,
         "duplicate_source",
@@ -993,35 +804,22 @@ pub(super) async fn duplicate_agent_handler(
     .await
     {
         Ok(a) => a,
-        Err(resp) => return resp,
+        Err(resp) => return Ok(resp),
     };
-
-    let title = match copy_title(&state.pool, body.title, &source.title, "copy").await {
-        Ok(title) => title,
-        Err(response) => return response,
-    };
-    if let Err(response) = check_agent_cap(&state).await {
-        return response;
-    }
-
-    let agent =
-        match db::duplicate_persistent_agent(&state.pool, &source, &title, body.up_to_seq).await {
-            Ok(a) => a,
-            Err(e) => return super::validate::mutation_error(e),
-        };
-
-    announce_new_agent(&state, agent, "duplicated").await
+    let title = copy_title(&state.pool, body.title, &source.title, "copy").await?;
+    check_agent_cap(&state).await?;
+    let agent = db::duplicate_persistent_agent(&state.pool, &source, &title, body.up_to_seq)
+        .await
+        .map_err(mutation_error)?;
+    Ok(announce_new_agent(&state, agent, "duplicated").await)
 }
 
 async fn announce_new_agent(state: &AppState, agent: db::Agent, label: &str) -> Response {
     // Fresh empty workspace: copied history may reference files it lacks.
     if state.config.workspace.enabled {
-        let agent_dir = std::path::PathBuf::from(&state.config.workspace.root)
-            .join("agents")
-            .join(&agent.id);
         if let Err(e) = crate::workspace::ensure_live_agent_dir(
             &state.pool,
-            &agent_dir,
+            &agent_dir(state, &agent.id),
             &agent.id,
             state.config.tools.bash.user.as_deref(),
         )
@@ -1034,18 +832,7 @@ async fn announce_new_agent(state: &AppState, agent: db::Agent, label: &str) -> 
             );
         }
     }
-
-    events::emit(
-        &state.events,
-        SystemEvent::AgentSpawned {
-            id: agent.id.clone(),
-            parent_id: agent.parent_id.clone(),
-            title: agent.title.clone(),
-            role: agent.role.clone(),
-            ephemeral_parent_id: None,
-            avatar_path: agent.avatar_path.clone(),
-        },
-    );
+    events::emit(&state.events, SystemEvent::agent_spawned(&agent));
     // AgentSpawned carries no workstream; without this, clients cluster the
     // copy wrong until the next /graph fetch.
     if let Some(ws) = agent.workstream.clone() {
@@ -1057,7 +844,6 @@ async fn announce_new_agent(state: &AppState, agent: db::Agent, label: &str) -> 
             },
         );
     }
-
     (StatusCode::CREATED, Json(agent)).into_response()
 }
 
@@ -1068,7 +854,7 @@ pub(super) struct RevertAgentRequest {
 }
 
 async fn require_revert_target(pool: &sqlx::SqlitePool, id: &str) -> Result<(), Response> {
-    crate::api::require_live_persistent_agent(
+    require_live_persistent_agent(
         pool,
         id,
         "revert_target",
@@ -1080,9 +866,8 @@ async fn require_revert_target(pool: &sqlx::SqlitePool, id: &str) -> Result<(), 
     .map(|_| ())
 }
 
-/// Wait for an interrupted turn to finish persisting (status leaves
-/// Executing/Reconnecting). False on timeout — the turn is stuck in a
-/// long tool call the interrupt can't reach yet.
+/// Waits for an interrupted turn to persist (status leaves Executing or
+/// Reconnecting). False on timeout: a long tool call the interrupt can't reach.
 async fn wait_for_turn_settled(
     pool: &sqlx::SqlitePool,
     agent_id: &str,
@@ -1097,6 +882,10 @@ async fn wait_for_turn_settled(
     Ok(false)
 }
 
+fn anchor_changed(message: &str) -> ApiError {
+    ApiError::conflict("revert_anchor_changed", message)
+}
+
 /// `POST /agents/{id}/revert` — rewind the conversation to just before
 /// `from_seq`: capture its row UUID, stop any in-flight turn, wait for it to
 /// settle, clear the queued inbox, resolve any compaction re-sequencing, then
@@ -1106,34 +895,28 @@ pub(super) async fn revert_agent_handler(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Json(body): Json<RevertAgentRequest>,
-) -> Response {
+) -> Result<Response, ApiError> {
     if body.from_seq <= 0 {
-        return error_response(
-            StatusCode::BAD_REQUEST,
+        return Err(ApiError::bad_request(
             "invalid_from_seq",
             "from_seq must be a positive history seq",
-        );
+        ));
     }
     if let Err(resp) = require_revert_target(&state.pool, &id).await {
-        return resp;
+        return Ok(resp);
     }
-
-    let anchor_id = match db::get_history_row_id_by_seq(&state.pool, &id, body.from_seq).await {
-        Ok(Some(row_id)) => Some(row_id),
-        Ok(None) => match db::get_latest_history_rowid(&state.pool, &id).await {
-            Ok(latest) if latest.is_none_or(|seq| body.from_seq > seq) => None,
-            Ok(_) => {
-                return error_response(
-                    StatusCode::CONFLICT,
-                    "revert_anchor_changed",
+    let anchor_id = match db::get_history_row_id_by_seq(&state.pool, &id, body.from_seq).await? {
+        Some(row_id) => Some(row_id),
+        None => {
+            let latest = db::get_latest_history_rowid(&state.pool, &id).await?;
+            if latest.is_some_and(|seq| body.from_seq <= seq) {
+                return Err(anchor_changed(
                     "History changed before the reset could start — refresh and retry",
-                )
+                ));
             }
-            Err(error) => return db_error(error),
-        },
-        Err(error) => return db_error(error),
+            None
+        }
     };
-
     reset_history(state, id, anchor_id, body.from_seq, None).await
 }
 
@@ -1142,23 +925,32 @@ pub(super) async fn rewind_owned_message_handler(
     State(state): State<AppState>,
     crate::api::auth::CurrentUser(user): crate::api::auth::CurrentUser,
     Path((id, message_id)): Path<(String, String)>,
-) -> Response {
-    if let Err(response) = require_revert_target(&state.pool, &id).await {
-        return response;
+) -> Result<Response, ApiError> {
+    if let Err(resp) = require_revert_target(&state.pool, &id).await {
+        return Ok(resp);
     }
-    let (anchor_id, seq) =
-        match db::get_owned_history_anchor(&state.pool, &id, &message_id, &user.id).await {
-            Ok(Some(anchor)) => anchor,
-            Ok(None) => {
-                return error_response(
-                    StatusCode::NOT_FOUND,
-                    "editable_message_not_found",
-                    "Editable message not found — refresh the conversation",
-                )
-            }
-            Err(error) => return db_error(error),
-        };
+    let (anchor_id, seq) = db::get_owned_history_anchor(&state.pool, &id, &message_id, &user.id)
+        .await?
+        .ok_or_else(|| {
+            ApiError::not_found(
+                "editable_message_not_found",
+                "Editable message not found — refresh the conversation",
+            )
+        })?;
     reset_history(state, id, Some(anchor_id), seq, Some((message_id, user.id))).await
+}
+
+async fn owned_anchor_unchanged(
+    pool: &sqlx::SqlitePool,
+    id: &str,
+    owner: Option<&(String, String)>,
+    anchor_id: Option<&str>,
+) -> Result<bool, sqlx::Error> {
+    let Some((message_id, user_id)) = owner else {
+        return Ok(true);
+    };
+    let actual = db::get_owned_history_anchor(pool, id, message_id, user_id).await?;
+    Ok(actual.is_some_and(|(actual, _)| Some(actual.as_str()) == anchor_id))
 }
 
 async fn reset_history(
@@ -1167,31 +959,24 @@ async fn reset_history(
     anchor_id: Option<String>,
     from_seq: i64,
     owner: Option<(String, String)>,
-) -> Response {
+) -> Result<Response, ApiError> {
     let finalization = crate::interrupt::lock_finalization(&state.interrupt_map, &id).await;
-    if let Some((message_id, user_id)) = &owner {
-        match db::get_owned_history_anchor(&state.pool, &id, message_id, user_id).await {
-            Ok(Some((actual, _))) if Some(&actual) == anchor_id.as_ref() => {}
-            Ok(_) => return error_response(
-                StatusCode::CONFLICT,
-                "revert_anchor_changed",
-                "Editable message changed before the reset could stop the turn — refresh and retry",
-            ),
-            Err(error) => return db_error(error),
-        }
+    if !owned_anchor_unchanged(&state.pool, &id, owner.as_ref(), anchor_id.as_deref()).await? {
+        return Err(anchor_changed(
+            "Editable message changed before the reset could stop the turn — refresh and retry",
+        ));
     }
     if let Some(anchor_id) = anchor_id.as_deref() {
-        match db::get_history_row_seq_by_id(&state.pool, &id, anchor_id).await {
-            Ok(Some(_)) => {}
-            Ok(None) => return error_response(
-                StatusCode::CONFLICT,
-                "revert_anchor_changed",
+        if db::get_history_row_seq_by_id(&state.pool, &id, anchor_id)
+            .await?
+            .is_none()
+        {
+            return Err(anchor_changed(
                 "History was compacted before the reset could stop the turn — refresh and retry",
-            ),
-            Err(error) => return db_error(error),
+            ));
         }
     }
-    let stop = match crate::lifecycle::stop_agent_with_finalization(
+    let stop = lifecycle::stop_agent_with_finalization(
         &state.pool,
         &state.events,
         &state.config.workspace,
@@ -1200,67 +985,42 @@ async fn reset_history(
         finalization,
     )
     .await
-    {
-        Ok(o) => o,
-        Err(crate::lifecycle::StopError::NotFound) => {
-            return error_response(
-                StatusCode::NOT_FOUND,
-                "revert_target_not_found",
-                "Agent not found",
-            )
-        }
-        Err(crate::lifecycle::StopError::AlreadyTerminated) => {
-            return error_response(
-                StatusCode::BAD_REQUEST,
-                "revert_target_terminated",
-                "Cannot revert a terminated agent — restore it first",
-            )
-        }
-        Err(crate::lifecycle::StopError::Db(e)) => return db_error(e),
-    };
+    .map_err(|error| match error {
+        StopError::NotFound => ApiError::not_found("revert_target_not_found", "Agent not found"),
+        StopError::AlreadyTerminated => ApiError::bad_request(
+            "revert_target_terminated",
+            "Cannot revert a terminated agent — restore it first",
+        ),
+        StopError::Db(e) => e.into(),
+    })?;
 
-    // The interrupted turn persists its partial rows asynchronously, and the
-    // dispatcher re-dispatches the instant it settles while messages remain
-    // queued. Loop settle→clear-inbox→re-check until no turn is mid-flight
-    // AND no dispatch fuel remains, so nothing writes across the delete.
+    // The interrupted turn persists asynchronously and the dispatcher
+    // re-dispatches while messages remain: loop settle, clear inbox, re-check
+    // until nothing is mid-flight and no dispatch fuel remains.
     let mut needs_wait = stop.was_executing;
     let mut inbox_cleared: u64 = 0;
     let mut settled = false;
     for _ in 0..3 {
-        if needs_wait {
-            match wait_for_turn_settled(&state.pool, &id).await {
-                Ok(true) => {}
-                Ok(false) => break,
-                Err(e) => return db_error(e),
-            }
+        if needs_wait && !wait_for_turn_settled(&state.pool, &id).await? {
+            break;
         }
-        if let Some((message_id, user_id)) = &owner {
-            match db::get_owned_history_anchor(&state.pool, &id, message_id, user_id).await {
-                Ok(Some((actual, _))) if Some(&actual) == anchor_id.as_ref() => {}
-                Ok(_) => {
-                    return error_response(
-                        StatusCode::CONFLICT,
-                        "revert_anchor_changed",
-                        "Editable message changed while the turn settled — refresh and retry",
-                    )
-                }
-                Err(error) => return db_error(error),
-            }
+        if !owned_anchor_unchanged(&state.pool, &id, owner.as_ref(), anchor_id.as_deref()).await? {
+            return Err(anchor_changed(
+                "Editable message changed while the turn settled — refresh and retry",
+            ));
         }
-        match crate::api::messages::clear_inbox_inner(&state, &id).await {
-            Ok(o) => inbox_cleared += o.deleted,
-            Err(e) => return db_error(e),
-        }
-        match db::get_agent_status(&state.pool, &id).await {
-            Ok(Some(AgentStatus::Terminated)) => {
-                return error_response(
-                    StatusCode::BAD_REQUEST,
+        inbox_cleared += crate::api::messages::clear_inbox_inner(&state, &id)
+            .await?
+            .deleted;
+        match db::get_agent_status(&state.pool, &id).await? {
+            Some(AgentStatus::Terminated) => {
+                return Err(ApiError::bad_request(
                     "revert_target_terminated",
                     "Agent terminated mid-revert",
-                );
+                ));
             }
-            Ok(Some(AgentStatus::Executing | AgentStatus::Reconnecting)) => {
-                // A dispatcher tick grabbed a message between settle + clear.
+            Some(AgentStatus::Executing | AgentStatus::Reconnecting) => {
+                // A dispatcher tick grabbed a message between settle and clear.
                 crate::interrupt::signal(
                     &state.interrupt_map,
                     &id,
@@ -1268,96 +1028,75 @@ async fn reset_history(
                 );
                 needs_wait = true;
             }
-            Ok(Some(_)) => {
+            Some(_) => {
                 settled = true;
                 break;
             }
-            Ok(None) => {
-                return error_response(
-                    StatusCode::NOT_FOUND,
+            None => {
+                return Err(ApiError::not_found(
                     "revert_target_not_found",
                     "Agent deleted mid-revert",
-                );
+                ));
             }
-            Err(e) => return db_error(e),
         }
     }
     if !settled {
-        return error_response(
-            StatusCode::CONFLICT,
+        return Err(ApiError::conflict(
             "revert_timeout",
             "Agent is still finishing its turn — retry in a moment",
-        );
+        ));
     }
 
     let (deleted, effective_from_seq) = match anchor_id {
-        Some(anchor_id) => match match &owner {
-            Some((message_id, user_id)) => {
-                db::revert_owned_history_from_anchor(
-                    &state.pool,
-                    &id,
-                    &anchor_id,
-                    message_id,
-                    user_id,
-                )
-                .await
-            }
-            None => db::revert_history_from_row_id(&state.pool, &id, &anchor_id).await,
-        } {
-            Ok(Some(outcome)) => outcome,
-            Ok(None) => {
-                return error_response(
-                    StatusCode::CONFLICT,
-                    "revert_anchor_changed",
-                    "History was compacted while the turn settled — refresh and retry",
-                )
-            }
-            Err(error) => return db_error(error),
-        },
+        Some(anchor_id) => {
+            let reverted = match &owner {
+                Some((message_id, user_id)) => {
+                    db::revert_owned_history_from_anchor(
+                        &state.pool,
+                        &id,
+                        &anchor_id,
+                        message_id,
+                        user_id,
+                    )
+                    .await?
+                }
+                None => db::revert_history_from_row_id(&state.pool, &id, &anchor_id).await?,
+            };
+            reverted.ok_or_else(|| {
+                anchor_changed("History was compacted while the turn settled — refresh and retry")
+            })?
+        }
         None => (0, from_seq),
     };
 
-    // The turn that poisoned an errored agent was just deleted — make it
-    // dispatchable again.
-    match db::clear_agent_error(&state.pool, &id).await {
-        Ok(true) => {
-            events::emit(
-                &state.events,
-                SystemEvent::AgentStatusChanged {
-                    id: id.clone(),
-                    status: "idle".to_string(),
-                },
-            );
-        }
-        Ok(false) => {}
-        Err(e) => return db_error(e),
+    // The turn that poisoned an errored agent was just deleted.
+    if db::clear_agent_error(&state.pool, &id).await? {
+        events::emit(
+            &state.events,
+            SystemEvent::status_changed(id.clone(), AgentStatus::Idle),
+        );
     }
-
     events::emit(
         &state.events,
         SystemEvent::HistoryReverted {
-            agent_id: id.clone(),
+            agent_id: id,
             from_seq: effective_from_seq,
             deleted,
         },
     );
-
-    Json(serde_json::json!({
+    Ok(Json(json!({
         "deleted": deleted,
         "inbox_cleared": inbox_cleared,
     }))
-    .into_response()
+    .into_response())
 }
 
 pub(super) async fn terminate_agent(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Response {
-    if let Err(resp) = ensure_agent_exists(&state, &id).await {
-        return resp;
-    }
-
-    let outcome = match crate::lifecycle::terminate(
+) -> Result<impl IntoResponse, ApiError> {
+    ensure_agent_exists(&state, &id).await?;
+    let outcome = lifecycle::terminate(
         &state.pool,
         &state.events,
         &state.config.workspace,
@@ -1365,34 +1104,26 @@ pub(super) async fn terminate_agent(
         &id,
         "forced",
     )
-    .await
-    {
-        Ok(o) => o,
-        Err(e) => return db_error(e),
-    };
-
+    .await?;
     if !outcome.transitioned && !outcome.workspace_removed && outcome.workspace_cleaned {
-        return error_response(
-            StatusCode::CONFLICT,
+        return Err(ApiError::conflict(
             "already_terminated",
             "Agent is already terminated",
-        );
+        ));
     }
-
     let status = if outcome.workspace_cleaned {
         StatusCode::OK
     } else {
         StatusCode::ACCEPTED
     };
-    (
+    Ok((
         status,
-        Json(serde_json::json!({
+        Json(json!({
             "terminated": true,
             "workspace_cleaned": outcome.workspace_cleaned,
             "obligations_failed": outcome.obligations_failed,
         })),
-    )
-        .into_response()
+    ))
 }
 
 #[cfg(test)]

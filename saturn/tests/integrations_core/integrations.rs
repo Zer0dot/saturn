@@ -1,240 +1,125 @@
-//! Tests for the `/agents/{id}/integrations` REST surface. HTTP integrations
-//! run end-to-end; MCP/Schedule/Webhook are validated only at the 501 boundary.
+//! The `/agents/{id}/integrations` REST surface. HTTP integrations run end to
+//! end; other kinds are refused with a pointer at their agent tool.
 
 use axum::http::{Method, StatusCode};
-use tower::ServiceExt;
+use saturn::db;
+use saturn::events::{IntegrationActor, SystemEvent};
+use serde_json::json;
+use std::time::Duration;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
+use super::support::{allow_loopback, seed_attached};
 use crate::common::{
-    body_json, create_test_agent, make_test_cookie, test_app_authed, test_app_with_events,
-    test_pool,
+    create_test_agent, drain, http_create_body, pid_alive, test_app_with_events, test_pool,
+    wait_for, wait_until, Api,
 };
-use saturn::db;
 
-/// Seed an http integration carrying a `credential_lookup_name` for tests.
-async fn seed_http_with_lookup_name(
-    pool: &sqlx::SqlitePool,
-    agent_id: &str,
-    lookup_name: &str,
-    initial_status: &str,
-) -> String {
-    let config = serde_json::json!({
-        "url": "https://example.test",
-        "method": "GET",
-        "headers": {},
-        "body_schema": {"type": "object"},
-        "auth_kind": "url_inline",
-        "credential_lookup_name": lookup_name,
-        "credential_status": initial_status,
-        "tool_name": format!("test_tool_{}", uuid::Uuid::new_v4()),
-        "tool_description": "test",
-    })
-    .to_string();
-    let int = saturn::db::create_integration(
-        pool,
-        "http",
-        "http",
-        "telegram",
-        &config,
-        true,
-        "self_only",
-        "agent",
-        agent_id,
-    )
-    .await
-    .unwrap();
-    saturn::db::create_agent_integration(pool, agent_id, &int.id)
-        .await
-        .unwrap();
-    int.id
-}
-
+/// Only rows still `missing` for the landed lookup name flip to `set`;
+/// already-set rows must not re-appear (would double-toast the UI).
 #[tokio::test]
-async fn upgrade_companion_http_flips_missing_to_set_when_credential_lands() {
-    let pool = crate::common::test_pool().await;
-    let agent = crate::common::create_test_agent(&pool, "T", None).await;
-    let lookup = "watcher:fake-watcher-id:TELEGRAM_BOT_TOKEN";
-    let http_id = seed_http_with_lookup_name(&pool, &agent.id, lookup, "missing").await;
+async fn upgrade_companion_http_flips_only_missing_rows_for_the_lookup() {
+    for (label, status, lookup, flips) in [
+        (
+            "missing row",
+            Some("missing"),
+            "watcher:fake-watcher-id:TELEGRAM_BOT_TOKEN",
+            true,
+        ),
+        (
+            "nothing matches",
+            None,
+            "watcher:does-not-exist:TOKEN",
+            false,
+        ),
+        ("already set", Some("set"), "watcher:w-1:T", false),
+    ] {
+        let pool = test_pool().await;
+        let agent = create_test_agent(&pool, "T", None).await;
+        let mut seeded = None;
+        if let Some(status) = status {
+            let config = json!({
+                "url": "https://example.test",
+                "method": "GET",
+                "headers": {},
+                "body_schema": {"type": "object"},
+                "auth_kind": "url_inline",
+                "credential_lookup_name": lookup,
+                "credential_status": status,
+                "tool_name": format!("test_tool_{}", uuid::Uuid::new_v4()),
+                "tool_description": "test",
+            });
+            seeded = Some(
+                seed_attached(&pool, "http", &agent.id, "telegram", config)
+                    .await
+                    .id,
+            );
+        }
 
-    let upgraded = saturn::db::upgrade_http_integrations_for_credential_lookup(&pool, lookup)
-        .await
-        .unwrap();
-    assert_eq!(upgraded, vec![http_id.clone()]);
-
-    let row = saturn::db::get_integration(&pool, &http_id)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        row.config.get("credential_status").and_then(|v| v.as_str()),
-        Some("set"),
-        "credential_status must flip to 'set' after the matching credential lands"
-    );
-}
-
-#[tokio::test]
-async fn upgrade_companion_http_is_noop_when_nothing_matches() {
-    let pool = crate::common::test_pool().await;
-    let upgraded = saturn::db::upgrade_http_integrations_for_credential_lookup(
-        &pool,
-        "watcher:does-not-exist:TOKEN",
-    )
-    .await
-    .unwrap();
-    assert!(upgraded.is_empty());
-}
-
-#[tokio::test]
-async fn upgrade_companion_http_skips_already_set_rows() {
-    // Already-set rows must not re-appear (would double-toast the UI).
-    let pool = crate::common::test_pool().await;
-    let agent = crate::common::create_test_agent(&pool, "T", None).await;
-    let lookup = "watcher:w-1:T";
-    let _http_id = seed_http_with_lookup_name(&pool, &agent.id, lookup, "set").await;
-
-    let upgraded = saturn::db::upgrade_http_integrations_for_credential_lookup(&pool, lookup)
-        .await
-        .unwrap();
-    assert!(
-        upgraded.is_empty(),
-        "rows already at credential_status='set' must not be returned"
-    );
-}
-
-async fn setup_with_agent() -> (axum::Router, sqlx::SqlitePool, String, String) {
-    let (app, pool, cookie) = test_app_authed().await;
-    let agent = crate::common::create_test_agent(&pool, "Test", None).await;
-    (app, pool, cookie, agent.id)
+        let upgraded = db::upgrade_http_integrations_for_credential_lookup(&pool, lookup)
+            .await
+            .unwrap();
+        let expected: Vec<String> = seeded.iter().filter(|_| flips).cloned().collect();
+        assert_eq!(upgraded, expected, "{label}");
+        if let Some(id) = seeded {
+            let row = db::get_integration(&pool, &id).await.unwrap().unwrap();
+            assert_eq!(row.config["credential_status"], "set", "{label}");
+        }
+    }
 }
 
 #[tokio::test]
 async fn rest_watcher_detail_hides_legacy_errors_without_mutating_stored_config() {
-    let (app, pool, cookie, agent_id) = setup_with_agent().await;
-
-    async fn seed_watcher(
-        pool: &sqlx::SqlitePool,
-        agent_id: &str,
-        last_errors_version: Option<u8>,
-        last_error: &str,
-    ) -> String {
-        let mut config = serde_json::json!({
+    let (api, pool) = Api::authed().await;
+    let agent = create_test_agent(&pool, "Test", None).await;
+    for (version, error, shown) in [
+        (None, "omitted-secret-must-not-leak", json!([])),
+        (Some(0), "zero-secret-must-not-leak", json!([])),
+        (
+            Some(1),
+            "safe-current-diagnostic",
+            json!(["safe-current-diagnostic"]),
+        ),
+    ] {
+        let mut config = json!({
             "poll_command": "true",
             "interval_seconds": 60,
             "on_fire_message": "fired",
-            "last_errors": [last_error],
+            "last_errors": [error],
         });
-        if let Some(last_errors_version) = last_errors_version {
-            config["last_errors_version"] = serde_json::json!(last_errors_version);
+        if let Some(version) = version {
+            config["last_errors_version"] = json!(version);
         }
-        let config = config.to_string();
-        let watcher = saturn::db::create_integration(
-            pool,
-            "watcher",
-            "watcher",
-            "legacy-error-boundary",
-            &config,
-            true,
-            "self_only",
-            "agent",
-            agent_id,
-        )
-        .await
-        .unwrap();
-        saturn::db::create_agent_integration(pool, agent_id, &watcher.id)
+        let title = "legacy-error-boundary";
+        let watcher = seed_attached(&pool, "watcher", &agent.id, title, config).await;
+
+        let uri = format!("/api/v1/agents/{}/integrations/{}", agent.id, watcher.id);
+        let detail = api.get(&uri).await.ok();
+        assert_eq!(detail["config"]["last_errors"], shown, "{error}");
+        if shown == json!([]) {
+            assert!(!detail.to_string().contains(error), "{error} leaked");
+        }
+        let stored = db::get_integration(&pool, &watcher.id)
             .await
+            .unwrap()
             .unwrap();
-        watcher.id
+        assert_eq!(
+            stored.config["last_errors"],
+            json!([error]),
+            "read boundary must not rewrite private stored legacy diagnostics"
+        );
     }
-
-    let legacy_id = seed_watcher(&pool, &agent_id, None, "omitted-secret-must-not-leak").await;
-    let zero_id = seed_watcher(&pool, &agent_id, Some(0), "zero-secret-must-not-leak").await;
-    let current_id = seed_watcher(&pool, &agent_id, Some(1), "safe-current-diagnostic").await;
-
-    let legacy = app
-        .clone()
-        .oneshot(crate::common::get_req(
-            &format!("/api/v1/agents/{agent_id}/integrations/{legacy_id}"),
-            &cookie,
-        ))
-        .await
-        .unwrap();
-    assert_eq!(legacy.status(), StatusCode::OK);
-    let legacy = body_json(legacy).await;
-    assert_eq!(legacy["config"]["last_errors"], serde_json::json!([]));
-    assert!(!legacy.to_string().contains("omitted-secret-must-not-leak"));
-
-    let zero = app
-        .clone()
-        .oneshot(crate::common::get_req(
-            &format!("/api/v1/agents/{agent_id}/integrations/{zero_id}"),
-            &cookie,
-        ))
-        .await
-        .unwrap();
-    assert_eq!(zero.status(), StatusCode::OK);
-    let zero = body_json(zero).await;
-    assert_eq!(zero["config"]["last_errors"], serde_json::json!([]));
-    assert!(!zero.to_string().contains("zero-secret-must-not-leak"));
-
-    let current = app
-        .clone()
-        .oneshot(crate::common::get_req(
-            &format!("/api/v1/agents/{agent_id}/integrations/{current_id}"),
-            &cookie,
-        ))
-        .await
-        .unwrap();
-    assert_eq!(current.status(), StatusCode::OK);
-    let current = body_json(current).await;
-    assert_eq!(
-        current["config"]["last_errors"],
-        serde_json::json!(["safe-current-diagnostic"])
-    );
-
-    let stored = saturn::db::get_integration(&pool, &legacy_id)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        stored.config["last_errors"],
-        serde_json::json!(["omitted-secret-must-not-leak"]),
-        "read boundary must not rewrite private stored legacy diagnostics"
-    );
-}
-
-/// POST `/integrations` with an HTTP variant body. Returns the response.
-async fn post_http_integration(
-    app: &axum::Router,
-    cookie: &str,
-    agent_id: &str,
-    body: serde_json::Value,
-) -> axum::response::Response {
-    app.clone()
-        .oneshot(crate::common::json_req(
-            Method::POST,
-            &format!("/api/v1/agents/{}/integrations", agent_id),
-            cookie,
-            &body,
-        ))
-        .await
-        .unwrap()
 }
 
 #[tokio::test]
 async fn http_integration_full_crud_round_trip() {
-    let (app, _pool, cookie, agent_id) = setup_with_agent().await;
+    let (api, pool) = Api::authed().await;
+    let agent = create_test_agent(&pool, "Test", None).await;
+    let list_uri = format!("/api/v1/agents/{}/integrations", agent.id);
 
-    let resp = post_http_integration(
-        &app,
-        &cookie,
-        &agent_id,
-        crate::common::http_create_body("send_thing", "https://example.com/api"),
-    )
-    .await;
-    assert_eq!(resp.status(), StatusCode::CREATED);
-    let created = body_json(resp).await;
-    let int_id = created["id"].as_str().unwrap().to_string();
+    let body = http_create_body("send_thing", "https://example.com/api");
+    let created = api.post(&list_uri, body).await.is(StatusCode::CREATED);
+    let int_id = created["id"].as_str().unwrap();
     assert_eq!(created["kind"], "http");
     assert_eq!(created["name"], "send_thing");
     assert_eq!(created["scope"], "self_only");
@@ -243,372 +128,232 @@ async fn http_integration_full_crud_round_trip() {
     assert_eq!(created["config"]["kind"], "http");
     assert_eq!(created["config"]["credential_status"], "n_a"); // auth_kind=none
 
-    let resp = app
-        .clone()
-        .oneshot(crate::common::get_req(
-            &format!("/api/v1/agents/{}/integrations", agent_id),
-            &cookie,
-        ))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let list = body_json(resp).await;
+    let list = api.get(&list_uri).await.ok();
     assert_eq!(list.as_array().unwrap().len(), 1);
     assert_eq!(list[0]["id"], int_id);
     assert_eq!(list[0]["status"], "n_a");
-    // Summary form has no `config` field.
-    assert!(list[0].get("config").is_none());
+    assert!(
+        list[0].get("config").is_none(),
+        "summary form has no config"
+    );
 
-    let resp = app
-        .clone()
-        .oneshot(crate::common::get_req(
-            &format!("/api/v1/agents/{}/integrations/{}", agent_id, int_id),
-            &cookie,
-        ))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let detail = body_json(resp).await;
+    let uri = format!("{list_uri}/{int_id}");
+    let detail = api.get(&uri).await.ok();
     assert_eq!(detail["id"], int_id);
     assert_eq!(detail["config"]["kind"], "http");
     assert_eq!(detail["config"]["url"], "https://example.com/api");
 
-    let resp = app
-        .clone()
-        .oneshot(crate::common::json_req(
-            Method::PUT,
-            &format!("/api/v1/agents/{}/integrations/{}", agent_id, int_id),
-            &cookie,
-            &serde_json::json!({ "name": "renamed_thing" }),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let updated = body_json(resp).await;
-    assert_eq!(updated["name"], "renamed_thing");
-
-    let resp = app
-        .clone()
-        .oneshot(crate::common::req(
-            Method::DELETE,
-            &format!("/api/v1/agents/{}/integrations/{}", agent_id, int_id),
-            &cookie,
-        ))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
-
-    let resp = app
-        .clone()
-        .oneshot(crate::common::get_req(
-            &format!("/api/v1/agents/{}/integrations/{}", agent_id, int_id),
-            &cookie,
-        ))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    let rename = json!({ "name": "renamed_thing" });
+    assert_eq!(api.put(&uri, rename).await.ok()["name"], "renamed_thing");
+    api.delete(&uri).await.is(StatusCode::NO_CONTENT);
+    api.get(&uri).await.is(StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
-async fn http_create_with_bearer_no_token_returns_credential_missing() {
-    let (app, _pool, cookie, agent_id) = setup_with_agent().await;
-    let mut body = crate::common::http_create_body("auth_thing", "https://example.com/api");
-    body["auth_kind"] = serde_json::json!("bearer");
-
-    let resp = post_http_integration(&app, &cookie, &agent_id, body).await;
-    assert_eq!(resp.status(), StatusCode::CREATED);
-    let created = body_json(resp).await;
+async fn http_create_with_bearer_no_token_is_pending() {
+    let (api, pool) = Api::authed().await;
+    let agent = create_test_agent(&pool, "Test", None).await;
+    let uri = format!("/api/v1/agents/{}/integrations", agent.id);
+    let mut bearer = http_create_body("auth_thing", "https://example.com/api");
+    bearer["auth_kind"] = json!("bearer");
+    let created = api.post(&uri, bearer).await.is(StatusCode::CREATED);
     assert_eq!(created["config"]["credential_status"], "missing");
 }
 
+/// Creates that never reach a row: inline credentials, unknown agents,
+/// forbidden headers and every non-http kind (those use agent tools).
 #[tokio::test]
-async fn http_create_with_bearer_and_token_returns_credential_persistence_not_wired() {
-    let (app, _pool, cookie, agent_id) = setup_with_agent().await;
-    let mut body = crate::common::http_create_body("auth_thing", "https://example.com/api");
-    body["auth_kind"] = serde_json::json!("bearer");
-    body["credential_token"] = serde_json::json!("tok-123");
-
-    let resp = post_http_integration(&app, &cookie, &agent_id, body).await;
-    assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
-    let err = body_json(resp).await;
-    assert_eq!(err["code"], "credential_persistence_not_wired");
-}
-
-#[tokio::test]
-async fn create_for_unknown_agent_returns_404() {
-    let (app, _pool, cookie) = test_app_authed().await;
-    let resp = post_http_integration(
-        &app,
-        &cookie,
-        "no-such-agent",
-        crate::common::http_create_body("x", "https://example.com"),
-    )
-    .await;
-    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
-}
-
-#[tokio::test]
-async fn create_mcp_returns_422() {
-    let (app, _pool, cookie, agent_id) = setup_with_agent().await;
-    let body = serde_json::json!({
+async fn http_create_refusals_leave_no_row() {
+    let (api, pool) = Api::authed().await;
+    let agent = create_test_agent(&pool, "Test", None).await;
+    let uri = format!("/api/v1/agents/{}/integrations", agent.id);
+    let mut with_token = http_create_body("auth_thing", "https://example.com/api");
+    with_token["auth_kind"] = json!("bearer");
+    with_token["credential_token"] = json!("tok-123");
+    let mut sneaky = http_create_body("sneaky", "https://example.com/api");
+    sneaky["headers"] = json!({ "Authorization": "Bearer sneaky" });
+    let mcp = json!({
         "kind": "mcp",
         "name": "slack",
         "server_target": "npx @modelcontextprotocol/server-slack",
         "server_kind": "stdio"
     });
-    let resp = post_http_integration(&app, &cookie, &agent_id, body).await;
-    assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
-    let err = body_json(resp).await;
-    // REST POST stays 422 but the message points at the agent tool instead.
-    assert_eq!(err["code"], "use_agent_tool");
-}
-
-#[tokio::test]
-async fn create_schedule_returns_422() {
-    let (app, _pool, cookie, agent_id) = setup_with_agent().await;
-    let body = serde_json::json!({
+    let schedule = json!({
         "kind": "schedule",
         "name": "morning",
         "cron": "0 8 * * *",
         "message": "weather plz"
     });
-    let resp = post_http_integration(&app, &cookie, &agent_id, body).await;
-    assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
-}
-
-#[tokio::test]
-async fn create_webhook_returns_422() {
-    let (app, _pool, cookie, agent_id) = setup_with_agent().await;
-    let body = serde_json::json!({
-        "kind": "webhook",
-        "name": "inbound"
-    });
-    let resp = post_http_integration(&app, &cookie, &agent_id, body).await;
-    assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
-}
-
-#[tokio::test]
-async fn create_watcher_returns_422() {
-    // Same 422 contract as mcp/schedule/webhook — watchers use create_watcher.
-    let (app, _pool, cookie, agent_id) = setup_with_agent().await;
-    let body = serde_json::json!({
+    let webhook = json!({ "kind": "webhook", "name": "inbound" });
+    let watcher = json!({
         "kind": "watcher",
         "name": "tg",
         "poll_command": "curl -sS https://api.telegram.org/...",
         "interval_seconds": 0,
         "on_fire_message": "New: {stdout}"
     });
-    let resp = post_http_integration(&app, &cookie, &agent_id, body).await;
-    assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
-    let err = body_json(resp).await;
-    assert_eq!(err["code"], "use_agent_tool");
-    assert!(
-        err["error"].as_str().unwrap().contains("create_watcher"),
-        "422 message must point at the agent tool: {}",
-        err["error"]
-    );
+    let unprocessable = StatusCode::UNPROCESSABLE_ENTITY;
+    for (label, target, body, status, code, hint) in [
+        (
+            "inline token",
+            uri.clone(),
+            with_token,
+            StatusCode::NOT_IMPLEMENTED,
+            Some("credential_persistence_not_wired"),
+            None,
+        ),
+        (
+            "unknown agent",
+            "/api/v1/agents/no-such-agent/integrations".to_string(),
+            http_create_body("x", "https://example.com"),
+            StatusCode::NOT_FOUND,
+            None,
+            None,
+        ),
+        (
+            "forbidden header",
+            uri.clone(),
+            sneaky,
+            StatusCode::BAD_REQUEST,
+            Some("invalid_header"),
+            None,
+        ),
+        (
+            "mcp",
+            uri.clone(),
+            mcp,
+            unprocessable,
+            Some("use_agent_tool"),
+            None,
+        ),
+        ("schedule", uri.clone(), schedule, unprocessable, None, None),
+        ("webhook", uri.clone(), webhook, unprocessable, None, None),
+        (
+            "watcher",
+            uri.clone(),
+            watcher,
+            unprocessable,
+            Some("use_agent_tool"),
+            Some("create_watcher"),
+        ),
+    ] {
+        let reply = api.post(&target, body).await;
+        assert_eq!(reply.status, status, "{label}: {}", reply.text);
+        if let Some(code) = code {
+            assert_eq!(reply.body["code"], code, "{label}");
+        }
+        if let Some(hint) = hint {
+            let error = reply.body["error"].as_str().unwrap();
+            assert!(error.contains(hint), "{label}: {error}");
+        }
+    }
+    assert!(db::list_integrations(&pool).await.unwrap().is_empty());
 }
 
 #[tokio::test]
-async fn integration_created_event_is_emitted() {
+async fn integration_created_and_deleted_events_are_emitted() {
     let (app, pool, events_tx) = test_app_with_events().await;
-    let cookie = make_test_cookie(&app, "alice").await.unwrap();
-    let agent = crate::common::create_test_agent(&pool, "Test", None).await;
+    let alice = Api::login(&app, "alice").await;
+    let agent = create_test_agent(&pool, "Test", None).await;
     let mut events_rx = events_tx.subscribe();
 
-    let resp = post_http_integration(
-        &app,
-        &cookie,
-        &agent.id,
-        crate::common::http_create_body("evt_thing", "https://example.com/api"),
-    )
-    .await;
-    assert_eq!(resp.status(), StatusCode::CREATED);
-
-    // Drain until IntegrationCreated arrives — other events may fire first.
-    let event = tokio::time::timeout(std::time::Duration::from_millis(200), async {
-        loop {
-            match events_rx.recv().await {
-                Ok(saturn::events::SystemEvent::IntegrationCreated {
-                    agent_id, kind, by, ..
-                }) => return Some((agent_id, kind, by)),
-                Ok(_) => continue,
-                Err(_) => return None,
-            }
-        }
-    })
-    .await
-    .unwrap();
-    let (event_agent, event_kind, by) = event.expect("IntegrationCreated event");
+    let uri = format!("/api/v1/agents/{}/integrations", agent.id);
+    let body = http_create_body("evt_thing", "https://example.com/api");
+    let created = alice.post(&uri, body).await.is(StatusCode::CREATED);
+    let int_id = created["id"].as_str().unwrap();
+    let (event_agent, event_kind, by) = drain(&mut events_rx)
+        .into_iter()
+        .find_map(|e| match e {
+            SystemEvent::IntegrationCreated {
+                agent_id, kind, by, ..
+            } => Some((agent_id, kind, by)),
+            _ => None,
+        })
+        .expect("IntegrationCreated event");
     assert_eq!(event_agent, agent.id);
     assert_eq!(event_kind, "http");
-    assert!(matches!(by, saturn::events::IntegrationActor::User(_)));
-}
+    assert!(matches!(by, IntegrationActor::User(_)));
 
-#[tokio::test]
-async fn integration_deleted_event_is_emitted() {
-    let (app, pool, events_tx) = test_app_with_events().await;
-    let cookie = make_test_cookie(&app, "alice").await.unwrap();
-    let agent = crate::common::create_test_agent(&pool, "Test", None).await;
-
-    let resp = post_http_integration(
-        &app,
-        &cookie,
-        &agent.id,
-        crate::common::http_create_body("del_thing", "https://example.com/api"),
-    )
-    .await;
-    let int_id = body_json(resp).await["id"].as_str().unwrap().to_string();
-
-    let mut events_rx = events_tx.subscribe();
-    let resp = app
-        .clone()
-        .oneshot(crate::common::req(
-            Method::DELETE,
-            &format!("/api/v1/agents/{}/integrations/{}", agent.id, int_id),
-            &cookie,
-        ))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
-
-    let event = tokio::time::timeout(std::time::Duration::from_millis(200), async {
-        loop {
-            match events_rx.recv().await {
-                Ok(saturn::events::SystemEvent::IntegrationDeleted {
-                    id, agent_id, kind, ..
-                }) => return Some((id, agent_id, kind)),
-                Ok(_) => continue,
-                Err(_) => return None,
-            }
-        }
-    })
-    .await
-    .unwrap();
-    let (event_int, event_agent, event_kind) = event.expect("IntegrationDeleted event");
-    assert_eq!(event_int, int_id);
-    assert_eq!(event_agent, agent.id);
-    assert_eq!(event_kind, "http");
+    let uri = format!("{uri}/{int_id}");
+    alice.delete(&uri).await.is(StatusCode::NO_CONTENT);
+    let deleted = drain(&mut events_rx).into_iter().find_map(|e| match e {
+        SystemEvent::IntegrationDeleted {
+            id, agent_id, kind, ..
+        } => Some((id, agent_id, kind)),
+        _ => None,
+    });
+    let expected = (int_id.to_string(), agent.id.clone(), "http".to_string());
+    assert_eq!(deleted, Some(expected), "IntegrationDeleted event");
 }
 
 #[tokio::test]
 async fn test_endpoint_hits_real_server_and_returns_status() {
-    // Test-only var allows loopback SSRF so wiremock (127.0.0.1) works.
-    std::env::set_var("SATURN_TEST_ALLOW_LOOPBACK_SSRF", "1");
-
+    allow_loopback();
     let mock = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/echo"))
         .respond_with(ResponseTemplate::new(200).set_body_string("ok"))
         .mount(&mock)
         .await;
+    let (api, pool) = Api::authed().await;
+    let agent = create_test_agent(&pool, "Test", None).await;
+    let uri = format!("/api/v1/agents/{}/integrations", agent.id);
+    let body = http_create_body("echo", &format!("{}/echo", mock.uri()));
+    let created = api.post(&uri, body).await.is(StatusCode::CREATED);
+    let test_uri = format!("{uri}/{}/test", created["id"].as_str().unwrap());
 
-    let (app, _pool, cookie, agent_id) = setup_with_agent().await;
-    let url = format!("{}/echo", mock.uri());
-    let resp = post_http_integration(
-        &app,
-        &cookie,
-        &agent_id,
-        crate::common::http_create_body("echo_thing", &url),
-    )
-    .await;
-    let int_id = body_json(resp).await["id"].as_str().unwrap().to_string();
-
-    let resp = app
-        .clone()
-        .oneshot(crate::common::json_req(
-            Method::POST,
-            &format!("/api/v1/agents/{}/integrations/{}/test", agent_id, int_id),
-            &cookie,
-            &serde_json::json!({ "payload": { "ping": "pong" } }),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let result = body_json(resp).await;
+    let payload = json!({ "payload": { "ping": "pong" } });
+    let result = api.post(&test_uri, payload).await.ok();
     assert_eq!(result["ok"], true);
     assert_eq!(result["status"], 200);
     assert_eq!(result["body_preview"], "ok");
 }
 
+/// Upstream failure is a 502 with the same envelope, plus an event.
 #[tokio::test]
 async fn test_endpoint_emits_event_on_failure() {
-    // Same loopback-SSRF hatch as above (wiremock needs it).
-    std::env::set_var("SATURN_TEST_ALLOW_LOOPBACK_SSRF", "1");
-
+    allow_loopback();
     let mock = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/fail"))
         .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
         .mount(&mock)
         .await;
-
     let (app, pool, events_tx) = test_app_with_events().await;
-    let cookie = make_test_cookie(&app, "alice").await.unwrap();
-    let agent = crate::common::create_test_agent(&pool, "Test", None).await;
-    let url = format!("{}/fail", mock.uri());
-    let resp = post_http_integration(
-        &app,
-        &cookie,
-        &agent.id,
-        crate::common::http_create_body("fail_thing", &url),
-    )
-    .await;
-    let int_id = body_json(resp).await["id"].as_str().unwrap().to_string();
+    let alice = Api::login(&app, "alice").await;
+    let agent = create_test_agent(&pool, "Test", None).await;
+    let uri = format!("/api/v1/agents/{}/integrations", agent.id);
+    let body = http_create_body("fail", &format!("{}/fail", mock.uri()));
+    let created = alice.post(&uri, body).await.is(StatusCode::CREATED);
+    let id = created["id"].as_str().unwrap().to_string();
 
     let mut events_rx = events_tx.subscribe();
-    let resp = app
-        .clone()
-        .oneshot(crate::common::req(
-            Method::POST,
-            &format!("/api/v1/agents/{}/integrations/{}/test", agent.id, int_id),
-            &cookie,
-        ))
-        .await
-        .unwrap();
-    // Failure returns 502 with the same {ok,status,...} envelope shape.
-    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
-    let result = body_json(resp).await;
+    let test_uri = format!("{uri}/{id}/test");
+    let reply = alice.call(Method::POST, &test_uri, None).await;
+    let result = reply.is(StatusCode::BAD_GATEWAY);
     assert_eq!(result["ok"], false);
     assert_eq!(result["status"], 500);
-
-    let event = tokio::time::timeout(std::time::Duration::from_millis(200), async {
-        loop {
-            match events_rx.recv().await {
-                Ok(saturn::events::SystemEvent::IntegrationTestFailed {
-                    id,
-                    agent_id,
-                    kind,
-                    ..
-                }) => return Some((id, agent_id, kind)),
-                Ok(_) => continue,
-                Err(_) => return None,
-            }
-        }
-    })
-    .await
-    .unwrap();
-    let (event_int, event_agent, event_kind) = event.expect("IntegrationTestFailed event");
-    assert_eq!(event_int, int_id);
-    assert_eq!(event_agent, agent.id);
-    assert_eq!(event_kind, "http");
+    let failed = drain(&mut events_rx).into_iter().find_map(|e| match e {
+        SystemEvent::IntegrationTestFailed {
+            id, agent_id, kind, ..
+        } => Some((id, agent_id, kind)),
+        _ => None,
+    });
+    let expected = (id, agent.id, "http".to_string());
+    assert_eq!(failed, Some(expected), "IntegrationTestFailed event");
 }
 
 #[tokio::test]
 async fn test_endpoint_rejects_non_http_kind() {
-    // Insert a non-HTTP integration directly (API doesn't accept these yet).
-    let (app, pool, cookie, agent_id) = setup_with_agent().await;
-    let int = saturn::db::create_integration(
+    let (api, pool) = Api::authed().await;
+    let agent = create_test_agent(&pool, "Test", None).await;
+    let config = json!({ "cron": "0 8 * * *", "message": "hi", "enabled": true }).to_string();
+    let int = db::create_integration(
         &pool,
         "schedule",
         "schedule",
         "morning",
-        &serde_json::json!({
-            "cron": "0 8 * * *",
-            "message": "hi",
-            "enabled": true
-        })
-        .to_string(),
+        &config,
         true,
         "self_only",
         "user",
@@ -616,323 +361,163 @@ async fn test_endpoint_rejects_non_http_kind() {
     )
     .await
     .unwrap();
-    saturn::db::create_agent_integration(&pool, &agent_id, &int.id)
+    db::create_agent_integration(&pool, &agent.id, &int.id)
         .await
         .unwrap();
 
-    let resp = app
-        .clone()
-        .oneshot(crate::common::req(
-            Method::POST,
-            &format!("/api/v1/agents/{}/integrations/{}/test", agent_id, int.id),
-            &cookie,
-        ))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-    let err = body_json(resp).await;
-    assert_eq!(err["code"], "unsupported_kind");
+    let uri = format!("/api/v1/agents/{}/integrations/{}/test", agent.id, int.id);
+    let reply = api.call(Method::POST, &uri, None).await;
+    reply.code(StatusCode::BAD_REQUEST, "unsupported_kind");
 }
 
+/// PUT merges a partial config patch, and re-runs the header and tool-name
+/// gates (a sibling's name collides; the row's own name does not).
 #[tokio::test]
-async fn put_partial_config_patch_merges() {
-    let (app, _pool, cookie, agent_id) = setup_with_agent().await;
-    let resp = post_http_integration(
-        &app,
-        &cookie,
-        &agent_id,
-        crate::common::http_create_body("merge_thing", "https://example.com/api"),
-    )
-    .await;
-    let int_id = body_json(resp).await["id"].as_str().unwrap().to_string();
+async fn put_config_patch_merges_and_rechecks_headers_and_tool_name() {
+    let (api, pool) = Api::authed().await;
+    let agent = create_test_agent(&pool, "Test", None).await;
+    let uri = format!("/api/v1/agents/{}/integrations", agent.id);
+    let mut sibling = http_create_body("a", "https://example.com/a");
+    sibling["tool_name"] = json!("foo_a");
+    api.post(&uri, sibling).await.is(StatusCode::CREATED);
+    let body = http_create_body("merge_thing", "https://example.com/api");
+    let created = api.post(&uri, body).await.is(StatusCode::CREATED);
+    let uri = format!("{uri}/{}", created["id"].as_str().unwrap());
 
-    // Patch only the URL — other config fields should survive.
-    let resp = app
-        .clone()
-        .oneshot(crate::common::json_req(
-            Method::PUT,
-            &format!("/api/v1/agents/{}/integrations/{}", agent_id, int_id),
-            &cookie,
-            &serde_json::json!({
-                "config_patch": { "kind": "http", "url": "https://example.com/v2" }
-            }),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let merged = body_json(resp).await;
-    assert_eq!(merged["config"]["url"], "https://example.com/v2");
-    assert_eq!(merged["config"]["method"], "POST"); // preserved
-    assert_eq!(merged["config"]["tool_name"], "post_thing"); // preserved
+    for (label, patch, status, code, merged_url) in [
+        (
+            "url only",
+            json!({ "url": "https://example.com/v2" }),
+            StatusCode::OK,
+            None,
+            Some("https://example.com/v2"),
+        ),
+        (
+            "forbidden header",
+            json!({ "headers": { "Cookie": "session=stolen" } }),
+            StatusCode::BAD_REQUEST,
+            Some("invalid_header"),
+            None,
+        ),
+        (
+            "sibling tool name",
+            json!({ "tool_name": "foo_a" }),
+            StatusCode::BAD_REQUEST,
+            Some("invalid_tool_name"),
+            None,
+        ),
+        (
+            "own tool name",
+            json!({ "tool_name": "post_thing" }),
+            StatusCode::OK,
+            None,
+            None,
+        ),
+    ] {
+        let mut config_patch = patch;
+        config_patch["kind"] = json!("http");
+        let reply = api.put(&uri, json!({ "config_patch": config_patch })).await;
+        assert_eq!(reply.status, status, "{label}: {}", reply.text);
+        if let Some(code) = code {
+            assert_eq!(reply.body["code"], code, "{label}");
+        }
+        if let Some(url) = merged_url {
+            let config = &reply.body["config"];
+            assert_eq!(config["url"], url, "{label}");
+            assert_eq!(config["method"], "POST", "{label}: preserved");
+            assert_eq!(config["tool_name"], "post_thing", "{label}: preserved");
+        }
+    }
 }
 
-#[tokio::test]
-async fn post_rejects_forbidden_headers() {
-    // Forbidden headers must never persist (Host could bypass the SSRF check).
-    let (app, _pool, cookie, agent_id) = setup_with_agent().await;
-
-    let mut body = crate::common::http_create_body("sneaky", "https://example.com/api");
-    body["headers"] = serde_json::json!({ "Authorization": "Bearer sneaky" });
-    let resp = post_http_integration(&app, &cookie, &agent_id, body).await;
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-    let err = body_json(resp).await;
-    assert_eq!(err["code"], "invalid_header");
-}
-
-#[tokio::test]
-async fn put_rejects_forbidden_headers() {
-    // PUT also blocks forbidden headers — same create-then-edit loophole as SSRF.
-    let (app, _pool, cookie, agent_id) = setup_with_agent().await;
-    let resp = post_http_integration(
-        &app,
-        &cookie,
-        &agent_id,
-        crate::common::http_create_body("benign", "https://example.com/api"),
-    )
-    .await;
-    let int_id = body_json(resp).await["id"].as_str().unwrap().to_string();
-
-    let resp = app
-        .clone()
-        .oneshot(crate::common::json_req(
-            Method::PUT,
-            &format!("/api/v1/agents/{}/integrations/{}", agent_id, int_id),
-            &cookie,
-            &serde_json::json!({
-                "config_patch": { "kind": "http", "headers": { "Cookie": "session=stolen" } }
-            }),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-    let err = body_json(resp).await;
-    assert_eq!(err["code"], "invalid_header");
-}
-
-#[tokio::test]
-async fn put_tool_name_collision_with_sibling_rejected() {
-    // PUT must enforce tool_name uniqueness or a collision shadows a tool.
-    let (app, _pool, cookie, agent_id) = setup_with_agent().await;
-
-    let mut body_a = crate::common::http_create_body("a", "https://example.com/a");
-    body_a["tool_name"] = serde_json::json!("foo_a");
-    let resp = post_http_integration(&app, &cookie, &agent_id, body_a).await;
-    assert_eq!(resp.status(), StatusCode::CREATED);
-
-    let mut body_b = crate::common::http_create_body("b", "https://example.com/b");
-    body_b["tool_name"] = serde_json::json!("foo_b");
-    let resp = post_http_integration(&app, &cookie, &agent_id, body_b).await;
-    assert_eq!(resp.status(), StatusCode::CREATED);
-    let b_id = body_json(resp).await["id"].as_str().unwrap().to_string();
-
-    let resp = app
-        .clone()
-        .oneshot(crate::common::json_req(
-            Method::PUT,
-            &format!("/api/v1/agents/{}/integrations/{}", agent_id, b_id),
-            &cookie,
-            &serde_json::json!({
-                "config_patch": { "kind": "http", "tool_name": "foo_a" }
-            }),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-    let err = body_json(resp).await;
-    assert_eq!(err["code"], "invalid_tool_name");
-}
-
-#[tokio::test]
-async fn put_tool_name_unchanged_is_accepted() {
-    // Regression: re-PUTting its own tool_name must not self-collide.
-    let (app, _pool, cookie, agent_id) = setup_with_agent().await;
-
-    let resp = post_http_integration(
-        &app,
-        &cookie,
-        &agent_id,
-        crate::common::http_create_body("only", "https://example.com/x"),
-    )
-    .await;
-    let int_id = body_json(resp).await["id"].as_str().unwrap().to_string();
-
-    let resp = app
-        .clone()
-        .oneshot(crate::common::json_req(
-            Method::PUT,
-            &format!("/api/v1/agents/{}/integrations/{}", agent_id, int_id),
-            &cookie,
-            &serde_json::json!({
-                "config_patch": { "kind": "http", "tool_name": "post_thing" }
-            }),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-}
-
-/// DELETE of a watcher must cancel its in-flight poll immediately (not wait
-/// for timeout_seconds) via the shared AppState.watcher runtime.
+/// Deleting a watcher on any route (legacy, global, final detach) cancels its
+/// in-flight poll at once via the shared runtime, not at `timeout_seconds`.
 #[cfg(unix)]
 #[tokio::test]
-async fn rest_delete_watcher_cancels_in_flight_poll_subprocess() {
-    watcher_delete_cancels("legacy").await;
-}
-
-#[tokio::test]
-async fn global_delete_watcher_cancels_in_flight_poll_subprocess() {
-    watcher_delete_cancels("global").await;
-}
-
-#[tokio::test]
-async fn final_detach_watcher_cancels_in_flight_poll_subprocess() {
-    watcher_delete_cancels("attachment").await;
-}
-
-async fn watcher_delete_cancels(route: &str) {
+async fn watcher_delete_cancels_in_flight_poll_subprocess_on_every_route() {
     for bin in ["bash", "kill"] {
         if std::process::Command::new(bin)
             .arg("--version")
             .output()
             .is_err()
         {
-            eprintln!("skipping: {} unavailable on PATH", bin);
+            eprintln!("skipping: {bin} unavailable on PATH");
             return;
         }
     }
-
-    let (app, pool, watcher) = crate::common::test_app_with_watcher().await;
-    let cookie = make_test_cookie(&app, "deleter").await.unwrap();
-    let agent = crate::common::create_test_agent(&pool, "rest-cancel", None).await;
-
-    let dir = tempfile::tempdir().unwrap();
-    let pidfile = dir.path().join("gc.pid");
-    let cfg = saturn::api::integrations::WatcherConfig {
-        poll_command: format!("sleep 30 & echo $! > {}; wait", pidfile.display()),
-        interval_seconds: 30,
-        on_fire_message: "fired".into(),
-        timeout_seconds: 120,
-        description: None,
-        persistent: false,
-        priority: false,
-        enabled: true,
-        last_polled_at: None,
-        consecutive_errors: 0,
-        last_errors: vec![],
-        last_errors_version: 1,
-        credential_refs: vec![],
-        last_poll_outcome: None,
-        last_poll_output: None,
-        last_poll_duration_ms: None,
-        http_poll: None,
-    };
-    let config_str = serde_json::to_string(&cfg).unwrap();
-    let integration = saturn::db::create_integration(
-        &pool,
-        "watcher",
-        "watcher",
-        "rest-cancel-w",
-        &config_str,
-        true,
-        "self_only",
-        "agent",
-        &agent.id,
-    )
-    .await
-    .unwrap();
-    saturn::db::create_agent_integration(&pool, &agent.id, &integration.id)
-        .await
+    for route in ["legacy", "global", "attachment"] {
+        let (app, pool, watcher) = crate::common::test_app_with_watcher().await;
+        let api = Api::login(&app, "deleter").await;
+        let agent = create_test_agent(&pool, "rest-cancel", None).await;
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("gc.pid");
+        let cfg: saturn::api::integrations::WatcherConfig = serde_json::from_value(json!({
+            "poll_command": format!("sleep 30 & echo $! > {}; wait", pidfile.display()),
+            "interval_seconds": 30,
+            "on_fire_message": "fired",
+            "timeout_seconds": 120,
+            "last_errors_version": 1,
+        }))
         .unwrap();
-    sqlx::query("UPDATE integrations SET next_fire_at = ? WHERE id = ?")
-        .bind(chrono::Utc::now().timestamp())
-        .bind(&integration.id)
-        .execute(&pool)
-        .await
-        .unwrap();
+        let config = serde_json::to_value(&cfg).unwrap();
+        let row = seed_attached(&pool, "watcher", &agent.id, "rest-cancel-w", config).await;
+        let now = chrono::Utc::now().timestamp().to_string();
+        let sql = "UPDATE integrations SET next_fire_at = ? WHERE id = ?";
+        crate::common::exec(&pool, sql, &[now.as_str(), row.id.as_str()]).await;
 
-    // Spawn the poll on the runtime AppState holds (the shared instance).
-    let config = {
-        let mut c = saturn::config::Config::default();
-        c.workspace.enabled = false;
-        std::sync::Arc::new(c)
-    };
-    let sandbox = std::sync::Arc::new(saturn::tools::sandbox::SandboxPolicy {
-        enabled: false,
-        allowed_roots: Vec::new(),
-    });
-    let (events_tx, _rx) = tokio::sync::broadcast::channel(64);
-    watcher
-        .tick(
-            &pool,
-            &events_tx,
-            &config,
-            &sandbox,
-            &crate::common::test_credential_key(),
-            &crate::common::empty_interrupt_map(),
-        )
-        .await
-        .expect("tick");
+        let mut config = saturn::config::Config::default();
+        config.workspace.enabled = false;
+        let sandbox = saturn::tools::sandbox::SandboxPolicy {
+            enabled: false,
+            allowed_roots: Vec::new(),
+        };
+        let (events_tx, _rx) = tokio::sync::broadcast::channel(64);
+        watcher
+            .tick(
+                &pool,
+                &events_tx,
+                &std::sync::Arc::new(config),
+                &std::sync::Arc::new(sandbox),
+                &crate::common::test_credential_key(),
+                &crate::common::empty_interrupt_map(),
+            )
+            .await
+            .expect("tick");
 
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while std::time::Instant::now() < deadline {
-        if pidfile.exists()
-            && !std::fs::read_to_string(&pidfile)
-                .unwrap_or_default()
-                .trim()
-                .is_empty()
-        {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    let pid: i32 = std::fs::read_to_string(&pidfile)
-        .expect("poll must record its subprocess pid")
-        .trim()
-        .parse()
-        .expect("pid parses");
-    assert!(
-        crate::common::pid_alive(pid),
-        "poll subprocess must be alive before DELETE"
-    );
+        let pid: i32 = wait_for("poll records its pid", Duration::from_secs(5), || {
+            let text = std::fs::read_to_string(&pidfile).unwrap_or_default();
+            async move { text.trim().parse().ok() }
+        })
+        .await;
+        assert!(pid_alive(pid), "{route}: poll must be alive before DELETE");
 
-    let resp = app
-        .clone()
-        .oneshot(crate::common::req(
-            Method::DELETE,
-            &match route {
-                "global" => format!("/api/v1/integrations/{}", integration.id),
-                "attachment" => format!(
+        let (uri, status) = match route {
+            "global" => (
+                format!("/api/v1/integrations/{}", row.id),
+                StatusCode::NO_CONTENT,
+            ),
+            "attachment" => (
+                format!(
                     "/api/v1/agents/{}/integrations/{}/attachment",
-                    agent.id, integration.id
+                    agent.id, row.id
                 ),
-                _ => format!(
-                    "/api/v1/agents/{}/integrations/{}",
-                    agent.id, integration.id
-                ),
-            },
-            &cookie,
-        ))
-        .await
-        .unwrap();
-    assert_eq!(
-        resp.status(),
-        if route == "attachment" {
-            StatusCode::OK
-        } else {
-            StatusCode::NO_CONTENT
-        }
-    );
-
-    // Subprocess must be reaped: cancel → abort → drop → group-kill.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while std::time::Instant::now() < deadline && crate::common::pid_alive(pid) {
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                StatusCode::OK,
+            ),
+            _ => (
+                format!("/api/v1/agents/{}/integrations/{}", agent.id, row.id),
+                StatusCode::NO_CONTENT,
+            ),
+        };
+        api.delete(&uri).await.is(status);
+        // Cancel aborts the task; dropping it group-kills the subprocess.
+        let what = format!("{route}: DELETE cancels the in-flight poll {pid}");
+        wait_until(
+            &what,
+            Duration::from_secs(5),
+            || async move { !pid_alive(pid) },
+        )
+        .await;
     }
-    assert!(
-        !crate::common::pid_alive(pid),
-        "REST DELETE must cancel the in-flight poll; pid {} survived",
-        pid
-    );
 }
 
 #[tokio::test]

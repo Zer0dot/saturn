@@ -1,6 +1,6 @@
 use super::*;
+use crate::common::ToolResultExt;
 use saturn::mcp::remote::spec_from_row;
-use saturn::tools::ToolResult;
 use wiremock::matchers::basic_auth;
 
 async fn workspace_read(scope: &'static str, tool: &'static str, args: Value, data: Value) {
@@ -59,21 +59,18 @@ async fn workspace_read(scope: &'static str, tool: &'static str, args: Value, da
         })
         .mount(&mcp)
         .await;
-    let (app, state) = app_with_announcing_mcp().await;
-    let cookie = common::make_test_cookie(&app, "owner").await.unwrap();
+    let (app, state, cookie) = app_as_owner(true).await;
     let agent = common::create_test_agent(&state.pool, "workspace", None).await;
     let input =
         json!({"name":"workspace", "url":server, "oauth_guide":{"recommended_scopes":[scope]}});
-    let ToolResult::Success(created) = common::exec_tool(
+    let created = common::exec_tool(
         &state.pool,
         &agent.id,
         "create_remote_mcp_integration",
         input,
     )
     .await
-    else {
-        panic!("creation failed");
-    };
+    .ok();
     assert_eq!(created["status"], "needs_authorization");
     let id = created["integration_id"].as_str().unwrap();
     let row = db::get_integration(&state.pool, id).await.unwrap().unwrap();
@@ -84,21 +81,13 @@ async fn workspace_read(scope: &'static str, tool: &'static str, args: Value, da
         state.mcp.register_remote(spec.clone()).await,
         Err(McpError::NeedsAuthorization(_))
     ));
-    let setup = &common::body_json(authorize_request(&app, &cookie, id, None).await).await["setup"];
+    let authorize_uri = format!("/api/v1/integrations/{id}/mcp/authorize");
+    let setup = authorize_request(&app, &cookie, id, None).await.body["setup"].clone();
     assert_eq!(setup["secret_required"], true);
-    let mut input = public_client_input(setup, scope);
+    let mut input = public_client_input(&setup, scope);
     input["client_secret"] = json!("fixture-secret");
-    let response = app
-        .clone()
-        .oneshot(common::json_req(
-            Method::POST,
-            &format!("/api/v1/integrations/{id}/mcp/authorize"),
-            &cookie,
-            &input,
-        ))
-        .await
-        .unwrap();
-    let (url, nonce) = read_authorization(response).await;
+    let response = Api::new(&app, &cookie).post(&authorize_uri, input).await;
+    let (url, nonce) = read_authorization(response);
     assert_eq!(param(&url, "scope"), scope);
     assert_eq!(param(&url, "resource"), server);
     assert!(!url.as_str().contains("fixture-secret"));
@@ -107,9 +96,7 @@ async fn workspace_read(scope: &'static str, tool: &'static str, args: Value, da
         .and(path("/token"))
         .and(basic_auth("client-1", "fixture-secret"))
         .respond_with(move |req: &Request| {
-            let form: std::collections::HashMap<_, _> = url::form_urlencoded::parse(&req.body)
-                .into_owned()
-                .collect();
+            let form = form(&req.body);
             let grant = match form["grant_type"].as_str() {
                 "authorization_code" => {
                     assert_eq!(form["code"], "fixture-code");
@@ -161,7 +148,7 @@ async fn workspace_read(scope: &'static str, tool: &'static str, args: Value, da
         .call_tool(id, tool, args.as_object().cloned())
         .await
         .unwrap();
-    let setup = &common::body_json(authorize_request(&app, &cookie, id, None).await).await["setup"];
+    let setup = authorize_request(&app, &cookie, id, None).await.body["setup"].clone();
     assert_eq!(setup["client_saved"], true);
     assert!(!setup.to_string().contains("fixture-secret"));
 }

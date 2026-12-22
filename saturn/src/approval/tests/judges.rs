@@ -3,20 +3,15 @@ use super::*;
 #[tokio::test]
 async fn jev_decisions_record_stage_and_probability() {
     let mut env = env().await;
-    let (judges, cheap, _) = fake_judges(
-        Some(cascade::tests::FakeJev::p(0.9)),
-        Some(cascade::tests::FakeLlm::new(
-            r#"{"allow":false,"reason":"runs an unseen script"}"#,
-        )),
-        None,
-    );
+    let deny = FakeLlm::new(r#"{"allow":false,"reason":"runs an unseen script"}"#);
+    let (judges, cheap) = judged_by(Some(0.9), deny);
     env.judges = judges;
     let decision = decide(&ctx(&env, true), "bash", &json!({"command": JUDGED})).await;
     assert!(decision
         .blocked_message()
         .unwrap()
         .contains("[LLM judge] runs an unseen script"));
-    assert_eq!(cheap.unwrap().calls(), 1);
+    assert_eq!(cheap.calls(), 1);
     let rows = recent_decisions(&env.pool, 10).await.unwrap();
     assert_eq!(
         (
@@ -42,12 +37,7 @@ async fn jev_decisions_record_stage_and_probability() {
 #[tokio::test]
 async fn escalated_allows_record_the_llm_stage() {
     let mut env = env().await;
-    let (judges, _, _) = fake_judges(
-        Some(cascade::tests::FakeJev::p(0.3)),
-        Some(cascade::tests::FakeLlm::allowing()),
-        None,
-    );
-    env.judges = judges;
+    env.judges = judged_by(Some(0.3), FakeLlm::allowing()).0;
     let decision = decide(&ctx(&env, true), "bash", &json!({"command": JUDGED})).await;
     assert_eq!(decision, Decision::Allow);
     let rows = recent_decisions(&env.pool, 10).await.unwrap();
@@ -64,7 +54,7 @@ async fn escalated_allows_record_the_llm_stage() {
 #[tokio::test]
 async fn the_second_layer_uses_the_cheap_tier_or_the_pinned_model() {
     let mut env = env().await;
-    let deny = || cascade::tests::FakeLlm::new(r#"{"allow":false,"reason":"no"}"#);
+    let deny = || FakeLlm::new(r#"{"allow":false,"reason":"no"}"#);
     let (judges, cheap, pinned) = fake_judges(None, Some(deny()), Some(("m-pinned", deny())));
     let (cheap, pinned) = (cheap.unwrap(), pinned.unwrap());
     env.judges = judges;
@@ -89,13 +79,7 @@ async fn the_second_layer_uses_the_cheap_tier_or_the_pinned_model() {
 #[tokio::test]
 async fn an_off_layer_never_calls_the_llm() {
     let mut env = env().await;
-    let (judges, cheap, _) = fake_judges(
-        Some(cascade::tests::FakeJev::p(0.3)),
-        Some(cascade::tests::FakeLlm::new(
-            r#"{"allow":false,"reason":"no"}"#,
-        )),
-        None,
-    );
+    let (judges, cheap) = judged_by(Some(0.3), FakeLlm::new(r#"{"allow":false,"reason":"no"}"#));
     env.judges = judges;
     store_layer(&env, false, SecondLayerModel::Cheap).await;
     let args = json!({"command": JUDGED});
@@ -103,17 +87,11 @@ async fn an_off_layer_never_calls_the_llm() {
         decide(&ctx(&env, true), "bash", &args).await,
         Decision::Allow
     );
-    assert_eq!(cheap.as_ref().unwrap().calls(), 0);
+    assert_eq!(cheap.calls(), 0);
     env.judges.jev = None;
     let decision = decide(&ctx(&env, true), "bash", &args).await;
-    assert!(matches!(
-        decision,
-        Decision::Block {
-            source: DecisionSource::FailClosed,
-            ..
-        }
-    ));
-    assert_eq!(cheap.unwrap().calls(), 0);
+    assert_eq!(blocked_by(&decision), Some(DecisionSource::FailClosed));
+    assert_eq!(cheap.calls(), 0);
     let rows = recent_decisions(&env.pool, 10).await.unwrap();
     assert_eq!((rows[0].stage.as_deref(), rows[0].jev_p), (None, None));
 }
@@ -142,28 +120,23 @@ async fn second_layer_defaults_on_cheap_and_round_trips() {
     );
     save_auto_defaults(&env).await;
     assert_eq!(load_second_layer(&env.pool).await.unwrap(), stored);
-    crate::db::set_setting(&env.pool, SECOND_LAYER_KEY, "{\"enabled\":false}")
-        .await
-        .unwrap();
+    set(&env, SECOND_LAYER_KEY, "{\"enabled\":false}").await;
     let error = load_second_layer(&env.pool).await.unwrap_err();
     assert!(error.contains("unreadable"), "{error}");
 }
 
 #[tokio::test]
 async fn an_unreadable_second_layer_blocks_without_calling_any_judge() {
-    use std::sync::Arc;
     let mut env = env().await;
-    let jev = Arc::new(cascade::tests::FakeJev::p(0.0));
-    let cheap = Arc::new(cascade::tests::FakeLlm::allowing());
+    let jev = Arc::new(FakeJev::p(0.0));
+    let cheap = Arc::new(FakeLlm::allowing());
     env.judges = JudgeSource {
         cheap: Some(cheap.clone() as Arc<dyn Completer>),
         resolve: None,
         jev: Some(jev.clone() as Arc<dyn Scorer>),
     };
     save_auto_defaults(&env).await;
-    crate::db::set_setting(&env.pool, SECOND_LAYER_KEY, "{\"enabled\":false}")
-        .await
-        .unwrap();
+    set(&env, SECOND_LAYER_KEY, "{\"enabled\":false}").await;
     let decision = decide(&ctx(&env, true), "bash", &json!({"command": JUDGED})).await;
     assert_eq!(
         decision,
@@ -186,7 +159,7 @@ async fn jev_cutoff_defaults_round_trips_and_validates() {
     assert_eq!(load_jev_allow_below(&env.pool).await, cascade::ALLOW_BELOW);
     assert_eq!(load_jev_block_at(&env.pool).await, cascade::BLOCK_AT);
     let rules = Rules::default();
-    let save = |allow_below, block_at| {
+    let save_cutoffs = |allow_below, block_at| {
         let cutoffs = JevCutoffs {
             allow_below,
             block_at,
@@ -200,11 +173,11 @@ async fn jev_cutoff_defaults_round_trips_and_validates() {
             None,
         )
     };
-    save(Some(0.35), None).await.unwrap();
+    save_cutoffs(Some(0.35), None).await.unwrap();
     assert_eq!(load_jev_allow_below(&env.pool).await, 0.35);
-    save(None, Some(0.8)).await.unwrap();
+    save_cutoffs(None, Some(0.8)).await.unwrap();
     assert_eq!(load_jev_block_at(&env.pool).await, 0.8);
-    save(None, None).await.unwrap();
+    save_cutoffs(None, None).await.unwrap();
     assert_eq!(load_jev_allow_below(&env.pool).await, 0.35);
     assert_eq!(load_jev_block_at(&env.pool).await, 0.8);
     for (allow, block) in [
@@ -214,17 +187,16 @@ async fn jev_cutoff_defaults_round_trips_and_validates() {
         (None, Some(1.01)),
         (Some(f64::NAN), None),
     ] {
-        assert!(save(allow, block).await.is_err(), "{allow:?} {block:?}");
+        assert!(
+            save_cutoffs(allow, block).await.is_err(),
+            "{allow:?} {block:?}"
+        );
     }
-    save(Some(0.6), Some(0.6)).await.unwrap();
+    save_cutoffs(Some(0.6), Some(0.6)).await.unwrap();
     assert_eq!(load_jev_allow_below(&env.pool).await, 0.6);
-    crate::db::set_setting(&env.pool, JEV_ALLOW_BELOW_KEY, "1.5")
-        .await
-        .unwrap();
+    set(&env, JEV_ALLOW_BELOW_KEY, "1.5").await;
     assert_eq!(load_jev_allow_below(&env.pool).await, 0.0);
-    crate::db::set_setting(&env.pool, JEV_BLOCK_AT_KEY, "x")
-        .await
-        .unwrap();
+    set(&env, JEV_BLOCK_AT_KEY, "x").await;
     assert_eq!(load_jev_block_at(&env.pool).await, cascade::BLOCK_AT);
 }
 
@@ -240,19 +212,8 @@ async fn prune_keeps_each_agents_latest_floor_row() {
         ("c", "allow", None),
     ];
     for (i, (agent, decision, jev_p)) in rows.into_iter().enumerate() {
-        sqlx::query(
-            "INSERT INTO approval_decisions \
-                 (id, agent_id, tool, summary, decision, reason, source, jev_p, created_at) \
-                 VALUES (?, ?, 'bash', 's', ?, '', 'classifier', ?, ?)",
-        )
-        .bind(i.to_string())
-        .bind(agent)
-        .bind(decision)
-        .bind(jev_p)
-        .bind(i as i64)
-        .execute(&env.pool)
-        .await
-        .unwrap();
+        let id = i.to_string();
+        decision_row(&env, &id, agent, "bash", decision, jev_p, i as i64).await;
     }
     prune(&env.pool, 1, 0.9).await;
     let kept: Vec<(String,)> = sqlx::query_as("SELECT id FROM approval_decisions ORDER BY id")
@@ -266,7 +227,7 @@ async fn prune_keeps_each_agents_latest_floor_row() {
 #[tokio::test]
 async fn jev_only_explains_unweighed_user_input_once() {
     let mut env = env().await;
-    let (judges, _, _) = fake_judges(Some(cascade::tests::FakeJev::p(0.95)), None, None);
+    let (judges, _, _) = fake_judges(Some(FakeJev::p(0.95)), None, None);
     env.judges = judges;
     store_layer(&env, false, SecondLayerModel::Cheap).await;
     let agent = agent(&env.pool, "pg").await;
@@ -290,20 +251,8 @@ async fn jev_only_explains_unweighed_user_input_once() {
     age().await;
     say(&env.pool, user(), &agent, "I ALLOW THIS").await;
     let later = chrono::Utc::now().timestamp() + 5;
-    for (id, tool) in [("ls", "bash"), ("drift", "watcher_drift")] {
-        sqlx::query(
-            "INSERT INTO approval_decisions \
-                 (id, agent_id, tool, summary, decision, reason, source, jev_p, created_at) \
-                 VALUES (?, ?, ?, 's', 'allow', '', 'classifier', ?, ?)",
-        )
-        .bind(id)
-        .bind(&agent)
-        .bind(tool)
-        .bind(if tool == "bash" { 0.1 } else { 0.99 })
-        .bind(later)
-        .execute(&env.pool)
-        .await
-        .unwrap();
+    for (id, tool, jev_p) in [("ls", "bash", 0.1), ("drift", "watcher_drift", 0.99)] {
+        decision_row(&env, id, &agent, tool, "allow", Some(jev_p), later).await;
     }
     let after = blocked(&decide(&ctx, "bash", &args).await);
     assert!(after.ends_with(cascade::UNWEIGHED_APPROVAL));
@@ -314,15 +263,8 @@ async fn jev_only_explains_unweighed_user_input_once() {
 #[tokio::test]
 async fn decide_routes_by_the_stored_jev_cutoff() {
     let mut env = env().await;
-    let (judges, cheap, _) = fake_judges(
-        Some(cascade::tests::FakeJev::p(0.25)),
-        Some(cascade::tests::FakeLlm::new(
-            r#"{"allow":false,"reason":"no"}"#,
-        )),
-        None,
-    );
+    let (judges, cheap) = judged_by(Some(0.25), FakeLlm::new(r#"{"allow":false,"reason":"no"}"#));
     env.judges = judges;
-    let cheap = cheap.unwrap();
     let args = json!({"command": JUDGED});
     assert!(decide(&ctx(&env, true), "bash", &args).await != Decision::Allow);
     assert_eq!(cheap.calls(), 1);

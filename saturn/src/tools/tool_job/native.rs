@@ -5,7 +5,6 @@ use crate::tools::child_process::OwnedProcess;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::process::Stdio;
-use tokio::io::AsyncWriteExt;
 
 const ACTION_FD: i32 = 3;
 
@@ -30,12 +29,7 @@ where
     if !exposable(ctx, &ws) || !exposable(ctx, &shared) {
         return Err("protected workspace cannot be exposed to a tool job".into());
     }
-    if let Some(os) = &package.manifest.requirements.platform {
-        let here = std::env::consts::OS;
-        if os != here && *os != format!("{here}-{}", std::env::consts::ARCH) {
-            return Err(format!("incompatible package platform: {os}"));
-        }
-    }
+    check_platform(package)?;
     for dependency in &package.manifest.requirements.dependencies {
         if dependency.contains('/') || crate::tools::native_exec::find_on_path(dependency).is_none()
         {
@@ -103,20 +97,12 @@ where
             .map_err(|e| format!("tool job launch failed: {e}"))?,
     );
     drop(job);
-    let mut stdin = process.take_stdin().ok_or("tool job stdin unavailable")?;
+    let stdin = process.take_stdin().ok_or("tool job stdin unavailable")?;
     let stdout = process.take_stdout().ok_or("tool job stdout unavailable")?;
     let stderr = process.take_stderr().ok_or("tool job stderr unavailable")?;
 
     let result = tokio::time::timeout_at(deadline, async {
         let execute = async {
-            let write = async move {
-                let res = stdin.write_all(&input).await;
-                drop(stdin);
-                match res {
-                    Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => Err(e.to_string()),
-                    _ => Ok(()),
-                }
-            };
             // Leader exit ends the job: its group dies so pipes and the
             // action socket reach EOF even if descendants still hold them.
             let exit = async {
@@ -127,18 +113,12 @@ where
                     .map_err(|e| e.to_string())
             };
             let (_, out, err, exit) = tokio::try_join!(
-                write,
+                write_input(stdin, &input),
                 bounded(stdout, STDOUT, "stdout"),
                 bounded(stderr, STDERR, "stderr"),
                 exit,
             )?;
-            if !exit.success() {
-                return Err(format!(
-                    "tool exited {exit}: {}",
-                    String::from_utf8_lossy(&err)
-                ));
-            }
-            serde_json::from_slice(&out).map_err(|e| format!("invalid tool JSON output: {e}"))
+            job_output(exit, &out, &err)
         };
         tokio::try_join!(biased; broker(action), execute).map(|(_, out)| out)
     })

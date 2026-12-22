@@ -1,168 +1,97 @@
-//! Global persistent-agent cap — a safety rail (deferred).
+//! Global persistent-agent cap, a safety rail.
 //!
 //! - DB: `count_persistent_agents` excludes forks + terminated; cap check
 //!   errors `Reached{current,max}` at boundary.
-//! - REST: `POST /agents` 429s `agent_cap_reached` once the max is hit.
+//! - REST: POST /agents, continue and duplicate 429 `agent_cap_reached` at the
+//!   max; restore's cap is pinned in `restore.rs`.
 //! - `limits.enabled=false` disables enforcement regardless of ceiling.
 
-use axum::body::Body;
-use axum::http::{Method, Request, StatusCode};
+use axum::http::StatusCode;
 use saturn::config::Config;
 use saturn::db::{self, AgentStatus};
-use tower::ServiceExt;
+use serde_json::json;
 
-use crate::common::{body_json, make_test_cookie, test_app_with_config, test_pool};
+use crate::common::{create_test_agent, fork, test_app_with_config, test_config, test_pool, Api};
+use crate::copy_support::{identity_fork, seed_source};
 
-fn config_with_cap(max: usize, enabled: bool) -> Config {
-    let mut cfg = Config::default();
-    cfg.session.secret =
-        Some("test_secret_test_secret_test_secret_test_secret_test_secret_0000".into());
-    cfg.credentials.key =
-        Some("test_cred_key_test_cred_key_test_cred_key_test_cred_key_00000000".into());
+fn cap_config(max: usize, enabled: bool) -> Config {
+    let mut cfg = test_config();
     cfg.limits.enabled = enabled;
     cfg.limits.max_persistent_agents = max;
     cfg
 }
 
 #[tokio::test]
-async fn count_persistent_agents_excludes_ephemeral_forks() {
+async fn count_persistent_agents_excludes_forks_and_terminated() {
     let pool = test_pool().await;
-    let parent = db::create_agent(&pool, db::NewAgent::new("P"))
-        .await
-        .unwrap();
-    db::create_ephemeral_agent(
-        &pool, "F", None, None, None, None, None, None, &parent.id, None,
-    )
-    .await
-    .unwrap();
-
+    let parent = create_test_agent(&pool, "P", None).await;
+    fork(&pool, "F", &parent, None).await;
     let count = db::count_persistent_agents(&pool).await.unwrap();
     assert_eq!(
         count, 1,
         "fork must not count toward the persistent-agent total"
     );
-}
 
-#[tokio::test]
-async fn count_persistent_agents_excludes_terminated() {
-    let pool = test_pool().await;
-    let a = db::create_agent(&pool, db::NewAgent::new("alive"))
-        .await
-        .unwrap();
-    let b = db::create_agent(&pool, db::NewAgent::new("dead"))
-        .await
-        .unwrap();
+    let dead = create_test_agent(&pool, "dead", None).await;
     let transitioned =
-        db::transition_agent_status(&pool, &b.id, AgentStatus::Idle, AgentStatus::Terminated)
+        db::transition_agent_status(&pool, &dead.id, AgentStatus::Idle, AgentStatus::Terminated)
             .await
             .unwrap();
     assert!(transitioned, "status transition must apply");
-
     let count = db::count_persistent_agents(&pool).await.unwrap();
     assert_eq!(count, 1, "terminated agents must free a slot");
-    let _ = a;
 }
 
 #[tokio::test]
 async fn check_cap_returns_reached_at_boundary() {
     let pool = test_pool().await;
-    db::create_agent(&pool, db::NewAgent::new("a"))
-        .await
-        .unwrap();
-    db::create_agent(&pool, db::NewAgent::new("b"))
-        .await
-        .unwrap();
+    create_test_agent(&pool, "a", None).await;
+    create_test_agent(&pool, "b", None).await;
 
     db::check_persistent_agent_cap(&pool, 3).await.unwrap();
 
     let err = db::check_persistent_agent_cap(&pool, 2)
         .await
         .expect_err("expected cap to be reached");
-    match err {
-        db::AgentCapError::Reached { current, max } => {
-            assert_eq!(current, 2);
-            assert_eq!(max, 2);
-        }
-        other => panic!("expected Reached, got {other:?}"),
+    assert!(
+        matches!(err, db::AgentCapError::Reached { current: 2, max: 2 }),
+        "expected Reached {{ current: 2, max: 2 }}, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn agent_creating_routes_429_at_the_cap() {
+    let (app, pool) = test_app_with_config(cap_config(1, true)).await;
+    let api = Api::login(&app, "test_user").await;
+    let source = seed_source(&pool).await;
+    let fork = identity_fork(&pool, &source).await;
+
+    for (uri, body) in [
+        ("/api/v1/agents".to_string(), json!({"title": "overflow"})),
+        (format!("/api/v1/agents/{}/continue", fork.id), json!({})),
+        (format!("/api/v1/agents/{}/duplicate", source.id), json!({})),
+    ] {
+        api.post(&uri, body)
+            .await
+            .code(StatusCode::TOO_MANY_REQUESTS, "agent_cap_reached");
     }
 }
 
 #[tokio::test]
-async fn post_agents_returns_429_when_cap_reached() {
-    let (app, pool) = test_app_with_config(config_with_cap(2, true)).await;
-    let cookie = make_test_cookie(&app, "test_user").await.unwrap();
+async fn post_agents_succeeds_under_the_cap_or_with_limits_disabled() {
+    for (max, enabled, why) in [
+        (5, true, "one agent is under a cap of five"),
+        (
+            1,
+            false,
+            "limits.enabled=false must waive the cap even when count >= max",
+        ),
+    ] {
+        let (app, pool) = test_app_with_config(cap_config(max, enabled)).await;
+        let api = Api::login(&app, "test_user").await;
+        create_test_agent(&pool, "first", None).await;
 
-    db::create_agent(&pool, db::NewAgent::new("first"))
-        .await
-        .unwrap();
-    db::create_agent(&pool, db::NewAgent::new("second"))
-        .await
-        .unwrap();
-
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .header("Cookie", &cookie)
-                .method(Method::POST)
-                .uri("/api/v1/agents")
-                .header("content-type", "application/json")
-                .body(Body::from(r#"{"title":"overflow"}"#))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
-    let body = body_json(resp).await;
-    assert_eq!(body["code"], "agent_cap_reached");
-}
-
-#[tokio::test]
-async fn post_agents_succeeds_under_cap() {
-    let (app, _pool) = test_app_with_config(config_with_cap(5, true)).await;
-    let cookie = make_test_cookie(&app, "test_user").await.unwrap();
-
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .header("Cookie", &cookie)
-                .method(Method::POST)
-                .uri("/api/v1/agents")
-                .header("content-type", "application/json")
-                .body(Body::from(r#"{"title":"first-under-cap"}"#))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), StatusCode::CREATED);
-}
-
-#[tokio::test]
-async fn post_agents_bypasses_cap_when_limits_disabled() {
-    let (app, pool) = test_app_with_config(config_with_cap(1, false)).await;
-    let cookie = make_test_cookie(&app, "test_user").await.unwrap();
-
-    db::create_agent(&pool, db::NewAgent::new("first"))
-        .await
-        .unwrap();
-
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .header("Cookie", &cookie)
-                .method(Method::POST)
-                .uri("/api/v1/agents")
-                .header("content-type", "application/json")
-                .body(Body::from(r#"{"title":"past-cap-but-disabled"}"#))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-
-    assert_eq!(
-        resp.status(),
-        StatusCode::CREATED,
-        "limits.enabled=false must waive the cap even when count >= max"
-    );
+        let reply = api.post("/api/v1/agents", json!({"title": "next"})).await;
+        assert_eq!(reply.status, StatusCode::CREATED, "{why}: {}", reply.text);
+    }
 }

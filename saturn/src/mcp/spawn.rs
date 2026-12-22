@@ -12,12 +12,8 @@ use tracing::info;
 use super::{McpError, HANDSHAKE_TIMEOUT};
 use crate::tools::sandbox::{self, SandboxPolicy};
 
-/// Process-sandboxing parameters threaded into the supervisor at construction
-/// and applied to every spawned MCP child.
-///
-/// An MCP child inherits Saturn's full env via stdin/stdout unless hardened:
-/// `apply_safe_env` scrubs to `SAFE_ENV_FORWARD_MCP`, `run_as_user` drops
-/// privileges via `runuser`, `sandbox.enabled` applies Landlock on Linux.
+/// Hardening for every spawned MCP child: env scrubbed to
+/// `SAFE_ENV_FORWARD_MCP`, optional `runuser` drop and Linux Landlock.
 #[derive(Debug, Clone, Default)]
 pub struct McpSpawnConfig {
     pub sandbox: SandboxPolicy,
@@ -32,26 +28,20 @@ pub struct McpServerSpec {
     pub integration_id: String,
     pub command: String,
     pub args: Vec<String>,
-    /// Process environment variables. Used for `SLACK_BOT_TOKEN`,
-    /// `TELEGRAM_BOT_TOKEN`, etc. Inherits the supervisor process's env on
-    /// top of these — overlay, not replacement.
+    /// Per-integration variables, set on top of the scrubbed safe env.
     pub env: HashMap<String, String>,
 }
 
-/// One running MCP integration. Owns the `RunningService` (whose `Drop` cancels
-/// the I/O loop and kills the child); cloning the inner `Peer` is how we share
-/// the connection across callers without locking on the whole handle.
+/// One running MCP integration; dropping it kills the child. Callers share
+/// the connection by cloning its `Peer`.
 pub(super) struct McpHandle {
-    /// `()` is the no-op `ClientHandler` — we don't accept server-initiated
-    /// requests beyond the protocol-mandated defaults.
     pub(super) running: RunningService<RoleClient, ()>,
-    /// Tool catalog from the handshake's `list_all_tools`; never re-fetched
-    /// on `tools/list_changed`.
+    /// Listed once at handshake; `tools/list_changed` is ignored.
     pub(super) tools: Vec<McpTool>,
     /// Set by a remote server when only a new user grant can fix its auth.
     pub(super) needs_auth: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// URL secret values to redact from everything the server returns.
-    pub(super) secrets: HashMap<String, String>,
+    pub(super) secrets: std::sync::Arc<HashMap<String, String>>,
 }
 
 fn apply_server_environment(
@@ -90,9 +80,6 @@ fn with_argv0(
 }
 
 impl McpHandle {
-    /// Build the `tokio::process::Command`: env-scrub, per-integration overlay,
-    /// optional `runuser` wrap, Linux Landlock pre_exec. Exposed at module
-    /// scope so tests can assert env-leak invariants without the full handshake.
     #[cfg(test)]
     pub(crate) fn build_command(
         spec: &McpServerSpec,
@@ -117,9 +104,8 @@ impl McpHandle {
                 spec.args.iter().map(std::ffi::OsString::from).collect(),
             ),
         };
-        // Direct exec, or (UID drop) via `runuser`. Never `sh -c` (breaks
-        // rmcp's stdio framing). Whitelist is load-bearing: runuser's PAM
-        // strips NODE_PATH/PYTHONPATH without it; HOME excluded so it resets.
+        // Never `sh -c` (breaks stdio framing). runuser's PAM strips
+        // NODE_PATH/PYTHONPATH unless whitelisted; HOME is left out to reset.
         for key in spec.env.keys() {
             if !crate::tools::agent_ns::valid_environment_key(key) {
                 return Err(McpError::SpawnFailed(std::io::Error::new(
@@ -200,13 +186,10 @@ impl McpHandle {
 
         apply_server_environment(&mut cmd, &spec.env, managed);
 
-        // Covers the early-failure window between spawn and handshake,
-        // alongside rmcp's DropGuard.
+        // Covers a failure between spawn and handshake.
         cmd.kill_on_drop(true);
 
-        // Landlock in the forked child before exec (closure owns its policy
-        // clone since pre_exec runs post-fork); persists across runuser's
-        // exec into the MCP binary.
+        // Runs post-fork (closure owns its policy); persists across runuser's exec.
         #[cfg(target_os = "linux")]
         {
             if spawn_config.sandbox.enabled {
@@ -222,15 +205,14 @@ impl McpHandle {
         Ok(cmd)
     }
 
-    /// Spawn the child process from the spec, then handshake.
     pub(super) async fn start(
-        spec: McpServerSpec,
+        spec: &McpServerSpec,
         spawn_config: McpSpawnConfig,
         exec: Option<std::path::PathBuf>,
     ) -> Result<Self, McpError> {
-        let cmd = Self::build_command_at(&spec, &spawn_config, exec.as_deref())?;
+        let cmd = Self::build_command_at(spec, &spawn_config, exec.as_deref())?;
         let transport = Self::child_transport(cmd)?;
-        Self::start_with_transport(spec, transport).await
+        Self::start_within(&spec.integration_id, transport, HANDSHAKE_TIMEOUT).await
     }
 
     /// Host children lead their own group so drop kills `npx`-style
@@ -243,22 +225,9 @@ impl McpHandle {
         TokioChildProcess::new(wrapped)
     }
 
-    /// Handshake against a pre-built transport (tests use a duplex-pipe fake
-    /// server). Status mirroring is the supervisor's job — this only errors.
-    pub(super) async fn start_with_transport<T, E, A>(
-        spec: McpServerSpec,
-        transport: T,
-    ) -> Result<Self, McpError>
-    where
-        T: IntoTransport<RoleClient, E, A>,
-        E: std::error::Error + Send + Sync + 'static,
-    {
-        Self::start_within(spec, transport, HANDSHAKE_TIMEOUT).await
-    }
-
     /// Handshake plus the paginated tool listing, bounded together by `limit`.
     pub(super) async fn start_within<T, E, A>(
-        spec: McpServerSpec,
+        integration_id: &str,
         transport: T,
         limit: std::time::Duration,
     ) -> Result<Self, McpError>
@@ -279,7 +248,7 @@ impl McpHandle {
         })??;
 
         info!(
-            integration_id = %spec.integration_id,
+            integration_id,
             tool_count = tools.len(),
             "mcp: connected and snapshotted tools"
         );
@@ -288,7 +257,7 @@ impl McpHandle {
             running,
             tools,
             needs_auth: None,
-            secrets: HashMap::new(),
+            secrets: Default::default(),
         })
     }
 }
@@ -297,13 +266,16 @@ impl McpHandle {
 mod tests {
     use super::*;
 
-    fn spec_for_printenv(args: Vec<String>, env: HashMap<String, String>) -> McpServerSpec {
-        McpServerSpec {
+    /// `printenv var` spawned under the default config with `env` selected.
+    async fn child_env(var: &str, env: HashMap<String, String>) -> std::process::Output {
+        let spec = McpServerSpec {
             integration_id: "test-integration".to_string(),
             command: "printenv".to_string(),
-            args,
+            args: vec![var.to_string()],
             env,
-        }
+        };
+        let mut cmd = McpHandle::build_command(&spec, &McpSpawnConfig::default()).unwrap();
+        cmd.output().await.expect("printenv must spawn")
     }
 
     #[tokio::test]
@@ -326,68 +298,29 @@ mod tests {
         assert!(output.stdout.is_empty());
     }
 
-    /// Regression: Saturn secrets (credential key, session secret, provider
-    /// keys) must never leak into a spawned MCP child via env inheritance.
+    /// Regression: Saturn secrets must never reach an MCP child's env.
     #[tokio::test]
     async fn mcp_spawn_strips_ams_secrets() {
         let var = "SATURN_LEAK_CANARY_MCP_STRIP";
         // SAFETY: distinctive var name, single setter/reader — no cross-test races.
-        unsafe {
-            std::env::set_var(var, "should-not-leak");
-        }
-
-        let spec = spec_for_printenv(vec![var.to_string()], HashMap::new());
-        let config = McpSpawnConfig::default();
-        let mut cmd = McpHandle::build_command(&spec, &config).unwrap();
-        let out = cmd
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .output()
-            .await
-            .expect("printenv must spawn");
-
-        unsafe {
-            std::env::remove_var(var);
-        }
-
-        // `printenv VAR` exits 0 if the var exists, 1 if it doesn't.
-        assert!(
-            !out.status.success(),
-            "{} leaked into spawned MCP child: stdout={}",
-            var,
-            String::from_utf8_lossy(&out.stdout)
-        );
+        unsafe { std::env::set_var(var, "should-not-leak") };
+        let out = child_env(var, HashMap::new()).await;
+        unsafe { std::env::remove_var(var) };
+        let leaked = String::from_utf8_lossy(&out.stdout);
+        assert!(!out.status.success(), "{var} leaked: {leaked}");
     }
 
-    /// Regression: per-integration env (`spec.env`, e.g. SLACK_BOT_TOKEN)
-    /// must survive the scrub that blocks Saturn-secret leaks.
+    /// Regression: `spec.env` must survive the scrub that blocks secret leaks.
     #[tokio::test]
     async fn mcp_spawn_preserves_per_integration_env() {
         let var = "MCP_OVERLAY_TEST_VAR";
-        let mut env = HashMap::new();
-        env.insert(var.to_string(), "wired-in".to_string());
-
-        let spec = spec_for_printenv(vec![var.to_string()], env);
-        let config = McpSpawnConfig::default();
-        let mut cmd = McpHandle::build_command(&spec, &config).unwrap();
-        let out = cmd
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .output()
-            .await
-            .expect("printenv must spawn");
-
+        let out = child_env(var, HashMap::from([(var.into(), "wired-in".into())])).await;
         assert!(
             out.status.success(),
-            "printenv exit non-zero: stderr={}",
+            "{}",
             String::from_utf8_lossy(&out.stderr)
         );
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(
-            stdout.contains("wired-in"),
-            "per-integration env not visible to child; stdout: {}",
-            stdout
-        );
+        assert!(String::from_utf8_lossy(&out.stdout).contains("wired-in"));
     }
 
     #[test]
@@ -432,117 +365,53 @@ mod tests {
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "venv-python");
     }
 
-    /// Docker sets `run_as_user = Some("agent")` for a UID-dropped runuser
-    /// wrap; asserts the argv shape (no `sh -c`, whitelist covers
-    /// language-runtime vars) without actually invoking runuser (needs root).
+    /// Asserts the runuser argv without running it (needs root).
     #[test]
     fn mcp_spawn_with_run_as_user_wraps_runuser_with_env_whitelist() {
-        let mut env = HashMap::new();
-        env.insert("TG_BOT_TOKEN".to_string(), "secret".to_string());
-
         let spec = McpServerSpec {
             integration_id: "test".to_string(),
             command: "/usr/local/bin/mcp-server".to_string(),
             args: vec!["--flag".to_string(), "value".to_string()],
-            env,
+            env: HashMap::from([("TG_BOT_TOKEN".to_string(), "secret".to_string())]),
         };
         let config = McpSpawnConfig {
-            sandbox: SandboxPolicy::default(),
             run_as_user: Some("agent".to_string()),
             ..Default::default()
         };
         let cmd = McpHandle::build_command(&spec, &config).unwrap();
-        let std_cmd = cmd.as_std();
-
-        assert_eq!(std_cmd.get_program(), "runuser");
-
-        let args: Vec<&std::ffi::OsStr> = std_cmd.get_args().collect();
-        assert_eq!(args[0], "-u");
-        assert_eq!(args[1], "agent");
-
-        let whitelist_arg = args[2].to_string_lossy();
-        assert!(
-            whitelist_arg.starts_with("--whitelist-environment="),
-            "third arg must be --whitelist-environment, got: {}",
-            whitelist_arg
-        );
-        // Load-bearing runtime vars must be in the whitelist or PAM may
-        // strip them on tightened hosts.
-        for required in [
-            "PATH",
-            "NODE_PATH",
-            "PYTHONPATH",
-            "NVM_DIR",
-            // TG_BOT_TOKEN must also be whitelisted or PAM could drop the
-            // credential we just overlaid.
-            "TG_BOT_TOKEN",
-        ] {
-            assert!(
-                whitelist_arg.contains(required),
-                "whitelist missing {}: {}",
-                required,
-                whitelist_arg
-            );
+        assert_eq!(cmd.as_std().get_program(), "runuser");
+        let args: Vec<String> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args[..2], ["-u", "agent"]);
+        let whitelist = args[2]
+            .strip_prefix("--whitelist-environment=")
+            .expect("third arg is the whitelist");
+        // PAM may drop runtime vars and the overlaid credential unless listed.
+        for required in ["PATH", "NODE_PATH", "PYTHONPATH", "NVM_DIR", "TG_BOT_TOKEN"] {
+            assert!(whitelist.contains(required), "{required}: {whitelist}");
         }
-        // HOME deliberately excluded (runuser resets it to the target user's
-        // home); allowed inside another var name, not as a standalone CSV token.
-        let csv = whitelist_arg
-            .trim_start_matches("--whitelist-environment=")
-            .to_string();
-        let tokens: Vec<&str> = csv.split(',').collect();
-        assert!(
-            !tokens.contains(&"HOME"),
-            "HOME must NOT be in the runuser whitelist (runuser should reset it \
-             to the target user's home); whitelist tokens: {:?}",
-            tokens
+        // runuser resets HOME to the target user's home.
+        assert!(!whitelist.split(',').any(|t| t == "HOME"), "{whitelist}");
+        assert_eq!(
+            args[3..],
+            ["--", "/usr/local/bin/mcp-server", "--flag", "value"]
         );
-
-        assert_eq!(args[3], "--");
-        assert_eq!(args[4], "/usr/local/bin/mcp-server");
-        assert_eq!(args[5], "--flag");
-        assert_eq!(args[6], "value");
-        // No sh -c wrapper anywhere — rmcp stdio framing needs direct exec.
-        for arg in &args {
-            let s = arg.to_string_lossy();
-            assert!(
-                !s.contains("sh -c") && s != "-c",
-                "no `sh -c` wrapping allowed; found: {}",
-                s
-            );
-        }
+        assert!(args.iter().all(|a| !a.contains("sh -c") && a != "-c"));
     }
 
-    /// Regression: `SAFE_ENV_FORWARD_MCP` vars (NODE_PATH) must still reach
-    /// the child, or `npx`-style MCP servers fail to resolve their interpreter.
+    /// Regression: `NODE_PATH` must reach the child or `npx` servers break.
     #[tokio::test]
     async fn mcp_spawn_forwards_node_runtime_env() {
         let var = "NODE_PATH";
         let canary = "/canary/path/for/mcp-spawn-test";
-        unsafe {
-            std::env::set_var(var, canary);
-        }
-
-        let spec = spec_for_printenv(vec![var.to_string()], HashMap::new());
-        let config = McpSpawnConfig::default();
-        let mut cmd = McpHandle::build_command(&spec, &config).unwrap();
-        let out = cmd
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .output()
-            .await
-            .expect("printenv must spawn");
-
-        unsafe {
-            std::env::remove_var(var);
-        }
-
+        unsafe { std::env::set_var(var, canary) };
+        let out = child_env(var, HashMap::new()).await;
+        unsafe { std::env::remove_var(var) };
         assert!(out.status.success(), "NODE_PATH was stripped");
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(
-            stdout.contains(canary),
-            "NODE_PATH canary missing from child; stdout: {}",
-            stdout
-        );
+        assert!(String::from_utf8_lossy(&out.stdout).contains(canary));
     }
 
     #[tokio::test]

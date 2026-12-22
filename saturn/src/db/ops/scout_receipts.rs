@@ -1,8 +1,9 @@
 use crate::db::{AppendedHistoryRow, AttachedBy, Skill};
 use genai::chat::{ChatMessage, ChatRole, MessageContent};
-use sqlx::{Sqlite, SqlitePool, Transaction};
+use sqlx::{SqliteConnection, SqlitePool};
 
-use super::{new_id, now};
+use super::history::append_runtime_notice_on;
+use super::skills::insert_skill;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ScoutDetachOutcome {
@@ -15,7 +16,7 @@ pub enum ScoutDetachOutcome {
 }
 
 async fn parent_if_live(
-    tx: &mut Transaction<'_, Sqlite>,
+    conn: &mut SqliteConnection,
     scout_id: &str,
     parent_id: &str,
 ) -> Result<bool, sqlx::Error> {
@@ -29,13 +30,13 @@ async fn parent_if_live(
     )
     .bind(scout_id)
     .bind(parent_id)
-    .fetch_one(&mut **tx)
+    .fetch_one(conn)
     .await?;
     Ok(live != 0)
 }
 
 async fn receipt(
-    tx: &mut Transaction<'_, Sqlite>,
+    conn: &mut SqliteConnection,
     parent_id: &str,
     action: &str,
     skill_name: &str,
@@ -51,32 +52,26 @@ async fn receipt(
         content: MessageContent::from_text(detail),
         options: None,
     };
-    let json = serde_json::to_string(&message)
-        .map_err(|e| sqlx::Error::Protocol(format!("receipt serialization failed: {e}")))?;
-    let ts = now();
-    let seq = sqlx::query(
-        "INSERT INTO agent_history (id, agent_id, message_json, from_label, created_at, origin)
-         VALUES (?, ?, ?, 'system', ?, 'runtime')",
+    let row = append_runtime_notice_on(conn, parent_id, &message).await?;
+    Ok((message, row))
+}
+
+async fn scout_attach(
+    conn: &mut SqliteConnection,
+    parent_id: &str,
+    skill_name: &str,
+    at: i64,
+) -> Result<bool, sqlx::Error> {
+    let result = sqlx::query(
+        "INSERT INTO agent_skills (agent_id, skill_name, attached_at, attached_by, use_count)
+         VALUES (?, ?, ?, 'scout', 0) ON CONFLICT(agent_id, skill_name) DO NOTHING",
     )
-    .bind(new_id())
     .bind(parent_id)
-    .bind(json)
-    .bind(ts)
-    .execute(&mut **tx)
-    .await?
-    .last_insert_rowid();
-    Ok((
-        message,
-        AppendedHistoryRow {
-            seq,
-            created_at: ts,
-            message_id: None,
-            msg_type: None,
-            origin: crate::history_projection::HistoryOrigin::Runtime,
-            task_labels: Default::default(),
-            integration_ids: Vec::new(),
-        },
-    ))
+    .bind(skill_name)
+    .bind(at)
+    .execute(conn)
+    .await?;
+    Ok(result.rows_affected() == 1)
 }
 
 /// A passive recommendation: append a parent-visible receipt but never attach or wake.
@@ -123,17 +118,7 @@ pub async fn scout_attach_skill(
     if !parent_if_live(&mut tx, scout_id, parent_id).await? {
         return Ok(None);
     }
-    let changed = sqlx::query(
-        "INSERT INTO agent_skills (agent_id, skill_name, attached_at, attached_by, use_count)
-         VALUES (?, ?, ?, 'scout', 0) ON CONFLICT(agent_id, skill_name) DO NOTHING",
-    )
-    .bind(parent_id)
-    .bind(skill_name)
-    .bind(at)
-    .execute(&mut *tx)
-    .await?
-    .rows_affected()
-        == 1;
+    let changed = scout_attach(&mut tx, parent_id, skill_name, at).await?;
     if changed {
         receipt(&mut tx, parent_id, "attached", skill_name, None).await?;
     }
@@ -209,28 +194,7 @@ pub async fn scout_index_skill(
     if creating {
         // The author already claimed the name (`claim_skill`); a direct call
         // still creates the row.
-        sqlx::query(
-            "INSERT INTO skills (name, description, when_to_use, argument_hint,
-             allowed_tools_json, source_dir, disable_model_invocation, user_invocable,
-             model, effort, created_by_agent_id, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT(name) DO NOTHING",
-        )
-        .bind(&skill.name)
-        .bind(&skill.description)
-        .bind(&skill.when_to_use)
-        .bind(&skill.argument_hint)
-        .bind(&skill.allowed_tools_json)
-        .bind(&skill.source_dir)
-        .bind(skill.disable_model_invocation as i64)
-        .bind(skill.user_invocable as i64)
-        .bind(&skill.model)
-        .bind(&skill.effort)
-        .bind(&skill.created_by_agent_id)
-        .bind(skill.created_at)
-        .bind(skill.updated_at)
-        .execute(&mut *tx)
-        .await?;
+        insert_skill(&mut *tx, skill, None, false).await?;
     } else {
         let changed = sqlx::query(
             "UPDATE skills SET description = ?, when_to_use = ?, argument_hint = ?,
@@ -255,22 +219,8 @@ pub async fn scout_index_skill(
             return Err(sqlx::Error::RowNotFound);
         }
     }
-    let autoattached = if creating {
-        let changed = sqlx::query(
-            "INSERT INTO agent_skills (agent_id, skill_name, attached_at, attached_by, use_count)
-             VALUES (?, ?, ?, 'scout', 0) ON CONFLICT(agent_id, skill_name) DO NOTHING",
-        )
-        .bind(parent_id)
-        .bind(&skill.name)
-        .bind(skill.created_at)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected()
-            == 1;
-        changed
-    } else {
-        false
-    };
+    let autoattached =
+        creating && scout_attach(&mut tx, parent_id, &skill.name, skill.created_at).await?;
     receipt(
         &mut tx,
         parent_id,
@@ -292,7 +242,7 @@ pub async fn list_recent_scout_detaches(
         "SELECT message_json, created_at FROM agent_history
          WHERE agent_id = ? AND from_label = 'system'
          AND message_json LIKE '%[Skill scout] detached `%'
-         ORDER BY rowid DESC LIMIT ?",
+         ORDER BY seq DESC LIMIT ?",
     )
     .bind(parent_id)
     .bind(limit)

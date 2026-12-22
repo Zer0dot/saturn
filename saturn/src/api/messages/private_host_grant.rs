@@ -1,9 +1,6 @@
-//! Approval wiring for the `request_private_host` tool.
-//!
 //! On "Approve" for a `private_host_grant` callback, records the `(host, ip)`
-//! pairs shown to the user in the asking agent's grants. Other answers are
-//! no-ops. Addresses come from `purpose_ref` (resolved at request time), never
-//! re-resolved here — approving what was displayed is the whole point.
+//! pairs shown to the user in the asking agent's grants. Addresses come from
+//! `purpose_ref` and are never re-resolved: approve exactly what was shown.
 
 use crate::api::AppState;
 use crate::db;
@@ -19,7 +16,7 @@ struct GrantRef {
 }
 
 /// Apply (or ignore) a private-host approval for `agent_id` (the asker).
-/// `Err` only on DB failure; bad/missing payload or non-approval → `Ok(())`.
+/// `Err` only on DB failure.
 pub(super) async fn handle_private_host_grant(
     state: &AppState,
     agent_id: &str,
@@ -44,9 +41,7 @@ pub(super) async fn handle_private_host_grant(
         tracing::warn!("private_host_grant carries no addresses; nothing to grant");
         return Ok(());
     }
-    // The tool refuses to raise a callback for these, and the guard rejects
-    // them ahead of any grant lookup. Re-checked here so the invariant doesn't
-    // depend on both of those staying correct in other files.
+    // Defense in depth: the tool and the guard also refuse these.
     if grant
         .ips
         .iter()
@@ -60,9 +55,9 @@ pub(super) async fn handle_private_host_grant(
         return Ok(());
     }
 
-    if let Err(e) = db::add_agent_host_grant(&state.pool, agent_id, &grant.host, &grant.ips).await {
-        return Err(super::super::db_error(e));
-    }
+    db::add_agent_host_grant(&state.pool, agent_id, &grant.host, &grant.ips)
+        .await
+        .map_err(super::super::db_error)?;
     crate::events::emit(
         &state.events,
         crate::events::SystemEvent::HostGrantGranted {

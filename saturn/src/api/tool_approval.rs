@@ -2,7 +2,7 @@
 
 mod communication_grants;
 
-use super::{db_error, error_response, AppState};
+use super::{read, ApiError, AppState};
 use crate::approval::{
     self, instructions, InstructionsUpdate, Mode, Rules, SecondLayer, SecondLayerModel,
     SettingsWriteError,
@@ -10,7 +10,6 @@ use crate::approval::{
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Json;
 use serde::{Deserialize, Serialize};
@@ -54,15 +53,10 @@ struct Settings {
 #[derive(Deserialize)]
 struct SettingsUpdate {
     mode: Option<Mode>,
-    #[serde(default)]
     rules: Option<Rules>,
-    #[serde(default)]
     second_layer: Option<SecondLayerUpdate>,
-    #[serde(default)]
     jev_allow_below: Option<f64>,
-    #[serde(default)]
     jev_block_at: Option<f64>,
-    #[serde(default)]
     judge_instructions: Option<String>,
     /// Required to replace a setting that cannot be read.
     #[serde(default)]
@@ -129,35 +123,18 @@ fn registered_model(state: &AppState, id: &str) -> bool {
     {
         return true;
     }
-    if state
-        .models_overrides
-        .read()
-        .unwrap_or_else(|p| p.into_inner())
-        .contains_key(id)
-    {
-        return true;
-    }
-    let discovered = state
-        .discovered_models
-        .read()
-        .unwrap_or_else(|p| p.into_inner());
-    crate::model_discovery::find_discovered(&discovered, id).is_some()
+    read(&state.models_overrides).contains_key(id)
+        || crate::model_discovery::find_discovered(&read(&state.discovered_models), id).is_some()
 }
 
 /// Registered now and routed to that entry the way the gate routes it.
 fn usable_pin(state: &AppState, id: &str) -> bool {
-    if !registered_model(state, id) {
-        return false;
-    }
-    let overrides = state
-        .models_overrides
-        .read()
-        .unwrap_or_else(|p| p.into_inner());
-    let discovered = state
-        .discovered_models
-        .read()
-        .unwrap_or_else(|p| p.into_inner());
-    state.config.pin_routable(&overrides, &discovered, id)
+    // Cloned: this guard and the models_overrides one are never held together.
+    let discovered = read(&state.discovered_models).clone();
+    registered_model(state, id)
+        && state
+            .config
+            .pin_routable(&read(&state.models_overrides), &discovered, id)
 }
 
 /// A pinned model must be one the registry knows.
@@ -199,26 +176,25 @@ async fn unseen_replacement(state: &AppState, body: &SettingsUpdate) -> Option<S
     None
 }
 
-async fn get_settings(State(state): State<AppState>) -> Response {
-    Json(current(&state).await).into_response()
+async fn get_settings(State(state): State<AppState>) -> Json<Settings> {
+    Json(current(&state).await)
 }
 
 async fn put_settings(
     State(state): State<AppState>,
     body: Result<Json<SettingsUpdate>, JsonRejection>,
-) -> Response {
+) -> Result<Json<Settings>, ApiError> {
     let Ok(Json(body)) = body else {
-        return error_response(
-            StatusCode::BAD_REQUEST,
+        return Err(ApiError::bad_request(
             "invalid_body",
             "expected {mode?: \"off\"|\"auto\", rules?: {allow: [..], deny: [..]}, \
              second_layer?: {enabled: bool, model: \"cheap\"|\"<model id>\"}, \
              jev_allow_below?: number, jev_block_at?: number, judge_instructions?: string, \
              replace_unreadable?: bool}",
-        );
+        ));
     };
     if let Some(Err(message)) = body.rules.as_ref().map(Rules::validate) {
-        return error_response(StatusCode::BAD_REQUEST, "invalid_rules", &message);
+        return Err(ApiError::bad_request("invalid_rules", message));
     }
     if body.mode.is_none()
         && body.rules.is_none()
@@ -227,57 +203,42 @@ async fn put_settings(
         && body.jev_block_at.is_none()
         && body.judge_instructions.is_none()
     {
-        return error_response(
-            StatusCode::BAD_REQUEST,
+        return Err(ApiError::bad_request(
             "invalid_body",
             "send at least one tool approval setting",
-        );
+        ));
     }
     let native = state.config.selfhost.native;
     if let Some(message) = body
         .mode
         .and_then(|mode| crate::tools::agent_ns::native_off_refusal(native, &state.config, mode))
     {
-        return error_response(StatusCode::CONFLICT, "native_requires_approval", &message);
+        return Err(ApiError::conflict("native_requires_approval", message));
     }
-    let layer = match body
+    let layer = body
         .second_layer
         .as_ref()
         .map(|u| second_layer(&state, u))
         .transpose()
-    {
-        Ok(layer) => layer,
-        Err(message) => {
-            return error_response(StatusCode::BAD_REQUEST, "invalid_second_layer", &message)
-        }
-    };
-    let instructions = match body
+        .map_err(|message| ApiError::bad_request("invalid_second_layer", message))?;
+    let instructions = body
         .judge_instructions
         .as_deref()
         .map(instructions::JudgeInstructions::parse)
         .transpose()
-    {
-        Ok(text) => text.map(|text| InstructionsUpdate {
+        .map_err(|message| ApiError::bad_request("invalid_judge_instructions", message))?
+        .map(|text| InstructionsUpdate {
             text,
             replace_unreadable: body.replace_unreadable,
-        }),
-        Err(message) => {
-            return error_response(
-                StatusCode::BAD_REQUEST,
-                "invalid_judge_instructions",
-                &message,
-            )
-        }
-    };
+        });
     let cutoffs = approval::JevCutoffs {
         allow_below: body.jev_allow_below,
         block_at: body.jev_block_at,
     };
-    if let Err(message) = approval::check_jev_cutoffs(cutoffs) {
-        return error_response(StatusCode::BAD_REQUEST, "invalid_jev_threshold", &message);
-    }
+    approval::check_jev_cutoffs(cutoffs)
+        .map_err(|message| ApiError::bad_request("invalid_jev_threshold", message))?;
     if let Some(message) = unseen_replacement(&state, &body).await {
-        return error_response(StatusCode::CONFLICT, "unreadable_setting", &message);
+        return Err(ApiError::conflict("unreadable_setting", message));
     }
     match approval::save_all_settings(
         &state.pool,
@@ -289,19 +250,18 @@ async fn put_settings(
     )
     .await
     {
-        Ok(()) => Json(current(&state).await).into_response(),
-        Err(SettingsWriteError::InstructionsUnreadable(message)) => error_response(
-            StatusCode::CONFLICT,
+        Ok(()) => Ok(Json(current(&state).await)),
+        Err(SettingsWriteError::InstructionsUnreadable(message)) => Err(ApiError::conflict(
             "unreadable_setting",
-            &format!("{message}; resend with replace_unreadable: true to overwrite them"),
-        ),
+            format!("{message}; resend with replace_unreadable: true to overwrite them"),
+        )),
         Err(error) => {
             tracing::error!(%error, "tool approval settings write failed");
-            error_response(
+            Err(ApiError::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "db_error",
                 "Internal database error",
-            )
+            ))
         }
     }
 }
@@ -314,10 +274,7 @@ struct DecisionsQuery {
 async fn get_decisions(
     State(state): State<AppState>,
     Query(query): Query<DecisionsQuery>,
-) -> Response {
+) -> Result<impl axum::response::IntoResponse, ApiError> {
     let limit = query.limit.unwrap_or(50).clamp(1, 200);
-    match approval::recent_decisions(&state.pool, limit).await {
-        Ok(rows) => Json(rows).into_response(),
-        Err(e) => db_error(e),
-    }
+    Ok(Json(approval::recent_decisions(&state.pool, limit).await?))
 }

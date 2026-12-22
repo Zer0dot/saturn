@@ -1,13 +1,7 @@
-use crate::common::{
-    body_json, create_test_agent, exec_tool, json_req, make_test_cookie, test_app_authed,
-};
-use axum::{
-    http::{Method, StatusCode},
-    Router,
-};
+use crate::common::{create_test_agent, exec_tool, scalar, test_app, Api, ToolResultExt};
+use axum::{http::StatusCode, Router};
 use saturn::{db, tools::ToolResult};
 use serde_json::{json, Value};
-use tower::ServiceExt;
 
 const TOKEN: &str = "synthetic-discord-token";
 const INSTALL: &str = "install_common_integration";
@@ -15,28 +9,23 @@ const INSTALL: &str = "install_common_integration";
 struct Discord {
     app: Router,
     pool: db::SqlitePool,
-    cookie: String,
+    owner: Api,
     agent: String,
     watcher: String,
 }
 
 impl Discord {
     async fn connect(args: Value) -> Self {
-        let (app, pool, cookie) = test_app_authed().await;
+        let (app, pool) = test_app().await;
+        let owner = Api::login(&app, "test_user").await;
         let agent = create_test_agent(&pool, "discord-agent", None).await.id;
-        let result = match exec_tool(&pool, &agent, INSTALL, args).await {
-            ToolResult::Success(data) => data,
-            ToolResult::Error(e) => panic!("Discord install failed: {e}"),
-            _ => panic!("unexpected binary response"),
-        };
+        let result = exec_tool(&pool, &agent, INSTALL, args).await.ok();
+        let watcher = result["watcher_integration_id"].as_str().unwrap();
         let d = Self {
-            watcher: result["watcher_integration_id"]
-                .as_str()
-                .unwrap()
-                .to_string(),
+            watcher: watcher.to_string(),
             app,
             pool,
-            cookie,
+            owner,
             agent,
         };
         assert_eq!(result["status"], "pending_credentials");
@@ -45,7 +34,7 @@ impl Discord {
             .unwrap();
         assert_eq!(prompts.len(), 1);
         let id = prompts[0].as_str().unwrap();
-        assert_eq!(d.reply(&d.cookie, id, TOKEN).await, StatusCode::CREATED);
+        assert_eq!(d.reply(&d.owner, id, TOKEN).await, StatusCode::CREATED);
         let cb = db::get_callback(&d.pool, id).await.unwrap().unwrap();
         assert!(!serde_json::to_string(&cb).unwrap().contains(TOKEN));
         d
@@ -56,21 +45,13 @@ impl Discord {
         exec_tool(&self.pool, &self.agent, "update_watcher", fields).await
     }
 
-    async fn reply(&self, cookie: &str, id: &str, answer: &str) -> StatusCode {
-        let response = self
-            .app
-            .clone()
-            .oneshot(json_req(
-                Method::POST,
-                &format!("/api/v1/agents/{}/inbox", self.agent),
-                cookie,
-                &json!({"callback_id":id,"payload":answer}),
-            ))
-            .await
-            .unwrap();
-        let status = response.status();
-        assert!(!body_json(response).await.to_string().contains(TOKEN));
-        status
+    async fn reply(&self, api: &Api, id: &str, answer: &str) -> StatusCode {
+        let uri = format!("/api/v1/agents/{}/inbox", self.agent);
+        let reply = api
+            .post(&uri, json!({"callback_id":id,"payload":answer}))
+            .await;
+        assert!(reply.body.is_object() && !reply.text.contains(TOKEN));
+        reply.status
     }
 
     async fn policy(&self) -> Value {
@@ -99,11 +80,7 @@ impl Discord {
 
     async fn change(&self, args: Value) -> Value {
         let before = self.policy().await;
-        let result = match self.update(args).await {
-            ToolResult::Success(data) => data,
-            ToolResult::Error(e) => panic!("Discord update failed: {e}"),
-            _ => panic!("unexpected binary response"),
-        };
+        let result = self.update(args).await.ok();
         assert!(!result.to_string().contains(TOKEN));
         assert_eq!(result["status"], "approval_requested");
         let id = result["callback_id"].as_str().unwrap();
@@ -114,14 +91,14 @@ impl Discord {
         assert_eq!(pending[0].id, id);
         assert_eq!(pending[0].purpose.as_deref(), Some("discord_access"));
         assert!(!serde_json::to_string(&pending).unwrap().contains(TOKEN));
-        let other = make_test_cookie(&self.app, "other").await.unwrap();
+        let other = Api::login(&self.app, "other").await;
         assert_eq!(
             self.reply(&other, id, "Approve").await,
             StatusCode::FORBIDDEN
         );
         assert_eq!(self.policy().await, before);
         assert_eq!(
-            self.reply(&self.cookie, id, "Approve").await,
+            self.reply(&self.owner, id, "Approve").await,
             StatusCode::CREATED
         );
         let updated = self.policy().await;
@@ -143,7 +120,7 @@ async fn token_owner_can_allow_then_revoke_discord_users_without_recollecting_cr
         json!({"enabled":false,"allow_all":true}),
         json!({"allowed_user_ids":["*"]}),
     ] {
-        assert!(matches!(d.update(invalid).await, ToolResult::Error(_)));
+        d.update(invalid).await.err();
     }
     assert_eq!(d.policy().await, private);
     let shared = d.change(json!({"allowed_user_ids":["789"]})).await;
@@ -155,11 +132,9 @@ async fn token_owner_can_allow_then_revoke_discord_users_without_recollecting_cr
     assert_eq!(dm["discord_mode"], "dm");
     assert!(dm.get("channel_id").is_none());
     assert_eq!(dm["allowed_user_ids"], json!(["789"]));
-    assert!(matches!(
-        d.update(json!({"channel_id":"123","discord_mode":"private","allowed_user_ids":[]}))
-            .await,
-        ToolResult::Error(_)
-    ));
+    d.update(json!({"channel_id":"123","discord_mode":"private","allowed_user_ids":[]}))
+        .await
+        .err();
     let open = d.change(json!({"allow_all":true})).await;
     assert_eq!(open["allowed_user_ids"], json!(["789"]));
     assert_eq!(open["allow_all"], true);
@@ -167,13 +142,9 @@ async fn token_owner_can_allow_then_revoke_discord_users_without_recollecting_cr
     assert_eq!(revoked["discord_mode"], "dm");
     assert_eq!(revoked["allow_all"], false);
     assert_eq!(revoked["allowed_user_ids"], json!([]));
-    let prompts: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM callbacks WHERE sender_id = ? AND purpose = 'watcher_credential'",
-    )
-    .bind(&d.agent)
-    .fetch_one(&d.pool)
-    .await
-    .unwrap();
+    let sql =
+        "SELECT count(*) FROM callbacks WHERE sender_id = ? AND purpose = 'watcher_credential'";
+    let prompts: i64 = scalar(&d.pool, sql, &[&d.agent]).await;
     assert_eq!(prompts, 1);
 }
 
@@ -188,11 +159,9 @@ async fn discord_can_start_in_owner_only_dm_mode_without_a_server_channel() {
     let open = d.change(json!({"allow_all":true})).await;
     assert_eq!(open["discord_mode"], "dm");
     assert_eq!(open["allow_all"], true);
-    assert!(matches!(
-        d.update(json!({"discord_mode":"both","channel_id":"123"}))
-            .await,
-        ToolResult::Error(_)
-    ));
+    d.update(json!({"discord_mode":"both","channel_id":"123"}))
+        .await
+        .err();
     let both = d
         .change(json!({"discord_mode":"both","channel_id":"123","allow_all":true}))
         .await;
@@ -207,13 +176,11 @@ async fn discord_can_start_in_owner_only_dm_mode_without_a_server_channel() {
 
 #[tokio::test]
 async fn discord_preflight_asks_where_and_who_before_install_or_credentials() {
-    let (_app, pool, _cookie) = test_app_authed().await;
+    let pool = crate::common::test_pool().await;
     let agent = create_test_agent(&pool, "discord-setup", None).await.id;
-    let ToolResult::Success(data) =
-        exec_tool(&pool, &agent, INSTALL, json!({"slug":"discord"})).await
-    else {
-        panic!("missing preflight")
-    };
+    let data = exec_tool(&pool, &agent, INSTALL, json!({"slug":"discord"}))
+        .await
+        .ok();
     assert_eq!(data["status"], "needs_setup");
     let guide = &data["setup"];
     assert_eq!(guide["ask_first"].as_array().unwrap().len(), 2);
@@ -222,10 +189,7 @@ async fn discord_preflight_asks_where_and_who_before_install_or_credentials() {
         json!({"slug":"discord","channel_id":"123","user_id":"456","allowed_user_ids":["*"]}),
         json!({"slug":"discord","user_id":"456","discord_mode":"dm","channel_id":"123"}),
     ] {
-        assert!(matches!(
-            exec_tool(&pool, &agent, INSTALL, invalid).await,
-            ToolResult::Error(_)
-        ));
+        exec_tool(&pool, &agent, INSTALL, invalid).await.err();
     }
     assert!(db::get_integrations_for_agent(&pool, &agent)
         .await

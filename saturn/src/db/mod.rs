@@ -9,8 +9,12 @@ pub(crate) use retire_claude::scrub_retired_login;
 mod migration_ladder;
 
 use crate::config::DatabaseConfig;
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
-use sqlx::{ConnectOptions, Connection, SqliteConnection};
+use sqlx::query::QueryAs;
+use sqlx::sqlite::{
+    SqliteArguments, SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow,
+    SqliteSynchronous,
+};
+use sqlx::{ConnectOptions, Connection, Sqlite, SqliteConnection};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
@@ -30,6 +34,19 @@ pub(crate) fn connect_options(path: &str, busy_timeout: Duration) -> SqliteConne
         .foreign_keys(true)
         .busy_timeout(busy_timeout)
         .statement_cache_capacity(512)
+}
+
+/// The row of a `RETURNING` write, stepped to completion: `fetch_one` stops
+/// at the row and drops the error when an autocommit write fails to commit.
+pub(crate) async fn returning_row<'q, 'c, E, T>(
+    query: QueryAs<'q, Sqlite, T, SqliteArguments<'q>>,
+    executor: E,
+) -> Result<Option<T>, sqlx::Error>
+where
+    E: sqlx::Executor<'c, Database = Sqlite>,
+    T: for<'r> sqlx::FromRow<'r, SqliteRow> + Send + Unpin,
+{
+    Ok(query.fetch_all(executor).await?.pop())
 }
 
 pub async fn create_pool(config: &DatabaseConfig) -> Result<SqlitePool, sqlx::Error> {
@@ -441,6 +458,63 @@ pub(crate) async fn memory_pool() -> SqlitePool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `RETURNING` yields its row before an autocommit write commits.
+    #[tokio::test]
+    async fn autocommit_returning_writes_report_a_failed_commit() {
+        let pool = crate::test_support::pool().await;
+        let agent = crate::test_support::agent(&pool, "parent").await;
+        sqlx::raw_sql(
+            "ATTACH ':memory:' AS us;
+             CREATE TABLE us.canvases (id, name, created_at);
+             CREATE TABLE us.canvas_members (canvas_id, user_id, role);
+             INSERT INTO us.canvases VALUES ('default', 'Old', 0);",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let mut conn = pool.acquire().await.unwrap();
+        conn.lock_handle().await.unwrap().set_commit_hook(|| false);
+        drop(conn);
+
+        let callback = NewCallback::new(&MessageSender::System, Some(&agent.id), 0);
+        let title = &agent.title;
+        for (write, error) in [
+            ("callback", create_callback(&pool, callback).await.err()),
+            (
+                "fork",
+                create_ephemeral_agent(
+                    &pool, title, None, None, None, None, None, None, &agent.id, None,
+                )
+                .await
+                .err(),
+            ),
+            (
+                "installation",
+                save_github_installation(&pool, 1, "o", None, "s", "b", None, None, None)
+                    .await
+                    .err(),
+            ),
+            (
+                "app",
+                save_github_app(&pool, 1, "s", None, b"key", None, None, None, None, None)
+                    .await
+                    .err(),
+            ),
+            (
+                "canvas name",
+                rename_canvas(&pool, "default", "system", "New", true)
+                    .await
+                    .err(),
+            ),
+        ] {
+            let error = error.unwrap_or_else(|| panic!("{write} reported success"));
+            assert!(
+                error.to_string().contains("constraint failed"),
+                "{write}: {error}"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn hot_scans_use_their_live_row_indexes() {

@@ -2,7 +2,7 @@
 //! kind-specific summary fields per row. Scope filter (in the db layer):
 //! only `scope='shared'` rows plus the agent's own creations are visible.
 
-use super::{ToolContext, ToolResult};
+use super::{Args, ToolContext, ToolOut};
 use crate::db;
 use genai::chat::Tool;
 use serde_json::{json, Value};
@@ -36,82 +36,136 @@ pub fn tool() -> Tool {
         }))
 }
 
-pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
-    let query = args.get("query").and_then(|v| v.as_str());
-    let node_type = args.get("node_type").and_then(|v| v.as_str());
-    let limit = args.get("limit").and_then(|v| v.as_i64()).unwrap_or(10);
+pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolOut {
+    let query = args.opt_str("query");
+    let node_type = args.opt_str("node_type");
+    let limit = args.opt_i64("limit").unwrap_or(10);
+    let rows = db::search_integrations(ctx.pool, ctx.agent_id, query, node_type, limit)
+        .await
+        .map_err(|e| format!("Search failed: {e}"))?;
+    let mut integrations = Vec::with_capacity(rows.len());
+    for i in &rows {
+        let mut entry = json!({
+            "id": i.id,
+            "title": i.title,
+            "node_type": i.node_type,
+            "kind": i.kind,
+        });
+        let field = |key: &str| i.config.get(key).cloned().unwrap_or(Value::Null);
+        match i.kind.as_str() {
+            "http" => {
+                entry["tool_name"] = field("tool_name");
+                entry["tool_description"] = field("tool_description");
+            }
+            "mcp" => {
+                // `name` IS the `mcp_<name>_*` dispatch prefix
+                entry["name"] = json!(i.title);
+                entry["available_tools"] = i
+                    .config
+                    .get("available_tools")
+                    .cloned()
+                    .unwrap_or(json!([]));
+                entry["status"] = field("status");
+                entry["command"] = field("command");
+            }
+            "schedule" => {
+                entry["cron"] = field("cron");
+                entry["oneshot"] = i.config.get("oneshot").cloned().unwrap_or(json!(false));
+                entry["next_fire_at"] = json!(i.next_fire_at);
+            }
+            // Webhook URLs are capability tokens, never surfaced.
+            "webhook" => {
+                entry["context_prefix"] = field("context_prefix");
+                entry["last_received_at"] = field("last_received_at");
+            }
+            _ => {}
+        }
+        integrations.push(entry);
+    }
+    Ok(json!({
+        "status": "success",
+        "count": rows.len(),
+        "integrations": integrations,
+    }))
+}
 
-    match db::search_integrations(ctx.pool, ctx.agent_id, query, node_type, limit).await {
-        Ok(rows) => ToolResult::Success(json!({
-            "status": "success",
-            "count": rows.len(),
-            "integrations": rows.iter().map(|i| {
-                let mut entry = json!({
-                    "id": i.id,
-                    "title": i.title,
-                    "node_type": i.node_type,
-                    "kind": i.kind,
-                });
-                let obj = entry.as_object_mut().unwrap();
-                match i.kind.as_str() {
-                    "http" => {
-                        obj.insert(
-                            "tool_name".into(),
-                            i.config.get("tool_name").cloned().unwrap_or(Value::Null),
-                        );
-                        obj.insert(
-                            "tool_description".into(),
-                            i.config.get("tool_description").cloned().unwrap_or(Value::Null),
-                        );
-                    }
-                    "mcp" => {
-                        // `name` IS the `mcp_<name>_*` dispatch prefix
-                        let available = i
-                            .config
-                            .get("available_tools")
-                            .cloned()
-                            .unwrap_or(Value::Array(vec![]));
-                        obj.insert("name".into(), Value::String(i.title.clone()));
-                        obj.insert("available_tools".into(), available);
-                        obj.insert(
-                            "status".into(),
-                            i.config.get("status").cloned().unwrap_or(Value::Null),
-                        );
-                        obj.insert(
-                            "command".into(),
-                            i.config.get("command").cloned().unwrap_or(Value::Null),
-                        );
-                    }
-                    "schedule" => {
-                        obj.insert(
-                            "cron".into(),
-                            i.config.get("cron").cloned().unwrap_or(Value::Null),
-                        );
-                        obj.insert(
-                            "oneshot".into(),
-                            i.config.get("oneshot").cloned().unwrap_or(Value::Bool(false)),
-                        );
-                        obj.insert(
-                            "next_fire_at".into(),
-                            json!(i.next_fire_at),
-                        );
-                    }
-                    "webhook" => {
-                        obj.insert(
-                            "context_prefix".into(),
-                            i.config.get("context_prefix").cloned().unwrap_or(Value::Null),
-                        );
-                        obj.insert(
-                            "last_received_at".into(),
-                            i.config.get("last_received_at").cloned().unwrap_or(Value::Null),
-                        );
-                        // Webhook URLs are capability tokens, never surfaced.
-                    }
-                    _ => {}
-                }
-                entry
-            }).collect::<Vec<_>>()
-        })),
-        Err(e) => ToolResult::Error(format!("Search failed: {}", e)),
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn rows_carry_kind_fields_and_never_a_webhook_url() {
+        let pool = crate::test_support::pool().await;
+        let agent = crate::test_support::agent(&pool, "searcher").await;
+        let rig = crate::tools::test_rig::Rig::new(&pool);
+        for (kind, title, config, extra) in [
+            (
+                "http",
+                "http-row",
+                json!({"tool_name": "t", "tool_description": "d", "url": "https://x"}),
+                json!({"tool_name": "t", "tool_description": "d"}),
+            ),
+            (
+                "mcp",
+                "mcp-row",
+                json!({"command": "npx", "status": "ready", "available_tools": ["a"]}),
+                json!({"name": "mcp-row", "available_tools": ["a"], "status": "ready", "command": "npx"}),
+            ),
+            (
+                "mcp",
+                "mcp-bare",
+                json!({}),
+                json!({"name": "mcp-bare", "available_tools": [], "status": null, "command": null}),
+            ),
+            (
+                "schedule",
+                "schedule-row",
+                json!({"cron": "0 * * * * *", "oneshot": true}),
+                json!({"cron": "0 * * * * *", "oneshot": true, "next_fire_at": null}),
+            ),
+            (
+                "schedule",
+                "schedule-bare",
+                json!({}),
+                json!({"cron": null, "oneshot": false, "next_fire_at": null}),
+            ),
+            (
+                "webhook",
+                "webhook-row",
+                json!({"context_prefix": "p", "last_received_at": 5, "url": "https://hook/secret"}),
+                json!({"context_prefix": "p", "last_received_at": 5}),
+            ),
+            (
+                "webhook",
+                "webhook-bare",
+                json!({"url": "https://hook/secret"}),
+                json!({"context_prefix": null, "last_received_at": null}),
+            ),
+        ] {
+            let row = db::create_integration(
+                &pool,
+                kind,
+                kind,
+                title,
+                &config.to_string(),
+                true,
+                "shared",
+                "agent",
+                &agent.id,
+            )
+            .await
+            .unwrap();
+            let out = exec(&rig.ctx(&agent.id), &json!({"query": title}))
+                .await
+                .unwrap();
+            let mut expected =
+                json!({"id": row.id, "title": title, "node_type": kind, "kind": kind});
+            expected
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            assert_eq!(out["count"], 1, "{title}");
+            assert_eq!(out["integrations"][0], expected, "{title}");
+        }
     }
 }

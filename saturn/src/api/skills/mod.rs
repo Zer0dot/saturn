@@ -8,11 +8,13 @@ mod fork;
 mod import;
 mod read;
 
-use super::{db_error, error_response, AppState};
+use super::{ApiError, AppState};
 use crate::db::Skill;
 use crate::skills;
+use crate::skills::storage::StorageError;
+use crate::skills::validate::ValidationError;
 use axum::http::StatusCode;
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
 use crud::{add_supporting_file, create_skill, delete_skill, delete_supporting_file, update_skill};
@@ -43,14 +45,39 @@ fn skills_root(state: &AppState) -> PathBuf {
 }
 
 pub(super) fn enforce_enabled(state: &AppState) -> Option<Response> {
-    if !state.config.skills.enabled {
-        return Some(error_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "skills_disabled",
-            "Skill system is disabled (config.skills.enabled=false)",
-        ));
+    require_enabled(state)
+        .err()
+        .map(IntoResponse::into_response)
+}
+
+fn require_enabled(state: &AppState) -> Result<(), ApiError> {
+    if state.config.skills.enabled {
+        return Ok(());
     }
-    None
+    Err(ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "skills_disabled",
+        "Skill system is disabled (config.skills.enabled=false)",
+    ))
+}
+
+fn skill_not_found() -> ApiError {
+    ApiError::not_found("not_found", "Skill not found")
+}
+
+fn invalid_frontmatter(e: impl ToString) -> ApiError {
+    ApiError::bad_request("invalid_frontmatter", e.to_string())
+}
+
+/// Validates a supporting-file path with `validate`, then its extension.
+fn check_file(
+    state: &AppState,
+    path: &str,
+    validate: fn(&str) -> Result<(), ValidationError>,
+) -> Result<(), ApiError> {
+    validate(path).map_err(|e| ApiError::bad_request("invalid_file_path", e.to_string()))?;
+    skills::validate::validate_file_extension(path, &state.config.skills.allowed_file_extensions)
+        .map_err(|e| ApiError::bad_request("file_extension_denied", e.to_string()))
 }
 
 #[derive(serde::Serialize)]
@@ -115,43 +142,38 @@ struct SkillDetail {
 }
 
 /// 413 when `actual` bytes exceed the per-skill cap.
-fn size_cap_error(state: &AppState, name: &str, actual: u64) -> Option<Response> {
+fn check_size(state: &AppState, name: &str, actual: u64) -> Result<(), ApiError> {
     let cap = state.config.skills.max_skill_size_bytes;
-    (actual > cap).then(|| {
-        error_response(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "skill_too_large",
-            &format!("Skill `{name}` is {actual} bytes, exceeds max_skill_size_bytes={cap}"),
-        )
-    })
-}
-
-/// [`size_cap_error`] over the skill as written to disk.
-fn on_disk_size_error(state: &AppState, name: &str) -> Option<Response> {
-    match skills::storage::skill_total_size(&skills_root(state), name) {
-        Ok(actual) => size_cap_error(state, name, actual),
-        Err(e) => Some(storage_error(e)),
+    if actual <= cap {
+        return Ok(());
     }
+    Err(ApiError::new(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "skill_too_large",
+        format!("Skill `{name}` is {actual} bytes, exceeds max_skill_size_bytes={cap}"),
+    ))
 }
 
-fn storage_error(e: skills::storage::StorageError) -> Response {
-    let (status, code) = match &e {
-        skills::storage::StorageError::NotFound { .. } => (StatusCode::NOT_FOUND, "not_found"),
-        skills::storage::StorageError::AlreadyExists { .. } => {
-            (StatusCode::CONFLICT, "already_exists")
-        }
-        skills::storage::StorageError::EscapedRoot { .. } => {
-            (StatusCode::BAD_REQUEST, "escaped_root")
-        }
-        skills::storage::StorageError::ArchiveParse(_) => {
-            (StatusCode::BAD_REQUEST, "archive_parse")
-        }
-        skills::storage::StorageError::SkillTooLarge { .. } => {
-            (StatusCode::PAYLOAD_TOO_LARGE, "skill_too_large")
-        }
-        skills::storage::StorageError::Yaml(_) | skills::storage::StorageError::Io(_) => {
-            (StatusCode::INTERNAL_SERVER_ERROR, "storage_error")
-        }
-    };
-    error_response(status, code, &e.to_string())
+/// [`check_size`] over the skill as written to disk.
+fn check_size_on_disk(state: &AppState, name: &str) -> Result<(), ApiError> {
+    let actual = skills::storage::skill_total_size(&skills_root(state), name)?;
+    check_size(state, name, actual)
+}
+
+impl From<StorageError> for ApiError {
+    fn from(e: StorageError) -> Self {
+        let (status, code) = match &e {
+            StorageError::NotFound { .. } => (StatusCode::NOT_FOUND, "not_found"),
+            StorageError::AlreadyExists { .. } => (StatusCode::CONFLICT, "already_exists"),
+            StorageError::EscapedRoot { .. } => (StatusCode::BAD_REQUEST, "escaped_root"),
+            StorageError::ArchiveParse(_) => (StatusCode::BAD_REQUEST, "archive_parse"),
+            StorageError::SkillTooLarge { .. } => {
+                (StatusCode::PAYLOAD_TOO_LARGE, "skill_too_large")
+            }
+            StorageError::Yaml(_) | StorageError::Io(_) => {
+                (StatusCode::INTERNAL_SERVER_ERROR, "storage_error")
+            }
+        };
+        ApiError::new(status, code, e.to_string())
+    }
 }

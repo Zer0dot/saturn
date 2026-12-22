@@ -65,15 +65,8 @@ async fn reply(pool: &sqlx::SqlitePool, agent: &db::Agent) {
 
 #[tokio::test]
 async fn note_is_a_runtime_row_written_on_change_and_keeps_the_prefix_stable() {
-    let pool = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect("sqlite::memory:")
-        .await
-        .unwrap();
-    db::run_migrations(&pool).await.unwrap();
-    let agent = db::create_agent(&pool, db::NewAgent::new("Bg"))
-        .await
-        .unwrap();
+    let pool = crate::test_support::pool().await;
+    let agent = crate::test_support::agent(&pool, "Bg").await;
     let executor = ExecutorContext::for_tests(pool.clone(), Default::default());
 
     let (quiet, _) = turn(&executor, &agent, "first").await;
@@ -143,15 +136,8 @@ async fn note_is_a_runtime_row_written_on_change_and_keeps_the_prefix_stable() {
 
 #[tokio::test]
 async fn a_fork_neither_inherits_the_parents_note_nor_notes_an_exit() {
-    let pool = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect("sqlite::memory:")
-        .await
-        .unwrap();
-    db::run_migrations(&pool).await.unwrap();
-    let parent = db::create_agent(&pool, db::NewAgent::new("Parent"))
-        .await
-        .unwrap();
+    let pool = crate::test_support::pool().await;
+    let parent = crate::test_support::agent(&pool, "Parent").await;
     db::append_history_message(&pool, &parent.id, &ChatMessage::user("hi"), None, None)
         .await
         .unwrap();

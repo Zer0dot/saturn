@@ -1,24 +1,24 @@
 //! Codex (ChatGPT subscription) sign-in — self-host only.
 //!
-//! `start` mints PKCE + state and binds the callback listener on the port
-//! OpenAI's registration pins (`1455`); the browser lands there, the code is
-//! exchanged, and the access token becomes the key of a managed
-//! `custom_providers` row so dispatch reads it through the override map.
-//!
-//! That listener is not part of the main router — it answers on its own port,
-//! unauthenticated, only while a login is live; the `codex` CLI needs 1455 too.
+//! The access token becomes the key of a managed `custom_providers` row, so
+//! dispatch reads it through the override map. The callback listener answers
+//! unauthenticated on its own port, only while a login is live: the `codex`
+//! CLI needs 1455 too.
 
 use super::oauth_common::{self, PendingLogin};
-use super::{db_error, error_response, AppState};
+use super::{ApiError, AppState};
 use crate::api::auth::CurrentUser;
 use crate::codex_oauth::{self, REDIRECT_PATH, REDIRECT_PORT};
 use crate::db;
 use crate::events::{self, SystemEvent};
 use axum::extract::{Query, State};
+use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
+use serde_json::{json, Value};
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -28,24 +28,19 @@ const DISPLAY_NAME: &str = "Codex";
 const WIRE_PROTOCOL: &str = "openai_resp";
 /// How often the listener re-checks whether its login is still live.
 const LISTENER_POLL: Duration = Duration::from_secs(1);
-/// Ceiling on one listener's life, drain included. Longer than a login TTL so
-/// it never cuts a real sign-in short.
+/// Ceiling on one listener's life, drain included; must exceed the login TTL.
 const LISTENER_DRAIN_MAX: Duration = Duration::from_secs(660);
 /// Renew this far ahead of expiry so a turn never starts on a dying token.
 const REFRESH_SKEW_SECS: i64 = 300;
 
-/// Login-flow state parked in `AppState`; the callback listener reads it from
-/// a different port, so it cannot live in a request extension.
-///
-/// The pending slot and the listener flag share one mutex: releasing the
-/// listener must be atomic with re-checking for a login that arrived while it
-/// drained, or a `start` slips between and is told a listener still exists.
+/// Login-flow state shared by the API and the callback listener's own port.
+/// Pending slot and listener flag share one mutex: release must be atomic
+/// with the re-check for a login that arrived during the drain.
 #[derive(Clone, Default)]
 pub struct CodexLoginState {
     inner: Arc<Mutex<LoginSlots>>,
-    /// Callbacks mid-exchange. The pending slot is consumed at the top of the
-    /// handler, so without this the listener would tear down underneath it.
-    in_flight: Arc<std::sync::atomic::AtomicUsize>,
+    /// Callbacks mid-exchange; keeps the listener up once `pending` is taken.
+    in_flight: Arc<AtomicUsize>,
     /// Where the flow talks to; tests point it at a local fake issuer.
     endpoints: Arc<codex_oauth::Endpoints>,
     /// Manual refreshes are rate-limited to one provider request at a time.
@@ -61,9 +56,8 @@ impl CodexLoginState {
         }
     }
 
-    /// Park a pending login without binding port 1455, returning its state
-    /// nonce and PKCE challenge — lets a test drive [`callback_router`] as the
-    /// browser would, and check the exchange sends the matching verifier.
+    /// Park a login without binding port 1455; returns its state nonce and
+    /// PKCE challenge.
     pub fn begin_login_for_test(&self) -> (String, String) {
         let pkce = oauth_common::new_pkce();
         let csrf = oauth_common::random_token();
@@ -71,8 +65,7 @@ impl CodexLoginState {
         (csrf, pkce.challenge)
     }
 
-    /// Whether the listener would still refuse to shut down. Lets a test see
-    /// that an in-flight callback holds it open past the pending slot.
+    /// Whether the listener would still refuse to shut down.
     pub fn listener_is_busy_for_test(&self) -> bool {
         self.has_live_pending()
     }
@@ -90,27 +83,23 @@ struct LoginSlots {
     pending: Option<PendingLogin>,
     /// True while the callback listener owns port 1455.
     listener_live: bool,
-    /// Bumped by every sign-out, under this same mutex as the pending slot so
-    /// a callback cannot take a login and then read a stale epoch.
+    /// Bumped by every sign-out, under the same mutex as `pending`.
     logout_epoch: usize,
 }
 
-/// Keeps the listener alive for one callback; releases on drop so an early
-/// return or a panic can't pin the port.
-struct InFlightGuard(Arc<std::sync::atomic::AtomicUsize>);
+/// Keeps the listener alive for one callback; drop releases it even on panic.
+struct InFlightGuard(Arc<AtomicUsize>);
 
 impl InFlightGuard {
     fn new(state: &CodexLoginState) -> Self {
-        state
-            .in_flight
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        state.in_flight.fetch_add(1, SeqCst);
         Self(state.in_flight.clone())
     }
 }
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        self.0.fetch_sub(1, SeqCst);
     }
 }
 
@@ -123,17 +112,15 @@ impl CodexLoginState {
         self.lock().pending = Some(login);
     }
 
-    /// Takes the pending login iff `state` matches and it has not expired.
-    /// Returns it with the epoch current at the moment it was taken;
-    /// reading the epoch separately would race a sign-out landing in between.
+    /// Takes the pending login iff `state` matches and it has not expired,
+    /// with the epoch read under the same lock so no sign-out lands between.
     fn take_matching(&self, state: &str) -> Option<(PendingLogin, usize)> {
         let mut slots = self.lock();
         let epoch = slots.logout_epoch;
         oauth_common::take_matching(&mut slots.pending, state).map(|p| (p, epoch))
     }
 
-    /// Clear only if the slot still holds `state` — an error path must not
-    /// wipe a login a concurrent `start` put there in the meantime.
+    /// Clears only `state`, never a login a concurrent `start` put there.
     fn clear_if_state(&self, state: &str) {
         let mut slots = self.lock();
         if slots.pending.as_ref().is_some_and(|p| p.state == state) {
@@ -141,16 +128,13 @@ impl CodexLoginState {
         }
     }
 
-    /// Whether the listener still has work: a login on its clock, or a
-    /// callback mid-exchange. Drives listener shutdown.
+    /// Whether the listener still has work; call under the `slots` lock.
+    fn busy(&self, slots: &LoginSlots) -> bool {
+        self.in_flight.load(SeqCst) > 0 || slots.pending.as_ref().is_some_and(PendingLogin::is_live)
+    }
+
     fn has_live_pending(&self) -> bool {
-        if self.in_flight.load(std::sync::atomic::Ordering::SeqCst) > 0 {
-            return true;
-        }
-        self.lock()
-            .pending
-            .as_ref()
-            .is_some_and(PendingLogin::is_live)
+        self.busy(&self.lock())
     }
 
     fn clear_if_expired(&self) {
@@ -170,14 +154,11 @@ impl CodexLoginState {
         true
     }
 
-    /// Release the slot only if no login still needs a listener; `true` means
-    /// released. Atomic with the check, so a `start` racing the teardown
-    /// either keeps this listener or gets to claim a fresh one.
+    /// Releases the slot unless a login still needs it; `true` means released.
+    /// Atomic, so a racing `start` keeps this listener or claims a fresh one.
     fn release_listener_if_idle(&self) -> bool {
-        let in_flight = self.in_flight.load(std::sync::atomic::Ordering::SeqCst) > 0;
         let mut slots = self.lock();
-        let live = in_flight || slots.pending.as_ref().is_some_and(PendingLogin::is_live);
-        if live {
+        if self.busy(&slots) {
             return false;
         }
         slots.listener_live = false;
@@ -192,10 +173,8 @@ impl CodexLoginState {
         self.lock().logout_epoch
     }
 
-    /// Open a sign-out: retire the epoch and drop any pending login in one
-    /// critical section. The DB work that follows takes time, and a callback
-    /// arriving during it must find either no pending login or a stale epoch —
-    /// never a live login paired with the epoch that is being retired.
+    /// Retires the epoch and drops any pending login in one critical section,
+    /// so no callback pairs a live login with the retired epoch.
     fn begin_sign_out(&self) {
         let mut slots = self.lock();
         slots.logout_epoch += 1;
@@ -212,7 +191,7 @@ pub fn routes() -> Router<AppState> {
         .route("/auth/codex/logout", post(logout))
 }
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, Default)]
 struct StatusResponse {
     connected: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -221,65 +200,48 @@ struct StatusResponse {
     plan: Option<String>,
     /// True once a refresh has failed: dispatch keeps erroring until re-login.
     needs_relogin: bool,
-    /// A login is parked here or its exchange is in flight; the client keeps
-    /// offering completion and polling while this holds.
+    /// A login is parked or mid-exchange; the client polls while this holds.
     pending_login: bool,
     models: Vec<String>,
 }
 
-async fn status(State(state): State<AppState>) -> Response {
+async fn status(State(state): State<AppState>) -> Result<Json<StatusResponse>, ApiError> {
     let pending_login = state.codex_login.has_live_pending();
-    let auth = match db::get_codex_auth(&state.pool).await {
-        Ok(a) => a,
-        Err(e) => return db_error(e),
-    };
-    let Some(auth) = auth else {
-        return Json(StatusResponse {
-            connected: false,
-            account_id: None,
-            plan: None,
-            needs_relogin: false,
+    let Some(auth) = db::get_codex_auth(&state.pool).await? else {
+        return Ok(Json(StatusResponse {
             pending_login,
-            models: Vec::new(),
-        })
-        .into_response();
+            ..Default::default()
+        }));
     };
-    let models = match db::managed_model_ids(&state.pool, MANAGED_BY).await {
-        Ok(m) => m,
-        Err(e) => return db_error(e),
-    };
-    Json(StatusResponse {
+    Ok(Json(StatusResponse {
         connected: true,
         account_id: auth.account_id,
         plan: auth.plan,
         needs_relogin: auth.refresh_failed,
         pending_login,
-        models,
-    })
-    .into_response()
+        models: db::managed_model_ids(&state.pool, MANAGED_BY).await?,
+    }))
 }
 
-async fn start(State(state): State<AppState>, CurrentUser(_user): CurrentUser) -> Response {
-    // The redirect resolves on the *host*, so the listener must sit on an
-    // address the launcher's forward can reach. Bound to loopback inside the
-    // guest, the browser would hang on a callback that never arrives. Native
-    // runs on the host: loopback is where the browser lands, and any other
-    // bind would expose the unauthenticated callback port to the network.
+async fn start(
+    State(state): State<AppState>,
+    CurrentUser(_user): CurrentUser,
+) -> Result<Json<Value>, ApiError> {
+    // Native must bind loopback, or the unauthenticated callback port is
+    // exposed; in a guest, loopback is unreachable from the host's browser.
     let loopback = is_loopback_host(&state.config.api.host);
     if state.config.selfhost.native && !loopback {
-        return error_response(
-            axum::http::StatusCode::CONFLICT,
+        return Err(ApiError::conflict(
             "callback_exposed",
             "native Saturn must bind the API to loopback to use ChatGPT sign-in",
-        );
+        ));
     }
     if loopback && !state.config.selfhost.native {
-        return error_response(
-            axum::http::StatusCode::CONFLICT,
+        return Err(ApiError::conflict(
             "callback_unreachable",
             "the API is bound to loopback, so the OpenAI callback cannot reach it — \
              bind 0.0.0.0 to use ChatGPT sign-in",
-        );
+        ));
     }
     let pkce = oauth_common::new_pkce();
     let csrf = oauth_common::random_token();
@@ -293,40 +255,35 @@ async fn start(State(state): State<AppState>, CurrentUser(_user): CurrentUser) -
         if let Err(e) = spawn_callback_listener(state.clone()).await {
             state.codex_login.release_listener();
             state.codex_login.clear_if_state(&csrf);
-            return error_response(
-                axum::http::StatusCode::CONFLICT,
+            return Err(ApiError::conflict(
                 "callback_port_unavailable",
-                &format!(
+                format!(
                     "could not bind the OpenAI-mandated callback port {REDIRECT_PORT}: {e}. \
                      Free it (a running `codex login` holds it) and try again."
                 ),
-            );
+            ));
         }
     }
-
-    Json(serde_json::json!({ "authorize_url": url })).into_response()
+    Ok(Json(json!({ "authorize_url": url })))
 }
 
-async fn logout(State(state): State<AppState>, CurrentUser(_user): CurrentUser) -> Response {
-    match sign_out(&state).await {
-        Ok(()) => axum::http::StatusCode::NO_CONTENT.into_response(),
-        Err(e) => db_error(e),
-    }
+async fn logout(
+    State(state): State<AppState>,
+    CurrentUser(_user): CurrentUser,
+) -> Result<StatusCode, ApiError> {
+    sign_out(&state).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
-/// Drive a sign-out exactly as the route does; lets a test land one while a
-/// callback is mid-exchange.
+/// The route's sign-out, callable while a callback is mid-exchange.
 pub async fn logout_for_test(state: &AppState) {
     sign_out(state).await.expect("sign-out");
 }
 
 async fn sign_out(state: &AppState) -> Result<(), sqlx::Error> {
-    // Before the delete: a callback that has already exchanged its code is
-    // about to write a credential this sign-out is meant to remove.
+    // Before the delete, so a callback mid-exchange cannot store afterwards.
     state.codex_login.begin_sign_out();
     let models = super::custom_providers::codex_model_names(state);
-    // One transaction: a half-applied logout leaves a never-refreshed provider
-    // dispatching while `/status` reports disconnected.
     db::delete_codex_login(&state.pool, MANAGED_BY).await?;
     // Deny late-starting turns before signaling the registered ones.
     oauth_common::publish_models(state, true).await?;
@@ -338,11 +295,9 @@ async fn sign_out(state: &AppState) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
-/// Bind the callback listener on the port the client registration pins. Fails
-/// loudly rather than picking another port — OpenAI would reject the redirect.
+/// Binds the callback listener on the one port OpenAI's registration accepts.
 async fn spawn_callback_listener(state: AppState) -> std::io::Result<()> {
-    // Same host as the API server: in the self-host guest that is the address
-    // the launcher's host->guest forward lands on, not loopback.
+    // In a guest, the API host is where the launcher's forward lands.
     let addr = format!("{}:{REDIRECT_PORT}", state.config.api.host);
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     tracing::info!("codex oauth callback listening on http://{addr}{REDIRECT_PATH}");
@@ -351,9 +306,8 @@ async fn spawn_callback_listener(state: AppState) -> std::io::Result<()> {
         let mut listener = listener;
         loop {
             let app = callback_router(state.clone());
-            // Poll rather than sleeping a fixed TTL: a second `start` extends
-            // the deadline, and a completed login frees the port (and this
-            // unauthenticated route) at once instead of at +10min.
+            // Polled: a second `start` extends the deadline, and a completed
+            // login closes this unauthenticated route at once.
             let shutdown = {
                 let login = state.codex_login.clone();
                 async move {
@@ -363,18 +317,15 @@ async fn spawn_callback_listener(state: AppState) -> std::io::Result<()> {
                     login.clear_if_expired();
                 }
             };
-            // Bounded drain: this port is unauthenticated, so a half-open
-            // connection would otherwise hold `listener_live` forever and
-            // every later `start` would 200 with nothing bound.
+            // Bounded: a half-open connection must not hold the slot forever.
             let serve = axum::serve(listener, app).with_graceful_shutdown(shutdown);
             match tokio::time::timeout(LISTENER_DRAIN_MAX, serve).await {
                 Ok(Err(e)) => tracing::warn!(error = %e, "codex oauth callback listener stopped"),
                 Err(_) => tracing::warn!("codex oauth callback listener drain timed out"),
                 Ok(Ok(())) => {}
             }
-            // Only now is the socket gone, so only now may another `start`
-            // bind. A login that arrived while we drained keeps the slot and
-            // is served by the next iteration, not answered by a dead port.
+            // Release only once the socket is gone; a login that arrived
+            // during the drain is served by the next iteration.
             if state.codex_login.release_listener_if_idle() {
                 return;
             }
@@ -403,12 +354,9 @@ struct CallbackParams {
 }
 
 async fn callback(State(app): State<AppState>, Query(params): Query<CallbackParams>) -> Response {
-    // Held for the whole exchange: the pending slot is consumed below, and
-    // without this the listener would shut down mid-request.
+    // Held for the whole request, or the listener shuts down mid-exchange.
     let _in_flight = InFlightGuard::new(&app.codex_login);
-    // Every branch that touches the pending slot goes through `state` first:
-    // this route is unauthenticated, so an unmatched hit must not cancel a
-    // login in progress.
+    // Unauthenticated: only a matching `state` may consume a pending login.
     if let Some(error) = params.error {
         match params.state.as_deref() {
             Some(s) if app.codex_login.take_matching(s).is_some() => {
@@ -454,17 +402,15 @@ enum CompleteError {
     Persist(db::SaveLoginError),
 }
 
-/// Consume the login `state_param` names, exchange `code`, store the
-/// credential. Shared by the port-1455 callback and the pasted-redirect route.
+/// Consumes the login `state_param` names, exchanges `code` and stores it.
 async fn complete_login(
     app: &AppState,
     code: &str,
     state_param: &str,
 ) -> Result<Completion, CompleteError> {
-    // The slot is consumed before the exchange; without this the login reads
-    // as gone (status `pending_login` false) for the whole OpenAI round-trip.
+    // Keeps `pending_login` true once the slot is consumed.
     let _in_flight = InFlightGuard::new(&app.codex_login);
-    let Some((pending, epoch)) = app.codex_login.take_matching(state_param) else {
+    let Some((pending, logout_epoch)) = app.codex_login.take_matching(state_param) else {
         return Err(CompleteError::Stale);
     };
     let tokens = codex_oauth::exchange_code(&app.codex_login.endpoints, code, &pending.verifier)
@@ -476,7 +422,8 @@ async fn complete_login(
     let Some(refresh_token) = tokens.refresh_token.clone() else {
         return Err(CompleteError::NoRefreshToken);
     };
-    match persist_and_sync(app, &tokens, &refresh_token, true, None, Some(epoch)).await {
+    let origin = Origin::SignIn { logout_epoch };
+    match persist_and_sync(app, &tokens, &refresh_token, origin).await {
         Ok(true) => Ok(Completion::SignedIn),
         Ok(false) => Ok(Completion::SignedOutMeanwhile),
         Err(e) => {
@@ -491,73 +438,58 @@ struct CompleteRequest {
     redirect_url: String,
 }
 
-/// Finishes a sign-in whose redirect landed on the browser's own machine
-/// (OpenAI pins it to `localhost:1455`): the user pastes the address that tab
-/// ended up on. Authed, unlike the listener — the pasted code is a bearer
-/// of nothing until it meets the PKCE verifier the pending login holds.
+/// Finishes a sign-in whose `localhost:1455` redirect landed on the browser's
+/// own machine: the user pastes the address that tab ended up on.
 async fn complete(
     State(state): State<AppState>,
     CurrentUser(_user): CurrentUser,
     Json(body): Json<CompleteRequest>,
-) -> Response {
-    use axum::http::StatusCode;
-    let params = match parse_redirect(&body.redirect_url) {
-        Ok(p) => p,
-        Err(msg) => return error_response(StatusCode::BAD_REQUEST, "invalid_redirect_url", msg),
-    };
+) -> Result<Json<Value>, ApiError> {
+    let invalid = |message: &str| ApiError::bad_request("invalid_redirect_url", message);
+    let params = parse_redirect(&body.redirect_url).map_err(invalid)?;
     if let Some(error) = params.error {
         if let Some(s) = params.state.as_deref() {
             let _ = state.codex_login.take_matching(s);
         }
-        return error_response(
-            StatusCode::BAD_REQUEST,
+        return Err(ApiError::bad_request(
             "sign_in_declined",
-            &format!("OpenAI declined the sign-in: {error}"),
-        );
+            format!("OpenAI declined the sign-in: {error}"),
+        ));
     }
     let (Some(code), Some(state_param)) = (params.code, params.state) else {
-        return error_response(
-            StatusCode::BAD_REQUEST,
-            "invalid_redirect_url",
-            "that address carries no sign-in code",
-        );
+        return Err(invalid("that address carries no sign-in code"));
     };
+    let gateway = |code: &str, message: &str| ApiError::new(StatusCode::BAD_GATEWAY, code, message);
     match complete_login(&state, &code, &state_param).await {
-        Ok(Completion::SignedIn) => Json(serde_json::json!({ "connected": true })).into_response(),
-        Ok(Completion::SignedOutMeanwhile) => error_response(
-            StatusCode::CONFLICT,
+        Ok(Completion::SignedIn) => Ok(Json(json!({ "connected": true }))),
+        Ok(Completion::SignedOutMeanwhile) => Err(ApiError::conflict(
             "signed_out",
             "you signed out while this was completing — sign in again",
-        ),
-        Err(CompleteError::Stale) => error_response(
-            StatusCode::CONFLICT,
+        )),
+        Err(CompleteError::Stale) => Err(ApiError::conflict(
             "stale_login",
             "that sign-in link is stale — start the sign-in again",
-        ),
-        Err(CompleteError::Exchange) => error_response(
-            StatusCode::BAD_GATEWAY,
+        )),
+        Err(CompleteError::Exchange) => Err(gateway(
             "exchange_failed",
             "OpenAI rejected the code — start the sign-in again",
-        ),
-        Err(CompleteError::NoRefreshToken) => error_response(
-            StatusCode::BAD_GATEWAY,
+        )),
+        Err(CompleteError::NoRefreshToken) => Err(gateway(
             "no_refresh_token",
             "OpenAI returned no refresh token — start the sign-in again",
-        ),
+        )),
         Err(CompleteError::Persist(db::SaveLoginError::CatalogCollisionExhausted)) => {
-            error_response(
-                StatusCode::CONFLICT,
+            Err(ApiError::conflict(
                 "catalog_collision",
                 "every model in this account's catalog is already provided by another provider; nothing was saved",
-            )
+            ))
         }
-        Err(CompleteError::Persist(db::SaveLoginError::Sqlx(e))) => db_error(e),
+        Err(CompleteError::Persist(db::SaveLoginError::Sqlx(e))) => Err(e.into()),
     }
 }
 
-/// Query params of a pasted redirect: the full
-/// `http://localhost:1455/auth/callback?code=…&state=…` address, or just its
-/// query with or without the leading `?`.
+/// Params of a pasted redirect: the full address, or its query with or
+/// without the leading `?`.
 fn parse_redirect(input: &str) -> Result<CallbackParams, &'static str> {
     let input = input.trim();
     if input.is_empty() {
@@ -582,48 +514,38 @@ fn parse_redirect(input: &str) -> Result<CallbackParams, &'static str> {
     Ok(params)
 }
 
-/// Store the credential and republish the managed provider. Provider row and
-/// refresh token are written in one transaction, so a failure leaves the
-/// previous credential intact rather than half-applied.
-///
-/// `seed_catalog` permits the login to create its managed provider. Static
-/// slugs are used only when no catalog is stored yet; a re-login fetch failure
-/// keeps the existing catalog and every agent or tier pinned to it.
-///
-/// `Ok(false)` means a logout landed while this was in flight and the write was
-/// abandoned. `expect_logout_epoch` is checked after the catalog fetch, which
-/// is itself a network round-trip — checking before it leaves that whole span
-/// unguarded.
+/// What a token set came from, with the marker proving it is still current.
+#[derive(Clone, Copy)]
+enum Origin<'a> {
+    /// May create the managed provider; void after a later sign-out.
+    SignIn { logout_epoch: usize },
+    /// Void once a newer login replaced this credential generation.
+    Refresh { generation: &'a str },
+}
+
+/// Stores credential and catalog in one transaction; `Ok(false)` means the
+/// login was signed out or replaced meanwhile and nothing was written.
 async fn persist_and_sync(
     app: &AppState,
     tokens: &codex_oauth::TokenSet,
     refresh_token: &str,
-    seed_catalog: bool,
-    expect_generation: Option<&str>,
-    expect_logout_epoch: Option<usize>,
+    origin: Origin<'_>,
 ) -> Result<bool, db::SaveLoginError> {
     let fetched = codex_oauth::fetch_models(&app.codex_login.endpoints, &tokens.access_token).await;
     let previous = db::managed_model_ids(&app.pool, MANAGED_BY).await?;
-    let has_stored_catalog = !previous.is_empty();
-    let models = match (fetched, seed_catalog, has_stored_catalog) {
-        (Some(models), _, _) => Some(models),
-        (None, true, false) => Some(codex_oauth::fallback_models()),
-        (None, _, _) => None,
+    // Fallback slugs only seed a first login: a stored catalog keeps its pins.
+    let models = match origin {
+        Origin::SignIn { .. } if previous.is_empty() => {
+            Some(fetched.unwrap_or_else(codex_oauth::fallback_models))
+        }
+        _ => fetched,
     };
-    persist_selected(
-        app,
-        tokens,
-        refresh_token,
-        seed_catalog,
-        expect_generation,
-        expect_logout_epoch,
-        models,
-        &previous,
-    )
-    .await
-    .map(|result| result.applied)
+    persist_selected(app, tokens, refresh_token, origin, models, &previous)
+        .await
+        .map(|result| result.applied)
 }
 
+#[derive(Default)]
 struct PersistResult {
     applied: bool,
     changed: bool,
@@ -631,14 +553,11 @@ struct PersistResult {
     last_success_at: i64,
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn persist_selected(
     app: &AppState,
     tokens: &codex_oauth::TokenSet,
     refresh_token: &str,
-    seed_catalog: bool,
-    expect_generation: Option<&str>,
-    expect_logout_epoch: Option<usize>,
+    origin: Origin<'_>,
     models: Option<Vec<String>>,
     previous: &[String],
 ) -> Result<PersistResult, db::SaveLoginError> {
@@ -653,15 +572,17 @@ async fn persist_selected(
     let models = models.map(|models| filter_reserved_models(app, models));
     let models = models.filter(|models| !models.is_empty());
 
-    if expect_logout_epoch.is_some_and(|e| e != app.codex_login.logout_epoch()) {
-        tracing::warn!("codex sign-in completed after a logout — discarding it");
-        return Ok(PersistResult {
-            applied: false,
-            changed: false,
-            models: Vec::new(),
-            last_success_at: 0,
-        });
-    }
+    // Checked after the catalog fetch so a logout during it still counts.
+    let (seed_catalog, expect_generation) = match origin {
+        Origin::SignIn { logout_epoch } => {
+            if logout_epoch != app.codex_login.logout_epoch() {
+                tracing::warn!("codex sign-in completed after a logout — discarding it");
+                return Ok(PersistResult::default());
+            }
+            (true, None)
+        }
+        Origin::Refresh { generation } => (false, Some(generation)),
+    };
 
     let saved = db::save_managed_provider_login(
         &app.pool,
@@ -671,9 +592,7 @@ async fn persist_selected(
         codex_oauth::BASE_URL,
         WIRE_PROTOCOL,
         &tokens.access_token,
-        // Every successful catalog reaches the BEGIN IMMEDIATE collision
-        // guard, even when its pre-filtered set matches the stored set. Only
-        // the transaction has an authoritative view of other providers.
+        // Passed even when unchanged: only the transaction can see collisions.
         models.as_deref(),
         seed_catalog,
         db::CodexRefresh {
@@ -686,12 +605,7 @@ async fn persist_selected(
     )
     .await?;
     if saved.is_none() {
-        return Ok(PersistResult {
-            applied: false,
-            changed: false,
-            models: Vec::new(),
-            last_success_at: 0,
-        });
+        return Ok(PersistResult::default());
     }
 
     let current = db::managed_model_ids(&app.pool, MANAGED_BY).await?;
@@ -742,90 +656,65 @@ struct RefreshModelsResponse {
 async fn refresh_models(
     State(state): State<AppState>,
     CurrentUser(_user): CurrentUser,
-) -> Response {
-    let Ok(_guard) = state.codex_login.model_refresh.try_lock() else {
-        return error_response(
-            axum::http::StatusCode::TOO_MANY_REQUESTS,
+) -> Result<Json<RefreshModelsResponse>, ApiError> {
+    let in_progress = || {
+        ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
             "refresh_in_progress",
             "a Codex model refresh is already in progress",
-        );
+        )
     };
-    // Held to the end: this path may spend the refresh token too.
-    let _lease = match db::user_store::acquire_refresh_lease(&state.pool, "codex").await {
-        Ok(Some(lease)) => lease,
-        Ok(None) => {
-            return error_response(
-                axum::http::StatusCode::TOO_MANY_REQUESTS,
-                "refresh_in_progress",
-                "a Codex model refresh is already in progress",
-            )
-        }
-        Err(e) => return db_error(e),
-    };
-    let auth = match db::get_codex_auth(&state.pool).await {
-        Ok(Some(auth)) if !auth.refresh_failed => auth,
-        Ok(Some(_)) => {
-            return error_response(
-                axum::http::StatusCode::CONFLICT,
-                "relogin_required",
-                "reconnect Codex before refreshing models",
-            )
-        }
-        Ok(None) => {
-            return error_response(
-                axum::http::StatusCode::CONFLICT,
-                "not_connected",
-                "connect Codex before refreshing models",
-            )
-        }
-        Err(e) => return db_error(e),
-    };
-    let before = match db::managed_model_ids(&state.pool, MANAGED_BY).await {
-        Ok(models) => models,
-        Err(e) => return db_error(e),
-    };
-    let Some((refresh_token, generation)) =
-        (match db::get_codex_refresh_state(&state.pool, &state.credential_key).await {
-            Ok(state) => state,
-            Err(e) => return db_error(e),
-        })
-    else {
-        return error_response(
-            axum::http::StatusCode::CONFLICT,
+    let relogin = || {
+        ApiError::conflict(
             "relogin_required",
             "reconnect Codex before refreshing models",
-        );
+        )
     };
+    let catalog_failed = || {
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "catalog_refresh_failed",
+            "Codex models could not be refreshed; the previous list was kept",
+        )
+    };
+    let Ok(_guard) = state.codex_login.model_refresh.try_lock() else {
+        return Err(in_progress());
+    };
+    // Held to the end: this path may spend the refresh token too.
+    let _lease = db::user_store::acquire_refresh_lease(&state.pool, "codex")
+        .await?
+        .ok_or_else(in_progress)?;
+    let auth = match db::get_codex_auth(&state.pool).await? {
+        Some(auth) if !auth.refresh_failed => auth,
+        Some(_) => return Err(relogin()),
+        None => {
+            return Err(ApiError::conflict(
+                "not_connected",
+                "connect Codex before refreshing models",
+            ))
+        }
+    };
+    let before = db::managed_model_ids(&state.pool, MANAGED_BY).await?;
+    let (refresh_token, generation) =
+        db::get_codex_refresh_state(&state.pool, &state.credential_key)
+            .await?
+            .ok_or_else(relogin)?;
 
     let tokens = if should_attempt_refresh(&auth, chrono::Utc::now().timestamp()) {
-        match codex_oauth::refresh_tokens(&state.codex_login.endpoints, &refresh_token).await {
-            Ok(tokens) => tokens,
-            Err(_) => {
-                return error_response(
-                    axum::http::StatusCode::BAD_GATEWAY,
+        codex_oauth::refresh_tokens(&state.codex_login.endpoints, &refresh_token)
+            .await
+            .map_err(|_| {
+                ApiError::new(
+                    StatusCode::BAD_GATEWAY,
                     "token_refresh_failed",
                     "Codex authentication could not be refreshed; try again",
                 )
-            }
-        }
+            })?
     } else {
-        let access_token = match db::get_managed_provider_access_token(
-            &state.pool,
-            &state.credential_key,
-            MANAGED_BY,
-        )
-        .await
-        {
-            Ok(Some(token)) => token,
-            Ok(None) => {
-                return error_response(
-                    axum::http::StatusCode::CONFLICT,
-                    "relogin_required",
-                    "reconnect Codex before refreshing models",
-                )
-            }
-            Err(e) => return db_error(e),
-        };
+        let access_token =
+            db::get_managed_provider_access_token(&state.pool, &state.credential_key, MANAGED_BY)
+                .await?
+                .ok_or_else(relogin)?;
         codex_oauth::TokenSet {
             access_token,
             refresh_token: None,
@@ -835,52 +724,40 @@ async fn refresh_models(
                 .saturating_sub(chrono::Utc::now().timestamp()),
         }
     };
-    let Some(models) =
-        codex_oauth::fetch_models(&state.codex_login.endpoints, &tokens.access_token).await
-    else {
-        return error_response(
-            axum::http::StatusCode::BAD_GATEWAY,
-            "catalog_refresh_failed",
-            "Codex models could not be refreshed; the previous list was kept",
-        );
-    };
+    let models = codex_oauth::fetch_models(&state.codex_login.endpoints, &tokens.access_token)
+        .await
+        .ok_or_else(catalog_failed)?;
     let models = filter_reserved_models(&state, models);
     if models.is_empty() {
-        return error_response(
-            axum::http::StatusCode::BAD_GATEWAY,
-            "catalog_refresh_failed",
-            "Codex models could not be refreshed; the previous list was kept",
-        );
+        return Err(catalog_failed());
     }
     let next_refresh = tokens.refresh_token.clone().unwrap_or(refresh_token);
     let result = match persist_selected(
         &state,
         &tokens,
         &next_refresh,
-        false,
-        Some(&generation),
-        None,
-        Some(models.clone()),
+        Origin::Refresh {
+            generation: &generation,
+        },
+        Some(models),
         &before,
     )
     .await
     {
         Ok(result) if result.applied => result,
         Ok(_) => {
-            return error_response(
-                axum::http::StatusCode::CONFLICT,
+            return Err(ApiError::conflict(
                 "login_changed",
                 "the Codex login changed during refresh; try again",
-            )
+            ))
         }
         Err(db::SaveLoginError::CatalogCollisionExhausted) => {
-            return error_response(
-                axum::http::StatusCode::CONFLICT,
+            return Err(ApiError::conflict(
                 "catalog_collision",
                 "every refreshed Codex model is already provided by another provider; the previous list was kept",
-            )
+            ))
         }
-        Err(db::SaveLoginError::Sqlx(e)) => return db_error(e),
+        Err(db::SaveLoginError::Sqlx(e)) => return Err(e.into()),
     };
     let before_set: std::collections::HashSet<_> = before.iter().cloned().collect();
     let after_set: std::collections::HashSet<_> = result.models.iter().cloned().collect();
@@ -888,14 +765,13 @@ async fn refresh_models(
     let mut removed: Vec<_> = before_set.difference(&after_set).cloned().collect();
     added.sort();
     removed.sort();
-    Json(RefreshModelsResponse {
+    Ok(Json(RefreshModelsResponse {
         changed: result.changed,
         count: after_set.len(),
         added,
         removed,
         last_success_at: result.last_success_at,
-    })
-    .into_response()
+    }))
 }
 
 /// Terminal page for the browser tab; no styling beyond a readable line.
@@ -917,10 +793,7 @@ fn html_escape(raw: &str) -> String {
         .replace('"', "&quot;")
 }
 
-/// Renew the access token before it lapses. Runs only when the feature is on.
-/// A refresh rejection, or an unreadable stored token, flags the credential so
-/// the UI can prompt a re-login; the stale token stays in place and dispatch
-/// surfaces the provider's own 401.
+/// Renews the access token before it lapses.
 pub async fn run_refresh_loop(state: AppState) {
     let mut ticker = tokio::time::interval(Duration::from_secs(60));
     loop {
@@ -954,16 +827,10 @@ async fn refresh_leased(state: &AppState) -> Result<bool, sqlx::Error> {
         Ok(tokens) => {
             // OpenAI may or may not rotate; keep the old token when it doesn't.
             let next_refresh = tokens.refresh_token.clone().unwrap_or(refresh_token);
-            match persist_and_sync(
-                state,
-                &tokens,
-                &next_refresh,
-                false,
-                Some(&generation),
-                None,
-            )
-            .await
-            {
+            let origin = Origin::Refresh {
+                generation: &generation,
+            };
+            match persist_and_sync(state, &tokens, &next_refresh, origin).await {
                 Ok(_) => Ok(true),
                 // The stored catalog and pins were kept; the next tick retries.
                 Err(db::SaveLoginError::CatalogCollisionExhausted) => {
@@ -975,13 +842,9 @@ async fn refresh_leased(state: &AppState) -> Result<bool, sqlx::Error> {
                 Err(db::SaveLoginError::Sqlx(e)) => Err(e),
             }
         }
-        // Only a rejection latches. A blip inside the 5-minute skew window
-        // would otherwise disable auto-refresh until a manual re-login.
         Err(e) if is_credential_rejection(&e) => {
             tracing::warn!(error = %e, "codex token rejected — re-login required");
             if db::mark_codex_refresh_failed_for(&state.pool, &generation).await? {
-                // Authoritative invalidation: mounted clients close
-                // authenticated actions now instead of on their next 409.
                 events::emit(&state.events, SystemEvent::CodexAuthInvalidated {});
             }
             Ok(false)
@@ -993,22 +856,18 @@ async fn refresh_leased(state: &AppState) -> Result<bool, sqlx::Error> {
     }
 }
 
-/// Whether a bind host keeps the callback listener unreachable from outside
-/// the guest. Bare hostnames are assumed routable — only the literals are.
+/// Whether a bind host is loopback; other hostnames are assumed routable.
 fn is_loopback_host(host: &str) -> bool {
     let host = host.trim().trim_start_matches('[').trim_end_matches(']');
-    // Parse rather than match literals: 127.0.0.2 and 0:0:0:0:0:0:0:1 are
-    // loopback too, and a missed one silently hangs the sign-in.
+    // Parsed: 127.0.0.2 and 0:0:0:0:0:0:0:1 are loopback too.
     match host.parse::<std::net::IpAddr>() {
         Ok(ip) => ip.is_loopback(),
         Err(_) => host == "localhost",
     }
 }
 
-/// Whether the issuer refused the credential itself rather than failing to
-/// answer. Only these are unrecoverable without a re-login — 403/408/429 are
-/// throttling or edge responses, and latching on one would disable
-/// auto-refresh for good over a rate limit.
+/// Whether the issuer refused the credential itself. Latching disables
+/// auto-refresh until a re-login, so throttling (403/408/429) must not count.
 fn is_credential_rejection(err: &codex_oauth::CodexError) -> bool {
     matches!(
         err,
@@ -1016,16 +875,9 @@ fn is_credential_rejection(err: &codex_oauth::CodexError) -> bool {
     )
 }
 
-/// Whether this tick should reach the issuer at all. A flagged credential
-/// only recovers through a re-login, so retrying it burns a request and a
-/// warn line every minute, forever.
+/// Inside the skew window (or expired) and not flagged for re-login.
 fn should_attempt_refresh(auth: &db::CodexAuth, now: i64) -> bool {
-    !auth.refresh_failed && refresh_is_due(auth.expires_at, now)
-}
-
-/// Refresh once the token is inside the skew window (or already expired).
-fn refresh_is_due(expires_at: i64, now: i64) -> bool {
-    expires_at - now <= REFRESH_SKEW_SECS
+    !auth.refresh_failed && auth.expires_at - now <= REFRESH_SKEW_SECS
 }
 
 #[cfg(test)]
@@ -1051,13 +903,14 @@ mod tests {
         let declined =
             parse_redirect("http://localhost:1455/auth/callback?error=denied&state=st").unwrap();
         assert_eq!(declined.error.as_deref(), Some("denied"));
-    }
 
-    #[test]
-    fn pasted_redirect_rejects_blank_and_codeless_input() {
-        assert!(parse_redirect("   ").is_err());
-        assert!(parse_redirect("not a redirect").is_err());
-        assert!(parse_redirect("http://localhost:1455/auth/callback").is_err());
+        for input in [
+            "   ",
+            "not a redirect",
+            "http://localhost:1455/auth/callback",
+        ] {
+            assert!(parse_redirect(input).is_err(), "{input:?}");
+        }
     }
 
     fn pending(state: &str) -> PendingLogin {
@@ -1068,52 +921,34 @@ mod tests {
         }
     }
 
+    fn expired(state: &str) -> PendingLogin {
+        PendingLogin {
+            started: Instant::now() - LOGIN_TTL - Duration::from_secs(1),
+            ..pending(state)
+        }
+    }
+
     #[test]
-    fn callback_state_must_match_exactly() {
+    fn only_the_latest_live_login_is_taken_once_by_its_exact_state() {
         let login = CodexLoginState::default();
         login.put(pending("expected"));
         assert!(login.take_matching("wrong").is_none());
         assert!(login.take_matching("expected").is_some());
-    }
+        assert!(login.take_matching("expected").is_none(), "replayed");
 
-    #[test]
-    fn a_consumed_login_cannot_be_replayed() {
-        let login = CodexLoginState::default();
-        login.put(pending("st"));
-        assert!(login.take_matching("st").is_some());
-        assert!(login.take_matching("st").is_none());
-    }
+        login.put(expired("st"));
+        assert!(login.take_matching("st").is_none(), "expired");
 
-    #[test]
-    fn an_expired_login_is_rejected() {
-        let login = CodexLoginState::default();
-        login.put(PendingLogin {
-            state: "st".to_string(),
-            verifier: "v".to_string(),
-            started: Instant::now() - LOGIN_TTL - Duration::from_secs(1),
-        });
-        assert!(login.take_matching("st").is_none());
-    }
-
-    #[test]
-    fn a_second_start_supersedes_the_first() {
-        let login = CodexLoginState::default();
         login.put(pending("first"));
         login.put(pending("second"));
-        assert!(login.take_matching("first").is_none());
+        assert!(login.take_matching("first").is_none(), "superseded");
         assert!(login.take_matching("second").is_some());
     }
 
-    /// The listener shuts down on this signal, so a second `start` must keep
-    /// it alive past the first login's deadline rather than drop the port.
     #[test]
     fn a_second_start_keeps_the_listener_alive_past_the_first_deadline() {
         let login = CodexLoginState::default();
-        login.put(PendingLogin {
-            state: "first".to_string(),
-            verifier: "v".to_string(),
-            started: Instant::now() - LOGIN_TTL - Duration::from_secs(1),
-        });
+        login.put(expired("first"));
         assert!(!login.has_live_pending());
 
         login.put(pending("second"));
@@ -1129,17 +964,11 @@ mod tests {
     #[test]
     fn expiry_cleanup_drops_only_a_dead_login() {
         let login = CodexLoginState::default();
-        login.put(PendingLogin {
-            state: "stale".to_string(),
-            verifier: "v".to_string(),
-            started: Instant::now() - LOGIN_TTL - Duration::from_secs(1),
-        });
+        login.put(expired("stale"));
         login.clear_if_expired();
         assert!(!login.has_live_pending());
     }
 
-    /// A consumed login ends the listener's shutdown wait, freeing port 1455
-    /// for the `codex` CLI instead of holding it for the full TTL.
     #[test]
     fn consuming_a_login_ends_the_listener_wait() {
         let login = CodexLoginState::default();
@@ -1149,9 +978,6 @@ mod tests {
         assert!(!login.has_live_pending());
     }
 
-    /// The teardown check and the release must be one step: a login that
-    /// arrives while the listener drains has to keep the slot, or `start`
-    /// hands back an authorize URL with nothing bound to answer it.
     #[test]
     fn the_slot_is_not_released_while_a_login_still_needs_it() {
         let login = CodexLoginState::default();
@@ -1169,8 +995,6 @@ mod tests {
         assert!(login.claim_listener());
     }
 
-    /// The pending slot is consumed at the top of the callback, so only the
-    /// in-flight count keeps the listener up for the rest of the exchange.
     #[test]
     fn an_in_flight_callback_holds_the_listener_open() {
         let login = CodexLoginState::default();
@@ -1185,6 +1009,29 @@ mod tests {
         drop(guard);
         assert!(!login.has_live_pending());
         assert!(login.release_listener_if_idle());
+    }
+
+    #[test]
+    fn teardown_reads_in_flight_under_the_slot_lock() {
+        let login = CodexLoginState::default();
+        assert!(login.claim_listener());
+        login.put(pending("st"));
+        let mut slots = login.lock();
+        let (running, started) = std::sync::mpsc::channel();
+        let teardown = std::thread::spawn({
+            let login = login.clone();
+            move || {
+                running.send(()).unwrap();
+                login.release_listener_if_idle()
+            }
+        });
+        started.recv().unwrap();
+        // Lets the thread block on the lock, past any earlier in-flight read.
+        std::thread::sleep(Duration::from_millis(50));
+        let _guard = InFlightGuard::new(&login);
+        slots.pending = None;
+        drop(slots);
+        assert!(!teardown.join().unwrap());
     }
 
     #[test]
@@ -1206,9 +1053,6 @@ mod tests {
         }
     }
 
-    /// Only the issuer refusing the credential is unrecoverable. Latching on a
-    /// timeout, a throttle, or a 5xx would disable auto-refresh for good over
-    /// a transient blip.
     #[test]
     fn only_a_credential_rejection_latches_the_relogin_flag() {
         use crate::codex_oauth::CodexError;
@@ -1232,39 +1076,29 @@ mod tests {
         }
     }
 
-    fn auth(expires_at: i64, refresh_failed: bool) -> db::CodexAuth {
-        db::CodexAuth {
-            account_id: None,
-            plan: None,
-            expires_at,
-            refresh_failed,
-            updated_at: 0,
+    #[test]
+    fn refresh_is_attempted_only_for_a_healthy_credential_inside_the_skew_window() {
+        let now = 1_000_000;
+        for (expires_at, refresh_failed, attempt) in [
+            (0, true, false),
+            (0, false, true),
+            (now - 1, false, true),
+            (now + REFRESH_SKEW_SECS, false, true),
+            (now + REFRESH_SKEW_SECS + 1, false, false),
+        ] {
+            let auth = db::CodexAuth {
+                account_id: None,
+                plan: None,
+                expires_at,
+                refresh_failed,
+                updated_at: 0,
+            };
+            assert_eq!(
+                should_attempt_refresh(&auth, now),
+                attempt,
+                "expires_at={expires_at} refresh_failed={refresh_failed}"
+            );
         }
-    }
-
-    #[test]
-    fn a_flagged_credential_is_never_attempted() {
-        let now = 1_000_000;
-        assert!(!should_attempt_refresh(&auth(0, true), now));
-        assert!(
-            should_attempt_refresh(&auth(0, false), now),
-            "an expired-but-healthy credential must still be attempted"
-        );
-    }
-
-    #[test]
-    fn a_healthy_credential_outside_the_window_is_left_alone() {
-        let now = 1_000_000;
-        let far = now + REFRESH_SKEW_SECS + 1;
-        assert!(!should_attempt_refresh(&auth(far, false), now));
-    }
-
-    #[test]
-    fn refresh_fires_inside_the_skew_window_and_after_expiry() {
-        let now = 1_000_000;
-        assert!(!refresh_is_due(now + REFRESH_SKEW_SECS + 1, now));
-        assert!(refresh_is_due(now + REFRESH_SKEW_SECS, now));
-        assert!(refresh_is_due(now - 1, now));
     }
 
     #[test]

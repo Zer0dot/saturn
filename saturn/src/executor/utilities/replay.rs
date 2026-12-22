@@ -3,10 +3,8 @@
 use crate::executor::message_builder::build_tool_results_message;
 use genai::chat::{ChatMessage, ChatRole, ContentPart, MessageContent, ToolResponse};
 
-/// Returns `Some(new_id)` iff `id` contains a character outside Anthropic's
-/// strict `tool_use.id` regex (`^[a-zA-Z0-9_-]+$`). The rewrite is a SHA-256
-/// prefix so a matching `ToolCall.call_id` and `ToolResponse.call_id` collide
-/// onto the same new id and stay paired.
+/// `Some(new_id)` iff `id` breaks Anthropic's `^[a-zA-Z0-9_-]+$`. The rewrite
+/// is a SHA-256 prefix, so a call and its response stay paired.
 fn sanitize_call_id(id: &str) -> Option<String> {
     use sha2::Digest;
     if !id.is_empty()
@@ -20,16 +18,11 @@ fn sanitize_call_id(id: &str) -> Option<String> {
     Some(format!("id_{}", hex::encode(&digest[..16])))
 }
 
-/// Rewrites cross-provider-incompatible tool_call ids in place. Anthropic
-/// rejects ids outside `^[a-zA-Z0-9_-]+$`; Moonshot/Kimi's
-/// `functions.<name>:<index>` shape fails it. Matching ToolCall/ToolResponse
-/// pairs rewrite to the same id (`sanitize_call_id` is deterministic).
-/// Returns the count of part-level rewrites.
+/// Rewrites tool_call ids Anthropic rejects in place; returns the count.
 pub(super) fn sanitize_tool_call_ids_for_provider(
     messages: &mut [ChatMessage],
     target_is_anthropic: bool,
 ) -> usize {
-    // Only Anthropic rejects these id shapes.
     if !target_is_anthropic {
         return 0;
     }
@@ -129,12 +122,9 @@ impl ToolRoundRepairs {
     }
 }
 
-/// Rebuilds history so every assistant tool_use is immediately followed by
-/// exactly one tool message holding one response per call_id. Responses are
-/// pulled from anywhere later (rows interleaved mid-round by concurrent
-/// writers land after the round), missing ones get a synthetic error,
-/// duplicates are dropped, and responses whose tool_use no longer exists
-/// (e.g. summarized away by compaction) become plain user text.
+/// Rebuilds history so each tool_use is followed by one tool message with one
+/// response per call_id: later responses are re-homed, missing ones get a
+/// synthetic error, duplicates are dropped and orphans become user text.
 pub(super) fn normalize_tool_rounds(messages: &mut Vec<ChatMessage>) -> ToolRoundRepairs {
     use std::collections::HashMap;
     let mut repairs = ToolRoundRepairs::default();

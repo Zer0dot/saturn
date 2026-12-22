@@ -1,8 +1,9 @@
 use saturn::db::{run_migrations, LATEST_MIGRATION_ID};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
-use sqlx::{ConnectOptions, Connection, SqlitePool};
+use sqlx::{ConnectOptions, Connection, SqliteConnection, SqlitePool};
 use std::fs::{read, write};
-use std::path::Path;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -35,6 +36,37 @@ async fn add_future_migration(pool: &SqlitePool) -> i64 {
         .await
         .unwrap();
     found
+}
+
+/// A bare connection that runs no migrations.
+async fn connect(path: &Path, read_only: bool) -> SqliteConnection {
+    SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(!read_only)
+        .read_only(read_only)
+        .connect()
+        .await
+        .unwrap()
+}
+
+/// File contents taken now, to prove a refused startup left them untouched.
+struct Snapshot(Vec<(PathBuf, Vec<u8>)>);
+
+impl Snapshot {
+    fn of(files: &[&Path]) -> Self {
+        Self(
+            files
+                .iter()
+                .map(|f| (f.to_path_buf(), read(f).unwrap()))
+                .collect(),
+        )
+    }
+
+    fn assert_unchanged(&self) {
+        for (file, before) in &self.0 {
+            assert!(read(file).unwrap() == *before, "{} changed", file.display());
+        }
+    }
 }
 
 fn runtime_with_path(dir: &Path, db_path: &str) -> Command {
@@ -76,23 +108,27 @@ fn runtime(dir: &Path) -> Command {
     runtime_with_path(dir, "canvas.db")
 }
 
-async fn runtime_output(mut command: Command) -> std::process::Output {
-    tokio::time::timeout(Duration::from_secs(30), command.output())
+/// Runs the runtime to exit; asserts it failed with every needle on stderr.
+async fn assert_startup_fails(mut command: Command, needles: &[&str]) {
+    let result = tokio::time::timeout(Duration::from_secs(30), command.output())
         .await
         .expect("runtime did not exit")
-        .unwrap()
+        .unwrap();
+    assert!(!result.status.success());
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    for needle in needles {
+        assert!(
+            stderr.contains(needle),
+            "missing {needle:?} in startup error: {stderr}"
+        );
+    }
 }
 
 async fn assert_startup_refuses(dir: &Path, path: &str, found: i64) {
-    let result = runtime_output(runtime(dir)).await;
-    assert!(!result.status.success());
-    let stderr = String::from_utf8_lossy(&result.stderr);
-    assert!(
-        stderr.contains(&format!(
-            "canvas database schema {found} is newer than this binary supports ({LATEST_MIGRATION_ID})"
-        )) && stderr.contains(path),
-        "unexpected startup error: {stderr}"
+    let newer = format!(
+        "canvas database schema {found} is newer than this binary supports ({LATEST_MIGRATION_ID})"
     );
+    assert_startup_fails(runtime(dir), &[&newer, path]).await;
     assert!(!dir.join("user.db").exists());
 }
 
@@ -108,13 +144,11 @@ async fn startup_refuses_a_newer_installed_or_staged_canvas_before_the_swap() {
             }
             pool.close().await;
         }
-        let before = files.each_ref().map(|file| read(file).unwrap());
+        let before = Snapshot::of(&[&files[0], &files[1]]);
 
         assert_startup_refuses(dir.path(), newer, LATEST_MIGRATION_ID + 1).await;
 
-        for (file, expected) in files.into_iter().zip(before) {
-            assert_eq!(read(file).unwrap(), expected);
-        }
+        before.assert_unchanged();
     }
 }
 
@@ -128,16 +162,16 @@ async fn startup_detects_a_newer_migration_committed_only_to_the_wal() {
         .execute(&pool)
         .await
         .unwrap();
-    let before = read(&live).unwrap();
+    let live_before = Snapshot::of(&[&live]);
     let found = add_future_migration(&pool).await;
-    let wal_before = read(&wal).unwrap();
-    assert!(!wal_before.is_empty());
+    assert!(!read(&wal).unwrap().is_empty());
+    let wal_before = Snapshot::of(&[&wal]);
 
     assert_startup_refuses(dir.path(), "canvas.db", found).await;
 
     // SQLite may touch shared-memory bookkeeping, not the DB or WAL data.
-    assert_eq!(read(live).unwrap(), before);
-    assert_eq!(read(wal).unwrap(), wal_before);
+    live_before.assert_unchanged();
+    wal_before.assert_unchanged();
     pool.close().await;
 }
 
@@ -170,16 +204,13 @@ async fn startup_can_restore_a_compatible_import_over_a_corrupt_canvas() {
     assert_startup_serves(runtime(dir.path())).await;
 
     assert!(!staged.exists());
-    let restored = SqlitePoolOptions::new()
-        .connect_with(SqliteConnectOptions::new().filename(live).read_only(true))
-        .await
-        .unwrap();
+    let mut restored = connect(&live, true).await;
     let title: String = sqlx::query_scalar("SELECT title FROM agents WHERE id = 'test'")
-        .fetch_one(&restored)
+        .fetch_one(&mut restored)
         .await
         .unwrap();
     assert_eq!(title, "Fixture");
-    restored.close().await;
+    restored.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -189,19 +220,14 @@ async fn startup_rejects_disk_uris_before_touching_the_database() {
     let pool = canvas(&live, SqliteJournalMode::Delete).await;
     add_future_migration(&pool).await;
     pool.close().await;
-    let before = read(&live).unwrap();
+    let before = Snapshot::of(&[&live]);
     for uri in [
         "file:canvas.db?mode=rw",
         "file:canvas.db?mode=memory&mode=rw",
     ] {
-        let result = runtime_output(runtime_with_path(dir.path(), uri)).await;
-        assert!(!result.status.success());
-        let stderr = String::from_utf8_lossy(&result.stderr);
-        assert!(
-            stderr.contains("[database] path must be a filesystem path"),
-            "{stderr}"
-        );
-        assert_eq!(read(&live).unwrap(), before);
+        let command = runtime_with_path(dir.path(), uri);
+        assert_startup_fails(command, &["[database] path must be a filesystem path"]).await;
+        before.assert_unchanged();
     }
 }
 
@@ -216,16 +242,14 @@ async fn startup_accepts_a_named_in_memory_sqlite_uri() {
     assert!(!dir.path().join("user.db").exists());
 }
 
-async fn hot_rollback_fixture(live: &Path, future: Option<i64>) {
+/// Leaves `live` plus a hot rollback journal from a crashed transaction that
+/// deleted the newest ledger row; `newer` first adds a future migration.
+async fn hot_rollback_fixture(live: &Path, newer: bool) {
     let source = tempfile::tempdir().unwrap();
     let seed_path = source.path().join("canvas.db");
     let pool = canvas(&seed_path, SqliteJournalMode::Delete).await;
-    if let Some(id) = future {
-        sqlx::query("INSERT INTO schema_migrations VALUES (?, 123)")
-            .bind(id)
-            .execute(&pool)
-            .await
-            .unwrap();
+    if newer {
+        add_future_migration(&pool).await;
     }
     sqlx::raw_sql(
         "CREATE TABLE crash_spill (payload BLOB); \
@@ -237,11 +261,7 @@ async fn hot_rollback_fixture(live: &Path, future: Option<i64>) {
     .unwrap();
     pool.close().await;
     let committed = read(&seed_path).unwrap();
-    let mut conn = SqliteConnectOptions::new()
-        .filename(&seed_path)
-        .connect()
-        .await
-        .unwrap();
+    let mut conn = connect(&seed_path, false).await;
     sqlx::raw_sql(
         "PRAGMA cache_size = 2; PRAGMA cache_spill = ON; PRAGMA synchronous = FULL; \
          BEGIN; DELETE FROM schema_migrations WHERE id = (SELECT MAX(id) FROM schema_migrations); \
@@ -266,18 +286,15 @@ async fn hot_rollback_fixture(live: &Path, future: Option<i64>) {
 
 #[tokio::test]
 async fn startup_checks_recovered_migration_ledger_without_touching_a_newer_canvas() {
-    let future = LATEST_MIGRATION_ID + 1;
-    for newer in [None, Some(future)] {
+    for newer in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let live = dir.path().join("canvas.db");
         let journal = dir.path().join("canvas.db-journal");
         hot_rollback_fixture(&live, newer).await;
-        let dirty = read(&live).unwrap();
-        let hot = read(&journal).unwrap();
-        if let Some(id) = newer {
-            assert_startup_refuses(dir.path(), "canvas.db", id).await;
-            assert_eq!(read(&live).unwrap(), dirty);
-            assert_eq!(read(&journal).unwrap(), hot);
+        let before = Snapshot::of(&[&live, &journal]);
+        if newer {
+            assert_startup_refuses(dir.path(), "canvas.db", LATEST_MIGRATION_ID + 1).await;
+            before.assert_unchanged();
         } else {
             assert_startup_serves(runtime(dir.path())).await;
             assert!(!journal.exists());
@@ -303,32 +320,18 @@ async fn startup_rejects_staging_that_depends_on_a_wal_before_installing_it() {
         .execute(&pool)
         .await
         .unwrap();
-    let before = [
-        read(&live).unwrap(),
-        read(&staged).unwrap(),
-        read(&wal).unwrap(),
-    ];
+    let before = Snapshot::of(&[&live, &staged, &wal]);
 
-    let result = runtime_output(runtime(dir.path())).await;
-    assert!(!result.status.success());
-    let stderr = String::from_utf8_lossy(&result.stderr);
-    assert!(stderr.contains("restage a standalone backup"), "{stderr}");
-    for (path, expected) in [live, staged, wal].into_iter().zip(before) {
-        assert!(
-            read(path).unwrap() == expected,
-            "staged swap changed a file"
-        );
-    }
+    assert_startup_fails(runtime(dir.path()), &["restage a standalone backup"]).await;
+    before.assert_unchanged();
     pool.close().await;
 }
 
 #[tokio::test]
 async fn startup_does_not_replay_a_journal_referencing_an_external_super_journal() {
-    use std::io::Write;
-
     let dir = tempfile::tempdir().unwrap();
     let live = dir.path().join("canvas.db");
-    hot_rollback_fixture(&live, Some(LATEST_MIGRATION_ID + 1)).await;
+    hot_rollback_fixture(&live, true).await;
     let super_journal = dir.path().join("super-journal");
     write(&super_journal, b"").unwrap();
     let name = super_journal.to_str().unwrap().as_bytes();
@@ -349,21 +352,10 @@ async fn startup_does_not_replay_a_journal_referencing_an_external_super_journal
     .unwrap();
     file.write_all(b"\xd9\xd5\x05\xf9\x20\xa1\x63\xd7").unwrap();
     drop(file);
-    let before = read(&live).unwrap();
-    let before_journal = read(&journal).unwrap();
+    let before = Snapshot::of(&[&live, &journal]);
 
-    let result = runtime_output(runtime(dir.path())).await;
-    assert!(!result.status.success());
-    let stderr = String::from_utf8_lossy(&result.stderr);
-    assert!(
-        stderr.contains("multi-database rollback journal"),
-        "{stderr}"
-    );
-    assert!(read(live).unwrap() == before, "database changed");
-    assert!(
-        read(journal).unwrap() == before_journal,
-        "rollback journal changed"
-    );
+    assert_startup_fails(runtime(dir.path()), &["multi-database rollback journal"]).await;
+    before.assert_unchanged();
     assert!(super_journal.exists());
 }
 
@@ -373,26 +365,15 @@ async fn startup_preserves_installed_and_staged_files_when_staging_is_incomplete
     let live = dir.path().join("canvas.db");
     let staged = dir.path().join("canvas.db.import");
     write(&live, b"corrupt installed canvas").unwrap();
-    let mut conn = SqliteConnectOptions::new()
-        .filename(&staged)
-        .create_if_missing(true)
-        .connect()
-        .await
-        .unwrap();
+    let mut conn = connect(&staged, false).await;
     sqlx::query("CREATE TABLE agents (id TEXT, title TEXT, status TEXT, last_activity INTEGER, created_at INTEGER)")
         .execute(&mut conn).await.unwrap();
     conn.close().await.unwrap();
-    let before = read(&staged).unwrap();
+    let before = Snapshot::of(&[&live, &staged]);
 
-    let result = runtime_output(runtime(dir.path())).await;
-    assert!(!result.status.success());
-    let stderr = String::from_utf8_lossy(&result.stderr);
-    assert!(
-        stderr.contains("staged import is not an intact canvas database"),
-        "{stderr}"
-    );
-    assert_eq!(read(live).unwrap(), b"corrupt installed canvas");
-    assert_eq!(read(staged).unwrap(), before);
+    let needle = "staged import is not an intact canvas database";
+    assert_startup_fails(runtime(dir.path()), &[needle]).await;
+    before.assert_unchanged();
     assert!(!dir.path().join("user.db").exists());
 }
 
@@ -400,12 +381,7 @@ async fn startup_preserves_installed_and_staged_files_when_staging_is_incomplete
 async fn startup_can_restore_a_legacy_canvas_without_a_migration_ledger() {
     let dir = tempfile::tempdir().unwrap();
     let staged = dir.path().join("canvas.db.import");
-    let mut conn = SqliteConnectOptions::new()
-        .filename(&staged)
-        .create_if_missing(true)
-        .connect()
-        .await
-        .unwrap();
+    let mut conn = connect(&staged, false).await;
     sqlx::raw_sql(include_str!("../../migrations/001_initial.sql"))
         .execute(&mut conn)
         .await
@@ -417,12 +393,7 @@ async fn startup_can_restore_a_legacy_canvas_without_a_migration_ledger() {
     assert_startup_serves(runtime(dir.path())).await;
 
     assert!(!staged.exists());
-    let mut live = SqliteConnectOptions::new()
-        .filename(dir.path().join("canvas.db"))
-        .read_only(true)
-        .connect()
-        .await
-        .unwrap();
+    let mut live = connect(&dir.path().join("canvas.db"), true).await;
     let head: i64 = sqlx::query_scalar("SELECT MAX(id) FROM schema_migrations")
         .fetch_one(&mut live)
         .await
@@ -438,13 +409,11 @@ async fn startup_can_restore_a_legacy_canvas_without_a_migration_ledger() {
 
 #[tokio::test]
 async fn startup_preserves_canvas_and_staging_when_journal_recovery_is_uncertain() {
-    use std::io::Write;
-
     let dir = tempfile::tempdir().unwrap();
     let live = dir.path().join("canvas.db");
     let journal = dir.path().join("canvas.db-journal");
     let staged = dir.path().join("canvas.db.import");
-    hot_rollback_fixture(&live, Some(LATEST_MIGRATION_ID + 1)).await;
+    hot_rollback_fixture(&live, true).await;
     std::fs::OpenOptions::new()
         .write(true)
         .open(&journal)
@@ -455,20 +424,9 @@ async fn startup_preserves_canvas_and_staging_when_journal_recovery_is_uncertain
         .await
         .close()
         .await;
-    let files = [live, journal, staged];
-    let before = files.each_ref().map(|file| read(file).unwrap());
+    let before = Snapshot::of(&[&live, &journal, &staged]);
 
-    let result = runtime_output(runtime(dir.path())).await;
-    assert!(!result.status.success());
-    let stderr = String::from_utf8_lossy(&result.stderr);
-    assert!(
-        stderr.contains("invalid SQLite rollback journal header"),
-        "{stderr}"
-    );
-    for (file, expected) in files.into_iter().zip(before) {
-        assert!(
-            read(file).unwrap() == expected,
-            "startup changed a recovery file"
-        );
-    }
+    let needle = "invalid SQLite rollback journal header";
+    assert_startup_fails(runtime(dir.path()), &[needle]).await;
+    before.assert_unchanged();
 }

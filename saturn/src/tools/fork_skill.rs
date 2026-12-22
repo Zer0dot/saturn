@@ -2,7 +2,7 @@
 //! attach the copy to the caller's loadout. The source and its attachments
 //! are untouched. Mutating — on the ephemeral deny-list.
 
-use super::{ToolContext, ToolResult};
+use super::{Args, ToolContext, ToolOut};
 use crate::db::{self, AttachedBy};
 use crate::events::{self, SystemEvent};
 use crate::skills::fork::{self, ForkError, ForkRequest};
@@ -27,16 +27,16 @@ pub fn tool() -> Tool {
         }))
 }
 
-pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
+pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolOut {
     if !ctx.skills.enabled {
-        return ToolResult::Error("Skill system is disabled on this canvas.".into());
+        return Err("Skill system is disabled on this canvas.".into());
     }
-    let Some(source) = args.get("source").and_then(|v| v.as_str()) else {
-        return ToolResult::Error("Missing 'source' (the skill to copy).".into());
-    };
-    let Some(name) = args.get("name").and_then(|v| v.as_str()) else {
-        return ToolResult::Error("Missing 'name' (the copy's name).".into());
-    };
+    let source = args
+        .opt_str("source")
+        .ok_or("Missing 'source' (the skill to copy).")?;
+    let name = args
+        .opt_str("name")
+        .ok_or("Missing 'name' (the copy's name).")?;
 
     let request = ForkRequest {
         source,
@@ -47,7 +47,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         max_size_bytes: ctx.skills.max_skill_size_bytes,
     };
     if let Err(error) = fork::fork_skill(ctx.pool, Path::new(&ctx.skills.dir), &request).await {
-        return ToolResult::Error(match error {
+        return Err(match error {
             ForkError::SourceNotFound(_) => {
                 format!("No skill named '{source}'. Use `browse_skills` to see what's available.")
             }
@@ -55,7 +55,8 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
                 format!("A skill named '{name}' already exists. Choose another name.")
             }
             error => format!("Failed to fork skill: {error}"),
-        });
+        }
+        .into());
     }
     events::emit(
         ctx.events,
@@ -95,7 +96,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     };
     info!(agent_id = %ctx.agent_id, source = %source, skill = %name, "fork_skill: forked");
 
-    ToolResult::Success(json!({
+    Ok(json!({
         "status": "forked",
         "name": name,
         "source": source,

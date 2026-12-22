@@ -157,20 +157,7 @@ pub const MODEL_CONTEXT_KEY: &str = "model_context_overrides";
 pub async fn get_model_context_overrides(
     pool: &SqlitePool,
 ) -> Result<crate::config::ModelContextOverrides, sqlx::Error> {
-    match get_setting(pool, MODEL_CONTEXT_KEY).await? {
-        Some(json) => match serde_json::from_str(&json) {
-            Ok(map) => Ok(map),
-            Err(e) => {
-                tracing::warn!(
-                    "Stored {} is not valid JSON ({}); ignoring all per-model context overrides",
-                    MODEL_CONTEXT_KEY,
-                    e
-                );
-                Ok(Default::default())
-            }
-        },
-        None => Ok(Default::default()),
-    }
+    get_json(pool, MODEL_CONTEXT_KEY).await
 }
 
 /// Strict variant for the settings write path: a corrupt stored blob errors
@@ -189,9 +176,7 @@ pub async fn set_model_context_overrides(
     pool: &SqlitePool,
     overrides: &crate::config::ModelContextOverrides,
 ) -> Result<(), sqlx::Error> {
-    let json = serde_json::to_string(overrides)
-        .map_err(|e| sqlx::Error::Protocol(format!("model context serialization: {}", e)))?;
-    set_setting(pool, MODEL_CONTEXT_KEY, &json).await
+    set_json(pool, MODEL_CONTEXT_KEY, overrides).await
 }
 
 /// Settings key for the discovered-models blob (one JSON array).
@@ -202,29 +187,14 @@ pub const DISCOVERED_MODELS_KEY: &str = "discovered_models";
 pub async fn get_discovered_models(
     pool: &SqlitePool,
 ) -> Result<crate::model_discovery::DiscoveredModels, sqlx::Error> {
-    match get_setting(pool, DISCOVERED_MODELS_KEY).await? {
-        Some(json) => match serde_json::from_str(&json) {
-            Ok(models) => Ok(models),
-            Err(e) => {
-                tracing::warn!(
-                    "Stored {} is not valid JSON ({}); ignoring discovered models",
-                    DISCOVERED_MODELS_KEY,
-                    e
-                );
-                Ok(Default::default())
-            }
-        },
-        None => Ok(Default::default()),
-    }
+    get_json(pool, DISCOVERED_MODELS_KEY).await
 }
 
 pub async fn set_discovered_models(
     pool: &SqlitePool,
     models: &crate::model_discovery::DiscoveredModels,
 ) -> Result<(), sqlx::Error> {
-    let json = serde_json::to_string(models)
-        .map_err(|e| sqlx::Error::Protocol(format!("discovered models serialization: {}", e)))?;
-    set_setting(pool, DISCOVERED_MODELS_KEY, &json).await
+    set_json(pool, DISCOVERED_MODELS_KEY, models).await
 }
 
 /// Built-in discovery bookkeeping, keyed by provider slot.
@@ -361,97 +331,21 @@ pub async fn get_tier_settings(
         .await?
         .into_iter()
         .collect();
-    let cheap = resolve_or_fallback(
-        pool,
-        TIER_KEY_CHEAP,
-        &config.tiers.cheap,
-        config,
-        discovered,
-        custom,
-        &registered,
+    let keys = TIER_KEYS
+        .iter()
+        .flat_map(|(_, model, effort)| [*model, *effort])
+        .chain([TIER_KEY_DEFAULT, REASONING_EFFORT_KEY])
+        .collect::<Vec<_>>();
+    let mut stored: std::collections::HashMap<String, String> = sqlx::query_as(
+        "SELECT key, value FROM settings WHERE key IN (SELECT value FROM json_each(?))",
     )
-    .await?;
-    let normal = resolve_or_fallback(
-        pool,
-        TIER_KEY_NORMAL,
-        &config.tiers.normal,
-        config,
-        discovered,
-        custom,
-        &registered,
-    )
-    .await?;
-    let powerful = resolve_or_fallback(
-        pool,
-        TIER_KEY_POWERFUL,
-        &config.tiers.powerful,
-        config,
-        discovered,
-        custom,
-        &registered,
-    )
-    .await?;
-    let default_tier = match get_setting(pool, TIER_KEY_DEFAULT).await? {
-        Some(v) if matches!(v.as_str(), "cheap" | "normal" | "powerful") => v,
-        Some(other) => {
-            tracing::warn!(
-                "Stored default_tier '{}' is not one of cheap/normal/powerful; falling back to saturn.toml default '{}'",
-                other,
-                config.dispatcher.default_model
-            );
-            config.dispatcher.default_model.clone()
-        }
-        None => config.dispatcher.default_model.clone(),
-    };
+    .bind(sqlx::types::Json(keys))
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .collect();
 
-    let reasoning_effort = match get_setting(pool, REASONING_EFFORT_KEY).await? {
-        Some(v) if crate::config::is_valid_reasoning_effort(&v) => v,
-        Some(other) => {
-            tracing::warn!(
-                "Stored default_reasoning_effort '{}' is not one of off/low/medium/high/xhigh/max; falling back to saturn.toml default '{}'",
-                other,
-                config.tiers.default_reasoning_effort
-            );
-            config.tiers.default_reasoning_effort.clone()
-        }
-        None => config.tiers.default_reasoning_effort.clone(),
-    };
-
-    let mut stored_efforts: [Option<String>; 3] = Default::default();
-    for (slot, (_, _, key)) in stored_efforts.iter_mut().zip(TIER_KEYS) {
-        *slot = get_setting(pool, key).await?;
-    }
-    let [c, n, p] = &stored_efforts;
-
-    crate::config::build_resolved_tiers(
-        config,
-        &cheap,
-        &normal,
-        &powerful,
-        &default_tier,
-        [c.as_deref(), n.as_deref(), p.as_deref()],
-        &reasoning_effort,
-        discovered,
-    )
-    .map_err(|msg| {
-        // Only fails on invalid default_tier, validated above → logic error.
-        sqlx::Error::Protocol(format!("tier resolution: {}", msg))
-    })
-}
-
-/// Stored alias for `key`, or `config_default` when absent/unresolvable
-/// (WARN on stale stored values so operators can spot them).
-async fn resolve_or_fallback(
-    pool: &SqlitePool,
-    key: &str,
-    config_default: &str,
-    config: &crate::config::Config,
-    discovered: &crate::model_discovery::DiscoveredModels,
-    custom: &crate::config::ModelOverridesMap,
-    registered: &std::collections::HashSet<String>,
-) -> Result<String, sqlx::Error> {
-    let stored = get_setting(pool, key).await?;
-    let alias = match stored {
+    let mut resolve_tier = |key: &str, default: &str| match stored.remove(key) {
         Some(value)
             if config.is_valid_model_value(&value)
                 || custom.contains_key(&value)
@@ -465,13 +359,56 @@ async fn resolve_or_fallback(
                 "Stored {} = '{}' does not resolve against current models map; falling back to saturn.toml default '{}'",
                 key,
                 stale,
-                config_default
+                default
             );
-            config_default.to_string()
+            default.to_string()
         }
-        None => config_default.to_string(),
+        None => default.to_string(),
     };
-    Ok(alias)
+    let cheap = resolve_tier(TIER_KEY_CHEAP, &config.tiers.cheap);
+    let normal = resolve_tier(TIER_KEY_NORMAL, &config.tiers.normal);
+    let powerful = resolve_tier(TIER_KEY_POWERFUL, &config.tiers.powerful);
+    let default_tier = match stored.remove(TIER_KEY_DEFAULT) {
+        Some(v) if matches!(v.as_str(), "cheap" | "normal" | "powerful") => v,
+        Some(other) => {
+            tracing::warn!(
+                "Stored default_tier '{}' is not one of cheap/normal/powerful; falling back to saturn.toml default '{}'",
+                other,
+                config.dispatcher.default_model
+            );
+            config.dispatcher.default_model.clone()
+        }
+        None => config.dispatcher.default_model.clone(),
+    };
+
+    let reasoning_effort = match stored.remove(REASONING_EFFORT_KEY) {
+        Some(v) if crate::config::is_valid_reasoning_effort(&v) => v,
+        Some(other) => {
+            tracing::warn!(
+                "Stored default_reasoning_effort '{}' is not one of off/low/medium/high/xhigh/max; falling back to saturn.toml default '{}'",
+                other,
+                config.tiers.default_reasoning_effort
+            );
+            config.tiers.default_reasoning_effort.clone()
+        }
+        None => config.tiers.default_reasoning_effort.clone(),
+    };
+
+    let efforts = TIER_KEYS.map(|(_, _, key)| stored.remove(key));
+    crate::config::build_resolved_tiers(
+        config,
+        &cheap,
+        &normal,
+        &powerful,
+        &default_tier,
+        efforts.each_ref().map(Option::as_deref),
+        &reasoning_effort,
+        discovered,
+    )
+    .map_err(|msg| {
+        // Only fails on invalid default_tier, validated above → logic error.
+        sqlx::Error::Protocol(format!("tier resolution: {}", msg))
+    })
 }
 
 /// Built-in discovery bookkeeping and the user's input overrides in one read.

@@ -1,25 +1,16 @@
-//! Central registry of system messages Saturn injects around the ephemeral-fork
-//! lifecycle, kept in one place instead of duplicated across injection sites.
-//! Notices land as a `from_label='system'` history row (kept out of the system
-//! prompt so the parent's prompt stays byte-identical for cache hits).
-//!
-//! A fork answers with its ordinary output: the executor delivers whatever it
-//! said back to the asker. Nothing here may teach it to answer via a tool.
+//! System notices around the ephemeral-fork lifecycle. They land as `system`
+//! history rows so the parent's system prompt stays cache-stable. A fork
+//! answers with its ordinary output; nothing here may teach a tool answer.
 
-/// Injected by `ask_agent` and `POST /agents/{id}/ask`; identical text so the
-/// model sees the same context regardless of who asked.
+/// Shared by agent and user asks.
 pub const ASK_FORK_GUIDANCE: &str = "You are an ephemeral fork answering one question. Whatever you write in reply IS the answer — it goes back to the asker when your turn ends, and then you terminate. So write the answer itself as your response: do NOT send_message it to them, and do NOT reply with a note about having sent it. This overrides any standing rule that your text output is only for canvas viewers. An empty turn answers them with nothing. Answer directly from what you know; any agents you spawn cascade-terminate with you, so only delegate if you genuinely can't answer alone.";
 
-/// Injected when a schedule fires an ephemeral fork; wording differs from
-/// `ASK_FORK_GUIDANCE` since it's a trigger, not an asker's question.
 pub const SCHEDULE_FORK_GUIDANCE: &str = "You are an ephemeral schedule fork. \
     Process this one scheduled trigger, then close with a short summary of \
     what you did — that summary lands on the SSE wire and the visualizer for \
     operator visibility, and then you terminate. Any agents you spawn \
     cascade-terminate with you.";
 
-/// Injected when a watcher fires an ephemeral fork; same shape as
-/// `SCHEDULE_FORK_GUIDANCE` with watcher framing.
 pub const WATCHER_FORK_GUIDANCE: &str = "You are an ephemeral watcher fork. \
     Process this one watcher fire, then close with a short summary of what you \
     did — that summary lands on the SSE wire and the visualizer for operator \
@@ -43,9 +34,8 @@ pub const FORK_GUIDANCE_PREFIXES: [&str; 3] = [
     "You are an ephemeral watcher fork",
 ];
 
-/// Final `from_label='system'` row appended when a fork is materialized into a
-/// persistent agent, naming the source it forked from. The fork's own notice
-/// row is dropped in the same copy, so nothing contradicts this.
+/// Final `system` row of a fork promoted to a persistent agent; the fork's own
+/// notice is dropped in the same copy, so nothing contradicts it.
 pub fn continuation_notice(source_title: Option<&str>) -> String {
     let origin = match source_title {
         Some(t) => format!("an ephemeral fork of '{t}'"),
@@ -60,9 +50,7 @@ pub fn continuation_notice(source_title: Option<&str>) -> String {
     )
 }
 
-/// Final `from_label='system'` row appended when a persistent agent is
-/// duplicated; the only row distinguishing the copy from its source.
-/// Duplication requires a live source, so the title is always known.
+/// Final `system` row of a duplicated persistent agent.
 pub fn duplicate_notice(source_title: &str) -> String {
     format!(
         "You are a persistent fork of '{source_title}', created by duplication. The history \

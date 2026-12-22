@@ -1,16 +1,21 @@
-use saturn::db::{self, AgentStatus, MessageSender, MessageType, Urgency};
+use super::redispatch_skip::{executor_for, ollama_executor};
+use crate::common::{
+    agent_row, callback_row, connections_in_use, create_test_agent, create_test_callback,
+    create_test_message, drain, exec, llm_requests, mock_llm, openai_chat_sse, openai_tool_call,
+    test_app_with_config_and_state, test_config, test_pool, wait_until, Api, WAIT_DEADLINE,
+};
+use axum::http::{Method, StatusCode};
+use saturn::db::{self, AgentStatus, CallbackStatus, MessageSender, MessageType, Urgency};
 use saturn::dispatcher::ping::build_ping_payload;
+use saturn::interrupt::InterruptCause;
+use serde_json::json;
+use wiremock::MockServer;
 
 async fn reminder_fixture() -> (db::SqlitePool, db::Agent, String, db::Message) {
-    let pool = crate::common::test_pool().await;
-    let parent = crate::common::create_test_agent(&pool, "parent", None).await;
-    let recipient = crate::common::create_test_agent(&pool, "recipient", None).await;
-    let callback = db::create_callback(
-        &pool,
-        db::NewCallback::new(&MessageSender::Agent(parent.id), Some(&recipient.id), 60),
-    )
-    .await
-    .unwrap();
+    let pool = test_pool().await;
+    let parent = create_test_agent(&pool, "parent", None).await;
+    let recipient = create_test_agent(&pool, "recipient", None).await;
+    let callback = create_test_callback(&pool, &parent.id, Some(&recipient.id), 60).await;
     let reminder = db::enqueue_callback_ping(&pool, &recipient.id, 30, build_ping_payload)
         .await
         .unwrap()
@@ -22,44 +27,37 @@ async fn reminder_fixture() -> (db::SqlitePool, db::Agent, String, db::Message) 
 async fn unclaimed_reminder_cannot_leak_to_provider_or_history() {
     for model in ["ollama::llama3.2", "openai::gpt-4o"] {
         let (pool, agent, callback, _) = reminder_fixture().await;
-        let server = wiremock::MockServer::start().await;
-        let ctx =
-            super::redispatch_skip::executor_for(pool.clone(), format!("{}/", server.uri()), model);
+        let server = MockServer::start().await;
+        let ctx = executor_for(pool.clone(), format!("{}/", server.uri()), model);
         let (_tx, rx) = tokio::sync::watch::channel(None);
-        assert!(matches!(
-            ctx.execute(agent.clone(), rx).await,
-            Err(saturn::executor::ExecutorError::NoMessage)
-        ));
-        assert!(server.received_requests().await.unwrap().is_empty());
-        assert!(db::get_history_messages(&pool, &agent.id)
-            .await
-            .unwrap()
-            .is_empty());
-        assert_eq!(
-            db::get_callback(&pool, &callback)
-                .await
-                .unwrap()
-                .unwrap()
-                .status,
-            db::CallbackStatus::Pending
+        assert!(
+            matches!(
+                ctx.execute(agent.clone(), rx).await,
+                Err(saturn::executor::ExecutorError::NoMessage)
+            ),
+            "{model}"
         );
+        assert!(
+            server.received_requests().await.unwrap().is_empty(),
+            "{model}"
+        );
+        let history = db::get_history_messages(&pool, &agent.id).await.unwrap();
+        assert!(history.is_empty(), "{model}");
+        let status = callback_row(&pool, &callback).await.status;
+        assert_eq!(status, CallbackStatus::Pending, "{model}");
     }
 }
 
 #[tokio::test]
 async fn overtaking_work_reaches_actual_provider_without_old_reminder() {
     let (pool, agent, callback, reminder) = reminder_fixture().await;
-    crate::common::create_test_message(&pool, &agent.id, "CURRENT_REAL_WORK").await;
+    create_test_message(&pool, &agent.id, "CURRENT_REAL_WORK").await;
     let claim = db::claim_idle_agent_messages(&pool, &agent.id, build_ping_payload)
         .await
         .unwrap()
         .unwrap();
-    let server = wiremock::MockServer::start().await;
-    let ctx = super::redispatch_skip::executor_for(
-        pool.clone(),
-        format!("{}/", server.uri()),
-        "ollama::llama3.2",
-    );
+    let server = MockServer::start().await;
+    let ctx = ollama_executor(&pool, &server);
     let (_tx, rx) = tokio::sync::watch::channel(None);
     assert!(ctx.execute_claimed(agent.clone(), rx, claim).await.is_err());
     let requests = server.received_requests().await.unwrap();
@@ -72,12 +70,8 @@ async fn overtaking_work_reaches_actual_provider_without_old_reminder() {
         .unwrap()
         .is_none());
     assert_eq!(
-        db::get_callback(&pool, &callback)
-            .await
-            .unwrap()
-            .unwrap()
-            .status,
-        db::CallbackStatus::Pending
+        callback_row(&pool, &callback).await.status,
+        CallbackStatus::Pending
     );
 }
 
@@ -106,20 +100,12 @@ async fn fulfillment_before_claim_is_silent_but_after_claim_is_a_concurrent_even
         .unwrap()
         .unwrap();
     assert_eq!(
-        db::get_agent(&pool, &agent.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .status,
+        agent_row(&pool, &agent.id).await.status,
         AgentStatus::Executing
     );
     db::fulfill_callback(&pool, &callback).await.unwrap();
-    let server = wiremock::MockServer::start().await;
-    let ctx = super::redispatch_skip::executor_for(
-        pool.clone(),
-        format!("{}/", server.uri()),
-        "ollama::llama3.2",
-    );
+    let server = MockServer::start().await;
+    let ctx = ollama_executor(&pool, &server);
     let (_tx, rx) = tokio::sync::watch::channel(None);
     assert!(ctx.execute_claimed(agent, rx, claim).await.is_err());
     assert!(
@@ -169,25 +155,12 @@ async fn ordinary_system_notice_and_untrusted_reminder_text_are_not_retracted() 
 
 #[tokio::test]
 async fn production_dispatch_claim_preserves_priority_and_stop_before_executor_start() {
-    use axum::{
-        body::Body,
-        http::{Method, Request, StatusCode},
-    };
-    use tower::ServiceExt;
     for stop in [false, true] {
-        let (app, state) =
-            crate::common::test_app_with_config_and_state(crate::common::test_config()).await;
-        let cookie = crate::common::make_test_cookie(&app, "handoff-user")
-            .await
-            .unwrap();
-        let parent = crate::common::create_test_agent(&state.pool, "parent", None).await;
-        let agent = crate::common::create_test_agent(&state.pool, "recipient", None).await;
-        let callback = db::create_callback(
-            &state.pool,
-            db::NewCallback::new(&MessageSender::Agent(parent.id), Some(&agent.id), 1),
-        )
-        .await
-        .unwrap();
+        let (app, state) = test_app_with_config_and_state(test_config()).await;
+        let api = Api::login(&app, "handoff-user").await;
+        let parent = create_test_agent(&state.pool, "parent", None).await;
+        let agent = create_test_agent(&state.pool, "recipient", None).await;
+        let callback = create_test_callback(&state.pool, &parent.id, Some(&agent.id), 1).await;
         db::enqueue_callback_ping(&state.pool, &agent.id, 1, build_ping_payload)
             .await
             .unwrap()
@@ -198,37 +171,24 @@ async fn production_dispatch_claim_preserves_priority_and_stop_before_executor_s
                 .unwrap()
                 .unwrap();
         assert!(state.interrupt_map.lock().unwrap().contains_key(&agent.id));
-        let route = if stop { "stop" } else { "priority" };
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .method(Method::POST)
-                    .uri(format!("/api/v1/agents/{}/{route}", agent.id))
-                    .header("Cookie", cookie)
-                    .header("content-type", "application/json")
-                    .body(Body::from(
-                        serde_json::json!({"payload":"PRIORITY_WORK"}).to_string(),
-                    ))
-                    .unwrap(),
+        let (route, cause, status) = if stop {
+            ("stop", InterruptCause::OperatorStop, StatusCode::OK)
+        } else {
+            (
+                "priority",
+                InterruptCause::PriorityMessage,
+                StatusCode::CREATED,
             )
-            .await
-            .unwrap();
-        assert!(response.status() == StatusCode::OK || response.status() == StatusCode::CREATED);
-        assert_eq!(
-            *rx.borrow(),
-            Some(if stop {
-                saturn::interrupt::InterruptCause::OperatorStop
-            } else {
-                saturn::interrupt::InterruptCause::PriorityMessage
-            })
-        );
-        let server = wiremock::MockServer::start().await;
-        let mut ctx = super::redispatch_skip::executor_for(
-            state.pool.clone(),
-            format!("{}/", server.uri()),
-            "ollama::llama3.2",
-        );
-        ctx.interrupt_map = state.interrupt_map.clone();
+        };
+        let uri = format!("/api/v1/agents/{}/{route}", agent.id);
+        let reply = api.post(&uri, json!({"payload":"PRIORITY_WORK"})).await;
+        reply.is(status);
+        assert_eq!(*rx.borrow(), Some(cause), "{route}");
+        let server = MockServer::start().await;
+        let ctx = saturn::executor::ExecutorContext {
+            interrupt_map: state.interrupt_map.clone(),
+            ..ollama_executor(&state.pool, &server)
+        };
         ctx.execute_claimed(agent.clone(), rx, claim).await.unwrap();
         assert!(server.received_requests().await.unwrap().is_empty());
         let history = db::get_history_messages(&state.pool, &agent.id)
@@ -236,23 +196,11 @@ async fn production_dispatch_claim_preserves_priority_and_stop_before_executor_s
             .unwrap();
         assert!(!format!("{history:?}").contains("SYSTEM REMINDER:"));
         if stop {
-            assert_eq!(
-                db::get_callback(&state.pool, &callback.id)
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .status,
-                db::CallbackStatus::Failed
-            );
+            let status = callback_row(&state.pool, &callback.id).await.status;
+            assert_eq!(status, CallbackStatus::Failed);
         } else {
-            assert_eq!(
-                db::get_next_message(&state.pool, &agent.id, None)
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .urgency,
-                Urgency::Priority
-            );
+            let next = db::get_next_message(&state.pool, &agent.id, None).await;
+            assert_eq!(next.unwrap().unwrap().urgency, Urgency::Priority);
         }
     }
 }
@@ -260,23 +208,13 @@ async fn production_dispatch_claim_preserves_priority_and_stop_before_executor_s
 #[tokio::test]
 async fn queued_terminal_consumption_emits_each_exact_id_and_priority_emits_none() {
     for terminal in [false, true] {
-        let pool = crate::common::test_pool().await;
-        let agent = crate::common::create_test_agent(&pool, "recipient", None).await;
+        let pool = test_pool().await;
+        let agent = create_test_agent(&pool, "recipient", None).await;
         let mut ids = Vec::new();
         for payload in ["first", "second"] {
-            ids.push(
-                db::create_message(
-                    &pool,
-                    db::NewMessage::new(
-                        &MessageSender::User("synthetic".into()),
-                        &agent.id,
-                        payload,
-                    ),
-                )
-                .await
-                .unwrap()
-                .id,
-            );
+            let sender = MessageSender::User("synthetic".into());
+            let message = db::NewMessage::new(&sender, &agent.id, payload);
+            ids.push(db::create_message(&pool, message).await.unwrap().id);
         }
         let interrupts = Default::default();
         let (claim, rx) = saturn::dispatcher::claim_dispatch_turn(&pool, &interrupts, &agent.id)
@@ -284,41 +222,31 @@ async fn queued_terminal_consumption_emits_each_exact_id_and_priority_emits_none
             .unwrap()
             .unwrap();
         assert_eq!(claim.messages().len(), 2);
-        saturn::interrupt::signal(
-            &interrupts,
-            &agent.id,
-            if terminal {
-                saturn::interrupt::InterruptCause::OperatorStop
-            } else {
-                saturn::interrupt::InterruptCause::PriorityMessage
-            },
-        );
-        let server = wiremock::MockServer::start().await;
-        let mut ctx = super::redispatch_skip::executor_for(
-            pool.clone(),
-            format!("{}/", server.uri()),
-            "ollama::llama3.2",
-        );
-        ctx.interrupt_map = interrupts;
+        let cause = if terminal {
+            InterruptCause::OperatorStop
+        } else {
+            InterruptCause::PriorityMessage
+        };
+        saturn::interrupt::signal(&interrupts, &agent.id, cause);
+        let server = MockServer::start().await;
+        let ctx = saturn::executor::ExecutorContext {
+            interrupt_map: interrupts,
+            ..ollama_executor(&pool, &server)
+        };
         let mut events = ctx.events.subscribe();
         ctx.execute_claimed(agent.clone(), rx, claim).await.unwrap();
         let mut processed = Vec::new();
-        while let Ok(event) = events.try_recv() {
+        for event in drain(&mut events) {
             if let saturn::events::SystemEvent::MessageProcessed { id, agent_id } = event {
                 assert_eq!(agent_id, agent.id);
                 processed.push(id);
             }
         }
-        if terminal {
-            assert_eq!(processed, ids);
-        } else {
-            assert!(processed.is_empty());
-        }
+        let expected = if terminal { ids.clone() } else { Vec::new() };
+        assert_eq!(processed, expected, "terminal={terminal}");
         for id in &ids {
-            assert_eq!(
-                db::get_message(&pool, id).await.unwrap().unwrap().processed,
-                terminal
-            );
+            let message = db::get_message(&pool, id).await.unwrap().unwrap();
+            assert_eq!(message.processed, terminal, "terminal={terminal}");
         }
         assert!(server.received_requests().await.unwrap().is_empty());
     }
@@ -326,11 +254,6 @@ async fn queued_terminal_consumption_emits_each_exact_id_and_priority_emits_none
 
 #[tokio::test]
 async fn idle_stop_during_reserved_blocked_claim_does_not_consume_future_work() {
-    use axum::{
-        body::Body,
-        http::{Method, Request, StatusCode},
-    };
-    use tower::ServiceExt;
     let dir = tempfile::tempdir().unwrap();
     let options = sqlx::sqlite::SqliteConnectOptions::new()
         .filename(dir.path().join("handoff.db"))
@@ -343,15 +266,12 @@ async fn idle_stop_during_reserved_blocked_claim_does_not_consume_future_work() 
         .await
         .unwrap();
     db::run_migrations(&pool).await.unwrap();
-    let (_, mut state) =
-        crate::common::test_app_with_config_and_state(crate::common::test_config()).await;
+    let (_, mut state) = test_app_with_config_and_state(test_config()).await;
     state.pool = pool.clone();
     let app = saturn::api::router(state.clone());
-    let cookie = crate::common::make_test_cookie(&app, "reserved-idle-user")
-        .await
-        .unwrap();
-    let agent = crate::common::create_test_agent(&pool, "recipient", None).await;
-    let message = crate::common::create_test_message(&pool, &agent.id, "future work").await;
+    let api = Api::login(&app, "reserved-idle-user").await;
+    let agent = create_test_agent(&pool, "recipient", None).await;
+    let message = create_test_message(&pool, &agent.id, "future work").await;
     let blocker = sqlx::sqlite::SqlitePoolOptions::new()
         .max_connections(1)
         .connect_with(options)
@@ -364,117 +284,64 @@ async fn idle_stop_during_reserved_blocked_claim_does_not_consume_future_work() 
     let claim = tokio::spawn(async move {
         saturn::dispatcher::claim_dispatch_turn(&claiming_pool, &map, &id).await
     });
-    crate::common::wait_until(
-        "claim reserves the turn slot",
-        crate::common::WAIT_DEADLINE,
-        || async { state.interrupt_map.lock().unwrap().contains_key(&agent.id) },
-    )
+    wait_until("claim reserves the turn slot", WAIT_DEADLINE, || async {
+        state.interrupt_map.lock().unwrap().contains_key(&agent.id)
+    })
     .await;
-    let request = Request::builder()
-        .method(Method::POST)
-        .uri(format!("/api/v1/agents/{}/stop", agent.id))
-        .header("Cookie", cookie)
-        .header("Host", "localhost")
-        .header("Origin", crate::common::TEST_ORIGIN)
-        .body(Body::empty())
-        .unwrap();
-    let stop = tokio::spawn(app.oneshot(request));
+    let uri = format!("/api/v1/agents/{}/stop", agent.id);
+    let stop = tokio::spawn(async move { api.call(Method::POST, &uri, None).await });
     // Release the lock only once the stop holds a connection queued behind it.
-    crate::common::wait_until(
+    wait_until(
         "stop reaches the locked database",
-        crate::common::WAIT_DEADLINE,
-        || async { stop.is_finished() || crate::common::connections_in_use(&pool) >= 2 },
+        WAIT_DEADLINE,
+        || async { stop.is_finished() || connections_in_use(&pool) >= 2 },
     )
     .await;
     lock.commit().await.unwrap();
-    let response = stop.await.unwrap().unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let result = crate::common::body_json(response).await;
+    let result = stop.await.unwrap().ok();
     assert_eq!(result["was_executing"], false);
     let (claimed, rx) = claim.await.unwrap().unwrap().unwrap();
     assert!(rx.borrow().is_none());
     assert_eq!(claimed.messages()[0].id, message.id);
-    assert!(
-        !db::get_message(&pool, &message.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .processed
-    );
+    let message = db::get_message(&pool, &message.id).await.unwrap().unwrap();
+    assert!(!message.processed);
 }
 
 #[tokio::test]
 async fn executor_defers_owned_reminder_then_resumes_once_with_current_callback() {
-    use serde_json::json;
-    use wiremock::{matchers::method, Mock, ResponseTemplate};
-
     let (pool, agent, callback, _) = reminder_fixture().await;
     let last_ping = chrono::Utc::now().timestamp() - 100;
-    sqlx::query("UPDATE callbacks SET last_pinged_at = ? WHERE id = ?")
-        .bind(last_ping)
-        .bind(&callback)
-        .execute(&pool)
-        .await
-        .unwrap();
-    let server = wiremock::MockServer::start().await;
-    let response = |delta: serde_json::Value, finish: &str| {
-        ResponseTemplate::new(200)
-            .insert_header("content-type", "text/event-stream")
-            .set_body_string(format!(
-                "data: {}\n\ndata: [DONE]\n\n",
-                json!({
-                    "id": "reminder-test", "object": "chat.completion.chunk",
-                    "created": 0, "model": "gpt-4o",
-                    "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]
-                })
-            ))
-    };
-    Mock::given(method("POST"))
-        .respond_with(response(
-            json!({"role": "assistant", "tool_calls": [{
-                "index": 0, "id": "defer-call", "type": "function",
-                "function": {"name": "defer_callback_reminders", "arguments": json!({
-                    "callback_id": callback, "defer_for_secs": 60
-                }).to_string()}
-            }]}),
-            "tool_calls",
-        ))
-        .up_to_n_times(1)
-        .with_priority(1)
-        .mount(&server)
-        .await;
-    Mock::given(method("POST"))
-        .respond_with(response(
-            json!({"role": "assistant", "content": "Waiting quietly."}),
-            "stop",
-        ))
-        .with_priority(2)
-        .mount(&server)
-        .await;
-    let ctx =
-        super::redispatch_skip::executor_for(pool.clone(), format!("{}/", server.uri()), "gpt-4o");
+    let sql = "UPDATE callbacks SET last_pinged_at = ? WHERE id = ?";
+    exec(&pool, sql, &[&last_ping.to_string(), &callback]).await;
+    let defer = json!({"callback_id": callback, "defer_for_secs": 60});
+    let call = openai_tool_call(0, "defer-call", "defer_callback_reminders", defer);
+    let wait = openai_chat_sse("Waiting quietly.", &[]);
+    let server = mock_llm(vec![openai_chat_sse("", &[call]), wait.clone(), wait]).await;
+    let ctx = executor_for(pool.clone(), format!("{}/", server.uri()), "gpt-4o");
     ctx.provider_keys.write().unwrap().set(
         saturn::provider_keys::ProviderName::OpenAI,
         "test-key".into(),
     );
-    let claim = db::claim_idle_agent_messages(&pool, &agent.id, build_ping_payload)
-        .await
-        .unwrap()
-        .unwrap();
-    let (_tx, rx) = tokio::sync::watch::channel(None);
-    ctx.execute_claimed(agent.clone(), rx, claim).await.unwrap();
-    db::transition_turn_end_to_idle(&pool, &agent.id)
-        .await
-        .unwrap();
-    let pending = db::get_callback(&pool, &callback).await.unwrap().unwrap();
-    assert_eq!(pending.status, db::CallbackStatus::Pending);
+    let run_claimed = || async {
+        let claim = db::claim_idle_agent_messages(&pool, &agent.id, build_ping_payload)
+            .await
+            .unwrap()
+            .unwrap();
+        let (_tx, rx) = tokio::sync::watch::channel(None);
+        ctx.execute_claimed(agent.clone(), rx, claim).await.unwrap();
+        db::transition_turn_end_to_idle(&pool, &agent.id)
+            .await
+            .unwrap();
+    };
+    run_claimed().await;
+    let pending = callback_row(&pool, &callback).await;
+    assert_eq!(pending.status, CallbackStatus::Pending);
     assert_eq!(pending.last_pinged_at, Some(last_ping));
     let inbound = db::list_inbound_pending_obligations(&pool, &agent.id)
         .await
         .unwrap();
     assert!(inbound[0].reminder_deferred_until.unwrap() > chrono::Utc::now().timestamp());
-    let request_count = server.received_requests().await.unwrap().len();
-    assert_eq!(request_count, 2);
+    assert_eq!(llm_requests(&server).await.len(), 2);
     let history_count = db::get_history_messages(&pool, &agent.id)
         .await
         .unwrap()
@@ -497,48 +364,23 @@ async fn executor_defers_owned_reminder_then_resumes_once_with_current_callback(
                 .is_none()
         );
     }
-    assert_eq!(
-        server.received_requests().await.unwrap().len(),
-        request_count
-    );
-    assert_eq!(
-        db::get_history_messages(&pool, &agent.id)
-            .await
-            .unwrap()
-            .len(),
-        history_count
-    );
-    sqlx::query("UPDATE callbacks SET reminder_deferred_until = 1 WHERE id = ?")
-        .bind(&callback)
-        .execute(&pool)
-        .await
-        .unwrap();
-    assert_eq!(
-        db::list_agents_needing_callback_ping(&pool, 30)
-            .await
-            .unwrap()
-            .len(),
-        1
-    );
+    assert_eq!(llm_requests(&server).await.len(), 2);
+    let history = db::get_history_messages(&pool, &agent.id).await.unwrap();
+    assert_eq!(history.len(), history_count);
+
+    let sql = "UPDATE callbacks SET reminder_deferred_until = 1 WHERE id = ?";
+    exec(&pool, sql, &[&callback]).await;
+    let needing = db::list_agents_needing_callback_ping(&pool, 30).await;
+    assert_eq!(needing.unwrap().len(), 1);
     let resumed = db::enqueue_callback_ping(&pool, &agent.id, 30, build_ping_payload)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(resumed.callback_id.as_deref(), Some(callback.as_str()));
-    let claim = db::claim_idle_agent_messages(&pool, &agent.id, build_ping_payload)
-        .await
-        .unwrap()
-        .unwrap();
-    let (_tx, rx) = tokio::sync::watch::channel(None);
-    ctx.execute_claimed(agent.clone(), rx, claim).await.unwrap();
-    db::transition_turn_end_to_idle(&pool, &agent.id)
-        .await
-        .unwrap();
-    let requests = server.received_requests().await.unwrap();
-    assert_eq!(requests.len(), request_count + 1);
-    let current: serde_json::Value =
-        serde_json::from_slice(&requests.last().unwrap().body).unwrap();
-    let delivery = current["messages"]
+    run_claimed().await;
+    let requests = llm_requests(&server).await;
+    assert_eq!(requests.len(), 3);
+    let delivery = requests[2]["messages"]
         .as_array()
         .unwrap()
         .iter()
@@ -558,12 +400,6 @@ async fn executor_defers_owned_reminder_then_resumes_once_with_current_callback(
                 .is_none()
         );
     }
-    assert_eq!(
-        db::get_callback(&pool, &callback)
-            .await
-            .unwrap()
-            .unwrap()
-            .status,
-        db::CallbackStatus::Pending
-    );
+    let status = callback_row(&pool, &callback).await.status;
+    assert_eq!(status, CallbackStatus::Pending);
 }

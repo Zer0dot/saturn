@@ -7,19 +7,18 @@ mod maintenance;
 pub mod ping;
 
 use crate::config::{Config, ResolvedTiers};
-#[cfg(test)]
-use crate::db::AgentStatus;
+use crate::context::CompactionError;
 #[cfg(test)]
 use crate::db::ReadyAgent;
-use crate::db::{self, Agent, SqlitePool};
+use crate::db::{self, Agent, AgentStatus, SqlitePool};
 use crate::events::{self, SystemEvent};
-use crate::executor::ExecutorContext;
+use crate::executor::{ExecutorContext, ExecutorError};
 use crate::tools::protected::ProtectedPaths;
 use crate::tools::sandbox::SandboxPolicy;
 use crate::InterruptMap;
 use genai::Client;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::broadcast;
@@ -33,42 +32,34 @@ pub const COMPACTION_HALT_MESSAGE: &str = "history compaction failed and cannot 
 /// Returns `Some(user-visible message)` when the error should halt the agent
 /// into `Errored` (provider, attachment, refusal, truncation, or terminal
 /// compaction failures); `None` = mark idle.
-pub fn halt_message_for_error(err: &crate::executor::ExecutorError) -> Option<String> {
+pub fn halt_message_for_error(err: &ExecutorError) -> Option<String> {
     match err {
-        crate::executor::ExecutorError::Ingress(error)
-        | crate::executor::ExecutorError::Compaction(crate::context::CompactionError::Ingress(error)) => Some(format!("Context ingress: {error}. Resolve the reported context or artifact-storage problem, then retry; the queued message and history are retained.")),
-        crate::executor::ExecutorError::Llm(llm_err) => Some(crate::executor::llm_retry::error_detail(llm_err)),
-        crate::executor::ExecutorError::Database(_) => Some(
+        ExecutorError::Ingress(error)
+        | ExecutorError::Compaction(CompactionError::Ingress(error)) => Some(format!("Context ingress: {error}. Resolve the reported context or artifact-storage problem, then retry; the queued message and history are retained.")),
+        ExecutorError::Llm(llm_err) => Some(crate::executor::llm_retry::error_detail(llm_err)),
+        ExecutorError::Database(_) => Some(
             "Turn storage operation failed. Safe reads exhausted automatic retries or a write outcome is uncertain; inspect storage before retrying. Unfinished queued messages are retained.".to_string()
         ),
-        crate::executor::ExecutorError::MissingProviderKey { adapter } => Some(format!(
-            "no provider key set for '{}' — visit /settings/provider-keys",
-            adapter
+        ExecutorError::MissingProviderKey { adapter } => Some(format!(
+            "no provider key set for '{adapter}' — visit /settings/provider-keys"
         )),
-        err @ crate::executor::ExecutorError::RetiredProvider
-        | err @ crate::executor::ExecutorError::Refusal { .. }
-        | err @ crate::executor::ExecutorError::StreamTruncated { .. }
-        | err @ crate::executor::ExecutorError::Attachment(_) => Some(err.to_string()),
-        // Raised only for failures that repeat identically; idling would
-        // re-list the agent and re-run the doomed compaction every poll.
-        crate::executor::ExecutorError::Compaction(
-            e @ crate::context::CompactionError::HistoryRaceExhausted { .. },
-        ) => Some(format!(
+        err @ (ExecutorError::RetiredProvider
+        | ExecutorError::Refusal { .. }
+        | ExecutorError::StreamTruncated { .. }
+        | ExecutorError::Attachment(_)) => Some(err.to_string()),
+        // Repeats identically; idling would re-run the doomed compaction every poll.
+        ExecutorError::Compaction(e @ CompactionError::HistoryRaceExhausted { .. }) => Some(format!(
             "history compaction could not stabilize; retry after concurrent edits settle: {e}"
         )),
-        // Provider/auth/refusal and source/storage failures do not establish
-        // that history must be discarded. The retry API keys destructive repair on the
-        // compaction marker, so preserve the queue/source and retry normally.
-        crate::executor::ExecutorError::Compaction(
-            e @ (crate::context::CompactionError::Llm(_)
-            | crate::context::CompactionError::Refusal { .. }
-            | crate::context::CompactionError::Database(_)
-            | crate::context::CompactionError::AgentMissing
-            | crate::context::CompactionError::HistoryChanged { .. }),
+        // Not proof that history must go: `/retry` truncates only on the marker.
+        ExecutorError::Compaction(
+            e @ (CompactionError::Llm(_)
+            | CompactionError::Refusal { .. }
+            | CompactionError::Database(_)
+            | CompactionError::AgentMissing
+            | CompactionError::HistoryChanged { .. }),
         ) => Some(format!("History summary could not complete: {e}; the queued message and history are retained. Resolve the reported provider or storage issue, then retry.")),
-        crate::executor::ExecutorError::Compaction(e) => {
-            Some(format!("{COMPACTION_HALT_MESSAGE}: {e}"))
-        }
+        ExecutorError::Compaction(e) => Some(format!("{COMPACTION_HALT_MESSAGE}: {e}")),
         _ => None,
     }
 }
@@ -149,10 +140,7 @@ pub fn known_context_window(
         })
 }
 
-/// Per-agent reasoning-effort override wins (incl. explicit `"off"`);
-/// otherwise [`ResolvedTiers::effort_for_model`]: default tier's effort for an
-/// unpinned agent, the tier's effort for a tier model, else the model's
-/// middle level. `""` = unset.
+/// [`resolve_agent_binding_reasoning_effort`] without a tier binding.
 pub fn resolve_agent_reasoning_effort(
     stored: Option<&str>,
     agent_model: Option<&str>,
@@ -170,7 +158,8 @@ pub fn resolve_agent_reasoning_effort(
     )
 }
 
-/// Explicit tier effort is independent of direct-model aliases and model equality.
+/// A stored override wins (incl. explicit `"off"`), then the bound tier's
+/// effort, then [`ResolvedTiers::effort_for_model`]. `""` = unset.
 pub fn resolve_agent_binding_reasoning_effort(
     stored: Option<&str>,
     model: Option<&str>,
@@ -178,17 +167,6 @@ pub fn resolve_agent_binding_reasoning_effort(
     resolved_model: &str,
     tiers: &ResolvedTiers,
     discovered: &crate::model_discovery::DiscoveredModels,
-) -> String {
-    binding_effort(stored, model, model_tier, resolved_model, tiers, discovered)
-}
-
-fn binding_effort(
-    stored: Option<&str>,
-    model: Option<&str>,
-    model_tier: Option<&str>,
-    resolved_model: &str,
-    tiers: &ResolvedTiers,
-    discovered: &[crate::model_discovery::DiscoveredModel],
 ) -> String {
     if let Some(effort) = stored.filter(|value| !value.is_empty()) {
         return effort.to_string();
@@ -215,8 +193,8 @@ pub fn canonicalize_uploads_dir(configured: &str) -> String {
     }
 }
 
-/// Halt an agent into Errored and emit the status-changed + errored SSE
-/// events. Returns false only when the DB update itself failed.
+/// Halts an agent into Errored and emits its events; false only when the DB
+/// update failed.
 pub async fn halt_agent_on_llm_error(
     pool: &SqlitePool,
     events_tx: &broadcast::Sender<SystemEvent>,
@@ -229,10 +207,7 @@ pub async fn halt_agent_on_llm_error(
         Ok(true) => {
             events::emit(
                 events_tx,
-                SystemEvent::AgentStatusChanged {
-                    id: agent_id.to_string(),
-                    status: "errored".to_string(),
-                },
+                SystemEvent::status_changed(agent_id, AgentStatus::Errored),
             );
             events::emit(
                 events_tx,
@@ -251,12 +226,10 @@ pub async fn halt_agent_on_llm_error(
     }
 }
 
-fn terminal_notice_detail(err: &crate::executor::ExecutorError) -> Option<String> {
+fn terminal_notice_detail(err: &ExecutorError) -> Option<String> {
     match err {
-        crate::executor::ExecutorError::Llm(err) => {
-            Some(crate::executor::llm_retry::error_detail(err))
-        }
-        crate::executor::ExecutorError::StreamTruncated { .. } => {
+        ExecutorError::Llm(err) => Some(crate::executor::llm_retry::error_detail(err)),
+        ExecutorError::StreamTruncated { .. } => {
             Some("stream ended without a completion event".to_string())
         }
         _ => None,
@@ -276,7 +249,7 @@ pub async fn finalize_terminal_outcome_with_binding(
     dispatched_model: Option<&str>,
     dispatched_model_tier: Option<&str>,
     is_fork: bool,
-    err: &crate::executor::ExecutorError,
+    err: &ExecutorError,
 ) -> Option<bool> {
     let message = halt_message_for_error(err)?;
     let _finalization = crate::interrupt::lock_finalization(interrupt_map, agent_id).await;
@@ -359,23 +332,19 @@ pub struct DispatcherDeps {
     pub credential_key: Arc<crate::credentials::CredentialKey>,
     pub mcp: crate::mcp::McpSupervisor,
     pub demos: crate::api::demos::DemoRegistry,
-    /// Watcher runtime — owns the in-flight set, spawns per-watcher poll tasks.
     pub watcher: crate::watcher::WatcherRuntime,
     /// Shared pause flag; when set the loop skips every per-tick step.
     pub dispatcher_control: Arc<std::sync::Mutex<crate::api::DispatcherControl>>,
     /// Live concurrency cap; settings writes (and the boot flag) land here.
     pub dispatcher_cap: Arc<std::sync::atomic::AtomicUsize>,
-    /// Shared BYOK provider keys, threaded into each turn's `ExecutorContext`.
     pub provider_keys: Arc<std::sync::RwLock<crate::provider_keys::ProviderKeys>>,
-    /// `[models.X]` override map, shared with the resolver so the pre-LLM
-    /// BYOK gate sees custom `api_key_env` models and doesn't false-halt them.
+    /// Shared with the resolver so the BYOK gate sees custom `api_key_env` models.
     pub models_overrides: Arc<std::sync::RwLock<crate::config::ModelOverridesMap>>,
     /// Per-model context overrides; settings writes propagate live, read per dispatch.
     pub model_context: Arc<std::sync::RwLock<crate::config::ModelContextOverrides>>,
     /// Discovered Anthropic models; refreshes propagate live, read per dispatch.
     pub discovered_models: Arc<std::sync::RwLock<crate::model_discovery::DiscoveredModels>>,
-    /// Reloads `provider_keys`/`models_overrides` when another canvas runtime
-    /// wrote the shared user store; checked every tick, before any dispatch.
+    /// Reloads keys and overrides another canvas wrote; checked every tick.
     pub user_store: crate::user_store_sync::UserStoreSync,
 }
 
@@ -386,10 +355,8 @@ pub fn available_dispatch_slots(max_concurrent: usize, executing: usize, parked:
     max_concurrent.saturating_sub(executing.saturating_sub(parked))
 }
 
-/// This tick's dispatch batch. User-sent priority dispatches unconditionally
-/// (a human is waiting; a saturated cap must not read as a dead send); the
-/// rest fill `available_slots` in ready order (urgent-first from the query).
-/// Over-cap dispatches self-heal: slot math saturates to zero on later ticks.
+/// This tick's dispatch batch: user-sent priority ignores the cap, the rest
+/// fill `available_slots` in ready order (urgent-first from the query).
 pub fn select_dispatch_batch<T>(
     ready: Vec<T>,
     available_slots: usize,
@@ -403,8 +370,7 @@ pub fn select_dispatch_batch<T>(
         .collect()
 }
 
-/// Shared handles snapshotted once per `run_dispatcher`; the single source
-/// for every per-turn `ExecutorContext`.
+/// Shared handles every per-turn `ExecutorContext` is built from.
 struct TurnDeps {
     pool: SqlitePool,
     config: Arc<Config>,
@@ -426,9 +392,7 @@ struct TurnDeps {
     github_token_cache: crate::github_app::GithubTokenCache,
 }
 
-/// Builds the per-turn `ExecutorContext`. `context_config` is read from the
-/// live per-model overrides against the agent's *resolved* model, so a
-/// settings write is honored on the very next dispatched turn.
+/// Reads the live per-model overrides, so a settings write reaches the next turn.
 fn build_turn_context(
     turn: &TurnDeps,
     agent: &Agent,
@@ -461,19 +425,20 @@ fn build_turn_context(
             .unwrap_or_else(|p| p.into_inner());
         // One catalog lookup keeps effort and both limits on the same revision.
         let matched = crate::model_discovery::find_discovered_for_model(&discovered, &agent_model)
-            .map(std::slice::from_ref)
-            .unwrap_or_default();
-        let effort = binding_effort(
+            .cloned()
+            .into_iter()
+            .collect();
+        let effort = resolve_agent_binding_reasoning_effort(
             agent.reasoning_effort.as_deref(),
             agent.model.as_deref(),
             agent.model_tier.as_deref(),
             &agent_model,
             &tiers_snapshot,
-            matched,
+            &matched,
         );
         let (context, output_override) =
-            context_limits(&agent_model, &overrides, matched, &turn.config.context);
-        let cap = crate::model_discovery::seeded_max_output_tokens(matched, &agent_model);
+            context_limits(&agent_model, &overrides, &matched, &turn.config.context);
+        let cap = crate::model_discovery::seeded_max_output_tokens(&matched, &agent_model);
         (effort, context, cap, output_override)
     };
     let token_ratio = crate::context::calibration::TokenRatio::for_agent(
@@ -546,63 +511,53 @@ pub async fn claim_dispatch_turn(
     }
 }
 
-/// Main dispatcher loop. Runs forever until the process is killed.
 pub async fn run_dispatcher(deps: DispatcherDeps) {
-    let DispatcherDeps {
+    let (judges, _) = crate::executor::launch_classifiers(
+        deps.client.clone(),
+        deps.provider_keys.clone(),
+        deps.models_overrides.clone(),
+        deps.model_context.clone(),
+        deps.discovered_models.clone(),
+        deps.config.clone(),
+        deps.resolved_tiers.clone(),
+    );
+    crate::approval::set_launch_judges(judges);
+    let turn_deps = TurnDeps {
+        pool: deps.pool,
+        config: deps.config,
+        events: deps.events,
+        protected_paths: deps.protected_paths,
+        client: deps.client,
+        interrupt_map: deps.interrupt_map,
+        credential_key: deps.credential_key,
+        mcp: deps.mcp,
+        demos: deps.demos,
+        watcher: deps.watcher,
+        provider_keys: deps.provider_keys,
+        models_overrides: deps.models_overrides,
+        model_context: deps.model_context,
+        discovered_models: deps.discovered_models,
+        scout_tracker: crate::skills::scout::new_tracker(),
+        skills_prompt_cache: crate::skills::prompt_cache::new_cache(),
+        sync_parked: crate::skills::sync_wait::new_parked(),
+        github_token_cache: crate::github_app::GithubTokenCache::new(),
+    };
+    let TurnDeps {
         pool,
         config,
         events,
-        sandbox,
-        protected_paths,
-        client,
         interrupt_map,
+        sync_parked,
+        ..
+    } = &turn_deps;
+    let DispatcherDeps {
+        sandbox,
         resolved_tiers,
-        credential_key,
-        mcp,
-        demos,
-        watcher,
         dispatcher_control,
         dispatcher_cap,
-        provider_keys,
-        models_overrides,
-        model_context,
-        discovered_models,
         user_store,
+        ..
     } = deps;
-    let (judges, _) = crate::executor::launch_classifiers(
-        client.clone(),
-        provider_keys.clone(),
-        models_overrides.clone(),
-        model_context.clone(),
-        discovered_models.clone(),
-        config.clone(),
-        resolved_tiers.clone(),
-    );
-    crate::approval::set_launch_judges(judges);
-    let scout_tracker = crate::skills::scout::new_tracker();
-    let skills_prompt_cache = crate::skills::prompt_cache::new_cache();
-    let sync_parked = crate::skills::sync_wait::new_parked();
-    let github_token_cache = crate::github_app::GithubTokenCache::new();
-    let turn_deps = TurnDeps {
-        pool: pool.clone(),
-        config: config.clone(),
-        events: events.clone(),
-        protected_paths,
-        client,
-        interrupt_map: interrupt_map.clone(),
-        credential_key,
-        mcp,
-        demos,
-        watcher,
-        provider_keys,
-        models_overrides,
-        model_context,
-        discovered_models,
-        scout_tracker,
-        skills_prompt_cache,
-        sync_parked: sync_parked.clone(),
-        github_token_cache,
-    };
     let poll_interval = Duration::from_millis(config.dispatcher.poll_interval_ms);
     info!(
         "Dispatcher starting: poll={}ms, max_concurrent={}, default_model={}",
@@ -616,8 +571,6 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
 
     let mut maintenance = maintenance::Maintenance::new();
     loop {
-        // Pause gate: skip every per-tick step; executing turns finish
-        // naturally. In-memory only (no restart persistence).
         if dispatcher_control.lock().unwrap().paused {
             sleep(poll_interval).await;
             continue;
@@ -626,7 +579,7 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
         user_store.refresh().await;
 
         maintenance.tick(&turn_deps, &sandbox).await;
-        let ready_agents = match db::list_ready_agent_candidates(&pool).await {
+        let ready_agents = match db::list_ready_agent_candidates(pool).await {
             Ok(agents) => agents,
             Err(e) => {
                 warn!("Error finding ready agents: {}", e);
@@ -640,7 +593,7 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
             continue;
         }
 
-        let currently_executing = match db::count_executing_agents(&pool).await {
+        let currently_executing = match db::count_executing_agents(pool).await {
             Ok(count) => count as usize,
             Err(e) => {
                 warn!("Error counting executing agents: {}", e);
@@ -680,7 +633,7 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
 
         // Reserve controls before accepting a copied batch.
         for candidate in batch {
-            let agent = match db::get_agent(&pool, &candidate.id).await {
+            let agent = match db::get_agent(pool, &candidate.id).await {
                 Ok(Some(agent)) => agent,
                 Ok(None) => continue,
                 Err(error) => {
@@ -689,7 +642,7 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
                 }
             };
             let (claim, interrupt_rx) =
-                match claim_dispatch_turn(&pool, &interrupt_map, &agent.id).await {
+                match claim_dispatch_turn(pool, interrupt_map, &agent.id).await {
                     Ok(Some(turn)) => turn,
                     Ok(None) => continue,
                     Err(error) => {
@@ -698,11 +651,8 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
                     }
                 };
             events::emit(
-                &events,
-                SystemEvent::AgentStatusChanged {
-                    id: agent.id.clone(),
-                    status: "executing".to_string(),
-                },
+                events,
+                SystemEvent::status_changed(&agent.id, AgentStatus::Executing),
             );
 
             // Snapshot tiers; settings writes after this affect only the next turn.
@@ -717,7 +667,7 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
                     .join(&agent.id);
                 if !dir.exists() {
                     if let Err(e) = crate::workspace::ensure_live_agent_dir(
-                        &pool,
+                        pool,
                         &dir,
                         &agent.id,
                         config.tools.bash.user.as_deref(),
@@ -748,131 +698,192 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
                 workspace_dir,
                 shared_dir,
             );
-            let agent_id_guard = agent.id.clone();
-            let pool_guard = pool.clone();
-            let interrupt_map_worker = interrupt_map.clone();
-            let interrupt_map_guard = interrupt_map.clone();
-
-            let idle_set = Arc::new(AtomicBool::new(false));
-            let idle_set_guard = idle_set.clone();
-
-            let handle = tokio::spawn(async move {
-                let agent_id = agent.id.clone();
-                let dispatched_model = agent.model.clone();
-                let dispatched_model_tier = agent.model_tier.clone();
-                let is_fork = agent.ephemeral_parent_id.is_some();
-
-                let exec_result = ctx.execute_claimed(agent, interrupt_rx, claim).await;
-
-                // Terminal outcomes publish their notice + status only after
-                // winning the same boundary as reconnect-time model mutation.
-                if let Err(ref error) = exec_result {
-                    if let Some(halted) = finalize_terminal_outcome_with_binding(
-                        &ctx.pool,
-                        &ctx.events,
-                        &ctx.workspace_config,
-                        &interrupt_map_worker,
-                        &agent_id,
-                        dispatched_model.as_deref(),
-                        dispatched_model_tier.as_deref(),
-                        is_fork,
-                        error,
-                    )
-                    .await
-                    {
-                        interrupt_map_worker.lock().unwrap().remove(&agent_id);
-                        if halted {
-                            idle_set.store(true, Ordering::Release);
-                        }
-                        return;
-                    }
-                }
-
-                interrupt_map_worker.lock().unwrap().remove(&agent_id);
-
-                if let Err(e) = exec_result {
-                    warn!("Agent {} error: {}", agent_id, e);
-                }
-
-                // Flip to Idle only from a mid-turn status (Executing OR
-                // Reconnecting — a turn can end mid-backoff); a mid-turn
-                // terminate already moved it to Terminated; don't clobber that.
-                match db::transition_turn_end_to_idle(&ctx.pool, &agent_id).await {
-                    Ok(true) => {
-                        idle_set.store(true, Ordering::Release);
-                        events::emit(
-                            &ctx.events,
-                            SystemEvent::AgentStatusChanged {
-                                id: agent_id.clone(),
-                                status: "idle".to_string(),
-                            },
-                        );
-                    }
-                    Ok(false) => {
-                        // Likely terminated mid-turn; set idle_set so guard skips it.
-                        idle_set.store(true, Ordering::Release);
-                        debug!(
-                            "Agent {} no longer mid-turn after turn (likely terminated mid-turn)",
-                            agent_id
-                        );
-                    }
-                    Err(e) => warn!("Failed to mark agent {} as idle: {}", agent_id, e),
-                }
-            });
-
-            // Guard task: if the worker panicked or never flipped idle, reset
-            // mid-turn status→Idle so the agent can be retried; no-op when idle_set.
-            let guard_events = events.clone();
-            tokio::spawn(async move {
-                let panicked = handle.await.is_err();
-                if panicked {
-                    warn!("Agent {} panicked", agent_id_guard);
-                    interrupt_map_guard.lock().unwrap().remove(&agent_id_guard);
-                }
-                if !idle_set_guard.load(Ordering::Acquire) {
-                    warn!(
-                        "Agent {} not marked idle by worker (panicked={}), guard resetting",
-                        agent_id_guard, panicked
-                    );
-                    for (attempt, delay_ms) in [100u64, 500, 2000].iter().enumerate() {
-                        tokio::time::sleep(Duration::from_millis(*delay_ms)).await;
-                        match db::transition_turn_end_to_idle(&pool_guard, &agent_id_guard).await {
-                            Ok(true) => {
-                                info!(
-                                    "Guard reset agent {} to idle (attempt {})",
-                                    agent_id_guard,
-                                    attempt + 1
-                                );
-                                events::emit(
-                                    &guard_events,
-                                    SystemEvent::AgentStatusChanged {
-                                        id: agent_id_guard.clone(),
-                                        status: "idle".to_string(),
-                                    },
-                                );
-                                return;
-                            }
-                            Ok(false) => {
-                                debug!("Agent {} no longer in Executing (already recovered or terminated)", agent_id_guard);
-                                return;
-                            }
-                            Err(e) => warn!(
-                                "Guard retry {} failed for agent {}: {}",
-                                attempt + 1,
-                                agent_id_guard,
-                                e
-                            ),
-                        }
-                    }
-                    tracing::error!(
-                        "STUCK AGENT: {} remains in Executing after all recovery attempts",
-                        agent_id_guard
-                    );
-                }
-            });
+            let agent_id = agent.id.clone();
+            let handle = tokio::spawn(run_turn(ctx, agent, interrupt_rx, claim));
+            tokio::spawn(guard_turn(
+                handle,
+                pool.clone(),
+                events.clone(),
+                interrupt_map.clone(),
+                agent_id,
+            ));
         }
 
         sleep(poll_interval).await;
+    }
+}
+
+/// Runs one claimed turn; true once its terminal or idle status is settled.
+async fn run_turn(
+    ctx: ExecutorContext,
+    agent: Agent,
+    interrupt_rx: tokio::sync::watch::Receiver<Option<crate::interrupt::InterruptCause>>,
+    claim: db::DispatchClaim,
+) -> bool {
+    let agent_id = agent.id.clone();
+    let dispatched_model = agent.model.clone();
+    let dispatched_model_tier = agent.model_tier.clone();
+    let is_fork = agent.ephemeral_parent_id.is_some();
+
+    let exec_result = ctx.execute_claimed(agent, interrupt_rx, claim).await;
+
+    // Terminal outcomes publish their notice + status only after
+    // winning the same boundary as reconnect-time model mutation.
+    let terminal = match &exec_result {
+        Err(error) => {
+            finalize_terminal_outcome_with_binding(
+                &ctx.pool,
+                &ctx.events,
+                &ctx.workspace_config,
+                &ctx.interrupt_map,
+                &agent_id,
+                dispatched_model.as_deref(),
+                dispatched_model_tier.as_deref(),
+                is_fork,
+                error,
+            )
+            .await
+        }
+        Ok(_) => None,
+    };
+    ctx.interrupt_map.lock().unwrap().remove(&agent_id);
+    if let Some(halted) = terminal {
+        return halted;
+    }
+    if let Err(e) = exec_result {
+        warn!("Agent {} error: {}", agent_id, e);
+    }
+
+    // Only a mid-turn status (executing or reconnecting) flips;
+    // a mid-turn terminate must not be clobbered.
+    match db::transition_turn_end_to_idle(&ctx.pool, &agent_id).await {
+        Ok(true) => {
+            events::emit(
+                &ctx.events,
+                SystemEvent::status_changed(agent_id, AgentStatus::Idle),
+            );
+            true
+        }
+        Ok(false) => {
+            debug!("Agent {} no longer mid-turn after turn", agent_id);
+            true
+        }
+        Err(e) => {
+            warn!("Failed to mark agent {} as idle: {}", agent_id, e);
+            false
+        }
+    }
+}
+
+/// Resets a turn its worker never settled (e.g. a panic) so it can retry.
+async fn guard_turn(
+    handle: tokio::task::JoinHandle<bool>,
+    pool: SqlitePool,
+    events: broadcast::Sender<SystemEvent>,
+    interrupt_map: InterruptMap,
+    agent_id: String,
+) {
+    let settled = handle.await;
+    let panicked = settled.is_err();
+    if panicked {
+        warn!("Agent {} panicked", agent_id);
+        interrupt_map.lock().unwrap().remove(&agent_id);
+    }
+    if settled.unwrap_or(false) {
+        return;
+    }
+    warn!(
+        "Agent {} not marked idle by worker (panicked={}), guard resetting",
+        agent_id, panicked
+    );
+    for (attempt, delay_ms) in [100u64, 500, 2000].iter().enumerate() {
+        tokio::time::sleep(Duration::from_millis(*delay_ms)).await;
+        match db::transition_turn_end_to_idle(&pool, &agent_id).await {
+            Ok(true) => {
+                info!(
+                    "Guard reset agent {} to idle (attempt {})",
+                    agent_id,
+                    attempt + 1
+                );
+                events::emit(
+                    &events,
+                    SystemEvent::status_changed(&agent_id, AgentStatus::Idle),
+                );
+                return;
+            }
+            Ok(false) => {
+                debug!(
+                    "Agent {} no longer in Executing (already recovered or terminated)",
+                    agent_id
+                );
+                return;
+            }
+            Err(e) => warn!(
+                "Guard retry {} failed for agent {}: {}",
+                attempt + 1,
+                agent_id,
+                e
+            ),
+        }
+    }
+    tracing::error!(
+        "STUCK AGENT: {} remains in Executing after all recovery attempts",
+        agent_id
+    );
+}
+
+#[cfg(test)]
+mod guard_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn guard_resets_only_turns_their_worker_never_settled() {
+        let pool = crate::test_support::pool().await;
+        for (name, handle, reset, channel_left) in [
+            (
+                "panicked",
+                tokio::spawn(async { panic!("turn") }),
+                true,
+                false,
+            ),
+            ("unsettled", tokio::spawn(async { false }), true, true),
+            ("settled", tokio::spawn(async { true }), false, true),
+        ] {
+            let id = crate::test_support::agent(&pool, name).await.id;
+            sqlx::query("UPDATE agents SET status = 'executing' WHERE id = ?")
+                .bind(&id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            let interrupts = InterruptMap::default();
+            let (sender, _receiver) = tokio::sync::watch::channel(None);
+            assert!(crate::interrupt::install_turn_channel(
+                &interrupts,
+                &id,
+                sender
+            ));
+            let (events, mut seen) = broadcast::channel(4);
+
+            guard_turn(handle, pool.clone(), events, interrupts.clone(), id.clone()).await;
+
+            let status = db::get_agent(&pool, &id).await.unwrap().unwrap().status;
+            let emitted: Vec<_> = std::iter::from_fn(|| seen.try_recv().ok())
+                .map(|event| serde_json::to_value(event).unwrap())
+                .collect();
+            let idle = SystemEvent::status_changed(&id, AgentStatus::Idle);
+            let (expected, events) = if reset {
+                (AgentStatus::Idle, vec![serde_json::to_value(idle).unwrap()])
+            } else {
+                (AgentStatus::Executing, Vec::new())
+            };
+            assert_eq!(status, expected, "{name}");
+            assert_eq!(emitted, events, "{name}");
+            assert_eq!(
+                interrupts.lock().unwrap().contains_key(&id),
+                channel_left,
+                "{name}"
+            );
+        }
     }
 }
 

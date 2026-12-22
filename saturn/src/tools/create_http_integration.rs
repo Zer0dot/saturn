@@ -7,7 +7,7 @@
 use super::{
     http_integration::private_artifact as artifact,
     integration_auth::{create_attached_integration, request_integration_credential},
-    ToolContext, ToolResult,
+    Args, ToolContext, ToolOut,
 };
 use crate::api::integrations::{
     http_credential_status, HttpAuthKind, HttpIntegrationConfig, HttpResponseMode,
@@ -79,81 +79,53 @@ pub fn tool() -> Tool {
         }))
 }
 
-pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
-    let name = match args.get("name").and_then(|v| v.as_str()) {
-        Some(n) if !n.is_empty() => n,
-        _ => return ToolResult::Error("Missing or empty 'name'".into()),
-    };
-    let url = match args.get("url").and_then(|v| v.as_str()) {
-        Some(u) if !u.is_empty() => u,
-        _ => return ToolResult::Error("Missing or empty 'url'".into()),
-    };
+pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolOut {
+    let name = args.nonempty_str("name")?;
+    let url = args.nonempty_str("url")?;
     // SSRF guard: rejects non-public targets (metadata/loopback/RFC1918/link-local)
     // unless the user approved this agent for the host; {{placeholder}} host
     // templating intentionally fails DNS (SSRF vector).
     let grants = super::ssrf_guard::agent_host_grants(ctx.pool, ctx.agent_id).await;
-    if let Err(reason) = super::ssrf_guard::validate_url_for_ssrf_async(url, &grants).await {
-        return ToolResult::Error(format!("URL rejected: {}", reason));
-    }
-    let method = match args.get("method").and_then(|v| v.as_str()) {
-        Some(m) if !m.is_empty() => m.to_uppercase(),
-        _ => return ToolResult::Error("Missing or empty 'method'".into()),
-    };
+    super::ssrf_guard::validate_url_for_ssrf_async(url, &grants)
+        .await
+        .map_err(|reason| format!("URL rejected: {}", reason))?;
+    let method = args.nonempty_str("method")?.to_uppercase();
     if !matches!(method.as_str(), "GET" | "POST" | "PUT" | "PATCH" | "DELETE") {
-        return ToolResult::Error(format!(
+        return Err(format!(
             "Invalid 'method': {}. Must be one of GET, POST, PUT, PATCH, DELETE",
             method
-        ));
+        )
+        .into());
     }
     let body_schema = args
         .get("body_schema")
         .cloned()
         .unwrap_or_else(|| json!({}));
-    let auth_kind = match args.get("auth_kind").and_then(|v| v.as_str()) {
-        Some(k) => k.to_lowercase(),
-        None => return ToolResult::Error("Missing 'auth_kind'".into()),
-    };
+    let auth_kind = args.req_str("auth_kind")?.to_lowercase();
     // url_inline is catalog-only: agents cannot template credentials into URLs.
     let auth_kind_enum = match serde_json::from_value(Value::String(auth_kind.clone())) {
         Ok(HttpAuthKind::UrlInline) | Err(_) => {
-            return ToolResult::Error(format!(
+            return Err(format!(
                 "Invalid 'auth_kind': {}. Must be one of none, bearer, bot, api_key, basic",
                 auth_kind
-            ))
+            )
+            .into())
         }
         Ok(kind) => kind,
     };
-    let tool_name = match args.get("tool_name").and_then(|v| v.as_str()) {
-        Some(n) => n,
-        None => return ToolResult::Error("Missing 'tool_name'".into()),
-    };
-    let tool_description = args
-        .get("tool_description")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
+    let tool_name = args.req_str("tool_name")?;
+    let tool_description = args.opt_str("tool_description").unwrap_or("");
 
     // Shared with the REST POST path so both entry points enforce the same rules.
-    if let Err(msg) =
-        super::validate_http_integration_tool_name(ctx.pool, ctx.agent_id, tool_name).await
-    {
-        return ToolResult::Error(msg);
-    }
+    super::validate_http_integration_tool_name(ctx.pool, ctx.agent_id, tool_name).await?;
 
     let headers: HashMap<String, String> = match args.get("headers") {
         None | Some(Value::Null) => HashMap::new(),
-        Some(value) => match serde_json::from_value(value.clone()) {
-            Ok(headers) => headers,
-            Err(_) => {
-                return ToolResult::Error(
-                    "Invalid 'headers': must be an object of string values".into(),
-                )
-            }
-        },
+        Some(value) => serde_json::from_value(value.clone())
+            .map_err(|_| "Invalid 'headers': must be an object of string values")?,
     };
     // Auth headers (Authorization/Cookie/Host/Proxy-*) barred — use the credential flow.
-    if let Err(msg) = super::ssrf_guard::validate_header_names(headers.keys().map(String::as_str)) {
-        return ToolResult::Error(msg);
-    }
+    super::ssrf_guard::validate_header_names(headers.keys().map(String::as_str))?;
 
     let typed = HttpIntegrationConfig {
         url: url.to_string(),
@@ -169,45 +141,29 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         artifact_owner_id: None,
         credential_lookup_name: None,
     };
-    let mut config = match serde_json::to_value(&typed) {
-        Ok(v) => v,
-        Err(e) => return ToolResult::Error(format!("Failed to serialize config: {}", e)),
-    };
+    let mut config =
+        serde_json::to_value(&typed).map_err(|e| format!("Failed to serialize config: {}", e))?;
     let response_mode = match args.get("response_mode") {
         None => None,
-        Some(value) => match serde_json::from_value(value.clone()) {
-            Ok(mode) => Some(mode),
-            Err(_) => return ToolResult::Error("invalid_response_mode".into()),
-        },
+        Some(value) => {
+            Some(serde_json::from_value(value.clone()).map_err(|_| "invalid_response_mode")?)
+        }
     };
     let max_response_bytes = match args.get("max_response_bytes") {
         None => None,
-        Some(value) => match value.as_u64() {
-            Some(bytes) => Some(bytes),
-            None => return ToolResult::Error("invalid_response_limit".into()),
-        },
+        Some(value) => Some(value.as_u64().ok_or("invalid_response_limit")?),
     };
-    if let Err(code) =
-        artifact::apply_policy(&mut config, ctx.agent_id, response_mode, max_response_bytes)
-    {
-        return ToolResult::Error(code.into());
-    }
-    let config_str = match serde_json::to_string(&config) {
-        Ok(s) => s,
-        Err(e) => return ToolResult::Error(format!("Failed to serialize config: {}", e)),
-    };
+    artifact::apply_policy(&mut config, ctx.agent_id, response_mode, max_response_bytes)?;
+    let config_str = config.to_string();
 
-    let integration = match create_attached_integration(
+    let integration = create_attached_integration(
         ctx.pool,
         ctx.events,
         db::NewAttachedIntegration::by_agent("http", name, &config_str, ctx.agent_id),
         IntegrationActor::Agent(ctx.agent_id.to_string()),
     )
     .await
-    {
-        Ok(i) => i,
-        Err(e) => return ToolResult::Error(format!("Failed to create integration: {}", e)),
-    };
+    .map_err(|e| format!("Failed to create integration: {}", e))?;
 
     if auth_kind == "none" {
         info!(
@@ -215,7 +171,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
             integration_id = %integration.id,
             "create_http_integration: registered without credential prompt"
         );
-        return ToolResult::Success(json!({
+        return Ok(json!({
             "status": "created",
             "integration_id": integration.id,
             "ready": true,
@@ -226,16 +182,13 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         }));
     }
 
-    let agent_title = match db::get_agent(ctx.pool, ctx.agent_id).await {
-        Ok(Some(a)) => a.title,
-        _ => ctx.agent_id.to_string(),
-    };
+    let agent_title = ctx.agent_title().await;
     let question = format!(
         "Agent '{}' wants to create the '{}' integration with {} auth. Provide the credential value (it will be encrypted at rest and Saturn-substituted into outgoing requests; you and the agent never see plaintext after this).",
         agent_title, name, auth_kind
     );
 
-    let callback_id = match request_integration_credential(
+    let callback_id = request_integration_credential(
         ctx.pool,
         ctx.events,
         ctx.agent_id,
@@ -245,10 +198,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         question,
     )
     .await
-    {
-        Ok(id) => id,
-        Err(e) => return ToolResult::Error(format!("Failed to create credential prompt: {}", e)),
-    };
+    .map_err(|e| format!("Failed to create credential prompt: {}", e))?;
 
     info!(
         agent_id = %ctx.agent_id,
@@ -257,7 +207,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         "create_http_integration: registered, awaiting user credential"
     );
 
-    ToolResult::Success(json!({
+    Ok(json!({
         "status": "pending_credential",
         "integration_id": integration.id,
         "callback_id": callback_id,

@@ -6,20 +6,27 @@ use crate::executor::message_builder::build_assistant_message_with_tools_and_rea
 use crate::provider_keys::ProviderName;
 use genai::chat::{CacheControl, ToolCall};
 
+fn reasoned(text: &str, calls: Vec<ToolCall>, reasoning: &str) -> ChatMessage {
+    build_assistant_message_with_tools_and_reasoning(text, calls, Some(reasoning.to_string()))
+}
+
+fn bash_call(id: &str) -> ToolCall {
+    ToolCall {
+        call_id: id.to_string(),
+        fn_name: "bash".to_string(),
+        fn_arguments: serde_json::json!({"command": "ls"}),
+        thought_signatures: None,
+    }
+}
+
 #[test]
 fn normalize_replayed_reasoning_echo_set_is_exactly_moonshot_and_deepseek() {
-    // Cerebras-style providers 400 (`wrong_api_format`) on the echo;
-    // Moonshot and DeepSeek 400 without it. Sweeps ProviderName::all()
-    // so widening or narrowing of the exempt set fails here.
+    // Cerebras-style hosts 400 on the echo; Moonshot and DeepSeek without it.
     let exempt = [ProviderName::Moonshot, ProviderName::DeepSeek];
     for provider in ProviderName::all().iter().map(|p| Some(*p)).chain([None]) {
         let msgs = vec![
             ChatMessage::user("hi"),
-            build_assistant_message_with_tools_and_reasoning(
-                "hello",
-                Vec::new(),
-                Some("thinking...".to_string()),
-            ),
+            reasoned("hello", Vec::new(), "thinking..."),
         ];
         let out = normalize_replayed_reasoning(msgs, provider, "gpt-4o");
         let expect_echo = provider.is_some_and(|p| exempt.contains(&p));
@@ -35,9 +42,7 @@ fn normalize_replayed_reasoning_echo_set_is_exactly_moonshot_and_deepseek() {
 
 #[test]
 fn normalize_replayed_reasoning_injects_empty_part_on_bare_assistant_for_deepseek() {
-    // DeepSeek thinking mode 400s on ANY assistant message missing
-    // reasoning_content once tools are present — compaction summaries and
-    // turns inherited from a non-reasoning model arrive bare.
+    // DeepSeek thinking 400s on any assistant message without reasoning.
     let msgs = vec![
         ChatMessage::user("hi"),
         ChatMessage::assistant("summary of earlier turns"),
@@ -61,7 +66,7 @@ fn normalize_replayed_reasoning_injects_empty_part_on_bare_assistant_for_deepsee
     );
     assert!(
         !out[2].content.contains_reasoning_content(),
-        "system role untouched"
+        "truncation notice untouched"
     );
 }
 
@@ -75,20 +80,14 @@ fn normalize_replayed_reasoning_does_not_inject_for_moonshot() {
 
 #[test]
 fn normalize_replayed_reasoning_treats_gateway_deepseek_as_deepseek() {
-    // DeepSeek via an OpenAI-wire gateway (OpenRouter-style slug)
-    // resolves provider OpenAI but still needs the DeepSeek contract:
-    // echo kept and bare assistant messages gain the empty part.
+    // A gateway slug resolves to OpenAI but keeps the DeepSeek contract.
     for model in [
         "openai::deepseek/deepseek-v4-pro",
         "openai::deepseek-chat",
         "openai::DeepSeek-V3",
     ] {
         let msgs = vec![
-            build_assistant_message_with_tools_and_reasoning(
-                "hello",
-                Vec::new(),
-                Some("thinking...".to_string()),
-            ),
+            reasoned("hello", Vec::new(), "thinking..."),
             ChatMessage::assistant("bare summary"),
         ];
         let out = normalize_replayed_reasoning(msgs, Some(ProviderName::OpenAI), model);
@@ -105,13 +104,8 @@ fn normalize_replayed_reasoning_treats_gateway_deepseek_as_deepseek() {
 
 #[test]
 fn normalize_replayed_reasoning_still_strips_for_deepseek_distills() {
-    // Distill hosts (Cerebras) 400 ON the echo — the contract
-    // detection must not catch them.
-    let msgs = vec![build_assistant_message_with_tools_and_reasoning(
-        "hello",
-        Vec::new(),
-        Some("thinking...".to_string()),
-    )];
+    // Distill hosts (Cerebras) 400 on the echo.
+    let msgs = vec![reasoned("hello", Vec::new(), "thinking...")];
     let out = normalize_replayed_reasoning(
         msgs,
         Some(ProviderName::OpenAI),
@@ -122,12 +116,7 @@ fn normalize_replayed_reasoning_still_strips_for_deepseek_distills() {
 
 #[test]
 fn normalize_replayed_reasoning_keeps_existing_reasoning_intact_for_deepseek() {
-    // Replayed reasoning must pass through unmodified — no second part.
-    let msgs = vec![build_assistant_message_with_tools_and_reasoning(
-        "hello",
-        Vec::new(),
-        Some("thinking...".to_string()),
-    )];
+    let msgs = vec![reasoned("hello", Vec::new(), "thinking...")];
     let out = normalize_replayed_reasoning(msgs, Some(ProviderName::DeepSeek), "gpt-4o");
     let reasoning: Vec<&str> = out[0]
         .content
@@ -144,11 +133,7 @@ fn normalize_replayed_reasoning_keeps_existing_reasoning_intact_for_deepseek() {
 #[test]
 fn normalize_replayed_reasoning_drops_reasoning_only_message() {
     let msgs = vec![
-        build_assistant_message_with_tools_and_reasoning(
-            "",
-            Vec::new(),
-            Some("only thinking".to_string()),
-        ),
+        reasoned("", Vec::new(), "only thinking"),
         ChatMessage::user("next"),
     ];
     let out = normalize_replayed_reasoning(msgs, None, "gpt-4o");
@@ -158,16 +143,7 @@ fn normalize_replayed_reasoning_drops_reasoning_only_message() {
 
 #[test]
 fn normalize_replayed_reasoning_preserves_tool_calls() {
-    let msgs = vec![build_assistant_message_with_tools_and_reasoning(
-        "",
-        vec![ToolCall {
-            call_id: "call_1".to_string(),
-            fn_name: "bash".to_string(),
-            fn_arguments: serde_json::json!({"command": "ls"}),
-            thought_signatures: None,
-        }],
-        Some("thinking".to_string()),
-    )];
+    let msgs = vec![reasoned("", vec![bash_call("call_1")], "thinking")];
     let out = normalize_replayed_reasoning(msgs, None, "gpt-4o");
     assert_eq!(out.len(), 1);
     assert!(!out[0].content.contains_reasoning_content());
@@ -176,16 +152,7 @@ fn normalize_replayed_reasoning_preserves_tool_calls() {
 
 #[test]
 fn normalize_replayed_reasoning_removes_all_parts_and_keeps_order() {
-    let mut msg = build_assistant_message_with_tools_and_reasoning(
-        "hello",
-        vec![ToolCall {
-            call_id: "call_1".to_string(),
-            fn_name: "bash".to_string(),
-            fn_arguments: serde_json::json!({"command": "ls"}),
-            thought_signatures: None,
-        }],
-        Some("first thought".to_string()),
-    );
+    let mut msg = reasoned("hello", vec![bash_call("call_1")], "first thought");
     msg.content
         .push(ContentPart::ReasoningContent("second thought".to_string()));
     let out = normalize_replayed_reasoning(vec![msg], None, "gpt-4o");
@@ -211,16 +178,7 @@ fn user_text(msg: &ChatMessage) -> String {
 fn assistant_with_calls(ids: &[&str]) -> ChatMessage {
     ChatMessage {
         role: ChatRole::Assistant,
-        content: MessageContent::from_tool_calls(
-            ids.iter()
-                .map(|id| ToolCall {
-                    call_id: id.to_string(),
-                    fn_name: "bash".to_string(),
-                    fn_arguments: serde_json::json!({}),
-                    thought_signatures: None,
-                })
-                .collect(),
-        ),
+        content: MessageContent::from_tool_calls(ids.iter().map(|id| bash_call(id)).collect()),
         options: None,
     }
 }
@@ -247,8 +205,7 @@ fn response_ids(msg: &ChatMessage) -> Vec<String> {
 
 #[test]
 fn normalize_rehomes_interleaved_round_without_synthetics() {
-    // A concurrent writer's row between a tool_use and its results must
-    // not yield synthetics beside real results (dup ids: Anthropic 400).
+    // Synthetics beside real results would duplicate ids: Anthropic 400s.
     let mut msgs = vec![
         ChatMessage::system("sys"),
         ChatMessage::user("do it"),
@@ -261,7 +218,6 @@ fn normalize_rehomes_interleaved_round_without_synthetics() {
     assert_eq!(r.synthesized, 0, "real result exists — no synthetic");
     assert_eq!(r.deduped, 0);
     assert_eq!(r.orphaned, 0);
-    // Round is adjacent again; the notice lands after it.
     assert_eq!(msgs.len(), 5);
     assert_eq!(msgs[2].role, ChatRole::Assistant);
     assert_eq!(msgs[3].role, ChatRole::Tool);
@@ -271,16 +227,13 @@ fn normalize_rehomes_interleaved_round_without_synthetics() {
         Some(ContentPart::ToolResponse(tr)) if tr.content == "real result"
     ));
     assert_eq!(msgs[4].role, ChatRole::User);
-    // Exactly one response for the id across the whole prompt.
     let total: usize = msgs.iter().map(|m| response_ids(m).len()).sum();
     assert_eq!(total, 1, "duplicate tool_result would 400");
 }
 
 #[test]
 fn normalize_rescues_a_tool_round_split_by_force_truncation() {
-    // Force-truncation drops a raw row prefix to fit the window, so it can
-    // cut between a tool_use and its results — the surviving orphan would
-    // 400 the very turn the truncation exists to make servable.
+    // Truncation drops a raw row prefix, so it can split a tool round.
     let full = [
         ChatMessage::user("go"),
         assistant_with_calls(&["call_1"]),
@@ -295,7 +248,6 @@ fn normalize_rescues_a_tool_round_split_by_force_truncation() {
         msgs.iter().all(|m| m.role != ChatRole::Tool),
         "a tool message with no preceding tool_use is a 400"
     );
-    // Reframed, not dropped: the work it recorded is still context.
     assert!(
         msgs.iter()
             .any(|m| m.role == ChatRole::User
@@ -344,8 +296,7 @@ fn normalize_dedupes_duplicate_results_keeping_first() {
 
 #[test]
 fn normalize_reframes_orphan_result_as_user_text() {
-    // A compaction split that summarized away the tool_use leaves a
-    // response the API rejects; keep its content as plain user text.
+    // Compaction can summarize away the tool_use; the API rejects the rest.
     let mut msgs = vec![
         ChatMessage::user("hi"),
         tool_msg(&[("call_gone", "stdout: 42")]),
@@ -381,8 +332,7 @@ fn normalize_is_noop_on_clean_history() {
 
 #[test]
 fn normalize_merges_split_response_messages_in_call_order() {
-    // In-memory rounds carry one Tool message per response; the round
-    // must collapse to a single message ordered by the tool_call list.
+    // In-memory rounds carry one Tool message per response.
     let mut msgs = vec![
         assistant_with_calls(&["call_a", "call_b"]),
         tool_msg(&[("call_b", "rb")]),
@@ -396,10 +346,7 @@ fn normalize_merges_split_response_messages_in_call_order() {
 
 #[test]
 fn normalize_binds_repeated_ids_to_nearest_preceding_round() {
-    // Moonshot-shaped ids repeat across rounds (`functions.bash:0` every
-    // turn). Round 1 has a persisted hole (crash between assistant-row
-    // and results-row); FIFO claiming would hand round 1 the response
-    // that belongs to round 2. Round 2 must keep its own result.
+    // Moonshot reuses ids across rounds; round 1 lost its result in a crash.
     let mut msgs = vec![
         ChatMessage::user("go"),
         assistant_with_calls(&["functions.bash:0"]), // round 1: hole
@@ -410,7 +357,6 @@ fn normalize_binds_repeated_ids_to_nearest_preceding_round() {
     let r = normalize_tool_rounds(&mut msgs);
     assert_eq!(r.synthesized, 1, "only round 1's hole synthesizes");
     assert_eq!(r.deduped, 0);
-    // Layout: user, A1, tool(synth), intermediate, A2, tool(real).
     assert_eq!(msgs.len(), 6);
     assert!(matches!(
         msgs[2].content.parts().first(),
@@ -427,9 +373,7 @@ fn normalize_binds_repeated_ids_to_nearest_preceding_round() {
 
 #[test]
 fn normalize_reframes_leading_stray_instead_of_forward_binding() {
-    // A stray response whose round was summarized away, with its id
-    // reused by a later round (Moonshot indices reset every turn), must
-    // NOT bind forward — that would shadow the round's real result.
+    // Binding the stray forward would shadow the later round's real result.
     let mut msgs = vec![
         tool_msg(&[("functions.bash:0", "stale result")]),
         ChatMessage::user("go again"),
@@ -456,18 +400,7 @@ fn normalize_reframes_leading_stray_instead_of_forward_binding() {
 
 #[test]
 fn normalize_preserves_assistant_message_verbatim() {
-    // The rebuild clones assistant rows wholesale: text + tool_calls +
-    // reasoning + options (cache markers) must survive byte-identical.
-    let mut assistant = build_assistant_message_with_tools_and_reasoning(
-        "some text",
-        vec![ToolCall {
-            call_id: "call_1".to_string(),
-            fn_name: "bash".to_string(),
-            fn_arguments: serde_json::json!({"command": "ls"}),
-            thought_signatures: None,
-        }],
-        Some("thinking...".to_string()),
-    );
+    let mut assistant = reasoned("some text", vec![bash_call("call_1")], "thinking...");
     assistant.options = Some(CacheControl::Ephemeral.into());
     let before = serde_json::to_string(&assistant).unwrap();
 
@@ -481,9 +414,8 @@ fn normalize_preserves_assistant_message_verbatim() {
 }
 
 #[test]
-fn ensure_trailing_user_covers_assistant_and_system_tails() {
-    // Assistant tail = the prefill 400 (e.g. [system, summary] after a
-    // WholeReplace mid-turn compaction).
+fn ensure_trailing_user_appends_only_after_assistant_and_system_tails() {
+    // An assistant tail is a prefill 400.
     let out = ensure_trailing_user(vec![
         ChatMessage::system("sys"),
         ChatMessage::assistant("[COMPACTED HISTORY] summary"),
@@ -494,10 +426,7 @@ fn ensure_trailing_user_covers_assistant_and_system_tails() {
     let sys_only = ensure_trailing_user(vec![ChatMessage::system("sys")]);
     assert_eq!(sys_only.len(), 2);
     assert_eq!(sys_only[1].role, ChatRole::User);
-}
 
-#[test]
-fn ensure_trailing_user_leaves_valid_tails_untouched() {
     let user_tail = vec![ChatMessage::system("s"), ChatMessage::user("q")];
     assert_eq!(ensure_trailing_user(user_tail.clone()).len(), 2);
 
@@ -513,7 +442,6 @@ fn ensure_trailing_user_leaves_valid_tails_untouched() {
 
 #[test]
 fn batch_already_answered_only_for_completed_assistant_tail() {
-    // Answered: trailing assistant with no pending tool_use → skip LLM.
     let answered = vec![
         ChatMessage::system("s"),
         ChatMessage::user("q"),
@@ -521,7 +449,6 @@ fn batch_already_answered_only_for_completed_assistant_tail() {
     ];
     assert!(batch_already_answered(&answered));
 
-    // Pending tool round → the turn died mid-way, must continue.
     let pending = vec![
         ChatMessage::system("s"),
         ChatMessage::user("q"),
@@ -529,11 +456,9 @@ fn batch_already_answered_only_for_completed_assistant_tail() {
     ];
     assert!(!batch_already_answered(&pending));
 
-    // Unanswered user tail → must run the LLM.
     let unanswered = vec![ChatMessage::system("s"), ChatMessage::user("q")];
     assert!(!batch_already_answered(&unanswered));
 
-    // Tool-results tail → mid-round, must continue.
     let tool_tail = vec![
         ChatMessage::system("s"),
         assistant_with_calls(&["c1"]),
@@ -546,8 +471,6 @@ fn batch_already_answered_only_for_completed_assistant_tail() {
 
 #[test]
 fn coalesce_merges_adjacent_user_turns() {
-    // A priority message lands as a user turn right after the previous user
-    // turn (agent produced no output before the interrupt). Merge them.
     let mut msgs = vec![
         ChatMessage::system("sys"),
         ChatMessage::user("first"),
@@ -572,8 +495,6 @@ fn coalesce_folds_three_then_is_noop_when_alternating() {
     assert_eq!(three.len(), 1);
     assert_eq!(user_text(&three[0]), "a|b|c");
 
-    // An assistant turn between users (the common case: partial answer was
-    // saved) leaves the history untouched.
     let mut alt = vec![
         ChatMessage::user("u1"),
         ChatMessage::assistant("a1"),
@@ -585,8 +506,6 @@ fn coalesce_folds_three_then_is_noop_when_alternating() {
 
 #[test]
 fn coalesce_leaves_tool_result_turns_alone() {
-    // assistant(tool_use) → tool(results) → user must not collapse: the
-    // tool turn is role=Tool, so the trailing user turn stands on its own.
     let mut msgs = vec![
         ChatMessage::assistant("calling"),
         ChatMessage::from(ToolResponse::new("call_1", "result")),
@@ -599,9 +518,7 @@ fn coalesce_leaves_tool_result_turns_alone() {
 
 #[test]
 fn coalesce_matches_db_roundtripped_user_messages() {
-    // History round-trips ChatMessage via serde (db::get_history_messages).
-    // Coalesce only fires on ChatRole::User, so a role that didn't survive
-    // the round-trip would silently no-op and reintroduce the bug.
+    // Coalescing keys on ChatRole::User, so the role must survive serde.
     let roundtrip = |s: &str| -> ChatMessage {
         let json = serde_json::to_string(&ChatMessage::user(s)).unwrap();
         serde_json::from_str(&json).unwrap()
@@ -620,7 +537,6 @@ fn coalesce_matches_db_roundtripped_user_messages() {
 fn partial_turn_to_save_decision() {
     use crate::interrupt::InterruptCause::*;
 
-    // Silent merge with streamed text → save it as an assistant turn.
     let saved = partial_turn_to_save(PriorityMessage, "partial answer", "")
         .expect("priority + text must save");
     assert_eq!(saved.role, ChatRole::Assistant);
@@ -630,154 +546,72 @@ fn partial_turn_to_save_decision() {
         .iter()
         .any(|p| matches!(p, ContentPart::Text(t) if t == "partial answer")));
 
-    // Reasoning-only partial still saves (thinking attached, empty text).
     assert!(partial_turn_to_save(PriorityMessage, "", "thinking...").is_some());
 
-    // Nothing streamed yet → nothing to save (coalesce handles alternation).
     assert!(partial_turn_to_save(PriorityMessage, "", "").is_none());
 
-    // Non-silent causes never save here — the framing-notice path owns them.
     assert!(partial_turn_to_save(OperatorStop, "partial", "").is_none());
     assert!(partial_turn_to_save(Terminated, "partial", "").is_none());
 }
 
 #[test]
-fn sanitize_call_id_passes_anthropic_compatible_ids_through() {
-    assert_eq!(sanitize_call_id("toolu_01ABCxyz"), None);
-    assert_eq!(sanitize_call_id("call_abc_123-def"), None);
-    assert_eq!(sanitize_call_id("simple"), None);
-}
-
-#[test]
-fn sanitize_call_id_rewrites_moonshot_shape() {
-    // `functions.<name>:<index>` is the documented Moonshot/Kimi shape.
-    // Anthropic's regex (`^[a-zA-Z0-9_-]+$`) rejects both `.` and `:`.
+fn sanitize_call_id_rewrites_only_ids_outside_anthropics_pattern() {
+    for id in ["toolu_01ABCxyz", "call_abc_123-def", "simple"] {
+        assert_eq!(sanitize_call_id(id), None, "{id}");
+    }
+    // Moonshot's `functions.<name>:<index>` breaks `^[a-zA-Z0-9_-]+$`.
     let out = sanitize_call_id("functions.search:0").expect("moonshot-shape id must be rewritten");
     assert!(out.starts_with("id_"), "got: {out}");
-    // Match the Anthropic regex character set.
     assert!(
         out.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'),
         "rewrite must satisfy Anthropic's regex; got: {out}"
     );
-}
-
-#[test]
-fn sanitize_call_id_is_deterministic() {
-    // ToolCall and its matching ToolResponse (same raw id) must rewrite
-    // to the same new id so the pair stays balanced.
-    let a = sanitize_call_id("functions.search:0").unwrap();
-    let b = sanitize_call_id("functions.search:0").unwrap();
-    assert_eq!(a, b);
-}
-
-#[test]
-fn sanitize_call_id_rewrites_empty_string() {
-    // Empty id is also outside the regex (which requires `+`, not `*`).
-    // Defensive: rewrite rather than pass through.
-    assert!(sanitize_call_id("").is_some());
-}
-
-#[test]
-fn sanitize_tool_call_ids_balances_call_and_response_pair() {
-    // Stored assistant message with a Moonshot-shape ToolCall + matching
-    // tool ToolResponse. After sanitization both ids must equal, or
-    // Anthropic rejects the next turn for unmatched tool_use/tool_result.
-    let raw_id = "functions.bash:0";
-    let assistant = ChatMessage {
-        role: ChatRole::Assistant,
-        content: MessageContent::from_tool_calls(vec![ToolCall {
-            call_id: raw_id.to_string(),
-            fn_name: "bash".to_string(),
-            fn_arguments: serde_json::json!({"command": "ls"}),
-            thought_signatures: None,
-        }]),
-        options: None,
-    };
-    let tool = ChatMessage {
-        role: ChatRole::Tool,
-        content: MessageContent::from_tool_responses(vec![ToolResponse::new(
-            raw_id.to_string(),
-            serde_json::json!({"stdout": "file.txt"}).to_string(),
-        )]),
-        options: None,
-    };
-    let mut messages = vec![assistant, tool];
-    let rewrites = sanitize_tool_call_ids_for_provider(&mut messages, true);
-    assert_eq!(rewrites, 2, "one ToolCall + one ToolResponse rewritten");
-
-    let new_call_id = match &messages[0].content.parts()[0] {
-        ContentPart::ToolCall(tc) => tc.call_id.clone(),
-        _ => panic!("expected ToolCall"),
-    };
-    let new_response_id = match &messages[1].content.parts()[0] {
-        ContentPart::ToolResponse(tr) => tr.call_id.clone(),
-        _ => panic!("expected ToolResponse"),
-    };
     assert_eq!(
-        new_call_id, new_response_id,
-        "ToolCall.call_id and ToolResponse.call_id must rewrite to the same value to stay paired",
+        sanitize_call_id("functions.search:0"),
+        Some(out),
+        "deterministic"
     );
-    assert!(new_call_id.starts_with("id_"));
-    assert_ne!(new_call_id, raw_id);
+    assert!(
+        sanitize_call_id("").is_some(),
+        "empty id is outside the pattern"
+    );
 }
 
-#[test]
-fn sanitize_tool_call_ids_skips_non_anthropic_target() {
-    // Kimi-shaped id must be untouched (no rewrite counted, no log)
-    // when target provider isn't Anthropic — Kimi accepts its own shapes.
-    let raw_id = "functions.bash:0";
-    let assistant = ChatMessage {
-        role: ChatRole::Assistant,
-        content: MessageContent::from_tool_calls(vec![ToolCall {
-            call_id: raw_id.to_string(),
-            fn_name: "bash".to_string(),
-            fn_arguments: serde_json::json!({"command": "ls"}),
-            thought_signatures: None,
-        }]),
-        options: None,
-    };
-    let mut messages = vec![assistant];
-    let rewrites = sanitize_tool_call_ids_for_provider(&mut messages, false);
-    assert_eq!(rewrites, 0, "non-Anthropic target must not rewrite");
-    match &messages[0].content.parts()[0] {
-        ContentPart::ToolCall(tc) => {
-            assert_eq!(
-                tc.call_id, raw_id,
-                "id left untouched for a non-Anthropic target"
-            )
-        }
-        _ => panic!("expected ToolCall"),
+fn first_id(msg: &ChatMessage) -> String {
+    match &msg.content.parts()[0] {
+        ContentPart::ToolCall(tc) => tc.call_id.clone(),
+        ContentPart::ToolResponse(tr) => tr.call_id.clone(),
+        other => panic!("expected a tool part, got {other:?}"),
     }
 }
 
 #[test]
-fn sanitize_tool_call_ids_is_noop_on_clean_history() {
-    let assistant = ChatMessage {
-        role: ChatRole::Assistant,
-        content: MessageContent::from_tool_calls(vec![ToolCall {
-            call_id: "toolu_01ABCxyz".to_string(),
-            fn_name: "bash".to_string(),
-            fn_arguments: serde_json::json!({}),
-            thought_signatures: None,
-        }]),
-        options: None,
-    };
-    let tool = ChatMessage {
-        role: ChatRole::Tool,
-        content: MessageContent::from_tool_responses(vec![ToolResponse::new(
-            "toolu_01ABCxyz".to_string(),
-            "{}".to_string(),
-        )]),
-        options: None,
-    };
-    let mut messages = vec![assistant, tool];
+fn sanitize_tool_call_ids_keeps_pairs_balanced_for_anthropic_only() {
+    let raw_id = "functions.bash:0";
+    let mut messages = vec![assistant_with_calls(&[raw_id]), tool_msg(&[(raw_id, "ok")])];
+    assert_eq!(
+        sanitize_tool_call_ids_for_provider(&mut messages, true),
+        2,
+        "one ToolCall + one ToolResponse rewritten"
+    );
+    let new_id = first_id(&messages[0]);
+    assert_eq!(new_id, first_id(&messages[1]), "pair must stay matched");
+    assert!(new_id.starts_with("id_"));
+    assert_ne!(new_id, raw_id);
+
+    let mut kimi = vec![assistant_with_calls(&[raw_id])];
+    assert_eq!(sanitize_tool_call_ids_for_provider(&mut kimi, false), 0);
+    assert_eq!(
+        first_id(&kimi[0]),
+        raw_id,
+        "non-Anthropic target keeps its ids"
+    );
+
+    let clean = "toolu_01ABCxyz";
+    let mut messages = vec![assistant_with_calls(&[clean]), tool_msg(&[(clean, "{}")])];
     assert_eq!(sanitize_tool_call_ids_for_provider(&mut messages, true), 0);
-    // Ids unchanged.
-    match &messages[0].content.parts()[0] {
-        ContentPart::ToolCall(tc) => assert_eq!(tc.call_id, "toolu_01ABCxyz"),
-        _ => panic!("expected ToolCall"),
-    };
+    assert_eq!(first_id(&messages[0]), clean);
 }
 
 #[test]

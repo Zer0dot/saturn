@@ -1,337 +1,174 @@
 //! Dispatcher pause flag: pause/resume flip the shared flag and emit SSE
-//! (idempotent — repeat calls don't re-emit), status reports it, and the
+//! (idempotent: repeat calls don't re-emit), status reports it, and the
 //! dispatcher loop's top-of-tick gate observes it.
 
-use axum::body::Body;
-use axum::http::{Method, Request, StatusCode};
+use axum::http::{Method, StatusCode};
+use saturn::db::{self, AgentStatus};
 use saturn::events::SystemEvent;
-use tower::ServiceExt;
+use serde_json::json;
+use std::time::Duration;
+use tokio::sync::broadcast;
 
-use crate::common::{body_json, get_req as get, req};
+use crate::common::{
+    agent_row, create_test_agent, create_test_message, drain, exec, llm_requests, mock_llm,
+    openai_chat_sse, scalar, test_app, test_config, test_executor, wait_until, Api, WAIT_DEADLINE,
+};
+use crate::support::{app_as, attached_integration, dispatcher_deps};
 
-fn post(uri: &str, cookie: &str) -> Request<Body> {
-    req(Method::POST, uri, cookie)
-}
+const PAUSE: &str = "/api/v1/dispatcher/pause";
+const RESUME: &str = "/api/v1/dispatcher/resume";
+const STATUS: &str = "/api/v1/dispatcher/status";
 
-#[tokio::test]
-async fn pause_handler_flips_flag_and_emits_sse() {
-    let (app, _pool, events_tx) = crate::common::test_app_with_events().await;
-    let cookie = crate::common::make_test_cookie(&app, "test_user")
-        .await
-        .unwrap();
-    let mut rx = events_tx.subscribe();
-
-    let resp = app
-        .clone()
-        .oneshot(post("/api/v1/dispatcher/pause", &cookie))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = body_json(resp).await;
-    assert_eq!(body["paused"], true);
-    assert!(body["paused_since"].is_number());
-
-    // SSE event fires with the same paused_since.
-    let mut saw_paused = false;
-    while let Ok(Ok(ev)) =
-        tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv()).await
-    {
-        if let SystemEvent::DispatcherPaused { paused_since } = ev {
-            assert_eq!(paused_since, body["paused_since"].as_i64().unwrap());
-            saw_paused = true;
-            break;
-        }
-    }
-    assert!(saw_paused, "DispatcherPaused SSE must fire on first pause");
-
-    let resp = app
-        .oneshot(get("/api/v1/dispatcher/status", &cookie))
-        .await
-        .unwrap();
-    let status = body_json(resp).await;
-    assert_eq!(status["paused"], true);
-    assert!(status["paused_since"].is_number());
-}
-
-#[tokio::test]
-async fn resume_handler_clears_flag_and_emits_sse() {
-    let (app, _pool, events_tx) = crate::common::test_app_with_events().await;
-    let cookie = crate::common::make_test_cookie(&app, "test_user")
-        .await
-        .unwrap();
-
-    app.clone()
-        .oneshot(post("/api/v1/dispatcher/pause", &cookie))
-        .await
-        .unwrap();
-
-    let mut rx = events_tx.subscribe();
-    let resp = app
-        .clone()
-        .oneshot(post("/api/v1/dispatcher/resume", &cookie))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = body_json(resp).await;
-    assert_eq!(body["paused"], false);
-
-    let mut saw_resumed = false;
-    while let Ok(Ok(ev)) =
-        tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv()).await
-    {
-        if matches!(ev, SystemEvent::DispatcherResumed {}) {
-            saw_resumed = true;
-            break;
-        }
-    }
-    assert!(
-        saw_resumed,
-        "DispatcherResumed SSE must fire on resume after pause"
-    );
-
-    let resp = app
-        .oneshot(get("/api/v1/dispatcher/status", &cookie))
-        .await
-        .unwrap();
-    let status = body_json(resp).await;
-    assert_eq!(status["paused"], false);
-    assert!(status["paused_since"].is_null());
-}
-
-#[tokio::test]
-async fn pause_is_idempotent_and_does_not_double_emit() {
-    let (app, _pool, events_tx) = crate::common::test_app_with_events().await;
-    let cookie = crate::common::make_test_cookie(&app, "test_user")
-        .await
-        .unwrap();
-
-    // Subscribe before the first pause so its event is caught.
-    let mut rx = events_tx.subscribe();
-    app.clone()
-        .oneshot(post("/api/v1/dispatcher/pause", &cookie))
-        .await
-        .unwrap();
-    let _first = tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv())
-        .await
-        .unwrap()
-        .unwrap();
-
-    let resp = app
-        .clone()
-        .oneshot(post("/api/v1/dispatcher/pause", &cookie))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = body_json(resp).await;
-    assert_eq!(body["paused"], true);
-
-    let second = tokio::time::timeout(std::time::Duration::from_millis(100), rx.recv()).await;
-    assert!(
-        second.is_err(),
-        "second pause MUST NOT emit DispatcherPaused (got: {:?})",
-        second
-    );
-}
-
-#[tokio::test]
-async fn resume_is_idempotent_and_does_not_double_emit() {
-    let (app, _pool, events_tx) = crate::common::test_app_with_events().await;
-    let cookie = crate::common::make_test_cookie(&app, "test_user")
-        .await
-        .unwrap();
-
-    // Resume without a prior pause is a no-op.
-    let mut rx = events_tx.subscribe();
-    let resp = app
-        .clone()
-        .oneshot(post("/api/v1/dispatcher/resume", &cookie))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-
-    let attempt = tokio::time::timeout(std::time::Duration::from_millis(100), rx.recv()).await;
-    assert!(
-        attempt.is_err(),
-        "resume-without-pause MUST NOT emit DispatcherResumed (got: {:?})",
-        attempt
-    );
-}
-
-#[tokio::test]
-async fn status_endpoint_reports_initial_and_paused_state() {
-    let (app, _pool, _events_tx) = crate::common::test_app_with_events().await;
-    let cookie = crate::common::make_test_cookie(&app, "test_user")
-        .await
-        .unwrap();
-
-    let resp = app
-        .clone()
-        .oneshot(get("/api/v1/dispatcher/status", &cookie))
-        .await
-        .unwrap();
-    let initial = body_json(resp).await;
-    assert_eq!(initial["paused"], false);
-    assert!(initial["paused_since"].is_null());
-
-    app.clone()
-        .oneshot(post("/api/v1/dispatcher/pause", &cookie))
-        .await
-        .unwrap();
-    let resp = app
-        .oneshot(get("/api/v1/dispatcher/status", &cookie))
-        .await
-        .unwrap();
-    let paused = body_json(resp).await;
-    assert_eq!(paused["paused"], true);
-    assert!(paused["paused_since"].is_number());
-    let since = paused["paused_since"].as_i64().unwrap();
-    let now = chrono::Utc::now().timestamp();
-    assert!((now - since).abs() < 5, "paused_since within 5s of now");
-}
-
-#[tokio::test]
-async fn pause_resume_round_trip_preserves_state_machine() {
-    // pause → resume → pause must re-emit: each flip from unpaused is real.
-    let (app, _pool, events_tx) = crate::common::test_app_with_events().await;
-    let cookie = crate::common::make_test_cookie(&app, "test_user")
-        .await
-        .unwrap();
-    let mut rx = events_tx.subscribe();
-
-    app.clone()
-        .oneshot(post("/api/v1/dispatcher/pause", &cookie))
-        .await
-        .unwrap();
-    app.clone()
-        .oneshot(post("/api/v1/dispatcher/resume", &cookie))
-        .await
-        .unwrap();
-    app.clone()
-        .oneshot(post("/api/v1/dispatcher/pause", &cookie))
-        .await
-        .unwrap();
-
-    let mut paused_count = 0;
-    let mut resumed_count = 0;
-    while let Ok(Ok(ev)) =
-        tokio::time::timeout(std::time::Duration::from_millis(150), rx.recv()).await
-    {
-        match ev {
-            SystemEvent::DispatcherPaused { .. } => paused_count += 1,
-            SystemEvent::DispatcherResumed {} => resumed_count += 1,
+/// `(kind, paused_since)` of every pause/resume event queued on `rx`.
+fn control_events(rx: &mut broadcast::Receiver<SystemEvent>) -> Vec<(&'static str, Option<i64>)> {
+    let mut events = Vec::new();
+    for event in drain(rx) {
+        match event {
+            SystemEvent::DispatcherPaused { paused_since } => {
+                events.push(("paused", Some(paused_since)))
+            }
+            SystemEvent::DispatcherResumed {} => events.push(("resumed", None)),
             _ => {}
         }
     }
-    assert_eq!(
-        paused_count, 2,
-        "expected 2 DispatcherPaused events (pause #1 + pause #2)"
-    );
-    assert_eq!(resumed_count, 1, "expected 1 DispatcherResumed event");
+    events
 }
 
+/// Walks the pause state machine. Every step asserts the response, and that
+/// exactly the expected SSE (none on a no-op flip) was emitted.
 #[tokio::test]
-async fn dispatcher_control_default_starts_unpaused() {
-    // Restart must imply unpaused — locks the default.
-    let ctrl = saturn::api::DispatcherControl::default();
-    assert!(!ctrl.paused);
-    assert!(ctrl.paused_since.is_none());
+async fn pause_resume_status_state_machine_emits_once_per_real_flip() {
+    let (app, _pool, events) = crate::common::test_app_with_events().await;
+    let api = Api::login(&app, "test_user").await;
+    let mut rx = events.subscribe();
+
+    for (method, uri, paused, emits, why) in [
+        (Method::GET, STATUS, false, None, "initial status"),
+        (
+            Method::POST,
+            RESUME,
+            false,
+            None,
+            "resume without pause is a no-op",
+        ),
+        (Method::POST, PAUSE, true, Some("paused"), "first pause"),
+        (Method::GET, STATUS, true, None, "status while paused"),
+        (
+            Method::POST,
+            PAUSE,
+            true,
+            None,
+            "second pause is idempotent",
+        ),
+        (
+            Method::POST,
+            RESUME,
+            false,
+            Some("resumed"),
+            "resume after pause",
+        ),
+        (Method::GET, STATUS, false, None, "status after resume"),
+        (
+            Method::POST,
+            PAUSE,
+            true,
+            Some("paused"),
+            "pause after resume re-emits",
+        ),
+    ] {
+        let body = api.call(method, uri, None).await.ok();
+        assert_eq!(body["paused"], paused, "{why}");
+        let since = body["paused_since"].as_i64();
+        if paused {
+            let since = since.unwrap_or_else(|| panic!("{why}: paused_since is a number"));
+            let now = chrono::Utc::now().timestamp();
+            assert!((now - since).abs() < 5, "{why}: paused_since within 5s");
+        } else {
+            assert!(body["paused_since"].is_null(), "{why}: paused_since null");
+        }
+        let expected: Vec<_> = emits.map(|kind| (kind, since)).into_iter().collect();
+        assert_eq!(control_events(&mut rx), expected, "{why}");
+    }
 }
 
+/// A paused loop neither fires due schedules nor dispatches queued work;
+/// resuming does both.
 #[tokio::test]
-async fn paused_dispatcher_does_not_dispatch_queued_agents() {
-    // Mirrors the loop's gate: paused means list_ready_agents never runs.
-    let pool = crate::common::test_pool().await;
-    let agent = crate::common::create_test_agent(&pool, "victim", None).await;
-    crate::common::create_test_message(&pool, &agent.id, "queued work").await;
-
-    let ctrl = std::sync::Arc::new(std::sync::Mutex::new(saturn::api::DispatcherControl {
-        paused: true,
-        paused_since: Some(0),
-    }));
-
-    let dispatchable = if ctrl.lock().unwrap().paused {
-        Vec::new()
-    } else {
-        saturn::db::list_ready_agents(&pool).await.unwrap()
+async fn paused_dispatcher_dispatches_nothing_until_resumed() {
+    const MODEL: &str = "openai::gpt-4o";
+    let (api, state) = app_as(test_config(), "test_user").await;
+    api.call(Method::POST, PAUSE, None).await.ok();
+    let pool = &state.pool;
+    let agent = create_test_agent(pool, "victim", None).await;
+    exec(
+        pool,
+        "UPDATE agents SET model = ? WHERE id = ?",
+        &[MODEL, &agent.id],
+    )
+    .await;
+    let message = create_test_message(pool, &agent.id, "queued work").await;
+    let config = json!({"oneshot":true,"message":"due","ephemeral":false});
+    let schedule = attached_integration(pool, &agent.id, "schedule", "due", config).await;
+    let due = chrono::Utc::now().timestamp() - 1;
+    db::set_integration_next_fire_at(pool, &schedule.id, due)
+        .await
+        .unwrap();
+    let fired = || async {
+        let sql = "SELECT COUNT(*) FROM messages WHERE to_agent = ? AND payload LIKE ?";
+        scalar::<i64>(pool, sql, &[&agent.id, "[trigger:schedule:%"]).await
     };
+    let server = mock_llm(vec![openai_chat_sse("done", &[]); 2]).await;
+    let ctx = test_executor(&state, MODEL, &format!("{}/", server.uri()));
+    let mut config = (*state.config).clone();
+    config.dispatcher.poll_interval_ms = 10;
+    config.skills.enabled = false;
+    let deps = dispatcher_deps(&state, &ctx, config);
+    let dispatcher = tokio::spawn(saturn::dispatcher::run_dispatcher(deps));
+
+    // Negative wait: ~30 poll intervals in which a paused loop must stay idle.
+    tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(
-        dispatchable.is_empty(),
-        "paused dispatcher must not see queued agents as dispatchable"
+        llm_requests(&server).await.is_empty(),
+        "paused: no turn ran"
     );
+    assert_eq!(agent_row(pool, &agent.id).await.status, AgentStatus::Idle);
+    let queued = db::get_message(pool, &message.id).await.unwrap();
+    assert!(!queued.unwrap().processed, "paused: message stays queued");
+    assert_eq!(fired().await, 0, "paused: due schedule does not fire");
 
-    ctrl.lock().unwrap().paused = false;
-    let dispatchable = if ctrl.lock().unwrap().paused {
-        Vec::new()
-    } else {
-        saturn::db::list_ready_agents(&pool).await.unwrap()
-    };
+    api.call(Method::POST, RESUME, None).await.ok();
+    wait_until(
+        "resumed loop fires the schedule and dispatches the queued turn",
+        WAIT_DEADLINE,
+        || async {
+            let delivered = db::get_message(pool, &message.id).await.unwrap();
+            let idle = agent_row(pool, &agent.id).await.status == AgentStatus::Idle;
+            delivered.unwrap().processed && idle && fired().await == 1
+        },
+    )
+    .await;
     assert_eq!(
-        dispatchable.len(),
-        1,
-        "unpaused dispatcher must see the queued agent"
+        llm_requests(&server).await.len(),
+        2,
+        "schedule turn + queued turn"
     );
-    assert_eq!(dispatchable[0].agent.id, agent.id);
+    // Abort only after DB assertions: cancelling an in-flight query on this
+    // single-connection :memory: pool can discard the database connection.
+    dispatcher.abort();
+    let _ = dispatcher.await;
 }
 
-#[tokio::test]
-async fn paused_dispatcher_skips_scheduler_tick() {
-    // All dispatcher steps share one pause gate; this pins the scheduler step.
-    use saturn::config::WorkspaceConfig;
-    use saturn::events::SystemEvent;
-    use saturn::scheduler;
-    use tokio::sync::broadcast;
-
-    let pool = crate::common::test_pool().await;
-    let (events_tx, _events_rx) = broadcast::channel::<SystemEvent>(64);
-    let interrupt_map = crate::common::empty_interrupt_map();
-    let workspace = WorkspaceConfig::default();
-
-    let ctrl = std::sync::Arc::new(std::sync::Mutex::new(saturn::api::DispatcherControl {
-        paused: true,
-        paused_since: Some(0),
-    }));
-
-    let fired = if ctrl.lock().unwrap().paused {
-        0
-    } else {
-        scheduler::tick(&pool, &events_tx, &interrupt_map, &workspace)
-            .await
-            .unwrap()
-    };
-    assert_eq!(fired, 0, "paused dispatcher must not run scheduler::tick");
-}
-
+/// Dispatcher control is never mounted public.
 #[tokio::test]
 async fn pause_endpoints_require_auth() {
-    // No cookie → 401; locks that dispatcher control isn't mounted public.
-    let (app, _pool) = crate::common::test_app().await;
-
-    for uri in [
-        "/api/v1/dispatcher/pause",
-        "/api/v1/dispatcher/resume",
-        "/api/v1/dispatcher/status",
+    let (app, _pool) = test_app().await;
+    let anon = Api::anon(&app);
+    for (method, uri) in [
+        (Method::POST, PAUSE),
+        (Method::POST, RESUME),
+        (Method::GET, STATUS),
     ] {
-        let method = if uri.ends_with("status") {
-            Method::GET
-        } else {
-            Method::POST
-        };
-        let resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method(method)
-                    .uri(uri)
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            resp.status(),
-            StatusCode::UNAUTHORIZED,
-            "{} must require auth",
-            uri
-        );
+        let status = anon.call(method, uri, None).await.status;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{uri} must require auth");
     }
 }

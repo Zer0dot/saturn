@@ -28,14 +28,10 @@ impl std::fmt::Debug for CredentialKey {
     }
 }
 
-/// Errors from credential decryption; encryption is infallible given a valid
-/// key (a failure here would mean a bug in the crypto crate, not bad input).
 #[derive(Debug, thiserror::Error)]
 pub enum CryptoError {
-    /// Blob shorter than the 12-byte nonce prefix — DB corruption or wrong format.
     #[error("encrypted blob too short: expected at least 12 bytes, got {0}")]
     BlobTooShort(usize),
-    /// AEAD tag check failed — tampered blob or wrong key.
     #[error("authentication failed: ciphertext tampered or wrong key")]
     AuthFailed,
 }
@@ -73,18 +69,14 @@ pub fn decrypt(key: &CredentialKey, blob: &[u8]) -> Result<String, CryptoError> 
 pub enum AuthKind {
     None,
     Bearer,
-    /// `Authorization: Bot <token>` (Discord-style); same shape as Bearer, diff prefix.
+    /// `Authorization: Bot <token>` (Discord-style).
     Bot,
     ApiKey,
     Basic,
 }
 
-/// Applies a decrypted credential to a `reqwest::RequestBuilder`; the plaintext
-/// lives only on this stack — never returned or logged.
-///
-/// `None`/no value: unchanged. `Bearer`: `Authorization: Bearer <v>`. `Bot`:
-/// `Authorization: Bot <v>` (Discord-style). `ApiKey`: `Authorization: <v>`.
-/// `Basic`: expects `"user:password"`, else user with no password.
+/// Applies a decrypted credential; the plaintext is never returned or logged.
+/// `Basic` expects `"user:password"`, else a user with no password.
 pub fn apply_auth(
     builder: reqwest::RequestBuilder,
     kind: AuthKind,
@@ -106,49 +98,23 @@ pub fn apply_auth(
 mod auth_kind_tests {
     use super::*;
 
-    /// Locks `Authorization: Bot <token>` (Discord-style) on the real built request.
     #[test]
-    fn apply_auth_bot_writes_authorization_bot_header() {
-        let client = reqwest::Client::new();
-        let builder = client.get("http://example.com/x");
-        let builder = apply_auth(
-            builder,
-            AuthKind::Bot,
-            Some("MTIzNDU2Nzg5MA.GabCdE.fakeDiscordToken"),
-        );
-        let req = builder.build().expect("build request");
-        let header = req
-            .headers()
-            .get("authorization")
-            .expect("Authorization header set")
-            .to_str()
-            .expect("header is ascii");
-        assert_eq!(header, "Bot MTIzNDU2Nzg5MA.GabCdE.fakeDiscordToken");
-    }
-
-    /// Regression: `Bot` must not bleed into the Bearer prefix or vice versa.
-    #[test]
-    fn apply_auth_bearer_still_writes_bearer_prefix() {
-        let client = reqwest::Client::new();
-        let builder = client.get("http://example.com/x");
-        let builder = apply_auth(builder, AuthKind::Bearer, Some("sk-token"));
-        let req = builder.build().expect("build request");
-        let header = req
-            .headers()
-            .get("authorization")
-            .expect("Authorization header set")
-            .to_str()
-            .expect("header is ascii");
-        assert_eq!(header, "Bearer sk-token");
-    }
-
-    /// `Bot` + `None` is a no-op, matching every kind's no-value contract.
-    #[test]
-    fn apply_auth_bot_with_no_value_is_noop() {
-        let client = reqwest::Client::new();
-        let builder = client.get("http://example.com/x");
-        let builder = apply_auth(builder, AuthKind::Bot, None);
-        let req = builder.build().expect("build request");
-        assert!(req.headers().get("authorization").is_none());
+    fn apply_auth_writes_each_kind_prefix_on_the_built_request() {
+        let token = "MTIzNDU2Nzg5MA.GabCdE.fakeDiscordToken";
+        for (kind, value, want) in [
+            (AuthKind::Bot, Some(token), Some(format!("Bot {token}"))),
+            (
+                AuthKind::Bearer,
+                Some("sk-token"),
+                Some("Bearer sk-token".into()),
+            ),
+            (AuthKind::Bot, None, None),
+        ] {
+            let builder = reqwest::Client::new().get("http://example.com/x");
+            let req = apply_auth(builder, kind, value).build().unwrap();
+            let header = req.headers().get("authorization");
+            let header = header.map(|h| h.to_str().unwrap().to_string());
+            assert_eq!(header, want, "{kind:?} {value:?}");
+        }
     }
 }

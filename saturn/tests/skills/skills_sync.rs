@@ -1,166 +1,100 @@
-//! Tests for synchronous `use_skill` support: the blocking poll helper
-//! (`skills::sync_wait::block_for_skill_result`) and the boot-time orphan
-//! reaper query (`db::pending_skill_fork_ids`). The full tool path (parking,
-//! inbox suppression) is exercised through the executor at runtime; these lock
-//! the DB-observable mechanics the tool relies on.
+//! Synchronous `use_skill` mechanics: the blocking poll helper
+//! (`block_for_skill_result`) and the boot-time orphan reaper query
+//! (`db::pending_skill_fork_ids`).
 
-use saturn::db::{self, MessageSender};
+use crate::common::{ask_callback, create_test_agent, create_test_callback, fork, test_pool};
+use saturn::db::{self, Agent, MessageSender};
 use saturn::skills::sync_wait::{block_for_skill_result, SkillBlockOutcome};
+use sqlx::SqlitePool;
 use std::time::Duration;
 
-use crate::common::{create_test_agent, create_test_callback, test_pool};
+#[derive(Clone, Copy)]
+enum Resolve {
+    Fulfil,
+    Fail,
+    Never,
+}
 
 #[tokio::test]
-async fn block_returns_payload_when_callback_is_fulfilled() {
-    let pool = test_pool().await;
-    let asker = create_test_agent(&pool, "asker", None).await;
-    let fork = create_test_agent(&pool, "skill-fork", None).await;
-    let cb = create_test_callback(&pool, &asker.id, Some(&fork.id), 60).await;
+async fn block_returns_the_callback_outcome_or_times_out() {
+    type Expect = fn(&SkillBlockOutcome) -> bool;
+    let cases: [(Resolve, Duration, Expect, &str); 3] = [
+        (
+            Resolve::Fulfil,
+            Duration::from_secs(5),
+            |outcome| matches!(outcome, SkillBlockOutcome::Fulfilled(Some(p)) if p == "the answer"),
+            "a fulfilled callback must surface its payload",
+        ),
+        (
+            Resolve::Fail,
+            Duration::from_secs(5),
+            |outcome| matches!(outcome, SkillBlockOutcome::Failed),
+            "a failed callback must surface as Failed",
+        ),
+        (
+            Resolve::Never,
+            Duration::from_millis(120),
+            |outcome| matches!(outcome, SkillBlockOutcome::TimedOut),
+            "a never-resolved callback must time out",
+        ),
+    ];
+    for (resolve, backstop, expected, why) in cases {
+        let pool = test_pool().await;
+        let asker = create_test_agent(&pool, "asker", None).await;
+        let fork = create_test_agent(&pool, "skill-fork", None).await;
+        let cb = create_test_callback(&pool, &asker.id, Some(&fork.id), 60).await;
+        let (resolver, id) = (pool.clone(), cb.id.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            match resolve {
+                Resolve::Fulfil => {
+                    db::set_callback_response_payload(&resolver, &id, "the answer")
+                        .await
+                        .unwrap();
+                    db::fulfill_callback(&resolver, &id).await.unwrap();
+                }
+                Resolve::Fail => {
+                    db::fail_callback(&resolver, &id, "message_deleted")
+                        .await
+                        .unwrap();
+                }
+                Resolve::Never => {}
+            }
+        });
 
-    let pool2 = pool.clone();
-    let cb_id = cb.id.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(40)).await;
-        db::set_callback_response_payload(&pool2, &cb_id, "the answer")
-            .await
-            .unwrap();
-        db::fulfill_callback(&pool2, &cb_id).await.unwrap();
-    });
-
-    let outcome = block_for_skill_result(
-        &pool,
-        &cb.id,
-        Duration::from_secs(5),
-        Duration::from_millis(15),
-    )
-    .await;
-
-    match outcome {
-        SkillBlockOutcome::Fulfilled(Some(p)) => assert_eq!(p, "the answer"),
-        other => panic!("expected Fulfilled(\"the answer\"), got {:?}", other),
+        let poll = Duration::from_millis(15);
+        let outcome = block_for_skill_result(&pool, &cb.id, backstop, poll).await;
+        assert!(expected(&outcome), "{why}, got {outcome:?}");
     }
 }
 
-#[tokio::test]
-async fn block_returns_failed_when_callback_fails() {
-    let pool = test_pool().await;
-    let asker = create_test_agent(&pool, "asker", None).await;
-    let fork = create_test_agent(&pool, "skill-fork", None).await;
-    let cb = create_test_callback(&pool, &asker.id, Some(&fork.id), 60).await;
-
-    let pool2 = pool.clone();
-    let cb_id = cb.id.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(40)).await;
-        db::fail_callback(&pool2, &cb_id, "message_deleted")
-            .await
-            .unwrap();
-    });
-
-    let outcome = block_for_skill_result(
-        &pool,
-        &cb.id,
-        Duration::from_secs(5),
-        Duration::from_millis(15),
-    )
-    .await;
-
-    assert!(
-        matches!(outcome, SkillBlockOutcome::Failed),
-        "a failed callback must surface as Failed, got {:?}",
-        outcome
-    );
-}
-
-#[tokio::test]
-async fn block_times_out_when_callback_stays_pending() {
-    let pool = test_pool().await;
-    let asker = create_test_agent(&pool, "asker", None).await;
-    let fork = create_test_agent(&pool, "skill-fork", None).await;
-    let cb = create_test_callback(&pool, &asker.id, Some(&fork.id), 60).await;
-
-    // Never resolve it; the backstop must fire.
-    let outcome = block_for_skill_result(
-        &pool,
-        &cb.id,
-        Duration::from_millis(120),
-        Duration::from_millis(15),
-    )
-    .await;
-
-    assert!(
-        matches!(outcome, SkillBlockOutcome::TimedOut),
-        "a never-resolved callback must time out, got {:?}",
-        outcome
-    );
-}
-
-// Builds a real skill fork: ephemeral_parent_id set, callback question =
-// `skill:<name>` (matches spawn_skill_fork). Returns (fork_id, callback_id).
-async fn make_skill_fork(
-    pool: &saturn::db::SqlitePool,
-    asker_id: &str,
-    name: &str,
-) -> (String, String) {
-    let fork = db::create_ephemeral_agent(
-        pool,
-        &format!("{} (skill)", name),
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        asker_id, // ephemeral_parent_id (host)
-        None,     // isolated: no inherited snapshot
-    )
-    .await
-    .unwrap();
-    let cb = db::create_callback(
-        pool,
-        db::NewCallback {
-            question: Some(&format!("skill:{}", name)),
-            ..db::NewCallback::new(
-                &MessageSender::Agent(asker_id.to_string()),
-                Some(&fork.id),
-                60,
-            )
-        },
-    )
-    .await
-    .unwrap();
-    db::set_agent_spawn_callback_id(pool, &fork.id, &cb.id)
+/// A pinned skill fork of `host`, as `spawn_skill_fork` builds it: an
+/// isolated ephemeral child whose callback asks `skill:<name>`. Returns the
+/// fork id and callback id.
+async fn make_skill_fork(pool: &SqlitePool, host: &Agent, name: &str) -> (String, String) {
+    let child = fork(pool, &format!("{name} (skill)"), host, None).await;
+    let asker = MessageSender::Agent(host.id.clone());
+    let question = format!("skill:{name}");
+    let cb = ask_callback(pool, &asker, Some(&child.id), 60, &question).await;
+    db::set_agent_spawn_callback_id(pool, &child.id, &cb.id)
         .await
         .unwrap();
-    (fork.id, cb.id)
+    (child.id, cb.id)
 }
 
 #[tokio::test]
 async fn pending_skill_fork_ids_returns_only_pending_skill_forks() {
     let pool = test_pool().await;
     let asker = create_test_agent(&pool, "asker", None).await;
-
-    // (1) A real pending skill fork → should be reaped.
-    let (skill_fork_id, _) = make_skill_fork(&pool, &asker.id, "summarize").await;
-
-    // (2) Pinned fork, callback fulfilled → not pending, must NOT reap.
-    let (_, done_cb) = make_skill_fork(&pool, &asker.id, "done").await;
+    let (skill_fork_id, _) = make_skill_fork(&pool, &asker, "summarize").await;
+    // A pinned fork whose callback is fulfilled is no longer pending.
+    let (_, done_cb) = make_skill_fork(&pool, &asker, "done").await;
     db::fulfill_callback(&pool, &done_cb).await.unwrap();
-
-    // (3) Structural exclusion: a NON-ephemeral agent whose pending callback
-    // question merely starts "skill:" must NOT be reaped (not a pinned fork).
+    // A non-ephemeral target whose question merely starts "skill:" is no fork.
     let plain = create_test_agent(&pool, "plain-target", None).await;
-    db::create_callback(
-        &pool,
-        db::NewCallback {
-            question: Some("skill: which one should I learn next?"),
-            ..db::NewCallback::new(&MessageSender::Agent(asker.id.clone()), Some(&plain.id), 60)
-        },
-    )
-    .await
-    .unwrap();
-
-    // (4) A plain (non-skill) pending callback → must NOT reap.
+    let sender = MessageSender::Agent(asker.id.clone());
+    let question = "skill: which one should I learn next?";
+    ask_callback(&pool, &sender, Some(&plain.id), 60, question).await;
     create_test_callback(&pool, &asker.id, Some(&plain.id), 60).await;
 
     let ids = db::pending_skill_fork_ids(&pool).await.unwrap();

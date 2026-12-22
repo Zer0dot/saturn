@@ -102,7 +102,7 @@ impl Binding<'_> {
         if !matches!(rx.recv().await, Some(Event::Ready)) {
             return Err("Slack handshake failed".into());
         }
-        let row = db::get_integration(self.ctx.pool, &self.watcher.id)
+        let row = db::get_integration(&self.ctx.pool, &self.watcher.id)
             .await
             .map_err(|_| UNAVAILABLE)?
             .ok_or(CHANGED)?;
@@ -239,24 +239,11 @@ impl Inbox<'_> {
         ) else {
             return Ok(());
         };
-        let Some(root) = super::slack::thread(item) else {
+        let Some(root) = super::slack::human_message_root(item, self.team, self.bot) else {
             return Ok(());
         };
-        if !valid_id(user, "UW")
-            || user == self.bot
-            || user == "USLACKBOT"
-            || !timestamp(ts)
-            || !dm(channel)
-            || text.trim().is_empty()
-            || item["type"] != "message"
+        if !dm(channel)
             || item.get("channel").is_some_and(|c| c != channel)
-            || item.get("hidden").is_some_and(|v| v != false)
-            || ["team", "user_team", "source_team"]
-                .iter()
-                .any(|k| item.get(*k).is_some_and(|v| v != self.team))
-            || ["subtype", "bot_id", "bot_profile", "app_id"]
-                .iter()
-                .any(|k| !item[*k].is_null())
             || (history.is_some() && root != ts)
             || b.credentials
                 .iter()

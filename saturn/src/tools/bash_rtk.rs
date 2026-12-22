@@ -173,24 +173,16 @@ pub(super) async fn compact(
     started: Instant,
     timeout: Duration,
 ) -> Option<crate::db::RtkObservation> {
-    if bypass_rtk {
-        return None;
-    }
-    if !ctx.config.bash.rtk.enabled {
-        return None;
-    }
-    if output.exit_code != 0 {
+    let config = &ctx.config.bash.rtk;
+    if bypass_rtk || !config.enabled || output.exit_code != 0 {
         return None;
     }
     let workspace = ctx.workspace_dir?;
     if output.stdout.len() > MAX_STREAM_BYTES || output.stderr.len() > MAX_STREAM_BYTES {
         return None;
     }
-    let Ok(stdout) = std::str::from_utf8(&output.stdout) else {
-        return None;
-    };
+    let stdout = std::str::from_utf8(&output.stdout).ok()?;
     let filter = filter_for(command, stdout)?;
-    let config = &ctx.config.bash.rtk;
     if !Path::new(&config.executable).is_absolute() || !Path::new(&config.helper).is_absolute() {
         return None;
     }
@@ -230,22 +222,16 @@ pub(super) async fn compact(
         extra_env: &env,
         stdin: Some(input.as_bytes()),
     })
-    .await;
-    let Ok(result) = result else {
-        return None;
-    };
+    .await
+    .ok()?;
     if result.exit_code != 0 || !result.stderr.is_empty() {
         return None;
     }
-    let Ok(response) = serde_json::from_slice::<FilterResponse>(&result.stdout) else {
-        return None;
-    };
+    let response = serde_json::from_slice::<FilterResponse>(&result.stdout).ok()?;
     if !response.filtered {
         return None;
     }
-    let (Some(filtered), Some(key)) = (response.stdout, response.key) else {
-        return None;
-    };
+    let (filtered, key) = (response.stdout?, response.key?);
     if key.len() != 32
         || !key.bytes().all(|c| c.is_ascii_hexdigit())
         || response.input_bytes != Some(output.stdout.len())

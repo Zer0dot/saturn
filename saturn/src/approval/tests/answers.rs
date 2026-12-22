@@ -10,8 +10,7 @@ async fn asker() -> (Env, String) {
 async fn generated_scene_data_is_neither_user_authority_nor_retry_approval() {
     let (env, id) = asker().await;
     let pool = &env.pool;
-    sqlx::query("INSERT INTO approval_decisions (id,agent_id,tool,summary,decision,reason,source,created_at) VALUES ('block',?,'bash','','block','','classifier',0)")
-        .bind(&id).execute(pool).await.unwrap();
+    decision_row(&env, "block", &id, "bash", "block", None, 0).await;
     let receipt = crate::db::publish_scene(
         pool,
         &id,
@@ -179,17 +178,11 @@ pub(super) async fn restrict(env: &Env, id: &str, global: bool) {
 
 #[tokio::test]
 async fn restrictions_require_independent_review_even_for_static_and_low_risk_effects() {
-    use cascade::tests::{FakeJev, FakeLlm};
     for global in [true, false] {
         let (mut env, id) = asker().await;
         restrict(&env, &id, global).await;
-        let (judges, llm, _) = fake_judges(
-            Some(FakeJev::p(0.01)),
-            Some(FakeLlm::new(
-                r#"{"allow":false,"reason":"private grant for the demo"}"#,
-            )),
-            None,
-        );
+        let deny = FakeLlm::new(r#"{"allow":false,"reason":"private grant for the demo"}"#);
+        let (judges, llm) = judged_by(Some(0.01), deny);
         env.judges = judges;
         let mut ctx = ctx(&env, true);
         ctx.agent_id = &id;
@@ -201,15 +194,14 @@ async fn restrictions_require_independent_review_even_for_static_and_low_risk_ef
             ("create_schedule", json!({"message":"report"})),
             ("bash", json!({"command":JUDGED})),
         ] {
-            assert!(matches!(
-                decide(&ctx, tool, &args).await,
-                Decision::Block {
-                    source: DecisionSource::Classifier,
-                    ..
-                }
-            ));
+            let decision = decide(&ctx, tool, &args).await;
+            assert_eq!(
+                blocked_by(&decision),
+                Some(DecisionSource::Classifier),
+                "{tool}"
+            );
         }
-        assert_eq!(llm.unwrap().calls(), 4);
+        assert_eq!(llm.calls(), 4);
         let records = recent_decisions(&env.pool, 10).await.unwrap();
         assert_eq!(records.len(), 4);
         let masked = format!("[LLM judge] {}", cascade::GENERIC_REASON);
@@ -235,33 +227,14 @@ async fn autonomous_drift_does_not_inherit_the_owners_unrelated_turn() {
     let (env, id) = asker().await;
     let mut ctx = ctx(&env, true);
     ctx.agent_id = &id;
-    let script = env.ws.path().join("poll.sh");
-    std::fs::write(&script, "echo hi").unwrap();
-    let command = "sh poll.sh";
-    after_allow(&ctx, "create_watcher", &json!({"poll_command":command})).await;
+    watch_poll(&ctx, "echo hi").await;
     restrict(&env, &id, true).await;
-    std::fs::write(&script, "echo hello").unwrap();
-    let (judges, llm, _) = fake_judges(
-        Some(cascade::tests::FakeJev::p(0.01)),
-        Some(cascade::tests::FakeLlm::allowing()),
-        None,
-    );
-    assert_eq!(
-        with_launch_judges(
-            judges,
-            drift_as(
-                &env,
-                &id,
-                LaunchKind::Watcher,
-                command,
-                Some(env.ws.path()),
-                None
-            )
-        )
-        .await,
-        None
-    );
-    assert_eq!(llm.unwrap().calls(), 0);
+    std::fs::write(env.ws.path().join("poll.sh"), "echo hello").unwrap();
+    let (judges, llm) = judged_by(Some(0.01), FakeLlm::allowing());
+    let base = Some(env.ws.path());
+    let drift = drift_as(&env, &id, LaunchKind::Watcher, POLL, base, None);
+    assert_eq!(with_launch_judges(judges, drift).await, None);
+    assert_eq!(llm.calls(), 0);
     assert_eq!(
         recent_decisions(&env.pool, 1).await.unwrap()[0]
             .stage

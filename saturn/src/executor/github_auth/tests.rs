@@ -1,17 +1,10 @@
 use super::{resolve_github_access, resolve_github_auth, GithubAccess};
+use crate::config::GithubConfig;
 use crate::credentials::CredentialKey;
 use crate::db;
-
-async fn test_pool() -> (tempfile::TempDir, sqlx::SqlitePool) {
-    let dir = tempfile::tempdir().unwrap();
-    let cfg = crate::config::DatabaseConfig {
-        path: dir.path().join("t.db").to_string_lossy().into_owned(),
-        ..Default::default()
-    };
-    let pool = crate::create_pool(&cfg).await.unwrap();
-    crate::run_migrations(&pool).await.unwrap();
-    (dir, pool)
-}
+use crate::github_app::{GithubAuth, GithubTokenCache};
+use wiremock::matchers::{method, path, path_regex};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn key() -> CredentialKey {
     CredentialKey::from_secret("executor-github-test-secret")
@@ -26,8 +19,8 @@ struct Host {
 /// One canvas runtime's view: its attached pool, config and token cache.
 struct Canvas {
     pool: sqlx::SqlitePool,
-    cfg: crate::config::GithubConfig,
-    cache: crate::github_app::GithubTokenCache,
+    cfg: GithubConfig,
+    cache: GithubTokenCache,
 }
 
 impl Host {
@@ -62,7 +55,7 @@ impl Host {
 }
 
 impl Canvas {
-    async fn resolve(&self, agent_id: &str) -> Option<crate::github_app::GithubAuth> {
+    async fn resolve(&self, agent_id: &str) -> Option<GithubAuth> {
         resolve_github_auth(&self.pool, &key(), &self.cfg, &self.cache, agent_id).await
     }
 
@@ -87,8 +80,8 @@ impl Canvas {
     }
 }
 
-fn app_config(canvas_id: &str) -> crate::config::GithubConfig {
-    crate::config::GithubConfig {
+fn app_config(canvas_id: &str) -> GithubConfig {
+    GithubConfig {
         app_id: Some("123456".into()),
         app_slug: Some("saturn-app".into()),
         private_key: Some(crate::github_app::test_support::TEST_KEY.into()),
@@ -105,16 +98,16 @@ struct Mints(std::sync::Arc<std::sync::Mutex<Vec<Mint>>>);
 type Mint = (i64, Vec<i64>);
 
 impl Mints {
-    fn cache(&self) -> crate::github_app::GithubTokenCache {
+    fn cache(&self) -> GithubTokenCache {
         self.cache_without(&[])
     }
 
     /// A cache whose mints GitHub refuses while they name a repository in
     /// `removed` (one no longer in the installation).
-    fn cache_without(&self, removed: &[i64]) -> crate::github_app::GithubTokenCache {
+    fn cache_without(&self, removed: &[i64]) -> GithubTokenCache {
         let mints = self.0.clone();
         let removed = removed.to_vec();
-        crate::github_app::GithubTokenCache::with_test_minter(move |_, installation, ids, now| {
+        GithubTokenCache::with_test_minter(move |_, installation, ids, now| {
             mints.lock().unwrap().push((installation, ids.clone()));
             let rejected = ids.iter().any(|id| removed.contains(id));
             async move {
@@ -154,24 +147,83 @@ fn repo(id: i64, full_name: &str) -> db::GithubRepo {
     }
 }
 
-#[tokio::test]
-async fn active_pat_wins_and_carries_owner_identity() {
-    let (_d, pool) = test_pool().await;
-    let k = key();
-    let enc = crate::credentials::encrypt(&k, "ghp_test_token");
-    db::save_github_pat(&pool, &enc, "octocat", Some(7), None)
+/// Records `mode` over `repos` as the canvas's choice under `installation_id`.
+async fn choose(
+    pool: &sqlx::SqlitePool,
+    installation_id: i64,
+    mode: db::RepoPoolMode,
+    repos: &[db::GithubRepo],
+) {
+    let saved = db::set_repo_scope(pool, installation_id, mode, repos).await;
+    assert!(saved.unwrap(), "choice under {installation_id} must save");
+}
+
+/// Resolution with no App configured: the PAT or nothing.
+async fn resolve_without_app(pool: &sqlx::SqlitePool, key: &CredentialKey) -> Option<GithubAuth> {
+    let (cfg, cache) = (GithubConfig::default(), GithubTokenCache::new());
+    resolve_github_auth(pool, key, &cfg, &cache, "agent-1").await
+}
+
+/// Resolution through an App whose API is `server`, on canvas `canvas_id`.
+async fn resolve_with_app(
+    pool: &sqlx::SqlitePool,
+    server: &MockServer,
+    canvas_id: &str,
+) -> Option<GithubAuth> {
+    let cfg = GithubConfig {
+        api_base: server.uri(),
+        ..app_config(canvas_id)
+    };
+    resolve_github_auth(pool, &key(), &cfg, &GithubTokenCache::new(), "agent-1").await
+}
+
+/// An App API whose token endpoint must never be called.
+async fn no_mint_server() -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path_regex(r"^/app/installations/\d+/access_tokens$"))
+        .respond_with(ResponseTemplate::new(201))
+        .expect(0)
+        .mount(&server)
+        .await;
+    server
+}
+
+/// An App API that mints for installation 42 and lists only `acme/kept`.
+async fn listing_server() -> MockServer {
+    let server = MockServer::start().await;
+    let token = serde_json::json!({ "token": "ghs_list", "expires_at": "2099-01-01T00:00:00Z" });
+    Mock::given(method("POST"))
+        .and(path("/app/installations/42/access_tokens"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(token))
+        .mount(&server)
+        .await;
+    let listing = serde_json::json!({
+        "total_count": 1,
+        "repositories": [{ "id": 10, "full_name": "acme/kept" }],
+    });
+    Mock::given(method("GET"))
+        .and(path("/installation/repositories"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(listing))
+        .mount(&server)
+        .await;
+    server
+}
+
+async fn save_pat(pool: &sqlx::SqlitePool, key: &CredentialKey, token: &str) {
+    let enc = crate::credentials::encrypt(key, token);
+    db::save_github_pat(pool, &enc, "octocat", Some(7), None)
         .await
         .unwrap();
+}
 
-    let auth = resolve_github_auth(
-        &pool,
-        &k,
-        &crate::config::GithubConfig::default(),
-        &crate::github_app::GithubTokenCache::new(),
-        "agent-1",
-    )
-    .await
-    .expect("active PAT must resolve");
+#[tokio::test]
+async fn active_pat_wins_and_carries_owner_identity() {
+    let pool = crate::test_support::pool().await;
+    save_pat(&pool, &key(), "ghp_test_token").await;
+    let auth = resolve_without_app(&pool, &key())
+        .await
+        .expect("active PAT must resolve");
     assert_eq!(auth.token, "ghp_test_token");
     assert_eq!(auth.account_login, "octocat");
     assert_eq!(auth.bot_login, "octocat");
@@ -181,146 +233,48 @@ async fn active_pat_wins_and_carries_owner_identity() {
     assert_eq!(auth.effective_repos, None);
 }
 
+/// With the App connected, an inactive PAT leaves the turn to it, while an
+/// undecryptable one never swaps identity.
 #[tokio::test]
-async fn inactive_pat_falls_through_to_app_path() {
-    let (_d, pool) = test_pool().await;
-    let k = key();
-    let enc = crate::credentials::encrypt(&k, "ghp_test_token");
-    db::save_github_pat(&pool, &enc, "octocat", Some(7), None)
+async fn inactive_pats_defer_to_the_app_and_undecryptable_ones_fail_closed() {
+    let host = Host::new();
+    let canvas = host.canvas(db::DEFAULT_CANVAS_ID).await;
+    save_pat(&canvas.pool, &key(), "ghp_test_token").await;
+    db::set_github_pat_active(&canvas.pool, false)
         .await
         .unwrap();
-    db::set_github_pat_active(&pool, false).await.unwrap();
+    let no_app = resolve_without_app(&canvas.pool, &key()).await;
+    assert!(no_app.is_none(), "an inactive PAT never authenticates");
 
-    // No App provisioned either → no auth at all (NOT the inactive PAT).
-    let auth = resolve_github_auth(
-        &pool,
-        &k,
-        &crate::config::GithubConfig::default(),
-        &crate::github_app::GithubTokenCache::new(),
-        "agent-1",
-    )
-    .await;
-    assert!(auth.is_none());
-}
+    connect_installation(&canvas.pool, 42).await;
+    let auth = canvas.resolve("agent-1").await.expect("App identity");
+    assert!(!auth.pat);
+    assert_eq!(host.mints.taken(), vec![(42, vec![])]);
 
-#[tokio::test]
-async fn undecryptable_active_pat_degrades_to_no_auth() {
-    let (_d, pool) = test_pool().await;
     let other = CredentialKey::from_secret("some-other-instance-key");
-    let enc = crate::credentials::encrypt(&other, "ghp_test_token");
-    db::save_github_pat(&pool, &enc, "octocat", Some(7), None)
-        .await
-        .unwrap();
-
-    // Wrong key: must degrade to None, never fall back to App identity.
-    let auth = resolve_github_auth(
-        &pool,
-        &key(),
-        &crate::config::GithubConfig::default(),
-        &crate::github_app::GithubTokenCache::new(),
-        "agent-1",
-    )
-    .await;
-    assert!(auth.is_none());
+    save_pat(&canvas.pool, &other, "ghp_test_token").await;
+    let unreadable = canvas.resolve("agent-1").await;
+    assert!(unreadable.is_none(), "wrong key: never the App identity");
+    let server = no_mint_server().await;
+    let unreadable = resolve_with_app(&canvas.pool, &server, db::DEFAULT_CANVAS_ID).await;
+    assert!(unreadable.is_none(), "wrong key: no mint is attempted");
 }
 
+/// Breaking one read leaves the App path fully resolvable; an unavailable
+/// pool must not read as an empty one, which mints for the installation.
 #[tokio::test]
-async fn pat_read_error_never_falls_through_to_app_identity() {
-    let server = wiremock::MockServer::start().await;
-    // expect(0): reaching the App branch would mint here and fail the test.
-    wiremock::Mock::given(wiremock::matchers::method("POST"))
-        .and(wiremock::matchers::path_regex(
-            r"^/app/installations/\d+/access_tokens$",
-        ))
-        .respond_with(wiremock::ResponseTemplate::new(201))
-        .expect(0)
-        .mount(&server)
-        .await;
-    let (_d, pool) = test_pool().await;
-    db::save_github_installation(
-        &pool,
-        42,
-        "acme-org",
-        Some("Organization"),
-        "saturn-app",
-        "saturn-app[bot]",
-        Some(1),
-        Some("all"),
-        None,
-    )
-    .await
-    .unwrap();
-    // Break only the PAT read; the App path stays fully resolvable.
-    sqlx::query("DROP TABLE github_pat")
-        .execute(&pool)
-        .await
-        .unwrap();
-
-    let cfg = crate::config::GithubConfig {
-        app_id: Some("123456".into()),
-        app_slug: Some("saturn-app".into()),
-        private_key: Some(crate::github_app::test_support::TEST_KEY.into()),
-        api_base: server.uri(),
-        ..Default::default()
-    };
-    let auth = resolve_github_auth(
-        &pool,
-        &key(),
-        &cfg,
-        &crate::github_app::GithubTokenCache::new(),
-        "agent-1",
-    )
-    .await;
-    assert!(auth.is_none(), "PAT read error must fail closed");
-}
-
-#[tokio::test]
-async fn repo_pool_read_error_never_mints_full_installation_token() {
-    let server = wiremock::MockServer::start().await;
-    wiremock::Mock::given(wiremock::matchers::method("POST"))
-        .and(wiremock::matchers::path_regex(
-            r"^/app/installations/\d+/access_tokens$",
-        ))
-        .respond_with(wiremock::ResponseTemplate::new(201))
-        .expect(0)
-        .mount(&server)
-        .await;
-    let (_d, pool) = test_pool().await;
-    db::save_github_installation(
-        &pool,
-        42,
-        "acme-org",
-        Some("Organization"),
-        "saturn-app",
-        "saturn-app[bot]",
-        Some(1),
-        Some("all"),
-        None,
-    )
-    .await
-    .unwrap();
-    // An unavailable pool must not be interpreted as an intentionally empty
-    // pool, which would request a full-installation token.
-    sqlx::query("DROP TABLE github_repo_pool")
-        .execute(&pool)
-        .await
-        .unwrap();
-    let cfg = crate::config::GithubConfig {
-        app_id: Some("123456".into()),
-        app_slug: Some("saturn-app".into()),
-        private_key: Some(crate::github_app::test_support::TEST_KEY.into()),
-        api_base: server.uri(),
-        ..Default::default()
-    };
-    let auth = resolve_github_auth(
-        &pool,
-        &key(),
-        &cfg,
-        &crate::github_app::GithubTokenCache::new(),
-        "agent-1",
-    )
-    .await;
-    assert!(auth.is_none(), "repo-pool read error must fail closed");
+async fn pat_or_repo_pool_read_errors_never_reach_the_app_identity() {
+    for table in ["github_pat", "github_repo_pool"] {
+        let server = no_mint_server().await;
+        let pool = crate::test_support::pool().await;
+        connect_installation(&pool, 42).await;
+        sqlx::query(&format!("DROP TABLE {table}"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        let auth = resolve_with_app(&pool, &server, db::DEFAULT_CANVAS_ID).await;
+        assert!(auth.is_none(), "{table} read error must fail closed");
+    }
 }
 
 /// The App installation is host-wide but a new canvas must not inherit
@@ -328,51 +282,13 @@ async fn repo_pool_read_error_never_mints_full_installation_token() {
 /// cannot be scoped and stays available on every canvas.
 #[tokio::test]
 async fn non_default_canvas_with_an_empty_pool_gets_no_app_token() {
-    let server = wiremock::MockServer::start().await;
-    wiremock::Mock::given(wiremock::matchers::method("POST"))
-        .and(wiremock::matchers::path_regex(
-            r"^/app/installations/\d+/access_tokens$",
-        ))
-        .respond_with(wiremock::ResponseTemplate::new(201))
-        .expect(0)
-        .mount(&server)
-        .await;
-    let cfg = crate::config::GithubConfig {
-        app_id: Some("123456".into()),
-        app_slug: Some("saturn-app".into()),
-        private_key: Some(crate::github_app::test_support::TEST_KEY.into()),
-        api_base: server.uri(),
-        canvas_id: "c-other".into(),
-        ..Default::default()
-    };
-    let k = key();
+    let server = no_mint_server().await;
+    let pool = crate::test_support::pool().await;
+    connect_installation(&pool, 42).await;
+    assert!(resolve_with_app(&pool, &server, "c-other").await.is_none());
 
-    // App branch.
-    let (_d, pool) = test_pool().await;
-    db::save_github_installation(
-        &pool,
-        42,
-        "acme-org",
-        Some("Organization"),
-        "saturn-app",
-        "saturn-app[bot]",
-        Some(1),
-        Some("all"),
-        None,
-    )
-    .await
-    .unwrap();
-    let cache = crate::github_app::GithubTokenCache::new();
-    assert!(resolve_github_auth(&pool, &k, &cfg, &cache, "agent-1")
-        .await
-        .is_none());
-
-    // An active PAT is used as on the default canvas.
-    let enc = crate::credentials::encrypt(&k, "ghp_test_token");
-    db::save_github_pat(&pool, &enc, "octocat", Some(7), None)
-        .await
-        .unwrap();
-    let auth = resolve_github_auth(&pool, &k, &cfg, &cache, "agent-1")
+    save_pat(&pool, &key(), "ghp_test_token").await;
+    let auth = resolve_with_app(&pool, &server, "c-other")
         .await
         .expect("PAT is available on every canvas");
     assert!(auth.pat);
@@ -403,10 +319,7 @@ async fn a_pat_saved_on_one_canvas_serves_every_canvas() {
     let default = host.canvas(db::DEFAULT_CANVAS_ID).await;
     let other = host.canvas("c-other").await;
     connect_installation(&default.pool, 42).await;
-    let enc = crate::credentials::encrypt(&key(), "ghp_shared");
-    db::save_github_pat(&other.pool, &enc, "octocat", Some(7), None)
-        .await
-        .unwrap();
+    save_pat(&other.pool, &key(), "ghp_shared").await;
 
     for canvas in [&default, &other] {
         let auth = canvas.resolve("agent-1").await.expect("PAT");
@@ -442,18 +355,10 @@ async fn every_installed_repository_is_an_explicit_choice_on_a_new_canvas() {
     let host = Host::new();
     let other = host.canvas("c-other").await;
     connect_installation(&other.pool, 42).await;
-    assert!(
-        db::set_repo_scope(&other.pool, 42, db::RepoPoolMode::All, &[])
-            .await
-            .unwrap()
-    );
+    choose(&other.pool, 42, db::RepoPoolMode::All, &[]).await;
     assert_eq!(other.repos("agent-1").await, None);
 
-    assert!(
-        db::set_repo_scope(&other.pool, 42, db::RepoPoolMode::None, &[])
-            .await
-            .unwrap()
-    );
+    choose(&other.pool, 42, db::RepoPoolMode::None, &[]).await;
     assert_eq!(other.repos("agent-1").await, Some(Vec::new()));
     assert_eq!(host.mints.taken(), vec![(42, vec![])]);
 }
@@ -468,16 +373,8 @@ async fn an_installation_change_resets_every_canvas() {
     let other = host.canvas("c-other").await;
     connect_installation(&default.pool, 42).await;
     let selected = db::RepoPoolMode::Selected;
-    assert!(
-        db::set_repo_scope(&default.pool, 42, selected, &[repo(10, "acme/a")])
-            .await
-            .unwrap()
-    );
-    assert!(
-        db::set_repo_scope(&other.pool, 42, db::RepoPoolMode::All, &[])
-            .await
-            .unwrap()
-    );
+    choose(&default.pool, 42, selected, &[repo(10, "acme/a")]).await;
+    choose(&other.pool, 42, db::RepoPoolMode::All, &[]).await;
     let agent = other.agent("asker").await;
     assert!(
         db::grant_agent_repo(&other.pool, 42, false, &agent, &repo(30, "acme/c"))
@@ -500,37 +397,14 @@ async fn an_installation_change_resets_every_canvas() {
 /// mint; the canvas drops it and mints for what is left.
 #[tokio::test]
 async fn a_repository_gone_from_the_installation_is_dropped_and_the_mint_retried() {
-    let server = wiremock::MockServer::start().await;
-    wiremock::Mock::given(wiremock::matchers::method("POST"))
-        .and(wiremock::matchers::path(
-            "/app/installations/42/access_tokens",
-        ))
-        .respond_with(wiremock::ResponseTemplate::new(201).set_body_json(
-            serde_json::json!({ "token": "ghs_list", "expires_at": "2099-01-01T00:00:00Z" }),
-        ))
-        .mount(&server)
-        .await;
-    wiremock::Mock::given(wiremock::matchers::method("GET"))
-        .and(wiremock::matchers::path("/installation/repositories"))
-        .respond_with(
-            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "total_count": 1,
-                "repositories": [{ "id": 10, "full_name": "acme/kept" }],
-            })),
-        )
-        .mount(&server)
-        .await;
+    let server = listing_server().await;
     let host = Host::new();
     let mut other = host.canvas("c-other").await;
     other.cfg.api_base = server.uri();
     other.cache = host.mints.cache_without(&[20, 30]);
     connect_installation(&other.pool, 42).await;
     let pool = [repo(10, "acme/kept"), repo(20, "acme/gone")];
-    assert!(
-        db::set_repo_scope(&other.pool, 42, db::RepoPoolMode::Selected, &pool)
-            .await
-            .unwrap()
-    );
+    choose(&other.pool, 42, db::RepoPoolMode::Selected, &pool).await;
     let agent = other.agent("asker").await;
     let gone = repo(30, "acme/gone-too");
     assert!(db::grant_agent_repo(&other.pool, 42, false, &agent, &gone)
@@ -548,14 +422,13 @@ async fn a_repository_gone_from_the_installation_is_dropped_and_the_mint_retried
     assert!(grants.unwrap().is_empty());
 
     // Nothing left: the agent is told it has no repositories.
-    assert!(db::set_repo_scope(
+    choose(
         &other.pool,
         42,
         db::RepoPoolMode::Selected,
         &[repo(20, "acme/gone")],
     )
-    .await
-    .unwrap());
+    .await;
     assert_eq!(other.repos(&agent).await, Some(Vec::new()));
     let scope = db::get_repo_scope(&other.pool, 42, false).await.unwrap();
     assert_eq!(scope.mode, db::RepoPoolMode::None);
@@ -596,11 +469,7 @@ async fn a_write_for_a_replaced_installation_changes_nothing() {
     connect_installation(&other.pool, 42).await;
     connect_installation(&other.pool, 43).await;
     let selected = db::RepoPoolMode::Selected;
-    assert!(
-        db::set_repo_scope(&other.pool, 43, selected, &[repo(10, "acme/a")])
-            .await
-            .unwrap()
-    );
+    choose(&other.pool, 43, selected, &[repo(10, "acme/a")]).await;
     let agent = other.agent("asker").await;
     assert!(
         db::grant_agent_repo(&other.pool, 43, false, &agent, &repo(30, "acme/c"))
@@ -680,26 +549,7 @@ async fn an_unreadable_pool_record_never_opens_every_repository() {
 /// installation.
 #[tokio::test]
 async fn a_selection_left_empty_is_none_even_on_the_default_canvas() {
-    let server = wiremock::MockServer::start().await;
-    wiremock::Mock::given(wiremock::matchers::method("POST"))
-        .and(wiremock::matchers::path(
-            "/app/installations/42/access_tokens",
-        ))
-        .respond_with(wiremock::ResponseTemplate::new(201).set_body_json(
-            serde_json::json!({ "token": "ghs_list", "expires_at": "2099-01-01T00:00:00Z" }),
-        ))
-        .mount(&server)
-        .await;
-    wiremock::Mock::given(wiremock::matchers::method("GET"))
-        .and(wiremock::matchers::path("/installation/repositories"))
-        .respond_with(
-            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "total_count": 1,
-                "repositories": [{ "id": 10, "full_name": "acme/kept" }],
-            })),
-        )
-        .mount(&server)
-        .await;
+    let server = listing_server().await;
     let host = Host::new();
     let mut default = host.canvas(db::DEFAULT_CANVAS_ID).await;
     default.cfg.api_base = server.uri();
@@ -717,62 +567,46 @@ async fn a_selection_left_empty_is_none_even_on_the_default_canvas() {
     let gone = [repo(20, "acme/gone")];
 
     // Stored: a selection of nothing.
-    assert!(db::set_repo_scope(&default.pool, 42, selected, &[])
-        .await
-        .unwrap());
+    choose(&default.pool, 42, selected, &[]).await;
     assert_eq!(scope(42).await, none);
 
     // Listed: every selected repository left the installation.
-    assert!(db::set_repo_scope(&default.pool, 42, selected, &gone)
-        .await
-        .unwrap());
+    choose(&default.pool, 42, selected, &gone).await;
     let pruned = db::prune_repo_scope(&default.pool, 42, true, &[10]).await;
     let pruned = pruned.unwrap().unwrap();
     assert_eq!((pruned.mode, pruned.repos), none);
     assert_eq!(scope(42).await, none);
 
     // Refused mint: the self-heal prune finds nothing left.
-    assert!(db::set_repo_scope(&default.pool, 42, selected, &gone)
-        .await
-        .unwrap());
+    choose(&default.pool, 42, selected, &gone).await;
     assert_eq!(default.repos("agent-1").await, Some(Vec::new()));
     assert_eq!(scope(42).await, none);
 
     // Replaced installation: the selection made under 42 doesn't carry over,
     // and neither does none; all, the connector's explicit choice, does.
     let kept = [repo(10, "acme/kept")];
-    assert!(db::set_repo_scope(&default.pool, 42, selected, &kept)
-        .await
-        .unwrap());
+    choose(&default.pool, 42, selected, &kept).await;
     connect_installation(&default.pool, 43).await;
     assert_eq!(scope(43).await, none);
     assert_eq!(default.repos("agent-1").await, Some(Vec::new()));
     let (no_repos, all) = (db::RepoPoolMode::None, db::RepoPoolMode::All);
-    assert!(db::set_repo_scope(&default.pool, 43, no_repos, &[])
-        .await
-        .unwrap());
+    choose(&default.pool, 43, no_repos, &[]).await;
     connect_installation(&default.pool, 44).await;
     assert_eq!(scope(44).await, none);
-    assert!(db::set_repo_scope(&default.pool, 44, all, &[])
-        .await
-        .unwrap());
+    choose(&default.pool, 44, all, &[]).await;
     connect_installation(&default.pool, 45).await;
     assert_eq!(scope(45).await, (all, Vec::new()));
 
     // Switching or disconnecting clears the installation first; the clear
     // keeps the choice, narrowed, so reconnecting can't reopen a selection.
-    assert!(db::set_repo_scope(&default.pool, 45, selected, &kept)
-        .await
-        .unwrap());
+    choose(&default.pool, 45, selected, &kept).await;
     db::clear_github_installation(&default.pool).await.unwrap();
     connect_installation(&default.pool, 45).await;
     assert_eq!(scope(45).await, none);
     db::clear_github_installation(&default.pool).await.unwrap();
     connect_installation(&default.pool, 46).await;
     assert_eq!(scope(46).await, none);
-    assert!(db::set_repo_scope(&default.pool, 46, all, &[])
-        .await
-        .unwrap());
+    choose(&default.pool, 46, all, &[]).await;
     db::clear_github_installation(&default.pool).await.unwrap();
     connect_installation(&default.pool, 47).await;
     assert_eq!(scope(47).await, (all, Vec::new()));
@@ -820,7 +654,7 @@ async fn a_clear_with_nothing_connected_never_reopens_the_default_canvas() {
     connect_installation(&default.pool, 43).await;
     assert_eq!(mode(43).await, db::RepoPoolMode::None);
 
-    // Nothing recorded at all: a first connection, `all` as on main.
+    // Nothing recorded at all: a first connection, `all`.
     db::clear_github_installation(&default.pool).await.unwrap();
     sqlx::query("DELETE FROM settings WHERE key = ?")
         .bind(db::REPO_SCOPE_KEY)

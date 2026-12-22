@@ -233,9 +233,8 @@ impl AgentNs {
             Ok(file)
         };
         let mount = open_namespace("mnt")?;
-        // The worker pivots its namespace root before readiness. Pin its
-        // actual kernel process root, not the obsolete pre-pivot overlay path.
-        // PID/start identity is rechecked after all handles are acquired.
+        // The worker pivots before readiness: pin its kernel root, not the
+        // overlay path. PID/start identity is rechecked once all are held.
         let pinned_root = std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECTORY)
@@ -302,19 +301,17 @@ impl AgentNs {
         target_env: &[(OsString, OsString)],
         programs: AgentNsPrograms<'_>,
     ) -> Vec<OsString> {
-        let mut argv = self.exec_argv(
+        // nsenter pins root/cwd before entry and chroots BEFORE its mandatory
+        // PID-namespace fork. No worker-visible process retains a core root/cwd.
+        // PID entry forks by default; nsenter has no --fork option.
+        self.exec_argv(
             programs.nsenter,
             programs.env,
             working_dir,
             target_env,
             programs.bash,
             &[OsString::from("-c"), command.into()],
-        );
-        // nsenter pins root/cwd before entry and chroots BEFORE its mandatory
-        // PID-namespace fork. No worker-visible process retains a core root/cwd.
-        // PID entry forks by default; nsenter has no --fork option.
-        argv.shrink_to_fit();
-        argv
+        )
     }
 
     fn pinned_root_arg(&self) -> OsString {
@@ -574,27 +571,21 @@ impl AgentNs {
         port: u16,
         expected: &AgentNs,
     ) -> Result<tokio::net::TcpStream, String> {
-        let current = require_from_bash_config(cfg)?;
-        if &current != expected {
+        let ns = require_from_bash_config(cfg)?;
+        if &ns != expected {
             return Err("demo registration belongs to an expired worker generation".into());
         }
-        current.connect_in_domain(port).await
-    }
-
-    async fn connect_in_domain(&self, port: u16) -> Result<tokio::net::TcpStream, String> {
-        let ns = self.clone();
         #[cfg(target_os = "linux")]
         {
             let stream =
                 tokio::task::spawn_blocking(move || -> Result<std::net::TcpStream, String> {
-                    let result = ns.in_network(|| {
+                    let stream = ns.in_network(|| {
                         std::net::TcpStream::connect_timeout(
                             &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
                             std::time::Duration::from_secs(10),
                         )
                         .map_err(|e| e.to_string())
-                    });
-                    let stream = result.map_err(|e| e.to_string())?;
+                    })?;
                     stream.set_nonblocking(true).map_err(|e| e.to_string())?;
                     Ok(stream)
                 })
@@ -708,17 +699,14 @@ fn read_manifest(pid_file: &Path, root: &Path) -> Result<Manifest, String> {
     }
     let manifest: Manifest = serde_json::from_reader(manifest_file)
         .map_err(|e| format!("invalid isolation manifest: {e}"))?;
-    if manifest.version != 1 || !plausible_anchor_pid(manifest.pid) || manifest.root != root {
+    // pid 1 is the supervisor: live, in another userns, never an anchor.
+    if manifest.version != 1 || manifest.pid <= 1 || manifest.root != root {
         return Err("unsupported isolation manifest".into());
     }
     if process_start_time(manifest.pid)? != manifest.start_time {
         return Err("stale isolation manifest".into());
     }
     Ok(manifest)
-}
-
-fn plausible_anchor_pid(pid: i32) -> bool {
-    pid > 1
 }
 
 #[cfg(target_os = "linux")]
@@ -835,34 +823,6 @@ mod tests {
         AgentNs::for_test(42, "/data/agentroot/merged", None)
     }
 
-    fn ns_with_home() -> AgentNs {
-        AgentNs {
-            home: Some(PathBuf::from("/data/workspace")),
-            ..ns()
-        }
-    }
-
-    fn argv(
-        ns: &AgentNs,
-        command: &str,
-        working_dir: Option<&Path>,
-        target_env: &[(OsString, OsString)],
-    ) -> Vec<String> {
-        ns.argv(
-            command,
-            working_dir,
-            target_env,
-            AgentNsPrograms {
-                nsenter: Path::new("/operator/nsenter"),
-                env: Path::new("/operator/env"),
-                bash: Path::new("/operator/bash"),
-            },
-        )
-        .into_iter()
-        .map(|arg| arg.to_string_lossy().into_owned())
-        .collect()
-    }
-
     #[cfg(target_os = "linux")]
     #[test]
     fn identity_maps_never_include_core_and_bind_worker_root_to_agent() {
@@ -897,52 +857,7 @@ mod tests {
     }
 
     #[test]
-    fn argv_joins_both_namespaces_and_becomes_inner_root() {
-        let argv = argv(&ns(), "echo hi", None, &[]);
-        assert_eq!(argv[0], "/operator/nsenter");
-        let sep = argv.iter().position(|a| a == "--").unwrap();
-        let user = argv.iter().position(|a| a == "--user=/proc/42/ns/user");
-        let mount = argv.iter().position(|a| a == "--mount=/proc/42/ns/mnt");
-        assert!(user.is_some_and(|i| i < sep), "--user must precede --");
-        assert!(mount.is_some_and(|i| i < sep), "--mount must precede --");
-        let ipc = argv.iter().position(|a| a == "--ipc=/proc/42/ns/ipc");
-        assert!(ipc.is_some_and(|i| i < sep), "--ipc must precede --");
-        let setuid = argv.iter().position(|a| a == "--setuid").unwrap();
-        assert_eq!(argv[setuid + 1], "0");
-        let setgid = argv.iter().position(|a| a == "--setgid").unwrap();
-        assert_eq!(argv[setgid + 1], "0");
-    }
-
-    #[test]
-    fn argv_uses_operator_launchers_across_chroot() {
-        let argv = argv(&ns(), "echo hi", None, &[]);
-        let chroot = argv
-            .iter()
-            .position(|a| a == "--root=/data/agentroot/merged")
-            .unwrap();
-        assert!(argv.contains(&"--wd=/data/agentroot/merged".into()));
-        assert!(!argv.contains(&"--fork".into()));
-        assert!(!argv.contains(&"--no-fork".into()));
-        let env = argv.iter().position(|a| a == "/operator/env").unwrap();
-        let bash = argv.iter().position(|a| a == "/operator/bash").unwrap();
-        assert!(chroot < env && env < bash);
-        assert_eq!(argv[bash + 1], "-c");
-        assert_eq!(argv[bash + 2], "echo hi");
-    }
-
-    #[test]
-    fn working_dir_is_applied_inside_the_chroot() {
-        let argv = argv(&ns(), "pwd", Some(Path::new("/data/workspace/a1")), &[]);
-        let chdir = argv
-            .iter()
-            .position(|a| a == "--chdir=/data/workspace/a1")
-            .expect("workdir must ride as env --chdir");
-        let chroot = argv.iter().position(|a| a.starts_with("--root=")).unwrap();
-        assert!(chroot < chdir, "chdir must resolve inside the new root");
-    }
-
-    #[test]
-    fn target_environment_is_applied_after_chroot() {
+    fn argv_enters_every_namespace_then_chroots_then_runs_one_command_entry() {
         let target_env = [
             (OsString::from("HOME"), OsString::from("/data/workspace")),
             (
@@ -950,58 +865,116 @@ mod tests {
                 OsString::from("/data/workspace/bin:/bin"),
             ),
         ];
-        let argv = argv(&ns_with_home(), "git push", None, &target_env);
-        let chroot = argv.iter().position(|a| a.starts_with("--root=")).unwrap();
-        let home = argv
-            .iter()
-            .position(|a| a == "HOME=/data/workspace")
-            .unwrap();
-        let path = argv
-            .iter()
-            .position(|a| a == "PATH=/data/workspace/bin:/bin")
-            .unwrap();
-        let bash = argv.iter().position(|a| a == "/operator/bash").unwrap();
-        assert!(chroot < home && home < path && path < bash);
+        let programs = AgentNsPrograms {
+            nsenter: Path::new("/operator/nsenter"),
+            env: Path::new("/operator/env"),
+            bash: Path::new("/operator/bash"),
+        };
+        let workdir = Some(Path::new("/data/workspace/a1"));
+        let command = "echo 'a b' && ls | wc -l";
+        let argv = ns().argv(command, workdir, &target_env, programs);
+        // Root/workdir/env precede the program, so they resolve inside the
+        // chroot; the command stays one entry, so shell metachars survive.
+        assert_eq!(
+            argv,
+            [
+                "/operator/nsenter",
+                "--user=/proc/42/ns/user",
+                "--mount=/proc/42/ns/mnt",
+                "--pid=/proc/42/ns/pid",
+                "--net=/proc/42/ns/net",
+                "--ipc=/proc/42/ns/ipc",
+                "--root=/data/agentroot/merged",
+                "--wd=/data/agentroot/merged",
+                "--setuid",
+                "0",
+                "--setgid",
+                "0",
+                "--",
+                "/operator/env",
+                "--chdir=/data/workspace/a1",
+                "HOME=/data/workspace",
+                "PATH=/data/workspace/bin:/bin",
+                "/operator/bash",
+                "-c",
+                command,
+            ]
+            .map(OsString::from)
+        );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
-    fn command_is_one_argv_entry_so_shell_metachars_survive() {
-        let argv = argv(&ns(), "echo 'a b' && ls | wc -l", None, &[]);
-        assert!(argv.contains(&"echo 'a b' && ls | wc -l".to_string()));
-    }
-
-    #[test]
-    fn load_rejects_a_stale_or_bogus_pid_file() {
+    fn manifests_naming_no_private_live_anchor_are_rejected() {
+        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let root = Path::new("/data/agentroot/merged");
-
+        let own = std::process::id() as i32;
+        let own_start = process_start_time(own).unwrap();
+        let manifest = |pid: i32, start_time: u64, root: &str| {
+            serde_json::json!({"version": 1, "pid": pid, "start_time": start_time, "root": root})
+                .to_string()
+        };
+        let merged = "/data/agentroot/merged";
+        for (name, body, mode, expected) in [
+            (
+                "junk",
+                "not-a-pid".to_string(),
+                0o600,
+                "invalid isolation manifest",
+            ),
+            (
+                "version 2",
+                manifest(own, own_start, merged).replace("\"version\":1", "\"version\":2"),
+                0o600,
+                "unsupported",
+            ),
+            ("pid 1", manifest(1, 0, merged), 0o600, "unsupported"),
+            ("pid 0", manifest(0, 0, merged), 0o600, "unsupported"),
+            ("pid -1", manifest(-1, 0, merged), 0o600, "unsupported"),
+            (
+                "other root",
+                manifest(own, own_start, "/elsewhere"),
+                0o600,
+                "unsupported",
+            ),
+            (
+                "group readable",
+                manifest(own, own_start, merged),
+                0o640,
+                "not trusted",
+            ),
+            (
+                "dead pid",
+                manifest(4_194_304, 0, merged),
+                0o600,
+                "No such file",
+            ),
+            (
+                "stale start",
+                manifest(own, own_start + 1, merged),
+                0o600,
+                "stale",
+            ),
+            // Our own pid stands in for a recycled one sharing core namespaces.
+            // A host map without inside id 0 is refused before the core check.
+            (
+                "own pid",
+                manifest(own, own_start, merged),
+                0o600,
+                "core|no mapped root identity",
+            ),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, body).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            let error = AgentNs::checked(&path, root, None).unwrap_err();
+            let named = expected.split('|').any(|reason| error.contains(reason));
+            assert!(named, "{name}: {error}");
+            assert_eq!(AgentNs::load(&path, root, None), None, "{name}");
+        }
         let missing = dir.path().join("absent.pid");
         assert_eq!(AgentNs::load(&missing, root, None), None);
-
-        let junk = dir.path().join("junk.pid");
-        std::fs::write(&junk, "not-a-pid").unwrap();
-        assert_eq!(AgentNs::load(&junk, root, None), None);
-
-        for bogus in ["1", "0", "-1"] {
-            let path = dir.path().join(format!("{bogus}.pid"));
-            std::fs::write(&path, bogus).unwrap();
-            assert_eq!(AgentNs::load(&path, root, None), None, "pid {bogus}");
-        }
-
-        // A syntactically valid but dead pid must not yield a namespace.
-        let dead = dir.path().join("dead.pid");
-        std::fs::write(&dead, "4194304").unwrap();
-        assert_eq!(AgentNs::load(&dead, root, None), None);
-    }
-
-    #[test]
-    fn only_forked_child_pids_are_plausible_anchors() {
-        // Pinned separately from `load`: pid 1 is live and in another userns, so
-        // the liveness checks pass it and only this bound rejects it.
-        assert!(!plausible_anchor_pid(1), "pid 1 is the supervisor");
-        assert!(!plausible_anchor_pid(0));
-        assert!(!plausible_anchor_pid(-1));
-        assert!(plausible_anchor_pid(2));
     }
 
     #[test]
@@ -1099,19 +1072,6 @@ mod tests {
         assert!(restarted.is_err(), "rewritten manifest must re-pin");
     }
 
-    #[test]
-    fn load_rejects_a_pid_sharing_our_own_user_namespace() {
-        // Our own pid stands in for a recycled one: same userns as the reader,
-        // so it cannot be the anchor and must not be joined.
-        let dir = tempfile::tempdir().unwrap();
-        let pid_file = dir.path().join("ns.pid");
-        std::fs::write(&pid_file, format!("{}\n", std::process::id())).unwrap();
-        assert_eq!(
-            AgentNs::load(&pid_file, Path::new("/data/agentroot/merged"), None),
-            None
-        );
-    }
-
     fn startup(managed_vm: bool, native: bool) -> crate::Config {
         let mut config = crate::Config::default();
         config.selfhost.managed_vm = managed_vm;
@@ -1131,15 +1091,7 @@ mod tests {
     }
 
     async fn approval_pool(mode: Option<crate::approval::Mode>) -> sqlx::SqlitePool {
-        let options = sqlx::sqlite::SqliteConnectOptions::new()
-            .filename(":memory:")
-            .foreign_keys(true);
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(options)
-            .await
-            .unwrap();
-        crate::db::run_migrations(&pool).await.unwrap();
+        let pool = crate::test_support::pool().await;
         if let Some(mode) = mode {
             let rules = crate::approval::load_rules(&pool).await.unwrap();
             crate::approval::save_settings(&pool, mode, &rules, None)
@@ -1150,8 +1102,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn native_startup_refuses_approval_off_and_names_the_override() {
-        let pool = approval_pool(Some(crate::approval::Mode::Off)).await;
+    async fn native_startup_refuses_approval_off_unless_overridden() {
+        use crate::approval::{effective_mode, Mode};
+        let pool = approval_pool(Some(Mode::Off)).await;
         let error = check_native_approval(&pool, &startup(false, true), true)
             .await
             .unwrap_err();
@@ -1159,36 +1112,20 @@ mod tests {
             error.contains("selfhost.allow_unapproved_native"),
             "{error}"
         );
-    }
-
-    #[tokio::test]
-    async fn native_startup_with_override_boots_with_approval_off() {
-        let pool = approval_pool(Some(crate::approval::Mode::Off)).await;
-        let mut config = startup(false, true);
-        config.selfhost.allow_unapproved_native = true;
-        assert_eq!(check_native_approval(&pool, &config, true).await, Ok(()));
-    }
-
-    #[tokio::test]
-    async fn fresh_native_database_defaults_to_auto_and_boots() {
-        let pool = approval_pool(None).await;
-        let config = startup(false, true);
+        let mut overridden = startup(false, true);
+        overridden.selfhost.allow_unapproved_native = true;
         assert_eq!(
-            crate::approval::effective_mode(&pool, &config).await,
-            crate::approval::Mode::Auto
+            check_native_approval(&pool, &overridden, true).await,
+            Ok(())
         );
-        assert_eq!(check_native_approval(&pool, &config, true).await, Ok(()));
-    }
+        let managed = startup(true, false);
+        assert_eq!(check_native_approval(&pool, &managed, false).await, Ok(()));
+        assert_eq!(effective_mode(&pool, &managed).await, Mode::Off);
 
-    #[tokio::test]
-    async fn managed_startup_ignores_approval_off() {
-        let pool = approval_pool(Some(crate::approval::Mode::Off)).await;
-        let config = startup(true, false);
-        assert_eq!(check_native_approval(&pool, &config, false).await, Ok(()));
-        assert_eq!(
-            crate::approval::effective_mode(&pool, &config).await,
-            crate::approval::Mode::Off
-        );
+        let fresh = approval_pool(None).await;
+        let native = startup(false, true);
+        assert_eq!(effective_mode(&fresh, &native).await, Mode::Auto);
+        assert_eq!(check_native_approval(&fresh, &native, true).await, Ok(()));
     }
 
     #[test]

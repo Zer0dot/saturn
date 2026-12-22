@@ -1,10 +1,8 @@
-//! request_github_repo tool — ask the human user to grant this agent access to
-//! a specific GitHub repository (added to the agent's per-agent extras on
-//! approval). An approval-gated `ask_user`: the repo is validated against the
-//! App installation now, then a Approve/Deny callback is sent to the user. On
-//! "Approve" the server records the grant (see `api::messages::github_grant`).
+//! request_github_repo tool: ask the user to grant this agent one GitHub repo.
+//! The repo is validated against the App installation now; on "Approve" the
+//! server adds it to the agent's extras (`api::messages::github_grant`).
 
-use super::{ToolContext, ToolResult};
+use super::{Args, ToolContext, ToolOut};
 use crate::db;
 use crate::events::{self, SystemEvent};
 use crate::github_app;
@@ -42,47 +40,37 @@ pub fn tool() -> Tool {
         }))
 }
 
-pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
-    let Some(repo) = args.get("repo").and_then(|v| v.as_str()) else {
-        return ToolResult::Error("Missing 'repo' (owner/name)".into());
-    };
-    let repo = repo.trim();
+pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolOut {
+    let repo = args
+        .opt_str("repo")
+        .ok_or("Missing 'repo' (owner/name)")?
+        .trim();
     if !repo.contains('/') {
-        return ToolResult::Error("'repo' must be in owner/name form, e.g. 'acme/backend'".into());
+        return Err("'repo' must be in owner/name form, e.g. 'acme/backend'".into());
     }
-    let reason = args.get("reason").and_then(|v| v.as_str());
 
     // PAT auth has no per-repo grants: the token's own scope is the boundary.
-    match db::get_github_pat(ctx.pool).await {
-        Ok(Some(pat)) if pat.active => {
-            return ToolResult::Success(json!({
-                "status": "already_accessible",
-                "note": "GitHub uses a personal access token on this canvas — every repo the token can reach is already accessible; there is nothing to grant."
-            }));
-        }
-        Ok(_) => {}
-        // Fail closed: a DB error must not proceed into the App grant flow.
-        Err(e) => return ToolResult::Error(format!("Failed to read GitHub auth state: {e}")),
+    // A DB error fails closed rather than proceeding into the App grant flow.
+    let pat = db::get_github_pat(ctx.pool)
+        .await
+        .map_err(|e| format!("Failed to read GitHub auth state: {e}"))?;
+    if pat.is_some_and(|pat| pat.active) {
+        return Ok(json!({
+            "status": "already_accessible",
+            "note": "GitHub uses a personal access token on this canvas — every repo the token can reach is already accessible; there is nothing to grant."
+        }));
     }
 
-    let inst = match db::get_github_installation(ctx.pool).await {
-        Ok(Some(i)) => i,
-        Ok(None) => {
-            return ToolResult::Error(
-                "No GitHub App is connected. Ask the user to connect GitHub in settings first."
-                    .into(),
-            )
-        }
-        Err(e) => return ToolResult::Error(format!("Failed to read GitHub installation: {e}")),
-    };
-
+    let inst = db::get_github_installation(ctx.pool)
+        .await
+        .map_err(|e| format!("Failed to read GitHub installation: {e}"))?
+        .ok_or("No GitHub App is connected. Ask the user to connect GitHub in settings first.")?;
     let default_canvas = ctx.github_config.canvas_id == db::DEFAULT_CANVAS_ID;
-    let scope = match db::get_repo_scope(ctx.pool, inst.installation_id, default_canvas).await {
-        Ok(scope) => scope,
-        Err(e) => return ToolResult::Error(format!("Failed to read the GitHub repo pool: {e}")),
-    };
+    let scope = db::get_repo_scope(ctx.pool, inst.installation_id, default_canvas)
+        .await
+        .map_err(|e| format!("Failed to read the GitHub repo pool: {e}"))?;
     if scope.mode == db::RepoPoolMode::All {
-        return ToolResult::Success(json!({
+        return Ok(json!({
             "status": "already_accessible",
             "note": "GitHub access is unrestricted on this canvas — you can already act on every installed repo."
         }));
@@ -94,36 +82,31 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         {
             github_app::Resolve::Resolved(c) => c,
             github_app::Resolve::Unreadable => {
-                return ToolResult::Error(
-                    "The stored GitHub App key could not be read on this server.".into(),
-                )
+                return Err("The stored GitHub App key could not be read on this server.".into())
             }
             github_app::Resolve::NotProvisioned => {
-                return ToolResult::Error(
+                return Err(
                     "No GitHub App is configured on this server. Ask the user to set it up first."
                         .into(),
                 )
             }
         };
-
-    let universe = match github_app::list_installation_repositories(
+    let universe = github_app::list_installation_repositories(
         &creds,
         inst.installation_id,
         github_app::now_secs(),
     )
     .await
-    {
-        Ok(u) => u,
-        Err(e) => return ToolResult::Error(format!("Could not list installed repositories: {e}")),
-    };
+    .map_err(|e| format!("Could not list installed repositories: {e}"))?;
     let Some(found) = universe
         .into_iter()
         .find(|r| r.full_name.eq_ignore_ascii_case(repo))
     else {
-        return ToolResult::Error(format!(
+        return Err(format!(
             "'{repo}' is not part of the GitHub App installation. Ask the user to install the App \
              on it (or check the owner/name spelling)."
-        ));
+        )
+        .into());
     };
 
     let in_pool = scope.repos.iter().any(|r| r.id == found.id);
@@ -133,7 +116,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         .iter()
         .any(|r| r.id == found.id);
     if in_pool || already_extra {
-        return ToolResult::Success(json!({
+        return Ok(json!({
             "status": "already_accessible",
             "repo": found.full_name,
             "note": "You already have access to this repository."
@@ -147,22 +130,19 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         "installation_id": inst.installation_id,
     })
     .to_string();
-    let question = match reason {
-        Some(r) if !r.trim().is_empty() => format!(
-            "Grant write access to {} for this agent? Reason: {}",
-            found.full_name,
-            r.trim()
+    let question = match args.opt_str("reason").map(str::trim) {
+        Some(r) if !r.is_empty() => format!(
+            "Grant write access to {} for this agent? Reason: {r}",
+            found.full_name
         ),
         _ => format!("Grant write access to {} for this agent?", found.full_name),
     };
     let options = vec!["Approve".to_string(), "Deny".to_string()];
-
     let agent_title = match db::get_agent(ctx.pool, ctx.agent_id).await {
         Ok(Some(a)) => a.title,
         _ => ctx.agent_id.to_string(),
     };
-
-    let callback = match db::create_callback(
+    let callback = db::create_callback(
         ctx.pool,
         db::NewCallback {
             question: Some(&question),
@@ -170,48 +150,26 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
             purpose: Some(PURPOSE),
             purpose_ref: Some(&purpose_ref),
             ..db::NewCallback::new(
-                &crate::db::MessageSender::Agent(ctx.agent_id.to_string()),
+                &db::MessageSender::Agent(ctx.agent_id.to_string()),
                 None,
                 3600,
             )
         },
     )
     .await
-    {
-        Ok(cb) => cb,
-        Err(e) => return ToolResult::Error(format!("Failed to create approval request: {e}")),
-    };
-
+    .map_err(|e| format!("Failed to create approval request: {e}"))?;
+    events::emit(ctx.events, SystemEvent::callback_created(&callback));
     events::emit(
         ctx.events,
-        SystemEvent::CallbackCreated {
-            id: callback.id.clone(),
-            from: ctx.agent_id.to_string(),
-            to: "user".to_string(),
-        },
+        SystemEvent::ask_user(ctx.agent_id, agent_title, &callback),
     );
-    events::emit(
-        ctx.events,
-        SystemEvent::AgentAskUser {
-            agent_id: ctx.agent_id.to_string(),
-            agent_title,
-            callback_id: callback.id.clone(),
-            question: question.clone(),
-            options: options.clone(),
-            sub_questions: Vec::new(),
-            target_user: None,
-            purpose: callback.purpose.clone(),
-        },
-    );
-
     info!(
         agent_id = %ctx.agent_id,
         callback_id = %callback.id,
         repo = %found.full_name,
         "request_github_repo: approval requested"
     );
-
-    ToolResult::Success(json!({
+    Ok(json!({
         "status": "approval_requested",
         "repo": found.full_name,
         "callback_id": callback.id,

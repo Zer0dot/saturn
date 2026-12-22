@@ -1,688 +1,393 @@
-//! Tests for `create_inbound_webhook` agent tool + the public
-//! `POST /webhooks/{token}` receiver path, exercised via `oneshot()` (no LLM).
+//! `create_inbound_webhook` storage, `ApiConfig::webhook_base`, and the public
+//! `POST /webhooks/{token}` receiver, driven through the router (no LLM).
 
+use crate::common::{create_test_agent, drain, test_app, test_app_with_events, test_pool, Api};
+use crate::support::*;
 use axum::body::Body;
-use axum::http::{Method, Request, StatusCode};
-use saturn::db;
+use axum::http::{Request, StatusCode};
+use axum::Router;
+use saturn::db::{self, Message};
 use saturn::events::SystemEvent;
-use tower::ServiceExt;
+use serde_json::json;
+use sqlx::SqlitePool;
 
-#[test]
-fn tool_is_registered_in_definitions_and_builtin_names() {
-    let names = saturn::tools::builtin_tool_names();
-    assert!(
-        names.contains(&"create_inbound_webhook"),
-        "create_inbound_webhook must appear in builtin_tool_names()"
-    );
-    let defs = saturn::tools::get_tool_definitions();
-    assert!(
-        defs.iter()
-            .any(|t| t.name.as_str() == "create_inbound_webhook"),
-        "create_inbound_webhook must appear in get_tool_definitions()"
-    );
+/// A webhook with a fresh token, created by `creator` and attached to `attached`.
+async fn seed_webhook(
+    pool: &SqlitePool,
+    creator: &str,
+    attached: &[&str],
+    context_prefix: Option<&str>,
+) -> (String, String) {
+    let token = format!("test_token_{}", uuid::Uuid::new_v4().simple());
+    let cfg = json!({
+        "kind": "webhook",
+        "context_prefix": context_prefix,
+        "url": format!("/webhooks/{token}"),
+        "last_received_at": null,
+    });
+    let hook = seed_integration(pool, "webhook", "test_hook", &cfg, creator, attached).await;
+    db::set_webhook_token(pool, &hook.id, &token).await.unwrap();
+    (hook.id, token)
 }
 
-/// Pins load-bearing phrases in the description that prevent webhook misuse.
-#[test]
-fn tool_description_warns_url_is_secret() {
-    let defs = saturn::tools::get_tool_definitions();
-    let t = defs
-        .iter()
-        .find(|t| t.name.as_str() == "create_inbound_webhook")
-        .expect("create_inbound_webhook must be registered");
-    let desc = t.description.as_deref().unwrap_or("");
-    assert!(
-        desc.contains("URL itself is the secret") || desc.contains("URL is the secret"),
-        "description must call out URL-as-capability semantics: {desc}"
-    );
-    assert!(
-        desc.contains("regenerate") || desc.contains("rotate") || desc.contains("delete"),
-        "description must point at rotation as the leak response: {desc}"
-    );
-}
-
-fn cfg_with(host: &str, external: Option<&str>, port: u16) -> saturn::config::ApiConfig {
-    saturn::config::ApiConfig {
-        host: host.into(),
-        port,
-        external_base_url: external.map(|s| s.into()),
-        ..Default::default()
+async fn post_hook(
+    app: &Router,
+    token: &str,
+    headers: &[(&str, &str)],
+    body: impl Into<Body>,
+) -> StatusCode {
+    let mut request = Request::post(format!("/webhooks/{token}"));
+    for (name, value) in headers {
+        request = request.header(*name, *value);
     }
+    Api::anon(app)
+        .send(request.body(body.into()).unwrap())
+        .await
+        .status
+}
+
+async fn trigger_message(pool: &SqlitePool, agent_id: &str) -> Message {
+    inbox(pool, agent_id)
+        .await
+        .into_iter()
+        .find(|m| m.payload.contains("[trigger:webhook:"))
+        .expect("webhook trigger in inbox")
+}
+
+async fn last_received_at(pool: &SqlitePool, id: &str) -> Option<i64> {
+    integration_row(pool, id).await.config["last_received_at"].as_i64()
 }
 
 #[test]
-fn webhook_base_uses_external_base_url_when_set() {
-    let cfg = cfg_with("0.0.0.0", Some("https://saturn.example.com"), 3000);
-    assert_eq!(cfg.webhook_base().unwrap(), "https://saturn.example.com");
-}
-
-#[test]
-fn webhook_base_strips_trailing_slash() {
-    let cfg = cfg_with("0.0.0.0", Some("https://saturn.example.com/"), 3000);
-    assert_eq!(cfg.webhook_base().unwrap(), "https://saturn.example.com");
-}
-
-#[test]
-fn webhook_base_loopback_fallback_when_unset() {
-    let cfg = cfg_with("127.0.0.1", None, 4242);
-    assert_eq!(cfg.webhook_base().unwrap(), "http://localhost:4242");
-}
-
-#[test]
-fn webhook_base_hard_fails_on_non_loopback_without_external() {
-    let cfg = cfg_with("0.0.0.0", None, 3000);
-    let err = cfg.webhook_base().unwrap_err();
-    assert!(
-        err.contains("external_base_url"),
-        "error must point operator at the missing config key: {err}"
-    );
-}
-
-#[test]
-fn webhook_base_rejects_empty_external_url() {
-    let cfg = cfg_with("0.0.0.0", Some("   "), 3000);
-    assert!(cfg.webhook_base().is_err());
+fn webhook_base_validates_external_base_url_and_falls_back_to_loopback() {
+    let cases = [
+        (
+            "0.0.0.0",
+            Some("https://saturn.example.com"),
+            3000,
+            Ok("https://saturn.example.com"),
+        ),
+        (
+            "0.0.0.0",
+            Some("https://saturn.example.com/"),
+            3000,
+            Ok("https://saturn.example.com"),
+        ),
+        (
+            "0.0.0.0",
+            Some("https://saturn.example.com:8443"),
+            3000,
+            Ok("https://saturn.example.com:8443"),
+        ),
+        ("127.0.0.1", None, 4242, Ok("http://localhost:4242")),
+        ("0.0.0.0", None, 3000, Err(&["external_base_url"][..])),
+        ("0.0.0.0", Some("   "), 3000, Err(&[][..])),
+        (
+            "0.0.0.0",
+            Some("javascript:alert(1)"),
+            3000,
+            Err(&["http://", "https://"][..]),
+        ),
+        (
+            "0.0.0.0",
+            Some("data:text/html,<script>"),
+            3000,
+            Err(&[][..]),
+        ),
+        ("0.0.0.0", Some("saturn.example.com"), 3000, Err(&[][..])),
+        (
+            "0.0.0.0",
+            Some("https://saturn.example.com/v1"),
+            3000,
+            Err(&["must not contain a path"][..]),
+        ),
+    ];
+    for (host, external, port, expected) in cases {
+        let cfg = saturn::config::ApiConfig {
+            host: host.into(),
+            port,
+            external_base_url: external.map(Into::into),
+            ..Default::default()
+        };
+        let got = cfg.webhook_base();
+        match expected {
+            Ok(base) => assert_eq!(got.as_deref(), Ok(base), "{host} {external:?}"),
+            Err(parts) => {
+                let error = got.expect_err(&format!("{host} {external:?} must be rejected"));
+                for part in parts {
+                    assert!(error.contains(part), "{external:?}: {error}");
+                }
+            }
+        }
+    }
 }
 
 #[tokio::test]
 async fn webhook_db_round_trip_token_and_last_received() {
-    let pool = crate::common::test_pool().await;
-    let agent = crate::common::create_test_agent(&pool, "owner", None).await;
+    let pool = test_pool().await;
+    let agent = create_test_agent(&pool, "owner", None).await;
+    let (id, token) = seed_webhook(&pool, &agent.id, &[], None).await;
 
-    let cfg = serde_json::json!({
-        "kind": "webhook",
-        "context_prefix": null,
-        "url": "/webhooks/seed-token",
-        "last_received_at": null,
-    })
-    .to_string();
-    let int = db::create_integration(
-        &pool,
-        "webhook",
-        "webhook",
-        "test_hook",
-        &cfg,
-        true,
-        "self_only",
-        "agent",
-        &agent.id,
-    )
-    .await
-    .unwrap();
-    db::set_webhook_token(&pool, &int.id, "seed-token-abc")
+    let found = db::get_webhook_integration_by_token(&pool, &token)
         .await
         .unwrap();
+    assert_eq!(found.map(|i| i.id), Some(id.clone()), "findable by token");
+    let missing = db::get_webhook_integration_by_token(&pool, "no-such-token").await;
+    assert!(missing.unwrap().is_none());
 
-    let found = db::get_webhook_integration_by_token(&pool, "seed-token-abc")
-        .await
-        .unwrap()
-        .expect("integration must be findable by token");
-    assert_eq!(found.id, int.id);
-
-    assert!(db::get_webhook_integration_by_token(&pool, "no-such-token")
-        .await
-        .unwrap()
-        .is_none());
-
-    db::update_webhook_last_received(&pool, &int.id, 1_700_000_000)
+    db::update_webhook_last_received(&pool, &id, 1_700_000_000)
         .await
         .unwrap();
-    let after = db::get_integration(&pool, &int.id).await.unwrap().unwrap();
-    assert_eq!(
-        after
-            .config
-            .get("last_received_at")
-            .and_then(|v| v.as_i64()),
-        Some(1_700_000_000),
-        "last_received_at must round-trip through json_set"
-    );
+    assert_eq!(last_received_at(&pool, &id).await, Some(1_700_000_000));
 }
 
-/// Restricted to kind='webhook': a reused token can't fire from elsewhere.
+/// Token lookup is restricted to kind='webhook', so a token reused on another
+/// row (only a partial unique index guards it) cannot fire from there.
 #[tokio::test]
 async fn webhook_lookup_kind_filter_excludes_non_webhook_rows() {
-    let pool = crate::common::test_pool().await;
-    let agent = crate::common::create_test_agent(&pool, "owner", None).await;
+    let pool = test_pool().await;
+    let agent = create_test_agent(&pool, "owner", None).await;
+    let schedule = seed_integration(&pool, "schedule", "fake", &json!({}), &agent.id, &[]).await;
+    let smuggle = "UPDATE integrations SET webhook_token = 'smuggled-token' WHERE id = ?";
+    crate::common::exec(&pool, smuggle, &[&schedule.id]).await;
 
-    let int = db::create_integration(
-        &pool,
-        "schedule",
-        "schedule",
-        "fake",
-        "{}",
-        true,
-        "self_only",
-        "agent",
-        &agent.id,
-    )
-    .await
-    .unwrap();
-    // DB allows a token on non-webhook rows — only a partial unique index applies.
-    sqlx::query("UPDATE integrations SET webhook_token = ? WHERE id = ?")
-        .bind("smuggled-token")
-        .bind(&int.id)
-        .execute(&pool)
-        .await
-        .unwrap();
-
-    assert!(
-        db::get_webhook_integration_by_token(&pool, "smuggled-token")
-            .await
-            .unwrap()
-            .is_none(),
-        "non-webhook rows must not resolve via the webhook lookup, even with a matching token"
-    );
-}
-
-/// Create a webhook integration with a known token, attach `attached_agents`.
-async fn seed_webhook(
-    pool: &sqlx::SqlitePool,
-    creator_agent: &str,
-    attached_agents: &[&str],
-    context_prefix: Option<&str>,
-) -> (String, String) {
-    let token = format!("test_token_{}", uuid::Uuid::new_v4().simple());
-    let cfg = serde_json::json!({
-        "kind": "webhook",
-        "context_prefix": context_prefix,
-        "url": format!("/webhooks/{}", token),
-        "last_received_at": null,
-    })
-    .to_string();
-    let int = db::create_integration(
-        pool,
-        "webhook",
-        "webhook",
-        "test_hook",
-        &cfg,
-        true,
-        "self_only",
-        "agent",
-        creator_agent,
-    )
-    .await
-    .unwrap();
-    db::set_webhook_token(pool, &int.id, &token).await.unwrap();
-    for a in attached_agents {
-        db::create_agent_integration(pool, a, &int.id)
-            .await
-            .unwrap();
-    }
-    (int.id, token)
+    let found = db::get_webhook_integration_by_token(&pool, "smuggled-token").await;
+    assert!(found.unwrap().is_none());
 }
 
 #[tokio::test]
 async fn receiver_valid_token_enqueues_message_and_updates_last_received() {
-    let (app, pool) = crate::common::test_app().await;
-    let target = crate::common::create_test_agent(&pool, "target", None).await;
-    let (int_id, token) = seed_webhook(&pool, &target.id, &[&target.id], None).await;
+    let (app, pool) = test_app().await;
+    let target = create_test_agent(&pool, "target", None).await;
+    let (id, token) = seed_webhook(&pool, &target.id, &[&target.id], None).await;
 
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri(format!("/webhooks/{}", token))
-                .header("content-type", "application/json")
-                .header("user-agent", "stripe-test/1.0")
-                .body(Body::from(r#"{"event":"thing.happened"}"#))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    let headers = [
+        ("content-type", "application/json"),
+        ("user-agent", "stripe-test/1.0"),
+    ];
+    let status = post_hook(&app, &token, &headers, r#"{"event":"thing.happened"}"#).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
 
-    let inbox = db::get_agent_inbox(&pool, &target.id, true).await.unwrap();
-    let msg = inbox
-        .iter()
-        .find(|m| {
-            matches!(m.sender, db::MessageSender::System) && m.payload.contains("[trigger:webhook:")
-        })
-        .expect("system-sent webhook trigger should be in inbox");
-    assert!(msg
-        .payload
-        .contains(&format!("[trigger:webhook:{}]", int_id)));
-    assert!(msg.payload.contains("\"event\":\"thing.happened\""));
-    // User-Agent is not stripped — useful debugging info, not sensitive.
-    assert!(msg.payload.contains("user-agent: stripe-test/1.0"));
-
-    let after = db::get_integration(&pool, &int_id).await.unwrap().unwrap();
+    let message = trigger_message(&pool, &target.id).await;
+    assert!(matches!(message.sender, db::MessageSender::System));
+    let payload = &message.payload;
     assert!(
-        after
-            .config
-            .get("last_received_at")
-            .and_then(|v| v.as_i64())
-            .is_some(),
-        "last_received_at must be stamped after a successful inbound POST"
+        payload.contains(&format!("[trigger:webhook:{id}]")),
+        "{payload}"
+    );
+    assert!(
+        payload.contains("\"event\":\"thing.happened\""),
+        "{payload}"
+    );
+    assert!(
+        payload.contains("user-agent: stripe-test/1.0"),
+        "kept for debugging"
+    );
+    assert!(
+        last_received_at(&pool, &id).await.is_some(),
+        "stamped on receipt"
     );
 }
 
+/// Unknown tokens answer 202 too, so the endpoint is no existence oracle.
 #[tokio::test]
 async fn receiver_unknown_token_returns_202_without_oracle_leak() {
-    let (app, pool) = crate::common::test_app().await;
-    let target = crate::common::create_test_agent(&pool, "target", None).await;
+    let (app, pool) = test_app().await;
+    let target = create_test_agent(&pool, "target", None).await;
 
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/webhooks/totally-fictional-token")
-                .body(Body::from(""))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        resp.status(),
-        StatusCode::ACCEPTED,
-        "unknown tokens must 202 to avoid existence-probing"
-    );
+    let status = post_hook(&app, "totally-fictional-token", &[], "").await;
 
-    let inbox = db::get_agent_inbox(&pool, &target.id, true).await.unwrap();
-    assert!(inbox.is_empty(), "no message should land for unknown token");
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert!(inbox(&pool, &target.id).await.is_empty());
 }
 
+/// Credentials and internal `x-saturn-webhook-*` headers never reach the
+/// agent, whatever their case; other headers do.
 #[tokio::test]
-async fn receiver_strips_authorization_and_cookie_headers() {
-    let (app, pool) = crate::common::test_app().await;
-    let target = crate::common::create_test_agent(&pool, "target", None).await;
-    let (_int_id, token) = seed_webhook(&pool, &target.id, &[&target.id], None).await;
+async fn receiver_strips_authorization_cookie_and_internal_headers() {
+    let lower = [
+        ("authorization", "Bearer dont-leak-me-pls"),
+        ("cookie", "session=secret-cookie-val"),
+        ("x-saturn-webhook-signature", "internal-marker-do-not-echo"),
+        ("x-custom-tag", "keep-me"),
+    ];
+    let mixed = [
+        ("AUTHORIZATION", "Bearer DO-NOT-LEAK-UPPERCASE"),
+        ("Cookie", "session=DO-NOT-LEAK-MIXED"),
+        ("X-Saturn-Webhook-Internal", "DO-NOT-ECHO-MIXED"),
+    ];
+    for (headers, secrets, kept) in [
+        (
+            &lower[..],
+            &[
+                "dont-leak-me-pls",
+                "secret-cookie-val",
+                "internal-marker-do-not-echo",
+            ][..],
+            Some("x-custom-tag: keep-me"),
+        ),
+        (
+            &mixed[..],
+            &[
+                "DO-NOT-LEAK-UPPERCASE",
+                "DO-NOT-LEAK-MIXED",
+                "DO-NOT-ECHO-MIXED",
+            ][..],
+            None,
+        ),
+    ] {
+        let (app, pool) = test_app().await;
+        let target = create_test_agent(&pool, "target", None).await;
+        let (_, token) = seed_webhook(&pool, &target.id, &[&target.id], None).await;
 
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri(format!("/webhooks/{}", token))
-                .header("authorization", "Bearer dont-leak-me-pls")
-                .header("cookie", "session=secret-cookie-val")
-                .header("x-saturn-webhook-signature", "internal-marker-do-not-echo")
-                .header("x-custom-tag", "keep-me")
-                .body(Body::from("payload"))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+        let status = post_hook(&app, &token, headers, "payload").await;
+        assert_eq!(status, StatusCode::ACCEPTED);
 
-    let inbox = db::get_agent_inbox(&pool, &target.id, true).await.unwrap();
-    let msg = inbox
-        .iter()
-        .find(|m| m.payload.contains("[trigger:webhook:"))
-        .unwrap();
-    assert!(
-        !msg.payload.contains("dont-leak-me-pls"),
-        "Authorization value must not appear in the agent payload"
-    );
-    assert!(
-        !msg.payload.contains("secret-cookie-val"),
-        "Cookie value must not appear"
-    );
-    assert!(
-        !msg.payload.contains("internal-marker-do-not-echo"),
-        "X-Saturn-Webhook-* must not echo back"
-    );
-    assert!(
-        msg.payload.contains("x-custom-tag: keep-me"),
-        "non-sensitive headers should still surface"
-    );
+        let payload = trigger_message(&pool, &target.id).await.payload;
+        for secret in secrets {
+            assert!(!payload.contains(secret), "{secret} leaked: {payload}");
+        }
+        if let Some(kept) = kept {
+            assert!(payload.contains(kept), "{kept} missing: {payload}");
+        }
+    }
 }
 
 #[tokio::test]
 async fn receiver_applies_context_prefix() {
-    let (app, pool) = crate::common::test_app().await;
-    let target = crate::common::create_test_agent(&pool, "target", None).await;
-    let (_int_id, token) = seed_webhook(
-        &pool,
-        &target.id,
-        &[&target.id],
-        Some("Stripe production webhook"),
-    )
-    .await;
+    let (app, pool) = test_app().await;
+    let target = create_test_agent(&pool, "target", None).await;
+    let prefix = Some("Stripe production webhook");
+    let (_, token) = seed_webhook(&pool, &target.id, &[&target.id], prefix).await;
 
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri(format!("/webhooks/{}", token))
-                .body(Body::from("body content"))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    let status = post_hook(&app, &token, &[], "body content").await;
+    assert_eq!(status, StatusCode::ACCEPTED);
 
-    let inbox = db::get_agent_inbox(&pool, &target.id, true).await.unwrap();
-    let msg = inbox
-        .iter()
-        .find(|m| m.payload.contains("[trigger:webhook:"))
-        .unwrap();
-    let prefix_idx = msg
-        .payload
-        .find("Stripe production webhook")
-        .expect("context_prefix must appear in payload");
-    let body_idx = msg.payload.find("body content").unwrap();
-    assert!(
-        prefix_idx < body_idx,
-        "context_prefix must come before the body section"
-    );
+    let payload = trigger_message(&pool, &target.id).await.payload;
+    let prefix_at = payload.find("Stripe production webhook").expect("prefix");
+    let body_at = payload.find("body content").unwrap();
+    assert!(prefix_at < body_at, "context_prefix precedes the body");
 }
 
 #[tokio::test]
 async fn receiver_fanouts_to_all_live_attached_skips_terminated() {
-    let (app, pool) = crate::common::test_app().await;
-    let alice = crate::common::create_test_agent(&pool, "alice", None).await;
-    let bob = crate::common::create_test_agent(&pool, "bob", None).await;
-    let charlie = crate::common::create_test_agent(&pool, "charlie", None).await;
-    let (_int_id, token) =
-        seed_webhook(&pool, &alice.id, &[&alice.id, &bob.id, &charlie.id], None).await;
-    db::transition_agent_status(
-        &pool,
-        &charlie.id,
-        db::AgentStatus::Idle,
-        db::AgentStatus::Terminated,
-    )
-    .await
-    .unwrap();
-
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri(format!("/webhooks/{}", token))
-                .body(Body::from("fanout"))
-                .unwrap(),
-        )
+    let (app, pool) = test_app().await;
+    let alice = create_test_agent(&pool, "alice", None).await;
+    let bob = create_test_agent(&pool, "bob", None).await;
+    let charlie = create_test_agent(&pool, "charlie", None).await;
+    let attached = [alice.id.as_str(), bob.id.as_str(), charlie.id.as_str()];
+    let (_, token) = seed_webhook(&pool, &alice.id, &attached, None).await;
+    let (idle, terminated) = (db::AgentStatus::Idle, db::AgentStatus::Terminated);
+    db::transition_agent_status(&pool, &charlie.id, idle, terminated)
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::ACCEPTED);
 
-    for live in [&alice.id, &bob.id] {
-        let inbox = db::get_agent_inbox(&pool, live, true).await.unwrap();
-        assert!(
-            inbox.iter().any(|m| m.payload.contains("fanout")),
-            "live agent {} must receive the trigger",
-            live
-        );
+    let status = post_hook(&app, &token, &[], "fanout").await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+
+    for (agent, live) in [(&alice, true), (&bob, true), (&charlie, false)] {
+        let got = inbox(&pool, &agent.id).await;
+        let received = got.iter().any(|m| m.payload.contains("fanout"));
+        assert_eq!(received, live, "{}", agent.title);
     }
-    let charlie_inbox = db::get_agent_inbox(&pool, &charlie.id, true).await.unwrap();
-    assert!(
-        charlie_inbox.iter().all(|m| !m.payload.contains("fanout")),
-        "terminated agent must NOT receive the trigger"
-    );
 }
 
+/// Events are emitted before the 202 returns, so a non-blocking drain is exact.
 #[tokio::test]
 async fn receiver_emits_trigger_fired_and_message_sent_events() {
-    let (app, pool, events_tx) = crate::common::test_app_with_events().await;
-    let target = crate::common::create_test_agent(&pool, "target", None).await;
-    let (int_id, token) = seed_webhook(&pool, &target.id, &[&target.id], None).await;
+    let (app, pool, events) = test_app_with_events().await;
+    let target = create_test_agent(&pool, "target", None).await;
+    let (id, token) = seed_webhook(&pool, &target.id, &[&target.id], None).await;
+    let mut rx = events.subscribe();
 
-    let mut events_rx = events_tx.subscribe();
+    let status = post_hook(&app, &token, &[], "payload-for-sse").await;
+    assert_eq!(status, StatusCode::ACCEPTED);
 
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri(format!("/webhooks/{}", token))
-                .body(Body::from("payload-for-sse"))
-                .unwrap(),
-        )
+    let events = drain(&mut rx);
+    let fired = events.iter().find_map(|e| match e {
+        SystemEvent::TriggerFired {
+            integration_id,
+            agent_id,
+            kind,
+            ..
+        } => Some((integration_id.as_str(), agent_id.as_str(), kind.as_str())),
+        _ => None,
+    });
+    assert_eq!(fired, Some((id.as_str(), target.id.as_str(), "webhook")));
+    let sent = events
+        .iter()
+        .any(|e| matches!(e, SystemEvent::MessageSent { to, .. } if to == &target.id));
+    assert!(sent, "MessageSent to the target");
+}
+
+/// With no live recipient the URL still counts as received, but no
+/// `TriggerFired` goes out: consumers read it as "at least one agent saw this".
+#[tokio::test]
+async fn receiver_suppresses_trigger_fired_when_zero_live_recipients() {
+    let (app, pool, events) = test_app_with_events().await;
+    let target = create_test_agent(&pool, "doomed", None).await;
+    let (id, token) = seed_webhook(&pool, &target.id, &[&target.id], None).await;
+    let (idle, terminated) = (db::AgentStatus::Idle, db::AgentStatus::Terminated);
+    db::transition_agent_status(&pool, &target.id, idle, terminated)
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    let mut rx = events.subscribe();
 
-    let mut saw_trigger = false;
-    let mut saw_message = false;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
-    while std::time::Instant::now() < deadline && !(saw_trigger && saw_message) {
-        match tokio::time::timeout(std::time::Duration::from_millis(20), events_rx.recv()).await {
-            Ok(Ok(SystemEvent::TriggerFired {
-                integration_id,
-                agent_id,
-                kind,
-                ..
-            })) => {
-                assert_eq!(integration_id, int_id);
-                assert_eq!(agent_id, target.id);
-                assert_eq!(kind, "webhook");
-                saw_trigger = true;
-            }
-            Ok(Ok(SystemEvent::MessageSent { to, .. })) if to == target.id => {
-                saw_message = true;
-            }
-            Ok(Ok(_)) => continue,
-            _ => break,
-        }
-    }
-    assert!(saw_trigger, "TriggerFired event must be emitted on inbound");
-    assert!(saw_message, "MessageSent event must be emitted on inbound");
+    let status = post_hook(&app, &token, &[], "nobody-listening").await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+
+    // A late TriggerFired from a spawned task must land before the drain.
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    let fired = drain(&mut rx).into_iter().any(
+        |e| matches!(e, SystemEvent::TriggerFired { integration_id, .. } if integration_id == id),
+    );
+    assert!(!fired, "no TriggerFired without a live recipient");
+    assert!(last_received_at(&pool, &id).await.is_some());
 }
 
 #[tokio::test]
 async fn receiver_rejects_oversize_body() {
-    let (app, pool) = crate::common::test_app().await;
-    let target = crate::common::create_test_agent(&pool, "target", None).await;
-    let (_int_id, token) = seed_webhook(&pool, &target.id, &[&target.id], None).await;
+    let (app, pool) = test_app().await;
+    let target = create_test_agent(&pool, "target", None).await;
+    let (_, token) = seed_webhook(&pool, &target.id, &[&target.id], None).await;
 
-    let big = vec![b'x'; 65 * 1024]; // 65KB > 64KB cap
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri(format!("/webhooks/{}", token))
-                .body(Body::from(big))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let status = post_hook(&app, &token, &[], vec![b'x'; 65 * 1024]).await;
+
     assert_eq!(
-        resp.status(),
+        status,
         StatusCode::PAYLOAD_TOO_LARGE,
-        "axum's DefaultBodyLimit should reject before the handler runs"
+        "64 KB cap, before the handler"
     );
-
-    let inbox = db::get_agent_inbox(&pool, &target.id, true).await.unwrap();
-    assert!(
-        inbox.is_empty(),
-        "rejected body must not have enqueued anything"
-    );
+    assert!(inbox(&pool, &target.id).await.is_empty());
 }
 
+/// An explicit `(empty)` marker tells "fired with no body" from a null body.
 #[tokio::test]
 async fn receiver_handles_empty_body() {
-    let (app, pool) = crate::common::test_app().await;
-    let target = crate::common::create_test_agent(&pool, "target", None).await;
-    let (_int_id, token) = seed_webhook(&pool, &target.id, &[&target.id], None).await;
+    let (app, pool) = test_app().await;
+    let target = create_test_agent(&pool, "target", None).await;
+    let (_, token) = seed_webhook(&pool, &target.id, &[&target.id], None).await;
 
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri(format!("/webhooks/{}", token))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    let status = post_hook(&app, &token, &[], Body::empty()).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
 
-    let inbox = db::get_agent_inbox(&pool, &target.id, true).await.unwrap();
-    let msg = inbox
-        .iter()
-        .find(|m| m.payload.contains("[trigger:webhook:"))
-        .expect("empty-body POST must still enqueue");
-    // Explicit (empty) marker distinguishes "fired with no body" from body=null.
-    assert!(
-        msg.payload.contains("Body:\n(empty)"),
-        "empty body must render the explicit (empty) marker, got: {}",
-        msg.payload
-    );
+    let payload = trigger_message(&pool, &target.id).await.payload;
+    assert!(payload.contains("Body:\n(empty)"), "{payload}");
 }
 
-/// Header stripping must handle uppercase/mixed-case (RFC 7230). A regression
-/// skipping lowercase-before-match would only fail on non-lowercase input.
-#[tokio::test]
-async fn receiver_strips_uppercase_and_mixed_case_sensitive_headers() {
-    let (app, pool) = crate::common::test_app().await;
-    let target = crate::common::create_test_agent(&pool, "target", None).await;
-    let (_int_id, token) = seed_webhook(&pool, &target.id, &[&target.id], None).await;
-
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri(format!("/webhooks/{}", token))
-                .header("AUTHORIZATION", "Bearer DO-NOT-LEAK-UPPERCASE")
-                .header("Cookie", "session=DO-NOT-LEAK-MIXED")
-                .header("X-Saturn-Webhook-Internal", "DO-NOT-ECHO-MIXED")
-                .body(Body::from("payload"))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::ACCEPTED);
-
-    let inbox = db::get_agent_inbox(&pool, &target.id, true).await.unwrap();
-    let msg = inbox
-        .iter()
-        .find(|m| m.payload.contains("[trigger:webhook:"))
-        .unwrap();
-    assert!(!msg.payload.contains("DO-NOT-LEAK-UPPERCASE"));
-    assert!(!msg.payload.contains("DO-NOT-LEAK-MIXED"));
-    assert!(!msg.payload.contains("DO-NOT-ECHO-MIXED"));
-}
-
-/// All-attached-terminated: receiver still 202s + stamps last_received_at, but
-/// must NOT emit TriggerFired (consumers treat it as "≥1 agent saw this").
-#[tokio::test]
-async fn receiver_suppresses_trigger_fired_when_zero_live_recipients() {
-    let (app, pool, events_tx) = crate::common::test_app_with_events().await;
-    let target = crate::common::create_test_agent(&pool, "doomed", None).await;
-    let (int_id, token) = seed_webhook(&pool, &target.id, &[&target.id], None).await;
-    db::transition_agent_status(
-        &pool,
-        &target.id,
-        db::AgentStatus::Idle,
-        db::AgentStatus::Terminated,
-    )
-    .await
-    .unwrap();
-
-    let mut events_rx = events_tx.subscribe();
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri(format!("/webhooks/{}", token))
-                .body(Body::from("nobody-listening"))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::ACCEPTED);
-
-    // Drain events briefly; must not see a TriggerFired for this id.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(80);
-    while std::time::Instant::now() < deadline {
-        match tokio::time::timeout(std::time::Duration::from_millis(20), events_rx.recv()).await {
-            Ok(Ok(SystemEvent::TriggerFired { integration_id, .. }))
-                if integration_id == int_id =>
-            {
-                panic!("TriggerFired must NOT fire when zero live recipients");
-            }
-            Ok(Ok(_)) => continue,
-            _ => break,
-        }
-    }
-
-    let after = db::get_integration(&pool, &int_id).await.unwrap().unwrap();
-    assert!(
-        after
-            .config
-            .get("last_received_at")
-            .and_then(|v| v.as_i64())
-            .is_some(),
-        "last_received_at must still be stamped — URL fired even if nobody listened"
-    );
-}
-
-#[test]
-fn webhook_base_rejects_javascript_scheme() {
-    let cfg = cfg_with("0.0.0.0", Some("javascript:alert(1)"), 3000);
-    let err = cfg.webhook_base().unwrap_err();
-    assert!(
-        err.contains("http://") && err.contains("https://"),
-        "scheme rejection must point at allowed values: {err}"
-    );
-}
-
-#[test]
-fn webhook_base_rejects_data_scheme() {
-    let cfg = cfg_with("0.0.0.0", Some("data:text/html,<script>"), 3000);
-    assert!(cfg.webhook_base().is_err());
-}
-
-#[test]
-fn webhook_base_rejects_scheme_less_value() {
-    // Common operator typo: forgot the scheme.
-    let cfg = cfg_with("0.0.0.0", Some("saturn.example.com"), 3000);
-    assert!(cfg.webhook_base().is_err());
-}
-
-#[test]
-fn webhook_base_rejects_embedded_path() {
-    let cfg = cfg_with("0.0.0.0", Some("https://saturn.example.com/v1"), 3000);
-    let err = cfg.webhook_base().unwrap_err();
-    assert!(
-        err.contains("must not contain a path"),
-        "path rejection must be operator-readable: {err}"
-    );
-}
-
-#[test]
-fn webhook_base_accepts_https_with_port() {
-    let cfg = cfg_with("0.0.0.0", Some("https://saturn.example.com:8443"), 3000);
-    assert_eq!(
-        cfg.webhook_base().unwrap(),
-        "https://saturn.example.com:8443"
-    );
-}
-
-/// /api/v1's body cap is 1MB; a 70KB POST there must not 413, proving the
-/// 64KB /webhooks/* cap didn't leak onto the rest of the API.
+/// A 70 KB body exceeds the webhook cap but not `/api/v1`'s 1 MB one, so a
+/// 413 here would mean the webhook cap leaked onto the rest of the API.
 #[tokio::test]
 async fn webhook_body_cap_does_not_leak_to_api_v1() {
-    let (app, _pool, _events) = crate::common::test_app_with_events().await;
-    // 70KB JSON-ish body → bigger than webhook cap, smaller than /api/v1's.
-    let big = format!(
-        r#"{{"display_name":"alice","pad":"{}"}}"#,
-        "x".repeat(70 * 1024)
-    );
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/api/v1/login")
-                .header("content-type", "application/json")
-                .body(Body::from(big))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    // Success or validation-error is fine; 413 would mean the cap leaked globally.
+    let (app, _pool) = test_app().await;
+    let body = json!({"display_name": "alice", "pad": "x".repeat(70 * 1024)});
+
+    let reply = Api::anon(&app).post("/api/v1/login", body).await;
+
     assert_ne!(
-        resp.status(),
+        reply.status,
         StatusCode::PAYLOAD_TOO_LARGE,
-        "/api/v1 must keep its 1MB ceiling, not inherit /webhooks's 64KB cap"
+        "{}",
+        reply.text
     );
 }

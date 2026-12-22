@@ -1,4 +1,4 @@
-use super::{discord::snowflake, discord_policy::Policy};
+use super::{discord::snowflake, discord_policy::Policy, Chat};
 use crate::db::{Integration, SqlitePool};
 use serde_json::Value;
 use sqlx::types::Json;
@@ -11,7 +11,7 @@ fn canonical_uuid(id: &str) -> bool {
     uuid::Uuid::parse_str(id).is_ok_and(|uuid| !uuid.is_nil() && uuid.to_string() == id)
 }
 
-fn slack_id(id: &str, prefixes: &[u8]) -> bool {
+pub(crate) fn slack_id(id: &str, prefixes: &[u8]) -> bool {
     (2..=32).contains(&id.len())
         && prefixes.contains(&id.as_bytes()[0])
         && id
@@ -113,14 +113,14 @@ pub(crate) async fn destination(
     let (policy, bot, replies) = match install["slug"].as_str() {
         Some("discord") => (
             Some(Policy::parse(install)?),
-            "DISCORD_BOT_TOKEN",
+            Chat::Discord.bot_env(),
             "discord_replies",
         ),
         Some("slack")
             if install.get("channel_id").is_none()
                 && install["revision"].as_str().is_some_and(canonical_uuid) =>
         {
-            (None, "SLACK_BOT_TOKEN", "slack_replies")
+            (None, Chat::Slack.bot_env(), "slack_replies")
         }
         Some("slack") => return Err("Reinstall Slack to pair your account".into()),
         _ => return Err(INVALID.into()),
@@ -227,20 +227,21 @@ pub(crate) async fn destination(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::db;
     use serde_json::json;
 
-    struct Pair {
-        pool: SqlitePool,
-        agent: String,
-        sender: Integration,
-        watcher: Integration,
+    pub(crate) struct Pair {
+        pub(crate) pool: SqlitePool,
+        pub(crate) agent: String,
+        pub(crate) owner: String,
+        pub(crate) sender: Integration,
+        pub(crate) watcher: Integration,
     }
 
     impl Pair {
-        async fn new(mode: &str, allow_all: bool) -> Self {
+        pub(crate) async fn new(mode: &str, allow_all: bool) -> Self {
             let mut install = json!({"slug":"discord","prefix":"discord","user_id":"456","discord_mode":mode,
                 "revision":"ad541e59-a418-4aca-b025-0153b251a7dc","since":"100","allow_all":allow_all,"allowed_user_ids":[]});
             if mode != "dm" {
@@ -252,18 +253,10 @@ mod tests {
             Self::install(install).await
         }
 
-        async fn install(install: Value) -> Self {
+        pub(crate) async fn install(install: Value) -> Self {
             let slug = install["slug"].as_str().unwrap();
-            let pool = sqlx::sqlite::SqlitePoolOptions::new()
-                .max_connections(1)
-                .connect("sqlite::memory:")
-                .await
-                .unwrap();
-            db::run_migrations(&pool).await.unwrap();
-            let agent = db::create_agent(&pool, db::NewAgent::new("chat"))
-                .await
-                .unwrap()
-                .id;
+            let pool = crate::test_support::pool().await;
+            let agent = crate::test_support::agent(&pool, "chat").await.id;
             let owner = db::create_user(&pool, "owner").await.unwrap().id;
             let mut watcher = db::create_attached_integration(
                 &pool,
@@ -276,11 +269,7 @@ mod tests {
             )
             .await
             .unwrap();
-            let bot = if slug == "slack" {
-                "SLACK_BOT_TOKEN"
-            } else {
-                "DISCORD_BOT_TOKEN"
-            };
+            let bot = Chat::for_slug(slug).unwrap().bot_env();
             let name = format!("watcher:{}:{bot}", watcher.id);
             let token = db::create_credential(&pool, &owner, &name, vec![0])
                 .await
@@ -311,12 +300,13 @@ mod tests {
             Pair {
                 pool,
                 agent,
+                owner,
                 sender,
                 watcher,
             }
         }
 
-        async fn store(&self, config: &Value) {
+        pub(crate) async fn store(&self, config: &Value) {
             db::update_integration(
                 &self.pool,
                 &self.watcher.id,
@@ -328,7 +318,10 @@ mod tests {
             .unwrap();
         }
 
-        async fn send(&self, token: Option<&str>) -> Result<(String, Option<String>), String> {
+        pub(crate) async fn send(
+            &self,
+            token: Option<&str>,
+        ) -> Result<(String, Option<String>), String> {
             destination(&self.pool, &self.sender, &self.agent, token).await
         }
 
@@ -370,10 +363,10 @@ mod tests {
         assert!(pair.resolve(original).await.is_err());
     }
 
-    const TOKEN: &str = "c309a156-b585-4d37-8233-bbecf2765486";
+    pub(crate) const TOKEN: &str = "c309a156-b585-4d37-8233-bbecf2765486";
     const OTHER: &str = "81916baf-37a2-41d3-84ca-06f7c122586a";
 
-    fn reply(channel: &str, sender: &str) -> Value {
+    pub(crate) fn reply(channel: &str, sender: &str) -> Value {
         json!({"channel":channel,"sender":sender,"expires":chrono::Utc::now().timestamp()+3600,
             "revision":"ad541e59-a418-4aca-b025-0153b251a7dc"})
     }

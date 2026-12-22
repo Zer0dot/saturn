@@ -1,16 +1,9 @@
-//! Host-level user store: one SQLite file shared by every canvas runtime on
-//! the host, attached to each canvas connection as schema `us`.
-//!
-//! It holds what belongs to the person rather than to one canvas — login
-//! (users, sessions), provider credentials (system keys, Codex OAuth,
-//! custom providers and models), GitHub identity, and the skill/tool catalogs.
-//! Those tables exist only in `us` once adopted, so the unqualified SQL in
-//! `db::ops` resolves to them unchanged. A pool opened without a user store
-//! (most unit tests) keeps every table in its one database.
-//!
-//! SQLite takes the write lock of every attached writable database on
-//! `BEGIN IMMEDIATE`, so a canvas's immediate transactions briefly serialize
-//! user-store writers on other canvases; `busy_timeout` absorbs the wait.
+//! Host-level user store: one SQLite file with the logins, credentials and
+//! catalogs every canvas runtime on the host shares, attached as schema `us`.
+//! Its tables exist only in `us` once adopted, so unqualified SQL in `db::ops`
+//! resolves there. Without a store every table stays in the one database.
+//! `BEGIN IMMEDIATE` on a canvas also locks the store, so such transactions
+//! serialize store writers on other canvases for up to `busy_timeout`.
 
 use super::connect_options as store_options;
 use crate::config::DatabaseConfig;
@@ -507,46 +500,26 @@ async fn migrate_store_on(conn: &mut SqliteConnection) -> Result<(), UserStoreEr
             max: LATEST_USER_STORE_MIGRATION_ID,
         });
     }
-    if found < 1 {
-        sqlx::raw_sql(MIGRATION_1).execute(&mut *tx).await?;
-        sqlx::raw_sql(&generation_triggers())
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("INSERT INTO schema_migrations (id, applied_at) VALUES (1, ?)")
-            .bind(chrono::Utc::now().timestamp())
-            .execute(&mut *tx)
-            .await?;
-    }
-    if found < 2 {
-        sqlx::raw_sql(MIGRATION_2).execute(&mut *tx).await?;
-        sqlx::query("INSERT INTO schema_migrations (id, applied_at) VALUES (2, ?)")
-            .bind(chrono::Utc::now().timestamp())
-            .execute(&mut *tx)
-            .await?;
-    }
-    if found < 3 {
-        sqlx::raw_sql(MIGRATION_3).execute(&mut *tx).await?;
-        sqlx::query("INSERT INTO schema_migrations (id, applied_at) VALUES (3, ?)")
-            .bind(chrono::Utc::now().timestamp())
-            .execute(&mut *tx)
-            .await?;
-    }
-    if found < 4 {
-        sqlx::raw_sql(MIGRATION_4).execute(&mut *tx).await?;
-        sqlx::query("INSERT INTO schema_migrations (id, applied_at) VALUES (4, ?)")
-            .bind(chrono::Utc::now().timestamp())
-            .execute(&mut *tx)
-            .await?;
-    }
-    if found < 5 {
-        sqlx::raw_sql(MIGRATION_5).execute(&mut *tx).await?;
-        sqlx::query("INSERT INTO schema_migrations VALUES (5,unixepoch())")
-            .execute(&mut *tx)
-            .await?;
-    }
-    if found < 6 {
-        sqlx::raw_sql(MIGRATION_6).execute(&mut *tx).await?;
-        sqlx::query("INSERT INTO schema_migrations VALUES (6,unixepoch())")
+    let ladder: [&str; LATEST_USER_STORE_MIGRATION_ID as usize] = [
+        MIGRATION_1,
+        MIGRATION_2,
+        MIGRATION_3,
+        MIGRATION_4,
+        MIGRATION_5,
+        MIGRATION_6,
+    ];
+    for (id, sql) in (1..=LATEST_USER_STORE_MIGRATION_ID).zip(ladder) {
+        if found >= id {
+            continue;
+        }
+        sqlx::raw_sql(sql).execute(&mut *tx).await?;
+        if id == 1 {
+            sqlx::raw_sql(&generation_triggers())
+                .execute(&mut *tx)
+                .await?;
+        }
+        sqlx::query("INSERT INTO schema_migrations (id, applied_at) VALUES (?, unixepoch())")
+            .bind(id)
             .execute(&mut *tx)
             .await?;
     }

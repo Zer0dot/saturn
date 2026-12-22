@@ -1,4 +1,4 @@
-use super::{ToolContext, ToolResult};
+use super::{Args, ToolContext, ToolOut};
 use crate::{
     db,
     events::{self, SystemEvent},
@@ -19,19 +19,14 @@ pub fn tool() -> Tool {
         }))
 }
 
-pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
-    let Some(parent) = ctx
+pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolOut {
+    let parent = ctx
         .ephemeral_parent_id
         .filter(|_| ctx.is_skill_scout && ctx.skills.enabled)
-    else {
-        return ToolResult::Error("Only a live Skill Scout may recommend a skill.".into());
-    };
-    let Some(name) = args.get("name").and_then(Value::as_str) else {
-        return ToolResult::Error("Missing skill name.".into());
-    };
-    let Some(reason) = args
-        .get("reason")
-        .and_then(Value::as_str)
+        .ok_or("Only a live Skill Scout may recommend a skill.")?;
+    let name = args.opt_str("name").ok_or("Missing skill name.")?;
+    let reason = args
+        .opt_str("reason")
         .map(str::trim)
         .filter(|s| {
             !s.is_empty()
@@ -41,14 +36,10 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
                     .chars()
                     .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
         })
-    else {
-        return ToolResult::Error(
-            "Give a one-line reason (up to 300 characters / 500 bytes).".into(),
-        );
-    };
+        .ok_or("Give a one-line reason (up to 300 characters / 500 bytes).")?;
     let _guard = crate::interrupt::lock_finalization(ctx.interrupt_map, ctx.agent_id).await;
     if crate::interrupt::terminal_signal_pending(ctx.interrupt_map, ctx.agent_id) {
-        return ToolResult::Error("Skill Scout turn was stopped.".into());
+        return Err("Skill Scout turn was stopped.".into());
     }
     match db::scout_recommend_skill(ctx.pool, ctx.agent_id, parent, name, reason).await {
         Ok(Some((message, row))) => {
@@ -61,10 +52,10 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
                     },
                 );
             }
-            ToolResult::Success(json!({"status":"recommended","name":name}))
+            Ok(json!({"status":"recommended","name":name}))
         }
-        Ok(None) => ToolResult::Error("Skill Scout review is no longer active.".into()),
-        Err(sqlx::Error::RowNotFound) => ToolResult::Error(format!("No skill named '{name}'.")),
-        Err(e) => ToolResult::Error(format!("Could not save recommendation: {e}")),
+        Ok(None) => Err("Skill Scout review is no longer active.".into()),
+        Err(sqlx::Error::RowNotFound) => Err(format!("No skill named '{name}'.").into()),
+        Err(e) => Err(format!("Could not save recommendation: {e}").into()),
     }
 }

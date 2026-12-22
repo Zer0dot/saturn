@@ -145,8 +145,7 @@ pub async fn change_pin(
         }
     };
     if changed {
-        // Only write the database containing tool_pins in this transaction.
-        // SQLite WAL commits are not atomic across attached databases.
+        // Notices share tool_pins' DB; WAL commits aren't atomic across DBs.
         let queued = sqlx::query("INSERT INTO tool_pin_notices (id,canvas,agent,body,created_at)
              SELECT ?,?,?,?,unixepoch() WHERE (SELECT COUNT(*) FROM tool_pin_notices WHERE canvas=?) < 4096")
             .bind(uuid::Uuid::new_v4().to_string()).bind(canvas).bind(target)

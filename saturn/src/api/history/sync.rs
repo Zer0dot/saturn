@@ -1,8 +1,8 @@
-use super::{db_error, default_limit, error_response, prepare_entries, AppState};
+use super::{default_limit, prepare_entries, ApiError, AppState};
 use crate::{api::auth::CurrentUser, db};
 use axum::extract::{rejection::JsonRejection, Path, State};
 use axum::http::{header, HeaderMap, StatusCode};
-use axum::response::{IntoResponse, Response};
+use axum::response::IntoResponse;
 use axum::Json;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -77,32 +77,24 @@ pub(super) async fn sync(
     Path(id): Path<String>,
     headers: HeaderMap,
     body: Result<Json<SyncRequest>, JsonRejection>,
-) -> Response {
+) -> Result<impl IntoResponse, ApiError> {
     if headers
         .get_all("saturn-history-viewer")
         .iter()
         .any(|value| value.as_bytes() != user.id.as_bytes())
     {
-        return error_response(
+        return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "viewer_changed",
             "History viewer changed",
-        );
+        ));
     }
-    let invalid = || {
-        error_response(
-            StatusCode::BAD_REQUEST,
-            "invalid_request",
-            "Invalid history sync request",
-        )
-    };
+    let invalid = || ApiError::bad_request("invalid_request", "Invalid history sync request");
     let Ok(Json(request)) = body else {
-        return invalid();
+        return Err(invalid());
     };
-    let Some((anchor, before)) = request.validate() else {
-        return invalid();
-    };
-    let delta = match db::sync_history(
+    let (anchor, before) = request.validate().ok_or_else(invalid)?;
+    let delta = db::sync_history(
         &state.pool,
         &id,
         &user.id,
@@ -111,17 +103,10 @@ pub(super) async fn sync(
         request.limit as usize,
         &request.receipt_ids,
     )
-    .await
-    {
-        Ok(Some(delta)) => delta,
-        Ok(None) => return error_response(StatusCode::NOT_FOUND, "not_found", "Agent not found"),
-        Err(e) => return db_error(e),
-    };
-    let rows = match prepare_entries(&state, delta.rows, true).await {
-        Ok(rows) => rows,
-        Err(response) => return response,
-    };
-    (
+    .await?
+    .ok_or_else(ApiError::agent_not_found)?;
+    let rows = prepare_entries(&state, delta.rows, true).await?;
+    Ok((
         [(header::CACHE_CONTROL, "no-store")],
         Json(SyncResponse {
             mode: delta.mode,
@@ -133,8 +118,7 @@ pub(super) async fn sync(
             rows,
             receipts: delta.receipts,
         }),
-    )
-        .into_response()
+    ))
 }
 
 #[cfg(test)]

@@ -6,11 +6,11 @@
 //! 2. GitHub redirects to `GET /auth/github/callback?installation_id=&state=`.
 //! 3. Callback verifies state, fetches installation metadata, saves the row.
 
-use super::{db_error, error_response, AppState};
+use super::{ApiError, AppState};
 use crate::api::auth::CurrentUser;
 use crate::db;
 use crate::events::{self, SystemEvent};
-use crate::github_app;
+use crate::github_app::{self, Resolve};
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Redirect, Response};
@@ -19,6 +19,7 @@ use axum::{Json, Router};
 use axum_extra::extract::cookie::{Cookie, CookieJar, SameSite, SignedCookieJar};
 use db::RepoPoolMode;
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 pub(super) mod authz;
@@ -27,14 +28,13 @@ use authz::{
     GithubScope,
 };
 
-/// CSRF state-cookie payload; binds the initiating session's `user.id` so
-/// a callback in a different session is rejected (blocks an attacker
-/// grafting their installation onto the victim's session). Signed (tamper-proof).
+/// Signed CSRF state-cookie payload. Binding the initiating session's
+/// `user.id` rejects a callback in another session (an attacker grafting
+/// their installation onto the victim's session).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct StateCookie {
     /// Random nonce; echoed via GitHub's `?state=` param.
     nonce: String,
-    /// `user.id` of the session that initiated this OAuth flow.
     uid: String,
     session: String,
 }
@@ -59,12 +59,9 @@ fn session_binding(headers: &HeaderMap) -> String {
     hex::encode(hash.finalize())
 }
 
-/// Resolve the post-auth redirect base. The verified management origin WINS
-/// when derivable — a stale config pin must never re-break an install whose real
-/// origin is right there in the request. Config (`SATURN_GITHUB__POST_AUTH_
-/// REDIRECT`) is the fallback for host-rewriting proxies / no-Host edges.
-/// `None` only when neither is available — redirect helpers then use a
-/// relative `/`, which the browser resolves against the current origin anyway.
+/// Post-auth redirect base: the verified request origin wins (a stale pin
+/// must never re-break an install), else config. `None` makes redirect
+/// helpers use a relative `/`.
 fn resolve_post_auth_redirect(
     configured: Option<&str>,
     verified_origin: Option<&str>,
@@ -75,8 +72,7 @@ fn resolve_post_auth_redirect(
 }
 
 /// Setup/install-callback URL for the App manifest: verified origin wins,
-/// config (`SATURN_GITHUB__CALLBACK_URL`) is the fallback. Pinned into the
-/// GitHub App at provision time only — origin moves need a re-provision.
+/// config is the fallback. Pinned into the App at provision time only.
 fn resolve_callback_url(
     configured: Option<&str>,
     verified_origin: Option<&str>,
@@ -87,7 +83,6 @@ fn resolve_callback_url(
         .or_else(|| configured.map(str::to_string))
 }
 
-/// Routes that require a logged-in user. Gated by `require_auth` in `api::mod`.
 pub fn authed_routes() -> Router<AppState> {
     Router::new()
         .route("/auth/github/start", get(start))
@@ -102,8 +97,8 @@ pub fn authed_routes() -> Router<AppState> {
         .route("/auth/github/mode", post(set_auth_mode))
 }
 
-/// Public routes. Callback may arrive with an invalid session cookie (DB
-/// wiped/user deleted/expired); redirects `?github_auth=error&code=...` not 401.
+/// Callbacks may arrive with an invalid session cookie, so they redirect
+/// with `?github_auth=error&code=...` instead of 401ing.
 pub fn public_routes() -> Router<AppState> {
     Router::new()
         .route("/auth/github/callback", get(callback))
@@ -122,12 +117,11 @@ fn origin_config(state: &AppState, headers: &HeaderMap) -> crate::config::Github
 
 /// Mints the signed CSRF state cookie bound to `uid` and this session;
 /// returns the jar carrying it and the nonce GitHub echoes back.
-#[allow(clippy::result_large_err)]
 fn mint_state(
     jar: SignedCookieJar,
     uid: &str,
     headers: &HeaderMap,
-) -> Result<(SignedCookieJar, String), Response> {
+) -> Result<(SignedCookieJar, String), ApiError> {
     let state_cookie = StateCookie {
         nonce: super::oauth_common::random_token(),
         uid: uid.to_string(),
@@ -135,7 +129,7 @@ fn mint_state(
     };
     let cookie_value = serde_json::to_string(&state_cookie).map_err(|e| {
         tracing::error!("Failed to serialize GitHub state cookie: {}", e);
-        error_response(
+        ApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal_error",
             "Failed to mint state",
@@ -164,8 +158,6 @@ async fn verify_state(
     if state_cookie.nonce != state_param {
         return Err("invalid_state");
     }
-    // Public routes (no require_auth) — session resolved manually so a
-    // failure redirects with an error code instead of the middleware's 401.
     let acting_user = match super::auth::session_user(state, headers).await {
         Ok(Some(u)) => u,
         Ok(None) => return Err("session_lost"),
@@ -187,84 +179,66 @@ async fn verify_state(
     Ok(acting_user)
 }
 
-fn default_canvas(state: &AppState) -> bool {
-    state.config.github.canvas_id == db::DEFAULT_CANVAS_ID
-}
-
 #[derive(Deserialize)]
 struct AppNewQuery {
     /// Org login to create the App under; absent/empty = the user's own account.
     owner: Option<String>,
 }
 
-/// `GET /auth/github/app/new` — authed. Renders an auto-submitting form that
-/// POSTs the manifest to GitHub (POST required, not 302). Gated to not-yet-provisioned.
+/// Renders an auto-submitting form that POSTs the manifest to GitHub (POST
+/// required, not 302). Gated to not-yet-provisioned.
 async fn app_new(
     State(state): State<AppState>,
     CurrentUser(acting_user): CurrentUser,
     headers: HeaderMap,
     Query(q): Query<AppNewQuery>,
     jar: SignedCookieJar,
-) -> Response {
-    if let Err(refused) = require(&state, &acting_user, GithubAction::Install).await {
-        return refused;
-    }
-    // Manifest URLs (app_url + setup/callback) follow the request origin;
-    // provisioning from a browser always registers the origin it came in on.
+) -> Result<Response, ApiError> {
+    require(&state, &acting_user, GithubAction::Install).await?;
+    // Manifest URLs register the origin this request came in on.
     let mut cfg = origin_config(&state, &headers);
     cfg.callback_url = resolve_callback_url(
         cfg.callback_url.as_deref(),
         super::operator::request_origin(&state, &headers).as_deref(),
         &state.config.api.api_base(),
     );
-    let cfg = &cfg;
-    match github_app::resolve_app_credentials(&state.pool, cfg, &state.credential_key).await {
-        github_app::Resolve::NotProvisioned => {}
-        github_app::Resolve::Resolved(_) => {
-            return error_response(
-                StatusCode::CONFLICT,
+    match github_app::resolve_app_credentials(&state.pool, &cfg, &state.credential_key).await {
+        Resolve::NotProvisioned => {}
+        Resolve::Resolved(_) => {
+            return Err(ApiError::conflict(
                 "github_already_provisioned",
                 "A GitHub App is already configured on this server",
-            )
+            ))
         }
-        github_app::Resolve::Unreadable => {
-            return error_response(
-                StatusCode::CONFLICT,
+        Resolve::Unreadable => {
+            return Err(ApiError::conflict(
                 "github_key_error",
                 "A GitHub App registration exists but its key is unreadable",
-            )
+            ))
         }
     }
-
     let (Some(install_callback), Some(app_url)) = (
         cfg.callback_url.as_deref(),
         cfg.post_auth_redirect.as_deref(),
     ) else {
-        return error_response(
+        return Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
             "github_not_configured",
             "GitHub App URLs are not configured on this server",
-        );
+        ));
     };
-
-    // Org login lands in a URL path + form; ASCII alnum+hyphen only (injection risk).
+    // The org login lands in a URL path and form: ASCII alnum and '-' only.
     let owner = match q.owner.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(org) if org.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') => Some(org),
         Some(_) => {
-            return error_response(
-                StatusCode::BAD_REQUEST,
+            return Err(ApiError::bad_request(
                 "bad_owner",
                 "Invalid organization login",
-            )
+            ))
         }
         None => None,
     };
-
-    let (jar, nonce) = match mint_state(jar, &acting_user.id, &headers) {
-        Ok(minted) => minted,
-        Err(refused) => return refused,
-    };
-
+    let (jar, nonce) = mint_state(jar, &acting_user.id, &headers)?;
     let manifest = github_app::build_app_manifest(install_callback, app_url);
     let target = match owner {
         Some(org) => format!(
@@ -274,7 +248,7 @@ async fn app_new(
         None => format!("{}/settings/apps/new", cfg.github_base),
     };
     let body = render_manifest_form(&target, &manifest.to_string(), &nonce);
-    (jar, Html(body)).into_response()
+    Ok((jar, Html(body)).into_response())
 }
 
 #[derive(Deserialize)]
@@ -285,82 +259,61 @@ struct AppCallbackQuery {
     error: Option<String>,
 }
 
-/// `GET /auth/github/app/callback` — public manifest redirect target.
-/// Verifies CSRF nonce + session-uid binding, exchanges `code` for App
-/// credentials (stored encrypted, never logged/reflected). Error param
-/// is `err`, not `code` (avoids colliding with the install callback's param).
+/// Public manifest redirect target: verifies the CSRF nonce and session
+/// binding, then exchanges `code` for App credentials (stored encrypted).
+/// Its error param is `err`, since `code` is the secret conversion code.
 async fn app_callback(
     State(state): State<AppState>,
     jar: SignedCookieJar,
     headers: HeaderMap,
     Query(q): Query<AppCallbackQuery>,
 ) -> Response {
-    // Config wins; else derive the redirect origin from the request so self-host
-    // lands back on the same host:port instead of a hardcoded dev port.
     let cfg = &origin_config(&state, &headers);
-    let removal = Cookie::build((STATE_COOKIE_NAME, "")).path("/").build();
-
-    // User declined; don't reflect attacker-controlled error_description in response.
-    if q.error.is_some() {
-        return auth_redirect(
-            "err",
-            jar.remove(removal),
-            cfg,
-            "error",
-            Some("provision_denied"),
-        );
+    let cookie = jar.get(STATE_COOKIE_NAME);
+    let jar = jar.remove(Cookie::build((STATE_COOKIE_NAME, "")).path("/").build());
+    match provision_app(&state, &headers, cfg, cookie.as_ref().map(Cookie::value), q).await {
+        // Create ≠ install: the App reaches no repos yet, so chain into the
+        // install flow; the relative path survives a reverse proxy.
+        Ok(()) => {
+            let install_start = format!("{}/auth/github/start", state.config.api.api_base());
+            (jar, Redirect::to(&install_start)).into_response()
+        }
+        Err(label) => auth_redirect("err", jar, cfg, "error", Some(label)),
     }
+}
 
-    // CSRF: nonce is required here (echoed, unlike the install Setup-URL);
-    // uid binding blocks cross-session App grafting.
-    let Some(state_param) = q.state else {
-        return auth_redirect(
-            "err",
-            jar.remove(removal),
-            cfg,
-            "error",
-            Some("invalid_state"),
-        );
+async fn provision_app(
+    state: &AppState,
+    headers: &HeaderMap,
+    cfg: &crate::config::GithubConfig,
+    cookie: Option<&str>,
+    q: AppCallbackQuery,
+) -> Result<(), &'static str> {
+    // Never reflect the attacker-controlled error_description.
+    if q.error.is_some() {
+        return Err("provision_denied");
+    }
+    // The nonce is required here, unlike the install Setup URL.
+    let (Some(state_param), Some(cookie)) = (q.state, cookie) else {
+        return Err("invalid_state");
     };
-    let Some(state_cookie_raw) = jar.get(STATE_COOKIE_NAME) else {
-        return auth_redirect(
-            "err",
-            jar.remove(removal),
-            cfg,
-            "error",
-            Some("invalid_state"),
-        );
-    };
-    let acting_user = match verify_state(&state, &headers, state_cookie_raw.value(), &state_param)
-        .await
-    {
-        Ok(u) => u,
-        Err(label) => return auth_redirect("err", jar.remove(removal), cfg, "error", Some(label)),
-    };
-    let jar = jar.remove(removal);
-
-    let Some(code) = q.code else {
-        return auth_redirect("err", jar, cfg, "error", Some("missing_code"));
-    };
-
-    // Re-check provisioning after auth (race/double-submit); never overwrite existing App.
+    let acting_user = verify_state(state, headers, cookie, &state_param).await?;
+    let code = q.code.ok_or("missing_code")?;
+    // Re-check after auth (race/double-submit); never overwrite an App.
     if !matches!(
         github_app::resolve_app_credentials(&state.pool, cfg, &state.credential_key).await,
-        github_app::Resolve::NotProvisioned
+        Resolve::NotProvisioned
     ) {
-        return auth_redirect("err", jar, cfg, "error", Some("already_provisioned"));
+        return Err("already_provisioned");
     }
-
-    // Exchange server-side; error is status-only (no code/body), safe to log.
-    let captured = match github_app::exchange_manifest_code(&cfg.api_base, &code).await {
-        Ok(c) => c,
-        Err(e) => {
+    // The conversion error is status-only (no code/body), so safe to log.
+    let captured = github_app::exchange_manifest_code(&cfg.api_base, &code)
+        .await
+        .map_err(|e| {
             tracing::error!("GitHub manifest conversion failed: {e}");
-            return auth_redirect("err", jar, cfg, "error", Some("conversion_failed"));
-        }
-    };
-
-    if let Err(e) = github_app::store_captured_app(
+            "conversion_failed"
+        })?;
+    github_app::store_captured_app(
         &state.pool,
         &state.credential_key,
         &captured,
@@ -368,11 +321,10 @@ async fn app_callback(
         Some(&acting_user.id),
     )
     .await
-    {
+    .map_err(|e| {
         tracing::error!("Failed to store provisioned GitHub App: {e}");
-        return auth_redirect("err", jar, cfg, "error", Some("db_error"));
-    }
-
+        "db_error"
+    })?;
     state.github_reconcile.invalidate().await;
     events::emit(
         &state.events,
@@ -381,16 +333,11 @@ async fn app_callback(
             by_user_id: acting_user.id.clone(),
         },
     );
-
-    // Create ≠ install: the App reaches no repos yet, so chain into the
-    // install flow rather than dropping the user; relative path survives a reverse proxy.
-    let install_start = format!("{}/auth/github/start", state.config.api.api_base());
-    (jar, Redirect::to(&install_start)).into_response()
+    Ok(())
 }
 
 /// Redirect to the visualizer with `?github_auth=<status>&<err_key>=<label>`,
-/// preserving existing params. The manifest flow uses `err`: its `code` param
-/// is the secret conversion code.
+/// preserving existing params.
 fn auth_redirect(
     err_key: &str,
     jar: SignedCookieJar,
@@ -443,47 +390,34 @@ async fn start(
     CurrentUser(acting_user): CurrentUser,
     headers: HeaderMap,
     jar: SignedCookieJar,
-) -> Response {
-    if let Err(refused) = require(&state, &acting_user, GithubAction::Install).await {
-        return refused;
-    }
+) -> Result<Response, ApiError> {
+    require(&state, &acting_user, GithubAction::Install).await?;
     let cfg = &state.config.github;
-    let creds =
-        match github_app::resolve_app_credentials(&state.pool, cfg, &state.credential_key).await {
-            github_app::Resolve::Resolved(c) => c,
-            _ => {
-                return error_response(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "github_not_configured",
-                    "GitHub App is not configured on this server",
-                )
-            }
-        };
-
-    let app_slug = creds.slug.as_str();
-    let (jar, nonce) = match mint_state(jar, &acting_user.id, &headers) {
-        Ok(minted) => minted,
-        Err(refused) => return refused,
+    let Resolve::Resolved(creds) =
+        github_app::resolve_app_credentials(&state.pool, cfg, &state.credential_key).await
+    else {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "github_not_configured",
+            "GitHub App is not configured on this server",
+        ));
     };
-
-    // Install page has no redirect_uri; only the nonce roundtrips via URL —
-    // uid stays cookie-side so it can't be forged from a crafted link.
-    let install_url = match url::Url::parse_with_params(
-        &format!("{}/apps/{}/installations/new", cfg.github_base, app_slug),
+    let (jar, nonce) = mint_state(jar, &acting_user.id, &headers)?;
+    // Only the nonce roundtrips via URL; uid stays cookie-side so a crafted
+    // link cannot forge it.
+    let install_url = url::Url::parse_with_params(
+        &format!("{}/apps/{}/installations/new", cfg.github_base, creds.slug),
         &[("state", nonce.as_str())],
-    ) {
-        Ok(u) => u.to_string(),
-        Err(e) => {
-            tracing::error!("Failed to build GitHub install URL: {}", e);
-            return error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "internal_error",
-                "Failed to build install URL",
-            );
-        }
-    };
-
-    (jar, Redirect::to(&install_url)).into_response()
+    )
+    .map_err(|e| {
+        tracing::error!("Failed to build GitHub install URL: {}", e);
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            "Failed to build install URL",
+        )
+    })?;
+    Ok((jar, Redirect::to(install_url.as_str())).into_response())
 }
 
 #[derive(Deserialize)]
@@ -500,123 +434,82 @@ async fn callback(
     headers: HeaderMap,
     Query(q): Query<CallbackQuery>,
 ) -> Response {
-    // Redirect origin follows the request; config is the fallback.
     let cfg = &origin_config(&state, &headers);
-
-    // Missing creds → plain JSON error; every other path below redirects to
-    // the visualizer with a toast instead.
-    let creds =
-        match github_app::resolve_app_credentials(&state.pool, cfg, &state.credential_key).await {
-            github_app::Resolve::Resolved(c) => c,
-            _ => {
-                return error_response(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "github_not_configured",
-                    "GitHub App is not configured",
-                )
-            }
-        };
-
-    // State cookie is single-use; cleared on every exit path below.
-    let removal = Cookie::build((STATE_COOKIE_NAME, "")).path("/").build();
-
-    // User cancelled on GitHub's install screen.
-    if let Some(err) = q.error {
-        let desc = q.error_description.unwrap_or_default();
-        tracing::warn!("GitHub App install denied: {} ({})", err, desc);
-        return auth_redirect(
-            "code",
-            jar.remove(removal),
-            cfg,
-            "error",
-            Some("install_denied"),
-        );
-    }
-
-    let Some(installation_id_raw) = q.installation_id else {
-        return auth_redirect(
-            "code",
-            jar.remove(removal),
-            cfg,
-            "error",
-            Some("missing_installation"),
-        );
+    // Missing creds are a plain JSON error; every other path redirects.
+    let Resolve::Resolved(creds) =
+        github_app::resolve_app_credentials(&state.pool, cfg, &state.credential_key).await
+    else {
+        return ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "github_not_configured",
+            "GitHub App is not configured",
+        )
+        .into_response();
     };
-    let Some(installation_id) = installation_id_raw.parse::<i64>().ok() else {
-        return auth_redirect(
-            "code",
-            jar.remove(removal),
-            cfg,
-            "error",
-            Some("bad_installation"),
-        );
-    };
-    // Missing echoes complete through human-protected reconciliation, not here.
-    let Some(state_param) = q.state else {
-        return auth_redirect("code", jar.remove(removal), cfg, "pending", None);
-    };
-
-    // No state cookie = the install started on github.com, not here (the
-    // Setup URL redirect). Not a CSRF failure — land neutrally and let
-    // reconcile adopt the installation from GitHub's authenticated list.
-    let Some(state_cookie_raw) = jar.get(STATE_COOKIE_NAME) else {
-        return auth_redirect("code", jar.remove(removal), cfg, "pending", None);
-    };
-    let acting_user = match verify_state(&state, &headers, state_cookie_raw.value(), &state_param)
-        .await
-    {
-        Ok(u) => u,
-        Err(label) => return auth_redirect("code", jar.remove(removal), cfg, "error", Some(label)),
-    };
-
-    // All verified — clear the state cookie now so every remaining exit path removes it.
-    let jar = jar.remove(removal);
-
-    // The installation id comes from the query, so finishing GitHub's flow
-    // proves nothing: whoever may not install must not write it either.
-    let scope = GithubScope::of(&state);
-    match authorize_github(&state, &acting_user, GithubAction::Install, scope).await {
-        Ok(Decision::Allow) => {}
-        Ok(Decision::Deny(reason)) => {
-            return auth_redirect("code", jar, cfg, "error", Some(reason.code()));
-        }
-        Err(e) => {
-            tracing::error!("GitHub callback: authorization failed: {}", e);
-            return auth_redirect("code", jar, cfg, "error", Some("db_error"));
-        }
-    }
-
-    // Authenticate as the App (JWT) and fetch the install account + {slug}[bot] identity.
-    let now = github_app::now_secs();
-    let meta = match github_app::fetch_installation(&creds, installation_id, now).await {
-        Ok(m) => m,
-        Err(e) => {
-            tracing::error!("Failed to fetch GitHub installation: {}", e);
-            return auth_redirect("code", jar, cfg, "error", Some("installation_fetch_failed"));
-        }
-    };
-
-    let bot_login = format!("{}[bot]", meta.app_slug);
-    let conn = match db::save_github_installation(
-        &state.pool,
-        installation_id,
-        &meta.account_login,
-        meta.account_type.as_deref(),
-        &meta.app_slug,
-        &bot_login,
-        meta.bot_user_id,
-        meta.repository_selection.as_deref(),
-        Some(&acting_user.id),
+    let cookie = jar.get(STATE_COOKIE_NAME);
+    // The state cookie is single-use; every redirect clears it.
+    let jar = jar.remove(Cookie::build((STATE_COOKIE_NAME, "")).path("/").build());
+    match install(
+        &state,
+        &headers,
+        &creds,
+        cookie.as_ref().map(Cookie::value),
+        q,
     )
     .await
     {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::error!("Failed to save GitHub installation: {}", e);
-            return auth_redirect("code", jar, cfg, "error", Some("db_error"));
-        }
-    };
+        Ok(status) => auth_redirect("code", jar, cfg, status, None),
+        Err(label) => auth_redirect("code", jar, cfg, "error", Some(label)),
+    }
+}
 
+/// `Ok` is the redirect status; `Err` the error label.
+async fn install(
+    state: &AppState,
+    headers: &HeaderMap,
+    creds: &github_app::AppCreds,
+    cookie: Option<&str>,
+    q: CallbackQuery,
+) -> Result<&'static str, &'static str> {
+    if let Some(err) = q.error {
+        let desc = q.error_description.unwrap_or_default();
+        tracing::warn!("GitHub App install denied: {} ({})", err, desc);
+        return Err("install_denied");
+    }
+    let installation_id = q
+        .installation_id
+        .ok_or("missing_installation")?
+        .parse::<i64>()
+        .map_err(|_| "bad_installation")?;
+    // A missing echo or cookie (an install started on github.com) is not a
+    // CSRF failure: land neutrally and let human-protected reconcile adopt it.
+    let (Some(state_param), Some(cookie)) = (q.state, cookie) else {
+        return Ok("pending");
+    };
+    let acting_user = verify_state(state, headers, cookie, &state_param).await?;
+    // The installation id comes from the query, so finishing GitHub's flow
+    // proves nothing: whoever may not install must not write it either.
+    let scope = GithubScope::of(state);
+    match authorize_github(state, &acting_user, GithubAction::Install, scope).await {
+        Ok(Decision::Allow) => {}
+        Ok(Decision::Deny(reason)) => return Err(reason.code()),
+        Err(e) => {
+            tracing::error!("GitHub callback: authorization failed: {}", e);
+            return Err("db_error");
+        }
+    }
+    let meta = github_app::fetch_installation(creds, installation_id, github_app::now_secs())
+        .await
+        .map_err(|e| {
+            tracing::error!("Failed to fetch GitHub installation: {}", e);
+            "installation_fetch_failed"
+        })?;
+    let conn = save_installation(state, installation_id, &meta, &acting_user.id)
+        .await
+        .map_err(|e| {
+            tracing::error!("Failed to save GitHub installation: {}", e);
+            "db_error"
+        })?;
     state.github_reconcile.invalidate().await;
     events::emit(
         &state.events,
@@ -625,30 +518,47 @@ async fn callback(
             by_user_id: Some(acting_user.id.clone()),
         },
     );
-
-    auth_redirect("code", jar, cfg, "success", None)
+    Ok("success")
 }
 
-#[derive(serde::Serialize)]
+async fn save_installation(
+    state: &AppState,
+    installation_id: i64,
+    meta: &github_app::InstallationMeta,
+    user_id: &str,
+) -> Result<db::GithubInstallation, sqlx::Error> {
+    db::save_github_installation(
+        &state.pool,
+        installation_id,
+        &meta.account_login,
+        meta.account_type.as_deref(),
+        &meta.app_slug,
+        &format!("{}[bot]", meta.app_slug),
+        meta.bot_user_id,
+        meta.repository_selection.as_deref(),
+        Some(user_id),
+    )
+    .await
+}
+
+#[derive(Serialize)]
 struct StatusResponse {
     /// True when App credentials resolve (DB registration or config).
     provisioned: bool,
-    /// `"manifest"` | `"config"` — App provenance; set even in `key_error`
-    /// state. None only if no registration row and no config App exist.
+    /// `"manifest"` | `"config"`; set even in `key_error` state.
     #[serde(skip_serializing_if = "Option::is_none")]
     source: Option<String>,
     /// App owner; live from GitHub when reconcile succeeded, else last-known.
     #[serde(skip_serializing_if = "Option::is_none")]
     owner_login: Option<String>,
-    /// True when a stored App's key won't decrypt (vs not-provisioned); operator must act.
+    /// A stored App's key won't decrypt (vs not provisioned).
     key_error: bool,
-    /// GitHub answered 401/404 to the App probe: App deleted or key revoked
-    /// there. State is preserved; the UI offers explicit cleanup.
+    /// GitHub answered 401/404 to the App probe; state is preserved.
     app_unreachable: bool,
-    /// GitHub was unreachable this pass — fields are last-known DB state.
+    /// GitHub was unreachable this pass; fields are last-known DB state.
     stale: bool,
     connected: bool,
-    /// The stored installation is suspended on GitHub (token mints will fail).
+    /// The stored installation is suspended on GitHub; token mints will fail.
     suspended: bool,
     /// Live installations awaiting an explicit pick (none stored, several on
     /// GitHub); connect one via `POST /auth/github/installation`.
@@ -660,14 +570,23 @@ struct StatusResponse {
     /// Bot identity `{slug}[bot]` agents act as.
     #[serde(skip_serializing_if = "Option::is_none")]
     bot_login: Option<String>,
-    /// `"all"` | `"selected"` — how the user scoped the App at install time.
+    /// `"all"` | `"selected"`, as scoped at install time.
     #[serde(skip_serializing_if = "Option::is_none")]
     repository_selection: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     connected_by: Option<ConnectedBy>,
+    #[serde(flatten)]
+    pat: PatStatus,
+    can: GithubCapabilities,
+}
+
+/// PAT half of the status. The probe may refresh the stored owner identity
+/// but never clears or deactivates.
+#[derive(Serialize)]
+struct PatStatus {
     /// `"app"` | `"pat"` — which credential agents use right now.
     auth_mode: &'static str,
-    /// A PAT is stored (whether or not it is the active mode).
+    /// A PAT is stored, whether or not it is the active mode.
     pat_configured: bool,
     /// Token owner's login; live when the active-PAT probe succeeded.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -676,70 +595,49 @@ struct StatusResponse {
     pat_invalid: bool,
     /// The stored PAT won't decrypt with this instance's credential key.
     pat_key_error: bool,
-    /// GitHub was unreachable for the PAT probe — PAT fields are last-known.
+    /// GitHub was unreachable for the PAT probe; PAT fields are last-known.
     pat_stale: bool,
-    /// What the caller may change.
-    can: GithubCapabilities,
-}
-
-/// PAT half of the status: probes the active PAT (cached ~60s). The probe
-/// may refresh the stored owner identity but never clears or deactivates.
-struct PatStatus {
-    auth_mode: &'static str,
-    configured: bool,
-    login: Option<String>,
-    invalid: bool,
-    key_error: bool,
-    stale: bool,
 }
 
 async fn pat_status(state: &AppState, force: bool) -> PatStatus {
-    let row = db::get_github_pat(&state.pool).await.ok().flatten();
-    let Some(pat) = row else {
-        return PatStatus {
-            auth_mode: "app",
-            configured: false,
-            login: None,
-            invalid: false,
-            key_error: false,
-            stale: false,
-        };
-    };
+    let pat = db::get_github_pat(&state.pool).await.ok().flatten();
+    let active = pat.as_ref().is_some_and(|p| p.active);
     let mut out = PatStatus {
-        auth_mode: if pat.active { "pat" } else { "app" },
-        configured: true,
-        login: Some(pat.login.clone()),
-        invalid: false,
-        key_error: false,
-        stale: false,
+        auth_mode: if active { "pat" } else { "app" },
+        pat_configured: pat.is_some(),
+        pat_login: pat.as_ref().map(|p| p.login.clone()),
+        pat_invalid: false,
+        pat_key_error: false,
+        pat_stale: false,
     };
-    // Only the active credential is probed — an idle PAT burns no rate limit.
-    if pat.active {
-        match crate::credentials::decrypt(&state.credential_key, &pat.enc_token) {
-            Ok(token) => {
-                let snap = state
-                    .github_pat_reconcile
-                    .get(&state.pool, &state.config.github.api_base, &token, force)
-                    .await;
-                out.invalid = snap.invalid;
-                out.stale = snap.stale;
-                if let Some(login) = snap.login {
-                    out.login = Some(login);
-                }
+    // Only the active credential is probed; an idle PAT burns no rate limit.
+    let Some(pat) = pat.filter(|p| p.active) else {
+        return out;
+    };
+    match crate::credentials::decrypt(&state.credential_key, &pat.enc_token) {
+        Ok(token) => {
+            let snap = state
+                .github_pat_reconcile
+                .get(&state.pool, &state.config.github.api_base, &token, force)
+                .await;
+            out.pat_invalid = snap.invalid;
+            out.pat_stale = snap.stale;
+            if let Some(login) = snap.login {
+                out.pat_login = Some(login);
             }
-            Err(_) => out.key_error = true,
         }
+        Err(_) => out.pat_key_error = true,
     }
     out
 }
 
-#[derive(serde::Serialize)]
+#[derive(Serialize)]
 struct ConnectedBy {
     id: String,
     display_name: String,
 }
 
-#[derive(serde::Serialize)]
+#[derive(Serialize)]
 struct CandidateItem {
     installation_id: i64,
     account_login: String,
@@ -773,18 +671,18 @@ async fn status(
     State(state): State<AppState>,
     CurrentUser(user): CurrentUser,
     Query(q): Query<StatusQuery>,
-) -> Response {
-    let cfg = &state.config.github;
+) -> Result<Json<StatusResponse>, ApiError> {
     let force = q.refresh.as_deref() == Some("1");
-    let resolve =
-        github_app::resolve_app_credentials(&state.pool, cfg, &state.credential_key).await;
-    let provisioned = matches!(resolve, github_app::Resolve::Resolved(_));
-    let key_error = matches!(resolve, github_app::Resolve::Unreadable);
-
-    // Converge local rows to GitHub before reading them; skipped without a
-    // usable JWT (not provisioned / unreadable key).
+    let resolve = github_app::resolve_app_credentials(
+        &state.pool,
+        &state.config.github,
+        &state.credential_key,
+    )
+    .await;
+    let provisioned = matches!(resolve, Resolve::Resolved(_));
+    // Converge local rows to GitHub before reading them; needs a usable JWT.
     let snap = match &resolve {
-        github_app::Resolve::Resolved(creds) => Some(
+        Resolve::Resolved(creds) => Some(
             state
                 .github_reconcile
                 .get(&state.pool, creds, &state.events, force)
@@ -793,9 +691,7 @@ async fn status(
         _ => None,
     };
     let pat = pat_status(&state, force).await;
-
-    // A stored registration reports its own `source` + owner; a
-    // config-resolved App reports `"config"` with no owner.
+    // A config-resolved App reports `"config"` with no owner.
     let app_row = db::get_github_app(&state.pool).await.ok().flatten();
     let source = match &app_row {
         Some(a) => a.source.clone(),
@@ -806,127 +702,73 @@ async fn status(
         .as_ref()
         .and_then(|s| s.owner_login.clone())
         .or(app_row.and_then(|a| a.owner_login));
-    let app_unreachable = snap.as_ref().is_some_and(|s| s.app_unreachable);
-    let stale = snap.as_ref().is_some_and(|s| s.stale);
-    let suspended = snap.as_ref().is_some_and(|s| s.suspended);
-    let candidates = snap
+    let can = capabilities(&state.pool, &state.config.github.canvas_id, &user).await;
+    let inst = db::get_github_installation(&state.pool).await?;
+    let connected_by = match inst
         .as_ref()
-        .filter(|s| !s.candidates.is_empty())
-        .map(|s| s.candidates.iter().map(CandidateItem::from).collect());
-    let can = capabilities(&state, &user).await;
-
-    match db::get_github_installation(&state.pool).await {
-        Ok(None) => Json(StatusResponse {
-            provisioned,
-            source,
-            owner_login,
-            key_error,
-            app_unreachable,
-            stale,
-            connected: false,
-            suspended,
-            candidates,
-            account_login: None,
-            bot_login: None,
-            repository_selection: None,
-            connected_by: None,
-            auth_mode: pat.auth_mode,
-            pat_configured: pat.configured,
-            pat_login: pat.login,
-            pat_invalid: pat.invalid,
-            pat_key_error: pat.key_error,
-            pat_stale: pat.stale,
-            can,
-        })
-        .into_response(),
-        Ok(Some(inst)) => {
-            let connected_by = match &inst.connected_by_user_id {
-                Some(uid) => match db::get_user(&state.pool, uid).await {
-                    Ok(Some(u)) => Some(ConnectedBy {
-                        id: u.id,
-                        display_name: u.display_name,
-                    }),
-                    _ => None,
-                },
-                None => None,
-            };
-            Json(StatusResponse {
-                provisioned,
-                source,
-                owner_login,
-                key_error,
-                app_unreachable,
-                stale,
-                connected: true,
-                suspended,
-                candidates,
-                account_login: Some(inst.account_login.clone()),
-                bot_login: Some(inst.bot_login.clone()),
-                repository_selection: inst.repository_selection.clone(),
-                connected_by,
-                auth_mode: pat.auth_mode,
-                pat_configured: pat.configured,
-                pat_login: pat.login,
-                pat_invalid: pat.invalid,
-                pat_key_error: pat.key_error,
-                pat_stale: pat.stale,
-                can,
-            })
-            .into_response()
-        }
-        Err(e) => db_error(e),
-    }
+        .and_then(|i| i.connected_by_user_id.as_deref())
+    {
+        Some(uid) => db::get_user(&state.pool, uid)
+            .await
+            .ok()
+            .flatten()
+            .map(|u| ConnectedBy {
+                id: u.id,
+                display_name: u.display_name,
+            }),
+        None => None,
+    };
+    Ok(Json(StatusResponse {
+        provisioned,
+        source,
+        owner_login,
+        key_error: matches!(resolve, Resolve::Unreadable),
+        app_unreachable: snap.as_ref().is_some_and(|s| s.app_unreachable),
+        stale: snap.as_ref().is_some_and(|s| s.stale),
+        connected: inst.is_some(),
+        suspended: snap.as_ref().is_some_and(|s| s.suspended),
+        candidates: snap
+            .as_ref()
+            .filter(|s| !s.candidates.is_empty())
+            .map(|s| s.candidates.iter().map(CandidateItem::from).collect()),
+        account_login: inst.as_ref().map(|i| i.account_login.clone()),
+        bot_login: inst.as_ref().map(|i| i.bot_login.clone()),
+        repository_selection: inst.and_then(|i| i.repository_selection),
+        connected_by,
+        pat,
+        can,
+    }))
 }
 
-/// `POST /auth/github/disconnect` — uninstalls the App from its account ON
-/// GITHUB (404 = already gone), then clears local state. GitHub-unreachable
-/// → 502 with local state kept, so Saturn never silently diverges; a dead
-/// App's exit is `/app/deprovision` instead (local-only by design).
-async fn disconnect(State(state): State<AppState>, CurrentUser(user): CurrentUser) -> Response {
-    if let Err(refused) = require(&state, &user, GithubAction::Disconnect).await {
-        return refused;
-    }
-    let cfg = &state.config.github;
-    let creds = match resolve_creds_or_error(&state, cfg).await {
-        Ok(c) => c,
-        Err(resp) => return resp,
-    };
-    let inst = match db::get_github_installation(&state.pool).await {
-        Ok(Some(i)) => i,
-        Ok(None) => {
-            return error_response(
-                StatusCode::CONFLICT,
-                "github_not_connected",
-                "No GitHub App installation is connected",
+/// Uninstalls the App from its account ON GITHUB (404 = already gone), then
+/// clears local state. GitHub-unreachable is a 502 with local state kept; a
+/// dead App's exit is `/app/deprovision` instead (local-only by design).
+async fn disconnect(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+) -> Result<Json<Value>, ApiError> {
+    require(&state, &user, GithubAction::Disconnect).await?;
+    let creds = resolve_creds_or_error(&state).await?;
+    let inst = connected_installation(&state).await?;
+    github_app::delete_installation(&creds, inst.installation_id, github_app::now_secs())
+        .await
+        .map_err(|e| {
+            tracing::error!("GitHub uninstall failed: {e}");
+            ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "github_unreachable",
+                "Could not uninstall the App on GitHub; nothing was changed",
             )
-        }
-        Err(e) => return db_error(e),
-    };
-
-    if let Err(e) =
-        github_app::delete_installation(&creds, inst.installation_id, github_app::now_secs()).await
-    {
-        tracing::error!("GitHub uninstall failed: {e}");
-        return error_response(
-            StatusCode::BAD_GATEWAY,
-            "github_unreachable",
-            "Could not uninstall the App on GitHub; nothing was changed",
-        );
-    }
-
-    match db::clear_github_installation(&state.pool).await {
-        Ok(()) => {
-            state.github_reconcile.invalidate().await;
-            events::emit(
-                &state.events,
-                SystemEvent::GithubDisconnected {
-                    by_user_id: Some(user.id.clone()),
-                },
-            );
-            Json(serde_json::json!({ "ok": true })).into_response()
-        }
-        Err(e) => db_error(e),
-    }
+        })?;
+    db::clear_github_installation(&state.pool).await?;
+    state.github_reconcile.invalidate().await;
+    events::emit(
+        &state.events,
+        SystemEvent::GithubDisconnected {
+            by_user_id: Some(user.id.clone()),
+        },
+    );
+    Ok(Json(json!({ "ok": true })))
 }
 
 #[derive(Deserialize)]
@@ -934,79 +776,48 @@ struct SelectInstallationRequest {
     installation_id: i64,
 }
 
-/// `POST /auth/github/installation` — connect one of the App's live
-/// installations (the picker's submit). The id must be in GitHub's
-/// authenticated list; the previous installation's pool/extras are dropped
-/// first so stale repo ids can't poison scoped-token mints.
+/// Connects one of the App's live installations (the picker's submit). The
+/// id must be in GitHub's authenticated list; the previous installation's
+/// pool/extras are dropped first so stale repo ids can't poison token mints.
 async fn select_installation(
     State(state): State<AppState>,
     CurrentUser(user): CurrentUser,
     Json(req): Json<SelectInstallationRequest>,
-) -> Response {
-    if let Err(refused) = require(&state, &user, GithubAction::SelectInstallation).await {
-        return refused;
-    }
-    let cfg = &state.config.github;
-    let creds = match resolve_creds_or_error(&state, cfg).await {
-        Ok(c) => c,
-        Err(resp) => return resp,
-    };
+) -> Result<Json<Value>, ApiError> {
+    require(&state, &user, GithubAction::SelectInstallation).await?;
+    let creds = resolve_creds_or_error(&state).await?;
     let now = github_app::now_secs();
-    let live = match github_app::list_app_installations(&creds, now).await {
-        Ok(l) => l,
-        Err(e) => {
+    let live = github_app::list_app_installations(&creds, now)
+        .await
+        .map_err(|e| {
             tracing::error!("Failed to list installations for select: {e}");
-            return error_response(
+            ApiError::new(
                 StatusCode::BAD_GATEWAY,
                 "github_unreachable",
                 "Could not validate the installation against GitHub",
-            );
-        }
-    };
+            )
+        })?;
     if !live
         .iter()
         .any(|l| l.installation_id == req.installation_id)
     {
-        return error_response(
-            StatusCode::NOT_FOUND,
+        return Err(ApiError::not_found(
             "installation_not_found",
             "That installation does not exist for this App on GitHub",
-        );
+        ));
     }
-
-    let meta = match github_app::fetch_installation(&creds, req.installation_id, now).await {
-        Ok(m) => m,
-        Err(e) => {
+    let meta = github_app::fetch_installation(&creds, req.installation_id, now)
+        .await
+        .map_err(|e| {
             tracing::error!("Failed to fetch installation for select: {e}");
-            return error_response(
+            ApiError::new(
                 StatusCode::BAD_GATEWAY,
                 "installation_fetch_failed",
                 "Could not fetch the installation from GitHub",
-            );
-        }
-    };
-
-    if let Err(e) = db::clear_github_installation(&state.pool).await {
-        return db_error(e);
-    }
-    let bot_login = format!("{}[bot]", meta.app_slug);
-    let conn = match db::save_github_installation(
-        &state.pool,
-        req.installation_id,
-        &meta.account_login,
-        meta.account_type.as_deref(),
-        &meta.app_slug,
-        &bot_login,
-        meta.bot_user_id,
-        meta.repository_selection.as_deref(),
-        Some(&user.id),
-    )
-    .await
-    {
-        Ok(c) => c,
-        Err(e) => return db_error(e),
-    };
-
+            )
+        })?;
+    db::clear_github_installation(&state.pool).await?;
+    let conn = save_installation(&state, req.installation_id, &meta, &user.id).await?;
     state.github_reconcile.invalidate().await;
     events::emit(
         &state.events,
@@ -1015,37 +826,28 @@ async fn select_installation(
             by_user_id: Some(user.id.clone()),
         },
     );
-    Json(serde_json::json!({ "ok": true, "account_login": conn.account_login })).into_response()
+    Ok(Json(
+        json!({ "ok": true, "account_login": conn.account_login }),
+    ))
 }
 
-/// `POST /auth/github/app/deprovision` — forgets the self-provisioned App
-/// (drops registration + installation, back to NOT_PROVISIONED). Only
-/// manifest-stored Apps qualify; does NOT delete the App on GitHub.
+/// Forgets the self-provisioned App (registration + installation, back to
+/// not provisioned). Only manifest-stored Apps qualify; the App on GitHub
+/// is not deleted.
 async fn app_deprovision(
     State(state): State<AppState>,
     CurrentUser(user): CurrentUser,
-) -> Response {
-    if let Err(refused) = require(&state, &user, GithubAction::ForgetApp).await {
-        return refused;
-    }
-    match db::get_github_app(&state.pool).await {
-        Ok(Some(_)) => {}
-        Ok(None) => return error_response(
-            StatusCode::CONFLICT,
+) -> Result<Json<Value>, ApiError> {
+    require(&state, &user, GithubAction::ForgetApp).await?;
+    if db::get_github_app(&state.pool).await?.is_none() {
+        return Err(ApiError::conflict(
             "no_manifest_app",
             "No self-provisioned GitHub App to forget (a config-provided App is operator-managed)",
-        ),
-        Err(e) => return db_error(e),
+        ));
     }
-
-    if let Err(e) = db::clear_github_app(&state.pool).await {
-        return db_error(e);
-    }
-    // Installation belongs to the forgotten App; drop it too to avoid a dangling install.
-    if let Err(e) = db::clear_github_installation(&state.pool).await {
-        return db_error(e);
-    }
-
+    db::clear_github_app(&state.pool).await?;
+    // The installation belongs to the forgotten App; never leave it dangling.
+    db::clear_github_installation(&state.pool).await?;
     state.github_reconcile.invalidate().await;
     events::emit(
         &state.events,
@@ -1053,7 +855,7 @@ async fn app_deprovision(
             by_user_id: user.id.clone(),
         },
     );
-    Json(serde_json::json!({ "ok": true })).into_response()
+    Ok(Json(json!({ "ok": true })))
 }
 
 #[derive(Deserialize)]
@@ -1061,82 +863,74 @@ struct SetPatRequest {
     token: String,
 }
 
-/// `PUT /auth/github/pat` — store (or replace) a personal access token.
-/// Validated live against `GET /user` before anything is written; saving
-/// activates PAT mode. SECURITY: the token is never logged or echoed.
+/// Stores (or replaces) a personal access token, validated live against
+/// `GET /user` before anything is written; saving activates PAT mode.
+/// SECURITY: the token is never logged or echoed.
 async fn set_pat(
     State(state): State<AppState>,
     CurrentUser(user): CurrentUser,
     Json(req): Json<SetPatRequest>,
-) -> Response {
-    if let Err(refused) = require(&state, &user, GithubAction::PatSave).await {
-        return refused;
-    }
+) -> Result<Json<Value>, ApiError> {
+    require(&state, &user, GithubAction::PatSave).await?;
     let token = req.token.trim();
     if token.is_empty() {
-        return error_response(
+        return Err(ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "pat_empty",
             "Provide a personal access token",
-        );
+        ));
     }
-    match github_app::fetch_pat_user(&state.config.github.api_base, token).await {
-        github_app::PatProbe::Valid(ident) => {
-            let enc = crate::credentials::encrypt(&state.credential_key, token);
-            if let Err(e) = db::save_github_pat(
-                &state.pool,
-                &enc,
-                &ident.login,
-                ident.user_id,
-                Some(&user.id),
-            )
-            .await
-            {
-                return db_error(e);
-            }
-            state.github_pat_reconcile.invalidate().await;
-            events::emit(
-                &state.events,
-                SystemEvent::GithubPatUpdated {
-                    login: ident.login.clone(),
-                    by_user_id: user.id.clone(),
-                },
-            );
-            Json(serde_json::json!({ "ok": true, "login": ident.login })).into_response()
+    let ident = match github_app::fetch_pat_user(&state.config.github.api_base, token).await {
+        github_app::PatProbe::Valid(ident) => ident,
+        github_app::PatProbe::Invalid => {
+            return Err(ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "pat_invalid",
+                "GitHub rejected the token — check it isn't expired or revoked",
+            ))
         }
-        github_app::PatProbe::Invalid => error_response(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "pat_invalid",
-            "GitHub rejected the token — check it isn't expired or revoked",
-        ),
-        github_app::PatProbe::Indeterminate(_) => error_response(
-            StatusCode::BAD_GATEWAY,
-            "github_unreachable",
-            "Could not validate the token with GitHub; nothing was saved",
-        ),
-    }
+        github_app::PatProbe::Indeterminate(_) => {
+            return Err(ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "github_unreachable",
+                "Could not validate the token with GitHub; nothing was saved",
+            ))
+        }
+    };
+    let enc = crate::credentials::encrypt(&state.credential_key, token);
+    db::save_github_pat(
+        &state.pool,
+        &enc,
+        &ident.login,
+        ident.user_id,
+        Some(&user.id),
+    )
+    .await?;
+    state.github_pat_reconcile.invalidate().await;
+    events::emit(
+        &state.events,
+        SystemEvent::GithubPatUpdated {
+            login: ident.login.clone(),
+            by_user_id: user.id.clone(),
+        },
+    );
+    Ok(Json(json!({ "ok": true, "login": ident.login })))
 }
 
-/// `DELETE /auth/github/pat` — forget the stored token (local-only; revoke it
-/// on GitHub yourself). Auth falls back to the App, if one is connected.
-async fn delete_pat(State(state): State<AppState>, CurrentUser(user): CurrentUser) -> Response {
-    if let Err(refused) = require(&state, &user, GithubAction::PatRemove).await {
-        return refused;
+/// Forgets the stored token (local-only; revoke it on GitHub yourself).
+/// Auth falls back to the App, if one is connected.
+async fn delete_pat(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+) -> Result<Json<Value>, ApiError> {
+    require(&state, &user, GithubAction::PatRemove).await?;
+    if db::get_github_pat(&state.pool).await?.is_none() {
+        return Err(ApiError::conflict(
+            "no_pat",
+            "No personal access token is stored",
+        ));
     }
-    match db::get_github_pat(&state.pool).await {
-        Ok(Some(_)) => {}
-        Ok(None) => {
-            return error_response(
-                StatusCode::CONFLICT,
-                "no_pat",
-                "No personal access token is stored",
-            )
-        }
-        Err(e) => return db_error(e),
-    }
-    if let Err(e) = db::clear_github_pat(&state.pool).await {
-        return db_error(e);
-    }
+    db::clear_github_pat(&state.pool).await?;
     state.github_pat_reconcile.invalidate().await;
     events::emit(
         &state.events,
@@ -1144,7 +938,7 @@ async fn delete_pat(State(state): State<AppState>, CurrentUser(user): CurrentUse
             by_user_id: user.id.clone(),
         },
     );
-    Json(serde_json::json!({ "ok": true })).into_response()
+    Ok(Json(json!({ "ok": true })))
 }
 
 #[derive(Deserialize)]
@@ -1152,43 +946,32 @@ struct SetModeRequest {
     mode: String,
 }
 
-/// `POST /auth/github/mode` — pick which credential agents use. `"pat"`
-/// requires a stored token; `"app"` always succeeds (deactivates the PAT).
+/// Picks which credential agents use: `"pat"` requires a stored token;
+/// `"app"` always succeeds (deactivates the PAT).
 async fn set_auth_mode(
     State(state): State<AppState>,
     CurrentUser(user): CurrentUser,
     Json(req): Json<SetModeRequest>,
-) -> Response {
-    if let Err(refused) = require(&state, &user, GithubAction::PatMode).await {
-        return refused;
-    }
+) -> Result<Json<Value>, ApiError> {
+    require(&state, &user, GithubAction::PatMode).await?;
     let active = match req.mode.as_str() {
         "pat" => true,
         "app" => false,
         _ => {
-            return error_response(
+            return Err(ApiError::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "invalid_mode",
                 "mode must be \"app\" or \"pat\"",
-            )
+            ))
         }
     };
-    if active {
-        match db::get_github_pat(&state.pool).await {
-            Ok(Some(_)) => {}
-            Ok(None) => {
-                return error_response(
-                    StatusCode::CONFLICT,
-                    "no_pat",
-                    "Store a personal access token before switching to PAT auth",
-                )
-            }
-            Err(e) => return db_error(e),
-        }
+    if active && db::get_github_pat(&state.pool).await?.is_none() {
+        return Err(ApiError::conflict(
+            "no_pat",
+            "Store a personal access token before switching to PAT auth",
+        ));
     }
-    if let Err(e) = db::set_github_pat_active(&state.pool, active).await {
-        return db_error(e);
-    }
+    db::set_github_pat_active(&state.pool, active).await?;
     state.github_pat_reconcile.invalidate().await;
     events::emit(
         &state.events,
@@ -1197,74 +980,60 @@ async fn set_auth_mode(
             by_user_id: user.id.clone(),
         },
     );
-    Json(serde_json::json!({ "ok": true, "auth_mode": req.mode })).into_response()
+    Ok(Json(json!({ "ok": true, "auth_mode": req.mode })))
 }
 
-#[derive(serde::Serialize)]
+#[derive(Serialize)]
 struct RepoListResponse {
     repositories: Vec<RepoListItem>,
     /// False when every installed repository is in scope (`mode` is `all`).
     selection_active: bool,
     mode: RepoPoolMode,
-    /// What the caller may change.
     can: GithubCapabilities,
 }
 
-#[derive(serde::Serialize)]
+#[derive(Serialize)]
 struct RepoListItem {
     id: i64,
     full_name: String,
     in_pool: bool,
 }
 
-/// Shared install-universe preamble for the pool endpoints: resolves creds,
-/// loads the installation, lists its repos, then self-heals this canvas's
-/// pool and agent grants against that universe (a stale id makes GitHub
-/// reject the scoped-token mint, stranding ALL agent access).
+/// The installation's repos, with this canvas's pool and agent grants
+/// self-healed against them (a stale id makes GitHub reject the scoped-token
+/// mint, stranding ALL agent access).
 struct InstalledUniverse {
     installation_id: i64,
     universe: Vec<github_app::RepoInfo>,
     scope: db::RepoScope,
 }
 
-/// `unreachable_msg` is the operator-facing text for a failed list — it differs
-/// per endpoint, so callers supply it.
+/// `unreachable_msg` is the per-endpoint text for a failed list.
 async fn installed_universe(
     state: &AppState,
     unreachable_msg: &'static str,
-) -> Result<InstalledUniverse, Response> {
-    let cfg = &state.config.github;
-    let creds = resolve_creds_or_error(state, cfg).await?;
+) -> Result<InstalledUniverse, ApiError> {
+    let creds = resolve_creds_or_error(state).await?;
     let inst = connected_installation(state).await?;
-
-    let universe = match github_app::list_installation_repositories(
+    let universe = github_app::list_installation_repositories(
         &creds,
         inst.installation_id,
         github_app::now_secs(),
     )
     .await
-    {
-        Ok(r) => r,
-        Err(e) => {
-            tracing::error!("Failed to list installation repositories: {}", e);
-            return Err(error_response(
-                StatusCode::BAD_GATEWAY,
-                "github_unreachable",
-                unreachable_msg,
-            ));
-        }
-    };
-
+    .map_err(|e| {
+        tracing::error!("Failed to list installation repositories: {}", e);
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "github_unreachable",
+            unreachable_msg,
+        )
+    })?;
     let ids: Vec<i64> = universe.iter().map(|r| r.id).collect();
-    let scope = db::prune_repo_scope(
-        &state.pool,
-        inst.installation_id,
-        default_canvas(state),
-        &ids,
-    )
-    .await
-    .map_err(db_error)?
-    .ok_or_else(installation_changed)?;
+    let default_canvas = state.config.github.canvas_id == db::DEFAULT_CANVAS_ID;
+    let scope = db::prune_repo_scope(&state.pool, inst.installation_id, default_canvas, &ids)
+        .await?
+        .ok_or_else(installation_changed)?;
     Ok(InstalledUniverse {
         installation_id: inst.installation_id,
         universe,
@@ -1273,45 +1042,44 @@ async fn installed_universe(
 }
 
 /// Another installation was connected while this request was in flight.
-fn installation_changed() -> Response {
-    error_response(
-        StatusCode::CONFLICT,
+fn installation_changed() -> ApiError {
+    ApiError::conflict(
         "github_installation_changed",
         "The GitHub installation changed; reload the repositories",
     )
 }
 
-async fn connected_installation(state: &AppState) -> Result<db::GithubInstallation, Response> {
-    match db::get_github_installation(&state.pool).await {
-        Ok(Some(i)) => Ok(i),
-        Ok(None) => Err(error_response(
-            StatusCode::CONFLICT,
-            "github_not_connected",
-            "No GitHub App installation is connected",
-        )),
-        Err(e) => Err(db_error(e)),
-    }
+async fn connected_installation(state: &AppState) -> Result<db::GithubInstallation, ApiError> {
+    db::get_github_installation(&state.pool)
+        .await?
+        .ok_or_else(|| {
+            ApiError::conflict(
+                "github_not_connected",
+                "No GitHub App installation is connected",
+            )
+        })
 }
 
-fn pool_response(mode: RepoPoolMode) -> Response {
-    Json(serde_json::json!({
+/// The pool write's response, or `installation_changed` when it lost a race.
+fn pool_response(written: bool, mode: RepoPoolMode) -> Result<Json<Value>, ApiError> {
+    if !written {
+        return Err(installation_changed());
+    }
+    Ok(Json(json!({
         "ok": true,
         "selection_active": mode != RepoPoolMode::All,
         "mode": mode,
-    }))
-    .into_response()
+    })))
 }
 
-/// `GET /auth/github/repositories` — the universe of installed repos, each
-/// flagged with whether this canvas's pool covers it.
-async fn repositories(State(state): State<AppState>, CurrentUser(user): CurrentUser) -> Response {
+/// The installed repos, each flagged with whether this canvas's pool covers it.
+async fn repositories(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+) -> Result<Json<RepoListResponse>, ApiError> {
     let InstalledUniverse {
         universe, scope, ..
-    } = match installed_universe(&state, "Could not list installed repositories").await {
-        Ok(u) => u,
-        Err(resp) => return resp,
-    };
-
+    } = installed_universe(&state, "Could not list installed repositories").await?;
     let pool_ids: std::collections::HashSet<i64> = scope.repos.iter().map(|r| r.id).collect();
     let repositories = universe
         .into_iter()
@@ -1321,14 +1089,12 @@ async fn repositories(State(state): State<AppState>, CurrentUser(user): CurrentU
             full_name: r.full_name,
         })
         .collect();
-
-    Json(RepoListResponse {
+    Ok(Json(RepoListResponse {
         repositories,
         selection_active: scope.mode != RepoPoolMode::All,
         mode: scope.mode,
-        can: capabilities(&state, &user).await,
-    })
-    .into_response()
+        can: capabilities(&state.pool, &state.config.github.canvas_id, &user).await,
+    }))
 }
 
 #[derive(Deserialize)]
@@ -1336,100 +1102,80 @@ struct SetPoolRequest {
     repo_ids: Vec<i64>,
 }
 
-/// `PUT /auth/github/pool` — set this canvas's repo pool. Ids must be a
-/// subset of the installation; none, or every one, selects all of them.
+/// Sets this canvas's repo pool. Ids must be a subset of the installation;
+/// an empty list selects all of them.
 async fn set_pool(
     State(state): State<AppState>,
     CurrentUser(user): CurrentUser,
     Json(req): Json<SetPoolRequest>,
-) -> Response {
-    if let Err(refused) = require(&state, &user, GithubAction::PoolEdit).await {
-        return refused;
-    }
+) -> Result<Json<Value>, ApiError> {
+    require(&state, &user, GithubAction::PoolEdit).await?;
     let InstalledUniverse {
         installation_id,
         universe,
         ..
-    } = match installed_universe(
+    } = installed_universe(
         &state,
         "Could not validate repositories against the installation",
     )
-    .await
-    {
-        Ok(u) => u,
-        Err(resp) => return resp,
-    };
-    let by_id: std::collections::HashMap<i64, String> =
+    .await?;
+    let mut by_id: std::collections::HashMap<i64, String> =
         universe.into_iter().map(|r| (r.id, r.full_name)).collect();
-
-    let mut requested = req.repo_ids.clone();
+    let mut requested = req.repo_ids;
     requested.sort_unstable();
     requested.dedup();
-
-    // Reject ids not in the installation — a bad pool would mint a token GitHub refuses.
-    let mut repos = Vec::with_capacity(requested.len());
-    for id in &requested {
-        match by_id.get(id) {
-            Some(full_name) => repos.push(crate::db::GithubRepo {
-                id: *id,
-                full_name: full_name.clone(),
-            }),
-            None => {
-                return error_response(
-                    StatusCode::BAD_REQUEST,
+    // A pool naming an uninstalled repo would mint a token GitHub refuses.
+    let repos = requested
+        .into_iter()
+        .map(|id| {
+            let full_name = by_id.remove(&id).ok_or_else(|| {
+                ApiError::bad_request(
                     "repo_not_installed",
                     "A requested repository is not part of the App installation",
                 )
-            }
-        }
-    }
+            })?;
+            Ok(db::GithubRepo { id, full_name })
+        })
+        .collect::<Result<Vec<_>, ApiError>>()?;
     // `All` is an explicit choice (an empty list): a list naming every
-    // installed repository stays `Selected` and does not follow ones
-    // installed later.
+    // installed repository stays `Selected` and does not follow new ones.
     let mode = if repos.is_empty() {
         RepoPoolMode::All
     } else {
         RepoPoolMode::Selected
     };
-
-    match db::set_repo_scope(&state.pool, installation_id, mode, &repos).await {
-        Ok(true) => pool_response(mode),
-        Ok(false) => installation_changed(),
-        Err(e) => db_error(e),
-    }
+    pool_response(
+        db::set_repo_scope(&state.pool, installation_id, mode, &repos).await?,
+        mode,
+    )
 }
 
-/// `DELETE /auth/github/pool` — this canvas's App tokens cover no
-/// repository beyond each agent's own grants.
-async fn clear_pool(State(state): State<AppState>, CurrentUser(user): CurrentUser) -> Response {
-    if let Err(refused) = require(&state, &user, GithubAction::PoolEdit).await {
-        return refused;
-    }
-    let inst = match connected_installation(&state).await {
-        Ok(i) => i,
-        Err(resp) => return resp,
-    };
-    match db::set_repo_scope(&state.pool, inst.installation_id, RepoPoolMode::None, &[]).await {
-        Ok(true) => pool_response(RepoPoolMode::None),
-        Ok(false) => installation_changed(),
-        Err(e) => db_error(e),
-    }
+/// This canvas's App tokens cover no repository beyond each agent's grants.
+async fn clear_pool(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+) -> Result<Json<Value>, ApiError> {
+    require(&state, &user, GithubAction::PoolEdit).await?;
+    let inst = connected_installation(&state).await?;
+    let none = RepoPoolMode::None;
+    pool_response(
+        db::set_repo_scope(&state.pool, inst.installation_id, none, &[]).await?,
+        none,
+    )
 }
 
-/// Resolve App credentials, mapping non-resolved cases to distinct JSON
-/// error codes (unreadable key vs. not provisioned) so the UI can guide the operator.
-async fn resolve_creds_or_error(
-    state: &AppState,
-    cfg: &crate::config::GithubConfig,
-) -> Result<github_app::AppCreds, Response> {
+/// App credentials, with an unreadable key and no App as distinct errors
+/// so the UI can guide the operator.
+async fn resolve_creds_or_error(state: &AppState) -> Result<github_app::AppCreds, ApiError> {
+    let cfg = &state.config.github;
     match github_app::resolve_app_credentials(&state.pool, cfg, &state.credential_key).await {
-        github_app::Resolve::Resolved(c) => Ok(c),
-        github_app::Resolve::Unreadable => Err(error_response(
+        Resolve::Resolved(c) => Ok(c),
+        Resolve::Unreadable => Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
             "github_key_error",
             "The stored GitHub App key could not be read on this server",
         )),
-        github_app::Resolve::NotProvisioned => Err(error_response(
+        Resolve::NotProvisioned => Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
             "github_not_configured",
             "GitHub App is not configured on this server",
@@ -1441,11 +1187,13 @@ async fn resolve_creds_or_error(
 mod tests {
     use super::{html_escape, resolve_callback_url, resolve_post_auth_redirect};
     use crate::api::operator::request_origin_from_headers as derive_origin;
-    use axum::http::{HeaderMap, HeaderName};
+    use axum::extract::{Query, State};
+    use axum::http::{header, HeaderMap, HeaderName, StatusCode};
+    use axum::response::{IntoResponse, Response};
+    use axum_extra::extract::cookie::{Cookie, SignedCookieJar};
 
     #[test]
     fn html_escape_covers_all_entities() {
-        // Ampersand must be escaped first so the others' entities aren't re-escaped.
         assert_eq!(
             html_escape("a&b<c>d\"e'f"),
             "a&amp;b&lt;c&gt;d&quot;e&#39;f"
@@ -1463,65 +1211,41 @@ mod tests {
         h
     }
 
+    /// Attacker-settable Origin / forwarding headers never become the
+    /// redirect authority; only the Host header does.
     #[test]
-    fn authority_from_host_default_http() {
-        // bare Host, default http (self-host loopback with any --port).
-        assert_eq!(
-            derive_origin(&hm(&[("host", "localhost:9000")]), false).as_deref(),
-            Some("http://localhost:9000")
-        );
-    }
-
-    #[test]
-    fn unverified_forwarding_headers_cannot_change_origin() {
-        // Unproved client headers control neither host nor external protocol.
-        assert_eq!(
-            derive_origin(
-                &hm(&[
-                    ("x-forwarded-proto", "https"),
-                    ("x-saturn-external-proto", "https"),
-                    ("x-forwarded-host", "evil.example.com"),
-                    ("host", "saturn.example.com:8080"),
-                ]),
-                false
-            )
-            .as_deref(),
-            Some("http://saturn.example.com:8080")
-        );
-    }
-
-    #[test]
-    fn origin_and_forwarded_host_cannot_hijack() {
-        // Regression: attacker-settable Origin / X-Forwarded-Host must NOT become
-        // the redirect authority — only the unspoofable Host does.
-        let h = hm(&[
+    fn only_the_host_header_sets_the_request_origin() {
+        let forwarded = [
+            ("x-forwarded-proto", "https"),
+            ("x-saturn-external-proto", "https"),
+            ("x-forwarded-host", "evil.example.com"),
+            ("host", "saturn.example.com:8080"),
+        ];
+        let origin = [
             ("origin", "http://evil.example.com"),
             ("x-forwarded-host", "evil.example.com"),
             ("host", "localhost:8080"),
-        ]);
-        assert_eq!(
-            derive_origin(&h, false).as_deref(),
-            Some("http://localhost:8080")
-        );
-    }
-
-    #[test]
-    fn rejects_garbage_host_and_missing_headers() {
-        assert_eq!(derive_origin(&hm(&[]), false), None);
-        assert_eq!(derive_origin(&hm(&[("host", "a/b")]), false), None);
-        assert_eq!(derive_origin(&hm(&[("host", "a b")]), false), None);
-        assert_eq!(
-            derive_origin(&hm(&[("host", "user@evil.com")]), false),
-            None
-        );
+        ];
+        for (headers, expected) in [
+            (
+                &[("host", "localhost:9000")][..],
+                Some("http://localhost:9000"),
+            ),
+            (&forwarded[..], Some("http://saturn.example.com:8080")),
+            (&origin[..], Some("http://localhost:8080")),
+            (&[][..], None),
+            (&[("host", "a/b")][..], None),
+            (&[("host", "a b")][..], None),
+            (&[("host", "user@evil.com")][..], None),
+        ] {
+            let derived = derive_origin(&hm(headers), false);
+            assert_eq!(derived.as_deref(), expected, "{headers:?}");
+        }
     }
 
     #[test]
     fn request_origin_wins_config_is_fallback() {
-        // The real origin beats any pin — a stale config value must never
-        // re-break an install whose true origin is in the request.
-        let h = hm(&[("host", "localhost:8080")]);
-        let origin = derive_origin(&h, false);
+        let origin = derive_origin(&hm(&[("host", "localhost:8080")]), false);
         assert_eq!(
             resolve_post_auth_redirect(Some("https://saturn.example.com/"), origin.as_deref())
                 .as_deref(),
@@ -1536,7 +1260,6 @@ mod tests {
             .as_deref(),
             Some("http://localhost:8080/api/v1/auth/github/callback")
         );
-        // No derivable origin: the pin is the fallback.
         let none = derive_origin(&hm(&[]), false);
         assert_eq!(
             resolve_post_auth_redirect(Some("https://saturn.example.com/"), none.as_deref())
@@ -1556,6 +1279,108 @@ mod tests {
         assert_eq!(
             resolve_callback_url(None, origin.as_deref(), "/c/work/api/v1").as_deref(),
             Some("http://localhost:8080/c/work/api/v1/auth/github/callback")
+        );
+    }
+
+    async fn app_state(provisioned: bool) -> super::AppState {
+        use std::sync::{atomic::AtomicUsize, Arc, Mutex, RwLock};
+        let mut config = crate::config::Config::default();
+        config.github.post_auth_redirect = Some("https://app.test/".into());
+        if provisioned {
+            config.github.app_id = Some("1".into());
+            config.github.app_slug = Some("slug".into());
+            config.github.private_key = Some("pem".into());
+        }
+        let tiers = config.resolve_tiers().unwrap();
+        let pool = crate::test_support::pool().await;
+        super::AppState {
+            pool: pool.clone(),
+            config: Arc::new(config),
+            events: tokio::sync::broadcast::channel(8).0,
+            interrupt_map: Default::default(),
+            session_key: crate::config::derive_session_key(&"s".repeat(64)),
+            credential_key: Arc::new(crate::credentials::CredentialKey::from_secret("k")),
+            mcp: crate::mcp::McpSupervisor::new(pool, Default::default()),
+            watcher: crate::watcher::WatcherRuntime::new(),
+            demos: Default::default(),
+            dispatcher_control: Arc::new(Mutex::new(Default::default())),
+            dispatcher_cap: Arc::new(AtomicUsize::new(1)),
+            provider_keys: Arc::new(RwLock::new(crate::provider_keys::ProviderKeys::empty())),
+            tiers: Arc::new(RwLock::new(tiers)),
+            models_overrides: Default::default(),
+            model_context: Default::default(),
+            model_context_write: Default::default(),
+            discovered_models: Default::default(),
+            github_reconcile: crate::github_reconcile::ReconcileCache::new(),
+            github_pat_reconcile: crate::github_reconcile::PatReconcileCache::new(),
+            user_store: crate::user_store_sync::UserStoreSync::disabled(),
+            codex_login: Default::default(),
+        }
+    }
+
+    /// A jar holding a signed state cookie whose nonce is `n`.
+    fn jar_with_state_cookie(state: &super::AppState) -> SignedCookieJar {
+        let raw = serde_json::to_string(&super::StateCookie {
+            nonce: "n".into(),
+            uid: "u".into(),
+            session: super::session_binding(&HeaderMap::new()),
+        })
+        .unwrap();
+        let minted = SignedCookieJar::new(state.session_key.clone())
+            .add(Cookie::new(super::STATE_COOKIE_NAME, raw))
+            .into_response();
+        let set_cookie = minted.headers()[header::SET_COOKIE].to_str().unwrap();
+        let mut headers = HeaderMap::new();
+        let pair = set_cookie.split(';').next().unwrap();
+        headers.insert(header::COOKIE, pair.parse().unwrap());
+        SignedCookieJar::from_headers(&headers, state.session_key.clone())
+    }
+
+    fn clears_state_cookie(resp: &Response) -> bool {
+        resp.headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .any(|v| v.starts_with("saturn_github_oauth_state=;") && v.contains("Max-Age=0"))
+    }
+
+    async fn drive(state: &super::AppState, route: &str, query: &str) -> Response {
+        let uri = format!("/{route}?{query}").parse().unwrap();
+        let jar = jar_with_state_cookie(state);
+        let state = State(state.clone());
+        let headers = HeaderMap::new();
+        if route == "app" {
+            let query = Query::try_from_uri(&uri).unwrap();
+            super::app_callback(state, jar, headers, query).await
+        } else {
+            let query = Query::try_from_uri(&uri).unwrap();
+            super::callback(state, jar, headers, query).await
+        }
+    }
+
+    #[tokio::test]
+    async fn every_callback_redirect_clears_the_state_cookie() {
+        let state = app_state(true).await;
+        for (route, query, location) in [
+            ("install", "error=denied", "code=install_denied"),
+            ("install", "installation_id=5", "github_auth=pending"),
+            ("install", "installation_id=5&state=x", "code=invalid_state"),
+            ("app", "error=denied", "err=provision_denied"),
+            ("app", "code=c", "err=invalid_state"),
+        ] {
+            let resp = drive(&state, route, query).await;
+            assert_eq!(resp.status(), StatusCode::SEE_OTHER, "{route}?{query}");
+            let target = resp.headers()[header::LOCATION].to_str().unwrap();
+            assert!(target.contains(location), "{route}?{query}: {target}");
+            assert!(clears_state_cookie(&resp), "{route}?{query}");
+        }
+
+        let unprovisioned = app_state(false).await;
+        let resp = drive(&unprovisioned, "install", "installation_id=5&state=n").await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            !clears_state_cookie(&resp),
+            "the JSON error keeps the cookie"
         );
     }
 }

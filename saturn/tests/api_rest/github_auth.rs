@@ -1,439 +1,208 @@
-//! Integration tests for the GitHub App install flow.
+//! GitHub App install flow: start/callback state binding, status, the repo
+//! pool, disconnect, and the manifest create/deprovision flow.
 
+use super::github_kit::*;
 use crate::common::*;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
-use saturn::config::{Config, GithubConfig};
+use saturn::config::GithubConfig;
 use saturn::db;
 use saturn::events::SystemEvent;
+use serde_json::{json, Value};
 use sha2::Digest;
-use tower::ServiceExt;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-// Throwaway 2048-bit RSA key, generated solely for these tests.
-pub(crate) const TEST_KEY: &str = "-----BEGIN PRIVATE KEY-----\n\
-MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQDAN+c2EN/RD7Vg\n\
-JTY3bmzDbqPewwYAtQ2WrGIGN3Ie4iucoDaP8U27nrl1xLYyOIcx6DjTMnna0O4R\n\
-VZ5eS7dFRHG+z0NPJnLV39XgoiFvbSuUaUOagic7JD4DkGPGFA4Oz9XFyCEDpZlp\n\
-ntQJ8KgbPQk0nFZN4r4+oMNnqXbPvjZM7NqTT5h00rAb86/XJJ1NjtRTtZoATd83\n\
-4zBGyUsjhcGeaERYywUKvFLb8iEiASTME0f1GYuOiWgQ/xqsqSvVsLnGTHjlifnT\n\
-1Myeq0TsK8wm/i3PwMQEuxW5RFJYuQUv6JFXWkyZoYO4rJLH7gSzTt312YGcTxwe\n\
-mgSNGsoFAgMBAAECggEALOLhEzcNjPxmFnWaG4elzl1f1v0jwbaF3dGTcnAwLhYS\n\
-qRigpSxsQovmMyIkicW5jGX2HxuCaR6w+UtNGCgGPB6nkS9FQI5x8o+6miJCPIr5\n\
-ykZqiwIptx3XfW2SXwb/4WWXPgBl9TwOfyOf0FJqbzHpnGeFn9p7IpTYDLT+EbSp\n\
-xl65rI6R9VIk7EKV8UEINRQfNOcLUJDWcbtfg9dEhPq7C+LJkTnbhn/npfpLwt7e\n\
-VPI19Z4b4/lBi1u5kkNJh2ttuhSloVJ/rwEblCFZhWsB2cCikFIPGy0Ag7XJcRkL\n\
-THlvsLzBSBuEVh6pNSxt9ZyhAKiUZLT3RScJ1fQ1YQKBgQDjmQpBd38FeA8ar6qr\n\
-36+yd9mAPLljITrSDyqkVq3hVODOkBzqbSmGgf12KZwCySr2GKLqDwA4jJv9bk7t\n\
-h0DtXWw0ZKEolLDk0I6R5ouhPFZHxzQ7wwATrS8wuCJdmsBtSgDltv0TfUpTK/y5\n\
-MxhjU9PQ5Sfvau5EINcGIXiEPwKBgQDYNJzgYWXPRpCPbX9xosPY7zIcq7CaChhr\n\
-ukm4x/soB6orBCkAdfHXYq7Vo7elJwLbzUHh2XOg200BpHk6KRKrOJ6hZE5QFQcZ\n\
-iZ4bUUQ2PeBebFOTSdTnykvdxCN5x25IUOH68jA5ss8nJ5oMXorn3NPudyyaIjvX\n\
-sCx2PaHQuwKBgQCvJsCIvzBmgg2FqPi8SmmI+8jLcm/tBM6ih392dypbRZm3/Znz\n\
-Is0ZMYJgZAcm8a95Ml51p9OwsSz+rNxa2YKy6PlznJmVhFBZ1tJRH84G6Esx8/CT\n\
-qS6u9dFiOeJgjM5XjOMB5X//dqUzOp/D2rmC/yj8Es5X5r+0eF1h33JCuwKBgD7w\n\
-IfLXp5GNUyvNjloALc8K4qWh/Uj6Q12o3ykhXiWrBYh8L4toyjwPCCI9BIrZLmXZ\n\
-/KHIcXaUIHin7npV1o9tbhBBaOK7HFP80b/WCmtX2+bg1ft8dLP9GdS28jTTL3Fx\n\
-yjcJJazGNrOJPbj4FKumhzNWEe/Uo2MIcAkDrAVdAoGBANtkjivp8Qq2hlxYumo0\n\
-1LgNWdTnc7eROgAJlen/PJGCBHQWJw0GM6AOVMlSP6UN/V9fI7uA1d0zD0PIYXOG\n\
-cnkYwYoKT1EJ2jDdBuNm2ZVl7gVYkf1Da4ayo/9U4XGDAmrlrtIZhZxe0QbINosE\n\
-X008IIZD51/mmlfr6+6FKQeB\n\
------END PRIVATE KEY-----";
+const START: &str = "/api/v1/auth/github/start";
+const STATUS: &str = "/api/v1/auth/github/status";
+const REPOS: &str = "/api/v1/auth/github/repositories";
+const POOL: &str = "/api/v1/auth/github/pool";
+const DISCONNECT: &str = "/api/v1/auth/github/disconnect";
+const APP_NEW: &str = "/api/v1/auth/github/app/new";
+const DEPROVISION: &str = "/api/v1/auth/github/app/deprovision";
 
-pub(crate) fn github_config_for_mock(mock_uri: &str) -> GithubConfig {
-    GithubConfig {
-        canvas_id: "default".into(),
-        app_id: Some("123456".into()),
-        app_slug: Some("saturn-app".into()),
-        private_key: Some(TEST_KEY.into()),
-        callback_url: Some("http://localhost:3000/api/v1/auth/github/callback".into()),
-        post_auth_redirect: Some("http://localhost:5173/".into()),
-        // Point the install host at the mock too so the redirect URL is assertable.
-        github_base: mock_uri.to_string(),
-        api_base: mock_uri.to_string(),
-    }
-}
-
-pub(crate) fn config_with_github(gh: GithubConfig) -> Config {
-    Config {
-        github: gh,
-        ..Default::default()
-    }
-}
-
-fn unconfigured_github_config() -> Config {
-    Config {
-        github: GithubConfig::default(),
-        ..Default::default()
-    }
-}
-
-/// Mount the two App-authenticated GET endpoints the callback hits: installation
-/// metadata and the `{slug}[bot]` user lookup.
-pub(crate) async fn mount_installation_mocks(mock: &MockServer, installation_id: i64) {
-    Mock::given(method("GET"))
-        .and(path(format!("/app/installations/{installation_id}")))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "account": { "login": "acme-org", "type": "Organization" },
-            "app_slug": "saturn-app",
-            "repository_selection": "selected",
-        })))
-        .mount(mock)
-        .await;
-    Mock::given(method("GET"))
-        .and(path("/users/saturn-app[bot]"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "id": 99887766,
-        })))
-        .mount(mock)
-        .await;
-}
-
-/// Return the raw `name=value` head (pre-semicolon) of the state Set-Cookie,
-/// ready to echo back as a `Cookie:` header. The value is signed by
-/// SignedCookieJar — we never compare or decode it; we just replay it.
-pub(crate) fn state_cookie_header(resp: &axum::response::Response) -> Option<String> {
-    for h in resp.headers().get_all("set-cookie").iter() {
-        let s = h.to_str().ok()?;
-        let head = s.split(';').next()?;
-        if head.starts_with("saturn_github_oauth_state=") {
-            return Some(head.to_string());
-        }
-    }
-    None
-}
-
-/// Extract the Location header value as a `String`.
-pub(crate) fn location(resp: &axum::response::Response) -> String {
-    resp.headers()
-        .get("location")
-        .expect("expected Location header")
-        .to_str()
-        .expect("Location not utf-8")
-        .to_string()
-}
-
-/// Parse `state=` query param from a URL.
-pub(crate) fn extract_state_param(url: &str) -> Option<String> {
-    let (_, q) = url.split_once('?')?;
-    for pair in q.split('&') {
-        if let Some(rest) = pair.strip_prefix("state=") {
-            return Some(rest.to_string());
-        }
-    }
-    None
+fn callback_uri(state: &str) -> String {
+    format!("/api/v1/auth/github/callback?installation_id=42&state={state}")
 }
 
 #[tokio::test]
-async fn start_requires_auth() {
-    let mock = MockServer::start().await;
-    let (app, _) =
-        test_app_with_config(config_with_github(github_config_for_mock(&mock.uri()))).await;
-
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/api/v1/auth/github/start")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+async fn github_routes_require_auth() {
+    type Github = fn(&str) -> GithubConfig;
+    let rows: [(Github, Method, &str, Option<Value>); 9] = [
+        (app_config, Method::GET, START, None),
+        (unconfigured, Method::GET, STATUS, None),
+        (unconfigured, Method::POST, DISCONNECT, None),
+        (url_only_offline, Method::GET, APP_NEW, None),
+        (url_only_offline, Method::POST, DEPROVISION, None),
+        (
+            app_config,
+            Method::POST,
+            "/api/v1/auth/github/installation",
+            Some(json!({ "installation_id": 1 })),
+        ),
+        (
+            pat_only,
+            Method::PUT,
+            "/api/v1/auth/github/pat",
+            Some(json!({ "token": "ghp_x" })),
+        ),
+        (pat_only, Method::DELETE, "/api/v1/auth/github/pat", None),
+        (
+            pat_only,
+            Method::POST,
+            "/api/v1/auth/github/mode",
+            Some(json!({ "mode": "pat" })),
+        ),
+    ];
+    for (github, method, uri, body) in rows {
+        let gh = Gh::new(github).await;
+        let reply = Api::anon(&gh.app).call(method.clone(), uri, body).await;
+        assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{method} {uri}");
+    }
 }
 
 #[tokio::test]
 async fn start_returns_503_when_not_configured() {
-    let (app, _) = test_app_with_config(unconfigured_github_config()).await;
-    let cookie = make_test_cookie(&app, "alice").await.unwrap();
-
-    let resp = app
-        .oneshot(get_req("/api/v1/auth/github/start", &cookie))
+    let gh = Gh::new(unconfigured).await;
+    gh.alice
+        .get(START)
         .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        .is(StatusCode::SERVICE_UNAVAILABLE);
 }
 
+/// The state cookie carries the JSON `{nonce, uid}` payload; a bare nonce
+/// reopens the cross-session graft.
 #[tokio::test]
-async fn start_redirects_to_install_page_and_sets_state_cookie() {
-    let mock = MockServer::start().await;
-    let cfg = config_with_github(github_config_for_mock(&mock.uri()));
-    let (app, _) = test_app_with_config(cfg).await;
-    let cookie = make_test_cookie(&app, "alice").await.unwrap();
+async fn start_redirects_to_the_install_page_with_a_uid_bound_state_cookie() {
+    let gh = Gh::new(app_config).await;
+    let start = gh.alice.get(START).await;
+    assert!(start.status.is_redirection(), "{}", start.status);
+    let loc = start.header("location");
+    let install_page = format!("{}/apps/saturn-app/installations/new", gh.mock.uri());
+    assert!(loc.starts_with(&install_page), "{loc}");
+    assert!(!loc.contains("client_id="), "no OAuth client_id: {loc}");
+    assert!(!state_param(loc).expect("state in URL").is_empty());
 
-    let resp = app
-        .oneshot(get_req("/api/v1/auth/github/start", &cookie))
-        .await
-        .unwrap();
-
-    assert!(
-        resp.status().is_redirection(),
-        "expected redirect, got {}",
-        resp.status()
-    );
-    let loc = location(&resp);
-    assert!(
-        loc.starts_with(&format!("{}/apps/saturn-app/installations/new", mock.uri())),
-        "expected redirect to App install page, got {loc}"
-    );
-    // The OAuth-only `client_id`/`scope`/`redirect_uri` params must be gone.
-    assert!(
-        !loc.contains("client_id="),
-        "install URL must not carry client_id: {loc}"
-    );
-    let url_state = extract_state_param(&loc).expect("state in URL");
-    assert!(!url_state.is_empty());
-    assert!(
-        state_cookie_header(&resp).is_some(),
-        "state cookie must be set"
-    );
-}
-
-/// Assert a callback response redirects back to the visualizer with
-/// `github_auth=<status>` and (optionally) `code=<code>` query params appended.
-pub(crate) fn assert_callback_redirect(
-    resp: &axum::response::Response,
-    expected_status: &str,
-    expected_code: Option<&str>,
-) {
-    assert!(
-        resp.status().is_redirection(),
-        "expected redirect, got {}",
-        resp.status()
-    );
-    let loc = location(resp);
-    assert!(
-        loc.contains(&format!("github_auth={}", expected_status)),
-        "expected github_auth={} in Location, got: {}",
-        expected_status,
-        loc
-    );
-    if let Some(code) = expected_code {
+    let cookie = state_cookie(&start).expect("state cookie must be set");
+    let value = cookie.strip_prefix("saturn_github_oauth_state=").unwrap();
+    for field in ["\"nonce\"", "\"uid\""] {
+        let encoded = field.replace('"', "%22");
         assert!(
-            loc.contains(&format!("code={}", code)),
-            "expected code={} in Location, got: {}",
-            code,
-            loc
+            value.contains(field) || value.contains(&encoded),
+            "state cookie value missing {field}: {value}"
         );
     }
 }
 
+/// Callbacks refused before any GitHub call write nothing and emit nothing.
 #[tokio::test]
-async fn callback_without_state_cookie_lands_pending_and_writes_nothing() {
-    // github.com-initiated installs arrive with no state cookie: not CSRF —
-    // land neutrally; reconcile adopts from the authenticated list later.
-    let mock = MockServer::start().await;
-    let (app, pool, events_tx) =
-        test_app_with_config_and_events(config_with_github(github_config_for_mock(&mock.uri())))
+async fn callback_rejections_write_nothing() {
+    for (query, with_state, status, code) in [
+        // github.com-initiated installs carry no state cookie: land neutrally.
+        ("installation_id=42&state=xyz", false, "pending", None),
+        // A missing echoed state finishes only through reconciliation.
+        (
+            "installation_id=42&setup_action=install",
+            true,
+            "pending",
+            None,
+        ),
+        (
+            "installation_id=42&state=DIFFERENT",
+            true,
+            "error",
+            Some("code=invalid_state"),
+        ),
+        (
+            "error=access_denied&error_description=user+cancelled",
+            false,
+            "error",
+            Some("code=install_denied"),
+        ),
+        (
+            "state=xyz",
+            false,
+            "error",
+            Some("code=missing_installation"),
+        ),
+        (
+            "installation_id=not-a-number&state=xyz",
+            false,
+            "error",
+            Some("code=bad_installation"),
+        ),
+    ] {
+        let gh = Gh::new(app_config).await;
+        mount_installation_mocks(&gh.mock, 42).await;
+        let mut events = gh.events.subscribe();
+        let who = if with_state {
+            with_cookie(&gh.alice, &gh.begin_install(&gh.alice).await.0)
+        } else {
+            gh.alice.clone()
+        };
+        let reply = who
+            .get(&format!("/api/v1/auth/github/callback?{query}"))
             .await;
-    let cookie = make_test_cookie(&app, "alice").await.unwrap();
-    let mut events_rx = events_tx.subscribe();
-
-    let resp = app
-        .oneshot(get_req(
-            "/api/v1/auth/github/callback?installation_id=42&state=xyz",
-            &cookie,
-        ))
-        .await
-        .unwrap();
-    assert_callback_redirect(&resp, "pending", None);
-    assert!(db::get_github_installation(&pool).await.unwrap().is_none());
-    assert!(events_rx.try_recv().is_err());
+        assert_callback_redirect(query, &reply, status, code);
+        assert!(gh.installation().await.is_none(), "{query}");
+        assert!(drain(&mut events).is_empty(), "{query}");
+        let calls = gh.mock.received_requests().await.unwrap();
+        assert!(calls.is_empty(), "{query}: no GitHub call");
+    }
 }
 
-#[tokio::test]
-async fn callback_state_mismatch_redirects_with_error() {
-    let mock = MockServer::start().await;
-    let cfg = config_with_github(github_config_for_mock(&mock.uri()));
-    let (app, _) = test_app_with_config(cfg).await;
-    let cookie = make_test_cookie(&app, "alice").await.unwrap();
-
-    let start_resp = app
-        .clone()
-        .oneshot(get_req("/api/v1/auth/github/start", &cookie))
-        .await
-        .unwrap();
-
-    let state_cookie_line = state_cookie_header(&start_resp).expect("state cookie present");
-    let combined_cookie = format!("{}; {}", cookie, state_cookie_line);
-
-    let resp = app
-        .oneshot(get_req(
-            "/api/v1/auth/github/callback?installation_id=42&state=DIFFERENT",
-            &combined_cookie,
-        ))
-        .await
-        .unwrap();
-    assert_callback_redirect(&resp, "error", Some("invalid_state"));
-}
-
-/// The state cookie value must carry the JSON `{nonce, uid}` payload, not a
-/// bare nonce. A revert to bare-nonce (which re-opens the cross-session graft)
-/// shows up as the cookie value no longer containing these field markers.
-#[tokio::test]
-async fn start_state_cookie_value_is_json_with_nonce_and_uid_fields() {
-    let mock = MockServer::start().await;
-    let cfg = config_with_github(github_config_for_mock(&mock.uri()));
-    let (app, _) = test_app_with_config(cfg).await;
-    let cookie = make_test_cookie(&app, "alice").await.unwrap();
-
-    let start_resp = app
-        .oneshot(get_req("/api/v1/auth/github/start", &cookie))
-        .await
-        .unwrap();
-
-    let cookie_line = state_cookie_header(&start_resp).expect("state cookie should be set");
-    let value = cookie_line
-        .strip_prefix("saturn_github_oauth_state=")
-        .expect("cookie line starts with name=");
-
-    let has_marker = |s: &str| value.contains(s) || value.contains(&s.replace('"', "%22"));
-    assert!(
-        has_marker("\"nonce\""),
-        "state cookie value missing JSON `nonce` field — bare-nonce revert? value: {}",
-        value
-    );
-    assert!(
-        has_marker("\"uid\""),
-        "state cookie value missing JSON `uid` field — uid binding skipped? value: {}",
-        value
-    );
-}
-
-/// A state cookie minted by user A's session must be rejected if it arrives in
-/// user B's session at callback time. Without this binding, attacker B can lure
-/// victim A into completing the callback and graft B's installation onto the
-/// canvas-shared row that every agent reads.
+/// A state minted in alice's session is refused in bob's, so bob cannot
+/// graft his installation onto the canvas-shared row.
 #[tokio::test]
 async fn callback_session_mismatch_redirects_with_error() {
-    let mock = MockServer::start().await;
-    let cfg = config_with_github(github_config_for_mock(&mock.uri()));
-    let (app, pool, _events) = test_app_with_config_and_events(cfg).await;
-    let alice_cookie = make_test_cookie(&app, "alice").await.unwrap();
-    let bob_cookie = make_test_cookie(&app, "bob").await.unwrap();
+    let gh = Gh::new(app_config).await;
+    let bob = Api::login(&gh.app, "bob").await;
+    let (state_cookie, state) = gh.begin_install(&gh.alice).await;
+    let reply = with_cookie(&bob, &state_cookie)
+        .get(&callback_uri(&state))
+        .await;
+    assert_callback_redirect("bob", &reply, "error", Some("code=session_mismatch"));
+    assert!(gh.installation().await.is_none());
+}
 
-    let start_resp = app
-        .clone()
-        .oneshot(get_req("/api/v1/auth/github/start", &alice_cookie))
-        .await
-        .unwrap();
-    let alice_state_cookie = state_cookie_header(&start_resp).expect("alice state cookie set");
-    let alice_state_param =
-        extract_state_param(&location(&start_resp)).expect("state param in URL");
-
-    let combined_cookie = format!("{}; {}", bob_cookie, alice_state_cookie);
-    let callback_uri = format!(
-        "/api/v1/auth/github/callback?installation_id=42&state={}",
-        alice_state_param
-    );
-    let resp = app
-        .oneshot(get_req(&callback_uri, &combined_cookie))
-        .await
-        .unwrap();
-
-    assert_callback_redirect(&resp, "error", Some("session_mismatch"));
-
-    // And critically: no installation row got written.
-    let inst = db::get_github_installation(&pool).await.unwrap();
-    assert!(
-        inst.is_none(),
-        "session_mismatch must not write the installation row"
-    );
+/// A deleted user's still-signed session redirects with `session_lost`,
+/// not raw 401 JSON: the callback is a public route.
+#[tokio::test]
+async fn callback_stale_session_redirects_with_session_lost() {
+    let gh = Gh::new(app_config).await;
+    let (state_cookie, state) = gh.begin_install(&gh.alice).await;
+    exec(&gh.pool, "DELETE FROM users", &[]).await;
+    let reply = with_cookie(&gh.alice, &state_cookie)
+        .get(&callback_uri(&state))
+        .await;
+    assert_callback_redirect("deleted", &reply, "error", Some("code=session_lost"));
 }
 
 #[tokio::test]
-async fn callback_install_cancelled_redirects_with_error() {
-    let mock = MockServer::start().await;
-    let (app, _) =
-        test_app_with_config(config_with_github(github_config_for_mock(&mock.uri()))).await;
-    let cookie = make_test_cookie(&app, "alice").await.unwrap();
-
-    let resp = app
-        .oneshot(get_req(
-            "/api/v1/auth/github/callback?error=access_denied&error_description=user+cancelled",
-            &cookie,
-        ))
-        .await
-        .unwrap();
-    assert_callback_redirect(&resp, "error", Some("install_denied"));
-}
-
-#[tokio::test]
-async fn callback_missing_installation_redirects_with_error() {
-    let mock = MockServer::start().await;
-    let (app, _) =
-        test_app_with_config(config_with_github(github_config_for_mock(&mock.uri()))).await;
-    let cookie = make_test_cookie(&app, "alice").await.unwrap();
-
-    // No `installation_id` param — just `state`.
-    let resp = app
-        .oneshot(get_req("/api/v1/auth/github/callback?state=xyz", &cookie))
-        .await
-        .unwrap();
-    assert_callback_redirect(&resp, "error", Some("missing_installation"));
-}
-
-#[tokio::test]
-async fn callback_non_integer_installation_redirects_with_error() {
-    let mock = MockServer::start().await;
-    let (app, _) =
-        test_app_with_config(config_with_github(github_config_for_mock(&mock.uri()))).await;
-    let cookie = make_test_cookie(&app, "alice").await.unwrap();
-
-    // A non-integer installation_id must be rejected before any GitHub call.
-    let resp = app
-        .oneshot(get_req(
-            "/api/v1/auth/github/callback?installation_id=not-a-number&state=xyz",
-            &cookie,
-        ))
-        .await
-        .unwrap();
-    assert_callback_redirect(&resp, "error", Some("bad_installation"));
+async fn callback_without_session_is_forbidden() {
+    let gh = Gh::new(app_config).await;
+    let (state_cookie, state) = gh.begin_install(&gh.alice).await;
+    let reply = Api::new(&gh.app, &state_cookie)
+        .get(&callback_uri(&state))
+        .await;
+    reply.is(StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]
 async fn callback_success_writes_row_and_emits_event() {
-    let mock = MockServer::start().await;
-    mount_installation_mocks(&mock, 42).await;
-
-    let cfg = config_with_github(github_config_for_mock(&mock.uri()));
-    let (app, pool, events_tx) = test_app_with_config_and_events(cfg).await;
-    let cookie = make_test_cookie(&app, "alice").await.unwrap();
-    let mut events_rx = events_tx.subscribe();
-
-    // Start to get a real state cookie + matching state query param.
-    let start_resp = app
-        .clone()
-        .oneshot(get_req("/api/v1/auth/github/start", &cookie))
-        .await
-        .unwrap();
-    let cookie_line = state_cookie_header(&start_resp).expect("state cookie set");
-    let raw_state = extract_state_param(&location(&start_resp)).expect("state param in URL");
-    let combined_cookie = format!("{}; {}", cookie, cookie_line);
-
-    let callback_uri = format!(
-        "/api/v1/auth/github/callback?installation_id=42&setup_action=install&state={}",
-        raw_state
+    let gh = Gh::new(app_config).await;
+    mount_installation_mocks(&gh.mock, 42).await;
+    let mut events = gh.events.subscribe();
+    let (state_cookie, state) = gh.begin_install(&gh.alice).await;
+    let uri = format!(
+        "/api/v1/auth/github/callback?installation_id=42&setup_action=install&state={state}"
     );
-    let resp = app
-        .oneshot(get_req(&callback_uri, &combined_cookie))
-        .await
-        .unwrap();
-    assert_callback_redirect(&resp, "success", None);
-    let loc = location(&resp);
-    assert!(
-        loc.starts_with(&format!("{TEST_ORIGIN}/")),
-        "expected redirect back to visualizer root, got {}",
-        loc
-    );
+    let reply = with_cookie(&gh.alice, &state_cookie).get(&uri).await;
+    assert_callback_redirect("install", &reply, "success", None);
+    let loc = reply.header("location");
+    assert!(loc.starts_with(&format!("{TEST_ORIGIN}/")), "{loc}");
 
-    // DB row
-    let inst = db::get_github_installation(&pool)
-        .await
-        .unwrap()
-        .expect("installation saved");
+    let inst = gh.installation().await.expect("installation saved");
     assert_eq!(inst.installation_id, 42);
     assert_eq!(inst.account_login, "acme-org");
     assert_eq!(inst.account_type.as_deref(), Some("Organization"));
@@ -442,1506 +211,489 @@ async fn callback_success_writes_row_and_emits_event() {
     assert_eq!(inst.bot_user_id, Some(99887766));
     assert_eq!(inst.repository_selection.as_deref(), Some("selected"));
     assert!(inst.connected_by_user_id.is_some());
-
-    // SSE event carries the installed-on account.
-    let event = events_rx.try_recv().expect("event emitted");
-    match event {
+    match events.try_recv().expect("event emitted") {
         SystemEvent::GithubConnected {
             github_login,
             by_user_id,
         } => {
             assert_eq!(github_login, "acme-org");
-            // User-initiated connect: the acting user is carried, not null.
-            assert!(by_user_id.is_some());
+            assert!(by_user_id.is_some(), "a user connect carries the user");
         }
-        other => panic!("unexpected event: {:?}", other),
+        other => panic!("unexpected event: {other:?}"),
     }
 }
 
-/// Missing echoed state finishes only through human-protected reconciliation.
 #[tokio::test]
-async fn callback_without_state_param_lands_pending_and_writes_nothing() {
-    let mock = MockServer::start().await;
-    mount_installation_mocks(&mock, 42).await;
-    let cfg = config_with_github(github_config_for_mock(&mock.uri()));
-    let (app, pool, _events) = test_app_with_config_and_events(cfg).await;
-    let cookie = make_test_cookie(&app, "alice").await.unwrap();
-
-    let start_resp = app
-        .clone()
-        .oneshot(get_req("/api/v1/auth/github/start", &cookie))
-        .await
-        .unwrap();
-    let cookie_line = state_cookie_header(&start_resp).expect("state cookie set");
-    let combined_cookie = format!("{}; {}", cookie, cookie_line);
-
-    // Note: no `state` query param — mimics GitHub's Setup-URL redirect.
-    let resp = app
-        .oneshot(get_req(
-            "/api/v1/auth/github/callback?installation_id=42&setup_action=install",
-            &combined_cookie,
-        ))
-        .await
-        .unwrap();
-    assert_callback_redirect(&resp, "pending", None);
-    assert!(
-        db::get_github_installation(&pool).await.unwrap().is_none(),
-        "missing state must not persist an installation"
-    );
-}
-
-/// A stale session cookie (user row deleted, e.g. DB wipe) must redirect with
-/// `code=session_lost`, not raw 401 JSON — the callback is a public route so
-/// auth middleware can't short-circuit this UX.
-#[tokio::test]
-async fn callback_stale_session_redirects_with_session_lost() {
-    let mock = MockServer::start().await;
-    let cfg = config_with_github(github_config_for_mock(&mock.uri()));
-    let (app, pool, _events) = test_app_with_config_and_events(cfg).await;
-    let cookie = make_test_cookie(&app, "alice").await.unwrap();
-
-    let start_resp = app
-        .clone()
-        .oneshot(get_req("/api/v1/auth/github/start", &cookie))
-        .await
-        .unwrap();
-    let state_cookie_line = state_cookie_header(&start_resp).expect("state cookie set");
-    let raw_state = extract_state_param(&location(&start_resp)).expect("state param in URL");
-
-    // Simulate "DB wiped" by deleting alice directly. Her session cookie is
-    // still valid (signed, in-jar) but the user row is gone.
-    sqlx::query("DELETE FROM users")
-        .execute(&pool)
-        .await
-        .expect("delete users");
-
-    let combined_cookie = format!("{}; {}", cookie, state_cookie_line);
-    let callback_uri = format!(
-        "/api/v1/auth/github/callback?installation_id=42&state={}",
-        raw_state
-    );
-    let resp = app
-        .oneshot(get_req(&callback_uri, &combined_cookie))
-        .await
-        .unwrap();
-
-    assert_callback_redirect(&resp, "error", Some("session_lost"));
-}
-
-/// No session cookie at all — e.g. the browser cleared cookies between /start
-/// and the GitHub round-trip, or an attacker is invoking /callback directly.
-#[tokio::test]
-async fn callback_without_session_redirects_with_session_lost() {
-    let mock = MockServer::start().await;
-    let cfg = config_with_github(github_config_for_mock(&mock.uri()));
-    let (app, _pool, _events) = test_app_with_config_and_events(cfg).await;
-    let cookie = make_test_cookie(&app, "alice").await.unwrap();
-
-    let start_resp = app
-        .clone()
-        .oneshot(get_req("/api/v1/auth/github/start", &cookie))
-        .await
-        .unwrap();
-    let state_cookie_line = state_cookie_header(&start_resp).expect("state cookie set");
-    let raw_state = extract_state_param(&location(&start_resp)).expect("state param in URL");
-
-    let callback_uri = format!(
-        "/api/v1/auth/github/callback?installation_id=42&state={}",
-        raw_state
-    );
-    let resp = app
-        .oneshot(get_req(&callback_uri, &state_cookie_line))
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
-}
-
-#[tokio::test]
-async fn status_requires_auth() {
-    let (app, _) = test_app_with_config(unconfigured_github_config()).await;
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/api/v1/auth/github/status")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
-}
-
-#[tokio::test]
-async fn status_not_configured_reports_configured_false() {
-    let (app, _) = test_app_with_config(unconfigured_github_config()).await;
-    let cookie = make_test_cookie(&app, "alice").await.unwrap();
-
-    let resp = app
-        .oneshot(get_req("/api/v1/auth/github/status", &cookie))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = body_json(resp).await;
-    assert_eq!(body["provisioned"], serde_json::Value::Bool(false));
-    assert_eq!(body["connected"], serde_json::Value::Bool(false));
-    assert!(body.get("account_login").is_none());
-}
-
-#[tokio::test]
-async fn status_configured_but_disconnected() {
-    let mock = MockServer::start().await;
-    let (app, _) =
-        test_app_with_config(config_with_github(github_config_for_mock(&mock.uri()))).await;
-    let cookie = make_test_cookie(&app, "alice").await.unwrap();
-
-    let resp = app
-        .oneshot(get_req("/api/v1/auth/github/status", &cookie))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = body_json(resp).await;
-    assert_eq!(body["provisioned"], serde_json::Value::Bool(true));
-    assert_eq!(body["connected"], serde_json::Value::Bool(false));
+async fn status_reports_whether_an_app_is_provisioned() {
+    type Github = fn(&str) -> GithubConfig;
+    let rows: [(Github, bool, &str); 3] = [
+        (unconfigured, false, "no GitHub config"),
+        (app_config, true, "config App, not installed"),
+        (url_only_offline, false, "URLs only"),
+    ];
+    for (github, provisioned, why) in rows {
+        let gh = Gh::new(github).await;
+        let body = gh.status(false).await;
+        assert_eq!(body["provisioned"], provisioned, "{why}");
+        assert_eq!(body["connected"], false, "{why}");
+        assert!(body.get("account_login").is_none(), "{why}");
+        assert!(body.get("url_configured").is_none(), "{why}");
+    }
 }
 
 #[tokio::test]
 async fn status_connected_reports_installation() {
-    let (app, pool) = test_app_with_config(unconfigured_github_config()).await;
-    let cookie = make_test_cookie(&app, "alice").await.unwrap();
-    let user = db::get_user_by_name(&pool, "alice").await.unwrap().unwrap();
-
-    db::save_github_installation(
-        &pool,
-        42,
-        "acme-org",
-        Some("Organization"),
-        "saturn-app",
-        "saturn-app[bot]",
-        Some(99887766),
-        Some("selected"),
-        Some(&user.id),
-    )
-    .await
-    .unwrap();
-
-    let resp = app
-        .oneshot(get_req("/api/v1/auth/github/status", &cookie))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = body_json(resp).await;
-
-    assert_eq!(body["connected"], serde_json::Value::Bool(true));
+    let gh = Gh::new(unconfigured).await;
+    seed_installation(&gh.pool, 42, "selected", Some(&gh.alice_id)).await;
+    let body = gh.status(false).await;
+    assert_eq!(body["connected"], true);
     assert_eq!(body["account_login"], "acme-org");
     assert_eq!(body["bot_login"], "saturn-app[bot]");
     assert_eq!(body["repository_selection"], "selected");
     assert_eq!(body["connected_by"]["display_name"], "alice");
 }
 
-/// A stored App registration whose key won't decrypt must surface as
-/// `key_error`, even with valid config/env credentials also present — it
-/// hard-stops rather than silently falling back to the config App.
+/// A stored App key that won't decrypt hard-stops, even with valid config
+/// credentials present: never a silent fallback to the config App.
 #[tokio::test]
-async fn status_reports_key_error_when_stored_key_unreadable() {
-    let mock = MockServer::start().await;
-    let (app, pool) =
-        test_app_with_config(config_with_github(github_config_for_mock(&mock.uri()))).await;
-    let cookie = make_test_cookie(&app, "alice").await.unwrap();
-    db::save_github_app(
-        &pool,
-        4082501,
-        "saturn-app",
-        None,
-        b"not-real-ciphertext-blob",
-        None,
-        None,
-        Some("manifest"),
-        Some("octocat"),
-        None,
-    )
-    .await
-    .unwrap();
+async fn an_unreadable_stored_key_hard_stops_repositories_and_status() {
+    let gh = Gh::new(app_config).await;
+    seed_app(&gh.pool, 4082501, b"not-real-ciphertext-blob", None, None).await;
+    let reply = gh.alice.get(REPOS).await;
+    reply.code(StatusCode::SERVICE_UNAVAILABLE, "github_key_error");
+    let calls = gh.mock.received_requests().await.unwrap();
+    assert!(calls.is_empty(), "no token minted via the config App");
 
-    let resp = app
-        .oneshot(get_req("/api/v1/auth/github/status", &cookie))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = body_json(resp).await;
-    assert_eq!(body["key_error"], serde_json::Value::Bool(true));
-    // Hard-stopped: not provisioned — no config fallback.
-    assert_eq!(body["provisioned"], serde_json::Value::Bool(false));
-}
-
-/// `/repositories` must reject with `github_key_error` (503) when the stored
-/// App key is unreadable — fail closed, never minting via the config App.
-#[tokio::test]
-async fn repositories_returns_key_error_when_stored_key_unreadable() {
-    let mock = MockServer::start().await;
-    let (app, pool) =
-        test_app_with_config(config_with_github(github_config_for_mock(&mock.uri()))).await;
-    let cookie = make_test_cookie(&app, "alice").await.unwrap();
-    db::save_github_app(
-        &pool,
-        4082501,
-        "saturn-app",
-        None,
-        b"not-real-ciphertext-blob",
-        None,
-        None,
-        Some("manifest"),
-        None,
-        None,
-    )
-    .await
-    .unwrap();
-
-    let resp = app
-        .oneshot(get_req("/api/v1/auth/github/repositories", &cookie))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
-    let body = body_json(resp).await;
-    assert_eq!(body["code"], "github_key_error");
-    // The config App must NOT have been used — no GitHub call was made.
-    assert!(mock.received_requests().await.unwrap().is_empty());
-}
-
-/// Mount the token-mint + installation-repositories endpoints used by the
-/// `/repositories` and `/pool` handlers.
-async fn mount_repo_universe(mock: &MockServer, repos: &[(i64, &str)]) {
-    Mock::given(method("POST"))
-        .and(path("/app/installations/42/access_tokens"))
-        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
-            "token": "ghs_list",
-            "expires_at": "2099-01-01T00:00:00Z",
-        })))
-        .mount(mock)
-        .await;
-    let repos_json: Vec<_> = repos
-        .iter()
-        .map(|(id, name)| serde_json::json!({ "id": id, "full_name": name }))
-        .collect();
-    Mock::given(method("GET"))
-        .and(path("/installation/repositories"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "total_count": repos.len(),
-            "repositories": repos_json,
-        })))
-        .mount(mock)
-        .await;
-}
-
-pub(crate) async fn seed_installation(pool: &sqlx::SqlitePool, user_id: &str) {
-    db::save_github_installation(
-        pool,
-        42,
-        "acme-org",
-        Some("Organization"),
-        "saturn-app",
-        "saturn-app[bot]",
-        Some(99887766),
-        Some("selected"),
-        Some(user_id),
-    )
-    .await
-    .unwrap();
-}
-
-/// Mount the GitHub-side uninstall the disconnect handler performs.
-async fn mount_uninstall(mock: &MockServer, installation_id: i64, status: u16) {
-    Mock::given(method("DELETE"))
-        .and(path(format!("/app/installations/{installation_id}")))
-        .respond_with(ResponseTemplate::new(status))
-        .mount(mock)
-        .await;
+    let body = gh.status(false).await;
+    assert_eq!(body["key_error"], true);
+    assert_eq!(body["provisioned"], false);
 }
 
 #[tokio::test]
 async fn repositories_requires_connection() {
-    let mock = MockServer::start().await;
-    let (app, _) =
-        test_app_with_config(config_with_github(github_config_for_mock(&mock.uri()))).await;
-    let cookie = make_test_cookie(&app, "alice").await.unwrap();
+    let gh = Gh::new(app_config).await;
+    gh.alice.get(REPOS).await.is(StatusCode::CONFLICT);
+}
 
-    let resp = app
-        .oneshot(get_req("/api/v1/auth/github/repositories", &cookie))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::CONFLICT);
+async fn connected() -> Gh {
+    let gh = Gh::new(app_config).await;
+    mount_repos(&gh.mock, 42, &[(11, "acme/alpha"), (22, "acme/beta")]).await;
+    seed_installation(&gh.pool, 42, "selected", Some(&gh.alice_id)).await;
+    gh
 }
 
 #[tokio::test]
 async fn repositories_lists_universe_with_pool_flags() {
-    let mock = MockServer::start().await;
-    mount_repo_universe(&mock, &[(11, "acme/alpha"), (22, "acme/beta")]).await;
-    let (app, pool) =
-        test_app_with_config(config_with_github(github_config_for_mock(&mock.uri()))).await;
-    let cookie = make_test_cookie(&app, "alice").await.unwrap();
-    let user = db::get_user_by_name(&pool, "alice").await.unwrap().unwrap();
-    seed_installation(&pool, &user.id).await;
-
-    // Pool restricts to just alpha.
-    db::set_repo_pool(
-        &pool,
-        &[saturn::db::GithubRepo {
-            id: 11,
-            full_name: "acme/alpha".into(),
-        }],
-    )
-    .await
-    .unwrap();
-
-    let resp = app
-        .oneshot(get_req("/api/v1/auth/github/repositories", &cookie))
+    let gh = connected().await;
+    db::set_repo_pool(&gh.pool, &[repo(11, "acme/alpha")])
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = body_json(resp).await;
-    assert_eq!(body["selection_active"], serde_json::Value::Bool(true));
+    let body = gh.alice.get(REPOS).await.ok();
+    assert_eq!(body["selection_active"], true);
     let repos = body["repositories"].as_array().unwrap();
-    assert_eq!(repos.len(), 2);
-    let alpha = repos.iter().find(|r| r["id"] == 11).unwrap();
-    let beta = repos.iter().find(|r| r["id"] == 22).unwrap();
-    assert_eq!(alpha["in_pool"], serde_json::Value::Bool(true));
-    assert_eq!(beta["in_pool"], serde_json::Value::Bool(false));
-}
-
-#[tokio::test]
-async fn set_pool_persists_subset() {
-    let mock = MockServer::start().await;
-    mount_repo_universe(&mock, &[(11, "acme/alpha"), (22, "acme/beta")]).await;
-    let (app, pool) =
-        test_app_with_config(config_with_github(github_config_for_mock(&mock.uri()))).await;
-    let cookie = make_test_cookie(&app, "alice").await.unwrap();
-    let user = db::get_user_by_name(&pool, "alice").await.unwrap().unwrap();
-    seed_installation(&pool, &user.id).await;
-
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::PUT)
-                .uri("/api/v1/auth/github/pool")
-                .header("Cookie", &cookie)
-                .header("Content-Type", "application/json")
-                .body(Body::from(r#"{"repo_ids":[22]}"#))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = body_json(resp).await;
-    assert_eq!(body["selection_active"], serde_json::Value::Bool(true));
-
-    let stored = db::get_repo_pool(&pool).await.unwrap();
-    assert_eq!(stored.len(), 1);
-    assert_eq!(stored[0].id, 22);
-    assert_eq!(stored[0].full_name, "acme/beta");
-}
-
-#[tokio::test]
-async fn set_pool_naming_every_repository_stays_selected() {
-    let mock = MockServer::start().await;
-    mount_repo_universe(&mock, &[(11, "acme/alpha"), (22, "acme/beta")]).await;
-    let (app, pool) =
-        test_app_with_config(config_with_github(github_config_for_mock(&mock.uri()))).await;
-    let cookie = make_test_cookie(&app, "alice").await.unwrap();
-    let user = db::get_user_by_name(&pool, "alice").await.unwrap().unwrap();
-    seed_installation(&pool, &user.id).await;
-
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::PUT)
-                .uri("/api/v1/auth/github/pool")
-                .header("Cookie", &cookie)
-                .header("Content-Type", "application/json")
-                .body(Body::from(r#"{"repo_ids":[11,22]}"#))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = body_json(resp).await;
-    // Only an empty list means all; naming every repository is a selection.
-    assert_eq!(body["selection_active"], serde_json::Value::Bool(true));
-    let stored: Vec<i64> = db::get_repo_pool(&pool)
-        .await
-        .unwrap()
-        .iter()
-        .map(|repo| repo.id)
-        .collect();
-    assert_eq!(stored, vec![11, 22]);
-}
-
-#[tokio::test]
-async fn set_pool_dedups_duplicate_ids() {
-    let mock = MockServer::start().await;
-    mount_repo_universe(&mock, &[(11, "acme/alpha"), (22, "acme/beta")]).await;
-    let (app, pool) =
-        test_app_with_config(config_with_github(github_config_for_mock(&mock.uri()))).await;
-    let cookie = make_test_cookie(&app, "alice").await.unwrap();
-    let user = db::get_user_by_name(&pool, "alice").await.unwrap().unwrap();
-    seed_installation(&pool, &user.id).await;
-
-    // Duplicate ids are stored once.
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::PUT)
-                .uri("/api/v1/auth/github/pool")
-                .header("Cookie", &cookie)
-                .header("Content-Type", "application/json")
-                .body(Body::from(r#"{"repo_ids":[11,11,22,22]}"#))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = body_json(resp).await;
-    assert_eq!(body["selection_active"], serde_json::Value::Bool(true));
-    let stored: Vec<i64> = db::get_repo_pool(&pool)
-        .await
-        .unwrap()
-        .iter()
-        .map(|repo| repo.id)
-        .collect();
-    assert_eq!(stored, vec![11, 22]);
-}
-
-/// A canvas that only ever PUTs a pool must still self-heal per-agent extras —
-/// a stale one strands the agent's scoped-token mint even though the PUT never
-/// writes the extras table itself.
-#[tokio::test]
-async fn set_pool_prunes_stale_agent_extras() {
-    let mock = MockServer::start().await;
-    mount_repo_universe(&mock, &[(11, "acme/alpha"), (22, "acme/beta")]).await;
-    let (app, pool) =
-        test_app_with_config(config_with_github(github_config_for_mock(&mock.uri()))).await;
-    let cookie = make_test_cookie(&app, "alice").await.unwrap();
-    let user = db::get_user_by_name(&pool, "alice").await.unwrap().unwrap();
-    seed_installation(&pool, &user.id).await;
-    let agent = create_test_agent(&pool, "Worker", None).await;
-
-    for repo in [
-        saturn::db::GithubRepo {
-            id: 11,
-            full_name: "acme/alpha".into(),
-        },
-        saturn::db::GithubRepo {
-            id: 99,
-            full_name: "acme/ghost".into(),
-        },
-    ] {
-        db::add_agent_repo_extra(&pool, &agent.id, &repo)
-            .await
-            .unwrap();
-    }
-
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::PUT)
-                .uri("/api/v1/auth/github/pool")
-                .header("Cookie", &cookie)
-                .header("Content-Type", "application/json")
-                .body(Body::from(r#"{"repo_ids":[11]}"#))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-
-    let extras = db::get_agent_repo_extras(&pool, &agent.id).await.unwrap();
-    assert_eq!(extras.len(), 1, "stale extra must be pruned on PUT /pool");
-    assert_eq!(extras[0].id, 11);
-}
-
-/// A stale id already in the stored pool must not survive a PUT that doesn't
-/// reference it — the shared preamble prunes it before the write.
-#[tokio::test]
-async fn set_pool_prunes_stale_pool_entries() {
-    let mock = MockServer::start().await;
-    mount_repo_universe(&mock, &[(11, "acme/alpha"), (22, "acme/beta")]).await;
-    let (app, pool) =
-        test_app_with_config(config_with_github(github_config_for_mock(&mock.uri()))).await;
-    let cookie = make_test_cookie(&app, "alice").await.unwrap();
-    let user = db::get_user_by_name(&pool, "alice").await.unwrap().unwrap();
-    seed_installation(&pool, &user.id).await;
-
-    db::set_repo_pool(
-        &pool,
-        &[
-            saturn::db::GithubRepo {
-                id: 11,
-                full_name: "acme/alpha".into(),
-            },
-            saturn::db::GithubRepo {
-                id: 99,
-                full_name: "acme/ghost".into(),
-            },
-        ],
-    )
-    .await
-    .unwrap();
-
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::PUT)
-                .uri("/api/v1/auth/github/pool")
-                .header("Cookie", &cookie)
-                .header("Content-Type", "application/json")
-                .body(Body::from(r#"{"repo_ids":[22]}"#))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-
-    let stored = db::get_repo_pool(&pool).await.unwrap();
-    assert_eq!(stored.len(), 1);
-    assert_eq!(stored[0].id, 22);
-    assert!(
-        !stored.iter().any(|r| r.id == 99),
-        "stale pool id must not survive a PUT"
+    let flags: Vec<_> = repos.iter().map(|r| (&r["id"], &r["in_pool"])).collect();
+    assert_eq!(
+        flags,
+        [(&json!(11), &json!(true)), (&json!(22), &json!(false))]
     );
 }
 
+/// Only an empty list means all; naming every repository is a selection.
 #[tokio::test]
-async fn repositories_prunes_stale_pool_entries() {
-    let mock = MockServer::start().await;
-    mount_repo_universe(&mock, &[(11, "acme/alpha"), (22, "acme/beta")]).await;
-    let (app, pool) =
-        test_app_with_config(config_with_github(github_config_for_mock(&mock.uri()))).await;
-    let cookie = make_test_cookie(&app, "alice").await.unwrap();
-    let user = db::get_user_by_name(&pool, "alice").await.unwrap().unwrap();
-    seed_installation(&pool, &user.id).await;
-
-    // Pool references repo 99, which is no longer in the installation.
-    db::set_repo_pool(
-        &pool,
-        &[
-            saturn::db::GithubRepo {
-                id: 11,
-                full_name: "acme/alpha".into(),
-            },
-            saturn::db::GithubRepo {
-                id: 99,
-                full_name: "acme/ghost".into(),
-            },
-        ],
-    )
-    .await
-    .unwrap();
-
-    let resp = app
-        .oneshot(get_req("/api/v1/auth/github/repositories", &cookie))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-
-    // The stale entry is pruned from the persisted pool (self-heal), leaving
-    // only the still-installed repo.
-    let stored = db::get_repo_pool(&pool).await.unwrap();
-    assert_eq!(stored.len(), 1);
-    assert_eq!(stored[0].id, 11);
+async fn set_pool_stores_the_deduped_selection() {
+    let alpha = (11, "acme/alpha");
+    let beta = (22, "acme/beta");
+    for (ids, stored) in [
+        (json!([22]), vec![beta]),
+        (json!([11, 22]), vec![alpha, beta]),
+        (json!([11, 11, 22, 22]), vec![alpha, beta]),
+    ] {
+        let gh = connected().await;
+        let body = gh.alice.put(POOL, json!({ "repo_ids": ids })).await.ok();
+        assert_eq!(body["selection_active"], true, "{ids}");
+        let pool = db::get_repo_pool(&gh.pool).await.unwrap();
+        let pool: Vec<_> = pool.iter().map(|r| (r.id, r.full_name.as_str())).collect();
+        assert_eq!(pool, stored, "{ids}");
+    }
 }
 
+/// Repositories that left the installation are pruned from the pool and
+/// from agent extras on both reads and writes; a stale extra strands the
+/// agent's scoped-token mint even on a canvas that never stored a pool.
 #[tokio::test]
-async fn repositories_prunes_stale_agent_extras() {
-    let mock = MockServer::start().await;
-    mount_repo_universe(&mock, &[(11, "acme/alpha"), (22, "acme/beta")]).await;
-    let (app, pool) =
-        test_app_with_config(config_with_github(github_config_for_mock(&mock.uri()))).await;
-    let cookie = make_test_cookie(&app, "alice").await.unwrap();
-    let user = db::get_user_by_name(&pool, "alice").await.unwrap().unwrap();
-    seed_installation(&pool, &user.id).await;
-    let agent = create_test_agent(&pool, "Worker", None).await;
-
-    // One valid extra (11) and one stale (99, no longer installed).
-    for repo in [
-        saturn::db::GithubRepo {
-            id: 11,
-            full_name: "acme/alpha".into(),
-        },
-        saturn::db::GithubRepo {
-            id: 99,
-            full_name: "acme/ghost".into(),
-        },
+async fn stale_pool_ids_and_agent_extras_self_heal() {
+    for (method, uri, body, seed_pool, pool_after) in [
+        (Method::GET, REPOS, None, true, vec![11]),
+        (Method::GET, REPOS, None, false, vec![]),
+        (
+            Method::PUT,
+            POOL,
+            Some(json!({ "repo_ids": [22] })),
+            true,
+            vec![22],
+        ),
+        (
+            Method::PUT,
+            POOL,
+            Some(json!({ "repo_ids": [11] })),
+            false,
+            vec![11],
+        ),
     ] {
-        db::add_agent_repo_extra(&pool, &agent.id, &repo)
-            .await
-            .unwrap();
+        let gh = connected().await;
+        let agent = create_test_agent(&gh.pool, "Worker", None).await;
+        let stale = [repo(11, "acme/alpha"), repo(99, "acme/ghost")];
+        if seed_pool {
+            db::set_repo_pool(&gh.pool, &stale).await.unwrap();
+        }
+        for extra in &stale {
+            db::add_agent_repo_extra(&gh.pool, &agent.id, extra)
+                .await
+                .unwrap();
+        }
+        let label = format!("{method} {uri} {body:?} seed_pool={seed_pool}");
+        gh.alice.call(method, uri, body).await.ok();
+        assert_eq!(pool_ids(&gh.pool).await, pool_after, "{label}");
+        assert_eq!(extra_ids(&gh.pool, &agent.id).await, vec![11], "{label}");
     }
-
-    let resp = app
-        .oneshot(get_req("/api/v1/auth/github/repositories", &cookie))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-
-    let extras = db::get_agent_repo_extras(&pool, &agent.id).await.unwrap();
-    assert_eq!(extras.len(), 1, "stale extra must be pruned");
-    assert_eq!(extras[0].id, 11);
 }
 
 #[tokio::test]
 async fn set_pool_rejects_repo_outside_installation() {
-    let mock = MockServer::start().await;
-    mount_repo_universe(&mock, &[(11, "acme/alpha")]).await;
-    let (app, pool) =
-        test_app_with_config(config_with_github(github_config_for_mock(&mock.uri()))).await;
-    let cookie = make_test_cookie(&app, "alice").await.unwrap();
-    let user = db::get_user_by_name(&pool, "alice").await.unwrap().unwrap();
-    seed_installation(&pool, &user.id).await;
-
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::PUT)
-                .uri("/api/v1/auth/github/pool")
-                .header("Cookie", &cookie)
-                .header("Content-Type", "application/json")
-                .body(Body::from(r#"{"repo_ids":[999]}"#))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-    let body = body_json(resp).await;
-    assert_eq!(body["code"], "repo_not_installed");
-    // Nothing persisted on rejection.
-    assert!(db::get_repo_pool(&pool).await.unwrap().is_empty());
+    let gh = Gh::new(app_config).await;
+    mount_repos(&gh.mock, 42, &[(11, "acme/alpha")]).await;
+    seed_installation(&gh.pool, 42, "selected", Some(&gh.alice_id)).await;
+    let reply = gh.alice.put(POOL, json!({ "repo_ids": [999] })).await;
+    reply.code(StatusCode::BAD_REQUEST, "repo_not_installed");
+    assert!(pool_ids(&gh.pool).await.is_empty());
 }
 
+/// GitHub's 404 on uninstall counts as uninstalled; any other failure keeps
+/// every local record and emits nothing.
 #[tokio::test]
-async fn disconnect_clears_repo_pool() {
-    let mock = MockServer::start().await;
-    mount_uninstall(&mock, 42, 204).await;
-    let (app, pool, _events) =
-        test_app_with_config_and_events(config_with_github(github_config_for_mock(&mock.uri())))
+async fn disconnect_follows_the_github_uninstall() {
+    for (uninstall, cleared) in [(204, true), (404, true), (500, false)] {
+        let gh = Gh::new(app_config).await;
+        Mock::given(method("DELETE"))
+            .and(path("/app/installations/42"))
+            .respond_with(ResponseTemplate::new(uninstall))
+            .mount(&gh.mock)
             .await;
-    let cookie = make_test_cookie(&app, "alice").await.unwrap();
-    let user = db::get_user_by_name(&pool, "alice").await.unwrap().unwrap();
-    seed_installation(&pool, &user.id).await;
-    db::set_repo_pool(
-        &pool,
-        &[saturn::db::GithubRepo {
-            id: 11,
-            full_name: "acme/alpha".into(),
-        }],
-    )
-    .await
-    .unwrap();
-
-    let resp = app
-        .oneshot(req(Method::POST, "/api/v1/auth/github/disconnect", &cookie))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    assert!(
-        db::get_repo_pool(&pool).await.unwrap().is_empty(),
-        "disconnect must clear the repo pool"
-    );
-}
-
-#[tokio::test]
-async fn disconnect_clears_agent_extras() {
-    let mock = MockServer::start().await;
-    mount_uninstall(&mock, 42, 204).await;
-    let (app, pool, _events) =
-        test_app_with_config_and_events(config_with_github(github_config_for_mock(&mock.uri())))
-            .await;
-    let cookie = make_test_cookie(&app, "alice").await.unwrap();
-    let user = db::get_user_by_name(&pool, "alice").await.unwrap().unwrap();
-    seed_installation(&pool, &user.id).await;
-    let agent = create_test_agent(&pool, "Worker", None).await;
-    db::add_agent_repo_extra(
-        &pool,
-        &agent.id,
-        &saturn::db::GithubRepo {
-            id: 11,
-            full_name: "acme/alpha".into(),
-        },
-    )
-    .await
-    .unwrap();
-
-    let resp = app
-        .oneshot(req(Method::POST, "/api/v1/auth/github/disconnect", &cookie))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    assert!(
-        db::get_agent_repo_extras(&pool, &agent.id)
+        seed_installation(&gh.pool, 42, "selected", Some(&gh.alice_id)).await;
+        let alpha = repo(11, "acme/alpha");
+        db::set_repo_pool(&gh.pool, std::slice::from_ref(&alpha))
             .await
-            .unwrap()
-            .is_empty(),
-        "disconnect must clear per-agent repo extras"
-    );
-}
+            .unwrap();
+        let agent = create_test_agent(&gh.pool, "Worker", None).await;
+        db::add_agent_repo_extra(&gh.pool, &agent.id, &alpha)
+            .await
+            .unwrap();
+        let mut events = gh.events.subscribe();
 
-#[tokio::test]
-async fn disconnect_requires_auth() {
-    let (app, _) = test_app_with_config(unconfigured_github_config()).await;
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/api/v1/auth/github/disconnect")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
-}
-
-#[tokio::test]
-async fn disconnect_clears_row_and_emits_event() {
-    let mock = MockServer::start().await;
-    mount_uninstall(&mock, 42, 204).await;
-    let (app, pool, events_tx) =
-        test_app_with_config_and_events(config_with_github(github_config_for_mock(&mock.uri())))
-            .await;
-    let cookie = make_test_cookie(&app, "alice").await.unwrap();
-    let user = db::get_user_by_name(&pool, "alice").await.unwrap().unwrap();
-
-    db::save_github_installation(
-        &pool,
-        42,
-        "acme-org",
-        None,
-        "saturn-app",
-        "saturn-app[bot]",
-        None,
-        None,
-        Some(&user.id),
-    )
-    .await
-    .unwrap();
-    let mut events_rx = events_tx.subscribe();
-
-    let resp = app
-        .oneshot(req(Method::POST, "/api/v1/auth/github/disconnect", &cookie))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-
-    assert!(
-        db::get_github_installation(&pool).await.unwrap().is_none(),
-        "installation should be deleted"
-    );
-
-    let event = events_rx.try_recv().expect("event emitted");
-    match event {
-        SystemEvent::GithubDisconnected { by_user_id } => {
-            assert_eq!(by_user_id.as_deref(), Some(user.id.as_str()));
+        let reply = gh.alice.call(Method::POST, DISCONNECT, None).await;
+        let events = drain(&mut events);
+        let kept: &[i64] = if cleared { &[] } else { &[11] };
+        assert_eq!(gh.installation().await.is_none(), cleared, "{uninstall}");
+        assert_eq!(pool_ids(&gh.pool).await, kept, "{uninstall}");
+        assert_eq!(extra_ids(&gh.pool, &agent.id).await, kept, "{uninstall}");
+        let label = format!("uninstall {uninstall}");
+        if cleared {
+            assert_eq!(reply.status, StatusCode::OK, "{label}: {}", reply.text);
+            let by_alice = Some(gh.alice_id.clone());
+            assert!(
+                matches!(events.first(), Some(SystemEvent::GithubDisconnected { by_user_id }) if *by_user_id == by_alice),
+                "{uninstall}: {events:?}"
+            );
+        } else {
+            assert_eq!(reply.status, StatusCode::BAD_GATEWAY, "{label}");
+            assert_eq!(reply.body["code"], "github_unreachable", "{label}");
+            assert!(events.is_empty(), "{label}: {events:?}");
         }
-        other => panic!("unexpected event: {:?}", other),
     }
-}
-
-#[tokio::test]
-async fn disconnect_treats_gone_installation_as_success() {
-    // GitHub already forgot the installation: 404 on DELETE still counts as
-    // uninstalled — clear local state instead of stranding it.
-    let mock = MockServer::start().await;
-    mount_uninstall(&mock, 42, 404).await;
-    let (app, pool, _events) =
-        test_app_with_config_and_events(config_with_github(github_config_for_mock(&mock.uri())))
-            .await;
-    let cookie = make_test_cookie(&app, "alice").await.unwrap();
-    let user = db::get_user_by_name(&pool, "alice").await.unwrap().unwrap();
-    seed_installation(&pool, &user.id).await;
-
-    let resp = app
-        .oneshot(req(Method::POST, "/api/v1/auth/github/disconnect", &cookie))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    assert!(db::get_github_installation(&pool).await.unwrap().is_none());
-}
-
-#[tokio::test]
-async fn disconnect_keeps_row_when_github_uninstall_fails() {
-    let mock = MockServer::start().await;
-    mount_uninstall(&mock, 42, 500).await;
-    let (app, pool, events_tx) =
-        test_app_with_config_and_events(config_with_github(github_config_for_mock(&mock.uri())))
-            .await;
-    let cookie = make_test_cookie(&app, "alice").await.unwrap();
-    let user = db::get_user_by_name(&pool, "alice").await.unwrap().unwrap();
-    seed_installation(&pool, &user.id).await;
-    let mut events_rx = events_tx.subscribe();
-
-    let resp = app
-        .oneshot(req(Method::POST, "/api/v1/auth/github/disconnect", &cookie))
-        .await
-        .unwrap();
-    // Uninstall failed on GitHub: report it, change nothing locally.
-    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
-    assert_eq!(body_json(resp).await["code"], "github_unreachable");
-    assert!(db::get_github_installation(&pool).await.unwrap().is_some());
-    assert!(events_rx.try_recv().is_err());
 }
 
 #[tokio::test]
 async fn disconnect_without_installation_conflicts() {
-    let mock = MockServer::start().await;
-    let (app, _) =
-        test_app_with_config(config_with_github(github_config_for_mock(&mock.uri()))).await;
-    let cookie = make_test_cookie(&app, "alice").await.unwrap();
-
-    let resp = app
-        .oneshot(req(Method::POST, "/api/v1/auth/github/disconnect", &cookie))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::CONFLICT);
-    assert_eq!(body_json(resp).await["code"], "github_not_connected");
+    let gh = Gh::new(app_config).await;
+    let reply = gh.alice.call(Method::POST, DISCONNECT, None).await;
+    reply.code(StatusCode::CONFLICT, "github_not_connected");
 }
 
-/// Read a response body as text (HTML form).
-async fn body_text(resp: axum::response::Response) -> String {
-    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-        .await
-        .expect("read body");
-    String::from_utf8(bytes.to_vec()).expect("utf8 body")
+#[track_caller]
+fn html(reply: Reply) -> String {
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text);
+    reply.text
 }
 
-/// Extract a hidden form field's value: `name="<field>" value="..."`.
-fn extract_form_value(html: &str, field: &str) -> Option<String> {
+/// A hidden form field's value: `name="<field>" value="..."`.
+fn form_value(html: &str, field: &str) -> Option<String> {
     let needle = format!("name=\"{field}\" value=\"");
-    let start = html.find(&needle)? + needle.len();
-    let rest = &html[start..];
-    let end = rest.find('"')?;
-    Some(rest[..end].to_string())
-}
-
-/// URL config present (callback + post-auth) but NO App creds → resolver reports
-/// NotProvisioned, so the manifest `/app/new` flow is available.
-fn github_url_only_config(github_base: &str, api_base: &str) -> GithubConfig {
-    GithubConfig {
-        canvas_id: "default".into(),
-        app_id: None,
-        app_slug: None,
-        private_key: None,
-        callback_url: Some("https://saturn.test/api/v1/auth/github/callback".into()),
-        post_auth_redirect: Some("https://saturn.test/".into()),
-        github_base: github_base.into(),
-        api_base: api_base.into(),
-    }
+    let rest = &html[html.find(&needle)? + needle.len()..];
+    Some(rest[..rest.find('"')?].to_string())
 }
 
 #[tokio::test]
 async fn app_new_returns_autosubmit_manifest_form() {
-    let (app, _) = test_app_with_config(config_with_github(github_url_only_config(
-        "https://github.test",
-        "https://api.github.test",
-    )))
-    .await;
-    let cookie = make_test_cookie(&app, "alice").await.unwrap();
-    let resp = app
-        .oneshot(get_req("/api/v1/auth/github/app/new", &cookie))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    assert!(
-        state_cookie_header(&resp).is_some(),
-        "state cookie must be set"
-    );
-    let html = body_text(resp).await;
-    assert!(
-        html.contains("action=\"https://github.test/settings/apps/new\""),
-        "form posts to the user account create URL: {html}"
-    );
+    let gh = Gh::new(url_only_offline).await;
+    let reply = gh.alice.get(APP_NEW).await;
+    assert!(state_cookie(&reply).is_some(), "state cookie must be set");
+    let html = html(reply);
+    let action = "action=\"https://github.test/settings/apps/new\"";
+    assert!(html.contains(action), "user account create URL: {html}");
     assert!(html.contains("name=\"manifest\""));
     assert!(html.contains("name=\"state\""));
-    // Manifest JSON is HTML-attribute-escaped inside the value.
-    assert!(
-        html.contains("&quot;contents&quot;"),
-        "manifest must be escaped: {html}"
-    );
+    assert!(html.contains("&quot;contents&quot;"), "escaped: {html}");
 }
 
+/// Origin wins: a stale config pin must not end up registered on the App.
 #[tokio::test]
 async fn app_new_manifest_urls_follow_request_origin_over_config() {
-    // Origin wins: a stale config pin must not end up registered on the App.
-    let (app, _) = test_app_with_config(config_with_github(github_url_only_config(
-        "https://github.test",
-        "https://api.github.test",
-    )))
-    .await;
-    let cookie = make_test_cookie(&app, "alice").await.unwrap();
-    let identity = cookie.split(';').next().unwrap();
-    let mut request = json_req(
-        Method::POST,
-        "/api/v1/operator/session",
-        identity,
-        &serde_json::json!({ "token": TEST_OPERATOR_TOKEN }),
-    );
-    request
-        .headers_mut()
-        .insert("host", "myhost:8080".parse().unwrap());
-    request
-        .headers_mut()
-        .insert("origin", "http://myhost:8080".parse().unwrap());
-    request
-        .headers_mut()
-        .insert("x-forwarded-proto", "https".parse().unwrap());
-    let authorized = app.clone().oneshot(request).await.unwrap();
-    assert_eq!(authorized.status(), StatusCode::NO_CONTENT);
-    let operator = authorized
-        .headers()
-        .get("set-cookie")
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .split(';')
-        .next()
-        .unwrap();
+    let gh = Gh::new(url_only_offline).await;
+    let identity = gh.alice.cookie.split(';').next().unwrap();
+    let token = json!({ "token": TEST_OPERATOR_TOKEN });
+    let mut request = json_req(Method::POST, "/api/v1/operator/session", identity, &token);
+    for (name, value) in [
+        ("host", "myhost:8080"),
+        ("origin", "http://myhost:8080"),
+        ("x-forwarded-proto", "https"),
+    ] {
+        request.headers_mut().insert(name, value.parse().unwrap());
+    }
+    let authorized = gh.alice.send(request).await;
+    let operator = authorized.header("set-cookie").split(';').next().unwrap();
     let cookie = format!("{identity}; {operator}");
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/api/v1/auth/github/app/new")
-                .header("Cookie", &cookie)
-                .header("Host", "myhost:8080")
-                .header("X-Forwarded-Proto", "https")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
+    authorized.is(StatusCode::NO_CONTENT);
+
+    let request = Request::builder()
+        .uri(APP_NEW)
+        .header("Cookie", &cookie)
+        .header("Host", "myhost:8080")
+        .header("X-Forwarded-Proto", "https")
+        .body(Body::empty())
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let html = body_text(resp).await;
+    let html = html(gh.alice.send(request).await);
     assert!(
         html.contains("http://myhost:8080/api/v1/auth/github/callback"),
-        "setup/callback URL must derive from the request origin: {html}"
+        "callback URL derives from the request origin: {html}"
     );
     assert!(
         !html.contains("saturn.test/api/v1/auth/github/callback"),
-        "the config pin must not leak into the manifest when an origin exists: {html}"
+        "no config pin when an origin exists: {html}"
     );
 }
 
 #[tokio::test]
 async fn app_new_requires_derivable_management_origin() {
-    let (app, _) = test_app_with_config(config_with_github(github_url_only_config(
-        "https://github.test",
-        "https://api.github.test",
-    )))
-    .await;
-    let cookie = make_test_cookie(&app, "alice").await.unwrap();
-    let mut request = get_req("/api/v1/auth/github/app/new", &cookie);
+    let gh = Gh::new(url_only_offline).await;
+    let mut request = get_req(APP_NEW, &gh.alice.cookie);
     request.headers_mut().remove("host");
-    let response = app.oneshot(request).await.unwrap();
-    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    gh.alice.send(request).await.is(StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]
 async fn app_new_with_owner_targets_org_create_url() {
-    let (app, _) = test_app_with_config(config_with_github(github_url_only_config(
-        "https://github.test",
-        "https://api.github.test",
-    )))
-    .await;
-    let cookie = make_test_cookie(&app, "alice").await.unwrap();
-    let resp = app
-        .oneshot(get_req(
-            "/api/v1/auth/github/app/new?owner=acme-org",
-            &cookie,
-        ))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let html = body_text(resp).await;
-    assert!(
-        html.contains("action=\"https://github.test/organizations/acme-org/settings/apps/new\""),
-        "org create URL: {html}"
-    );
+    let gh = Gh::new(url_only_offline).await;
+    let reply = gh.alice.get(&format!("{APP_NEW}?owner=acme-org")).await;
+    let html = html(reply);
+    let action = "action=\"https://github.test/organizations/acme-org/settings/apps/new\"";
+    assert!(html.contains(action), "org create URL: {html}");
 }
 
 #[tokio::test]
-async fn app_new_rejects_bad_owner() {
-    let (app, _) = test_app_with_config(config_with_github(github_url_only_config(
-        "https://github.test",
-        "https://api.github.test",
-    )))
-    .await;
-    let cookie = make_test_cookie(&app, "alice").await.unwrap();
-    let resp = app
-        .oneshot(get_req(
-            "/api/v1/auth/github/app/new?owner=acme/evil",
-            &cookie,
-        ))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-    let body = body_json(resp).await;
-    assert_eq!(body["code"], "bad_owner");
+async fn app_new_refuses_bad_owners_and_existing_apps() {
+    type Github = fn(&str) -> GithubConfig;
+    let rows: [(Github, bool, &str, StatusCode, &str); 3] = [
+        (
+            url_only_offline,
+            false,
+            "?owner=acme/evil",
+            StatusCode::BAD_REQUEST,
+            "bad_owner",
+        ),
+        // A config-key App resolves, so it is already provisioned.
+        (
+            app_config,
+            false,
+            "",
+            StatusCode::CONFLICT,
+            "github_already_provisioned",
+        ),
+        // Re-provisioning over an undecryptable stored key is not its job.
+        (
+            url_only_offline,
+            true,
+            "",
+            StatusCode::CONFLICT,
+            "github_key_error",
+        ),
+    ];
+    for (github, unreadable_app, query, status, code) in rows {
+        let gh = Gh::new(github).await;
+        if unreadable_app {
+            seed_app(&gh.pool, 1, b"not-decryptable-blob", None, None).await;
+        }
+        let reply = gh.alice.get(&format!("{APP_NEW}{query}")).await;
+        assert_eq!(reply.status, status, "{code}: {}", reply.text);
+        assert_eq!(reply.body["code"], code);
+    }
 }
 
-#[tokio::test]
-async fn app_new_conflicts_when_already_provisioned() {
-    // A config-key App resolves -> already provisioned -> manifest create blocked.
-    let mock = MockServer::start().await;
-    let (app, _) =
-        test_app_with_config(config_with_github(github_config_for_mock(&mock.uri()))).await;
-    let cookie = make_test_cookie(&app, "alice").await.unwrap();
-    let resp = app
-        .oneshot(get_req("/api/v1/auth/github/app/new", &cookie))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::CONFLICT);
-    let body = body_json(resp).await;
-    assert_eq!(body["code"], "github_already_provisioned");
-}
-
-/// Mount the conversions endpoint returning a created App (with PEM).
+/// The conversions endpoint returning a created App with its PEM.
 async fn mount_conversions(mock: &MockServer, code: &str) {
-    Mock::given(method("POST"))
-        .and(path(format!("/app-manifests/{code}/conversions")))
-        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
-            "id": 4082501,
-            "slug": "saturn-acme",
-            "client_id": "Iv1.abc",
-            "client_secret": "cs_xyz",
-            "webhook_secret": "wh_xyz",
-            "pem": TEST_KEY,
-            "owner": { "login": "acme-org" },
-        })))
-        .mount(mock)
-        .await;
+    let app = json!({
+        "id": 4082501,
+        "slug": "saturn-acme",
+        "client_id": "Iv1.abc",
+        "client_secret": "cs_xyz",
+        "webhook_secret": "wh_xyz",
+        "pem": TEST_KEY,
+        "owner": { "login": "acme-org" },
+    });
+    let at = format!("/app-manifests/{code}/conversions");
+    mount(mock, "POST", &at, 201, app).await;
 }
 
-/// Drive `/app/new` to mint a real signed state cookie + nonce for the callback.
-async fn provision_state(app: &axum::Router, session: &str) -> (String, String) {
-    let resp = app
-        .clone()
-        .oneshot(get_req("/api/v1/auth/github/app/new", session))
-        .await
-        .unwrap();
-    let state_cookie = state_cookie_header(&resp).expect("state cookie");
-    let html = body_text(resp).await;
-    let nonce = extract_form_value(&html, "state").expect("nonce in form");
+/// `/app/new` as `who`: a signed state cookie and the nonce in its form.
+async fn provision_state(who: &Api) -> (String, String) {
+    let reply = who.get(APP_NEW).await;
+    let state_cookie = state_cookie(&reply).expect("state cookie");
+    let nonce = form_value(&html(reply), "state").expect("nonce in form");
     (state_cookie, nonce)
 }
 
+fn app_callback(query: &str) -> String {
+    format!("/api/v1/auth/github/app/callback?{query}")
+}
+
 #[tokio::test]
-async fn app_callback_provisions_and_stores_encrypted_app() {
-    let mock = MockServer::start().await;
-    mount_conversions(&mock, "thecode123").await;
-    let (app, pool) = test_app_with_config(config_with_github(github_url_only_config(
-        "https://github.test",
-        &mock.uri(),
-    )))
-    .await;
-    let session = make_test_cookie(&app, "alice").await.unwrap();
-    let user = db::get_user_by_name(&pool, "alice").await.unwrap().unwrap();
-    let (state_cookie, nonce) = provision_state(&app, &session).await;
+async fn app_callback_provisions_stores_encrypted_app_and_emits() {
+    let gh = Gh::new(url_only).await;
+    mount_conversions(&gh.mock, "thecode123").await;
+    let mut events = gh.events.subscribe();
+    let (state_cookie, nonce) = provision_state(&gh.alice).await;
+    let uri = app_callback(&format!("code=thecode123&state={nonce}"));
+    let reply = with_cookie(&gh.alice, &state_cookie).get(&uri).await;
+    assert!(reply.status.is_redirection(), "callback redirects");
+    let loc = reply.header("location");
+    // Create is not install: success continues into the install flow.
+    assert!(loc.ends_with("/auth/github/start"), "{loc}");
 
-    let resp = app
-        .oneshot(get_req(
-            &format!("/api/v1/auth/github/app/callback?code=thecode123&state={nonce}"),
-            &format!("{session}; {state_cookie}"),
-        ))
+    let row = db::get_github_app(&gh.pool)
         .await
-        .unwrap();
-    assert!(resp.status().is_redirection(), "callback redirects");
-    let loc = location(&resp);
-    // Create ≠ install: success chains straight into the install flow rather
-    // than returning to the app.
-    assert!(
-        loc.ends_with("/auth/github/start"),
-        "success continues into install: {loc}"
-    );
-
-    // Stored row carries the provenance and an ENCRYPTED key (not plaintext).
-    let row = db::get_github_app(&pool).await.unwrap().expect("app row");
+        .unwrap()
+        .expect("app row");
     assert_eq!(row.app_id, 4082501);
     assert_eq!(row.slug, "saturn-acme");
     assert_eq!(row.source.as_deref(), Some("manifest"));
     assert_eq!(row.owner_login.as_deref(), Some("acme-org"));
-    assert_eq!(row.connected_by_user_id.as_deref(), Some(user.id.as_str()));
-    assert_ne!(
-        row.enc_private_key,
-        TEST_KEY.as_bytes(),
-        "private key must be stored encrypted, not plaintext"
+    assert_eq!(
+        row.connected_by_user_id.as_deref(),
+        Some(gh.alice_id.as_str())
     );
+    assert_ne!(row.enc_private_key, TEST_KEY.as_bytes(), "stored encrypted");
+    let provisioned = drain(&mut events).into_iter().find_map(|e| match e {
+        SystemEvent::GithubAppProvisioned {
+            owner_login,
+            by_user_id,
+        } => Some((owner_login, by_user_id)),
+        _ => None,
+    });
+    let expected = (Some("acme-org".to_string()), gh.alice_id.clone());
+    assert_eq!(provisioned.expect("GithubAppProvisioned"), expected);
 }
 
+/// A refused App callback stores nothing and never leaks the code or
+/// GitHub's error body into the redirect.
 #[tokio::test]
-async fn app_callback_rejects_bad_state() {
-    let mock = MockServer::start().await;
-    mount_conversions(&mock, "thecode123").await;
-    let (app, pool) = test_app_with_config(config_with_github(github_url_only_config(
-        "https://github.test",
-        &mock.uri(),
-    )))
-    .await;
-    let session = make_test_cookie(&app, "alice").await.unwrap();
-    let (state_cookie, _nonce) = provision_state(&app, &session).await;
-
-    // Wrong state param (not the cookie's nonce) -> invalid_state, no provision.
-    let resp = app
-        .oneshot(get_req(
-            "/api/v1/auth/github/app/callback?code=thecode123&state=wrongnonce",
-            &format!("{session}; {state_cookie}"),
-        ))
-        .await
-        .unwrap();
-    assert!(resp.status().is_redirection());
-    let loc = location(&resp);
-    assert!(loc.contains("github_auth=error"), "{loc}");
-    assert!(loc.contains("err=invalid_state"), "{loc}");
-    assert!(
-        db::get_github_app(&pool).await.unwrap().is_none(),
-        "no App stored on bad state"
-    );
-}
-
-#[tokio::test]
-async fn app_callback_conversion_error_redirects_without_leaking_code() {
-    let mock = MockServer::start().await;
-    // Conversions fails with a body echoing the code — neither code nor body
-    // may appear in the outbound redirect.
+async fn app_callback_rejections_store_nothing() {
+    let gh = Gh::new(url_only).await;
+    mount_conversions(&gh.mock, "thecode123").await;
     Mock::given(method("POST"))
         .and(path("/app-manifests/leakycode/conversions"))
         .respond_with(ResponseTemplate::new(422).set_body_string("leakycode pem ghs_secret"))
-        .mount(&mock)
+        .mount(&gh.mock)
         .await;
-    let (app, pool) = test_app_with_config(config_with_github(github_url_only_config(
-        "https://github.test",
-        &mock.uri(),
-    )))
-    .await;
-    let session = make_test_cookie(&app, "alice").await.unwrap();
-    let (state_cookie, nonce) = provision_state(&app, &session).await;
-
-    let resp = app
-        .oneshot(get_req(
-            &format!("/api/v1/auth/github/app/callback?code=leakycode&state={nonce}"),
-            &format!("{session}; {state_cookie}"),
-        ))
-        .await
-        .unwrap();
-    assert!(resp.status().is_redirection());
-    let loc = location(&resp);
-    assert!(loc.contains("err=conversion_failed"), "{loc}");
-    assert!(
-        !loc.contains("leakycode"),
-        "code must not leak into redirect: {loc}"
-    );
-    assert!(
-        !loc.contains("ghs_secret"),
-        "body must not leak into redirect: {loc}"
-    );
-    assert!(db::get_github_app(&pool).await.unwrap().is_none());
+    let bob = Api::login(&gh.app, "bob").await;
+    for (who, with_state, query, err) in [
+        (
+            &gh.alice,
+            true,
+            "code=thecode123&state=wrongnonce",
+            "invalid_state",
+        ),
+        (
+            &gh.alice,
+            true,
+            "code=leakycode&state={nonce}",
+            "conversion_failed",
+        ),
+        (&gh.alice, true, "state={nonce}", "missing_code"),
+        (
+            &gh.alice,
+            false,
+            "error=access_denied&error_description=nope",
+            "provision_denied",
+        ),
+        // alice's state cookie and nonce, completed in bob's session.
+        (
+            &bob,
+            true,
+            "code=thecode123&state={nonce}",
+            "session_mismatch",
+        ),
+    ] {
+        let (state_cookie, nonce) = provision_state(&gh.alice).await;
+        let who = if with_state {
+            with_cookie(who, &state_cookie)
+        } else {
+            who.clone()
+        };
+        let query = query.replace("{nonce}", &nonce);
+        let reply = who.get(&app_callback(&query)).await;
+        let err = format!("err={err}");
+        assert_callback_redirect(&query, &reply, "error", Some(&err));
+        let loc = reply.header("location");
+        assert!(!loc.contains("leakycode"), "code leaked: {loc}");
+        assert!(!loc.contains("ghs_secret"), "body leaked: {loc}");
+        let app = db::get_github_app(&gh.pool).await.unwrap();
+        assert!(app.is_none(), "{query}");
+    }
 }
 
-#[tokio::test]
-async fn app_new_requires_auth() {
-    let (app, _) = test_app_with_config(config_with_github(github_url_only_config(
-        "https://github.test",
-        "https://api.github.test",
-    )))
-    .await;
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/api/v1/auth/github/app/new")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
-}
-
-#[tokio::test]
-async fn app_callback_denied_by_user_redirects() {
-    let (app, pool) = test_app_with_config(config_with_github(github_url_only_config(
-        "https://github.test",
-        "https://api.github.test",
-    )))
-    .await;
-    let cookie = make_test_cookie(&app, "alice").await.unwrap();
-    let resp = app
-        .oneshot(get_req(
-            "/api/v1/auth/github/app/callback?error=access_denied&error_description=nope",
-            &cookie,
-        ))
-        .await
-        .unwrap();
-    assert!(resp.status().is_redirection());
-    let loc = location(&resp);
-    assert!(loc.contains("err=provision_denied"), "{loc}");
-    assert!(db::get_github_app(&pool).await.unwrap().is_none());
-}
-
-#[tokio::test]
-async fn app_callback_missing_code_redirects() {
-    let mock = MockServer::start().await;
-    mount_conversions(&mock, "unused").await;
-    let (app, pool) = test_app_with_config(config_with_github(github_url_only_config(
-        "https://github.test",
-        &mock.uri(),
-    )))
-    .await;
-    let session = make_test_cookie(&app, "alice").await.unwrap();
-    let (state_cookie, nonce) = provision_state(&app, &session).await;
-
-    // Valid state, but no `code` param.
-    let resp = app
-        .oneshot(get_req(
-            &format!("/api/v1/auth/github/app/callback?state={nonce}"),
-            &format!("{session}; {state_cookie}"),
-        ))
-        .await
-        .unwrap();
-    assert!(resp.status().is_redirection());
-    assert!(location(&resp).contains("err=missing_code"));
-    assert!(db::get_github_app(&pool).await.unwrap().is_none());
-}
-
-#[tokio::test]
-async fn app_callback_rejects_session_uid_mismatch() {
-    // alice mints the state cookie (bound to alice's uid); bob completes the
-    // callback with alice's state cookie + matching nonce. The uid binding must
-    // reject it — the cross-session graft defense.
-    let mock = MockServer::start().await;
-    mount_conversions(&mock, "thecode123").await;
-    let (app, pool) = test_app_with_config(config_with_github(github_url_only_config(
-        "https://github.test",
-        &mock.uri(),
-    )))
-    .await;
-    let alice = make_test_cookie(&app, "alice").await.unwrap();
-    let bob = make_test_cookie(&app, "bob").await.unwrap();
-    let (alice_state, nonce) = provision_state(&app, &alice).await;
-
-    let resp = app
-        .oneshot(get_req(
-            &format!("/api/v1/auth/github/app/callback?code=thecode123&state={nonce}"),
-            &format!("{bob}; {alice_state}"),
-        ))
-        .await
-        .unwrap();
-    assert!(resp.status().is_redirection());
-    assert!(location(&resp).contains("err=session_mismatch"));
-    assert!(
-        db::get_github_app(&pool).await.unwrap().is_none(),
-        "no App stored on a cross-session graft attempt"
-    );
-}
-
+/// A registration that lands between `/app/new` and the callback is never
+/// overwritten, and the re-check runs before the conversions exchange.
 #[tokio::test]
 async fn app_callback_already_provisioned_does_not_overwrite() {
-    // Race: state cookie minted while NotProvisioned, but a registration appears
-    // before the callback. The post-auth re-check must refuse to overwrite — and
-    // must short-circuit BEFORE the conversions exchange.
-    let mock = MockServer::start().await;
-    mount_conversions(&mock, "thecode123").await;
-    let (app, pool) = test_app_with_config(config_with_github(github_url_only_config(
-        "https://github.test",
-        &mock.uri(),
-    )))
-    .await;
-    let session = make_test_cookie(&app, "alice").await.unwrap();
-    let (state_cookie, nonce) = provision_state(&app, &session).await;
+    let gh = Gh::new(url_only).await;
+    mount_conversions(&gh.mock, "thecode123").await;
+    let (state_cookie, nonce) = provision_state(&gh.alice).await;
+    seed_app(&gh.pool, 999, b"existing-key-blob", Some("someone"), None).await;
 
-    // A registration lands after /app/new but before the callback.
-    db::save_github_app(
-        &pool,
-        999,
-        "pre-existing",
-        None,
-        b"existing-key-blob",
-        None,
-        None,
-        Some("manifest"),
-        Some("someone"),
-        None,
-    )
-    .await
-    .unwrap();
-
-    let resp = app
-        .oneshot(get_req(
-            &format!("/api/v1/auth/github/app/callback?code=thecode123&state={nonce}"),
-            &format!("{session}; {state_cookie}"),
-        ))
-        .await
-        .unwrap();
-    assert!(resp.status().is_redirection());
-    assert!(location(&resp).contains("err=already_provisioned"));
-    // Original row untouched; the conversions endpoint was never called.
-    let row = db::get_github_app(&pool).await.unwrap().expect("row");
-    assert_eq!(
-        row.app_id, 999,
-        "existing registration must not be overwritten"
-    );
-    assert!(
-        mock.received_requests().await.unwrap().is_empty(),
-        "re-check must short-circuit before the conversions exchange"
-    );
-}
-
-#[tokio::test]
-async fn app_callback_emits_provisioned_event() {
-    let mock = MockServer::start().await;
-    mount_conversions(&mock, "thecode123").await;
-    let (app, pool, events_tx) = test_app_with_config_and_events(config_with_github(
-        github_url_only_config("https://github.test", &mock.uri()),
-    ))
-    .await;
-    let session = make_test_cookie(&app, "alice").await.unwrap();
-    let user = db::get_user_by_name(&pool, "alice").await.unwrap().unwrap();
-    let mut events_rx = events_tx.subscribe();
-    let (state_cookie, nonce) = provision_state(&app, &session).await;
-
-    let resp = app
-        .oneshot(get_req(
-            &format!("/api/v1/auth/github/app/callback?code=thecode123&state={nonce}"),
-            &format!("{session}; {state_cookie}"),
-        ))
-        .await
-        .unwrap();
-    assert!(resp.status().is_redirection());
-
-    // Drain to the provisioned event (ignore any unrelated events first).
-    let event = loop {
-        match events_rx.try_recv() {
-            Ok(SystemEvent::GithubAppProvisioned {
-                owner_login,
-                by_user_id,
-            }) => break (owner_login, by_user_id),
-            Ok(_) => continue,
-            Err(_) => panic!("GithubAppProvisioned not emitted"),
-        }
-    };
-    assert_eq!(event.0.as_deref(), Some("acme-org"));
-    assert_eq!(event.1, user.id);
-}
-
-#[tokio::test]
-async fn app_new_conflicts_on_unreadable_key() {
-    // A stored registration whose key won't decrypt -> Resolve::Unreadable ->
-    // app_new must 409 github_key_error (re-provision isn't this endpoint's job).
-    let (app, pool) = test_app_with_config(config_with_github(github_url_only_config(
-        "https://github.test",
-        "https://api.github.test",
-    )))
-    .await;
-    let cookie = make_test_cookie(&app, "alice").await.unwrap();
-    db::save_github_app(
-        &pool,
-        1,
-        "x",
-        None,
-        b"not-decryptable-blob",
-        None,
-        None,
-        Some("manifest"),
-        None,
-        None,
-    )
-    .await
-    .unwrap();
-    let resp = app
-        .oneshot(get_req("/api/v1/auth/github/app/new", &cookie))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::CONFLICT);
-    assert_eq!(body_json(resp).await["code"], "github_key_error");
-}
-
-#[tokio::test]
-async fn status_unprovisioned_reports_no_url_configured_field() {
-    // URLs derive from the request origin now — `url_configured` is gone from
-    // the contract; an unprovisioned instance is just provisioned:false.
-    let (app, _) = test_app_with_config(config_with_github(github_url_only_config(
-        "https://github.test",
-        "https://api.github.test",
-    )))
-    .await;
-    let cookie = make_test_cookie(&app, "alice").await.unwrap();
-    let resp = app
-        .oneshot(get_req("/api/v1/auth/github/status", &cookie))
-        .await
-        .unwrap();
-    let body = body_json(resp).await;
-    assert!(body.get("url_configured").is_none());
-    assert_eq!(body["provisioned"], serde_json::Value::Bool(false));
+    let uri = app_callback(&format!("code=thecode123&state={nonce}"));
+    let reply = with_cookie(&gh.alice, &state_cookie).get(&uri).await;
+    assert!(reply.status.is_redirection());
+    assert!(reply.header("location").contains("err=already_provisioned"));
+    let row = db::get_github_app(&gh.pool).await.unwrap().expect("row");
+    assert_eq!(row.app_id, 999, "existing registration kept");
+    let calls = gh.mock.received_requests().await.unwrap();
+    assert!(calls.is_empty(), "no conversions exchange");
 }
 
 #[tokio::test]
 async fn app_deprovision_forgets_manifest_app_and_installation() {
-    let (app, pool, events_tx) = test_app_with_config_and_events(config_with_github(
-        github_url_only_config("https://github.test", "https://api.github.test"),
-    ))
-    .await;
-    let cookie = make_test_cookie(&app, "alice").await.unwrap();
-    let user = db::get_user_by_name(&pool, "alice").await.unwrap().unwrap();
-    let mut events_rx = events_tx.subscribe();
+    let gh = Gh::new(url_only_offline).await;
+    let mut events = gh.events.subscribe();
+    seed_app(&gh.pool, 4082501, b"enc-key", Some("octocat"), None).await;
+    seed_installation(&gh.pool, 42, "selected", Some(&gh.alice_id)).await;
 
-    // A manifest App + its installation.
-    db::save_github_app(
-        &pool,
-        4082501,
-        "saturn-app",
-        None,
-        b"enc-key",
-        None,
-        None,
-        Some("manifest"),
-        Some("octocat"),
-        None,
-    )
-    .await
-    .unwrap();
-    db::save_github_installation(
-        &pool,
-        42,
-        "octocat",
-        Some("User"),
-        "saturn-app",
-        "saturn-app[bot]",
-        Some(99887766),
-        Some("selected"),
-        Some(&user.id),
-    )
-    .await
-    .unwrap();
-
-    let resp = app
-        .oneshot(req(
-            Method::POST,
-            "/api/v1/auth/github/app/deprovision",
-            &cookie,
-        ))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-
-    // Both the registration and the installation are gone.
-    assert!(db::get_github_app(&pool).await.unwrap().is_none());
-    assert!(db::get_github_installation(&pool).await.unwrap().is_none());
-
-    let event = loop {
-        match events_rx.try_recv() {
-            Ok(SystemEvent::GithubAppDeprovisioned { by_user_id }) => break by_user_id,
-            Ok(_) => continue,
-            Err(_) => panic!("GithubAppDeprovisioned not emitted"),
-        }
-    };
-    assert_eq!(event, user.id);
+    gh.alice.call(Method::POST, DEPROVISION, None).await.ok();
+    assert!(db::get_github_app(&gh.pool).await.unwrap().is_none());
+    assert!(gh.installation().await.is_none());
+    let by = drain(&mut events).into_iter().find_map(|e| match e {
+        SystemEvent::GithubAppDeprovisioned { by_user_id } => Some(by_user_id),
+        _ => None,
+    });
+    assert_eq!(by.expect("GithubAppDeprovisioned"), gh.alice_id);
 }
 
 /// Forgetting the App with no installation connected clears too; an
@@ -1949,241 +701,96 @@ async fn app_deprovision_forgets_manifest_app_and_installation() {
 /// connection doesn't open the default canvas to every repository.
 #[tokio::test]
 async fn app_deprovision_while_not_installed_keeps_an_unreadable_pool_closed() {
-    let (app, pool) = test_app_with_config(config_with_github(github_url_only_config(
-        "https://github.test",
-        "https://api.github.test",
-    )))
-    .await;
-    let cookie = make_test_cookie(&app, "alice").await.unwrap();
-    db::save_github_app(
-        &pool,
-        4082501,
-        "saturn-app",
-        None,
-        b"enc-key",
-        None,
-        None,
-        Some("manifest"),
-        Some("octocat"),
-        None,
-    )
-    .await
-    .unwrap();
-    assert!(db::get_github_installation(&pool).await.unwrap().is_none());
-    db::set_setting(&pool, db::REPO_SCOPE_KEY, "{unreadable")
+    let gh = Gh::new(url_only_offline).await;
+    seed_app(&gh.pool, 4082501, b"enc-key", Some("octocat"), None).await;
+    assert!(gh.installation().await.is_none());
+    db::set_setting(&gh.pool, db::REPO_SCOPE_KEY, "{unreadable")
         .await
         .unwrap();
 
-    let resp = app
-        .oneshot(req(
-            Method::POST,
-            "/api/v1/auth/github/app/deprovision",
-            &cookie,
-        ))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-
-    db::save_github_installation(
-        &pool,
-        42,
-        "octocat",
-        Some("User"),
-        "saturn-app",
-        "saturn-app[bot]",
-        Some(99887766),
-        Some("all"),
-        None,
-    )
-    .await
-    .unwrap();
-    let scope = db::get_repo_scope(&pool, 42, true).await.unwrap();
+    gh.alice.call(Method::POST, DEPROVISION, None).await.ok();
+    seed_installation(&gh.pool, 42, "all", None).await;
+    let scope = db::get_repo_scope(&gh.pool, 42, true).await.unwrap();
     assert_eq!(scope.mode, db::RepoPoolMode::None);
     assert!(scope.repos.is_empty());
 }
 
+/// A config App has no DB row to clear.
 #[tokio::test]
 async fn app_deprovision_rejects_config_app() {
-    // A config/env App has no DB row to clear -> 409, nothing deleted.
-    let mock = MockServer::start().await;
-    let (app, pool) =
-        test_app_with_config(config_with_github(github_config_for_mock(&mock.uri()))).await;
-    let cookie = make_test_cookie(&app, "alice").await.unwrap();
-    db::save_github_installation(
-        &pool,
-        42,
-        "octocat",
-        Some("User"),
-        "saturn-app",
-        "saturn-app[bot]",
-        None,
-        Some("all"),
-        None,
-    )
-    .await
-    .unwrap();
-
-    let resp = app
-        .oneshot(req(
-            Method::POST,
-            "/api/v1/auth/github/app/deprovision",
-            &cookie,
-        ))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::CONFLICT);
-    assert_eq!(body_json(resp).await["code"], "no_manifest_app");
-    // The config App's installation is untouched.
-    assert!(db::get_github_installation(&pool).await.unwrap().is_some());
+    let gh = Gh::new(app_config).await;
+    seed_installation(&gh.pool, 42, "all", None).await;
+    let reply = gh.alice.call(Method::POST, DEPROVISION, None).await;
+    reply.code(StatusCode::CONFLICT, "no_manifest_app");
+    assert!(gh.installation().await.is_some());
 }
 
-#[tokio::test]
-async fn app_deprovision_requires_auth() {
-    let (app, _) = test_app_with_config(config_with_github(github_url_only_config(
-        "https://github.test",
-        "https://api.github.test",
-    )))
-    .await;
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/api/v1/auth/github/app/deprovision")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
-}
-
+/// `source` gates the client's "Forget App entirely" action.
 #[tokio::test]
 async fn status_reports_source_provenance() {
-    // A stored (manifest) registration reports source:"manifest" + owner — this
-    // is the contract that gates the client's "Forget App entirely" action.
-    let (app, pool) = test_app_with_config(config_with_github(github_url_only_config(
-        "https://github.test",
-        "https://api.github.test",
-    )))
-    .await;
-    let cookie = make_test_cookie(&app, "alice").await.unwrap();
-    db::save_github_app(
-        &pool,
-        7,
-        "saturn-app",
-        None,
-        b"enc-key",
-        None,
-        None,
-        Some("manifest"),
-        Some("octocat"),
-        None,
-    )
-    .await
-    .unwrap();
-    let resp = app
-        .oneshot(get_req("/api/v1/auth/github/status", &cookie))
-        .await
-        .unwrap();
-    let body = body_json(resp).await;
+    let gh = Gh::new(url_only_offline).await;
+    seed_app(&gh.pool, 7, b"enc-key", Some("octocat"), None).await;
+    let body = gh.status(false).await;
     assert_eq!(body["source"], "manifest");
     assert_eq!(body["owner_login"], "octocat");
 
-    // A config/env App (no DB row) reports source:"config" with no owner.
-    let mock = MockServer::start().await;
-    let (app2, _) =
-        test_app_with_config(config_with_github(github_config_for_mock(&mock.uri()))).await;
-    let cookie2 = make_test_cookie(&app2, "bob").await.unwrap();
-    let resp2 = app2
-        .oneshot(get_req("/api/v1/auth/github/status", &cookie2))
-        .await
-        .unwrap();
-    let body2 = body_json(resp2).await;
-    assert_eq!(body2["source"], "config");
-    assert!(body2.get("owner_login").is_none());
+    let body = Gh::new(app_config).await.status(false).await;
+    assert_eq!(body["source"], "config");
+    assert!(body.get("owner_login").is_none());
 }
 
 #[tokio::test]
 async fn callback_rejects_agent_login_and_opaque_origin_without_installation_mutation() {
-    let mock = MockServer::start().await;
-    mount_installation_mocks(&mock, 42).await;
-    let (app, pool) =
-        test_app_with_config(config_with_github(github_config_for_mock(&mock.uri()))).await;
-    let human = make_test_cookie(&app, "alice").await.unwrap();
-    let start = app
-        .clone()
-        .oneshot(get_req("/api/v1/auth/github/start", &human))
-        .await
-        .unwrap();
-    let state_cookie = state_cookie_header(&start).unwrap();
-    let nonce = extract_state_param(&location(&start)).unwrap();
-    let uri = format!("/api/v1/auth/github/callback?installation_id=42&state={nonce}");
-    let identity = human.split(';').next().unwrap();
-    let no_authority = format!("{identity}; {state_cookie}");
-    assert_eq!(
-        app.clone()
-            .oneshot(get_req(&uri, &no_authority))
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::FORBIDDEN
-    );
-    let combined = format!("{human}; {state_cookie}");
+    let gh = Gh::new(app_config).await;
+    mount_installation_mocks(&gh.mock, 42).await;
+    let (state_cookie, nonce) = gh.begin_install(&gh.alice).await;
+    let uri = callback_uri(&nonce);
+    let identity = gh.alice.cookie.split(';').next().unwrap();
+    let no_authority = Api::new(&gh.app, &format!("{identity}; {state_cookie}"));
+    no_authority.get(&uri).await.is(StatusCode::FORBIDDEN);
+
+    let combined = format!("{}; {state_cookie}", gh.alice.cookie);
     let mut opaque = get_req(&uri, &combined);
     opaque
         .headers_mut()
         .insert("origin", "null".parse().unwrap());
-    assert_eq!(
-        app.clone().oneshot(opaque).await.unwrap().status(),
-        StatusCode::FORBIDDEN
-    );
-    assert!(db::get_github_installation(&pool).await.unwrap().is_none());
-    assert!(mock.received_requests().await.unwrap().is_empty());
+    gh.alice.send(opaque).await.is(StatusCode::FORBIDDEN);
+    assert!(gh.installation().await.is_none());
+    assert!(gh.mock.received_requests().await.unwrap().is_empty());
+
     let mut navigation = get_req(&uri, &combined);
-    navigation.headers_mut().remove("origin");
-    navigation
-        .headers_mut()
-        .insert("sec-fetch-site", "cross-site".parse().unwrap());
-    navigation
-        .headers_mut()
-        .insert("sec-fetch-mode", "navigate".parse().unwrap());
-    navigation
-        .headers_mut()
-        .insert("sec-fetch-dest", "document".parse().unwrap());
-    let completed = app.oneshot(navigation).await.unwrap();
-    assert_callback_redirect(&completed, "success", None);
-    assert!(db::get_github_installation(&pool).await.unwrap().is_some());
+    let headers = navigation.headers_mut();
+    headers.remove("origin");
+    headers.insert("sec-fetch-site", "cross-site".parse().unwrap());
+    headers.insert("sec-fetch-mode", "navigate".parse().unwrap());
+    headers.insert("sec-fetch-dest", "document".parse().unwrap());
+    let completed = gh.alice.send(navigation).await;
+    assert_callback_redirect("navigation", &completed, "success", None);
+    assert!(gh.installation().await.is_some());
 }
 
 #[tokio::test]
 async fn callback_state_is_bound_to_initiating_browser_session() {
-    let mock = MockServer::start().await;
-    let (app, pool) =
-        test_app_with_config(config_with_github(github_config_for_mock(&mock.uri()))).await;
-    let original = make_test_cookie(&app, "alice").await.unwrap();
-    let start = app
-        .clone()
-        .oneshot(get_req("/api/v1/auth/github/start", &original))
-        .await
-        .unwrap();
-    let state_cookie = state_cookie_header(&start).unwrap();
-    let nonce = extract_state_param(&location(&start)).unwrap();
+    let gh = Gh::new(app_config).await;
+    let (state_cookie, nonce) = gh.begin_install(&gh.alice).await;
     let mut jar = cookie::CookieJar::new();
-    let changed = serde_json::json!({
+    let changed = json!({
         "origin": TEST_ORIGIN,
         "expires": chrono::Utc::now().timestamp() + 7200,
         "token_hash": hex::encode(sha2::Sha256::digest(TEST_OPERATOR_TOKEN.as_bytes())),
     });
     jar.signed_mut(&test_session_key())
         .add(cookie::Cookie::new("saturn_operator", changed.to_string()));
-    let identity = original.split(';').next().unwrap();
+    let identity = gh.alice.cookie.split(';').next().unwrap();
     let combined = format!(
         "{identity}; saturn_operator={}; {state_cookie}",
         jar.get("saturn_operator").unwrap().value()
     );
-    let uri = format!("/api/v1/auth/github/callback?installation_id=42&state={nonce}");
-    let response = app.oneshot(get_req(&uri, &combined)).await.unwrap();
-    assert_callback_redirect(&response, "error", Some("session_mismatch"));
-    assert!(db::get_github_installation(&pool).await.unwrap().is_none());
-    assert!(mock.received_requests().await.unwrap().is_empty());
+    let reply = Api::new(&gh.app, &combined)
+        .get(&callback_uri(&nonce))
+        .await;
+    let label = "changed operator";
+    assert_callback_redirect(label, &reply, "error", Some("code=session_mismatch"));
+    assert!(gh.installation().await.is_none());
+    assert!(gh.mock.received_requests().await.unwrap().is_empty());
 }

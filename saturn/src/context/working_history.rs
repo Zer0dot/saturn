@@ -13,26 +13,15 @@ pub(super) struct WorkingHistory {
     pub split: usize,
     pub summary: Vec<ChatMessage>,
     pub boundary_tokens: usize,
-    pub tool_tokens: usize,
-    pub projected_tokens: usize,
 }
 
 pub(super) fn prepare(history: &[ChatMessage], budget: usize, is_fork: bool) -> WorkingHistory {
     let messages = compact_tools(history);
-    let tool_tokens = messages
-        .iter()
-        .zip(history)
-        .filter(|(_, original)| original.content.parts().iter().any(is_tool_part))
-        .map(|(m, _)| count_history_tokens(std::slice::from_ref(m)))
-        .sum();
-    let projected_tokens = count_history_tokens(&messages);
     let mut working = WorkingHistory {
         split: messages.len(),
         messages,
         summary: Vec::new(),
         boundary_tokens: 0,
-        tool_tokens,
-        projected_tokens,
     };
     if budget == 0 || is_fork {
         working.summary = working.messages.clone();
@@ -281,13 +270,21 @@ mod tests {
     use crate::config::{effective_context_config, ContextConfig, ModelContextOverride};
     use genai::chat::{ToolCall, ToolResponse};
 
-    fn call(id: &str, args: Value) -> ChatMessage {
-        ChatMessage::assistant(MessageContent::from_tool_calls(vec![ToolCall {
+    fn tool_call(id: &str, name: &str, args: Value) -> ContentPart {
+        ContentPart::ToolCall(ToolCall {
             call_id: id.into(),
-            fn_name: "write_file".into(),
+            fn_name: name.into(),
             fn_arguments: args,
             thought_signatures: None,
-        }]))
+        })
+    }
+
+    fn call_part(id: &str, args: Value) -> ContentPart {
+        tool_call(id, "write_file", args)
+    }
+
+    fn call(id: &str, args: Value) -> ChatMessage {
+        ChatMessage::assistant(MessageContent::from_parts(vec![call_part(id, args)]))
     }
 
     fn response(id: &str, text: &str) -> ChatMessage {
@@ -301,14 +298,6 @@ mod tests {
     /// Rows retained by one compaction, in source order. The production UI
     /// renders the projected tail from a checked-in copy of this output.
     fn ui_fixture_tail() -> Vec<ChatMessage> {
-        let tool_call = |id: &str, name: &str, args: Value| {
-            ContentPart::ToolCall(ToolCall {
-                call_id: id.into(),
-                fn_name: name.into(),
-                fn_arguments: args,
-                thought_signatures: None,
-            })
-        };
         let tool_row = |parts: Vec<ContentPart>| ChatMessage {
             role: ChatRole::Tool,
             content: MessageContent::from_parts(parts),
@@ -439,7 +428,14 @@ mod tests {
                 text(working.messages.last().unwrap()),
                 text(history.last().unwrap())
             );
-            assert!(working.tool_tokens < 1_000);
+            let tool_tokens: usize = working
+                .messages
+                .iter()
+                .zip(&history)
+                .filter(|(_, source)| source.content.parts().iter().any(is_tool_part))
+                .map(|(message, _)| count_history_tokens(std::slice::from_ref(message)))
+                .sum();
+            assert!(tool_tokens < 1_000);
         }
     }
 
@@ -463,7 +459,7 @@ mod tests {
         assert_eq!(working.split, 0);
         assert!(working.summary.is_empty());
         assert_eq!(working.messages.len(), history.len());
-        assert!(working.projected_tokens < 20_000);
+        assert!(count_history_tokens(&working.messages) < 20_000);
         for message in &working.messages {
             assert_eq!(message.role, ChatRole::User);
             assert!(message
@@ -527,19 +523,10 @@ mod tests {
             role: ChatRole::Assistant,
             content: MessageContent::from_parts(vec![
                 ContentPart::Text("before".into()),
-                call("shared", json!({"path":"first"}))
-                    .content
-                    .into_parts()
-                    .remove(0),
+                call_part("shared", json!({"path":"first"})),
                 ContentPart::ThoughtSignature("discard".into()),
-                call("shared", json!({"path":"second"}))
-                    .content
-                    .into_parts()
-                    .remove(0),
-                call("other", json!({"path":"waiting"}))
-                    .content
-                    .into_parts()
-                    .remove(0),
+                call_part("shared", json!({"path":"second"})),
+                call_part("other", json!({"path":"waiting"})),
             ]),
             options: Some(genai::chat::CacheControl::Ephemeral1h.into()),
         };
@@ -596,17 +583,11 @@ mod tests {
     fn mixed_row_completion_and_later_same_row_duplicates_keep_exact_records() {
         let history = vec![ChatMessage::assistant(MessageContent::from_parts(vec![
             ContentPart::ToolResponse(ToolResponse::new("shared", "{}")),
-            call("shared", json!({"path":"first"}))
-                .content
-                .into_parts()
-                .remove(0),
+            call_part("shared", json!({"path":"first"})),
             ContentPart::ToolResponse(ToolResponse::new("shared", "{}")),
-            call("shared", json!({"path":"later"}))
-                .content
-                .into_parts()
-                .remove(0),
+            call_part("shared", json!({"path":"later"})),
             ContentPart::ThoughtSignature("discard".into()),
-            call("pending", json!({})).content.into_parts().remove(0),
+            call_part("pending", json!({})),
         ]))];
         let projected = compact_tools(&history);
         assert_eq!(projected[0].role, ChatRole::User);
@@ -617,28 +598,17 @@ mod tests {
     fn dense_small_tools_shrink_instead_of_inflating_the_summarizer_input() {
         let mut history = Vec::new();
         for i in 0..1_500 {
-            let tool = ChatMessage::assistant(MessageContent::from_tool_calls(vec![ToolCall {
-                call_id: format!("tiny-{i}"),
-                fn_name: "bash".into(),
-                fn_arguments: json!({"command":"true"}),
-                thought_signatures: None,
-            }]));
-            history.push(tool);
-            history.push(response(
-                &format!("tiny-{i}"),
-                r#"{"exit_code":0,"stdout":"","stderr":""}"#,
-            ));
+            let id = format!("tiny-{i}");
+            history.push(ChatMessage::assistant(MessageContent::from_parts(vec![
+                tool_call(&id, "bash", json!({"command":"true"})),
+            ])));
+            history.push(response(&id, r#"{"exit_code":0,"stdout":"","stderr":""}"#));
         }
         let raw = count_history_tokens(&history);
         let working = prepare(&history, 3_000, false);
         assert_eq!(raw, 34_500);
-        assert!(working.projected_tokens <= raw);
+        assert!(count_history_tokens(&working.messages) <= raw);
         assert!(count_history_tokens(&working.messages[working.split..]) <= 3_000);
-        eprintln!(
-            "dense raw={raw} projected={} summarized={}",
-            working.projected_tokens,
-            count_history_tokens(&working.summary)
-        );
     }
 
     #[test]
@@ -668,7 +638,7 @@ mod tests {
         ];
         let working = prepare(&history, 60_000, false);
         assert_eq!(working.split, 0);
-        assert!(working.projected_tokens < 200);
+        assert!(count_history_tokens(&working.messages) < 200);
         assert!(working.messages[1]
             .content
             .parts()

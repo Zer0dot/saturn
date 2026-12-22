@@ -2,12 +2,12 @@
 //! serializes publication/reconciliation with the shared registry write lock.
 
 use serde::{Deserialize, Serialize};
-use std::ffi::CString;
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
+
+use crate::skills::storage::rename_noreplace;
 
 const PRIVATE: u32 = 0o700;
 // The agent must traverse a published root to reach its own workspace;
@@ -183,9 +183,9 @@ impl Stage {
             .open(&temp)?;
         record.write_all(&serde_json::to_vec(&witness)?)?;
         record.sync_all()?;
-        rename_new(&temp, &pending.join(WITNESS))?;
+        rename_noreplace(&temp, &pending.join(WITNESS))?;
         File::open(&pending)?.sync_all()?;
-        rename_new(&root, &self.base.join(id))?;
+        rename_noreplace(&root, &self.base.join(id))?;
         File::open(&pending)?.sync_all()?;
         File::open(&self.base)?.sync_all()
     }
@@ -203,7 +203,7 @@ impl Stage {
                         && m.ino() == witness.inode
                         && mount_id(&target)? == mount_id(&self.base)? =>
                 {
-                    rename_new(&target, &pending.join(PROJECTION))?;
+                    rename_noreplace(&target, &pending.join(PROJECTION))?;
                     File::open(&pending)?.sync_all()?;
                     File::open(&self.base)?.sync_all()?;
                 }
@@ -318,26 +318,6 @@ fn check_id(id: &str) -> io::Result<()> {
             .all(|b| b.is_ascii_lowercase() || (b'2'..=b'7').contains(&b))
     {
         return Err(invalid("invalid allocated canvas id"));
-    }
-    Ok(())
-}
-
-fn rename_new(source: &Path, target: &Path) -> io::Result<()> {
-    let source = CString::new(source.as_os_str().as_bytes()).map_err(io::Error::other)?;
-    let target = CString::new(target.as_os_str().as_bytes()).map_err(io::Error::other)?;
-    // SAFETY: both paths are terminated; parents are trusted, and the flag
-    // makes replacing an unrelated root impossible even on a collision.
-    let result = unsafe {
-        libc::renameat2(
-            libc::AT_FDCWD,
-            source.as_ptr(),
-            libc::AT_FDCWD,
-            target.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
-    };
-    if result < 0 {
-        return Err(io::Error::last_os_error());
     }
     Ok(())
 }

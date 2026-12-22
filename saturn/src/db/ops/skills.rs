@@ -8,6 +8,50 @@ const SKILL_COLUMNS: &str =
      disable_model_invocation, user_invocable, model, effort, created_by_agent_id, \
      created_at, updated_at, last_used_at";
 
+/// Insert a skills row stamped with `canvas_id`; an existing row of that name
+/// is left alone, or updated but for its creator. Returns rows affected.
+pub(super) async fn insert_skill<'e>(
+    executor: impl sqlx::SqliteExecutor<'e>,
+    skill: &Skill,
+    canvas_id: Option<&str>,
+    update_existing: bool,
+) -> Result<u64, sqlx::Error> {
+    let on_conflict = if update_existing {
+        "DO UPDATE SET description = excluded.description, \
+         when_to_use = excluded.when_to_use, argument_hint = excluded.argument_hint, \
+         allowed_tools_json = excluded.allowed_tools_json, source_dir = excluded.source_dir, \
+         disable_model_invocation = excluded.disable_model_invocation, \
+         user_invocable = excluded.user_invocable, model = excluded.model, \
+         effort = excluded.effort, updated_at = excluded.updated_at"
+    } else {
+        "DO NOTHING"
+    };
+    let sql = format!(
+        "INSERT INTO skills (name, description, when_to_use, argument_hint, \
+            allowed_tools_json, source_dir, disable_model_invocation, user_invocable, \
+            model, effort, created_by_agent_id, created_at, updated_at, created_by_canvas) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(name) {on_conflict}"
+    );
+    let result = sqlx::query(&sql)
+        .bind(&skill.name)
+        .bind(&skill.description)
+        .bind(&skill.when_to_use)
+        .bind(&skill.argument_hint)
+        .bind(&skill.allowed_tools_json)
+        .bind(&skill.source_dir)
+        .bind(skill.disable_model_invocation as i64)
+        .bind(skill.user_invocable as i64)
+        .bind(&skill.model)
+        .bind(&skill.effort)
+        .bind(&skill.created_by_agent_id)
+        .bind(skill.created_at)
+        .bind(skill.updated_at)
+        .bind(canvas_id)
+        .execute(executor)
+        .await?;
+    Ok(result.rows_affected())
+}
+
 /// Upsert a skill row. Filesystem is the source of truth; this is a fast
 /// list/browse index, kept in sync by API handlers and startup reindex.
 pub async fn upsert_skill(pool: &SqlitePool, skill: &Skill) -> Result<(), sqlx::Error> {
@@ -21,39 +65,7 @@ pub async fn upsert_skill_as(
     skill: &Skill,
     canvas_id: Option<&str>,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "INSERT INTO skills (name, description, when_to_use, argument_hint, \
-            allowed_tools_json, source_dir, disable_model_invocation, user_invocable, \
-            model, effort, created_by_agent_id, created_at, updated_at, created_by_canvas) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
-         ON CONFLICT(name) DO UPDATE SET \
-            description = excluded.description, \
-            when_to_use = excluded.when_to_use, \
-            argument_hint = excluded.argument_hint, \
-            allowed_tools_json = excluded.allowed_tools_json, \
-            source_dir = excluded.source_dir, \
-            disable_model_invocation = excluded.disable_model_invocation, \
-            user_invocable = excluded.user_invocable, \
-            model = excluded.model, \
-            effort = excluded.effort, \
-            updated_at = excluded.updated_at",
-    )
-    .bind(&skill.name)
-    .bind(&skill.description)
-    .bind(&skill.when_to_use)
-    .bind(&skill.argument_hint)
-    .bind(&skill.allowed_tools_json)
-    .bind(&skill.source_dir)
-    .bind(skill.disable_model_invocation as i64)
-    .bind(skill.user_invocable as i64)
-    .bind(&skill.model)
-    .bind(&skill.effort)
-    .bind(&skill.created_by_agent_id)
-    .bind(skill.created_at)
-    .bind(skill.updated_at)
-    .bind(canvas_id)
-    .execute(pool)
-    .await?;
+    insert_skill(pool, skill, canvas_id, true).await?;
     Ok(())
 }
 
@@ -65,30 +77,7 @@ pub async fn claim_skill(
     skill: &Skill,
     canvas_id: &str,
 ) -> Result<bool, sqlx::Error> {
-    let res = sqlx::query(
-        "INSERT INTO skills (name, description, when_to_use, argument_hint, \
-            allowed_tools_json, source_dir, disable_model_invocation, user_invocable, \
-            model, effort, created_by_agent_id, created_at, updated_at, created_by_canvas) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
-         ON CONFLICT(name) DO NOTHING",
-    )
-    .bind(&skill.name)
-    .bind(&skill.description)
-    .bind(&skill.when_to_use)
-    .bind(&skill.argument_hint)
-    .bind(&skill.allowed_tools_json)
-    .bind(&skill.source_dir)
-    .bind(skill.disable_model_invocation as i64)
-    .bind(skill.user_invocable as i64)
-    .bind(&skill.model)
-    .bind(&skill.effort)
-    .bind(&skill.created_by_agent_id)
-    .bind(skill.created_at)
-    .bind(skill.updated_at)
-    .bind(canvas_id)
-    .execute(pool)
-    .await?;
-    Ok(res.rows_affected() == 1)
+    Ok(insert_skill(pool, skill, Some(canvas_id), false).await? == 1)
 }
 
 /// Give back a claim whose disk write failed. Scoped to the claimant so it
@@ -121,12 +110,12 @@ pub async fn release_skill_claim(
 /// Canvas that created the skill. `None` for an unknown skill or a row with
 /// no recorded canvas (a single-database runtime), which is this canvas.
 pub async fn skill_canvas(pool: &SqlitePool, name: &str) -> Result<Option<String>, sqlx::Error> {
-    let row: Option<(Option<String>,)> =
-        sqlx::query_as("SELECT created_by_canvas FROM skills WHERE name = ?")
+    let canvas: Option<Option<String>> =
+        sqlx::query_scalar("SELECT created_by_canvas FROM skills WHERE name = ?")
             .bind(name)
             .fetch_optional(pool)
             .await?;
-    Ok(row.and_then(|(canvas,)| canvas))
+    Ok(canvas.flatten())
 }
 
 /// Fetch a single skill by name. `Ok(None)` when missing.
@@ -173,14 +162,13 @@ pub async fn list_own_skill_names(
     pool: &SqlitePool,
     canvas_id: &str,
 ) -> Result<Vec<String>, sqlx::Error> {
-    let rows: Vec<(String,)> = sqlx::query_as(
+    sqlx::query_scalar(
         "SELECT name FROM skills WHERE created_by_canvas IS NULL OR created_by_canvas = ? \
          ORDER BY name ASC",
     )
     .bind(canvas_id)
     .fetch_all(pool)
-    .await?;
-    Ok(rows.into_iter().map(|(n,)| n).collect())
+    .await
 }
 
 /// Attach a skill to an agent's prompt-visibility set. Returns `false` when

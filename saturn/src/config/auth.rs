@@ -19,9 +19,8 @@ pub fn normalize_base_url(url: &str) -> String {
     }
 }
 
-/// Resolves the BYOK provider slot (if any) backing a dispatch; pure over
-/// `overrides`, shared with `check_provider_key_required` so both agree.
-/// Order: alias `byok_provider` then adapter mapping; `None` if env-routed or unmapped.
+/// BYOK slot backing a dispatch: alias `byok_provider`, then the adapter;
+/// `None` if env-routed or unmapped.
 pub fn resolve_required_byok_provider(
     overrides: &ModelOverridesMap,
     model_name: &str,
@@ -38,10 +37,8 @@ pub fn resolve_required_byok_provider(
     ProviderName::from_adapter_kind(adapter_kind)
 }
 
-/// Resolves which provider a dispatch routes through, for provider-specific
-/// wire shaping (reasoning echo, Moonshot's `thinking: disabled`). Unlike
-/// auth resolution, `api_key_env` must NOT nullify this: it changes where
-/// the key comes from, not the endpoint's dialect.
+/// Provider whose wire dialect a dispatch speaks. Unlike auth resolution,
+/// `api_key_env` must not nullify this: it moves the key, not the dialect.
 pub fn resolve_dispatch_provider(
     overrides: &ModelOverridesMap,
     model_name: &str,
@@ -53,10 +50,9 @@ pub fn resolve_dispatch_provider(
     ProviderName::from_adapter_kind(adapter)
 }
 
-/// Pure, testable per-dispatch auth resolution. `Some` overrides genai's default auth;
-/// `None` keeps env-read auth intact. Precedence: resolved_key > api_key_env > alias
-/// byok_provider > adapter BYOK slot (`Some(None)` if unset, never env-fallback) >
-/// unmapped (`None`). Mapped must fall through to BYOK; unmapped must not be clobbered.
+/// Per-dispatch auth; `None` keeps genai's env-read auth. Precedence:
+/// resolved_key > api_key_env > BYOK slot (`AuthData::None` when empty, never
+/// an env fallback) > unmapped (`None`).
 pub fn resolve_byok_auth(
     overrides: &ModelOverridesMap,
     provider_keys: &Arc<RwLock<ProviderKeys>>,
@@ -68,7 +64,6 @@ pub fn resolve_byok_auth(
         if ovr.deny || ovr.retired {
             return Some(AuthData::None);
         }
-        // DB-backed custom-provider model: uses its own decrypted key.
         if let Some(key) = &ovr.resolved_key {
             return Some(AuthData::from_single(key.clone()));
         }
@@ -87,11 +82,7 @@ pub fn resolve_byok_auth(
     })
 }
 
-/// The BYOK provider a dispatch would route to *with no key present* — i.e.
-/// the pre-LLM gate's missing-key condition. `Some(p)` iff dispatch-time
-/// [`resolve_byok_auth`] lands on provider `p`'s empty slot (`AuthData::None`);
-/// `None` when resolution is keyed (resolved_key/api_key_env/present slot) or
-/// unmapped. Shares the same precedence so the gate can't drift from routing.
+/// Pre-LLM gate: `Some(p)` iff [`resolve_byok_auth`] lands on `p`'s empty slot.
 pub fn resolve_missing_byok_provider(
     overrides: &ModelOverridesMap,
     provider_keys: &Arc<RwLock<ProviderKeys>>,
@@ -104,29 +95,21 @@ pub fn resolve_missing_byok_provider(
     }
 }
 
-/// Build a `ServiceTargetResolver` that swaps in auth (and optional custom
-/// endpoint overrides) at every genai dispatch; delegates to `resolve_byok_auth`.
+/// Swaps in auth and any endpoint override at every genai dispatch.
 pub fn build_service_target_resolver(
     overrides: Arc<RwLock<ModelOverridesMap>>,
     provider_keys: Arc<RwLock<ProviderKeys>>,
 ) -> ServiceTargetResolver {
     ServiceTargetResolver::from_resolver_fn(move |mut service_target: ServiceTarget| {
         let model_name = service_target.model.model_name.to_string();
-
-        // Read override map once for endpoint+auth; holding the guard is
-        // safe since the closure is synchronous (no `.await`).
         let overrides_guard = overrides.read().unwrap_or_else(|e| e.into_inner());
-
-        // Endpoint override is independent of auth — operator can repoint
-        // a built-in adapter while still using BYOK for the key.
+        // Independent of auth: a repointed built-in still uses its BYOK key.
         if let Some(ovr) = overrides_guard.get(&model_name) {
             if let Some(url) = &ovr.endpoint {
                 service_target.endpoint = Endpoint::from_owned(url.clone());
             }
         }
 
-        // Override auth only if the helper returns Some; None leaves
-        // genai's default_auth() env-read intact for unmapped adapters.
         if let Some(auth) = resolve_byok_auth(
             &overrides_guard,
             &provider_keys,
@@ -140,16 +123,14 @@ pub fn build_service_target_resolver(
     })
 }
 
-/// Build a configured `Client`. Always wires the resolver — BYOK store
-/// drives auth for every built-in adapter dispatch, even with no `[models.X]`.
+/// genai client whose resolver drives auth for every dispatch.
 pub fn build_client(
     overrides: Arc<RwLock<ModelOverridesMap>>,
     provider_keys: Arc<RwLock<ProviderKeys>>,
 ) -> Client {
     let resolver = build_service_target_resolver(overrides, provider_keys);
-    // User-supplied endpoints get a hardened client: `redirect::none()` blocks
-    // the validated-host-then-3xx-to-private-host SSRF bypass; connect timeout
-    // stops a black-holed target hanging a worker. No read timeout (streaming).
+    // No redirects: a 3xx to a private host would bypass endpoint validation.
+    // Connect timeout only; a read timeout would cut streams.
     let http = reqwest013::Client::builder()
         .redirect(reqwest013::redirect::Policy::none())
         .connect_timeout(std::time::Duration::from_secs(10))
@@ -166,132 +147,75 @@ pub fn build_client(
 mod tests {
     use super::*;
     use crate::config::{ModelOverride, ModelOverridesMap};
+    use ProviderName::{DeepSeek, Moonshot, OpenAI};
 
+    fn one(model: &str, ovr: ModelOverride) -> ModelOverridesMap {
+        ModelOverridesMap::from([(model.to_string(), ovr)])
+    }
+
+    fn routed(env: Option<&str>, byok: Option<ProviderName>) -> ModelOverride {
+        ModelOverride {
+            api_key_env: env.map(str::to_string),
+            byok_provider: byok,
+            ..Default::default()
+        }
+    }
+
+    /// Wire shaping keys on the endpoint, not the key source: env routing
+    /// never erases the provider, and `byok_provider` beats the adapter.
     #[test]
-    fn dispatch_provider_honors_builtin_byok_override() {
-        let mut overrides = ModelOverridesMap::default();
-        overrides.insert(
-            "openai::kimi-k2.6".to_string(),
-            ModelOverride {
-                byok_provider: Some(ProviderName::Moonshot),
-                ..Default::default()
-            },
-        );
+    fn dispatch_provider_is_byok_provider_then_adapter() {
+        let kimi = "openai::kimi-k2.6";
+        let ds = "deepseek::deepseek-v4-pro";
+        for (model, ovr, want) in [
+            (kimi, Some(routed(None, Some(Moonshot))), Some(Moonshot)),
+            ("gpt-4o", None, Some(OpenAI)),
+            (
+                ds,
+                Some(routed(Some("MY_DEEPSEEK_KEY"), Some(DeepSeek))),
+                Some(DeepSeek),
+            ),
+            (
+                kimi,
+                Some(routed(Some("MOONSHOT_API_KEY"), Some(Moonshot))),
+                Some(Moonshot),
+            ),
+            (
+                ds,
+                Some(routed(Some("MY_DEEPSEEK_KEY"), None)),
+                Some(DeepSeek),
+            ),
+            ("ollama::llama3", None, None),
+            (
+                "openai::custom-model",
+                Some(routed(Some("MY_KEY"), None)),
+                Some(OpenAI),
+            ),
+        ] {
+            let overrides = ovr.map(|o| one(model, o)).unwrap_or_default();
+            let got = resolve_dispatch_provider(&overrides, model);
+            assert_eq!(got, want, "{model} {:?}", overrides.get(model));
+        }
+        let env_only = one(ds, routed(Some("MY_DEEPSEEK_KEY"), None));
         assert_eq!(
-            resolve_dispatch_provider(&overrides, "openai::kimi-k2.6"),
-            Some(ProviderName::Moonshot),
-            "kimi-style entry must resolve to its byok_provider, not the OpenAI adapter"
+            resolve_required_byok_provider(&env_only, ds, AdapterKind::DeepSeek),
+            None,
+            "auth routing still lets the env override win"
         );
     }
 
-    /// A live custom model resolves to its own endpoint key, not a BYOK slot.
     #[test]
     fn a_backed_custom_model_still_gets_its_own_key() {
-        let mut overrides = ModelOverridesMap::default();
-        overrides.insert(
-            "openai_resp::gpt-5.5".to_string(),
+        let model = "openai_resp::gpt-5.5";
+        let overrides = one(
+            model,
             ModelOverride {
                 resolved_key: Some("at-fresh".to_string()),
                 ..Default::default()
             },
         );
         let keys = Arc::new(RwLock::new(ProviderKeys::empty()));
-
-        let auth = resolve_byok_auth(
-            &overrides,
-            &keys,
-            "openai_resp::gpt-5.5",
-            AdapterKind::OpenAIResp,
-        );
-
+        let auth = resolve_byok_auth(&overrides, &keys, model, AdapterKind::OpenAIResp);
         assert!(matches!(auth, Some(AuthData::Key(k)) if k == "at-fresh"));
-    }
-
-    #[test]
-    fn dispatch_provider_falls_back_to_adapter_mapping() {
-        let overrides = ModelOverridesMap::default();
-        assert_eq!(
-            resolve_dispatch_provider(&overrides, "gpt-4o"),
-            Some(ProviderName::OpenAI)
-        );
-    }
-
-    #[test]
-    fn dispatch_provider_survives_api_key_env_routing() {
-        // Wire shaping (reasoning echo, thinking dialects) keys on the
-        // endpoint, not the key source — env-routed auth must not erase it.
-        let mut overrides = ModelOverridesMap::default();
-        overrides.insert(
-            "deepseek::deepseek-v4-pro".to_string(),
-            ModelOverride {
-                api_key_env: Some("MY_DEEPSEEK_KEY".to_string()),
-                byok_provider: Some(ProviderName::DeepSeek),
-                ..Default::default()
-            },
-        );
-        assert_eq!(
-            resolve_dispatch_provider(&overrides, "deepseek::deepseek-v4-pro"),
-            Some(ProviderName::DeepSeek)
-        );
-        // byok_provider wins over the adapter even when api_key_env is set —
-        // pins precedence where the adapter alone would say OpenAI. (Config
-        // validation forbids both keys together; the map can still hold both.)
-        let mut kimi = ModelOverridesMap::default();
-        kimi.insert(
-            "openai::kimi-k2.6".to_string(),
-            ModelOverride {
-                api_key_env: Some("MOONSHOT_API_KEY".to_string()),
-                byok_provider: Some(ProviderName::Moonshot),
-                ..Default::default()
-            },
-        );
-        assert_eq!(
-            resolve_dispatch_provider(&kimi, "openai::kimi-k2.6"),
-            Some(ProviderName::Moonshot)
-        );
-        // Even with no byok_provider on the override, the adapter decides.
-        let mut bare = ModelOverridesMap::default();
-        bare.insert(
-            "deepseek::deepseek-v4-pro".to_string(),
-            ModelOverride {
-                api_key_env: Some("MY_DEEPSEEK_KEY".to_string()),
-                ..Default::default()
-            },
-        );
-        assert_eq!(
-            resolve_dispatch_provider(&bare, "deepseek::deepseek-v4-pro"),
-            Some(ProviderName::DeepSeek)
-        );
-        // Unmapped adapters resolve to no provider at all.
-        assert_eq!(
-            resolve_dispatch_provider(&ModelOverridesMap::default(), "ollama::llama3"),
-            None
-        );
-        // Auth routing is unaffected: env override still wins there.
-        assert_eq!(
-            resolve_required_byok_provider(
-                &bare,
-                "deepseek::deepseek-v4-pro",
-                AdapterKind::DeepSeek
-            ),
-            None
-        );
-    }
-
-    #[test]
-    fn dispatch_provider_uses_adapter_for_env_routed_models() {
-        let mut overrides = ModelOverridesMap::default();
-        overrides.insert(
-            "openai::custom-model".to_string(),
-            ModelOverride {
-                api_key_env: Some("MY_KEY".to_string()),
-                ..Default::default()
-            },
-        );
-        assert_eq!(
-            resolve_dispatch_provider(&overrides, "openai::custom-model"),
-            Some(ProviderName::OpenAI),
-            "env-routed models keep adapter wire shaping (neutral for OpenAI)"
-        );
     }
 }

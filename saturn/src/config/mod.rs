@@ -13,8 +13,8 @@ pub use auth::{
 };
 pub use model_context::{
     alternate_model_spelling, both_spellings, context_override_for, discovered_threshold,
-    effective_context_config, is_claude_model, seeded_threshold, ModelContextOverride,
-    ModelContextOverrides, MAX_OUTPUT_TOKENS_OVERRIDE, MIN_CONTEXT_TOKENS, RETAIN_PERCENT_RANGE,
+    effective_context_config, is_claude_model, ModelContextOverride, ModelContextOverrides,
+    MAX_OUTPUT_TOKENS_OVERRIDE, MIN_CONTEXT_TOKENS, RETAIN_PERCENT_RANGE,
 };
 pub use models::{
     build_models_overrides, builtin_context_window, builtin_max_output_tokens,
@@ -44,57 +44,29 @@ pub fn derive_session_key(secret: &str) -> axum_extra::extract::cookie::Key {
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
 pub struct Config {
-    #[serde(default)]
     pub database: DatabaseConfig,
-    #[serde(default)]
     pub dispatcher: DispatcherConfig,
-    #[serde(default)]
     pub tools: ToolsConfig,
-    #[serde(default)]
     pub context: ContextConfig,
-    #[serde(default)]
     pub api: ApiConfig,
-    #[serde(default)]
     pub uploads: UploadsConfig,
-    #[serde(default)]
     pub session: SessionConfig,
-    /// Hosted-tenant binding: owner identity + edge-transit proof secret.
     #[cfg(feature = "hosted")]
-    #[serde(default)]
     pub tenant: TenantConfig,
-    #[serde(default)]
     pub credentials: CredentialsConfig,
     /// Custom model providers, keyed by CLI/config alias (e.g. "my-kimi", "local").
-    #[serde(default)]
     pub models: HashMap<String, ModelConfig>,
-    /// Model tier mappings (cheap/normal/powerful → model alias).
-    #[serde(default)]
     pub tiers: TiersConfig,
-    #[serde(default)]
     pub workspace: WorkspaceConfig,
-    #[serde(default)]
     pub github: GithubConfig,
-    /// MCP integration policy (command allowlist for `create_mcp_integration`).
-    /// Catalog-driven `install_common_integration` bypasses the allowlist.
-    #[serde(default)]
     pub mcp: McpConfig,
-    /// Canvas-wide resource caps (e.g. max persistent agents); operator-tunable.
-    #[serde(default)]
     pub limits: LimitsConfig,
-    /// Self-host-only surfaces; the launcher turns these on.
-    #[serde(default)]
     pub selfhost: SelfhostConfig,
-    /// Procedural skills config: storage, metadata caps, file types, skill-scout.
-    #[serde(default)]
     pub skills: SkillsConfig,
-    #[serde(default)]
     pub discovery: DiscoveryConfig,
-    /// Optional durable log sink (rolling file next to the stdout logs).
-    #[serde(default)]
     pub logging: LoggingConfig,
-    /// Per-canvas data root from which unset paths derive.
-    #[serde(default)]
     pub paths: PathsConfig,
 }
 
@@ -119,26 +91,18 @@ impl Config {
         })
     }
 
-    /// Operator `protected_paths` + auto-derived SQLite DB/WAL/SHM/journal paths
-    /// (always on; in-memory DB URIs skip it). `PathBuf::starts_with` matches
-    /// whole components, so sidecars are enumerated explicitly, not prefix-matched.
+    /// Operator `protected_paths` + the user store and DB with their sidecars
+    /// (in-memory DBs skip it). `PathBuf::starts_with` matches whole
+    /// components, so sidecars are enumerated, not prefix-matched.
     pub fn protected_paths_resolved(&self) -> Vec<String> {
-        let mut out = Vec::with_capacity(self.tools.protected_paths.len() + 3);
-        let db_path = &self.database.path;
-        let is_in_memory = self.database_is_in_memory();
-        if let Some(us) = self.user_store_path() {
+        let db = (!self.database_is_in_memory()).then(|| self.database.path.clone());
+        let mut out = Vec::new();
+        for base in [self.user_store_path(), db].into_iter().flatten() {
+            // `-journal` appears transiently under WAL; `.import` is a staged
+            // import an agent must not be able to plant.
             for suffix in ["", "-wal", "-shm", "-journal", ".import"] {
-                out.push(format!("{us}{suffix}"));
+                out.push(format!("{base}{suffix}"));
             }
-        }
-        if !is_in_memory {
-            out.push(db_path.clone());
-            out.push(format!("{}-wal", db_path));
-            out.push(format!("{}-shm", db_path));
-            // Journal can appear transiently under WAL (conversion, crash recovery).
-            out.push(format!("{}-journal", db_path));
-            // Staged canvas-import file; protects against an agent planting a malicious DB.
-            out.push(format!("{}.import", db_path));
         }
         out.extend(self.tools.protected_paths.iter().cloned());
         out
@@ -296,7 +260,7 @@ pub fn take_secrets_file(config: &mut Config) -> Result<(), String> {
 
 /// Per-canvas path defaults under data root `root`; mirrors the hosted and
 /// self-host guest layout (`/data` reproduces it exactly).
-pub fn data_root_defaults(root: &str) -> Result<[(&'static str, String); 8], &'static str> {
+fn data_root_defaults(root: &str) -> Result<[(&'static str, String); 8], &'static str> {
     let root = root.trim_end_matches('/');
     if !root.starts_with('/')
         || root.split('/').any(|seg| seg == "." || seg == "..")
@@ -344,6 +308,7 @@ mod tests {
         assert_eq!(config.logging.dir, None);
         assert_eq!(config.api.path_prefix, "");
         assert_eq!(config.api.api_base(), "/api/v1");
+        assert!(config.workspace.mounts_note.is_none());
     }
 
     #[test]
@@ -427,50 +392,143 @@ mod tests {
     }
 
     #[test]
-    fn env_var_populates_web_search_per_provider_key() {
-        // SAFETY: env vars require single-threaded test execution.
-        unsafe {
-            std::env::set_var("SATURN_TOOLS__WEB_SEARCH__KEYS__TAVILY", "tvly-test-key");
-            std::env::set_var("SATURN_TOOLS__WEB_SEARCH__KEYS__EXA", "exa-test-key");
-        }
-        let config = Config::load().expect("Config::load() should succeed");
-        unsafe {
-            std::env::remove_var("SATURN_TOOLS__WEB_SEARCH__KEYS__TAVILY");
-            std::env::remove_var("SATURN_TOOLS__WEB_SEARCH__KEYS__EXA");
-        }
-
-        assert_eq!(
-            config
-                .tools
-                .web_search
-                .keys
-                .get("tavily")
-                .map(String::as_str),
-            Some("tvly-test-key"),
-        );
-        assert_eq!(
-            config.tools.web_search.keys.get("exa").map(String::as_str),
-            Some("exa-test-key"),
-        );
-    }
-
-    #[test]
-    fn env_var_populates_workspace_mounts_note() {
+    fn env_vars_populate_nested_maps_and_options() {
         let note = "Host dirs mounted at /data/workspace/docs (read-only).";
-        // SAFETY: env vars require single-threaded test execution.
-        unsafe {
-            std::env::set_var("SATURN_WORKSPACE__MOUNTS_NOTE", note);
-        }
+        let vars = [
+            ("SATURN_TOOLS__WEB_SEARCH__KEYS__TAVILY", "tvly-test-key"),
+            ("SATURN_TOOLS__WEB_SEARCH__KEYS__EXA", "exa-test-key"),
+            ("SATURN_WORKSPACE__MOUNTS_NOTE", note),
+        ];
+        // SAFETY: no other test sets or reads these variables.
+        unsafe { vars.iter().for_each(|(k, v)| std::env::set_var(k, v)) };
         let config = Config::load().expect("Config::load() should succeed");
-        unsafe {
-            std::env::remove_var("SATURN_WORKSPACE__MOUNTS_NOTE");
-        }
+        unsafe { vars.iter().for_each(|(k, _)| std::env::remove_var(k)) };
+        let keys = &config.tools.web_search.keys;
+        assert_eq!(
+            keys.get("tavily").map(String::as_str),
+            Some("tvly-test-key")
+        );
+        assert_eq!(keys.get("exa").map(String::as_str), Some("exa-test-key"));
         assert_eq!(config.workspace.mounts_note.as_deref(), Some(note));
     }
 
     #[test]
-    fn workspace_mounts_note_defaults_none() {
-        assert!(WorkspaceConfig::default().mounts_note.is_none());
+    fn a_partial_section_keeps_the_default_of_every_unset_key() {
+        let config = load_toml(
+            "[tools]\nmax_tool_rounds = 7\n[tools.bash]\nyield_ms = 1\n\
+             [context]\nmax_tokens = 9\n[github]\napp_id = \"1\"\n",
+        )
+        .unwrap();
+        let tools = ToolsConfig {
+            max_tool_rounds: 7,
+            bash: BashConfig {
+                yield_ms: 1,
+                ..BashConfig::default()
+            },
+            ..ToolsConfig::default()
+        };
+        assert_eq!(format!("{:?}", config.tools), format!("{tools:?}"));
+        assert_eq!(
+            config.context,
+            ContextConfig {
+                max_tokens: 9,
+                ..ContextConfig::default()
+            }
+        );
+        assert_eq!(config.github.api_base, "https://api.github.com");
+        assert_eq!(config.github.canvas_id, "default");
+    }
+
+    #[test]
+    fn built_in_defaults_keep_their_values() {
+        let config = load_toml("").unwrap();
+        let (tools, bash) = (&config.tools, &config.tools.bash);
+        for (key, got, want) in [
+            ("yield_ms", bash.yield_ms, 20_000),
+            ("max_sessions", bash.max_sessions as u64, 64),
+            ("default_timeout_ms", bash.default_timeout_ms, 900_000),
+            ("max_timeout_ms", bash.max_timeout_ms, 900_000),
+            ("reap_secs", bash.idle_process_reap_secs, 1800),
+            ("max_lines", tools.read_file.max_lines as u64, 2000),
+            (
+                "max_binary_read_bytes",
+                tools.read_file.max_binary_read_bytes as u64,
+                10_485_760,
+            ),
+            ("web_max_results", tools.web_search.max_results as u64, 5),
+            ("web_timeout_ms", tools.web_search.timeout_ms, 30_000),
+            ("ping_secs", tools.callback_ping_interval_secs, 30),
+            ("max_tool_rounds", tools.max_tool_rounds.into(), 100),
+            (
+                "same_target_cap",
+                tools.max_same_target_send_messages_per_turn.into(),
+                3,
+            ),
+            ("failed_call_cap", tools.failed_call_repeat_cap.into(), 3),
+            ("scout_turns", tools.scout_interval_turns.into(), 10),
+            ("search_limit", tools.search_default_limit as u64, 10),
+            ("busy_timeout_secs", config.database.busy_timeout_secs, 30),
+            ("poll_ms", config.dispatcher.poll_interval_ms, 500),
+            ("concurrent", config.dispatcher.max_concurrent as u64, 5),
+            ("idle_secs", config.dispatcher.idle_timeout_secs, 60),
+            ("agents", config.limits.max_persistent_agents as u64, 50),
+            ("skill_bytes", config.skills.max_skill_size_bytes, 1_048_576),
+            ("skill_timeout_secs", config.skills.sync_timeout_secs, 3600),
+            ("skill_poll_ms", config.skills.sync_poll_interval_ms, 500),
+            (
+                "skill_scout_turns",
+                config.skills.scout.interval_turns.into(),
+                10,
+            ),
+            (
+                "skill_detach_secs",
+                config.skills.scout.detach_min_age_secs,
+                3600,
+            ),
+            (
+                "upload_bytes",
+                config.uploads.max_file_size_bytes as u64,
+                10_485_760,
+            ),
+            ("port", config.api.port.into(), 3000),
+            ("max_tokens", config.context.max_tokens as u64, 200_000),
+            (
+                "compact_threshold",
+                config.context.compact_threshold as u64,
+                136_000,
+            ),
+            (
+                "compact_tail",
+                config.context.compact_tail_tokens as u64,
+                30_000,
+            ),
+        ] {
+            assert_eq!(got, want, "{key}");
+        }
+        for (key, got, want) in [
+            ("host", &config.api.host, "127.0.0.1"),
+            ("database", &config.database.path, "data/saturn.db"),
+            ("uploads", &config.uploads.dir, "data/uploads"),
+            ("skills", &config.skills.dir, "data/skills"),
+            ("workspace", &config.workspace.root, "/workspace"),
+            ("default_model", &config.dispatcher.default_model, "normal"),
+            ("cheap", &config.tiers.cheap, "claude-haiku-4-5"),
+            ("normal", &config.tiers.normal, "kimi-k2.6"),
+            ("powerful", &config.tiers.powerful, "claude-opus-4-8"),
+        ] {
+            assert_eq!(got, want, "{key}");
+        }
+        assert!(config.uploads.enabled && config.skills.enabled && config.limits.enabled);
+        assert!(config.skills.scout.enabled && bash.rtk.enabled);
+        assert!(!config.workspace.enabled && !tools.sandbox.enabled);
+        assert_eq!(
+            config.mcp.command_allowlist,
+            ["/usr/bin/npx", "/usr/local/bin/uvx"]
+        );
+        assert_eq!(
+            config.skills.allowed_file_extensions,
+            ["md", "txt", "json", "yaml", "yml"]
+        );
     }
 
     #[test]

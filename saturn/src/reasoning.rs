@@ -9,6 +9,10 @@ fn protocol(provider: Option<ProviderName>, model: &str) -> Value {
     json!({"provider": provider, "adapter": AdapterKind::from_model(model).ok()})
 }
 
+fn is_provenance(part: &ContentPart) -> bool {
+    matches!(part, ContentPart::Custom(custom) if custom.typ() == Some(PROVENANCE))
+}
+
 pub(crate) fn is_private_part(part: &ContentPart) -> bool {
     matches!(
         part,
@@ -29,8 +33,11 @@ pub(crate) fn captured_message(
     adapter: AdapterKind,
 ) -> ChatMessage {
     let mut content = MessageContent::from_parts(
-        end.captured_content.unwrap_or_default().into_parts().into_iter()
-            .filter(|part| !matches!(part, ContentPart::Custom(custom) if custom.typ() == Some(PROVENANCE)))
+        end.captured_content
+            .unwrap_or_default()
+            .into_parts()
+            .into_iter()
+            .filter(|part| !is_provenance(part))
             .collect::<Vec<_>>(),
     );
     for part in content.iter_mut() {
@@ -63,9 +70,7 @@ pub(crate) fn prepare_replay(
     model: &str,
 ) -> ChatMessage {
     let expected = protocol(provider, model);
-    let has_provenance = message.content.parts().iter().any(
-        |part| matches!(part, ContentPart::Custom(custom) if custom.typ() == Some(PROVENANCE)),
-    );
+    let has_provenance = message.content.parts().iter().any(is_provenance);
     let trusted = message.content.parts().iter().any(|part| {
         matches!(part, ContentPart::Custom(custom)
             if custom.typ() == Some(PROVENANCE) && custom.data["protocol"] == expected)
@@ -75,7 +80,7 @@ pub(crate) fn prepare_replay(
         .into_parts()
         .into_iter()
         .filter_map(|part| match part {
-            ContentPart::Custom(custom) if custom.typ() == Some(PROVENANCE) => None,
+            part if is_provenance(&part) => None,
             ContentPart::Custom(_) | ContentPart::ThoughtSignature(_) if !trusted => None,
             ContentPart::ReasoningContent(_)
                 if !trusted && (has_provenance || provider == Some(ProviderName::Anthropic)) =>
@@ -172,8 +177,7 @@ mod tests {
                 .content
                 .parts()
                 .iter()
-                .filter(|part| matches!(part,
-            ContentPart::Custom(custom) if custom.typ() == Some(PROVENANCE)))
+                .filter(|part| is_provenance(part))
                 .count(),
             1
         );

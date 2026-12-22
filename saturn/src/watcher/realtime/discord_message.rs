@@ -9,8 +9,7 @@ pub(super) struct Text {
 }
 
 fn snowflake(id: &str) -> Option<u64> {
-    let n = id.parse::<u64>().ok()?;
-    (n != 0 && n.to_string() == id).then_some(n)
+    crate::tools::mcp_catalog::discord::snowflake(id).ok()
 }
 
 // Replies can add the bot to mentions even without an explicit tag.

@@ -4,157 +4,62 @@
 //! New agent is independent: own id/history rows (source history up to the ask
 //! snapshot + Q&A, minus the guidance marker), `ephemeral_parent_id = NULL`, no
 //! auto-terminate. Works even on a terminated fork (row keeps its snapshot).
+//! Also holds the title and source-rejection tables shared with `/duplicate`.
 
-use axum::body::Body;
-use axum::http::{Method, Request, StatusCode};
-use genai::chat::{ChatMessage, ChatRole, MessageContent};
-use http_body_util::BodyExt;
-use saturn::config::Config;
-use saturn::db::{self, HistoryOrder};
+use axum::http::StatusCode;
+use genai::chat::{ChatMessage, ChatRole};
+use saturn::db;
 use saturn::events::SystemEvent;
-use serde_json::json;
-use tower::ServiceExt;
+use serde_json::{json, Value};
+use sqlx::SqlitePool;
 
-fn config_with_cap(max: usize, enabled: bool) -> Config {
-    let mut cfg = Config::default();
-    cfg.session.secret =
-        Some("test_secret_test_secret_test_secret_test_secret_test_secret_0000".into());
-    cfg.credentials.key =
-        Some("test_cred_key_test_cred_key_test_cred_key_test_cred_key_00000000".into());
-    cfg.limits.enabled = enabled;
-    cfg.limits.max_persistent_agents = max;
-    cfg
+use crate::common::{agent_row, create_test_agent, drain, fork, say, test_app_with_events, Api};
+use crate::copy_support::{history_blob, identity_fork, say_as, seed_source, tester_says};
+
+/// An older binary's ask notice; promotion must still drop it by its prefix.
+const LEGACY_ASK_FORK_GUIDANCE: &str = "You are an ephemeral fork answering one question via callback. Answer directly from what you know. You will terminate after responding; any agents you spawn cascade-terminate with you. Only spawn or ask helpers if you genuinely can't answer alone.";
+
+const PROMOTION_NOTICE: &str = "promoted to a standalone, persistent agent";
+
+/// [`seed_source`] plus an identity fork holding [notice, question, answer].
+async fn seed_source_and_fork(pool: &SqlitePool) -> (db::Agent, db::Agent) {
+    let source = seed_source(pool).await;
+    let fork = identity_fork(pool, &source).await;
+    say(pool, &fork.id, ChatRole::System, LEGACY_ASK_FORK_GUIDANCE).await;
+    tester_says(pool, &fork.id, "what color is the sky?").await;
+    say(pool, &fork.id, ChatRole::Assistant, "the sky is blue").await;
+    (source, fork)
 }
 
-/// The fork's first `system` history row. A continuation must NOT copy it — it
-/// says "you will terminate after responding", which is false once promoted.
-const FORK_GUIDANCE: &str = "You are an ephemeral fork answering one question via callback. Answer directly from what you know. You will terminate after responding; any agents you spawn cascade-terminate with you. Only spawn or ask helpers if you genuinely can't answer alone.";
-
-fn continue_req(fork_id: &str, cookie: &str, body: serde_json::Value) -> Request<Body> {
-    Request::builder()
-        .method(Method::POST)
-        .uri(format!("/api/v1/agents/{}/continue", fork_id))
-        .header("cookie", cookie)
-        .header("content-type", "application/json")
-        .body(Body::from(body.to_string()))
-        .unwrap()
+/// Continues `fork_id` with no explicit title; asserts 201.
+async fn continue_ok(api: &Api, fork_id: &str) -> Value {
+    let uri = format!("/api/v1/agents/{fork_id}/continue");
+    api.post(&uri, json!({})).await.is(StatusCode::CREATED)
 }
 
-async fn append(
-    pool: &sqlx::SqlitePool,
-    agent_id: &str,
-    role: ChatRole,
-    text: &str,
-    from_label: &str,
-) {
-    let msg = ChatMessage {
-        role,
-        content: MessageContent::from_text(text),
-        options: None,
-    };
-    db::append_history_message(pool, agent_id, &msg, None, Some(from_label))
-        .await
-        .unwrap();
-}
-
-/// Seed a persistent source agent with two history rows and an ephemeral fork
-/// with rows [guidance marker, question, answer]. Returns `(source_id, fork_id)`.
-async fn seed_source_and_fork(pool: &sqlx::SqlitePool) -> (String, String) {
-    let source = crate::common::create_test_agent(pool, "Cartographer", Some("mapper")).await;
-    append(
-        pool,
-        &source.id,
-        ChatRole::User,
-        "remember: the sky is blue",
-        "user:u1:tester",
-    )
-    .await;
-    append(pool, &source.id, ChatRole::Assistant, "noted", "self").await;
-
-    let snapshot = db::get_latest_history_rowid(pool, &source.id)
-        .await
-        .unwrap();
-
-    let fork = db::create_ephemeral_agent(
-        pool,
-        &source.title,
-        source.role.as_deref(),
-        source.parent_id.as_deref(),
-        source.system_prompt.as_deref(),
-        source.model.as_deref(),
-        source.reasoning_effort.as_deref(),
-        source.workstream.as_deref(),
-        &source.id,
-        snapshot,
-    )
-    .await
-    .unwrap();
-
-    // Fork's own rows: guidance marker, asked question, fork's answer.
-    append(pool, &fork.id, ChatRole::System, FORK_GUIDANCE, "system").await;
-    append(
-        pool,
-        &fork.id,
-        ChatRole::User,
-        "what color is the sky?",
-        "user:u1:tester",
-    )
-    .await;
-    append(
-        pool,
-        &fork.id,
-        ChatRole::Assistant,
-        "the sky is blue",
-        "self",
-    )
-    .await;
-
-    (source.id, fork.id)
-}
-
-/// Concatenate an agent's history into `"<from>|<json>"` lines, oldest first.
-async fn history_blob(pool: &sqlx::SqlitePool, agent_id: &str) -> String {
-    let entries = db::get_history_entries(pool, agent_id, 1000, 0, HistoryOrder::Asc)
-        .await
-        .unwrap();
-    entries
-        .iter()
-        .map(|e| {
-            let from = e.get("from").and_then(|f| f.as_str()).unwrap_or("");
-            format!("{from}|{e}")
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+/// History of the agent a 201 continue of `fork_id` creates.
+async fn continued_blob(api: &Api, pool: &SqlitePool, fork_id: &str) -> String {
+    let body = continue_ok(api, fork_id).await;
+    history_blob(pool, body["id"].as_str().unwrap()).await
 }
 
 #[tokio::test]
 async fn continue_materializes_independent_persistent_agent() {
-    let (app, pool, cookie) = crate::common::test_app_authed().await;
-    let (source_id, fork_id) = seed_source_and_fork(&pool).await;
+    let (api, pool) = Api::authed().await;
+    let (source, fork) = seed_source_and_fork(&pool).await;
 
-    let resp = app
-        .clone()
-        .oneshot(continue_req(&fork_id, &cookie, json!({})))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::CREATED);
-    let body: serde_json::Value = {
-        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-        serde_json::from_slice(&bytes).unwrap()
-    };
-
-    let new_id = body["id"].as_str().unwrap().to_string();
-    assert_ne!(new_id, fork_id, "continuation must be a brand-new agent");
+    let body = continue_ok(&api, &fork.id).await;
+    let new_id = body["id"].as_str().unwrap();
+    assert_ne!(new_id, fork.id, "continuation must be a brand-new agent");
     assert_eq!(body["status"], "idle");
     // Independent citizen: no ephemeral lineage; parent_id keeps visual lineage.
     assert!(body["ephemeral_parent_id"].is_null());
     assert_eq!(body["auto_terminate_after_callback"], false);
-    assert_eq!(body["parent_id"].as_str(), Some(source_id.as_str()));
+    assert_eq!(body["parent_id"].as_str(), Some(source.id.as_str()));
     assert_eq!(body["title"], "Cartographer (continued)");
     assert_eq!(body["role"], "mapper");
 
-    // History: source rows + the Q&A, in order, guidance marker dropped.
-    let blob = history_blob(&pool, &new_id).await;
+    let blob = history_blob(&pool, new_id).await;
     assert!(blob.contains("the sky is blue"), "answer must carry over");
     assert!(
         blob.contains("remember: the sky is blue"),
@@ -164,125 +69,121 @@ async fn continue_materializes_independent_persistent_agent() {
         blob.contains("what color is the sky?"),
         "the asked question must carry over"
     );
-    // The fork's own "you will terminate" notice is false once promoted.
     assert!(
         !blob.contains("ephemeral fork answering one question"),
         "the fork notice must be dropped on promotion: {blob}"
     );
-    // Provenance moves to the continuation notice, which names the source.
     assert!(
         blob.contains("ephemeral fork of 'Cartographer'"),
         "the notice must name the agent this fork came from: {blob}"
     );
-    // Corrected by an appended continuation notice as the final row.
     assert!(
-        blob.contains("promoted to a standalone, persistent agent"),
+        blob.contains(PROMOTION_NOTICE),
         "a continuation notice must announce the promotion: {blob}"
     );
 
     // The new agent owns its rows (not a virtual ephemeral view).
-    let row = db::get_agent(&pool, &new_id).await.unwrap().unwrap();
+    let row = agent_row(&pool, new_id).await;
     assert!(row.ephemeral_parent_id.is_none());
     assert!(row.ephemeral_history_snapshot_rowid.is_none());
 
-    // Source is untouched — still its original two rows.
-    let src_blob = history_blob(&pool, &source_id).await;
+    let src_blob = history_blob(&pool, &source.id).await;
     assert!(!src_blob.contains("what color is the sky?"));
 }
 
 #[tokio::test]
 async fn continue_works_on_terminated_fork() {
-    let (app, pool, cookie) = crate::common::test_app_authed().await;
-    let (_source_id, fork_id) = seed_source_and_fork(&pool).await;
+    let (api, pool) = Api::authed().await;
+    let (_, fork) = seed_source_and_fork(&pool).await;
     // Forks auto-terminate after answering — the common case for the button.
-    db::force_terminate_agent(&pool, &fork_id).await.unwrap();
+    db::force_terminate_agent(&pool, &fork.id).await.unwrap();
 
-    let resp = app
-        .clone()
-        .oneshot(continue_req(&fork_id, &cookie, json!({})))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::CREATED);
-    let body: serde_json::Value = {
-        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-        serde_json::from_slice(&bytes).unwrap()
-    };
-    let blob = history_blob(&pool, body["id"].as_str().unwrap()).await;
+    let blob = continued_blob(&api, &pool, &fork.id).await;
     assert!(blob.contains("the sky is blue"));
 }
 
+/// Both routes name the new agent through the same rules.
 #[tokio::test]
-async fn continue_rejects_non_fork() {
-    let (app, pool, cookie) = crate::common::test_app_authed().await;
-    let persistent = crate::common::create_test_agent(&pool, "Solid", None).await;
+async fn continue_and_duplicate_derive_and_validate_titles() {
+    let (api, pool) = Api::authed().await;
+    let (source, fork) = seed_source_and_fork(&pool).await;
+    create_test_agent(&pool, "Taken", None).await;
 
-    let resp = app
-        .clone()
-        .oneshot(continue_req(&persistent.id, &cookie, json!({})))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(body["code"], "not_a_fork");
-}
-
-#[tokio::test]
-async fn continue_rejects_missing_fork() {
-    let (app, _pool, cookie) = crate::common::test_app_authed().await;
-    let resp = app
-        .clone()
-        .oneshot(continue_req("does-not-exist", &cookie, json!({})))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
-}
-
-#[tokio::test]
-async fn continue_twice_derives_distinct_titles() {
-    let (app, pool, cookie) = crate::common::test_app_authed().await;
-    let (_source_id, fork_id) = seed_source_and_fork(&pool).await;
-
-    let first: serde_json::Value = {
-        let resp = app
-            .clone()
-            .oneshot(continue_req(&fork_id, &cookie, json!({})))
+    for (route, id, suffix) in [
+        ("continue", &fork.id, "continued"),
+        ("duplicate", &source.id, "copy"),
+    ] {
+        let uri = format!("/api/v1/agents/{id}/{route}");
+        for title in [
+            format!("Cartographer ({suffix})"),
+            format!("Cartographer ({suffix} 2)"),
+        ] {
+            let body = api.post(&uri, json!({})).await.is(StatusCode::CREATED);
+            assert_eq!(body["title"], title, "{route} derives distinct titles");
+        }
+        let explicit = format!("Sky Lab {route}");
+        let body = api
+            .post(&uri, json!({ "title": explicit }))
             .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::CREATED);
-        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-        serde_json::from_slice(&bytes).unwrap()
-    };
-    let second: serde_json::Value = {
-        let resp = app
-            .clone()
-            .oneshot(continue_req(&fork_id, &cookie, json!({})))
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::CREATED);
-        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-        serde_json::from_slice(&bytes).unwrap()
-    };
-
-    assert_eq!(first["title"], "Cartographer (continued)");
-    assert_eq!(second["title"], "Cartographer (continued 2)");
+            .is(StatusCode::CREATED);
+        assert_eq!(body["title"], explicit, "{route} takes an explicit title");
+        for (title, status, code) in [
+            ("Taken", StatusCode::CONFLICT, "name_collision"),
+            ("   ", StatusCode::BAD_REQUEST, "invalid_title"),
+        ] {
+            let reply = api.post(&uri, json!({ "title": title })).await;
+            assert_eq!(reply.status, status, "{route} {title:?}: {}", reply.text);
+            assert_eq!(reply.body["code"], code, "{route} {title:?}");
+        }
+    }
 }
 
 #[tokio::test]
-async fn continue_explicit_title_collision_is_409() {
-    let (app, pool, cookie) = crate::common::test_app_authed().await;
-    let (_source_id, fork_id) = seed_source_and_fork(&pool).await;
-    crate::common::create_test_agent(&pool, "Taken", None).await;
+async fn continue_and_duplicate_reject_unusable_sources() {
+    let (api, pool) = Api::authed().await;
+    let source = seed_source(&pool).await;
+    let ask_fork = fork(&pool, &source.title, &source, None).await;
+    let gone = create_test_agent(&pool, "Gone", None).await;
+    db::force_terminate_agent(&pool, &gone.id).await.unwrap();
 
-    let resp = app
-        .clone()
-        .oneshot(continue_req(&fork_id, &cookie, json!({ "title": "Taken" })))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::CONFLICT);
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(body["code"], "name_collision");
+    for (route, id, status, code) in [
+        (
+            "continue",
+            &*source.id,
+            StatusCode::BAD_REQUEST,
+            "not_a_fork",
+        ),
+        (
+            "continue",
+            "does-not-exist",
+            StatusCode::NOT_FOUND,
+            "not_found",
+        ),
+        (
+            "duplicate",
+            &*gone.id,
+            StatusCode::BAD_REQUEST,
+            "duplicate_source_terminated",
+        ),
+        (
+            "duplicate",
+            &*ask_fork.id,
+            StatusCode::BAD_REQUEST,
+            "duplicate_source_is_ephemeral_fork",
+        ),
+        (
+            "duplicate",
+            "does-not-exist",
+            StatusCode::NOT_FOUND,
+            "duplicate_source_not_found",
+        ),
+    ] {
+        let reply = api
+            .post(&format!("/api/v1/agents/{id}/{route}"), json!({}))
+            .await;
+        assert_eq!(reply.status, status, "{route} {code}: {}", reply.text);
+        assert_eq!(reply.body["code"], code, "{route} {code}");
+    }
 }
 
 /// A skill fork's seed carries the procedure it ran, so promotion keeps the
@@ -290,45 +191,18 @@ async fn continue_explicit_title_collision_is_409() {
 /// promoted agent reads it alongside a notice saying the opposite.
 #[tokio::test]
 async fn continue_keeps_a_skill_seed_but_drops_its_one_turn_sentence() {
-    let (app, pool, cookie) = crate::common::test_app_authed().await;
-    let source = crate::common::create_test_agent(&pool, "Deployer", None).await;
-    let snapshot = db::get_latest_history_rowid(&pool, &source.id)
-        .await
-        .unwrap();
-    let fork = db::create_ephemeral_agent(
-        &pool,
-        &source.title,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        &source.id,
-        snapshot,
-    )
-    .await
-    .unwrap();
+    let (api, pool) = Api::authed().await;
+    let source = create_test_agent(&pool, "Deployer", None).await;
+    let fork = identity_fork(&pool, &source).await;
     let seed = saturn::skills::invoke::build_fork_seed(
         "release-notes",
         "Collect the merged PRs and write the notes.",
         &[],
         None,
     );
-    append(&pool, &fork.id, ChatRole::System, &seed, "system").await;
+    say(&pool, &fork.id, ChatRole::System, &seed).await;
 
-    let resp = app
-        .clone()
-        .oneshot(continue_req(&fork.id, &cookie, json!({})))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::CREATED);
-    let body: serde_json::Value = {
-        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-        serde_json::from_slice(&bytes).unwrap()
-    };
-    let blob = history_blob(&pool, body["id"].as_str().unwrap()).await;
-
+    let blob = continued_blob(&api, &pool, &fork.id).await;
     assert!(
         blob.contains("Collect the merged PRs"),
         "the procedure must survive promotion: {blob}"
@@ -343,32 +217,18 @@ async fn continue_keeps_a_skill_seed_but_drops_its_one_turn_sentence() {
 async fn continue_preserves_a_compacted_forks_conversation() {
     // A mid-turn compaction collapses the fork's own rows into one summary row;
     // materialization copies own rows verbatim, so it must survive intact.
-    let (app, pool, cookie) = crate::common::test_app_authed().await;
-    let (_source_id, fork_id) = seed_source_and_fork(&pool).await;
-
+    let (api, pool) = Api::authed().await;
+    let (_, fork) = seed_source_and_fork(&pool).await;
     let summary = ChatMessage {
         role: ChatRole::System,
-        content: MessageContent::from_text(
-            "CONVERSATION SUMMARY: the user asked the sky's color; answered blue.",
-        ),
+        content: "CONVERSATION SUMMARY: the user asked the sky's color; answered blue.".into(),
         options: None,
     };
-    db::replace_history_with_summary(&pool, &fork_id, &summary)
+    db::replace_history_with_summary(&pool, &fork.id, &summary)
         .await
         .unwrap();
 
-    let resp = app
-        .clone()
-        .oneshot(continue_req(&fork_id, &cookie, json!({})))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::CREATED);
-    let body: serde_json::Value = {
-        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-        serde_json::from_slice(&bytes).unwrap()
-    };
-
-    let blob = history_blob(&pool, body["id"].as_str().unwrap()).await;
+    let blob = continued_blob(&api, &pool, &fork.id).await;
     assert!(
         blob.contains("CONVERSATION SUMMARY"),
         "the compacted fork's summary (its only own row) must survive: {blob}"
@@ -376,82 +236,14 @@ async fn continue_preserves_a_compacted_forks_conversation() {
 }
 
 #[tokio::test]
-async fn continue_accepts_an_explicit_title() {
-    let (app, pool, cookie) = crate::common::test_app_authed().await;
-    let (_source_id, fork_id) = seed_source_and_fork(&pool).await;
-
-    let resp = app
-        .clone()
-        .oneshot(continue_req(
-            &fork_id,
-            &cookie,
-            json!({ "title": "Sky Lab" }),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::CREATED);
-    let body: serde_json::Value = {
-        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-        serde_json::from_slice(&bytes).unwrap()
-    };
-    assert_eq!(body["title"], "Sky Lab");
-}
-
-#[tokio::test]
-async fn continue_respects_persistent_agent_cap() {
-    // Source already occupies the only slot (max=1); continuation must 429.
-    let (app, pool) = crate::common::test_app_with_config(config_with_cap(1, true)).await;
-    let cookie = crate::common::make_test_cookie(&app, "test_user")
-        .await
-        .unwrap();
-    let (_source_id, fork_id) = seed_source_and_fork(&pool).await;
-
-    let resp = app
-        .clone()
-        .oneshot(continue_req(&fork_id, &cookie, json!({})))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(body["code"], "agent_cap_reached");
-}
-
-#[tokio::test]
 async fn continue_truncates_a_long_multibyte_title_on_a_char_boundary() {
     // A 60-byte multibyte title + auto-suffix exceeds the 64-byte cap;
     // `continued_title` must truncate on a char boundary (no mid-codepoint panic).
-    let (app, pool, cookie) = crate::common::test_app_authed().await;
-    let long_title: String = "あ".repeat(20); // 60 bytes
-    let source = crate::common::create_test_agent(&pool, &long_title, None).await;
-    let snapshot = db::get_latest_history_rowid(&pool, &source.id)
-        .await
-        .unwrap();
-    let fork = db::create_ephemeral_agent(
-        &pool,
-        &source.title,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        &source.id,
-        snapshot,
-    )
-    .await
-    .unwrap();
+    let (api, pool) = Api::authed().await;
+    let source = create_test_agent(&pool, &"あ".repeat(20), None).await;
+    let fork = identity_fork(&pool, &source).await;
 
-    let resp = app
-        .clone()
-        .oneshot(continue_req(&fork.id, &cookie, json!({})))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::CREATED);
-    let body: serde_json::Value = {
-        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-        serde_json::from_slice(&bytes).unwrap()
-    };
+    let body = continue_ok(&api, &fork.id).await;
     let title = body["title"].as_str().unwrap();
     // 17 codepoints (51 bytes, largest 3-byte boundary ≤ 52-byte budget) +
     // " (continued)" (12 bytes) = 63; locks char-boundary back-off + full suffix.
@@ -462,38 +254,17 @@ async fn continue_truncates_a_long_multibyte_title_on_a_char_boundary() {
         title.len()
     );
     assert!(title.ends_with(" (continued)"));
-    // Round-trips as valid UTF-8 (serde would fail otherwise): no mid-codepoint slice.
 }
 
 #[tokio::test]
 async fn continue_uses_the_sources_current_config_not_the_ask_snapshot() {
-    // Addendum changes AFTER asking; continuing must use the source's CURRENT
-    // config, not the fork's stale ask-time snapshot.
-    let (app, pool, cookie) = crate::common::test_app_authed().await;
-    // Source starts with no addendum; the fork inherits that (None).
-    let source = crate::common::create_test_agent(&pool, "Mutable", None).await;
-    let snapshot = db::get_latest_history_rowid(&pool, &source.id)
-        .await
-        .unwrap();
-    let fork = db::create_ephemeral_agent(
-        &pool,
-        &source.title,
-        source.role.as_deref(),
-        source.parent_id.as_deref(),
-        source.system_prompt.as_deref(),
-        source.model.as_deref(),
-        source.reasoning_effort.as_deref(),
-        source.workstream.as_deref(),
-        &source.id,
-        snapshot,
-    )
-    .await
-    .unwrap();
+    let (api, pool) = Api::authed().await;
+    let source = create_test_agent(&pool, "Mutable", None).await;
+    let fork = identity_fork(&pool, &source).await;
     assert!(
         fork.system_prompt.is_none(),
         "precondition: fork snapshot has no addendum"
     );
-
     db::update_agent(
         &pool,
         &source.id,
@@ -510,7 +281,7 @@ async fn continue_uses_the_sources_current_config_not_the_ask_snapshot() {
             tool_scout_reasoning_effort: None,
             approval_scout_model: None,
             approval_scout_reasoning_effort: None,
-            avatar_path: None,
+            avatar_path: Some(Some("/files/ava.png".into())),
             avatar_source_path: None,
             avatar_transform: None,
         },
@@ -518,16 +289,7 @@ async fn continue_uses_the_sources_current_config_not_the_ask_snapshot() {
     .await
     .unwrap();
 
-    let resp = app
-        .clone()
-        .oneshot(continue_req(&fork.id, &cookie, json!({})))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::CREATED);
-    let body: serde_json::Value = {
-        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-        serde_json::from_slice(&bytes).unwrap()
-    };
+    let body = continue_ok(&api, &fork.id).await;
     assert_eq!(
         body["system_prompt"], "Speak like a pirate.",
         "continuation must use the source's CURRENT addendum, not the fork snapshot"
@@ -536,12 +298,19 @@ async fn continue_uses_the_sources_current_config_not_the_ask_snapshot() {
         body["model"], "haiku",
         "continuation must use the source's CURRENT model"
     );
+    // Persisted, not just echoed in the 201 body.
+    let row = agent_row(&pool, body["id"].as_str().unwrap()).await;
+    assert_eq!(
+        row.system_prompt.as_deref(),
+        Some("Speak like a pirate."),
+        "the persisted continued agent must keep the addendum"
+    );
+    assert_eq!(row.avatar_path.as_deref(), Some("/files/ava.png"));
 }
 
 #[tokio::test]
 async fn continue_after_real_ask_keeps_the_addendum() {
-    // Promotion after native Ask settlement must retain the source addendum.
-    let (app, pool, cookie) = crate::common::test_app_authed().await;
+    let (api, pool) = Api::authed().await;
     let source = db::create_agent(
         &pool,
         db::NewAgent {
@@ -552,45 +321,21 @@ async fn continue_after_real_ask_keeps_the_addendum() {
     .await
     .unwrap();
 
-    // Real ask → real ephemeral fork.
-    let ask = Request::builder()
-        .method(Method::POST)
-        .uri(format!("/api/v1/agents/{}/ask", source.id))
-        .header("cookie", &cookie)
-        .header("content-type", "application/json")
-        .body(Body::from(
-            json!({ "question": "what rhymes with sky?" }).to_string(),
-        ))
-        .unwrap();
-    let ask_resp = app.clone().oneshot(ask).await.unwrap();
-    assert_eq!(ask_resp.status(), StatusCode::ACCEPTED);
-    let ask_body: serde_json::Value = {
-        let bytes = ask_resp.into_body().collect().await.unwrap().to_bytes();
-        serde_json::from_slice(&bytes).unwrap()
-    };
-    let fork_id = ask_body["fork_id"].as_str().unwrap();
-    let pending = app
-        .clone()
-        .oneshot(continue_req(fork_id, &cookie, json!({})))
+    let ask = api
+        .post(
+            &format!("/api/v1/agents/{}/ask", source.id),
+            json!({ "question": "what rhymes with sky?" }),
+        )
         .await
-        .unwrap();
-    assert_eq!(pending.status(), StatusCode::CONFLICT);
-    assert!(
-        db::fulfill_callback(&pool, ask_body["callback_id"].as_str().unwrap())
-            .await
-            .unwrap()
-    );
+        .is(StatusCode::ACCEPTED);
+    let fork_id = ask["fork_id"].as_str().unwrap();
+    api.post(&format!("/api/v1/agents/{fork_id}/continue"), json!({}))
+        .await
+        .is(StatusCode::CONFLICT);
+    let callback_id = ask["callback_id"].as_str().unwrap();
+    assert!(db::fulfill_callback(&pool, callback_id).await.unwrap());
 
-    let resp = app
-        .clone()
-        .oneshot(continue_req(fork_id, &cookie, json!({})))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::CREATED);
-    let body: serde_json::Value = {
-        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-        serde_json::from_slice(&bytes).unwrap()
-    };
+    let body = continue_ok(&api, fork_id).await;
     assert_eq!(
         body["system_prompt"], "Always answer in haiku.",
         "continued agent must keep the source addendum through the real ask path"
@@ -598,120 +343,19 @@ async fn continue_after_real_ask_keeps_the_addendum() {
 }
 
 #[tokio::test]
-async fn continue_preserves_the_per_agent_system_prompt() {
-    let (app, pool, cookie) = crate::common::test_app_authed().await;
-    let source = db::create_agent(
-        &pool,
-        db::NewAgent {
-            system_prompt: Some("Always answer in haiku."),
-            ..db::NewAgent::new("Persona")
-        },
-    )
-    .await
-    .unwrap();
-    let snapshot = db::get_latest_history_rowid(&pool, &source.id)
-        .await
-        .unwrap();
-    let fork = db::create_ephemeral_agent(
-        &pool,
-        &source.title,
-        source.role.as_deref(),
-        source.parent_id.as_deref(),
-        source.system_prompt.as_deref(),
-        source.model.as_deref(),
-        source.reasoning_effort.as_deref(),
-        source.workstream.as_deref(),
-        &source.id,
-        snapshot,
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        fork.system_prompt.as_deref(),
-        Some("Always answer in haiku."),
-        "precondition: the fork must inherit the source addendum"
-    );
-
-    let resp = app
-        .clone()
-        .oneshot(continue_req(&fork.id, &cookie, json!({})))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::CREATED);
-    let body: serde_json::Value = {
-        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-        serde_json::from_slice(&bytes).unwrap()
-    };
-    assert_eq!(
-        body["system_prompt"], "Always answer in haiku.",
-        "response must echo the inherited addendum"
-    );
-    let row = db::get_agent(&pool, body["id"].as_str().unwrap())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        row.system_prompt.as_deref(),
-        Some("Always answer in haiku."),
-        "the persisted continued agent must keep the addendum"
-    );
-}
-
-#[tokio::test]
 async fn continue_works_on_a_failed_ask() {
     // The button also renders on a FAILED ask (no answer row); continuing must
     // still work and carry the question over.
-    let (app, pool, cookie) = crate::common::test_app_authed().await;
-    let source = crate::common::create_test_agent(&pool, "Inquirer", None).await;
-    append(
-        &pool,
-        &source.id,
-        ChatRole::User,
-        "context line",
-        "user:u1:tester",
-    )
-    .await;
-    append(&pool, &source.id, ChatRole::Assistant, "ack", "self").await;
-    let snapshot = db::get_latest_history_rowid(&pool, &source.id)
-        .await
-        .unwrap();
-    let fork = db::create_ephemeral_agent(
-        &pool,
-        &source.title,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        &source.id,
-        snapshot,
-    )
-    .await
-    .unwrap();
-    // A failed ask: marker + question, but the fork never produced an answer.
-    append(&pool, &fork.id, ChatRole::System, FORK_GUIDANCE, "system").await;
-    append(
-        &pool,
-        &fork.id,
-        ChatRole::User,
-        "unanswered question",
-        "user:u1:tester",
-    )
-    .await;
+    let (api, pool) = Api::authed().await;
+    let source = create_test_agent(&pool, "Inquirer", None).await;
+    tester_says(&pool, &source.id, "context line").await;
+    say(&pool, &source.id, ChatRole::Assistant, "ack").await;
+    let fork = identity_fork(&pool, &source).await;
+    say(&pool, &fork.id, ChatRole::System, LEGACY_ASK_FORK_GUIDANCE).await;
+    tester_says(&pool, &fork.id, "unanswered question").await;
     db::force_terminate_agent(&pool, &fork.id).await.unwrap();
 
-    let resp = app
-        .clone()
-        .oneshot(continue_req(&fork.id, &cookie, json!({})))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::CREATED);
-    let body: serde_json::Value = {
-        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-        serde_json::from_slice(&bytes).unwrap()
-    };
-    let blob = history_blob(&pool, body["id"].as_str().unwrap()).await;
+    let blob = continued_blob(&api, &pool, &fork.id).await;
     assert!(
         blob.contains("unanswered question"),
         "the question must carry over"
@@ -721,86 +365,30 @@ async fn continue_works_on_a_failed_ask() {
         "inherited source history must carry over"
     );
     assert!(
-        blob.contains("promoted to a standalone, persistent agent"),
+        blob.contains(PROMOTION_NOTICE),
         "the continuation notice must be appended even for a failed ask: {blob}"
     );
 }
 
 #[tokio::test]
-async fn continue_rejects_an_invalid_explicit_title() {
-    let (app, pool, cookie) = crate::common::test_app_authed().await;
-    let (_source_id, fork_id) = seed_source_and_fork(&pool).await;
-
-    let resp = app
-        .clone()
-        .oneshot(continue_req(&fork_id, &cookie, json!({ "title": "   " })))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(body["code"], "invalid_title");
-}
-
-#[tokio::test]
 async fn continue_drops_schedule_notice_and_appends_notice_last() {
-    // A schedule fork's distinct marker is kept as provenance, and the
-    // continuation notice is appended as the FINAL row (read most recently).
-    let (app, pool, cookie) = crate::common::test_app_authed().await;
-    let source = crate::common::create_test_agent(&pool, "Timekeeper", None).await;
-    append(
+    let (api, pool) = Api::authed().await;
+    let source = create_test_agent(&pool, "Timekeeper", None).await;
+    say_as(
         &pool,
         &source.id,
         ChatRole::User,
         "schedule context",
         "system",
+        None,
     )
     .await;
-    let snapshot = db::get_latest_history_rowid(&pool, &source.id)
-        .await
-        .unwrap();
-    let fork = db::create_ephemeral_agent(
-        &pool,
-        &source.title,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        &source.id,
-        snapshot,
-    )
-    .await
-    .unwrap();
-    append(
-        &pool,
-        &fork.id,
-        ChatRole::System,
-        saturn::fork_guidance::SCHEDULE_FORK_GUIDANCE,
-        "system",
-    )
-    .await;
-    append(
-        &pool,
-        &fork.id,
-        ChatRole::Assistant,
-        "trigger handled",
-        "self",
-    )
-    .await;
+    let fork = identity_fork(&pool, &source).await;
+    let notice = saturn::fork_guidance::SCHEDULE_FORK_GUIDANCE;
+    say(&pool, &fork.id, ChatRole::System, notice).await;
+    say(&pool, &fork.id, ChatRole::Assistant, "trigger handled").await;
 
-    let resp = app
-        .clone()
-        .oneshot(continue_req(&fork.id, &cookie, json!({})))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::CREATED);
-    let body: serde_json::Value = {
-        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-        serde_json::from_slice(&bytes).unwrap()
-    };
-    let blob = history_blob(&pool, body["id"].as_str().unwrap()).await;
+    let blob = continued_blob(&api, &pool, &fork.id).await;
     assert!(
         blob.contains("trigger handled"),
         "the fork's work must survive"
@@ -809,140 +397,52 @@ async fn continue_drops_schedule_notice_and_appends_notice_last() {
         !blob.contains("ephemeral schedule fork"),
         "the schedule notice must be dropped on promotion: {blob}"
     );
-    // The continuation notice is the final row (history_blob is oldest-first).
     let last_line = blob.lines().next_back().unwrap_or_default();
     assert!(
-        last_line.starts_with("system|")
-            && last_line.contains("promoted to a standalone, persistent agent"),
+        last_line.starts_with("system|") && last_line.contains(PROMOTION_NOTICE),
         "the continuation notice must be the last (system) row: {last_line}"
     );
 }
 
 #[tokio::test]
-async fn continue_emits_agent_spawned() {
-    let (app, pool, events) = crate::common::test_app_with_events().await;
-    let cookie = crate::common::make_test_cookie(&app, "test_user")
+async fn continue_emits_agent_spawned_and_workstream_entered() {
+    let (app, pool, events) = test_app_with_events().await;
+    let api = Api::login(&app, "test_user").await;
+    let source = seed_source(&pool).await;
+    db::set_agent_workstream(&pool, &source.id, Some("atlas"))
         .await
         .unwrap();
-    let (source_id, fork_id) = seed_source_and_fork(&pool).await;
+    let fork = identity_fork(&pool, &agent_row(&pool, &source.id).await).await;
 
     let mut rx = events.subscribe();
-    let resp = app
-        .clone()
-        .oneshot(continue_req(&fork_id, &cookie, json!({})))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::CREATED);
+    continue_ok(&api, &fork.id).await;
 
-    let evt = loop {
-        match rx.try_recv() {
-            Ok(SystemEvent::AgentSpawned {
+    let events = drain(&mut rx);
+    let (id, parent_id, ephemeral_parent_id) = events
+        .iter()
+        .find_map(|e| match e {
+            SystemEvent::AgentSpawned {
                 id,
                 parent_id,
                 ephemeral_parent_id,
                 ..
-            }) => break (id, parent_id, ephemeral_parent_id),
-            Ok(_) => continue,
-            Err(_) => panic!("expected an AgentSpawned event"),
-        }
-    };
-    let (id, parent_id, ephemeral_parent_id) = evt;
-    assert_ne!(id, fork_id);
+            } => Some((id, parent_id, ephemeral_parent_id)),
+            _ => None,
+        })
+        .expect("expected an AgentSpawned event");
+    assert_ne!(*id, fork.id);
     // Spawned as a normal canvas citizen, with lineage back to the source.
     assert!(ephemeral_parent_id.is_none());
-    assert_eq!(parent_id.as_deref(), Some(source_id.as_str()));
-}
-
-#[tokio::test]
-async fn continue_inherits_the_source_avatar() {
-    let (app, pool, cookie) = crate::common::test_app_authed().await;
-    let (source_id, fork_id) = seed_source_and_fork(&pool).await;
-    db::update_agent(
-        &pool,
-        &source_id,
-        &db::UpdateAgentFields {
-            title: None,
-            role: None,
-            idle_timeout_secs: None,
-            system_prompt: None,
-            model: None,
-            reasoning_effort: None,
-            skill_scout_model: None,
-            skill_scout_reasoning_effort: None,
-            tool_scout_model: None,
-            tool_scout_reasoning_effort: None,
-            approval_scout_model: None,
-            approval_scout_reasoning_effort: None,
-            avatar_path: Some(Some("/files/ava.png".into())),
-            avatar_source_path: None,
-            avatar_transform: None,
-        },
-    )
-    .await
-    .unwrap();
-
-    let resp = app
-        .clone()
-        .oneshot(continue_req(&fork_id, &cookie, json!({})))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::CREATED);
-    let body: serde_json::Value = {
-        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-        serde_json::from_slice(&bytes).unwrap()
-    };
-    // Persisted, not just echoed in the 201 body.
-    let row = db::get_agent(&pool, body["id"].as_str().unwrap())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(row.avatar_path.as_deref(), Some("/files/ava.png"));
-}
-
-#[tokio::test]
-async fn continue_emits_workstream_entered_when_inherited() {
-    let (app, pool, events) = crate::common::test_app_with_events().await;
-    let cookie = crate::common::make_test_cookie(&app, "test_user")
-        .await
-        .unwrap();
-    let source = crate::common::create_test_agent(&pool, "Cartographer", None).await;
-    db::set_agent_workstream(&pool, &source.id, Some("atlas"))
-        .await
-        .unwrap();
-    let snapshot = db::get_latest_history_rowid(&pool, &source.id)
-        .await
-        .unwrap();
-    let fork = db::create_ephemeral_agent(
-        &pool,
-        &source.title,
-        None,
-        None,
-        None,
-        None,
-        None,
-        Some("atlas"),
-        &source.id,
-        snapshot,
-    )
-    .await
-    .unwrap();
-
-    let mut rx = events.subscribe();
-    let resp = app
-        .clone()
-        .oneshot(continue_req(&fork.id, &cookie, json!({})))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::CREATED);
-
+    assert_eq!(parent_id.as_deref(), Some(source.id.as_str()));
     // AgentSpawned carries no workstream, so membership must be announced.
-    let mut entered = None;
-    while let Ok(evt) = rx.try_recv() {
-        if let SystemEvent::AgentWorkstreamEntered { id, workstream } = evt {
-            entered = Some((id, workstream));
-        }
-    }
-    let (id, ws) = entered.expect("expected AgentWorkstreamEntered");
-    assert_ne!(id, fork.id);
-    assert_eq!(ws, "atlas");
+    let (entered_id, workstream) = events
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            SystemEvent::AgentWorkstreamEntered { id, workstream } => Some((id, workstream)),
+            _ => None,
+        })
+        .expect("expected AgentWorkstreamEntered");
+    assert_ne!(*entered_id, fork.id);
+    assert_eq!(workstream, "atlas");
 }

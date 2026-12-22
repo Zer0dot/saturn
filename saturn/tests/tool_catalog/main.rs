@@ -1,5 +1,9 @@
 //! Package publication, scoped pins and local discovery through the catalog APIs.
 #![cfg(target_os = "linux")]
+#[path = "../common/mod.rs"]
+mod common;
+
+use common::{exec, scalar};
 use saturn::{
     config::{BashConfig, DatabaseConfig},
     db::user_store,
@@ -25,7 +29,8 @@ async fn pool(root: &Path, id: &str, store: bool) -> SqlitePool {
     let pool = user_store::open(&db, store.then(|| path.to_str().unwrap()), id)
         .await
         .unwrap();
-    sqlx::query("INSERT OR IGNORE INTO agents(id,title,created_at,last_activity) VALUES ('owner','Owner',0,0)").execute(&pool).await.unwrap();
+    let owner = "INSERT OR IGNORE INTO agents(id,title,created_at,last_activity) VALUES ('owner','Owner',0,0)";
+    exec(&pool, owner, &[]).await;
     pool
 }
 fn manifest(name: &str) -> Value {
@@ -52,12 +57,23 @@ async fn publish(
     dir: &str,
     parent: Option<&str>,
 ) -> Result<ToolSummary, String> {
+    publish_as(pool, OWNER, &ProtectedPaths::default(), root, dir, parent).await
+}
+async fn publish_as(
+    pool: &SqlitePool,
+    actor: Actor<'_>,
+    protected: &ProtectedPaths,
+    root: &Path,
+    dir: &str,
+    parent: Option<&str>,
+) -> Result<ToolSummary, String> {
+    let (bash, sandbox) = (BashConfig::default(), SandboxPolicy::default());
     save(
         pool,
-        OWNER,
-        &BashConfig::default(),
-        &SandboxPolicy::default(),
-        &ProtectedPaths::default(),
+        actor,
+        &bash,
+        &sandbox,
+        protected,
         root,
         Path::new(dir),
         parent,
@@ -65,11 +81,8 @@ async fn publish(
     .await
 }
 async fn expire(pool: &SqlitePool, name: &str) {
-    sqlx::query("UPDATE tool_packages SET idle_since=unixepoch()-14*86400 WHERE name=?")
-        .bind(name)
-        .execute(pool)
-        .await
-        .unwrap();
+    let idle = "UPDATE tool_packages SET idle_since=unixepoch()-14*86400 WHERE name=?";
+    exec(pool, idle, &[name]).await;
 }
 #[tokio::test]
 async fn shared_packages_rank_by_local_calls_and_fork_without_redirecting_the_original() {
@@ -162,13 +175,8 @@ async fn final_detach_and_validated_completion_renew_expiry_but_failed_calls_and
         .await
         .unwrap());
     assert_eq!(reclaim(&a).await.unwrap(), 0);
-    let old: bool = sqlx::query_scalar(
-        "SELECT idle_since<=unixepoch()-14*86400 FROM tool_packages WHERE name='alpha'",
-    )
-    .fetch_one(&a)
-    .await
-    .unwrap();
-    assert!(old);
+    let old = "SELECT idle_since<=unixepoch()-14*86400 FROM tool_packages WHERE name='alpha'";
+    assert!(scalar::<bool>(&a, old, &[]).await);
     assert_eq!(browse(&a, "alpha", 1).await.unwrap().len(), 1);
     assert!(change_pin(&b, "b", OWNER, PinAction::Detach("alpha"))
         .await
@@ -190,18 +198,13 @@ async fn final_detach_and_validated_completion_renew_expiry_but_failed_calls_and
     assert!(change_pin(&b, "b", OWNER, PinAction::Attach("alpha"))
         .await
         .is_err());
-    sqlx::query("UPDATE tool_packages SET protected_until=unixepoch() WHERE name='alpha'")
-        .execute(&b)
-        .await
-        .unwrap();
+    let unprotect = "UPDATE tool_packages SET protected_until=unixepoch() WHERE name='alpha'";
+    exec(&b, unprotect, &[]).await;
     assert_eq!(reclaim(&b).await.unwrap(), 1);
     assert!(publish(&b, root, "alpha", None).await.is_err());
     assert_eq!(reclaim(&a).await.unwrap(), 0);
-    let seen: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM main.tool_local_uses")
-        .fetch_one(&a)
-        .await
-        .unwrap();
-    assert_eq!(seen, 0);
+    let seen = "SELECT COUNT(*) FROM main.tool_local_uses";
+    assert_eq!(scalar::<i64>(&a, seen, &[]).await, 0);
 }
 #[tokio::test]
 async fn publishing_rejects_links_special_files_protected_descendants_and_oversize_members() {
@@ -231,18 +234,10 @@ async fn publishing_rejects_links_special_files_protected_descendants_and_oversi
     assert!(publish(&pool, root, "alpha", None).await.is_err());
     fs::remove_file(dir.join("large")).unwrap();
     let protected = ProtectedPaths::from_config(&[dir.join("app").to_string_lossy().into_owned()]);
-    assert!(save(
-        &pool,
-        OWNER,
-        &BashConfig::default(),
-        &SandboxPolicy::default(),
-        &protected,
-        root,
-        &dir,
-        None
-    )
-    .await
-    .is_err());
+    let absolute = dir.to_str().unwrap();
+    assert!(publish_as(&pool, OWNER, &protected, root, absolute, None)
+        .await
+        .is_err());
     let declared = manifest("alpha");
     let mut bad = declared.clone();
     bad["input_schema"]["$ref"] = json!("https://invalid.example/schema");
@@ -298,7 +293,7 @@ async fn scout_curation_commits_receipts_with_pins_and_ends_at_callback_settleme
         .await
         .unwrap());
     // Pin state and its intent share a WAL: failed enqueue rolls back both halves.
-    sqlx::query("CREATE TRIGGER us.stop_notice BEFORE INSERT ON tool_pin_notices BEGIN SELECT RAISE(ABORT,'fixture'); END").execute(&db).await.unwrap();
+    exec(&db, "CREATE TRIGGER us.stop_notice BEFORE INSERT ON tool_pin_notices BEGIN SELECT RAISE(ABORT,'fixture'); END", &[]).await;
     assert!(change_pin(
         &db,
         "a",
@@ -311,10 +306,7 @@ async fn scout_curation_commits_receipts_with_pins_and_ends_at_callback_settleme
     .await
     .is_err());
     assert_eq!(pins(&db, "a", "owner").await.unwrap()[0].name, "alpha");
-    sqlx::query("DROP TRIGGER stop_notice")
-        .execute(&db)
-        .await
-        .unwrap();
+    exec(&db, "DROP TRIGGER stop_notice", &[]).await;
     assert!(change_pin(
         &db,
         "a",
@@ -343,26 +335,21 @@ async fn scout_curation_commits_receipts_with_pins_and_ends_at_callback_settleme
         );
         assert_eq!(origin, "runtime");
     }
-    sqlx::query("UPDATE callbacks SET status='fulfilled' WHERE id='run'")
-        .execute(&db)
-        .await
-        .unwrap();
+    exec(
+        &db,
+        "UPDATE callbacks SET status='fulfilled' WHERE id='run'",
+        &[],
+    )
+    .await;
     assert!(recommend(&db, scout, "alpha", "late").await.is_err());
     assert!(change_pin(&db, "a", scout, PinAction::Detach("forked"))
         .await
         .is_err());
-    assert!(save(
-        &db,
-        scout,
-        &BashConfig::default(),
-        &SandboxPolicy::default(),
-        &ProtectedPaths::default(),
-        root,
-        Path::new("late"),
-        None
-    )
-    .await
-    .is_err());
+    assert!(
+        publish_as(&db, scout, &ProtectedPaths::default(), root, "late", None)
+            .await
+            .is_err()
+    );
     assert!(browse(&db, "late", 1).await.unwrap().is_empty());
     assert_eq!(pins(&db, "a", "owner").await.unwrap()[0].name, "forked");
 }
@@ -415,32 +402,24 @@ async fn scoped_pin_intents_survive_restart_and_replay_without_duplicate_history
     a.close().await;
     let a = pool(root, "a", true).await;
     assert!(drain_notices(&b, "b", 32).await.unwrap().is_empty());
-    sqlx::query("CREATE TRIGGER us.stop_ack BEFORE DELETE ON tool_pin_notices BEGIN SELECT RAISE(ABORT,'fixture'); END;").execute(&a).await.unwrap();
+    exec(&a, "CREATE TRIGGER us.stop_ack BEFORE DELETE ON tool_pin_notices BEGIN SELECT RAISE(ABORT,'fixture'); END", &[]).await;
     assert!(drain_notices(&a, "a", 32).await.is_err());
-    let before: i64 = sqlx::query_scalar(
+    let before: i64 = scalar(
+        &a,
         "SELECT h.rowid FROM agent_history h
         JOIN tool_pin_notices n ON n.id=h.id WHERE n.canvas='a' AND h.agent_id='owner'",
+        &[],
     )
-    .fetch_one(&a)
-    .await
-    .unwrap();
+    .await;
     // The local history is durable before the ACK. Recovery emits its exact seq.
     a.close().await;
     let a = pool(root, "a", true).await;
-    sqlx::query("DROP TRIGGER us.stop_ack")
-        .execute(&a)
-        .await
-        .unwrap();
+    exec(&a, "DROP TRIGGER us.stop_ack", &[]).await;
     let recovered = drain_notices(&a, "a", 32).await.unwrap();
     assert_eq!(recovered.len(), 1);
     assert_eq!(recovered[0].row.seq, before);
     assert!(drain_notices(&a, "a", 32).await.unwrap().is_empty());
-    assert_eq!(
-        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM agent_history")
-            .fetch_one(&a)
-            .await
-            .unwrap(),
-        1
-    );
+    let history = "SELECT COUNT(*) FROM agent_history";
+    assert_eq!(scalar::<i64>(&a, history, &[]).await, 1);
     assert_eq!(pins(&a, "a", "owner").await.unwrap().len(), 1);
 }

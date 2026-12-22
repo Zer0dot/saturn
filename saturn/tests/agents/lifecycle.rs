@@ -6,207 +6,207 @@
 //! (orphan spawns, stray messages). Cause is always `InterruptCause::Terminated`
 //! so the executor halts without writing a tombstone into the final history.
 
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use axum::http::StatusCode;
 use saturn::config::WorkspaceConfig;
-use saturn::db::{self, AgentStatus};
+use saturn::db::{self, AgentStatus, CallbackStatus, MessageSender, MessageType};
 use saturn::events::SystemEvent;
 use saturn::interrupt::InterruptCause;
-use tokio::sync::{broadcast, watch};
+use saturn::lifecycle::TerminateOutcome;
+use saturn::workspace::{reap_orphan_agent_dirs, reap_orphans_at_boot, remove_agent_dir};
+use sqlx::SqlitePool;
+use tempfile::TempDir;
+use tokio::sync::broadcast;
 
-#[tokio::test]
-async fn terminate_signals_terminated_cause_for_executing_agent() {
-    let pool = crate::common::test_pool().await;
-    let agent = crate::common::create_test_agent(&pool, "victim", None).await;
-    db::transition_agent_status(&pool, &agent.id, AgentStatus::Idle, AgentStatus::Executing)
+use crate::common::{
+    agent_row, callback_row, create_test_agent, create_test_callback, drain, empty_interrupt_map,
+    test_app_with_config, test_config, test_pool, wait_until, Api, WAIT_DEADLINE,
+};
+use crate::support::{set_status, watch_agent};
+
+fn workspace(tmp: &TempDir, enabled: bool) -> WorkspaceConfig {
+    WorkspaceConfig {
+        enabled,
+        root: root(tmp),
+        ..Default::default()
+    }
+}
+
+fn root(tmp: &TempDir) -> String {
+    tmp.path().display().to_string()
+}
+
+/// Creates `<tmp>/agents/<id>` and returns it.
+fn agent_dir(tmp: &TempDir, id: &str) -> PathBuf {
+    let dir = tmp.path().join("agents").join(id);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn new_id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+/// Terminates `id` under `ws` with no live turns, dropping its events.
+async fn terminate_in(pool: &SqlitePool, ws: &WorkspaceConfig, id: &str) -> TerminateOutcome {
+    let (events, _) = broadcast::channel(16);
+    saturn::lifecycle::terminate(pool, &events, ws, &empty_interrupt_map(), id, "test")
         .await
-        .unwrap();
+        .unwrap()
+}
 
-    let (events_tx, _events_rx) = broadcast::channel::<SystemEvent>(16);
-    let ws = WorkspaceConfig::default();
-    let imap = crate::common::empty_interrupt_map();
+fn git(repo: &Path, args: &[&str]) -> Output {
+    Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .output()
+        .expect("git must be on PATH")
+}
 
-    // Mirror the dispatcher's watch-sender insert; keep rx to observe the signal.
-    let (tx, mut rx) = watch::channel::<Option<InterruptCause>>(None);
-    imap.lock().unwrap().insert(agent.id.clone(), tx.into());
-
-    let outcome = saturn::lifecycle::terminate(&pool, &events_tx, &ws, &imap, &agent.id, "test")
-        .await
-        .unwrap();
-    assert!(outcome.transitioned);
-
-    assert!(
-        rx.has_changed().unwrap(),
-        "watch channel must report a change after terminate"
+/// A git repo at `repo` with one commit and a worktree at `worktree`.
+fn repo_with_worktree(repo: &Path, worktree: &Path) {
+    std::fs::create_dir_all(repo).unwrap();
+    git(repo, &["init", "-q", "."]);
+    git(
+        repo,
+        &[
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "user.name=t",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "init",
+        ],
     );
-    assert_eq!(
-        *rx.borrow_and_update(),
-        Some(InterruptCause::Terminated),
-        "terminate always signals Terminated — no caller-supplied cause"
-    );
-
-    let row = db::get_agent(&pool, &agent.id).await.unwrap().unwrap();
-    assert_eq!(row.status, AgentStatus::Terminated);
+    let worktree = worktree.to_str().unwrap();
+    git(repo, &["worktree", "add", "-q", worktree, "-b", "feat"]);
 }
 
 #[tokio::test]
-async fn terminate_succeeds_from_errored_status() {
-    // Errored agents must be terminatable, not just idle/executing ones.
-    let pool = crate::common::test_pool().await;
-    let agent = crate::common::create_test_agent(&pool, "errored-fork", None).await;
-    db::transition_agent_status(&pool, &agent.id, AgentStatus::Idle, AgentStatus::Errored)
-        .await
-        .unwrap();
+async fn terminate_from_each_live_status_signals_terminated_once() {
+    for (status, watched) in [
+        (AgentStatus::Idle, false),
+        (AgentStatus::Errored, false),
+        (AgentStatus::Executing, true),
+    ] {
+        let pool = test_pool().await;
+        let agent = create_test_agent(&pool, "victim", None).await;
+        if status != AgentStatus::Idle {
+            set_status(&pool, &agent.id, status.clone()).await;
+        }
+        let (events, _rx) = broadcast::channel::<SystemEvent>(16);
+        let imap = empty_interrupt_map();
+        let rx = watched.then(|| watch_agent(&imap, &agent.id));
+        let ws = WorkspaceConfig::default();
+        let terminate =
+            || saturn::lifecycle::terminate(&pool, &events, &ws, &imap, &agent.id, "test");
 
-    let (events_tx, _events_rx) = broadcast::channel::<SystemEvent>(16);
-    let ws = WorkspaceConfig::default();
-    let imap = crate::common::empty_interrupt_map();
-
-    let outcome = saturn::lifecycle::terminate(&pool, &events_tx, &ws, &imap, &agent.id, "test")
-        .await
-        .unwrap();
-    assert!(
-        outcome.transitioned,
-        "terminate must move an errored agent to terminated"
-    );
-
-    let row = db::get_agent(&pool, &agent.id).await.unwrap().unwrap();
-    assert_eq!(row.status, AgentStatus::Terminated);
+        assert!(terminate().await.unwrap().transitioned, "{status:?}");
+        assert_eq!(
+            agent_row(&pool, &agent.id).await.status,
+            AgentStatus::Terminated,
+            "{status:?}"
+        );
+        if let Some(mut rx) = rx {
+            assert!(
+                rx.has_changed().unwrap(),
+                "watch channel must report a change after terminate"
+            );
+            assert_eq!(
+                *rx.borrow_and_update(),
+                Some(InterruptCause::Terminated),
+                "terminate always signals Terminated — no caller-supplied cause"
+            );
+        }
+        // Fresh watch: a repeated identical signal is invisible on the old one.
+        let rx = watched.then(|| watch_agent(&imap, &agent.id));
+        assert!(
+            !terminate().await.unwrap().transitioned,
+            "{status:?}: second terminate is a no-op on an already-terminated agent"
+        );
+        if let Some(rx) = rx {
+            assert!(
+                !rx.has_changed().unwrap(),
+                "a second terminate must not signal again"
+            );
+        }
+    }
 }
 
-#[tokio::test]
-async fn terminate_is_noop_when_already_terminated() {
-    // Idempotent: second terminate reports transitioned=false (API maps to 409).
-    let pool = crate::common::test_pool().await;
-    let agent = crate::common::create_test_agent(&pool, "twice", None).await;
-
-    let (events_tx, _events_rx) = broadcast::channel::<SystemEvent>(16);
-    let ws = WorkspaceConfig::default();
-    let imap = crate::common::empty_interrupt_map();
-
-    let first = saturn::lifecycle::terminate(&pool, &events_tx, &ws, &imap, &agent.id, "test")
-        .await
-        .unwrap();
-    assert!(first.transitioned);
-
-    let second = saturn::lifecycle::terminate(&pool, &events_tx, &ws, &imap, &agent.id, "test")
-        .await
-        .unwrap();
-    assert!(
-        !second.transitioned,
-        "second terminate is a no-op on an already-terminated agent"
-    );
-}
-
+/// Terminating an asker mid-ask fails the callback so the responder does not
+/// deliver to a dead inbox; the responder lives on.
 #[tokio::test]
 async fn terminate_fails_outgoing_asks_and_notifies_persistent_responder() {
-    // Terminating an asker mid-ask must fail the callback so the responder
-    // doesn't work for (and deliver to) a dead inbox; the responder lives on.
-    let pool = crate::common::test_pool().await;
-    let asker = crate::common::create_test_agent(&pool, "asker", None).await;
-    let responder = crate::common::create_test_agent(&pool, "responder", None).await;
-    let cb = db::create_callback(
+    let pool = test_pool().await;
+    let asker = create_test_agent(&pool, "asker", None).await;
+    let responder = create_test_agent(&pool, "responder", None).await;
+    let cb = create_test_callback(&pool, &asker.id, Some(&responder.id), 60).await;
+    let (events_tx, mut events_rx) = broadcast::channel::<SystemEvent>(64);
+
+    let outcome = saturn::lifecycle::terminate(
         &pool,
-        db::NewCallback::new(
-            &db::MessageSender::Agent(asker.id.clone()),
-            Some(&responder.id),
-            60,
-        ),
+        &events_tx,
+        &WorkspaceConfig::default(),
+        &empty_interrupt_map(),
+        &asker.id,
+        "forced",
     )
     .await
     .unwrap();
-
-    let (events_tx, mut events_rx) = broadcast::channel::<SystemEvent>(64);
-    let ws = WorkspaceConfig::default();
-    let imap = crate::common::empty_interrupt_map();
-
-    let outcome = saturn::lifecycle::terminate(&pool, &events_tx, &ws, &imap, &asker.id, "forced")
-        .await
-        .unwrap();
     assert!(outcome.transitioned);
     assert_eq!(
         outcome.outgoing_asks_failed, 1,
         "the asker's pending outgoing ask must be failed"
     );
 
-    let cb_after = db::get_callback(&pool, &cb.id).await.unwrap().unwrap();
-    assert_eq!(cb_after.status, db::CallbackStatus::Failed);
+    let cb_after = callback_row(&pool, &cb.id).await;
+    assert_eq!(cb_after.status, CallbackStatus::Failed);
     assert_eq!(cb_after.fail_reason.as_deref(), Some("asker_terminated"));
-
     let inbox = db::get_agent_inbox(&pool, &responder.id, false)
         .await
         .unwrap();
     assert!(
         inbox
             .iter()
-            .any(|m| m.msg_type == db::MessageType::CallbackFailed
+            .any(|m| m.msg_type == MessageType::CallbackFailed
                 && m.callback_id.as_deref() == Some(cb.id.as_str())),
         "responder must get a callback_failed inbox notice"
     );
-
-    let mut saw_failed_sse = false;
-    while let Ok(ev) = events_rx.try_recv() {
-        if let SystemEvent::CallbackFailed { id, reason } = ev {
-            if id == cb.id && reason == "asker_terminated" {
-                saw_failed_sse = true;
-            }
-        }
-    }
     assert!(
-        saw_failed_sse,
+        drain(&mut events_rx).iter().any(|ev| matches!(ev,
+            SystemEvent::CallbackFailed { id, reason }
+                if *id == cb.id && reason == "asker_terminated")),
         "CallbackFailed SSE must carry asker_terminated"
     );
-
-    let responder_after = db::get_agent(&pool, &responder.id).await.unwrap().unwrap();
     assert_eq!(
-        responder_after.status,
+        agent_row(&pool, &responder.id).await.status,
         AgentStatus::Idle,
         "a persistent responder must not cascade-terminate"
     );
 }
 
-#[tokio::test]
-async fn terminate_is_noop_when_agent_has_no_interrupt_channel() {
-    // Idle agents have no InterruptMap entry; terminate succeeds with a no-op signal.
-    let pool = crate::common::test_pool().await;
-    let agent = crate::common::create_test_agent(&pool, "idle-victim", None).await;
-
-    let (events_tx, _events_rx) = broadcast::channel::<SystemEvent>(16);
-    let ws = WorkspaceConfig::default();
-    let imap = crate::common::empty_interrupt_map();
-
-    let outcome = saturn::lifecycle::terminate(&pool, &events_tx, &ws, &imap, &agent.id, "test")
-        .await
-        .unwrap();
-    assert!(outcome.transitioned);
-
-    let row = db::get_agent(&pool, &agent.id).await.unwrap().unwrap();
-    assert_eq!(row.status, AgentStatus::Terminated);
-}
-
+/// Self-termination inside the agent's own tool call: terminate signals the
+/// watch the executor races the tool against, so cleanup cannot ride the
+/// dropped future.
 #[tokio::test]
 async fn terminate_reaps_workspace_when_the_agent_interrupts_itself() {
-    // Self-termination inside the agent's own tool call: the executor races
-    // the tool future against this agent's interrupt watch, and terminate
-    // signals that channel itself — cleanup must not ride the dropped future.
-    let pool = crate::common::test_pool().await;
-    let agent = crate::common::create_test_agent(&pool, "self-reaper", None).await;
-    db::transition_agent_status(&pool, &agent.id, AgentStatus::Idle, AgentStatus::Executing)
-        .await
-        .unwrap();
-
-    let tmp = tempfile::TempDir::new().unwrap();
-    let ws = WorkspaceConfig {
-        enabled: true,
-        root: tmp.path().display().to_string(),
-        ..Default::default()
-    };
-    let agent_dir = tmp.path().join("agents").join(&agent.id);
-    std::fs::create_dir_all(&agent_dir).unwrap();
-    std::fs::write(agent_dir.join("target-bloat"), b"compilation output").unwrap();
-
+    let pool = test_pool().await;
+    let agent = create_test_agent(&pool, "self-reaper", None).await;
+    set_status(&pool, &agent.id, AgentStatus::Executing).await;
+    let tmp = TempDir::new().unwrap();
+    let ws = workspace(&tmp, true);
+    let dir = agent_dir(&tmp, &agent.id);
+    std::fs::write(dir.join("target-bloat"), b"compilation output").unwrap();
     let (events_tx, _events_rx) = broadcast::channel::<SystemEvent>(16);
-    let imap = crate::common::empty_interrupt_map();
-    let (tx, mut rx) = watch::channel::<Option<InterruptCause>>(None);
-    imap.lock().unwrap().insert(agent.id.clone(), tx.into());
+    let imap = empty_interrupt_map();
+    let mut rx = watch_agent(&imap, &agent.id);
 
     // Mirrors `executor::streaming`'s biased tool-vs-interrupt select!.
     let winner = tokio::select! {
@@ -223,65 +223,54 @@ async fn terminate_reaps_workspace_when_the_agent_interrupts_itself() {
     );
 
     // The reap finishes on the blocking pool after the future is dropped.
-    for _ in 0..100 {
-        if !agent_dir.exists() {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    assert!(
-        !agent_dir.exists(),
-        "workspace must be reaped even when terminate cancels its own turn"
-    );
+    wait_until(
+        "workspace must be reaped even when terminate cancels its own turn",
+        WAIT_DEADLINE,
+        || async { !dir.exists() },
+    )
+    .await;
 }
 
 #[tokio::test]
-async fn terminate_reaps_workspace_on_the_uninterrupted_path() {
-    let pool = crate::common::test_pool().await;
-    let agent = crate::common::create_test_agent(&pool, "reaped", None).await;
+async fn terminate_reaps_the_workspace_only_when_isolation_is_on() {
+    for (enabled, reaped, why) in [
+        (true, true, "terminate must remove the agent workspace"),
+        (
+            false,
+            false,
+            "with isolation off the dir isn't Saturn's to delete",
+        ),
+    ] {
+        let pool = test_pool().await;
+        let agent = create_test_agent(&pool, "reaped", None).await;
+        let tmp = TempDir::new().unwrap();
+        let dir = agent_dir(&tmp, &agent.id);
+        std::fs::create_dir_all(dir.join("nested")).unwrap();
 
-    let tmp = tempfile::TempDir::new().unwrap();
-    let ws = WorkspaceConfig {
-        enabled: true,
-        root: tmp.path().display().to_string(),
-        ..Default::default()
-    };
-    let agent_dir = tmp.path().join("agents").join(&agent.id);
-    std::fs::create_dir_all(agent_dir.join("nested")).unwrap();
-
-    let (events_tx, _events_rx) = broadcast::channel::<SystemEvent>(16);
-    let imap = crate::common::empty_interrupt_map();
-    saturn::lifecycle::terminate(&pool, &events_tx, &ws, &imap, &agent.id, "test")
-        .await
-        .unwrap();
-
-    assert!(
-        !agent_dir.exists(),
-        "terminate must remove the agent workspace"
-    );
+        terminate_in(&pool, &workspace(&tmp, enabled), &agent.id).await;
+        assert_eq!(dir.exists(), !reaped, "{why}");
+    }
 }
 
 #[tokio::test]
 async fn boot_reap_removes_only_dirs_without_a_live_agent() {
-    let pool = crate::common::test_pool().await;
-    let live = crate::common::create_test_agent(&pool, "alive", None).await;
-    let dead = crate::common::create_test_agent(&pool, "dead", None).await;
+    let pool = test_pool().await;
+    let live = create_test_agent(&pool, "alive", None).await;
+    let dead = create_test_agent(&pool, "dead", None).await;
     db::force_terminate_agent(&pool, &dead.id).await.unwrap();
-
-    let tmp = tempfile::TempDir::new().unwrap();
-    let agents = tmp.path().join("agents");
-    let unknown = uuid::Uuid::new_v4().to_string();
-    for name in [&live.id, &dead.id, &unknown, &"not-a-uuid".to_string()] {
-        std::fs::create_dir_all(agents.join(name)).unwrap();
+    let tmp = TempDir::new().unwrap();
+    let unknown = new_id();
+    for name in [&live.id, &dead.id, &unknown, "not-a-uuid"] {
+        agent_dir(&tmp, name);
     }
+    let agents = tmp.path().join("agents");
 
-    let keep: std::collections::HashSet<String> = db::list_live_agent_ids(&pool)
+    let keep: HashSet<String> = db::list_live_agent_ids(&pool)
         .await
         .unwrap()
         .into_iter()
         .collect();
-    let reaped =
-        saturn::workspace::reap_orphan_agent_dirs(&tmp.path().display().to_string(), &keep);
+    let reaped = reap_orphan_agent_dirs(&root(&tmp), &keep);
 
     assert_eq!(reaped, 2, "terminated + unknown-id dirs are reaped");
     assert!(
@@ -301,11 +290,7 @@ async fn boot_reap_removes_only_dirs_without_a_live_agent() {
 
 #[tokio::test]
 async fn boot_reap_leaves_id_spellings_saturn_never_creates() {
-    let pool = crate::common::test_pool().await;
-    crate::common::create_test_agent(&pool, "alive", None).await;
-
-    let tmp = tempfile::TempDir::new().unwrap();
-    let agents = tmp.path().join("agents");
+    let tmp = TempDir::new().unwrap();
     let id = uuid::Uuid::new_v4();
     let spellings = [
         id.hyphenated().to_string().to_uppercase(),
@@ -313,20 +298,16 @@ async fn boot_reap_leaves_id_spellings_saturn_never_creates() {
         format!("{{{}}}", id.hyphenated()),
         format!("urn:uuid:{}", id.hyphenated()),
     ];
-    for name in &spellings {
-        std::fs::create_dir_all(agents.join(name)).unwrap();
-    }
+    let dirs: Vec<PathBuf> = spellings.iter().map(|name| agent_dir(&tmp, name)).collect();
     // A plain file can't be an agent workspace, so it is never counted.
-    let stray_file = agents.join(uuid::Uuid::new_v4().to_string());
+    let stray_file = tmp.path().join("agents").join(new_id());
     std::fs::write(&stray_file, b"x").unwrap();
 
-    let keep = std::collections::HashSet::new();
-    let reaped =
-        saturn::workspace::reap_orphan_agent_dirs(&tmp.path().display().to_string(), &keep);
+    let reaped = reap_orphan_agent_dirs(&root(&tmp), &HashSet::new());
 
     assert_eq!(reaped, 0, "only the exact created-id spelling is reapable");
-    for name in &spellings {
-        assert!(agents.join(name).exists(), "{name} must survive");
+    for dir in &dirs {
+        assert!(dir.exists(), "{} must survive", dir.display());
     }
     assert!(
         stray_file.exists(),
@@ -334,161 +315,75 @@ async fn boot_reap_leaves_id_spellings_saturn_never_creates() {
     );
 }
 
-#[tokio::test]
-async fn boot_sweep_skips_a_canvas_with_no_agent_rows() {
-    // A fresh or unmounted database looks like "every workspace is orphaned";
-    // deleting real agent work on a misconfigured volume is unrecoverable.
-    let pool = crate::common::test_pool().await;
-
-    let tmp = tempfile::TempDir::new().unwrap();
-    let orphan = tmp
-        .path()
-        .join("agents")
-        .join(uuid::Uuid::new_v4().to_string());
-    std::fs::create_dir_all(&orphan).unwrap();
-
-    let ws = WorkspaceConfig {
-        enabled: true,
-        root: tmp.path().display().to_string(),
-        ..Default::default()
-    };
-    let reaped = saturn::workspace::reap_orphans_at_boot(&pool, &ws)
-        .await
-        .unwrap();
-
-    assert_eq!(reaped, 0);
-    assert!(orphan.exists(), "an empty agents table must reap nothing");
+enum Rows {
+    None,
+    Dead,
+    Alive,
 }
 
+/// A fresh or unmounted database looks like "every workspace is orphaned";
+/// deleting real agent work on a misconfigured volume is unrecoverable.
 #[tokio::test]
-async fn boot_sweep_runs_when_every_agent_is_terminated() {
-    // The empty-table guard must not swallow the ordinary all-dead canvas.
-    let pool = crate::common::test_pool().await;
-    let dead = crate::common::create_test_agent(&pool, "dead", None).await;
-    db::force_terminate_agent(&pool, &dead.id).await.unwrap();
+async fn boot_sweep_needs_agent_rows_and_isolation() {
+    for (rows, enabled, reaped, why) in [
+        (
+            Rows::None,
+            true,
+            0,
+            "an empty agents table must reap nothing",
+        ),
+        (
+            Rows::Dead,
+            true,
+            1,
+            "an all-terminated canvas is still swept",
+        ),
+        (Rows::Alive, false, 0, "isolation off sweeps nothing"),
+    ] {
+        let pool = test_pool().await;
+        let name = match rows {
+            Rows::None => new_id(),
+            Rows::Dead => {
+                let dead = create_test_agent(&pool, "dead", None).await;
+                db::force_terminate_agent(&pool, &dead.id).await.unwrap();
+                dead.id
+            }
+            Rows::Alive => {
+                create_test_agent(&pool, "alive", None).await;
+                new_id()
+            }
+        };
+        let tmp = TempDir::new().unwrap();
+        let dir = agent_dir(&tmp, &name);
 
-    let tmp = tempfile::TempDir::new().unwrap();
-    let agent_dir = tmp.path().join("agents").join(&dead.id);
-    std::fs::create_dir_all(&agent_dir).unwrap();
-
-    let ws = WorkspaceConfig {
-        enabled: true,
-        root: tmp.path().display().to_string(),
-        ..Default::default()
-    };
-    let reaped = saturn::workspace::reap_orphans_at_boot(&pool, &ws)
-        .await
-        .unwrap();
-
-    assert_eq!(reaped, 1);
-    assert!(!agent_dir.exists());
-}
-
-#[tokio::test]
-async fn boot_sweep_is_a_noop_when_workspace_isolation_is_off() {
-    let pool = crate::common::test_pool().await;
-    crate::common::create_test_agent(&pool, "alive", None).await;
-
-    let tmp = tempfile::TempDir::new().unwrap();
-    let orphan = tmp
-        .path()
-        .join("agents")
-        .join(uuid::Uuid::new_v4().to_string());
-    std::fs::create_dir_all(&orphan).unwrap();
-
-    let ws = WorkspaceConfig {
-        enabled: false,
-        root: tmp.path().display().to_string(),
-        ..Default::default()
-    };
-    assert_eq!(
-        saturn::workspace::reap_orphans_at_boot(&pool, &ws)
+        let got = reap_orphans_at_boot(&pool, &workspace(&tmp, enabled))
             .await
-            .unwrap(),
-        0
-    );
-    assert!(orphan.exists());
+            .unwrap();
+        assert_eq!(got, reaped, "{why}");
+        assert_eq!(dir.exists(), reaped == 0, "{why}");
+    }
 }
 
 #[test]
 fn boot_reap_returns_zero_when_the_agents_dir_is_missing() {
-    let tmp = tempfile::TempDir::new().unwrap();
-    let keep = std::collections::HashSet::new();
-    assert_eq!(
-        saturn::workspace::reap_orphan_agent_dirs(&tmp.path().display().to_string(), &keep),
-        0
-    );
+    let tmp = TempDir::new().unwrap();
+    assert_eq!(reap_orphan_agent_dirs(&root(&tmp), &HashSet::new()), 0);
 }
 
-#[tokio::test]
-async fn terminate_leaves_the_workspace_when_isolation_is_off() {
-    let pool = crate::common::test_pool().await;
-    let agent = crate::common::create_test_agent(&pool, "untouched", None).await;
-
-    let tmp = tempfile::TempDir::new().unwrap();
-    let ws = WorkspaceConfig {
-        enabled: false,
-        root: tmp.path().display().to_string(),
-        ..Default::default()
-    };
-    let agent_dir = tmp.path().join("agents").join(&agent.id);
-    std::fs::create_dir_all(&agent_dir).unwrap();
-
-    let (events_tx, _events_rx) = broadcast::channel::<SystemEvent>(16);
-    let imap = crate::common::empty_interrupt_map();
-    saturn::lifecycle::terminate(&pool, &events_tx, &ws, &imap, &agent.id, "test")
-        .await
-        .unwrap();
-
-    assert!(
-        agent_dir.exists(),
-        "with isolation off the dir isn't Saturn's to delete"
-    );
-}
-
-#[tokio::test]
-async fn reaping_deregisters_the_worktree_from_its_parent_repo() {
-    // `git worktree remove` must run against the worktree, not Saturn's cwd,
-    // or the source repo keeps an entry pointing at the deleted path.
-    let tmp = tempfile::TempDir::new().unwrap();
+/// `git worktree remove` must run against the worktree, not Saturn's cwd, or
+/// the source repo keeps an entry pointing at the deleted path.
+#[test]
+fn reaping_deregisters_the_worktree_from_its_parent_repo() {
+    let tmp = TempDir::new().unwrap();
     let repo = tmp.path().join("repo");
-    let agent_dir = tmp
-        .path()
-        .join("agents")
-        .join(uuid::Uuid::new_v4().to_string());
-    std::fs::create_dir_all(&repo).unwrap();
-    std::fs::create_dir_all(&agent_dir).unwrap();
-
-    let git = |args: &[&str]| {
-        std::process::Command::new("git")
-            .arg("-C")
-            .arg(&repo)
-            .args(args)
-            .output()
-            .expect("git must be on PATH")
-    };
-    git(&["init", "-q", "."]);
-    git(&[
-        "-c",
-        "user.email=t@t",
-        "-c",
-        "user.name=t",
-        "commit",
-        "-q",
-        "--allow-empty",
-        "-m",
-        "init",
-    ]);
-    let wt = agent_dir.join("checkout");
-    git(&["worktree", "add", "-q", wt.to_str().unwrap(), "-b", "feat"]);
+    let dir = agent_dir(&tmp, &new_id());
+    let wt = dir.join("checkout");
+    repo_with_worktree(&repo, &wt);
     assert!(wt.join(".git").exists(), "worktree setup failed");
 
-    assert!(saturn::workspace::remove_agent_dir(
-        &agent_dir,
-        "test-agent"
-    ));
+    assert!(remove_agent_dir(&dir, "test-agent"));
 
-    let list = git(&["worktree", "list"]);
+    let list = git(&repo, &["worktree", "list"]);
     let listed = String::from_utf8_lossy(&list.stdout);
     assert!(
         listed.contains("repo"),
@@ -500,35 +395,31 @@ async fn reaping_deregisters_the_worktree_from_its_parent_repo() {
     );
 }
 
+/// An agent can hang `git worktree remove` with a FIFO in its own `.git`; the
+/// reap thread is uncancellable, so the dispatcher and the next boot's sweep
+/// would both wedge behind it.
 #[cfg(unix)]
 #[test]
 fn a_wedged_git_cannot_stall_the_reap_forever() {
-    // An agent can hang `git worktree remove` indefinitely with a FIFO in its
-    // own `.git`; the reap thread is uncancellable, so the dispatcher and the
-    // next boot's sweep would both wedge behind it.
-    let tmp = tempfile::TempDir::new().unwrap();
-    let agent_dir = tmp
-        .path()
-        .join("agents")
-        .join(uuid::Uuid::new_v4().to_string());
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("agents").join(new_id());
     // git only reaches the config read from a repo-shaped dir; without
     // objects/ and refs/ it bails early and never blocks.
-    let trap = agent_dir.join("trap/.git");
+    let trap = dir.join("trap/.git");
     std::fs::create_dir_all(trap.join("objects")).unwrap();
     std::fs::create_dir_all(trap.join("refs")).unwrap();
     std::fs::write(trap.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
-    let fifo = trap.join("config");
-    let made = std::process::Command::new("mkfifo")
-        .arg(&fifo)
+    let made = Command::new("mkfifo")
+        .arg(trap.join("config"))
         .status()
         .expect("mkfifo must be on PATH");
     assert!(made.success(), "mkfifo failed");
 
     let start = std::time::Instant::now();
-    assert!(saturn::workspace::remove_agent_dir(&agent_dir, "wedged"));
+    assert!(remove_agent_dir(&dir, "wedged"));
     let elapsed = start.elapsed();
 
-    assert!(!agent_dir.exists(), "the workspace must still be removed");
+    assert!(!dir.exists(), "the workspace must still be removed");
     assert!(
         elapsed >= std::time::Duration::from_secs(1),
         "git returned too fast to have been trapped — this no longer tests the deadline"
@@ -539,54 +430,20 @@ fn a_wedged_git_cannot_stall_the_reap_forever() {
     );
 }
 
+/// `git worktree remove --force` deletes the resolved target, so following an
+/// agent-planted symlink would turn termination into host deletion.
 #[cfg(unix)]
 #[test]
 fn detach_never_follows_a_symlink_out_of_the_workspace() {
-    // `git worktree remove --force` deletes the resolved target, so following
-    // an agent-planted symlink would turn termination into host deletion.
-    let tmp = tempfile::TempDir::new().unwrap();
-    let repo = tmp.path().join("host-repo");
+    let tmp = TempDir::new().unwrap();
     let precious = tmp.path().join("precious");
-    let agent_dir = tmp
-        .path()
-        .join("agents")
-        .join(uuid::Uuid::new_v4().to_string());
-    std::fs::create_dir_all(&repo).unwrap();
-    std::fs::create_dir_all(&agent_dir).unwrap();
-
-    let git = |args: &[&str]| {
-        std::process::Command::new("git")
-            .arg("-C")
-            .arg(&repo)
-            .args(args)
-            .output()
-            .expect("git must be on PATH")
-    };
-    git(&["init", "-q", "."]);
-    git(&[
-        "-c",
-        "user.email=t@t",
-        "-c",
-        "user.name=t",
-        "commit",
-        "-q",
-        "--allow-empty",
-        "-m",
-        "init",
-    ]);
-    git(&[
-        "worktree",
-        "add",
-        "-q",
-        precious.to_str().unwrap(),
-        "-b",
-        "feat",
-    ]);
+    let dir = agent_dir(&tmp, &new_id());
+    repo_with_worktree(&tmp.path().join("host-repo"), &precious);
     std::fs::write(precious.join("untracked.txt"), b"do not delete").unwrap();
     assert!(precious.join(".git").exists(), "worktree setup failed");
 
-    std::os::unix::fs::symlink(&precious, agent_dir.join("escape")).unwrap();
-    assert!(saturn::workspace::remove_agent_dir(&agent_dir, "attacker"));
+    std::os::unix::fs::symlink(&precious, dir.join("escape")).unwrap();
+    assert!(remove_agent_dir(&dir, "attacker"));
 
     assert!(
         precious.is_dir(),
@@ -596,30 +453,32 @@ fn detach_never_follows_a_symlink_out_of_the_workspace() {
         precious.join("untracked.txt").exists(),
         "untracked work in the symlink target was destroyed"
     );
-    assert!(!agent_dir.exists(), "the agent dir itself must still go");
+    assert!(!dir.exists(), "the agent dir itself must still go");
 }
 
 #[cfg(unix)]
 #[test]
 fn a_symlinked_agent_dir_is_never_reaped() {
-    let tmp = tempfile::TempDir::new().unwrap();
+    let tmp = TempDir::new().unwrap();
     let real = tmp.path().join("elsewhere");
     std::fs::create_dir_all(real.join("keep")).unwrap();
     let agents = tmp.path().join("agents");
     std::fs::create_dir_all(&agents).unwrap();
-    let link = agents.join(uuid::Uuid::new_v4().to_string());
+    let link = agents.join(new_id());
     std::os::unix::fs::symlink(&real, &link).unwrap();
 
-    assert!(!saturn::workspace::remove_agent_dir(&link, "linked"));
-    assert_eq!(
-        saturn::workspace::reap_orphan_agent_dirs(
-            &tmp.path().display().to_string(),
-            &std::collections::HashSet::new()
-        ),
-        0
-    );
+    assert!(!remove_agent_dir(&link, "linked"));
+    assert_eq!(reap_orphan_agent_dirs(&root(&tmp), &HashSet::new()), 0);
     assert!(real.join("keep").exists(), "the link target must survive");
     assert!(link.exists(), "the link itself is not Saturn's to remove");
+}
+
+fn reaps_a_leaf_under(tmp: &TempDir) {
+    let id = new_id();
+    let leaf = agent_dir(tmp, &id);
+    std::fs::write(leaf.join("private"), "reclaim").unwrap();
+    assert!(remove_agent_dir(&leaf, &id));
+    assert!(!leaf.exists());
 }
 
 #[cfg(unix)]
@@ -629,12 +488,7 @@ fn relative_workspace_root_reaps_terminated_leaf() {
         .prefix("relative-workspace-")
         .tempdir_in(".")
         .unwrap();
-    let id = uuid::Uuid::new_v4().to_string();
-    let leaf = tmp.path().join("agents").join(&id);
-    std::fs::create_dir_all(&leaf).unwrap();
-    std::fs::write(leaf.join("private"), "reclaim").unwrap();
-    assert!(saturn::workspace::remove_agent_dir(&leaf, &id));
-    assert!(!leaf.exists());
+    reaps_a_leaf_under(&tmp);
 }
 
 #[cfg(target_os = "macos")]
@@ -644,47 +498,27 @@ fn macos_var_system_alias_reaps_without_following_workspace_symlinks() {
         .prefix("var-workspace-")
         .tempdir_in("/var/tmp")
         .unwrap();
-    let id = uuid::Uuid::new_v4().to_string();
-    let leaf = tmp.path().join("agents").join(&id);
-    std::fs::create_dir_all(&leaf).unwrap();
-    std::fs::write(leaf.join("private"), "reclaim").unwrap();
-    assert!(saturn::workspace::remove_agent_dir(&leaf, &id));
-    assert!(!leaf.exists());
+    reaps_a_leaf_under(&tmp);
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn termination_reclaims_blocks_and_preserves_a_live_workspace() {
     use std::os::unix::fs::MetadataExt;
-    let pool = crate::common::test_pool().await;
-    let dead = crate::common::create_test_agent(&pool, "dead-with-files", None).await;
-    let live = crate::common::create_test_agent(&pool, "live-with-files", None).await;
-    let tmp = tempfile::TempDir::new().unwrap();
-    let ws = WorkspaceConfig {
-        enabled: true,
-        root: tmp.path().display().to_string(),
-        ..Default::default()
-    };
-    let dead_dir = tmp.path().join("agents").join(&dead.id);
-    let live_dir = tmp.path().join("agents").join(&live.id);
-    std::fs::create_dir_all(&dead_dir).unwrap();
-    std::fs::create_dir_all(&live_dir).unwrap();
+    let pool = test_pool().await;
+    let dead = create_test_agent(&pool, "dead-with-files", None).await;
+    let live = create_test_agent(&pool, "live-with-files", None).await;
+    let tmp = TempDir::new().unwrap();
+    let dead_dir = agent_dir(&tmp, &dead.id);
+    let live_dir = agent_dir(&tmp, &live.id);
     let file = dead_dir.join("private-temp.bin");
     std::fs::write(&file, vec![42_u8; 2 * 1024 * 1024]).unwrap();
     let allocated = std::fs::metadata(&file).unwrap().blocks() * 512;
     assert!(allocated >= 2 * 1024 * 1024, "fixture must allocate blocks");
     std::fs::write(live_dir.join("retained"), "still active").unwrap();
-    let (events, _) = broadcast::channel(16);
-    let outcome = saturn::lifecycle::terminate(
-        &pool,
-        &events,
-        &ws,
-        &crate::common::empty_interrupt_map(),
-        &dead.id,
-        "test",
-    )
-    .await
-    .unwrap();
+
+    // Unlinking allocated blocks does not establish physical device TRIM.
+    let outcome = terminate_in(&pool, &workspace(&tmp, true), &dead.id).await;
     assert!(outcome.transitioned && outcome.workspace_cleaned);
     assert!(!dead_dir.exists());
     assert_eq!(
@@ -696,32 +530,23 @@ async fn termination_reclaims_blocks_and_preserves_a_live_workspace() {
         std::fs::read_to_string(live_dir.join("usable")).unwrap(),
         "yes"
     );
-    // Unlinking allocated blocks does not establish physical device TRIM.
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn failed_cleanup_is_observable_and_retryable_without_reterminating() {
-    let pool = crate::common::test_pool().await;
-    let dead = crate::common::create_test_agent(&pool, "retry-victim", None).await;
-    let tmp = tempfile::TempDir::new().unwrap();
-    let ws = WorkspaceConfig {
-        enabled: true,
-        root: tmp.path().display().to_string(),
-        ..Default::default()
-    };
-    let agents = tmp.path().join("agents");
-    std::fs::create_dir(&agents).unwrap();
+    let pool = test_pool().await;
+    let dead = create_test_agent(&pool, "retry-victim", None).await;
+    let tmp = TempDir::new().unwrap();
+    let ws = workspace(&tmp, true);
     let outside = tmp.path().join("operator-data");
     std::fs::create_dir(&outside).unwrap();
     std::fs::write(outside.join("keep"), "safe").unwrap();
-    let path = agents.join(&dead.id);
+    let path = agent_dir(&tmp, &dead.id);
+    std::fs::remove_dir(&path).unwrap();
     std::os::unix::fs::symlink(&outside, &path).unwrap();
-    let (events, _) = broadcast::channel(16);
-    let imap = crate::common::empty_interrupt_map();
-    let first = saturn::lifecycle::terminate(&pool, &events, &ws, &imap, &dead.id, "test")
-        .await
-        .unwrap();
+
+    let first = terminate_in(&pool, &ws, &dead.id).await;
     assert!(first.transitioned && !first.workspace_cleaned);
     assert_eq!(
         std::fs::read_to_string(outside.join("keep")).unwrap(),
@@ -730,9 +555,7 @@ async fn failed_cleanup_is_observable_and_retryable_without_reterminating() {
     std::fs::remove_file(&path).unwrap();
     std::fs::create_dir(&path).unwrap();
     std::fs::write(path.join("leftover"), "private").unwrap();
-    let retry = saturn::lifecycle::terminate(&pool, &events, &ws, &imap, &dead.id, "retry")
-        .await
-        .unwrap();
+    let retry = terminate_in(&pool, &ws, &dead.id).await;
     assert!(!retry.transitioned && retry.workspace_cleaned);
     assert!(!path.exists());
     assert!(outside.join("keep").exists());
@@ -741,53 +564,29 @@ async fn failed_cleanup_is_observable_and_retryable_without_reterminating() {
 #[cfg(unix)]
 #[tokio::test]
 async fn terminate_api_reports_pending_cleanup_and_allows_retry() {
-    use axum::http::{Method, StatusCode};
-    use tower::ServiceExt;
-    let tmp = tempfile::TempDir::new().unwrap();
-    let mut cfg = crate::common::test_config();
-    cfg.workspace.enabled = true;
-    cfg.workspace.root = tmp.path().display().to_string();
-    let (app, pool) = crate::common::test_app_with_config(cfg).await;
-    let cookie = crate::common::make_test_cookie(&app, "term_api")
-        .await
-        .unwrap();
-    let dead = crate::common::create_test_agent(&pool, "api-dead", None).await;
-    let dir = tmp.path().join("agents").join(&dead.id);
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = test_config();
+    cfg.workspace = workspace(&tmp, true);
+    let (app, pool) = test_app_with_config(cfg).await;
+    let api = Api::login(&app, "term_api").await;
+    let dead = create_test_agent(&pool, "api-dead", None).await;
     let outside = tmp.path().join("outside");
-    std::fs::create_dir_all(dir.parent().unwrap()).unwrap();
     std::fs::create_dir(&outside).unwrap();
+    let dir = agent_dir(&tmp, &dead.id);
+    std::fs::remove_dir(&dir).unwrap();
     std::os::unix::fs::symlink(&outside, &dir).unwrap();
     let uri = format!("/api/v1/agents/{}/terminate", dead.id);
-    let first = app
-        .clone()
-        .oneshot(crate::common::req(Method::POST, &uri, &cookie))
-        .await
-        .unwrap();
-    assert_eq!(first.status(), StatusCode::ACCEPTED);
-    assert_eq!(
-        crate::common::body_json(first).await["workspace_cleaned"],
-        false
-    );
+
+    let first = api.call(axum::http::Method::POST, &uri, None).await;
+    assert_eq!(first.is(StatusCode::ACCEPTED)["workspace_cleaned"], false);
     std::fs::remove_file(&dir).unwrap();
     std::fs::create_dir(&dir).unwrap();
     std::fs::write(dir.join("leftover"), "remove").unwrap();
-    let retry = app
-        .clone()
-        .oneshot(crate::common::req(Method::POST, &uri, &cookie))
-        .await
-        .unwrap();
-    assert_eq!(retry.status(), StatusCode::OK);
-    assert_eq!(
-        crate::common::body_json(retry).await["workspace_cleaned"],
-        true
-    );
+    let retry = api.call(axum::http::Method::POST, &uri, None).await;
+    assert_eq!(retry.ok()["workspace_cleaned"], true);
     assert!(!dir.exists());
     assert_eq!(
-        db::get_agent(&pool, &dead.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .status,
+        agent_row(&pool, &dead.id).await.status,
         AgentStatus::Terminated
     );
 }
@@ -795,15 +594,15 @@ async fn terminate_api_reports_pending_cleanup_and_allows_retry() {
 #[cfg(unix)]
 #[test]
 fn a_symlinked_agents_parent_cannot_redirect_cleanup() {
-    let tmp = tempfile::TempDir::new().unwrap();
+    let tmp = TempDir::new().unwrap();
     let outside = tmp.path().join("outside");
     let agents = tmp.path().join("agents");
-    let id = uuid::Uuid::new_v4().to_string();
+    let id = new_id();
     let unrelated = outside.join(&id);
     std::fs::create_dir_all(&unrelated).unwrap();
     std::fs::write(unrelated.join("user-file"), "safe").unwrap();
     std::os::unix::fs::symlink(&outside, &agents).unwrap();
-    assert!(!saturn::workspace::remove_agent_dir(&agents.join(&id), &id));
+    assert!(!remove_agent_dir(&agents.join(&id), &id));
     assert_eq!(
         std::fs::read_to_string(unrelated.join("user-file")).unwrap(),
         "safe"
@@ -812,30 +611,23 @@ fn a_symlinked_agents_parent_cannot_redirect_cleanup() {
 
 #[tokio::test]
 async fn retry_scan_cleans_only_terminated_agent_rows() {
-    let pool = crate::common::test_pool().await;
-    let live = crate::common::create_test_agent(&pool, "live-retry", None).await;
-    let dead = crate::common::create_test_agent(&pool, "dead-retry", None).await;
+    let pool = test_pool().await;
+    let live = create_test_agent(&pool, "live-retry", None).await;
+    let dead = create_test_agent(&pool, "dead-retry", None).await;
     db::force_terminate_agent(&pool, &dead.id).await.unwrap();
-    let tmp = tempfile::TempDir::new().unwrap();
-    let ws = WorkspaceConfig {
-        enabled: true,
-        root: tmp.path().display().to_string(),
-        ..Default::default()
-    };
-    let agents = tmp.path().join("agents");
-    std::fs::create_dir_all(agents.join(&live.id)).unwrap();
-    std::fs::create_dir_all(agents.join(&dead.id)).unwrap();
-    std::fs::write(agents.join(&live.id).join("keep"), "live").unwrap();
-    std::fs::write(agents.join(&dead.id).join("remove"), "private").unwrap();
+    let tmp = TempDir::new().unwrap();
+    let live_dir = agent_dir(&tmp, &live.id);
+    let dead_dir = agent_dir(&tmp, &dead.id);
+    std::fs::write(live_dir.join("keep"), "live").unwrap();
+    std::fs::write(dead_dir.join("remove"), "private").unwrap();
+
+    let cleaned = saturn::lifecycle::retry_terminated_workspaces(&pool, &workspace(&tmp, true))
+        .await
+        .unwrap();
+    assert_eq!(cleaned, 1);
+    assert!(!dead_dir.exists());
     assert_eq!(
-        saturn::lifecycle::retry_terminated_workspaces(&pool, &ws)
-            .await
-            .unwrap(),
-        1
-    );
-    assert!(!agents.join(&dead.id).exists());
-    assert_eq!(
-        std::fs::read_to_string(agents.join(&live.id).join("keep")).unwrap(),
+        std::fs::read_to_string(live_dir.join("keep")).unwrap(),
         "live"
     );
 }
@@ -844,26 +636,18 @@ async fn retry_scan_cleans_only_terminated_agent_rows() {
 #[test]
 fn writable_agents_container_fails_closed_and_preserves_a_live_directory() {
     use std::os::unix::fs::PermissionsExt;
-    let tmp = tempfile::TempDir::new().unwrap();
+    let tmp = TempDir::new().unwrap();
     let agents = tmp.path().join("agents");
-    let live = agents.join(uuid::Uuid::new_v4().to_string());
-    let terminated = agents.join(uuid::Uuid::new_v4().to_string());
-    std::fs::create_dir_all(&live).unwrap();
-    std::fs::create_dir(&terminated).unwrap();
+    let live = agent_dir(&tmp, &new_id());
+    let terminated = agent_dir(&tmp, &new_id());
     std::fs::write(live.join("active"), "safe").unwrap();
     std::fs::set_permissions(&agents, std::fs::Permissions::from_mode(0o777)).unwrap();
-    assert!(!saturn::workspace::remove_agent_dir(
-        &terminated,
-        "terminated"
-    ));
+    assert!(!remove_agent_dir(&terminated, "terminated"));
     // Even if an agent swaps the sibling while the container is writable,
     // neither location is a permissible deletion target.
     std::fs::rename(&terminated, agents.join("previous-dead")).unwrap();
     std::fs::rename(&live, &terminated).unwrap();
-    assert!(!saturn::workspace::remove_agent_dir(
-        &terminated,
-        "terminated"
-    ));
+    assert!(!remove_agent_dir(&terminated, "terminated"));
     assert_eq!(
         std::fs::read_to_string(terminated.join("active")).unwrap(),
         "safe"
@@ -872,53 +656,31 @@ fn writable_agents_container_fails_closed_and_preserves_a_live_directory() {
 
 #[tokio::test]
 async fn termination_status_waits_for_restore_workspace_gate() {
-    let pool = crate::common::test_pool().await;
-    let agent = crate::common::create_test_agent(&pool, "terminate-gate", None).await;
-    let responder = crate::common::create_test_agent(&pool, "gate-responder", None).await;
-    let callback = db::create_callback(
-        &pool,
-        db::NewCallback::new(
-            &db::MessageSender::Agent(agent.id.clone()),
-            Some(&responder.id),
-            60,
-        ),
-    )
-    .await
-    .unwrap();
-    let tmp = tempfile::TempDir::new().unwrap();
-    let ws = WorkspaceConfig {
-        enabled: true,
-        root: tmp.path().display().to_string(),
-        ..Default::default()
-    };
-    let dir = tmp.path().join("agents").join(&agent.id);
-    std::fs::create_dir_all(&dir).unwrap();
+    let pool = test_pool().await;
+    let agent = create_test_agent(&pool, "terminate-gate", None).await;
+    let responder = create_test_agent(&pool, "gate-responder", None).await;
+    let asker = MessageSender::Agent(agent.id.clone());
+    let callback =
+        db::create_callback(&pool, db::NewCallback::new(&asker, Some(&responder.id), 60))
+            .await
+            .unwrap();
+    let tmp = TempDir::new().unwrap();
+    let ws = workspace(&tmp, true);
+    let dir = agent_dir(&tmp, &agent.id);
     std::fs::write(dir.join("old-private"), "remove me").unwrap();
     let gate = saturn::workspace::lock_agent_workspace(&agent.id).await;
     let (events, mut rx) = broadcast::channel(32);
-    let interrupts = crate::common::empty_interrupt_map();
+    let interrupts = empty_interrupt_map();
     let termination =
         saturn::lifecycle::terminate(&pool, &events, &ws, &interrupts, &agent.id, "test");
     tokio::pin!(termination);
-    // Poll the real termination future up to its held workspace boundary.
-    // The old callback-failed handshake was itself the pre-claim side effect
-    // this repair removes; neither terminal status nor callbacks may change.
+
+    // Held at the workspace gate: no terminal status, callback change or event.
     assert!(futures::poll!(termination.as_mut()).is_pending());
+    assert_eq!(agent_row(&pool, &agent.id).await.status, AgentStatus::Idle);
     assert_eq!(
-        db::get_agent(&pool, &agent.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .status,
-        AgentStatus::Idle
-    );
-    assert_eq!(
-        db::get_callback(&pool, &callback.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .status,
-        db::CallbackStatus::Pending
+        callback_row(&pool, &callback.id).await.status,
+        CallbackStatus::Pending
     );
     assert!(
         rx.try_recv().is_err(),
@@ -929,25 +691,19 @@ async fn termination_status_waits_for_restore_workspace_gate() {
     assert!(outcome.transitioned && outcome.workspace_cleaned);
     assert!(!dir.exists());
     assert_eq!(
-        db::get_agent(&pool, &agent.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .status,
+        agent_row(&pool, &agent.id).await.status,
         AgentStatus::Terminated
     );
 }
 
 #[tokio::test]
 async fn creation_after_termination_does_not_recreate_workspace() {
-    let pool = crate::common::test_pool().await;
-    let agent = crate::common::create_test_agent(&pool, "creator-race", None).await;
-    let tmp = tempfile::TempDir::new().unwrap();
+    let pool = test_pool().await;
+    let agent = create_test_agent(&pool, "creator-race", None).await;
+    let tmp = TempDir::new().unwrap();
     let dir = tmp.path().join("agents").join(&agent.id);
     let gate = saturn::workspace::lock_agent_workspace(&agent.id).await;
-    let pool2 = pool.clone();
-    let dir2 = dir.clone();
-    let id = agent.id.clone();
+    let (pool2, dir2, id) = (pool.clone(), dir.clone(), agent.id.clone());
     let ensure = tokio::spawn(async move {
         saturn::workspace::ensure_live_agent_dir(&pool2, &dir2, &id, None)
             .await

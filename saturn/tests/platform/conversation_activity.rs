@@ -1,101 +1,35 @@
-use axum::{
-    body::Body,
-    http::{Method, Request, StatusCode},
-};
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode};
 use genai::chat::{ChatMessage, ChatOptions};
-use saturn::{db, events::SystemEvent};
+use saturn::api::AppState;
+use saturn::db::{self, AgentStatus};
+use saturn::events::SystemEvent;
+use saturn::executor::ExecutorContext;
+use saturn::history_projection::HistoryOrigin;
 use serde_json::{json, Value};
-use std::sync::{
-    atomic::{AtomicUsize, Ordering},
-    Arc,
-};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::broadcast;
-use tower::ServiceExt;
 use unicode_segmentation::UnicodeSegmentation;
-use wiremock::{
-    matchers::method, Mock, MockServer, Request as ModelRequest, Respond, ResponseTemplate,
+use wiremock::{matchers::method, Mock, MockServer, Request as ModelRequest, ResponseTemplate};
+
+use crate::common::{
+    agent_row, create_test_agent, create_test_message, drain, exec, fork, llm_requests, mock_llm,
+    openai_chat_sse as sse, openai_tool_call as call, run_turn, scalar, test_config, test_executor,
+    wait_until, Api, WAIT_DEADLINE,
 };
+use crate::support::{app_as, attached_integration, dispatcher_deps};
 
 const MODEL: &str = "openai::gpt-4o";
+const FINAL: &str = "Genuine model progress summary.";
 
-fn sse(text: &str, calls: &[Value]) -> String {
-    let mut events = Vec::new();
-    if !text.is_empty() {
-        events.push(json!({"choices":[{"index":0,"delta":{"content":text},"finish_reason":null}]}));
-    }
-    if !calls.is_empty() {
-        events.push(
-            json!({"choices":[{"index":0,"delta":{"tool_calls":calls},"finish_reason":null}]}),
-        );
-    }
-    events.push(json!({"choices":[{"index":0,"delta":{},"finish_reason":if calls.is_empty(){"stop"}else{"tool_calls"}}]}));
-    events
-        .into_iter()
-        .map(|v| format!("data: {v}\n\n"))
-        .collect::<String>()
-        + "data: [DONE]\n\n"
+async fn app(user: &str) -> (Api, AppState) {
+    app_as(test_config(), user).await
 }
 
-fn call(index: usize, id: &str, name: &str, args: Value) -> Value {
-    json!({"index":index,"id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}})
-}
-
-#[derive(Clone)]
-struct ToolScript {
-    rounds: usize,
-    parallel: usize,
-    requests: Arc<AtomicUsize>,
-    labels: bool,
-}
-
-impl Respond for ToolScript {
-    fn respond(&self, _: &ModelRequest) -> ResponseTemplate {
-        let round = self.requests.fetch_add(1, Ordering::SeqCst);
-        let calls = if round < self.rounds {
-            (0..self.parallel)
-                .map(|index| {
-                    let mut args = json!({"query":"synthetic-activity"});
-                    if self.labels && index < 2 {
-                        args["_task_description"] = json!(if index == 0 {
-                            "Inspect\n local files".into()
-                        } else {
-                            "👨‍👩‍👧‍👦".repeat(80)
-                        });
-                    }
-                    call(
-                        index,
-                        &format!("call-{round}-{index}"),
-                        "search_agents",
-                        args,
-                    )
-                })
-                .collect::<Vec<_>>()
-        } else {
-            Vec::new()
-        };
-        ResponseTemplate::new(200)
-            .insert_header("content-type", "text/event-stream")
-            .set_body_string(sse(
-                if calls.is_empty() {
-                    "Genuine model progress summary."
-                } else {
-                    "Model-authored progress."
-                },
-                &calls,
-            ))
-    }
-}
-
-fn executor(state: &saturn::api::AppState, endpoint: String) -> saturn::executor::ExecutorContext {
-    let client = super::tool_argument_stream::client_builder(endpoint)
-        .build()
-        .unwrap();
-    let mut ctx = super::tool_argument_stream::executor(state, client);
-    ctx.model = Arc::new(MODEL.into());
-    ctx.provider_keys.write().unwrap().set(
-        saturn::provider_keys::ProviderName::OpenAI,
-        "fixture-key".into(),
-    );
+fn executor(state: &AppState, server: &MockServer) -> ExecutorContext {
+    let mut ctx = test_executor(state, MODEL, &format!("{}/", server.uri()));
     ctx.context_config = saturn::config::ContextConfig {
         max_tokens: 2_000_000,
         compact_threshold: 1_800_000,
@@ -105,38 +39,33 @@ fn executor(state: &saturn::api::AppState, endpoint: String) -> saturn::executor
     ctx
 }
 
-async fn execute(ctx: &saturn::executor::ExecutorContext, agent: &db::Agent) {
-    let (_tx, rx) = tokio::sync::watch::channel(None);
-    tokio::time::timeout(
-        std::time::Duration::from_secs(30),
-        ctx.execute(agent.clone(), rx),
-    )
-    .await
-    .unwrap()
-    .unwrap();
+/// One model round of `parallel` `search_agents` calls; with `labels` the
+/// first two carry a multi-line and an over-long `_task_description`.
+fn search_round(round: usize, parallel: usize, labels: bool) -> String {
+    let mut calls = Vec::new();
+    for index in 0..parallel {
+        let mut args = json!({"query":"synthetic-activity"});
+        if labels && index < 2 {
+            args["_task_description"] = json!(if index == 0 {
+                "Inspect\n local files".into()
+            } else {
+                "👨‍👩‍👧‍👦".repeat(80)
+            });
+        }
+        let id = format!("call-{round}-{index}");
+        calls.push(call(index, &id, "search_agents", args));
+    }
+    sse("Model-authored progress.", &calls)
 }
 
-async fn rest_history(app: &axum::Router, agent: &str, cookie: &str) -> Vec<Value> {
-    let response = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri(format!(
-                    "/api/v1/agents/{agent}/history?limit=500&order=asc"
-                ))
-                .header("cookie", cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    serde_json::from_value(crate::common::body_json(response).await).unwrap()
+async fn history(api: &Api, agent: &str) -> Vec<Value> {
+    let uri = format!("/api/v1/agents/{agent}/history?limit=500&order=asc");
+    serde_json::from_value(api.get(&uri).await.ok()).unwrap()
 }
 
 fn live_history(rx: &mut broadcast::Receiver<SystemEvent>) -> Vec<Value> {
     let mut entries = Vec::new();
-    while let Ok(event) = rx.try_recv() {
+    for event in drain(rx) {
         if let SystemEvent::AgentHistoryUpdated { entry, .. } = event {
             entries.push(entry);
         }
@@ -144,147 +73,86 @@ fn live_history(rx: &mut broadcast::Receiver<SystemEvent>) -> Vec<Value> {
     entries
 }
 
+fn tool_calls(row: &Value) -> Vec<&Value> {
+    let parts = row["content"].as_array().unwrap();
+    parts
+        .iter()
+        .filter_map(|part| part.get("ToolCall"))
+        .collect()
+}
+
+/// Compacts everything before the agent's second own row into `summary`.
+async fn compact_keep_tail(pool: &db::SqlitePool, agent: &str, summary: &str) {
+    let snapshot = db::get_history_snapshot(pool, agent)
+        .await
+        .unwrap()
+        .unwrap();
+    let tail_start = snapshot.revision.own_seq_at(1).unwrap();
+    db::commit_history_compaction_with_tail(
+        pool,
+        &snapshot.revision,
+        &ChatMessage::assistant(summary),
+        db::HistoryCompactionMode::PrefixKeepTail {
+            tail_start_seq: tail_start,
+        },
+        &snapshot.messages[1..],
+    )
+    .await
+    .unwrap();
+}
+
+/// The raw `origin` column of `agent`'s history rows, in seq order.
+async fn stored_origins(pool: &db::SqlitePool, agent: &str) -> Vec<Option<String>> {
+    let sql = "SELECT origin FROM agent_history WHERE agent_id = ? ORDER BY seq";
+    let query = sqlx::query_scalar(sql).bind(agent);
+    query.fetch_all(pool).await.unwrap()
+}
+
+/// A history row as written before the `origin` column existed.
+async fn insert_legacy_row(
+    pool: &db::SqlitePool,
+    agent: &str,
+    message: &ChatMessage,
+    label: Option<&str>,
+) {
+    sqlx::query(
+        "INSERT INTO agent_history(id,agent_id,message_json,from_label,created_at) \
+         VALUES (?,?,?,?,1)",
+    )
+    .bind(uuid::Uuid::new_v4().to_string())
+    .bind(agent)
+    .bind(serde_json::to_string(message).unwrap())
+    .bind(label)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn cap_counts_one_hundred_rounds_not_parallel_calls_and_is_never_agent_speech() {
-    use std::io::Write;
-    use std::sync::{Mutex, OnceLock};
-    use std::time::Instant;
-
-    type CapAdmissions = Arc<Mutex<Vec<(usize, Option<u128>)>>>;
-
-    struct CapScript {
-        inner: ToolScript,
-        clock: Arc<OnceLock<Instant>>,
-        admissions: CapAdmissions,
-        limit: usize,
-    }
-    impl Respond for CapScript {
-        fn respond(&self, request: &ModelRequest) -> ResponseTemplate {
-            if let Ok(mut admissions) = self.admissions.lock() {
-                if admissions.len() < self.limit {
-                    let ordinal = admissions.len() + 1;
-                    admissions.push((
-                        ordinal,
-                        self.clock.get().map(|start| start.elapsed().as_millis()),
-                    ));
-                }
-            }
-            self.inner.respond(request)
-        }
-    }
-
     for (rounds, parallel) in [(100, 2), (2, 3)] {
-        let (app, state) =
-            crate::common::test_app_with_config_and_state(crate::common::test_config()).await;
-        let cookie = crate::common::make_test_cookie(&app, "activity-user")
-            .await
-            .unwrap();
-        let agent = crate::common::create_test_agent(&state.pool, "cap-agent", None).await;
-        let requests = Arc::new(AtomicUsize::new(0));
-        let clock = Arc::new(OnceLock::new());
-        let admissions = Arc::new(Mutex::new(Vec::new()));
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .respond_with(CapScript {
-                inner: ToolScript {
-                    rounds: rounds + 1,
-                    parallel,
-                    requests: requests.clone(),
-                    labels: false,
-                },
-                clock: clock.clone(),
-                admissions: admissions.clone(),
-                limit: rounds,
-            })
-            .expect(rounds as u64)
-            .mount(&server)
-            .await;
-        let mut ctx = executor(&state, format!("{}/", server.uri()));
+        let (api, state) = app("activity-user").await;
+        let agent = create_test_agent(&state.pool, "cap-agent", None).await;
+        let bodies = (0..rounds).map(|r| search_round(r, parallel, false));
+        let server = mock_llm(bodies.collect()).await;
+        let mut ctx = executor(&state, &server);
         ctx.tools_config.max_tool_rounds = rounds as u32;
-        crate::common::create_test_message(&state.pool, &agent.id, "Run cap fixture").await;
+        create_test_message(&state.pool, &agent.id, "Run cap fixture").await;
         let mut rx = state.events.subscribe();
-        let started = std::time::Instant::now();
         let (_tx, interrupt_rx) = tokio::sync::watch::channel(None);
-        clock.set(started).expect("cap diagnostic clock set once");
-        let execution = tokio::time::timeout(
-            std::time::Duration::from_secs(120),
+        // Hang guard only; not a timing assertion.
+        tokio::time::timeout(
+            Duration::from_secs(300),
             ctx.execute(agent.clone(), interrupt_rx),
         )
-        .await;
-        match execution {
-            Ok(result) => result.unwrap(),
-            Err(error) => {
-                let failed_after = started.elapsed();
-                let failed_requests = requests.load(Ordering::SeqCst);
-                let admitted = admissions.lock().map(|rows| rows.clone()).ok();
-                let snapshot = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-                    let total: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM agent_history WHERE agent_id = ?")
-                        .bind(&agent.id).fetch_one(&state.pool).await.map_err(|_| ())?;
-                    let rows: Vec<(i64, Option<String>, Option<String>, String)> = sqlx::query_as(
-                        "SELECT seq, origin, message_id, message_json FROM agent_history WHERE agent_id = ? ORDER BY seq DESC LIMIT 204")
-                        .bind(&agent.id).fetch_all(&state.pool).await.map_err(|_| ())?;
-                    let mut call_count = 0;
-                    let mut result_count = 0;
-                    let mut last_call_ids = Vec::new();
-                    let mut last_result_ids = Vec::new();
-                    for (_, _, _, text) in &rows {
-                        let message: ChatMessage = serde_json::from_str(text).map_err(|_| ())?;
-                        for part in message.content.parts() {
-                            match part {
-                                genai::chat::ContentPart::ToolCall(call) => {
-                                    call_count += 1;
-                                    if last_call_ids.len() < 4 { last_call_ids.push(call.call_id.clone()); }
-                                }
-                                genai::chat::ContentPart::ToolResponse(response) => {
-                                    result_count += 1;
-                                    if last_result_ids.len() < 4 { last_result_ids.push(response.call_id.clone()); }
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                    Ok::<_, ()>(json!({"state":"captured", "total_history_rows":total.0,
-                        "history_limit":204, "captured_history_rows":rows.len(),
-                        "last_seq":rows.first().map(|row| row.0),
-                        "last_origin":rows.first().and_then(|row| row.1.as_deref()),
-                        "last_message_id":rows.first().and_then(|row| row.2.as_deref()),
-                        "captured_call_count":call_count, "captured_result_count":result_count,
-                        "last_call_ids":last_call_ids, "last_result_ids":last_result_ids}))
-                }).await;
-                let snapshot = match snapshot {
-                    Ok(Ok(snapshot)) => snapshot,
-                    Ok(Err(())) => json!({"state":"unavailable"}),
-                    Err(_) => json!({"state":"diagnostic_timeout"}),
-                };
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "next16 cap diagnostics {}",
-                    json!({
-                    "clock":"std::time::Instant immediately before original execution timeout",
-                    "rounds":rounds, "parallel":parallel, "admission_limit":rounds,
-                    "admissions_ordinal_elapsed_ms":admitted,
-                    "buffered_system_events_not_drained":rx.len(), "history":snapshot})
-                );
-                panic!(
-                    "cap fixture timed out after {:?}: {}/{} requests: {error}",
-                    failed_after, failed_requests, rounds
-                );
-            }
-        }
-        println!(
-            "next16 cap elapsed={:?} requests={}",
-            started.elapsed(),
-            requests.load(Ordering::SeqCst)
-        );
-        assert_eq!(requests.load(Ordering::SeqCst), rounds);
-        let live = live_history(&mut rx);
-        let rows = rest_history(&app, &agent.id, &cookie).await;
-        assert_eq!(live, rows);
+        .await
+        .expect("cap fixture timed out")
+        .unwrap();
+
+        assert_eq!(llm_requests(&server).await.len(), rounds);
+        let rows = history(&api, &agent.id).await;
+        assert_eq!(live_history(&mut rx), rows);
         let limit = rows.last().unwrap();
-        println!(
-            "next16-json {}",
-            json!({"case":"tool_round_limit", "entry":limit})
-        );
         assert_eq!(limit["origin"], "tool_round_limit");
         assert_eq!(limit["from"], "system");
         assert!(limit["content"]
@@ -297,95 +165,62 @@ async fn cap_counts_one_hundred_rounds_not_parallel_calls_and_is_never_agent_spe
             native.iter().flat_map(|m| m.content.tool_calls()).count(),
             rounds * parallel
         );
-        let stored: (String, String) = sqlx::query_as("SELECT origin, from_label FROM agent_history WHERE agent_id = ? ORDER BY seq DESC LIMIT 1")
-            .bind(&agent.id).fetch_one(&state.pool).await.unwrap();
-        assert_eq!(stored, ("tool_round_limit".into(), "system".into()));
-        assert!(rows.iter().any(|row| row["origin"] == "agent"
-            && row["content"]
-                .to_string()
-                .contains("Model-authored progress.")));
-        assert!(!rows.iter().any(|row| row["origin"] == "agent"
-            && row["content"]
-                .to_string()
-                .contains("Tool call limit reached")));
+        let sql = "SELECT origin || '/' || from_label FROM agent_history \
+                   WHERE agent_id = ? ORDER BY seq DESC LIMIT 1";
+        let stored: String = scalar(&state.pool, sql, &[&agent.id]).await;
+        assert_eq!(stored, "tool_round_limit/system");
+        let agent_says = |text: &str| {
+            rows.iter()
+                .any(|row| row["origin"] == "agent" && row["content"].to_string().contains(text))
+        };
+        assert!(agent_says("Model-authored progress."));
+        assert!(!agent_says("Tool call limit reached"));
     }
 }
 
 #[tokio::test]
 async fn task_descriptions_survive_actual_schema_stream_storage_live_reload_and_replay() {
-    let (app, state) =
-        crate::common::test_app_with_config_and_state(crate::common::test_config()).await;
-    let cookie = crate::common::make_test_cookie(&app, "labels-user")
-        .await
-        .unwrap();
-    let agent = crate::common::create_test_agent(&state.pool, "labels-agent", None).await;
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .respond_with(ToolScript {
-            rounds: 1,
-            parallel: 3,
-            requests: Default::default(),
-            labels: true,
-        })
-        .expect(2)
-        .mount(&server)
-        .await;
-    let ctx = executor(&state, format!("{}/", server.uri()));
-    crate::common::create_test_message(&state.pool, &agent.id, "Inspect files").await;
+    let (api, state) = app("labels-user").await;
+    let agent = create_test_agent(&state.pool, "labels-agent", None).await;
+    let server = mock_llm(vec![search_round(0, 3, true), sse(FINAL, &[])]).await;
+    create_test_message(&state.pool, &agent.id, "Inspect files").await;
     let mut rx = state.events.subscribe();
-    execute(&ctx, &agent).await;
-    let live = live_history(&mut rx);
-    let rows = rest_history(&app, &agent.id, &cookie).await;
-    assert_eq!(live, rows);
+    run_turn(&executor(&state, &server), &agent).await;
+
+    let rows = history(&api, &agent.id).await;
+    assert_eq!(live_history(&mut rx), rows);
     let call_row = rows
         .iter()
         .find(|row| row["content"].to_string().contains("call-0-0"))
         .unwrap();
-    let calls = call_row["content"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|part| part.get("ToolCall"))
-        .collect::<Vec<_>>();
-    println!(
-        "next16-json {}",
-        json!({"case":"tool_task_metadata", "entry":call_row})
-    );
+    let calls = tool_calls(call_row);
     assert_eq!(calls[0]["task_description"], "Inspect local files");
     assert_eq!(
         calls[0]["fn_arguments"]["_task_description"],
         "Inspect\n local files"
     );
-    assert_eq!(
-        calls[1]["task_description"]
-            .as_str()
-            .unwrap()
-            .graphemes(true)
-            .count(),
-        64
-    );
+    let clipped = calls[1]["task_description"].as_str().unwrap();
+    assert_eq!(clipped.graphemes(true).count(), 64);
     assert!(calls[2].get("task_description").is_none());
     assert_eq!(rows.last().unwrap()["origin"], "agent");
-    assert!(rows.last().unwrap()["content"]
-        .to_string()
-        .contains("Genuine model progress summary."));
-    let requests = server.received_requests().await.unwrap();
-    let first: Value = requests[0].body_json().unwrap();
-    let search = first["tools"]
+    assert!(rows.last().unwrap()["content"].to_string().contains(FINAL));
+
+    let requests = llm_requests(&server).await;
+    let search = requests[0]["tools"]
         .as_array()
         .unwrap()
         .iter()
         .find(|tool| tool["function"]["name"] == "search_agents")
         .unwrap();
+    let parameters = &search["function"]["parameters"];
     assert_eq!(
-        search["function"]["parameters"]["properties"]["_task_description"]["type"],
+        parameters["properties"]["_task_description"]["type"],
         "string"
     );
-    assert!(!search["function"]["parameters"]["required"]
+    assert!(!parameters["required"]
         .as_array()
         .is_some_and(|fields| fields.contains(&json!("_task_description"))));
-    let next: Value = requests[1].body_json().unwrap();
-    let replayed = next["messages"]
+    let replayed = requests[1]["messages"]
         .as_array()
         .unwrap()
         .iter()
@@ -394,23 +229,9 @@ async fn task_descriptions_survive_actual_schema_stream_storage_live_reload_and_
     let args: Value =
         serde_json::from_str(replayed[0]["function"]["arguments"].as_str().unwrap()).unwrap();
     assert_eq!(args["_task_description"], "Inspect\n local files");
-    let snapshot = db::get_history_snapshot(&state.pool, &agent.id)
-        .await
-        .unwrap()
-        .unwrap();
-    let tail_start = snapshot.revision.own_seq_at(1).unwrap();
-    db::commit_history_compaction_with_tail(
-        &state.pool,
-        &snapshot.revision,
-        &ChatMessage::assistant("retained prefix"),
-        db::HistoryCompactionMode::PrefixKeepTail {
-            tail_start_seq: tail_start,
-        },
-        &snapshot.messages[1..],
-    )
-    .await
-    .unwrap();
-    let compacted = rest_history(&app, &agent.id, &cookie).await;
+
+    compact_keep_tail(&state.pool, &agent.id, "retained prefix").await;
+    let compacted = history(&api, &agent.id).await;
     assert_eq!(compacted[0]["origin"], "compaction");
     assert!(compacted
         .iter()
@@ -419,12 +240,8 @@ async fn task_descriptions_survive_actual_schema_stream_storage_live_reload_and_
 
 #[tokio::test]
 async fn actual_compaction_commit_is_runtime_origin_without_changing_model_summary() {
-    let (app, state) =
-        crate::common::test_app_with_config_and_state(crate::common::test_config()).await;
-    let cookie = crate::common::make_test_cookie(&app, "compaction-user")
-        .await
-        .unwrap();
-    let agent = crate::common::create_test_agent(&state.pool, "compact-agent", None).await;
+    let (api, state) = app("compaction-user").await;
+    let agent = create_test_agent(&state.pool, "compact-agent", None).await;
     db::append_history_message(
         &state.pool,
         &agent.id,
@@ -435,8 +252,15 @@ async fn actual_compaction_commit_is_runtime_origin_without_changing_model_summa
     .await
     .unwrap();
     let server = MockServer::start().await;
-    Mock::given(method("POST")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"id":"fixture","object":"chat.completion","model":"gpt-4o","choices":[{"index":0,"message":{"role":"assistant","content":"Retained summary private to context."},"finish_reason":"stop"}]}))).expect(1).mount(&server).await;
-    let ctx = executor(&state, format!("{}/", server.uri()));
+    let summary = json!({"id":"fixture","object":"chat.completion","model":"gpt-4o",
+        "choices":[{"index":0,"message":{"role":"assistant",
+        "content":"Retained summary private to context."},"finish_reason":"stop"}]});
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(summary))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let ctx = executor(&state, &server);
     let mut rx = state.events.subscribe();
     saturn::context::compact_history(
         &state.pool,
@@ -451,25 +275,23 @@ async fn actual_compaction_commit_is_runtime_origin_without_changing_model_summa
     )
     .await
     .unwrap();
-    let rows = rest_history(&app, &agent.id, &cookie).await;
+
+    let rows = history(&api, &agent.id).await;
     assert_eq!(rows.len(), 1);
-    println!(
-        "next16-json {}",
-        json!({"case":"compaction", "entry":rows[0]})
-    );
     assert_eq!(rows[0]["origin"], "compaction");
     assert_eq!(rows[0]["from"], "system");
     assert!(rows[0]["content"]
         .to_string()
         .contains("Retained summary private to context."));
-    let mut completed = false;
-    while let Ok(event) = rx.try_recv() {
-        if let SystemEvent::CompactionCompleted { agent_id, .. } = event {
-            assert_eq!(agent_id, agent.id);
-            completed = true;
-        }
-    }
-    assert!(completed);
+    let completed: Vec<String> = drain(&mut rx)
+        .into_iter()
+        .filter_map(|event| match event {
+            SystemEvent::CompactionCompleted { agent_id, .. } => Some(agent_id),
+            _ => None,
+        })
+        .collect();
+    assert!(!completed.is_empty(), "CompactionCompleted emitted");
+    assert!(completed.iter().all(|id| *id == agent.id));
     let canonical = db::get_history_messages(&state.pool, &agent.id)
         .await
         .unwrap();
@@ -486,196 +308,135 @@ async fn integration(
     kind: &str,
     config: Value,
 ) -> db::Integration {
-    let node = db::create_integration(
-        pool,
-        kind,
-        kind,
-        &format!("fixture-{kind}"),
-        &config.to_string(),
-        true,
-        "self_only",
-        "agent",
-        &agent.id,
-    )
-    .await
-    .unwrap();
-    db::create_agent_integration(pool, &agent.id, &node.id)
-        .await
-        .unwrap();
-    node
+    let title = format!("fixture-{kind}");
+    attached_integration(pool, &agent.id, kind, &title, config).await
+}
+
+async fn fire_trigger(kind: &str, api: &Api, state: &AppState, agent: &db::Agent) {
+    let pool = &state.pool;
+    let due = chrono::Utc::now().timestamp() - 1;
+    match kind {
+        "schedule" => {
+            let config = json!({"cron":"0 * * * * *","message":"trigger fixture",
+                "ephemeral":false,"enabled":true});
+            let node = integration(pool, agent, kind, config).await;
+            db::set_integration_next_fire_at(pool, &node.id, due)
+                .await
+                .unwrap();
+            let fired = saturn::scheduler::tick(
+                pool,
+                &state.events,
+                &state.interrupt_map,
+                &state.config.workspace,
+            )
+            .await
+            .unwrap();
+            assert_eq!(fired, 1);
+        }
+        "watcher" => {
+            let config = json!({"poll_command":"printf synthetic-trigger","interval_seconds":60,
+                "on_fire_message":"trigger fixture: {{output}}","timeout_seconds":5,
+                "persistent":true,"enabled":true});
+            let node = integration(pool, agent, kind, config).await;
+            db::set_integration_next_fire_at(pool, &node.id, due)
+                .await
+                .unwrap();
+            let mut config = (*state.config).clone();
+            config.workspace.enabled = false;
+            let sandbox = Arc::new(saturn::tools::sandbox::SandboxPolicy {
+                enabled: false,
+                allowed_roots: Vec::new(),
+            });
+            let fired = saturn::watcher::WatcherRuntime::new()
+                .tick(
+                    pool,
+                    &state.events,
+                    &Arc::new(config),
+                    &sandbox,
+                    &state.credential_key,
+                    &state.interrupt_map,
+                )
+                .await
+                .unwrap();
+            assert_eq!(fired, 1);
+            wait_until("watcher delivers its message", WAIT_DEADLINE, || async {
+                let batch = db::get_next_message_batch(pool, &agent.id, None).await;
+                !batch.unwrap().is_empty()
+            })
+            .await;
+        }
+        "webhook" => {
+            let config = json!({"context_prefix":"trigger fixture"});
+            let node = integration(pool, agent, kind, config).await;
+            db::set_webhook_token(pool, &node.id, "synthetic-origin-webhook")
+                .await
+                .unwrap();
+            let request = Request::builder()
+                .method(Method::POST)
+                .uri("/webhooks/synthetic-origin-webhook")
+                .body(Body::from("synthetic-trigger"))
+                .unwrap();
+            Api::anon(&api.app)
+                .send(request)
+                .await
+                .is(StatusCode::ACCEPTED);
+        }
+        _ => unreachable!(),
+    }
 }
 
 #[tokio::test]
 async fn actual_trigger_producers_keep_origin_through_delivery_storage_live_and_rest() {
     for kind in ["schedule", "watcher", "webhook"] {
-        let (app, state) =
-            crate::common::test_app_with_config_and_state(crate::common::test_config()).await;
-        let cookie = crate::common::make_test_cookie(&app, "trigger-user")
-            .await
-            .unwrap();
-        let agent =
-            crate::common::create_test_agent(&state.pool, &format!("{kind}-recipient"), None).await;
+        let (api, state) = app("trigger-user").await;
+        let title = format!("{kind}-recipient");
+        let agent = create_test_agent(&state.pool, &title, None).await;
         let mut rx = state.events.subscribe();
-        match kind {
-            "schedule" => {
-                let node = integration(&state.pool, &agent, kind, json!({"cron":"0 * * * * *","message":"trigger fixture","ephemeral":false,"enabled":true})).await;
-                db::set_integration_next_fire_at(
-                    &state.pool,
-                    &node.id,
-                    chrono::Utc::now().timestamp() - 1,
-                )
-                .await
-                .unwrap();
-                assert_eq!(
-                    saturn::scheduler::tick(
-                        &state.pool,
-                        &state.events,
-                        &state.interrupt_map,
-                        &state.config.workspace
-                    )
-                    .await
-                    .unwrap(),
-                    1
-                );
-            }
-            "watcher" => {
-                let node = integration(&state.pool, &agent, kind, json!({"poll_command":"printf synthetic-trigger","interval_seconds":60,"on_fire_message":"trigger fixture: {{output}}","timeout_seconds":5,"persistent":true,"enabled":true})).await;
-                db::set_integration_next_fire_at(
-                    &state.pool,
-                    &node.id,
-                    chrono::Utc::now().timestamp() - 1,
-                )
-                .await
-                .unwrap();
-                let mut config = (*state.config).clone();
-                config.workspace.enabled = false;
-                let sandbox = Arc::new(saturn::tools::sandbox::SandboxPolicy {
-                    enabled: false,
-                    allowed_roots: Vec::new(),
-                });
-                assert_eq!(
-                    saturn::watcher::WatcherRuntime::new()
-                        .tick(
-                            &state.pool,
-                            &state.events,
-                            &Arc::new(config),
-                            &sandbox,
-                            &state.credential_key,
-                            &state.interrupt_map
-                        )
-                        .await
-                        .unwrap(),
-                    1
-                );
-                tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                    loop {
-                        if !db::get_next_message_batch(&state.pool, &agent.id, None)
-                            .await
-                            .unwrap()
-                            .is_empty()
-                        {
-                            break;
-                        }
-                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                    }
-                })
-                .await
-                .unwrap();
-            }
-            "webhook" => {
-                let node = integration(
-                    &state.pool,
-                    &agent,
-                    kind,
-                    json!({"context_prefix":"trigger fixture"}),
-                )
-                .await;
-                db::set_webhook_token(&state.pool, &node.id, "synthetic-origin-webhook")
-                    .await
-                    .unwrap();
-                let response = app
-                    .clone()
-                    .oneshot(
-                        Request::builder()
-                            .method(Method::POST)
-                            .uri("/webhooks/synthetic-origin-webhook")
-                            .body(Body::from("synthetic-trigger"))
-                            .unwrap(),
-                    )
-                    .await
-                    .unwrap();
-                assert_eq!(response.status(), StatusCode::ACCEPTED);
-            }
-            _ => unreachable!(),
-        }
+        fire_trigger(kind, &api, &state, &agent).await;
+
         let message = db::get_next_message_batch(&state.pool, &agent.id, None)
             .await
             .unwrap()
             .remove(0);
-        assert_eq!(message.sender, db::MessageSender::System);
+        assert_eq!(message.sender, db::MessageSender::System, "{kind}");
         assert!(message.payload.starts_with(&format!("[trigger:{kind}:")));
-        let mut sent = false;
-        while let Ok(event) = rx.try_recv() {
-            if let SystemEvent::MessageSent { id, sender, .. } = event {
-                assert_eq!(id, message.id);
-                assert_eq!(sender, db::MessageSender::System);
-                sent = true;
-            }
-        }
-        assert!(sent);
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .respond_with(ToolScript {
-                rounds: 0,
-                parallel: 0,
-                requests: Default::default(),
-                labels: false,
+        let sent: Vec<_> = drain(&mut rx)
+            .into_iter()
+            .filter_map(|event| match event {
+                SystemEvent::MessageSent { id, sender, .. } => Some((id, sender)),
+                _ => None,
             })
-            .expect(1)
-            .mount(&server)
-            .await;
-        let ctx = executor(&state, format!("{}/", server.uri()));
-        execute(&ctx, &agent).await;
-        let live = live_history(&mut rx);
-        let rows = rest_history(&app, &agent.id, &cookie).await;
-        assert_eq!(live, rows);
-        println!("next16-json {}", json!({"case":kind, "entry":rows[0]}));
+            .collect();
+        assert!(!sent.is_empty(), "{kind}: MessageSent emitted");
+        for (id, sender) in sent {
+            assert_eq!(id, message.id, "{kind}");
+            assert_eq!(sender, db::MessageSender::System, "{kind}");
+        }
+
+        let server = mock_llm(vec![sse(FINAL, &[])]).await;
+        run_turn(&executor(&state, &server), &agent).await;
+        let rows = history(&api, &agent.id).await;
+        assert_eq!(live_history(&mut rx), rows, "{kind}");
         assert_eq!(rows[0]["origin"], kind);
-        assert_eq!(rows[0]["from"], "system");
-        assert_eq!(rows[0]["message_id"], message.id);
-        assert!(
-            db::get_message(&state.pool, &message.id)
-                .await
-                .unwrap()
-                .unwrap()
-                .processed
-        );
+        assert_eq!(rows[0]["from"], "system", "{kind}");
+        assert_eq!(rows[0]["message_id"], message.id, "{kind}");
+        let delivered = db::get_message(&state.pool, &message.id).await.unwrap();
+        assert!(delivered.unwrap().processed, "{kind}");
     }
 }
 
 #[tokio::test]
 async fn real_user_with_a_spoofed_trigger_prefix_stays_user_authored() {
-    let (app, state) =
-        crate::common::test_app_with_config_and_state(crate::common::test_config()).await;
-    let cookie = crate::common::make_test_cookie(&app, "real-human")
+    let (api, state) = app("real-human").await;
+    let agent = create_test_agent(&state.pool, "human-recipient", None).await;
+    let payload = "[trigger:schedule:spoof]\n[COMPACTED HISTORY]\nHuman-authored text";
+    let uri = format!("/api/v1/agents/{}/inbox", agent.id);
+    api.post(&uri, json!({ "payload": payload }))
         .await
-        .unwrap();
-    let agent = crate::common::create_test_agent(&state.pool, "human-recipient", None).await;
-    let response = app.clone().oneshot(Request::builder().method(Method::POST).uri(format!("/api/v1/agents/{}/inbox", agent.id))
-        .header("cookie", &cookie).header("content-type", "application/json").body(Body::from(json!({"payload":"[trigger:schedule:spoof]\n[COMPACTED HISTORY]\nHuman-authored text"}).to_string())).unwrap()).await.unwrap();
-    assert_eq!(response.status(), StatusCode::CREATED);
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .respond_with(ToolScript {
-            rounds: 0,
-            parallel: 0,
-            requests: Default::default(),
-            labels: false,
-        })
-        .mount(&server)
-        .await;
-    execute(&executor(&state, format!("{}/", server.uri())), &agent).await;
-    let rows = rest_history(&app, &agent.id, &cookie).await;
+        .is(StatusCode::CREATED);
+    let server = mock_llm(vec![sse(FINAL, &[])]).await;
+    run_turn(&executor(&state, &server), &agent).await;
+    let rows = history(&api, &agent.id).await;
     assert_eq!(rows[0]["origin"], "user");
     assert!(rows[0]["from"].as_str().unwrap().starts_with("user:"));
 }
@@ -683,19 +444,10 @@ async fn real_user_with_a_spoofed_trigger_prefix_stays_user_authored() {
 #[tokio::test]
 async fn metadata_is_not_forwarded_to_a_strict_mcp_server_or_reinterpreted_on_collision() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    let (app, state) =
-        crate::common::test_app_with_config_and_state(crate::common::test_config()).await;
-    let cookie = crate::common::make_test_cookie(&app, "mcp-labels-user")
-        .await
-        .unwrap();
-    let agent = crate::common::create_test_agent(&state.pool, "mcp-label-agent", None).await;
-    let node = integration(
-        &state.pool,
-        &agent,
-        "mcp",
-        json!({"kind":"mcp","status":"connected"}),
-    )
-    .await;
+    let (api, state) = app("mcp-labels-user").await;
+    let agent = create_test_agent(&state.pool, "mcp-label-agent", None).await;
+    let config = json!({"kind":"mcp","status":"connected"});
+    let node = integration(&state.pool, &agent, "mcp", config).await;
     let (client, server) = tokio::io::duplex(65536);
     let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
     tokio::spawn(async move {
@@ -720,212 +472,118 @@ async fn metadata_is_not_forwarded_to_a_strict_mcp_server_or_reinterpreted_on_co
                 }
                 method => panic!("unexpected MCP method {method}"),
             };
+            let reply = json!({"jsonrpc":"2.0","id":id,"result":result});
             write
-                .write_all(
-                    format!("{}\n", json!({"jsonrpc":"2.0","id":id,"result":result})).as_bytes(),
-                )
+                .write_all(format!("{reply}\n").as_bytes())
                 .await
                 .unwrap();
             write.flush().await.unwrap();
         }
     });
+    let spec = saturn::mcp::McpServerSpec {
+        integration_id: node.id.clone(),
+        command: "unused".into(),
+        args: vec![],
+        env: Default::default(),
+    };
     state
         .mcp
-        .register_with_transport(
-            saturn::mcp::McpServerSpec {
-                integration_id: node.id.clone(),
-                command: "unused".into(),
-                args: vec![],
-                env: Default::default(),
-            },
-            client,
-        )
+        .register_with_transport(spec, client)
         .await
         .unwrap();
-    let server = MockServer::start().await;
-    let names = [
-        format!("mcp_{}_inspect", node.title),
-        format!("mcp_{}_collision", node.title),
-    ];
+    let inspect = format!("mcp_{}_inspect", node.title);
+    let collision = format!("mcp_{}_collision", node.title);
+    let labelled = json!({"text":"unchanged","_task_description":"Inspect fixture"});
     let first = sse(
         "",
         &[
-            call(
-                0,
-                "mcp-label",
-                &names[0],
-                json!({"text":"unchanged","_task_description":"Inspect fixture"}),
-            ),
+            call(0, "mcp-label", &inspect, labelled),
             call(
                 1,
                 "mcp-collision",
-                &names[1],
+                &collision,
                 json!({"_task_description":7}),
             ),
         ],
     );
-    let count = Arc::new(AtomicUsize::new(0));
-    Mock::given(method("POST"))
-        .respond_with(move |_: &ModelRequest| {
-            let turn = count.fetch_add(1, Ordering::SeqCst);
-            ResponseTemplate::new(200)
-                .insert_header("content-type", "text/event-stream")
-                .set_body_string(if turn == 0 {
-                    first.clone()
-                } else {
-                    sse("done", &[])
-                })
-        })
-        .expect(2)
-        .mount(&server)
-        .await;
-    crate::common::create_test_message(&state.pool, &agent.id, "MCP fixture").await;
-    execute(&executor(&state, format!("{}/", server.uri())), &agent).await;
+    let server = mock_llm(vec![first, sse("done", &[])]).await;
+    create_test_message(&state.pool, &agent.id, "MCP fixture").await;
+    run_turn(&executor(&state, &server), &agent).await;
+
     let first = received.recv().await.unwrap();
     let second = received.recv().await.unwrap();
     assert_eq!(first["arguments"], json!({"text":"unchanged"}));
     assert_eq!(second["arguments"], json!({"_task_description":7}));
-    let rows = rest_history(&app, &agent.id, &cookie).await;
-    let calls = rows[1]["content"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|part| part.get("ToolCall"))
-        .collect::<Vec<_>>();
+    let rows = history(&api, &agent.id).await;
+    let calls = tool_calls(&rows[1]);
     assert_eq!(calls[0]["task_description"], "Inspect fixture");
     assert!(calls[1].get("task_description").is_none());
 }
 
 #[tokio::test]
 async fn priority_handoff_status_tracks_actual_dispatcher_idle_and_next_claim() {
-    use saturn::db::AgentStatus;
-    let (app, state) =
-        crate::common::test_app_with_config_and_state(crate::common::test_config()).await;
-    let cookie = crate::common::make_test_cookie(&app, "priority-user")
-        .await
-        .unwrap();
-    let agent = crate::common::create_test_agent(&state.pool, "priority-recipient", None).await;
-    sqlx::query("UPDATE agents SET model = ? WHERE id = ?")
-        .bind(MODEL)
-        .bind(&agent.id)
-        .execute(&state.pool)
-        .await
-        .unwrap();
+    let (api, state) = app("priority-user").await;
+    let agent = create_test_agent(&state.pool, "priority-recipient", None).await;
+    exec(
+        &state.pool,
+        "UPDATE agents SET model = ? WHERE id = ?",
+        &[MODEL, &agent.id],
+    )
+    .await;
     let count = Arc::new(AtomicUsize::new(0));
     let requests = count.clone();
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .respond_with(move |_: &ModelRequest| {
-            let round = requests.fetch_add(1, Ordering::SeqCst);
+            let delay = match requests.fetch_add(1, Ordering::SeqCst) {
+                0 => 10_000,
+                _ => 200,
+            };
             ResponseTemplate::new(200)
                 .insert_header("content-type", "text/event-stream")
                 .set_body_string(sse("Priority response completed.", &[]))
-                .set_delay(std::time::Duration::from_millis(if round == 0 {
-                    10_000
-                } else {
-                    200
-                }))
+                .set_delay(Duration::from_millis(delay))
         })
         .expect(2)
         .mount(&server)
         .await;
-    let ctx = executor(&state, format!("{}/", server.uri()));
+    let ctx = executor(&state, &server);
     let mut config = (*state.config).clone();
     config.dispatcher.poll_interval_ms = 200;
     config.skills.enabled = false;
     config.context = ctx.context_config.clone();
-    let deps = saturn::dispatcher::DispatcherDeps {
-        pool: state.pool.clone(),
-        config: Arc::new(config),
-        events: state.events.clone(),
-        sandbox: ctx.sandbox.clone(),
-        protected_paths: ctx.protected_paths.clone(),
-        client: ctx.client.clone(),
-        interrupt_map: state.interrupt_map.clone(),
-        resolved_tiers: Arc::new(std::sync::RwLock::new((*ctx.resolved_tiers).clone())),
-        credential_key: state.credential_key.clone(),
-        mcp: state.mcp.clone(),
-        demos: state.demos.clone(),
-        watcher: saturn::watcher::WatcherRuntime::new(),
-        dispatcher_control: state.dispatcher_control.clone(),
-        dispatcher_cap: state.dispatcher_cap.clone(),
-        provider_keys: ctx.provider_keys.clone(),
-        models_overrides: ctx.models_overrides.clone(),
-        model_context: state.model_context.clone(),
-        discovered_models: state.discovered_models.clone(),
-        user_store: state.user_store.clone(),
-    };
+    let deps = dispatcher_deps(&state, &ctx, config);
     let mut rx = state.events.subscribe();
-    crate::common::create_test_message(&state.pool, &agent.id, "First delayed model request").await;
+    create_test_message(&state.pool, &agent.id, "First delayed model request").await;
     let dispatcher = tokio::spawn(saturn::dispatcher::run_dispatcher(deps));
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while count.load(Ordering::SeqCst) == 0 {
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
+    wait_until("first model request", WAIT_DEADLINE, || async {
+        count.load(Ordering::SeqCst) > 0
     })
-    .await
-    .unwrap();
-    assert_eq!(
-        db::get_agent(&state.pool, &agent.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .status,
-        AgentStatus::Executing
-    );
-    let response = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri(format!("/api/v1/agents/{}/priority", agent.id))
-                .header("cookie", &cookie)
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    json!({"payload":"Priority followup"}).to_string(),
-                ))
-                .unwrap(),
-        )
+    .await;
+    let status = agent_row(&state.pool, &agent.id).await.status;
+    assert_eq!(status, AgentStatus::Executing);
+    let uri = format!("/api/v1/agents/{}/priority", agent.id);
+    api.post(&uri, json!({"payload":"Priority followup"}))
         .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::CREATED);
+        .is(StatusCode::CREATED);
+
     let mut statuses = Vec::new();
-    tokio::time::timeout(std::time::Duration::from_secs(8), async {
-        loop {
-            match rx.recv().await.unwrap() {
-                SystemEvent::AgentStatusChanged { id, status } if id == agent.id => {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while statuses != ["executing", "idle", "executing", "idle"] {
+            if let SystemEvent::AgentStatusChanged { id, status } = rx.recv().await.unwrap() {
+                if id == agent.id {
                     statuses.push(status);
-                    if statuses == ["executing", "idle", "executing", "idle"] {
-                        break;
-                    }
                 }
-                _ => {}
             }
         }
     })
     .await
-    .unwrap();
-    println!(
-        "next16-json {}",
-        json!({"case":"priority_lifecycle", "statuses":statuses})
-    );
-    assert_eq!(statuses, ["executing", "idle", "executing", "idle"]);
-    assert_eq!(
-        db::get_agent(&state.pool, &agent.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .status,
-        AgentStatus::Idle
-    );
-    let pending: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM messages WHERE to_agent = ? AND processed = 0")
-            .bind(&agent.id)
-            .fetch_one(&state.pool)
-            .await
-            .unwrap();
-    assert_eq!(pending, 0);
-    let rows = rest_history(&app, &agent.id, &cookie).await;
+    .unwrap_or_else(|_| panic!("status sequence stalled at {statuses:?}"));
+    let status = agent_row(&state.pool, &agent.id).await.status;
+    assert_eq!(status, AgentStatus::Idle);
+    let sql = "SELECT COUNT(*) FROM messages WHERE to_agent = ? AND processed = 0";
+    assert_eq!(scalar::<i64>(&state.pool, sql, &[&agent.id]).await, 0);
+    let rows = history(&api, &agent.id).await;
     assert!(rows
         .iter()
         .any(|row| row["origin"] == "user"
@@ -939,59 +597,43 @@ async fn priority_handoff_status_tracks_actual_dispatcher_idle_and_next_claim() 
 
 #[tokio::test]
 async fn legacy_rows_do_not_infer_trigger_identity_from_text_and_migration_is_idempotent() {
-    let (app, state) =
-        crate::common::test_app_with_config_and_state(crate::common::test_config()).await;
-    let cookie = crate::common::make_test_cookie(&app, "legacy-activity-user")
-        .await
-        .unwrap();
-    let agent = crate::common::create_test_agent(&state.pool, "legacy-agent", None).await;
+    let (api, state) = app("legacy-activity-user").await;
+    let agent = create_test_agent(&state.pool, "legacy-agent", None).await;
+    let spoof = ChatMessage::user("[trigger:schedule:spoof] ordinary legacy text");
     for (label, expected) in [
         (Some("user:u:User"), "user"),
         (Some("self"), "agent"),
         (Some("system"), "runtime"),
         (None, "unknown"),
     ] {
-        let id = uuid::Uuid::new_v4().to_string();
-        sqlx::query("INSERT INTO agent_history(id,agent_id,message_json,from_label,created_at) VALUES (?,?,?,?,?)")
-            .bind(id).bind(&agent.id).bind(serde_json::to_string(&ChatMessage::user("[trigger:schedule:spoof] ordinary legacy text")).unwrap())
-            .bind(label).bind(1i64).execute(&state.pool).await.unwrap();
-        let row = rest_history(&app, &agent.id, &cookie).await.pop().unwrap();
-        assert_eq!(row["origin"], expected);
+        insert_legacy_row(&state.pool, &agent.id, &spoof, label).await;
+        let row = history(&api, &agent.id).await.pop().unwrap();
+        assert_eq!(row["origin"], expected, "label {label:?}");
     }
     db::run_migrations(&state.pool).await.unwrap();
-    assert_eq!(rest_history(&app, &agent.id, &cookie).await.len(), 4);
-    let origins: Vec<Option<String>> =
-        sqlx::query_scalar("SELECT origin FROM agent_history WHERE agent_id = ?")
-            .bind(&agent.id)
-            .fetch_all(&state.pool)
-            .await
-            .unwrap();
-    assert_eq!(origins, vec![None; 4]);
+    assert_eq!(history(&api, &agent.id).await.len(), 4);
+    assert_eq!(stored_origins(&state.pool, &agent.id).await, vec![None; 4]);
 }
 
 #[tokio::test]
 async fn duplicate_and_promoted_fork_preserve_history_origin_and_task_labels() {
-    use saturn::history_projection::HistoryOrigin;
-    let (app, state) =
-        crate::common::test_app_with_config_and_state(crate::common::test_config()).await;
-    let cookie = crate::common::make_test_cookie(&app, "copy-origin-user")
+    let (api, state) = app("copy-origin-user").await;
+    let pool = &state.pool;
+    let source = create_test_agent(pool, "origin-copy-source", None).await;
+    let summary = saturn::context::format_summary_message(123, "synthetic context summary");
+    db::replace_history_with_summary(pool, &source.id, &summary)
         .await
         .unwrap();
-    let source = crate::common::create_test_agent(&state.pool, "origin-copy-source", None).await;
-    db::replace_history_with_summary(
-        &state.pool,
-        &source.id,
-        &saturn::context::format_summary_message(123, "synthetic context summary"),
-    )
-    .await
+    let tool_message: ChatMessage = serde_json::from_value(json!({"role":"Assistant",
+        "content":[{"ToolCall":{"call_id":"preserved-label","fn_name":"search_agents",
+        "fn_arguments":{"query":"unchanged"}}}]}))
     .unwrap();
-    let tool_message: ChatMessage = serde_json::from_value(json!({"role":"Assistant","content":[{"ToolCall":{"call_id":"preserved-label","fn_name":"search_agents","fn_arguments":{"query":"unchanged"}}}]})).unwrap();
     let labels = std::collections::HashMap::from([(
         "preserved-label".to_string(),
         "Inspect active agents".to_string(),
     )]);
     let row = db::append_history_activity(
-        &state.pool,
+        pool,
         &source.id,
         &tool_message,
         None,
@@ -1001,97 +643,60 @@ async fn duplicate_and_promoted_fork_preserve_history_origin_and_task_labels() {
     )
     .await
     .unwrap();
-    let duplicate =
-        db::duplicate_persistent_agent(&state.pool, &source, "origin-copy-duplicate", None)
-            .await
-            .unwrap();
-    let copied = rest_history(&app, &duplicate.id, &cookie).await;
-    assert_eq!(
-        copied
-            .iter()
-            .map(|row| row["origin"].as_str().unwrap())
-            .collect::<Vec<_>>(),
-        ["compaction", "agent", "runtime"]
-    );
-    assert!(copied[1]["content"]
-        .to_string()
-        .contains("Inspect active agents"));
-    let fork = db::create_ephemeral_agent(
-        &state.pool,
-        "origin-copy-fork",
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        &source.id,
-        Some(row.seq),
-    )
-    .await
-    .unwrap();
-    db::append_history_activity(
-        &state.pool,
-        &fork.id,
-        &saturn::context::format_summary_message(45, "fork summary"),
-        None,
-        Some("system"),
-        Some(HistoryOrigin::Compaction),
-        &Default::default(),
-    )
-    .await
-    .unwrap();
-    db::append_history_activity(
-        &state.pool,
-        &fork.id,
-        &ChatMessage::user("[trigger:schedule:copy] synthetic"),
-        None,
-        Some("system"),
-        Some(HistoryOrigin::Schedule),
-        &Default::default(),
-    )
-    .await
-    .unwrap();
-    let promoted = db::materialize_persistent_fork(&state.pool, &fork, "origin-copy-promoted")
+    let origins = |rows: &[Value]| -> Vec<String> {
+        let origins = rows.iter().map(|row| row["origin"].as_str().unwrap());
+        origins.map(str::to_owned).collect()
+    };
+
+    let duplicate = db::duplicate_persistent_agent(pool, &source, "origin-copy-duplicate", None)
         .await
         .unwrap();
-    let copied = rest_history(&app, &promoted.id, &cookie).await;
-    assert_eq!(
-        copied
-            .iter()
-            .map(|row| row["origin"].as_str().unwrap())
-            .collect::<Vec<_>>(),
-        ["compaction", "agent", "compaction", "schedule", "runtime"]
-    );
+    let copied = history(&api, &duplicate.id).await;
+    assert_eq!(origins(&copied), ["compaction", "agent", "runtime"]);
     assert!(copied[1]["content"]
         .to_string()
         .contains("Inspect active agents"));
-    let raw: Vec<Option<String>> =
-        sqlx::query_scalar("SELECT origin FROM agent_history WHERE agent_id = ? ORDER BY seq")
-            .bind(&promoted.id)
-            .fetch_all(&state.pool)
-            .await
-            .unwrap();
-    assert_eq!(
-        raw,
-        [
-            Some("compaction".into()),
-            Some("agent".into()),
-            Some("compaction".into()),
-            Some("schedule".into()),
-            Some("runtime".into())
-        ]
-    );
+
+    let fork = fork(pool, "origin-copy-fork", &source, Some(row.seq)).await;
+    for (message, origin) in [
+        (
+            saturn::context::format_summary_message(45, "fork summary"),
+            HistoryOrigin::Compaction,
+        ),
+        (
+            ChatMessage::user("[trigger:schedule:copy] synthetic"),
+            HistoryOrigin::Schedule,
+        ),
+    ] {
+        db::append_history_activity(
+            pool,
+            &fork.id,
+            &message,
+            None,
+            Some("system"),
+            Some(origin),
+            &Default::default(),
+        )
+        .await
+        .unwrap();
+    }
+    let promoted = db::materialize_persistent_fork(pool, &fork, "origin-copy-promoted")
+        .await
+        .unwrap();
+    let copied = history(&api, &promoted.id).await;
+    let expected = ["compaction", "agent", "compaction", "schedule", "runtime"];
+    assert_eq!(origins(&copied), expected);
+    assert!(copied[1]["content"]
+        .to_string()
+        .contains("Inspect active agents"));
+    let expected: Vec<_> = expected.iter().map(|o| Some(o.to_string())).collect();
+    assert_eq!(stored_origins(pool, &promoted.id).await, expected);
 }
 
 #[tokio::test]
 async fn pre_origin_compaction_projection_is_conservative_and_keeps_canonical_context() {
-    let (app, state) =
-        crate::common::test_app_with_config_and_state(crate::common::test_config()).await;
-    let cookie = crate::common::make_test_cookie(&app, "legacy-summary-user")
-        .await
-        .unwrap();
-    let agent = crate::common::create_test_agent(&state.pool, "legacy-summary-agent", None).await;
+    let (api, state) = app("legacy-summary-user").await;
+    let agent = create_test_agent(&state.pool, "legacy-summary-agent", None).await;
     let summary = saturn::context::format_summary_message(123, "Legacy private context summary.");
     let older = ChatMessage::assistant(
         "[COMPACTED HISTORY - 42 tokens compressed to summary]\n\nOlder private summary.",
@@ -1110,11 +715,9 @@ async fn pre_origin_compaction_projection_is_conservative_and_keeps_canonical_co
         (&ChatMessage::assistant("[COMPACTED HISTORY - not-a-number tokens compressed to summary]\n\nNot a canonical marker"), Some("system"), "runtime"),
         (&ChatMessage::assistant("Ordinary runtime notice"), Some("system"), "runtime"),
     ] {
-        let id = uuid::Uuid::new_v4().to_string();
-        sqlx::query("INSERT INTO agent_history(id,agent_id,message_json,from_label,created_at) VALUES (?,?,?,?,?)")
-            .bind(id).bind(&agent.id).bind(serde_json::to_string(message).unwrap()).bind(label).bind(1i64)
-            .execute(&state.pool).await.unwrap();
-        assert_eq!(rest_history(&app, &agent.id, &cookie).await.last().unwrap()["origin"], expected);
+        insert_legacy_row(&state.pool, &agent.id, message, label).await;
+        let row = history(&api, &agent.id).await.pop().unwrap();
+        assert_eq!(row["origin"], expected, "{label:?}: {message:?}");
     }
     // The canonical role/content are not rewritten by the display projection.
     let canonical = db::get_history_messages(&state.pool, &agent.id)
@@ -1130,17 +733,14 @@ async fn pre_origin_compaction_projection_is_conservative_and_keeps_canonical_co
         &summary,
         None,
         Some("system"),
-        Some(saturn::history_projection::HistoryOrigin::Runtime),
+        Some(HistoryOrigin::Runtime),
         &Default::default(),
     )
     .await
     .unwrap();
+    assert_eq!(row.origin, HistoryOrigin::Runtime);
     assert_eq!(
-        row.origin,
-        saturn::history_projection::HistoryOrigin::Runtime
-    );
-    assert_eq!(
-        rest_history(&app, &agent.id, &cookie).await.last().unwrap()["origin"],
+        history(&api, &agent.id).await.last().unwrap()["origin"],
         "runtime",
         "explicit origin wins over a quoted marker"
     );
@@ -1148,40 +748,32 @@ async fn pre_origin_compaction_projection_is_conservative_and_keeps_canonical_co
 
 #[tokio::test]
 async fn integration_embed_refs_are_canonical_and_survive_history_reload() {
-    use crate::common::{self, create_test_agent};
-
-    let (app, state) = common::test_app_with_config_and_state(common::test_config()).await;
-    let cookie = common::make_test_cookie(&app, "embed-owner").await.unwrap();
-    let agent = create_test_agent(&state.pool, "embed-agent", None).await;
-    let other = create_test_agent(&state.pool, "other-integrations", None).await;
-    async fn create(pool: &sqlx::SqlitePool, agent_id: &str, name: &str) -> db::Integration {
-        let config = json!({
-            "server_kind": "http", "server_target": "https://example.test/private",
-            "status": "needs_authorization", "credential_status": "n_a", "auth": "oauth"
-        });
-        db::create_attached_integration(
-            pool,
-            &db::NewAttachedIntegration::by_agent("mcp", name, &config.to_string(), agent_id),
-        )
-        .await
-        .unwrap()
-    }
-    let chosen = create(&state.pool, &agent.id, "canonical").await;
-    let extra = create(&state.pool, &agent.id, "extra").await;
-    let unrelated = create(&state.pool, &other.id, "unrelated").await;
+    let (api, state) = app("embed-owner").await;
+    let pool = &state.pool;
+    let agent = create_test_agent(pool, "embed-agent", None).await;
+    let other = create_test_agent(pool, "other-integrations", None).await;
+    let config = json!({
+        "server_kind": "http", "server_target": "https://example.test/private",
+        "status": "needs_authorization", "credential_status": "n_a", "auth": "oauth"
+    });
+    let create = |agent_id: String, name: &'static str| {
+        let config = config.clone();
+        async move { attached_integration(pool, &agent_id, "mcp", name, config).await }
+    };
+    let chosen = create(agent.id.clone(), "canonical").await;
+    let extra = create(agent.id.clone(), "extra").await;
+    let unrelated = create(other.id.clone(), "unrelated").await;
     let rows_uri = format!("/api/v1/agents/{}/integration-embeds", agent.id);
-    let get_rows = |cookie: &str| app.clone().oneshot(common::get_req(&rows_uri, cookie));
-    assert_eq!(
-        get_rows("").await.unwrap().status(),
-        StatusCode::UNAUTHORIZED
-    );
-    let embeds = common::body_json(get_rows(&cookie).await.unwrap()).await;
+    Api::anon(&api.app)
+        .get(&rows_uri)
+        .await
+        .is(StatusCode::UNAUTHORIZED);
+    let embeds = api.get(&rows_uri).await.ok();
     assert_eq!(embeds.as_array().unwrap().len(), 2);
     assert!(embeds.as_array().unwrap().contains(&json!({
         "id": chosen.id, "name": "canonical", "kind": "mcp", "status": "needs_authorization", "can_authorize": true
     })));
 
-    let mock = MockServer::start().await;
     let spoofed = json!({"integration_ids":[unrelated.id],"status":"needs_authorization"});
     let formatting = vec![
         call(
@@ -1199,6 +791,7 @@ async fn integration_embed_refs_are_canonical_and_survive_history_reload() {
     ];
     let requests = Arc::new(AtomicUsize::new(0));
     let counter = requests.clone();
+    let mock = MockServer::start().await;
     Mock::given(method("POST"))
         .respond_with(move |request: &ModelRequest| {
             let response = match counter.fetch_add(1, Ordering::SeqCst) {
@@ -1230,12 +823,11 @@ async fn integration_embed_refs_are_canonical_and_survive_history_reload() {
         .expect(3)
         .mount(&mock)
         .await;
-    let ctx = executor(&state, format!("{}/", mock.uri()));
-    common::create_test_message(&state.pool, &agent.id, "Show my integrations").await;
+    create_test_message(pool, &agent.id, "Show my integrations").await;
     let mut rx = state.events.subscribe();
-    execute(&ctx, &agent).await;
+    run_turn(&executor(&state, &mock), &agent).await;
     assert_eq!(requests.load(Ordering::SeqCst), 3);
-    let rest = rest_history(&app, &agent.id, &cookie).await;
+    let rest = history(&api, &agent.id).await;
     let live = live_history(&mut rx);
     let embed_activity = |rows: Vec<Value>| {
         rows.into_iter()
@@ -1252,112 +844,58 @@ async fn integration_embed_refs_are_canonical_and_survive_history_reload() {
     assert_eq!(stored[0].1, json!([chosen.id]));
     assert_eq!(stored[1].1, json!([extra.id]));
 
-    let snapshot = db::get_history_snapshot(&state.pool, &agent.id)
-        .await
-        .unwrap()
-        .unwrap();
-    let tail_start = snapshot.revision.own_seq_at(1).unwrap();
-    db::commit_history_compaction_with_tail(
-        &state.pool,
-        &snapshot.revision,
-        &ChatMessage::assistant("Retained history"),
-        db::HistoryCompactionMode::PrefixKeepTail {
-            tail_start_seq: tail_start,
-        },
-        &snapshot.messages[1..],
-    )
-    .await
-    .unwrap();
-    let compacted = embed_activity(rest_history(&app, &agent.id, &cookie).await);
-    assert_eq!(
-        stored.into_iter().map(|(_, ids)| ids).collect::<Vec<_>>(),
-        compacted
-            .into_iter()
-            .map(|(_, ids)| ids)
-            .collect::<Vec<_>>()
-    );
+    compact_keep_tail(pool, &agent.id, "Retained history").await;
+    let compacted = embed_activity(history(&api, &agent.id).await);
+    let ids = |rows: Vec<(Value, Value)>| rows.into_iter().map(|(_, ids)| ids).collect::<Vec<_>>();
+    assert_eq!(ids(stored), ids(compacted));
 
-    db::set_mcp_status(&state.pool, &chosen.id, "connected", None)
+    db::set_mcp_status(pool, &chosen.id, "connected", None)
         .await
         .unwrap();
-    let current = common::body_json(get_rows(&cookie).await.unwrap()).await;
+    let current = api.get(&rows_uri).await.ok();
     assert!(current.as_array().unwrap().contains(&json!({
         "id": chosen.id, "name": "canonical", "kind": "mcp", "status": "connected", "can_authorize": false
     })));
     // The definition still exists and is owned by this agent, but was detached.
-    db::create_agent_integration(&state.pool, &other.id, &chosen.id)
+    db::create_agent_integration(pool, &other.id, &chosen.id)
         .await
         .unwrap();
     assert!(matches!(
-        db::detach_or_delete_integration(&state.pool, &agent.id, &chosen.id)
+        db::detach_or_delete_integration(pool, &agent.id, &chosen.id)
             .await
             .unwrap(),
         db::DetachOutcome::Detached
     ));
-    let current = common::body_json(get_rows(&cookie).await.unwrap()).await;
+    let current = api.get(&rows_uri).await.ok();
     assert_eq!(current.as_array().unwrap().len(), 1);
     assert_eq!(current[0]["id"], extra.id);
 }
 
 #[tokio::test]
 async fn history_sync_distinguishes_interrupted_consumption_from_delivery() {
-    use crate::common::*;
-    let (app, state) = test_app_with_config_and_state(test_config()).await;
-    let cookie = make_test_cookie(&app, "sender").await.unwrap();
+    let (api, state) = app("sender").await;
     let agent = create_test_agent(&state.pool, "recipient", None).await;
     let uri = format!("/api/v1/agents/{}", agent.id);
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .respond_with(ToolScript {
-            rounds: 0,
-            parallel: 0,
-            requests: Default::default(),
-            labels: false,
-        })
-        .expect(1)
-        .mount(&server)
-        .await;
-    let ctx = executor(&state, format!("{}/", server.uri()));
+    let server = mock_llm(vec![sse(FINAL, &[])]).await;
+    let ctx = executor(&state, &server);
     sqlx::raw_sql("CREATE TABLE at_processing (message TEXT, linked INTEGER);
       CREATE TRIGGER observe_processing AFTER UPDATE OF processed ON messages WHEN NEW.processed = 1
       BEGIN INSERT INTO at_processing VALUES (NEW.id, EXISTS(SELECT 1 FROM agent_history WHERE agent_id = NEW.to_agent AND message_id = NEW.id)); END;").execute(&state.pool).await.unwrap();
-    for interrupted in [true, false] {
-        let res = app
-            .clone()
-            .oneshot(json_req(
-                Method::POST,
-                &format!("{uri}/inbox"),
-                &cookie,
-                &json!({"payload":"identical"}),
-            ))
+    for (interrupted, receipt) in [(true, "processed"), (false, "recorded")] {
+        let inbox = format!("{uri}/inbox");
+        let sent = api
+            .post(&inbox, json!({"payload":"identical"}))
             .await
-            .unwrap();
-        assert_eq!(res.status(), StatusCode::CREATED);
-        let message = body_json(res).await["id"].as_str().unwrap().to_owned();
-        let (_tx, rx) = tokio::sync::watch::channel(
-            interrupted.then_some(saturn::interrupt::InterruptCause::OperatorStop),
-        );
+            .is(StatusCode::CREATED);
+        let message = sent["id"].as_str().unwrap().to_owned();
+        let cause = interrupted.then_some(saturn::interrupt::InterruptCause::OperatorStop);
+        let (_tx, rx) = tokio::sync::watch::channel(cause);
         ctx.execute(agent.clone(), rx).await.unwrap();
-        let linked: bool = sqlx::query_scalar("SELECT linked FROM at_processing WHERE message=?")
-            .bind(&message)
-            .fetch_one(&state.pool)
-            .await
-            .unwrap();
-        assert_eq!(linked, !interrupted);
-        let res = app
-            .clone()
-            .oneshot(json_req(
-                Method::POST,
-                &format!("{uri}/history/sync"),
-                &cookie,
-                &json!({"receipt_ids":[message]}),
-            ))
-            .await
-            .unwrap();
-        assert_eq!(res.status(), StatusCode::OK);
-        assert_eq!(
-            body_json(res).await["receipts"][&message],
-            if interrupted { "processed" } else { "recorded" }
-        );
+        let sql = "SELECT linked FROM at_processing WHERE message=?";
+        let linked: bool = scalar(&state.pool, sql, &[&message]).await;
+        assert_eq!(linked, !interrupted, "interrupted={interrupted}");
+        let body = json!({"receipt_ids":[message]});
+        let synced = api.post(&format!("{uri}/history/sync"), body).await.ok();
+        assert_eq!(synced["receipts"][&message], receipt);
     }
 }

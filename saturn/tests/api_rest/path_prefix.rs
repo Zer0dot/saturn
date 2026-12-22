@@ -1,42 +1,33 @@
 //! `[api] path_prefix` mounts API (incl. SSE), webhooks and health under one
 //! public prefix; bare `/health` still answers for supervisors.
-use crate::common::{test_app_with_config, test_config, TEST_OPERATOR_TOKEN};
-use axum::{
-    body::Body,
-    http::{Method, Request, StatusCode},
-    Router,
+use crate::common::{
+    create_test_agent, test_app_with_config, test_config, Api, TEST_OPERATOR_TOKEN,
 };
-use tower::ServiceExt;
+use axum::http::StatusCode;
+use axum::Router;
+use saturn::db;
+use serde_json::json;
 
-async fn send(
-    app: &Router,
-    method: Method,
-    uri: &str,
-    cookie: &str,
-    body: &str,
-) -> axum::response::Response {
-    let mut request = Request::builder()
-        .method(method)
-        .uri(uri)
-        .header("content-type", "application/json");
-    if !cookie.is_empty() {
-        request = request.header("cookie", cookie);
-    }
-    app.clone()
-        .oneshot(request.body(Body::from(body.to_string())).unwrap())
-        .await
-        .unwrap()
-}
-
-fn cookie_pair(response: &axum::response::Response) -> (String, String) {
-    let raw = response
-        .headers()
-        .get("set-cookie")
-        .unwrap()
-        .to_str()
+/// Logs `name` in and exchanges the operator token, both under `prefix`;
+/// returns the session and the operator Set-Cookie.
+async fn login_at(app: &Router, prefix: &str, name: &str) -> (Api, String) {
+    let anon = Api::anon(app);
+    let login = json!({ "display_name": name, "existing": true });
+    let reply = anon.post(&format!("{prefix}/api/v1/login"), login).await;
+    let identity = reply
+        .header("set-cookie")
+        .split(';')
+        .next()
         .unwrap()
         .to_string();
-    (raw.split(';').next().unwrap().to_string(), raw)
+    reply.ok();
+    let token = json!({ "token": TEST_OPERATOR_TOKEN });
+    let uri = format!("{prefix}/api/v1/operator/session");
+    let exchange = Api::new(app, &identity).post(&uri, token).await;
+    let raw = exchange.header("set-cookie").to_string();
+    exchange.is(StatusCode::NO_CONTENT);
+    let operator = raw.split(';').next().unwrap();
+    (Api::new(app, &format!("{identity}; {operator}")), raw)
 }
 
 #[tokio::test]
@@ -44,85 +35,35 @@ async fn prefixed_runtime_serves_only_under_its_prefix() {
     let mut config = test_config();
     config.api.path_prefix = "/c/work".into();
     let (app, _pool) = test_app_with_config(config).await;
-
+    let anon = Api::anon(&app);
     for uri in ["/health", "/c/work/health"] {
-        assert_eq!(
-            send(&app, Method::GET, uri, "", "").await.status(),
-            StatusCode::OK,
-            "{uri}"
-        );
+        anon.get(uri).await.ok();
     }
+    let login = json!({"display_name": "prefix-user", "existing": true});
+    let reply = anon.post("/api/v1/login", login).await;
+    reply.is(StatusCode::NOT_FOUND);
 
-    let login_body = r#"{"display_name":"prefix-user","existing":true}"#;
-    assert_eq!(
-        send(&app, Method::POST, "/api/v1/login", "", login_body)
-            .await
-            .status(),
-        StatusCode::NOT_FOUND
-    );
-    let login = send(&app, Method::POST, "/c/work/api/v1/login", "", login_body).await;
-    assert_eq!(login.status(), StatusCode::OK);
-    let (identity, _) = cookie_pair(&login);
-
-    let exchange = send(
-        &app,
-        Method::POST,
-        "/c/work/api/v1/operator/session",
-        &identity,
-        &serde_json::json!({ "token": TEST_OPERATOR_TOKEN }).to_string(),
-    )
-    .await;
-    assert_eq!(exchange.status(), StatusCode::NO_CONTENT);
-    let (operator, raw) = cookie_pair(&exchange);
-    assert!(raw.contains("Path=/c/work/api/v1"), "{raw}");
-
-    let cookie = format!("{identity}; {operator}");
-    let agents = send(&app, Method::GET, "/c/work/api/v1/agents", &cookie, "").await;
-    assert_eq!(agents.status(), StatusCode::OK);
-    assert_eq!(
-        send(&app, Method::GET, "/api/v1/agents", &cookie, "")
-            .await
-            .status(),
-        StatusCode::NOT_FOUND
-    );
+    let (user, operator) = login_at(&app, "/c/work", "prefix-user").await;
+    assert!(operator.contains("Path=/c/work/api/v1"), "{operator}");
+    user.get("/c/work/api/v1/agents").await.ok();
+    user.get("/api/v1/agents").await.is(StatusCode::NOT_FOUND);
 
     // Unknown tokens answer 202 by design; the unprefixed path is unrouted.
-    assert_eq!(
-        send(&app, Method::POST, "/c/work/webhooks/nope", "", "{}")
-            .await
-            .status(),
-        StatusCode::ACCEPTED
-    );
-    assert_eq!(
-        send(&app, Method::POST, "/webhooks/nope", "", "{}")
-            .await
-            .status(),
-        StatusCode::NOT_FOUND
-    );
+    let reply = anon.post("/c/work/webhooks/nope", json!({})).await;
+    reply.is(StatusCode::ACCEPTED);
+    let reply = anon.post("/webhooks/nope", json!({})).await;
+    reply.is(StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
 async fn default_prefix_keeps_todays_routes() {
     let (app, _pool) = test_app_with_config(test_config()).await;
-    assert_eq!(
-        send(&app, Method::GET, "/health", "", "").await.status(),
-        StatusCode::OK
-    );
-    assert_eq!(
-        send(&app, Method::POST, "/webhooks/nope", "", "{}")
-            .await
-            .status(),
-        StatusCode::ACCEPTED
-    );
-    let login = send(
-        &app,
-        Method::POST,
-        "/api/v1/login",
-        "",
-        r#"{"display_name":"d","existing":true}"#,
-    )
-    .await;
-    assert_eq!(login.status(), StatusCode::OK);
+    let anon = Api::anon(&app);
+    anon.get("/health").await.ok();
+    let reply = anon.post("/webhooks/nope", json!({})).await;
+    reply.is(StatusCode::ACCEPTED);
+    let login = json!({"display_name": "d", "existing": true});
+    anon.post("/api/v1/login", login).await.ok();
 }
 
 #[test]
@@ -147,13 +88,13 @@ async fn stored_webhook_path_is_emitted_with_prefix() {
     let mut config = test_config();
     config.api.path_prefix = "/c/work".into();
     let (app, pool) = test_app_with_config(config).await;
-    let agent = crate::common::create_test_agent(&pool, "hooked", None).await;
-    let cfg = serde_json::json!({
+    let agent = create_test_agent(&pool, "hooked", None).await;
+    let cfg = json!({
         "kind": "webhook", "context_prefix": null,
         "url": "/webhooks/tok123", "last_received_at": null,
     })
     .to_string();
-    let int = saturn::db::create_integration(
+    let int = db::create_integration(
         &pool,
         "webhook",
         "webhook",
@@ -166,53 +107,24 @@ async fn stored_webhook_path_is_emitted_with_prefix() {
     )
     .await
     .unwrap();
-    saturn::db::set_webhook_token(&pool, &int.id, "tok123")
+    db::set_webhook_token(&pool, &int.id, "tok123")
         .await
         .unwrap();
-    saturn::db::create_agent_integration(&pool, &agent.id, &int.id)
+    db::create_agent_integration(&pool, &agent.id, &int.id)
         .await
         .unwrap();
 
-    let login = send(
-        &app,
-        Method::POST,
-        "/c/work/api/v1/login",
-        "",
-        r#"{"display_name":"hookuser","existing":true}"#,
-    )
-    .await;
-    let (identity, _) = cookie_pair(&login);
-    let exchange = send(
-        &app,
-        Method::POST,
-        "/c/work/api/v1/operator/session",
-        &identity,
-        &serde_json::json!({ "token": TEST_OPERATOR_TOKEN }).to_string(),
-    )
-    .await;
-    let (operator, _) = cookie_pair(&exchange);
-    let cookie = format!("{identity}; {operator}");
-    let response = send(
-        &app,
-        Method::GET,
-        &format!("/c/work/api/v1/agents/{}/integrations/{}", agent.id, int.id),
-        &cookie,
-        "",
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let body = crate::common::body_json(response).await;
-    assert!(
-        body.to_string()
-            .contains("\"url\":\"/c/work/webhooks/tok123\""),
-        "{body}"
-    );
+    let (user, _) = login_at(&app, "/c/work", "hookuser").await;
+    let uri = format!("/c/work/api/v1/agents/{}/integrations/{}", agent.id, int.id);
+    let body = user.get(&uri).await.ok();
+    let url = "\"url\":\"/c/work/webhooks/tok123\"";
+    assert!(body.to_string().contains(url), "{body}");
 
-    let delivered = send(&app, Method::POST, "/c/work/webhooks/tok123", "", "{}").await;
-    assert_eq!(delivered.status(), StatusCode::ACCEPTED);
-    let inbox = saturn::db::get_agent_inbox(&pool, &agent.id, true)
-        .await
-        .unwrap();
+    let delivered = Api::anon(&app)
+        .post("/c/work/webhooks/tok123", json!({}))
+        .await;
+    delivered.is(StatusCode::ACCEPTED);
+    let inbox = db::get_agent_inbox(&pool, &agent.id, true).await.unwrap();
     assert!(inbox
         .iter()
         .any(|m| m.payload.contains("[trigger:webhook:")));

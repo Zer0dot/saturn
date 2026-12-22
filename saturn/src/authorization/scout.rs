@@ -281,22 +281,11 @@ fn amendment(active: &Context, input: &Input, amend: Amendment) -> Option<Change
         || amend.target.trim().chars().count() < 2
         || amend.target.eq_ignore_ascii_case(&action)
         || !prior.contains(&amend.target)
-        || matches!(
-            action.as_str(),
-            "yes"
-                | "please"
-                | "ok"
-                | "the"
-                | "it"
-                | "this"
-                | "that"
-                | "you"
-                | "do"
-                | "can"
-                | "go"
-                | "and"
-                | "after"
-        )
+        || [
+            "yes", "please", "ok", "the", "it", "this", "that", "you", "do", "can", "go", "and",
+            "after",
+        ]
+        .contains(&action.as_str())
         || action.chars().count() < 2
         || !mentions(prior)
         || !mentions(&current)
@@ -311,17 +300,10 @@ fn amendment(active: &Context, input: &Input, amend: Amendment) -> Option<Change
             .to_lowercase()
             .split(|c: char| !c.is_alphanumeric() && c != '\'' && c != '’')
             .any(|word| {
-                matches!(
-                    word,
-                    "no" | "not"
-                        | "never"
-                        | "don't"
-                        | "don’t"
-                        | "dont"
-                        | "stop"
-                        | "cancel"
-                        | "cannot"
-                )
+                [
+                    "no", "not", "never", "don't", "don’t", "dont", "stop", "cancel", "cannot",
+                ]
+                .contains(&word)
             })
     {
         return None;

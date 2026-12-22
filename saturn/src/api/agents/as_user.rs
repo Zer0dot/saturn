@@ -1,6 +1,7 @@
 use crate::api::auth::CurrentUser;
-use crate::api::{db_error, error_response, require_live_persistent_agent, AppState};
+use crate::api::{require_live_persistent_agent, ApiError, AppState};
 use crate::db::{self, MessageSender};
+use crate::skills::invoke;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -21,46 +22,42 @@ pub(super) struct UseSkillRequest {
     mode: Option<String>,
 }
 
-/// `POST /agents/{id}/use_skill` — user invokes a skill hosted on agent `{id}`.
-/// Legitimate channel for `disable-model-invocation` skills (agent tool refuses them).
-/// Result returns via the callback's user-asker path (`response_payload` + SSE).
+/// `POST /agents/{id}/use_skill`: a user invokes a skill hosted on agent `{id}`.
+/// The channel for `disable-model-invocation` skills (the agent tool refuses them).
 pub(super) async fn use_skill_as_user(
     State(state): State<AppState>,
     CurrentUser(user): CurrentUser,
     Path(host_id): Path<String>,
     Json(body): Json<UseSkillRequest>,
-) -> Response {
+) -> Result<Response, ApiError> {
+    let internal = |code: &str, message: String| {
+        ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, code, message)
+    };
     if !state.config.skills.enabled {
-        return error_response(
+        return Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
             "skills_disabled",
             "Skill system is disabled on this canvas",
-        );
+        ));
     }
 
     let mode = body.mode.as_deref().unwrap_or("contextual");
     match mode {
         "contextual" | "isolated" => {}
         "inline" => {
-            return error_response(
-                StatusCode::BAD_REQUEST,
+            return Err(ApiError::bad_request(
                 "invalid_mode",
                 "inline mode is agent-only (it runs in the caller's own turn). Use contextual or isolated.",
-            );
+            ));
         }
         other => {
-            return error_response(
-                StatusCode::BAD_REQUEST,
+            return Err(ApiError::bad_request(
                 "invalid_mode",
-                &format!(
-                    "Invalid mode '{}'. Use \"contextual\" (default) or \"isolated\".",
-                    other
-                ),
-            );
+                format!("Invalid mode '{other}'. Use \"contextual\" (default) or \"isolated\"."),
+            ));
         }
     }
 
-    // Host agent: must exist, not terminated, not itself a fork.
     let host = match require_live_persistent_agent(
         &state.pool,
         &host_id,
@@ -72,66 +69,41 @@ pub(super) async fn use_skill_as_user(
     .await
     {
         Ok(a) => a,
-        Err(resp) => return resp,
+        Err(resp) => return Ok(resp),
     };
 
-    // Honors user_invocable, not disable_model_invocation — that's the point.
-    let skill = match db::get_skill(&state.pool, &body.name).await {
-        Ok(Some(s)) => s,
-        Ok(None) => {
-            return error_response(StatusCode::NOT_FOUND, "skill_not_found", "Skill not found")
-        }
-        Err(e) => return db_error(e),
-    };
+    // The gate is user_invocable, not disable_model_invocation.
+    let skill = db::get_skill(&state.pool, &body.name)
+        .await?
+        .ok_or_else(|| ApiError::not_found("skill_not_found", "Skill not found"))?;
     if !skill.user_invocable {
-        return error_response(
+        return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "user_invocation_disabled",
             "This skill is marked user-invocable=false (model-only).",
-        );
+        ));
     }
 
     let root = std::path::Path::new(&state.config.skills.dir);
-    let raw = match crate::skills::storage::read_skill_md(root, &body.name) {
-        Ok(s) => s,
-        Err(e) => {
-            return error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "read_failed",
-                &e.to_string(),
-            )
-        }
-    };
-    let parsed = match crate::skills::parser::parse_skill_md(&raw) {
-        Ok(p) => p,
-        Err(e) => {
-            return error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "parse_failed",
-                &e.to_string(),
-            )
-        }
-    };
-    // Hint from the parsed file, not the DB row — same source as the body,
-    // so an out-of-band SKILL.md edit can't make gate and render disagree.
+    let raw = crate::skills::storage::read_skill_md(root, &body.name)
+        .map_err(|e| internal("read_failed", e.to_string()))?;
+    let parsed = crate::skills::parser::parse_skill_md(&raw)
+        .map_err(|e| internal("parse_failed", e.to_string()))?;
+    // Hint from the parsed file, not the DB row, so gate and render agree.
     let hint = parsed.frontmatter.argument_hint.as_deref();
-    if crate::skills::invoke::skill_takes_args(hint, &parsed.body)
-        && crate::skills::invoke::inputs_are_empty(&body.inputs)
-    {
-        let msg = crate::skills::invoke::missing_inputs_error(&body.name, hint, &parsed.body);
-        return error_response(StatusCode::BAD_REQUEST, "missing_inputs", &msg);
+    if invoke::skill_takes_args(hint, &parsed.body) && invoke::inputs_are_empty(&body.inputs) {
+        let msg = invoke::missing_inputs_error(&body.name, hint, &parsed.body);
+        return Err(ApiError::bad_request("missing_inputs", msg));
     }
-    if let Some(msg) =
-        crate::skills::invoke::unmatched_inputs_error(&body.name, &parsed.body, &body.inputs)
-    {
-        return error_response(StatusCode::BAD_REQUEST, "unmatched_inputs", &msg);
+    if let Some(msg) = invoke::unmatched_inputs_error(&body.name, &parsed.body, &body.inputs) {
+        return Err(ApiError::bad_request("unmatched_inputs", msg));
     }
-    let rendered = crate::skills::invoke::render_body(&parsed.body, &body.inputs);
-    let allowed = crate::skills::invoke::allowed_tools(&parsed.frontmatter);
+    let rendered = invoke::render_body(&parsed.body, &body.inputs);
+    let allowed = invoke::allowed_tools(&parsed.frontmatter);
 
-    // Model: skill effort → tier → resolved; else inherit the host's model.
-    let model: Option<String> = match crate::skills::invoke::effort_to_tier(skill.effort.as_deref())
-    {
+    // Skill effort picks a tier model; otherwise the host's own binding.
+    let tier = invoke::effort_to_tier(skill.effort.as_deref());
+    let model = match tier {
         Some(tier) => state
             .tiers
             .read()
@@ -142,11 +114,7 @@ pub(super) async fn use_skill_as_user(
     };
 
     let snapshot = if mode == "contextual" {
-        // Start from host's last settled turn, excluding any in-flight turn.
-        match db::get_pre_inflight_snapshot_rowid(&state.pool, &host_id).await {
-            Ok(r) => r,
-            Err(e) => return db_error(e),
-        }
+        db::get_pre_inflight_snapshot_rowid(&state.pool, &host_id).await?
     } else {
         None
     };
@@ -160,7 +128,7 @@ pub(super) async fn use_skill_as_user(
         parent_agent_id: &host_id,
         snapshot,
         model: model.as_deref(),
-        model_tier: if crate::skills::invoke::effort_to_tier(skill.effort.as_deref()).is_none() {
+        model_tier: if tier.is_none() {
             host.model_tier.as_deref()
         } else {
             None
@@ -168,25 +136,25 @@ pub(super) async fn use_skill_as_user(
         workstream: host.workstream.as_deref(),
         callback_ping_interval: state.config.tools.callback_ping_interval_secs,
         skills_dir: &state.config.skills.dir,
-        workspace_root: if state.config.workspace.enabled {
-            Some(state.config.workspace.root.as_str())
-        } else {
-            None
-        },
+        workspace_root: state
+            .config
+            .workspace
+            .enabled
+            .then_some(state.config.workspace.root.as_str()),
         bash_user: state.config.tools.bash.user.as_deref(),
     };
 
     match crate::skills::run::spawn_skill_fork(&state.pool, &state.events, params).await {
-        Ok((fork, callback)) => (
+        Ok((fork, callback)) => Ok((
             StatusCode::CREATED,
             Json(AskAgentResponse {
                 fork_id: fork.id,
                 callback_id: callback.id,
             }),
         )
-            .into_response(),
+            .into_response()),
         Err(crate::skills::run::SkillForkError::Create(m)) => {
-            error_response(StatusCode::INTERNAL_SERVER_ERROR, "fork_create_failed", &m)
+            Err(internal("fork_create_failed", m))
         }
         Err(crate::skills::run::SkillForkError::Setup { fork_id, msg }) => {
             if let Err(e) = crate::lifecycle::terminate(
@@ -201,7 +169,7 @@ pub(super) async fn use_skill_as_user(
             {
                 tracing::warn!(fork_id = %fork_id, cleanup_error = %e, "user use_skill setup cleanup failed");
             }
-            error_response(StatusCode::INTERNAL_SERVER_ERROR, "setup_failed", &msg)
+            Err(internal("setup_failed", msg))
         }
     }
 }

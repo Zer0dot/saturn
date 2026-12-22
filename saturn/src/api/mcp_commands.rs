@@ -1,11 +1,10 @@
 //! User-approved MCP command allowlist: list and remove. Entries are added
 //! only by the user approving an `mcp_command_approval` callback.
 
-use super::{db_error, error_response, AppState};
+use super::{ApiError, AppState};
 use crate::mcp::command_allowlist;
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Json;
 
@@ -16,11 +15,10 @@ pub fn routes() -> axum::Router<AppState> {
     )
 }
 
-async fn list_commands(State(state): State<AppState>) -> Response {
-    match command_allowlist::load(&state.pool).await {
-        Ok(entries) => Json(entries).into_response(),
-        Err(e) => db_error(e),
-    }
+async fn list_commands(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<command_allowlist::ApprovedCommand>>, ApiError> {
+    Ok(Json(command_allowlist::load(&state.pool).await?))
 }
 
 #[derive(serde::Deserialize)]
@@ -28,17 +26,16 @@ struct RemoveQuery {
     path: String,
 }
 
-async fn remove_command(State(state): State<AppState>, Query(q): Query<RemoveQuery>) -> Response {
-    match command_allowlist::remove(&state.pool, &q.path).await {
-        Ok(true) => {
-            tracing::info!(path = %q.path, "mcp command removed from allowlist");
-            StatusCode::NO_CONTENT.into_response()
-        }
-        Ok(false) => error_response(
-            StatusCode::NOT_FOUND,
+async fn remove_command(
+    State(state): State<AppState>,
+    Query(q): Query<RemoveQuery>,
+) -> Result<StatusCode, ApiError> {
+    if !command_allowlist::remove(&state.pool, &q.path).await? {
+        return Err(ApiError::not_found(
             "not_found",
             "That path is not on the approved MCP command list",
-        ),
-        Err(e) => db_error(e),
+        ));
     }
+    tracing::info!(path = %q.path, "mcp command removed from allowlist");
+    Ok(StatusCode::NO_CONTENT)
 }

@@ -4,7 +4,6 @@
 use super::Config;
 
 /// Resolved tier model strings + user-facing aliases (`GET /settings/tier-models`).
-/// Held in `Arc<RwLock<…>>` so settings-API updates apply on the very next turn.
 #[derive(Debug, Clone)]
 pub struct ResolvedTiers {
     /// Fully resolved genai model string per tier, e.g. `"claude-haiku-4-5"`.
@@ -19,11 +18,8 @@ pub struct ResolvedTiers {
     pub powerful_alias: String,
     /// Which tier slot drives `default_model`: `cheap`/`normal`/`powerful`.
     pub default_tier: String,
-    /// Default tier's effort (`""` = not adjustable); kept for the deprecated
-    /// `/settings/reasoning-effort` alias and default-tier dispatch.
+    /// Default tier's effort (`""` = not adjustable).
     pub reasoning_effort: String,
-    /// Per-tier effort, normalized against the tier model's
-    /// `model_reasoning_efforts`; `None` = model not adjustable.
     pub efforts: TierEfforts,
 }
 
@@ -47,8 +43,7 @@ impl TierEfforts {
 }
 
 impl Config {
-    /// Resolve the tier configuration into fully resolved model strings; used
-    /// by startup (saturn.toml `[tiers]`) and the settings handler (DB overrides).
+    /// Tiers from saturn.toml `[tiers]` alone, without DB overrides.
     pub fn resolve_tiers(&self) -> Result<ResolvedTiers, String> {
         build_resolved_tiers(
             self,
@@ -124,9 +119,8 @@ const EFFORTS_STANDARD: &[&str] = &["off", "low", "medium", "high"];
 const EFFORTS_STANDARD_NO_OFF: &[&str] = &["low", "medium", "high"];
 
 /// Effort levels a resolved model accepts, in canonical order; empty = not
-/// adjustable. Discovery metadata wins where it says thinking is absent;
-/// otherwise a per-provider table mirroring what dispatch actually sends
-/// (`provider_chat_options`). Unknown/custom models get the standard set.
+/// adjustable. Discovery saying "no thinking" wins; otherwise a per-provider
+/// table mirroring what dispatch sends. Unknown models get the standard set.
 pub fn model_reasoning_efforts(
     model: &str,
     discovered: &[crate::model_discovery::DiscoveredModel],
@@ -139,14 +133,7 @@ pub fn model_reasoning_efforts(
         return &[];
     }
     let bare = model.rsplit("::").next().unwrap_or(model);
-    let builtin = super::BUILTIN_MODELS
-        .iter()
-        .find(|m| m.genai_name == model || m.id == model)
-        .or_else(|| {
-            super::BUILTIN_MODELS
-                .iter()
-                .find(|m| m.genai_name == bare || m.id == bare)
-        });
+    let builtin = super::models::builtin_row(model);
     let provider = builtin
         .map(|m| m.provider)
         .or_else(|| meta.map(|m| m.provider));
@@ -185,10 +172,9 @@ pub fn model_reasoning_efforts(
 
 /// OpenAI chat models that accept `reasoning_effort` (others 400 on it).
 fn openai_chat_model_reasons(bare: &str) -> bool {
-    bare.starts_with("gpt-5")
-        || bare.starts_with("o1")
-        || bare.starts_with("o3")
-        || bare.starts_with("o4")
+    ["gpt-5", "o1", "o3", "o4"]
+        .iter()
+        .any(|p| bare.starts_with(p))
 }
 
 /// Middle rule: `medium` if offered, else the lower-middle of the levels
@@ -210,8 +196,7 @@ pub fn normalize_tier_effort(levels: &[&'static str], stored: Option<&str>) -> O
     }
 }
 
-/// Build a `ResolvedTiers` from per-tier aliases + a default-tier selector; shared
-/// by `Config::resolve_tiers` (saturn.toml) and `db::get_tier_settings` (DB overlay).
+/// `ResolvedTiers` from per-tier aliases and a default-tier selector.
 #[allow(clippy::too_many_arguments)]
 pub fn build_resolved_tiers(
     config: &Config,
@@ -280,18 +265,14 @@ pub fn parse_reasoning_effort(value: &str) -> Option<genai::chat::ReasoningEffor
     }
 }
 
-/// True if `value` is an accepted reasoning-effort setting (mirrors
-/// `Config::is_valid_model_value`). xhigh/max are Anthropic-only tiers;
-/// dispatch clamps them to high for other providers.
+/// Dispatch clamps xhigh/max to high for providers that lack them.
 pub fn is_valid_reasoning_effort(value: &str) -> bool {
-    matches!(value, "off" | "low" | "medium" | "high" | "xhigh" | "max")
+    REASONING_EFFORTS.contains(&value)
 }
 
-/// Models that get an explicit adaptive-thinking extra_body instead of
-/// genai's own model classification: genai's opus regex needs a
-/// `claude-opus-<major>-<minor>` shape and misses the bare `claude-opus-5`
-/// (legacy budget_tokens body → 400), and only the explicit body can carry
-/// `display:summarized` — genai has no knob for thinking display.
+/// Models that get an explicit adaptive-thinking extra_body: genai's opus
+/// regex misses bare `claude-opus-5` (legacy budget body 400s), and only the
+/// explicit body can carry `display:summarized`.
 pub fn anthropic_needs_adaptive_shim(model: &str) -> bool {
     use genai::adapter::AdapterKind;
     if !matches!(AdapterKind::from_model(model), Ok(AdapterKind::Anthropic)) {
@@ -304,10 +285,8 @@ pub fn anthropic_needs_adaptive_shim(model: &str) -> bool {
         || model.contains("opus-5")
 }
 
-/// Models whose safety classifiers can decline a request (HTTP 200 +
-/// `stop_reason:"refusal"`, empty content). These opt into Anthropic's
-/// server-side `fallbacks` param so a decline is transparently re-served by
-/// the fallback model inside the same call. Subset of the adaptive-shim set.
+/// Models whose classifiers can decline (200 + `stop_reason:"refusal"`); they
+/// send Anthropic's server-side `fallbacks` param. Subset of the shim set.
 pub fn anthropic_wants_refusal_fallback(model: &str) -> bool {
     use genai::adapter::AdapterKind;
     if !matches!(AdapterKind::from_model(model), Ok(AdapterKind::Anthropic)) {
@@ -316,8 +295,7 @@ pub fn anthropic_wants_refusal_fallback(model: &str) -> bool {
     model.contains("fable") || model.contains("mythos") || model.contains("opus-5")
 }
 
-/// Beta header enabling the server-side `fallbacks` request param; sent
-/// per-request, only alongside the param itself.
+/// Beta header sent only alongside the `fallbacks` param.
 pub const ANTHROPIC_FALLBACK_BETA: &str = "server-side-fallback-2026-06-01";
 
 /// `claude-opus-<major>-<minor>` at 4.7 or newer, matching genai's own
@@ -336,13 +314,9 @@ fn is_opus_4_7_or_higher(model: &str) -> bool {
     }
 }
 
-/// `thinking.budget_tokens` genai derives for this (model, effort) pair, or 0
-/// when it emits none. Anthropic requires `max_tokens` to exceed the budget,
-/// so a reservation at or under this value is rejected outright.
-///
-/// Mirrors genai's own gate: only models predating `output_config.effort` get
-/// a legacy budget. Keep in sync when bumping genai or adding an Anthropic
-/// model — a stale entry here silently drops the output reservation.
+/// `thinking.budget_tokens` genai derives for (model, effort), or 0. Anthropic
+/// rejects `max_tokens` at or under it. Mirrors genai's gate (only models
+/// predating `output_config.effort`); keep in sync when bumping genai.
 pub fn anthropic_legacy_thinking_budget(model: &str, effort: &str) -> u32 {
     use genai::adapter::AdapterKind;
     if !matches!(AdapterKind::from_model(model), Ok(AdapterKind::Anthropic)) {
@@ -373,196 +347,127 @@ pub fn reasoning_effort_is_off(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model_discovery::DiscoveredModel;
+    use crate::provider_keys::ProviderName;
 
     #[test]
-    fn reasoning_effort_accepts_all_anthropic_tiers() {
+    fn reasoning_effort_validation_and_explicit_off() {
         for v in ["off", "low", "medium", "high", "xhigh", "max"] {
             assert!(is_valid_reasoning_effort(v), "{v} must be accepted");
         }
         for v in ["", "minimal", "none", "HIGH", "ultra"] {
             assert!(!is_valid_reasoning_effort(v), "{v} must be rejected");
         }
+        for (v, off) in [
+            ("off", true),
+            (" OFF ", true),
+            ("none", true),
+            ("", false),
+            ("   ", false),
+            ("medium", false),
+        ] {
+            assert_eq!(reasoning_effort_is_off(v), off, "{v:?}");
+        }
     }
 
     #[test]
     fn middle_rule_prefers_medium_then_lower_middle_without_off() {
-        assert_eq!(middle_reasoning_effort(EFFORTS_ALL), Some("medium"));
-        assert_eq!(
-            middle_reasoning_effort(&["off", "low", "high"]),
-            Some("low")
-        );
-        assert_eq!(
-            middle_reasoning_effort(&["off", "low", "high", "xhigh", "max"]),
-            Some("high")
-        );
-        assert_eq!(middle_reasoning_effort(&["high", "max"]), Some("high"));
-        assert_eq!(middle_reasoning_effort(&["max"]), Some("max"));
-        assert_eq!(middle_reasoning_effort(&["off"]), None);
-        assert_eq!(middle_reasoning_effort(&[]), None);
+        for (levels, want) in [
+            (EFFORTS_ALL, Some("medium")),
+            (&["off", "low", "high"][..], Some("low")),
+            (&["off", "low", "high", "xhigh", "max"], Some("high")),
+            (&["high", "max"], Some("high")),
+            (&["max"], Some("max")),
+            (&["off"], None),
+            (&[], None),
+        ] {
+            assert_eq!(middle_reasoning_effort(levels), want, "{levels:?}");
+        }
+        for (levels, stored, want) in [
+            (EFFORTS_STANDARD, "high", Some("high")),
+            (EFFORTS_STANDARD, "max", Some("medium")),
+            (EFFORTS_NO_OFF, "off", Some("medium")),
+            (&[], "high", None),
+        ] {
+            let got = normalize_tier_effort(levels, Some(stored));
+            assert_eq!(got.as_deref(), want, "{levels:?} {stored}");
+        }
     }
 
     #[test]
     fn model_effort_table_matches_dispatch_capabilities() {
-        let none = Vec::new();
-        assert_eq!(
-            model_reasoning_efforts("claude-opus-4-8", &none),
-            EFFORTS_ALL
-        );
-        assert_eq!(
-            model_reasoning_efforts("claude-fable-5", &none),
-            EFFORTS_NO_OFF
-        );
-        assert_eq!(
-            model_reasoning_efforts("claude-haiku-4-5", &none),
-            EFFORTS_STANDARD
-        );
-        assert_eq!(
-            model_reasoning_efforts("kimi-k2.6", &none),
-            EFFORTS_STANDARD
-        );
-        assert_eq!(
-            model_reasoning_efforts("openai::kimi-k3", &none),
-            EFFORTS_STANDARD_NO_OFF
-        );
-        assert_eq!(
-            model_reasoning_efforts("openai_resp::gpt-5.5", &none),
-            EFFORTS_ALL
-        );
-        // OpenAI chat models come from discovery; only reasoning families adjust.
-        let openai = |id: &str| crate::model_discovery::DiscoveredModel {
+        let found = |id: &str, provider, supports_thinking| DiscoveredModel {
             id: id.into(),
             display_name: id.into(),
-            provider: crate::provider_keys::ProviderName::OpenAI,
+            provider,
             max_input_tokens: None,
             max_output_tokens: None,
-            supports_thinking: None,
+            supports_thinking,
         };
-        let oa = vec![openai("openai::gpt-4o"), openai("openai::gpt-5.1")];
-        assert!(model_reasoning_efforts("openai::gpt-4o", &oa).is_empty());
-        assert_eq!(
-            model_reasoning_efforts("openai::gpt-5.1", &oa),
-            EFFORTS_STANDARD
-        );
-        // Discovery saying "no thinking" wins over the table.
-        let discovered = vec![crate::model_discovery::DiscoveredModel {
-            id: "gemini::gemini-3.1-flash-lite".into(),
-            display_name: "lite".into(),
-            provider: crate::provider_keys::ProviderName::Gemini,
-            max_input_tokens: None,
-            max_output_tokens: None,
-            supports_thinking: Some(false),
-        }];
-        assert!(model_reasoning_efforts("gemini::gemini-3.1-flash-lite", &discovered).is_empty());
+        let discovered = vec![
+            found("openai::gpt-4o", ProviderName::OpenAI, None),
+            found("openai::gpt-5.1", ProviderName::OpenAI, None),
+            found(
+                "gemini::gemini-3.1-flash-lite",
+                ProviderName::Gemini,
+                Some(false),
+            ),
+        ];
+        for (model, want) in [
+            ("claude-opus-4-8", EFFORTS_ALL),
+            ("claude-fable-5", EFFORTS_NO_OFF),
+            ("claude-haiku-4-5", EFFORTS_STANDARD),
+            ("kimi-k2.6", EFFORTS_STANDARD),
+            ("openai::kimi-k3", EFFORTS_STANDARD_NO_OFF),
+            ("openai_resp::gpt-5.5", EFFORTS_ALL),
+            ("openai::gpt-4o", &[]),
+            ("openai::gpt-5.1", EFFORTS_STANDARD),
+            ("gemini::gemini-3.1-flash-lite", &[]),
+        ] {
+            assert_eq!(model_reasoning_efforts(model, &discovered), want, "{model}");
+        }
     }
 
     #[test]
-    fn normalize_keeps_supported_and_falls_back_to_middle() {
-        assert_eq!(
-            normalize_tier_effort(EFFORTS_STANDARD, Some("high")).as_deref(),
-            Some("high")
-        );
-        assert_eq!(
-            normalize_tier_effort(EFFORTS_STANDARD, Some("max")).as_deref(),
-            Some("medium")
-        );
-        assert_eq!(
-            normalize_tier_effort(EFFORTS_NO_OFF, Some("off")).as_deref(),
-            Some("medium")
-        );
-        assert_eq!(normalize_tier_effort(&[], Some("high")), None);
+    fn anthropic_shim_and_refusal_fallback_sets() {
+        for (model, shim, fallback) in [
+            ("claude-opus-5", true, true),
+            ("claude-fable-5", true, true),
+            ("claude-mythos-5", true, true),
+            ("claude-sonnet-5", true, false),
+            ("claude-opus-4-5", false, false),
+            ("claude-opus-4-8", false, false),
+            ("kimi-k3", false, false),
+        ] {
+            assert_eq!(anthropic_needs_adaptive_shim(model), shim, "{model}");
+            assert_eq!(anthropic_wants_refusal_fallback(model), fallback, "{model}");
+        }
     }
 
-    #[test]
-    fn adaptive_shim_covers_opus_5_but_not_opus_4x() {
-        assert!(anthropic_needs_adaptive_shim("claude-opus-5"));
-        assert!(anthropic_needs_adaptive_shim("claude-fable-5"));
-        assert!(anthropic_needs_adaptive_shim("claude-sonnet-5"));
-        // "opus-5" must not substring-match the 4.x family (incl. opus-4-5).
-        assert!(!anthropic_needs_adaptive_shim("claude-opus-4-5"));
-        assert!(!anthropic_needs_adaptive_shim("claude-opus-4-8"));
-        // Non-Anthropic models never shim regardless of name.
-        assert!(!anthropic_needs_adaptive_shim("kimi-k3"));
-    }
-
-    #[test]
-    fn refusal_fallback_only_for_classifier_models() {
-        assert!(anthropic_wants_refusal_fallback("claude-fable-5"));
-        assert!(anthropic_wants_refusal_fallback("claude-mythos-5"));
-        assert!(anthropic_wants_refusal_fallback("claude-opus-5"));
-        // Sonnet 5 shims for adaptive but carries no refusal classifier.
-        assert!(!anthropic_wants_refusal_fallback("claude-sonnet-5"));
-        assert!(!anthropic_wants_refusal_fallback("claude-opus-4-8"));
-        assert!(!anthropic_wants_refusal_fallback("claude-opus-4-5"));
-        assert!(!anthropic_wants_refusal_fallback("kimi-k3"));
-    }
-
+    /// A wrong 0 drops the output reservation and restores the adapter's
+    /// 64K/128K default; effort support is version-parsed for newer models.
     #[test]
     fn legacy_thinking_budget_tracks_genais_effort_support_set() {
-        // Effort-capable models emit no legacy budget at any effort. Getting
-        // this wrong drops the output reservation and restores the adapter's
-        // 64K/128K default — the overflow this whole path exists to prevent.
-        for m in [
-            "claude-opus-4-5",
-            "claude-opus-4-6",
-            "claude-opus-4-7",
-            "claude-opus-4-8",
-            "claude-sonnet-4-6",
-            "claude-sonnet-5",
-            "claude-opus-5",
-            "claude-fable-5",
+        for (model, effort, budget) in [
+            ("claude-opus-4-5", "high", 0),
+            ("claude-opus-4-6", "high", 0),
+            ("claude-opus-4-7", "high", 0),
+            ("claude-opus-4-8", "high", 0),
+            ("claude-sonnet-4-6", "high", 0),
+            ("claude-sonnet-5", "high", 0),
+            ("claude-opus-5", "high", 0),
+            ("claude-fable-5", "high", 0),
+            ("claude-opus-4-9", "high", 0),
+            ("claude-opus-5-2", "high", 0),
+            ("claude-opus-4-1", "high", 24_000),
+            ("claude-haiku-4-5", "high", 24_000),
+            ("claude-haiku-4-5", "medium", 8_000),
+            ("claude-haiku-4-5", "low", 1_024),
+            ("claude-haiku-4-5", "off", 0),
+            ("kimi-k3", "high", 0),
         ] {
-            assert_eq!(
-                anthropic_legacy_thinking_budget(m, "high"),
-                0,
-                "{m} supports output_config.effort"
-            );
+            let got = anthropic_legacy_thinking_budget(model, effort);
+            assert_eq!(got, budget, "{model} {effort}");
         }
-
-        // Version-parsed, so a model newer than this list still reads as
-        // effort-capable rather than silently losing its reservation.
-        assert_eq!(
-            anthropic_legacy_thinking_budget("claude-opus-4-9", "high"),
-            0
-        );
-        assert_eq!(
-            anthropic_legacy_thinking_budget("claude-opus-5-2", "high"),
-            0
-        );
-        // 4.6 and older predate effort.
-        assert_eq!(
-            anthropic_legacy_thinking_budget("claude-opus-4-1", "high"),
-            24_000
-        );
-
-        // Pre-effort models scale their budget with the effort keyword.
-        assert_eq!(
-            anthropic_legacy_thinking_budget("claude-haiku-4-5", "high"),
-            24_000
-        );
-        assert_eq!(
-            anthropic_legacy_thinking_budget("claude-haiku-4-5", "medium"),
-            8_000
-        );
-        assert_eq!(
-            anthropic_legacy_thinking_budget("claude-haiku-4-5", "low"),
-            1_024
-        );
-        // No effort means no thinking body at all.
-        assert_eq!(
-            anthropic_legacy_thinking_budget("claude-haiku-4-5", "off"),
-            0
-        );
-        // Non-Anthropic never reaches this path.
-        assert_eq!(anthropic_legacy_thinking_budget("kimi-k3", "high"), 0);
-    }
-
-    #[test]
-    fn reasoning_effort_off_is_explicit_not_unset() {
-        assert!(reasoning_effort_is_off("off"));
-        assert!(reasoning_effort_is_off(" OFF "));
-        assert!(reasoning_effort_is_off("none"));
-        assert!(!reasoning_effort_is_off(""));
-        assert!(!reasoning_effort_is_off("   "));
-        assert!(!reasoning_effort_is_off("medium"));
     }
 }

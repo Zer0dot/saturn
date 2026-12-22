@@ -1,5 +1,5 @@
-//! Executes a single agent turn: fetch message → build prompt → stream LLM
-//! with tool loop → persist history → mark processed.
+//! One agent turn: claimed batch → prompt → streamed LLM tool loop →
+//! persisted history → batch consumed.
 
 mod approval_gate;
 pub use crate::authorization::lineage::recover_authorization;
@@ -101,74 +101,50 @@ use thiserror::Error;
 use tokio::sync::{broadcast, watch};
 use tracing::info;
 
-/// Shared dependencies for one agent execution; cheap to own (mostly Arc-backed).
+/// Dependencies for one agent turn.
 pub struct ExecutorContext {
     pub pool: SqlitePool,
     pub model: Arc<String>,
-    /// Reasoning effort (off/low/medium/high/xhigh/max); no-op for non-reasoning models.
     pub reasoning_effort: Arc<String>,
     pub tools_config: ToolsConfig,
-    /// Workspace isolation settings, used to clean up per-agent worktrees on terminate.
     pub workspace_config: crate::config::WorkspaceConfig,
-    /// MCP policy — command allowlist for the agent-callable `create_mcp_integration`.
     pub mcp_config: crate::config::McpConfig,
-    /// Canvas-wide resource caps; spawn_agent enforces `max_persistent_agents`.
     pub limits_config: crate::config::LimitsConfig,
-    /// Skill system config; used by skill tools and to gate the SKILLS section.
     pub skills_config: crate::config::SkillsConfig,
-    /// HTTP API server config; `create_inbound_webhook` uses it to mint reachable URLs.
     pub api_config: crate::config::ApiConfig,
     pub context_config: ContextConfig,
-    /// Model's own output cap from provider discovery; bounds the `max_tokens`
-    /// reservation, which window headroom alone would let exceed it. `None` =
-    /// undiscovered, so genai's model-aware default is used instead.
+    /// Discovered output cap; `None` uses genai's model-aware default.
     pub max_output_tokens: Option<u32>,
     /// User's per-model output limit; wins over `max_output_tokens`.
     pub max_output_override: Option<u32>,
     pub uploads_dir: String,
     pub events: broadcast::Sender<SystemEvent>,
     pub sandbox: Arc<SandboxPolicy>,
-    /// Paths that agents are forbidden to access via file tools.
     pub protected_paths: Arc<ProtectedPaths>,
     pub client: Client,
-    /// Tier→model map for spawn_agent; snapshotted at dispatch, not mid-turn.
+    /// Snapshotted at dispatch, not mid-turn.
     pub resolved_tiers: Arc<ResolvedTiers>,
     /// Per-agent workspace directory (None = legacy shared workspace).
     pub workspace_dir: Option<std::path::PathBuf>,
-    /// Shared workspace directory (None = legacy).
     pub shared_dir: Option<std::path::PathBuf>,
-    /// Credential encryption key for tools that touch credentials directly (no AppState).
     pub credential_key: Arc<crate::credentials::CredentialKey>,
-    /// MCP supervisor for `create_mcp_integration` and `mcp_*` dispatch (Arc-backed).
     pub mcp: crate::mcp::McpSupervisor,
     pub demos: crate::api::demos::DemoRegistry,
-    /// Per-agent interrupt channels; lifecycle signals dying agents on auto-terminate.
     pub interrupt_map: crate::InterruptMap,
-    /// BYOK keys; pre-LLM gate flips the agent to `Errored` when the key is missing.
     pub provider_keys: Arc<std::sync::RwLock<crate::provider_keys::ProviderKeys>>,
-    /// `[models.X]` overrides; gate skips custom-`api_key_env` models on empty slots.
     pub models_overrides: Arc<std::sync::RwLock<crate::config::ModelOverridesMap>>,
-    /// Per-model context overrides; size the judges' context windows.
     pub model_context: Arc<std::sync::RwLock<crate::config::ModelContextOverrides>>,
-    /// Live discovered-model listing; pinned judges route only to listed ids.
     pub discovered_models: Arc<std::sync::RwLock<crate::model_discovery::DiscoveredModels>>,
-    /// Per-agent skill-scout turn counter; in-memory, resets on restart.
     pub scout_tracker: crate::skills::scout::ScoutTracker,
     /// Frozen per-agent SKILLS section so the cached prompt prefix stays stable.
     pub skills_prompt_cache: crate::skills::prompt_cache::SkillsPromptCache,
-    /// Callback ids parked by blocking `use_skill`; `send_message` skips the inbox
-    /// delivery and the dispatcher excludes parked callers from concurrency counts.
+    /// Parked use_skill callers: no inbox delivery, excluded from concurrency.
     pub sync_parked: crate::skills::sync_wait::SyncParked,
-    /// Watcher runtime handle; `delete_watcher` can cancel an in-flight poll.
     pub watcher_runtime: crate::watcher::WatcherRuntime,
-    /// GitHub App config; read each turn to mint an installation token for bash's env.
     pub github_config: crate::config::GithubConfig,
-    /// Process-lifetime cache for the canvas installation token, shared across turns.
     pub github_token_cache: crate::github_app::GithubTokenCache,
-    /// Provider tokens per counted token for this agent's model; scales every
-    /// window, threshold and tail into counted tokens.
+    /// Provider tokens per counted token for this agent's model.
     pub token_ratio: crate::context::calibration::TokenRatio,
-    /// Model registry for resolving a pinned auto-mode second-layer model.
     pub config: Arc<crate::config::Config>,
     /// `selfhost.native`; auto-mode approval defaults on when set.
     pub selfhost_native: bool,
@@ -233,15 +209,10 @@ impl ExecutorContext {
                 tracing::warn!(error = %e, "Failed to load model input overrides");
                 Default::default()
             });
-        let overrides = self
-            .models_overrides
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
-        inputs.target(&overrides, self.model.as_str())
+        inputs.target(&self.overrides(), self.model.as_str())
     }
 
-    /// Mint (or reuse cached) a GitHub credential + commit identity; an
-    /// unconfigured App or a mint failure degrades to "no GitHub".
+    /// An unconfigured App or a mint failure degrades to "no GitHub".
     async fn resolve_github_access(&self, agent_id: &str) -> github_auth::GithubAccess {
         github_auth::resolve_github_access(
             &self.pool,
@@ -333,7 +304,7 @@ impl ExecutorContext {
         .map_err(Into::into)
     }
 
-    /// Execute one turn for an agent: process a single message.
+    /// One turn over the agent's next unclaimed batch.
     pub async fn execute(
         &self,
         agent: Agent,
@@ -450,8 +421,7 @@ impl ExecutorContext {
             }
         };
 
-        // Establish real/claimed work before publishing key-failure notices.
-        // No delivery/history mutation has occurred; key repair leaves it queued.
+        // Runs before any history mutation, so a key repair leaves work queued.
         self.retry_read(&agent.id, retry, interrupt_rx, || async {
             self.check_provider_key_or_error(agent).map_or(Ok(()), Err)
         })
@@ -492,8 +462,7 @@ impl ExecutorContext {
                 self.provider_history(&agent.id, &compacted, retry, interrupt_rx)
                     .await?
             }
-            // The in-turn guard will try bounded model-request recovery after
-            // compaction; the authoritative history is not truncated.
+            // The in-turn guard projects the request; history is not truncated.
             Err(ExecutorError::Compaction(context::CompactionError::SummaryInputTooLarge {
                 ..
             })) => {
@@ -535,9 +504,8 @@ impl ExecutorContext {
             .build_message_history(agent, &batch, history, &github, retry, interrupt_rx)
             .await?;
 
-        // A prior attempt persisted and answered this batch before marking it
-        // processed; an LLM call would end in that answer (prefill 400). The
-        // delivery check excludes a later message's answer.
+        // A prior attempt answered this batch but died before consuming it;
+        // calling the LLM would end on that answer (prefill 400).
         if appended == 0 && utilities::batch_already_answered(&messages) {
             let batch_ids: Vec<String> = batch.iter().map(|i| i.message.id.clone()).collect();
             if !self
@@ -551,8 +519,7 @@ impl ExecutorContext {
                     batch_len = batch.len(),
                     "Batch already persisted and answered by a prior attempt; skipping LLM call"
                 );
-                // The prior attempt may have died before delivering; the CAS
-                // claim makes a second settle a no-op if it didn't.
+                // The CAS claim makes a second settle a no-op.
                 let mut end = TurnEnd::Answered(None);
                 self.settle_fork_ask(agent, &end).await?;
                 return self

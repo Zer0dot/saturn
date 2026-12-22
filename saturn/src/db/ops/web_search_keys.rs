@@ -1,10 +1,11 @@
 use sqlx::SqlitePool;
 use tracing::warn;
 
-use super::users::SYSTEM_USER_ID;
-use super::{new_id, now};
+use super::system_credentials::{
+    delete_system_credential, system_credentials, upsert_system_credential,
+};
 
-use crate::credentials::{decrypt, encrypt, CredentialKey};
+use crate::credentials::{decrypt, CredentialKey};
 use crate::tools::web_search::types::SearchProvider;
 
 // Web-search keys share `user_credentials` with BYOK LLM keys; the prefix keeps
@@ -28,14 +29,6 @@ pub async fn get_system_web_search_keys(
     pool: &SqlitePool,
     credential_key: &CredentialKey,
 ) -> Result<Vec<(SearchProvider, StoredWebSearchKey)>, sqlx::Error> {
-    let rows: Vec<(String, Vec<u8>)> = sqlx::query_as(
-        "SELECT name, encrypted_value FROM user_credentials WHERE owner_user_id = ? AND name LIKE ?",
-    )
-    .bind(SYSTEM_USER_ID)
-    .bind(format!("{}%", WEB_SEARCH_CRED_PREFIX))
-    .fetch_all(pool)
-    .await?;
-
     let mut out: Vec<(SearchProvider, StoredWebSearchKey)> = SearchProvider::all()
         .iter()
         .map(|p| {
@@ -48,7 +41,7 @@ pub async fn get_system_web_search_keys(
             )
         })
         .collect();
-    for (name, blob) in rows {
+    for (name, blob) in system_credentials(pool, WEB_SEARCH_CRED_PREFIX).await? {
         // LIKE is case-insensitive and `_` is a wildcard; re-check exactly.
         let Some(suffix) = name.strip_prefix(WEB_SEARCH_CRED_PREFIX) else {
             continue;
@@ -81,20 +74,7 @@ pub async fn upsert_system_web_search_key(
     plaintext: &str,
 ) -> Result<(), sqlx::Error> {
     let name = cred_name(provider);
-    let blob = encrypt(credential_key, plaintext);
-    // `created_at` keeps the original on update so "set at" doesn't bounce.
-    sqlx::query(
-        "INSERT INTO user_credentials (id, owner_user_id, name, encrypted_value, created_at)
-         VALUES (?, ?, ?, ?, ?)
-         ON CONFLICT(owner_user_id, name) DO UPDATE SET encrypted_value = excluded.encrypted_value",
-    )
-    .bind(new_id())
-    .bind(SYSTEM_USER_ID)
-    .bind(&name)
-    .bind(&blob)
-    .bind(now())
-    .execute(pool)
-    .await?;
+    upsert_system_credential(pool, credential_key, &name, plaintext).await?;
     // Log the provider name only — never the plaintext value.
     tracing::debug!(provider = %name, "upsert_system_web_search_key");
     Ok(())
@@ -105,10 +85,5 @@ pub async fn delete_system_web_search_key(
     pool: &SqlitePool,
     provider: SearchProvider,
 ) -> Result<bool, sqlx::Error> {
-    let result = sqlx::query("DELETE FROM user_credentials WHERE owner_user_id = ? AND name = ?")
-        .bind(SYSTEM_USER_ID)
-        .bind(cred_name(provider))
-        .execute(pool)
-        .await?;
-    Ok(result.rows_affected() > 0)
+    delete_system_credential(pool, &cred_name(provider)).await
 }

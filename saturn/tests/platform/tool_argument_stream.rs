@@ -1,9 +1,16 @@
+use crate::common::{
+    create_test_agent, create_test_message, drain, llm_client, llm_requests, mock_llm, run_turn,
+    sse_events, test_app_with_config_and_state, test_config, test_executor,
+};
 use futures::StreamExt;
-use genai::chat::{ChatMessage, ChatOptions, ChatRequest, ChatStreamEvent, ToolCall};
+use genai::chat::{ChatMessage, ChatOptions, ChatRequest, ChatStreamEvent, StreamEnd, ToolCall};
 use genai::resolver::{AuthData, AuthResolver, Endpoint, ServiceTargetResolver};
 use genai::{Client, ServiceTarget};
+use saturn::db;
+use saturn::events::SystemEvent;
+use saturn::executor::ExecutorContext;
+use saturn::provider_keys::ProviderName;
 use serde_json::{json, Value};
-use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
 
 const MODEL: &str = "openai_resp::gpt-5.6";
 
@@ -19,12 +26,6 @@ pub(super) fn client_builder(endpoint: String) -> genai::ClientBuilder {
                 Ok(target)
             },
         ))
-}
-
-fn client(endpoint: String) -> Client {
-    client_builder(endpoint)
-        .build()
-        .expect("genai client builds")
 }
 
 fn item(index: usize, arguments: &str) -> Value {
@@ -50,26 +51,9 @@ fn completed() -> Value {
         "model":"gpt-5.6"}})
 }
 
-fn sse(events: &[Value]) -> String {
-    events
-        .iter()
-        .map(|event| format!("data: {event}\n\n"))
-        .collect()
-}
-
-async fn capture(events: &[Value]) -> Vec<ToolCall> {
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .insert_header("content-type", "text/event-stream")
-                .set_body_string(sse(events)),
-        )
-        .expect(1)
-        .mount(&server)
-        .await;
-    let options = ChatOptions::default().with_capture_tool_calls(true);
-    let mut response = client(format!("{}/v1/", server.uri()))
+async fn stream_end(events: &[Value], options: ChatOptions) -> StreamEnd {
+    let server = mock_llm(vec![sse_events(events)]).await;
+    let mut response = llm_client(&format!("{}/v1/", server.uri()))
         .exec_chat_stream(
             MODEL,
             ChatRequest::from_user("record fixture"),
@@ -77,14 +61,20 @@ async fn capture(events: &[Value]) -> Vec<ToolCall> {
         )
         .await
         .unwrap();
-    let mut calls = None;
+    let mut end = None;
     while let Some(event) = response.stream.next().await {
-        if let ChatStreamEvent::End(end) = event.unwrap() {
-            assert!(calls.is_none(), "exactly one terminal event");
-            calls = Some(end.captured_into_tool_calls().unwrap_or_default());
+        if let ChatStreamEvent::End(event) = event.unwrap() {
+            assert!(end.is_none(), "exactly one terminal event");
+            end = Some(event);
         }
     }
-    calls.expect("terminal event")
+    end.expect("terminal event")
+}
+
+async fn capture(events: &[Value]) -> Vec<ToolCall> {
+    let options = ChatOptions::default().with_capture_tool_calls(true);
+    let end = stream_end(events, options).await;
+    end.captured_into_tool_calls().unwrap_or_default()
 }
 
 #[tokio::test]
@@ -164,80 +154,20 @@ async fn responses_custom_input_stays_raw_even_when_it_is_json() {
     }
 }
 
-pub(super) fn executor(
-    state: &saturn::api::AppState,
-    client: Client,
-) -> saturn::executor::ExecutorContext {
-    let sandbox = std::sync::Arc::new(
-        saturn::tools::sandbox::SandboxPolicy::from_config(&state.config.tools.sandbox).unwrap(),
-    );
-    saturn::executor::ExecutorContext {
-        pool: state.pool.clone(),
-        model: std::sync::Arc::new("openai_resp::gpt-5.6".to_string()),
-        reasoning_effort: std::sync::Arc::new("off".into()),
-        tools_config: state.config.tools.clone(),
-        workspace_config: state.config.workspace.clone(),
-        mcp_config: state.config.mcp.clone(),
-        limits_config: state.config.limits.clone(),
-        skills_config: state.config.skills.clone(),
-        api_config: state.config.api.clone(),
-        context_config: state.config.context.clone(),
-        max_output_tokens: None,
-        max_output_override: None,
-        uploads_dir: state.config.uploads.dir.clone(),
-        events: state.events.clone(),
-        sandbox,
-        protected_paths: std::sync::Arc::new(
-            saturn::tools::protected::ProtectedPaths::from_config(&[]),
-        ),
+/// Responses-model executor over `state` that sends every call via `client`;
+/// leaves `state`'s BYOK keys untouched so callers choose their own.
+pub(super) fn executor(state: &saturn::api::AppState, client: Client) -> ExecutorContext {
+    let keys = state.provider_keys.read().unwrap().clone();
+    let ctx = ExecutorContext {
         client,
-        resolved_tiers: std::sync::Arc::new(state.tiers.read().unwrap().clone()),
-        workspace_dir: None,
-        shared_dir: None,
-        credential_key: state.credential_key.clone(),
-        mcp: state.mcp.clone(),
-        demos: state.demos.clone(),
-        interrupt_map: state.interrupt_map.clone(),
-        provider_keys: state.provider_keys.clone(),
-        models_overrides: state.models_overrides.clone(),
-        model_context: Default::default(),
-        discovered_models: Default::default(),
-        scout_tracker: saturn::skills::scout::new_tracker(),
-        skills_prompt_cache: saturn::skills::prompt_cache::new_cache(),
-        sync_parked: saturn::skills::sync_wait::new_parked(),
-        watcher_runtime: state.watcher.clone(),
-        github_config: state.config.github.clone(),
-        github_token_cache: saturn::github_app::GithubTokenCache::new(),
-        token_ratio: Default::default(),
-        selfhost_native: false,
-        config: Default::default(),
-    }
-}
-
-#[derive(Clone)]
-struct ToolTurn {
-    first: String,
-    final_answer: String,
-    calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-}
-
-impl wiremock::Respond for ToolTurn {
-    fn respond(&self, _: &wiremock::Request) -> ResponseTemplate {
-        let round = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        ResponseTemplate::new(200)
-            .insert_header("content-type", "text/event-stream")
-            .set_body_string(if round == 0 {
-                &self.first
-            } else {
-                &self.final_answer
-            })
-    }
+        ..test_executor(state, MODEL, "http://127.0.0.1:1/")
+    };
+    *state.provider_keys.write().unwrap() = keys;
+    ctx
 }
 
 #[tokio::test]
 async fn final_arguments_reach_dispatch_history_events_and_provider_replay_once() {
-    use saturn::db;
-    use saturn::events::SystemEvent;
     let dir = tempfile::tempdir().unwrap();
     let args = [
         json!({"path":dir.path().join("a.txt"), "content":"first \"quoted\"\n雪",
@@ -258,26 +188,11 @@ async fn final_arguments_reach_dispatch_history_events_and_provider_replay_once(
         first.push(done(index, full));
     }
     first.push(completed());
-    let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .respond_with(ToolTurn {
-            first: sse(&first),
-            final_answer: sse(&[
-                json!({"type":"response.output_text.delta", "delta":"recorded"}),
-                completed(),
-            ]),
-            calls: count.clone(),
-        })
-        .expect(2)
-        .mount(&server)
-        .await;
-    let (_, state) =
-        crate::common::test_app_with_config_and_state(crate::common::test_config()).await;
-    let agent = db::create_agent(&state.pool, db::NewAgent::new("recorder"))
-        .await
-        .unwrap();
-    crate::common::create_test_message(&state.pool, &agent.id, "record twice").await;
+    let text = json!({"type":"response.output_text.delta", "delta":"recorded"});
+    let server = mock_llm(vec![sse_events(&first), sse_events(&[text, completed()])]).await;
+    let (_, state) = test_app_with_config_and_state(test_config()).await;
+    let agent = create_test_agent(&state.pool, "recorder", None).await;
+    create_test_message(&state.pool, &agent.id, "record twice").await;
     // Pin official-origin cache serialization to loopback.
     let http = reqwest013::Client::builder()
         .no_proxy()
@@ -290,15 +205,16 @@ async fn final_arguments_reach_dispatch_history_events_and_provider_replay_once(
         .with_reqwest(http)
         .build()
         .unwrap();
-    let mut ctx = executor(&state, client);
-    ctx.provider_keys.write().unwrap().set(
-        saturn::provider_keys::ProviderName::OpenAI,
-        "fixture-key".into(),
-    );
-    ctx.workspace_dir = Some(dir.path().to_path_buf());
+    let ctx = ExecutorContext {
+        workspace_dir: Some(dir.path().to_path_buf()),
+        ..executor(&state, client)
+    };
+    ctx.provider_keys
+        .write()
+        .unwrap()
+        .set(ProviderName::OpenAI, "test-key".into());
     let mut events = state.events.subscribe();
-    let (_keep, interrupt_rx) = tokio::sync::watch::channel(None);
-    ctx.execute(agent.clone(), interrupt_rx).await.unwrap();
+    run_turn(&ctx, &agent).await;
     for (index, filename) in ["a.txt", "b.txt"].into_iter().enumerate() {
         assert_eq!(
             std::fs::read_to_string(dir.path().join(filename)).unwrap(),
@@ -319,7 +235,7 @@ async fn final_arguments_reach_dispatch_history_events_and_provider_replay_once(
         assert_eq!(call.fn_arguments, args[index]);
     }
     let mut streamed = vec![];
-    while let Ok(event) = events.try_recv() {
+    for event in drain(&mut events) {
         if let SystemEvent::AgentHistoryUpdated { entry, .. } = event {
             if let Ok(message) = serde_json::from_value::<ChatMessage>(entry) {
                 streamed.extend(message.content.tool_calls().into_iter().cloned());
@@ -330,9 +246,7 @@ async fn final_arguments_reach_dispatch_history_events_and_provider_replay_once(
         serde_json::to_value(streamed).unwrap(),
         serde_json::to_value(captured).unwrap()
     );
-    assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 2);
-    let requests = server.received_requests().await.unwrap();
-    let first: Value = serde_json::from_slice(&requests[0].body).unwrap();
+    let [first, second] = <[Value; 2]>::try_from(llm_requests(&server).await).unwrap();
     for tool in first["tools"].as_array().unwrap() {
         assert_eq!(
             tool["strict"], false,
@@ -347,10 +261,8 @@ async fn final_arguments_reach_dispatch_history_events_and_provider_replay_once(
                 .any(|p| p.get("prompt_cache_breakpoint").is_some())
         })
     }));
-    let second: Value = serde_json::from_slice(&requests[1].body).unwrap();
-    let replayed: Vec<_> = second["input"]
-        .as_array()
-        .unwrap()
+    let input = second["input"].as_array().unwrap();
+    let replayed: Vec<_> = input
         .iter()
         .filter(|item| item["type"] == "function_call")
         .collect();
@@ -363,45 +275,21 @@ async fn final_arguments_reach_dispatch_history_events_and_provider_replay_once(
             args[index]
         );
     }
-    assert_eq!(
-        second["input"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|item| item["type"] == "function_call_output")
-            .count(),
-        2
-    );
+    let outputs = input
+        .iter()
+        .filter(|item| item["type"] == "function_call_output");
+    assert_eq!(outputs.count(), 2);
 }
 
 #[tokio::test]
 async fn responses_usage_keeps_normalized_cache_and_reasoning_counts() {
-    let server = MockServer::start().await;
     let mut complete = completed();
     complete["response"]["usage"] = json!({
         "input_tokens":100, "input_tokens_details":{"cached_tokens":60,"cache_write_tokens":20},
         "output_tokens":30, "output_tokens_details":{"reasoning_tokens":10}, "total_tokens":130,
     });
-    Mock::given(method("POST"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .insert_header("content-type", "text/event-stream")
-                .set_body_string(sse(&[complete])),
-        )
-        .expect(1)
-        .mount(&server)
-        .await;
     let options = ChatOptions::default().with_capture_usage(true);
-    let mut response = client(format!("{}/v1/", server.uri()))
-        .exec_chat_stream(MODEL, ChatRequest::from_user("usage"), Some(&options))
-        .await
-        .unwrap();
-    let mut usage = None;
-    while let Some(event) = response.stream.next().await {
-        if let ChatStreamEvent::End(end) = event.unwrap() {
-            usage = end.captured_usage;
-        }
-    }
+    let usage = stream_end(&[complete], options).await.captured_usage;
     let usage = usage.expect("captured usage");
     assert_eq!(usage.prompt_tokens, Some(100));
     assert_eq!(usage.completion_tokens, Some(30));

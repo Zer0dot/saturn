@@ -197,15 +197,8 @@ pub(super) mod tests {
     use serde_json::json;
     #[tokio::test]
     async fn room_post_pin_cannot_authorize_a_different_operation() {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        crate::db::run_migrations(&pool).await.unwrap();
-        let agent = crate::db::create_agent(&pool, crate::db::NewAgent::new("room sender"))
-            .await
-            .unwrap();
+        let pool = crate::test_support::pool().await;
+        let agent = crate::test_support::agent(&pool, "room sender").await;
         let (node, _) = communication_grants::fixture_for(&pool, &agent.id, "send", true).await;
         communication_grants::put(&pool, &node.id).await.unwrap();
         let args = json!({"room":"ops","message":"Received."});
@@ -274,7 +267,7 @@ pub(super) mod tests {
         })
     }
 
-    fn integration() -> Integration {
+    pub(in crate::tools::http_integration) fn integration() -> Integration {
         Integration {
             id: "integration-id".into(),
             kind: "http".into(),
@@ -352,21 +345,16 @@ pub(super) mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn only_the_pinned_effect_consumes_the_event_once() {
+    /// A canonical sender whose paired watcher just delivered a reply event.
+    pub(in crate::tools::http_integration) async fn delivered(
+        pool: &sqlx::SqlitePool,
+        ciphertext: &[u8],
+    ) -> (Integration, CommunicationReplyEvent) {
         use crate::db::{self, CommunicationReplyDelivery, Urgency};
 
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        db::run_migrations(&pool).await.unwrap();
-        let agent = db::create_agent(&pool, db::NewAgent::new("recipient"))
-            .await
-            .unwrap();
+        let agent = crate::test_support::agent(pool, "recipient").await;
         let watcher = db::create_integration(
-            &pool,
+            pool,
             "watcher",
             "watcher",
             "fixture",
@@ -382,7 +370,7 @@ pub(super) mod tests {
         node.config["credential_lookup_name"] =
             json!(format!("watcher:{}:TELEGRAM_BOT_TOKEN", watcher.id));
         let delivery = CommunicationReplyDelivery {
-            credential_digest: Sha256::digest(CIPHERTEXT).into(),
+            credential_digest: Sha256::digest(ciphertext).into(),
             destination: "101".into(),
             operation: crate::tools::mcp_catalog::communication::PRIMARY_OPERATION.into(),
             update_id: "4".into(),
@@ -392,7 +380,7 @@ pub(super) mod tests {
             next_cursor: "5".into(),
         };
         let message = db::enqueue_communication_reply_message(
-            &pool,
+            pool,
             &watcher.id,
             &agent.id,
             Urgency::Priority,
@@ -402,10 +390,17 @@ pub(super) mod tests {
         .await
         .unwrap()
         .unwrap();
-        let event = db::communication_reply_event(&pool, &message.id)
+        let event = db::communication_reply_event(pool, &message.id)
             .await
             .unwrap()
             .unwrap();
+        (node, event)
+    }
+
+    #[tokio::test]
+    async fn only_the_pinned_effect_consumes_the_event_once() {
+        let pool = crate::test_support::pool().await;
+        let (node, event) = delivered(&pool, CIPHERTEXT).await;
         let args = json!({"chat_id": 101, "text": "Received."});
         let pin = EffectPin::for_communication_reply(&node, &args, &event).unwrap();
         let body = args.to_string();
@@ -441,16 +436,8 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn connector_consent_requires_attachment_current_credential_and_live_revision() {
-        use crate::db;
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        db::run_migrations(&pool).await.unwrap();
-        let agent = db::create_agent(&pool, db::NewAgent::new("attached"))
-            .await
-            .unwrap();
+        let pool = crate::test_support::pool().await;
+        let agent = crate::test_support::agent(&pool, "attached").await;
         let (node, credential) = communication_grants::fixture(&pool, &agent.id, "the_send").await;
         let args = json!({"chat_id":-100101,"text":"Received."});
         let scope = || EffectPin::for_communication_connector(&pool, &agent.id, &node, &args);

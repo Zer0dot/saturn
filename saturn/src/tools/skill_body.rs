@@ -96,7 +96,6 @@ pub(super) async fn read_body_file(
 #[derive(Debug)]
 struct BodyRoot {
     path: PathBuf,
-    #[cfg(unix)]
     directory: std::fs::File,
 }
 
@@ -196,7 +195,6 @@ fn normal_suffix_components(path: &Path) -> Result<Vec<OsString>, String> {
 
 /// Bind a trusted root before deriving any path from it. The descriptor, not a
 /// later pathname lookup, remains the authority for all descendant opens.
-#[cfg(unix)]
 fn open_body_root(root: &Path, label: &str) -> Result<BodyRoot, String> {
     use std::os::unix::fs::OpenOptionsExt;
 
@@ -220,13 +218,6 @@ fn open_body_root(root: &Path, label: &str) -> Result<BodyRoot, String> {
     Ok(BodyRoot { path, directory })
 }
 
-#[cfg(not(unix))]
-fn open_body_root(root: &Path, label: &str) -> Result<BodyRoot, String> {
-    let path = std::fs::canonicalize(root)
-        .map_err(|e| format!("Cannot resolve {label} '{}': {e}", root.display()))?;
-    Ok(BodyRoot { path })
-}
-
 fn file_error(path: &str, action: &str, error: &std::io::Error) -> String {
     match error.kind() {
         std::io::ErrorKind::NotFound => format!("Body file '{}' does not exist.", path),
@@ -237,67 +228,35 @@ fn file_error(path: &str, action: &str, error: &std::io::Error) -> String {
     }
 }
 
+const OPEN_FLAGS: libc::c_int =
+    libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
+
 fn read_regular_file(requested: &RequestedPath<'_>, display_path: &str) -> Result<Vec<u8>, String> {
-    #[cfg(unix)]
-    {
-        let mut directory = requested
-            .root
-            .directory
-            .try_clone()
+    let mut directory = requested
+        .root
+        .directory
+        .try_clone()
+        .map_err(|_| outside_error(display_path))?;
+    let Some((last, parents)) = requested.components.split_last() else {
+        return read_open_regular_file(directory, display_path);
+    };
+    for component in parents {
+        directory = open_at(&directory, component, OPEN_FLAGS | libc::O_DIRECTORY)
             .map_err(|_| outside_error(display_path))?;
-        let Some((last, parents)) = requested.components.split_last() else {
-            return read_open_regular_file(directory, display_path);
-        };
-        for component in parents {
-            directory = open_child_directory(&directory, component)
-                .map_err(|_| outside_error(display_path))?;
+    }
+    let file = open_at(&directory, last, OPEN_FLAGS).map_err(|e| {
+        if matches!(
+            e.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+        ) {
+            file_error(display_path, "open", &e)
+        } else {
+            outside_error(display_path)
         }
-        let file = open_child_file(&directory, last).map_err(|e| {
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
-            ) {
-                file_error(display_path, "open", &e)
-            } else {
-                outside_error(display_path)
-            }
-        })?;
-        read_open_regular_file(file, display_path)
-    }
-
-    #[cfg(not(unix))]
-    {
-        let file = std::fs::File::open(&requested.display)
-            .map_err(|e| file_error(display_path, "open", &e))?;
-        read_open_regular_file(file, display_path)
-    }
+    })?;
+    read_open_regular_file(file, display_path)
 }
 
-#[cfg(unix)]
-fn open_child_directory(
-    parent: &std::fs::File,
-    name: &std::ffi::OsStr,
-) -> std::io::Result<std::fs::File> {
-    open_at(
-        parent,
-        name,
-        libc::O_RDONLY | libc::O_CLOEXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
-    )
-}
-
-#[cfg(unix)]
-fn open_child_file(
-    parent: &std::fs::File,
-    name: &std::ffi::OsStr,
-) -> std::io::Result<std::fs::File> {
-    open_at(
-        parent,
-        name,
-        libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
-    )
-}
-
-#[cfg(unix)]
 fn open_at(
     parent: &std::fs::File,
     name: &std::ffi::OsStr,
@@ -393,19 +352,20 @@ fn validate_regular_size(path: &Path, metadata: &std::fs::Metadata) -> Result<()
 }
 
 fn strip_frontmatter(body: String) -> Result<String, String> {
-    let bytes = body.as_bytes();
-    let Some((first, mut offset)) = next_line(bytes, 0) else {
-        return Ok(body);
-    };
-    if first != b"---" {
-        return Ok(body);
-    }
-
-    while let Some((line, next)) = next_line(bytes, offset) {
-        if line == b"---" || line == b"..." {
-            return Ok(body[next..].to_string());
+    let mut offset = 0;
+    for (index, raw) in body.split_inclusive('\n').enumerate() {
+        offset += raw.len();
+        let line = raw.strip_suffix('\n').unwrap_or(raw);
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        match (index, line) {
+            (0, "---") => {}
+            (0, _) => return Ok(body),
+            (_, "---" | "...") => return Ok(body[offset..].to_string()),
+            _ => {}
         }
-        offset = next;
+    }
+    if body.is_empty() {
+        return Ok(body);
     }
     Err(
         "Body starts with YAML frontmatter ('---') but has no closing '---' or '...' delimiter."
@@ -413,26 +373,11 @@ fn strip_frontmatter(body: String) -> Result<String, String> {
     )
 }
 
-fn next_line(bytes: &[u8], start: usize) -> Option<(&[u8], usize)> {
-    if start >= bytes.len() {
-        return None;
-    }
-    let relative_end = bytes[start..].iter().position(|b| *b == b'\n');
-    let (end, next) = match relative_end {
-        Some(i) => (start + i, start + i + 1),
-        None => (bytes.len(), bytes.len()),
-    };
-    let mut line = &bytes[start..end];
-    if line.ends_with(b"\r") {
-        line = &line[..line.len() - 1];
-    }
-    Some((line, next))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::os::unix::fs::symlink;
     use tempfile::TempDir;
 
     #[test]
@@ -512,6 +457,12 @@ mod tests {
         }
     }
 
+    async fn refusal(path: impl AsRef<Path>, ws: &Path, shared: Option<&Path>) -> String {
+        read_body_file(path.as_ref().to_str().unwrap(), Some(ws), shared, None)
+            .await
+            .unwrap_err()
+    }
+
     #[tokio::test]
     async fn relative_and_contained_absolute_files_load() {
         let ws = TempDir::new().unwrap();
@@ -548,22 +499,13 @@ mod tests {
             .unwrap(),
             "shared"
         );
-        assert!(read_body_file(
-            &other.display().to_string(),
-            Some(ws.path()),
-            Some(shared.path()),
-            None
-        )
-        .await
-        .unwrap_err()
-        .contains("outside"));
+        assert!(refusal(&other, ws.path(), Some(shared.path()))
+            .await
+            .contains("outside"));
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn symlinked_shared_source_root_is_rejected() {
-        use std::os::unix::fs::symlink;
-
         let ws = TempDir::new().unwrap();
         let shared = TempDir::new().unwrap();
         let outside = TempDir::new().unwrap();
@@ -571,15 +513,9 @@ mod tests {
         std::fs::write(&source, "outside").unwrap();
         symlink(outside.path(), shared.path().join("canvas-skills")).unwrap();
 
-        assert!(read_body_file(
-            &source.display().to_string(),
-            Some(ws.path()),
-            Some(shared.path()),
-            None
-        )
-        .await
-        .unwrap_err()
-        .contains("outside"));
+        assert!(refusal(&source, ws.path(), Some(shared.path()))
+            .await
+            .contains("outside"));
     }
 
     #[tokio::test]
@@ -591,19 +527,14 @@ mod tests {
         std::fs::write(&existing, "outside").unwrap();
 
         for path in [&existing, &missing] {
-            let error = read_body_file(&path.display().to_string(), Some(ws.path()), None, None)
-                .await
-                .unwrap_err();
+            let error = refusal(path, ws.path(), None).await;
             assert!(error.contains("outside"), "{error}");
             assert!(!error.contains("does not exist"), "{error}");
         }
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn intermediate_symlink_replays_escaping_suffix_without_target_oracle() {
-        use std::os::unix::fs::symlink;
-
         let parent = TempDir::new().unwrap();
         let ws = parent.path().join("ws");
         let outside = parent.path().join("outside");
@@ -615,18 +546,12 @@ mod tests {
         std::fs::write(outside.join("existing.md"), "outside").unwrap();
 
         for path in ["alias/leak/existing.md", "alias/leak/missing.md"] {
-            let error = read_body_file(path, Some(&ws), None, None)
-                .await
-                .unwrap_err();
-            assert_eq!(error, outside_error(path));
+            assert_eq!(refusal(path, &ws, None).await, outside_error(path));
         }
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn external_relative_symlink_targets_do_not_reveal_target_existence() {
-        use std::os::unix::fs::symlink;
-
         let parent = TempDir::new().unwrap();
         let ws = parent.path().join("ws");
         let outside = parent.path().join("outside");
@@ -637,19 +562,16 @@ mod tests {
 
         for target in ["../outside/existing.md", "../outside/missing.md"] {
             symlink(target, &link).unwrap();
-            let error = read_body_file("link.md", Some(&ws), None, None)
-                .await
-                .unwrap_err();
-            assert_eq!(error, outside_error("link.md"));
+            assert_eq!(
+                refusal("link.md", &ws, None).await,
+                outside_error("link.md")
+            );
             std::fs::remove_file(&link).unwrap();
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn descriptor_bound_root_survives_a_root_swap() {
-        use std::os::unix::fs::symlink;
-
         let parent = TempDir::new().unwrap();
         let workspace = parent.path().join("workspace");
         let shared = parent.path().join("shared");
@@ -676,11 +598,8 @@ mod tests {
         assert_eq!(body, b"inside", "the swapped external root was not trusted");
     }
 
-    #[cfg(unix)]
     #[test]
     fn swapped_intermediate_external_existing_and_dangling_are_indistinguishable() {
-        use std::os::unix::fs::symlink;
-
         let parent = TempDir::new().unwrap();
         let workspace = parent.path().join("workspace");
         let outside = parent.path().join("outside");
@@ -704,7 +623,6 @@ mod tests {
         assert!(errors.iter().all(|error| !error.contains("does not exist")));
     }
 
-    #[cfg(unix)]
     #[test]
     fn fifo_open_is_nonblocking_and_rejected_as_nonregular() {
         use std::ffi::CString;
@@ -725,7 +643,7 @@ mod tests {
         assert!(error.contains("not a regular file"), "{error}");
     }
 
-    #[cfg(all(target_os = "linux", unix))]
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn blocking_body_resolution_uses_the_agent_filesystem_identity() {
         if unsafe { libc::geteuid() } != 0 {
@@ -752,11 +670,8 @@ mod tests {
         assert_eq!(body, b"body");
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn traversal_and_symlink_escapes_are_rejected() {
-        use std::os::unix::fs::symlink;
-
         let parent = TempDir::new().unwrap();
         let ws_path = parent.path().join("ws");
         std::fs::create_dir(&ws_path).unwrap();
@@ -765,30 +680,25 @@ mod tests {
         symlink(&outside, ws_path.join("escape.md")).unwrap();
 
         for path in ["../outside.md", "escape.md"] {
-            assert!(read_body_file(path, Some(&ws_path), None, None)
-                .await
-                .unwrap_err()
-                .contains("outside"));
+            assert!(refusal(path, &ws_path, None).await.contains("outside"));
         }
     }
 
     #[tokio::test]
     async fn missing_directory_invalid_utf8_and_oversize_are_clear() {
         let ws = TempDir::new().unwrap();
-        assert!(read_body_file("missing.md", Some(ws.path()), None, None)
-            .await
-            .unwrap_err()
-            .contains("does not exist"));
-        assert!(read_body_file(".", Some(ws.path()), None, None)
-            .await
-            .unwrap_err()
-            .contains("not a regular file"));
-
         std::fs::write(ws.path().join("binary.md"), [0xff, 0xfe]).unwrap();
-        assert!(read_body_file("binary.md", Some(ws.path()), None, None)
-            .await
-            .unwrap_err()
-            .contains("not valid UTF-8"));
+        let oversize = vec![b'x'; MAX_BODY_FILE_BYTES as usize + 1];
+        std::fs::write(ws.path().join("large.md"), oversize).unwrap();
+        for (path, expected) in [
+            ("missing.md", "does not exist"),
+            (".", "not a regular file"),
+            ("binary.md", "not valid UTF-8"),
+            ("large.md", "raw file size limit"),
+        ] {
+            let error = refusal(path, ws.path(), None).await;
+            assert!(error.contains(expected), "{path}: {error}");
+        }
 
         std::fs::write(
             ws.path().join("limit.md"),
@@ -802,19 +712,8 @@ mod tests {
                 .len(),
             MAX_BODY_FILE_BYTES as usize
         );
-
-        std::fs::write(
-            ws.path().join("large.md"),
-            vec![b'x'; MAX_BODY_FILE_BYTES as usize + 1],
-        )
-        .unwrap();
-        assert!(read_body_file("large.md", Some(ws.path()), None, None)
-            .await
-            .unwrap_err()
-            .contains("raw file size limit"));
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn inaccessible_file_is_rejected() {
         use std::os::unix::fs::PermissionsExt;
@@ -823,16 +722,10 @@ mod tests {
         let path = ws.path().join("denied.md");
         std::fs::write(&path, "denied").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
-        if unsafe { libc::geteuid() } == 0 {
-            let error = read_body_file("denied.md", Some(ws.path()), None, Some("nobody"))
-                .await
-                .unwrap_err();
-            assert!(error.contains("permission denied"), "{error}");
-        } else {
-            let error = read_body_file("denied.md", Some(ws.path()), None, None)
-                .await
-                .unwrap_err();
-            assert!(error.contains("permission denied"), "{error}");
-        }
+        let user = (unsafe { libc::geteuid() } == 0).then_some("nobody");
+        let error = read_body_file("denied.md", Some(ws.path()), None, user)
+            .await
+            .unwrap_err();
+        assert!(error.contains("permission denied"), "{error}");
     }
 }

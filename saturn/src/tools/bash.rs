@@ -10,7 +10,7 @@ use super::oneshot::OneshotOpts;
 use super::read_file::resolve_path_from;
 #[cfg(target_os = "macos")]
 use super::sandbox;
-use super::{ToolContext, ToolResult};
+use super::{Args, ToolContext, ToolOut};
 use crate::util::truncate;
 use genai::chat::Tool;
 use serde_json::{json, Value};
@@ -58,44 +58,29 @@ pub(super) async fn exec(
     ctx: &ToolContext<'_>,
     args: &Value,
     receipt: &mut super::Receipt<'_>,
-) -> ToolResult {
+) -> ToolOut {
     receipt.state = super::DispatchState::NotStarted;
-    let Some(command) = args.get("command").and_then(|v| v.as_str()) else {
-        return ToolResult::Error("Missing 'command'".into());
-    };
-
+    let command = args.req_str("command")?;
     if args.get("raw").is_some() {
-        return ToolResult::Error("Unknown argument".into());
+        return Err("Unknown argument".into());
     }
     let bypass_rtk = match args.get("bypass_rtk") {
         None | Some(Value::Null) => false,
         Some(Value::Bool(value)) => *value,
-        _ => return ToolResult::Error("Invalid boolean argument".into()),
+        _ => return Err("Invalid boolean argument".into()),
     };
-
-    let timeout_ms = match validate_timeout(
-        args,
-        ctx.config.bash.default_timeout_ms,
-        ctx.config.bash.max_timeout_ms,
-    ) {
-        Ok(t) => t,
-        Err(e) => return ToolResult::Error(e),
-    };
+    let bash = &ctx.config.bash;
+    let timeout_ms = validate_timeout(args, bash.default_timeout_ms, bash.max_timeout_ms)?;
 
     // Working dir order: explicit arg > per-agent workspace > global config;
     // a relative explicit arg resolves like file-tool paths (workspace-first).
     let working_dir = effective_working_dir(
-        args.get("working_dir").and_then(|v| v.as_str()),
+        args.opt_str("working_dir"),
         ctx.workspace_dir,
-        ctx.config.bash.working_dir.as_deref(),
+        bash.working_dir.as_deref(),
     );
-
-    if let Some(ref dir) = working_dir {
-        if let Err(error) =
-            super::protected::validate_agent_tool_path(ctx, dir, "used as working_dir").await
-        {
-            return ToolResult::Error(error);
-        }
+    if let Some(dir) = &working_dir {
+        super::protected::validate_agent_tool_path(ctx, dir, "used as working_dir").await?;
     }
 
     let cmd_preview = truncate(command, 80);
@@ -124,12 +109,10 @@ pub(super) async fn exec(
         ),
     }
 
-    let agent_ns = match super::agent_ns::try_from_bash_config(&ctx.config.bash) {
-        Ok(ns) => ns,
-        Err(error) => return ToolResult::Error(format!("isolation unavailable: {error}")),
-    };
+    let agent_ns = super::agent_ns::try_from_bash_config(bash)
+        .map_err(|error| format!("isolation unavailable: {error}"))?;
     let started = Instant::now();
-    let session = match ctx
+    let session = ctx
         .workspace
         .shells
         .manager()
@@ -141,35 +124,27 @@ pub(super) async fn exec(
                 timeout: Duration::from_millis(timeout_ms),
                 working_dir: working_dir.as_deref(),
                 sandbox: ctx.sandbox,
-                run_as_user: ctx.config.bash.user.as_deref(),
+                run_as_user: bash.user.as_deref(),
                 agent_ns: agent_ns.as_ref(),
-                user_path_additions: &ctx.config.bash.user_path_additions,
+                user_path_additions: &bash.user_path_additions,
                 extra_env: &extra_env,
                 stdin: None,
             },
         )
-        .await
-    {
-        Ok(session) => session,
-        Err(error) => return ToolResult::Error(error),
-    };
+        .await?;
     receipt.state = super::DispatchState::Shell(session.clone());
     crate::approval::note_shell_started(ctx.agent_id, &session.id, command);
     let mut foreground = super::shell_sessions::Foreground(session.clone(), true);
     session
-        .wait(Duration::from_millis(
-            ctx.config.bash.yield_ms.clamp(1, 900_000),
-        ))
+        .wait(Duration::from_millis(bash.yield_ms.clamp(1, 900_000)))
         .await;
-    let result = if session.done.load(std::sync::atomic::Ordering::SeqCst) {
-        session.result().await
-    } else {
+    if !session.done.load(std::sync::atomic::Ordering::SeqCst) {
         session.promote();
         foreground.1 = false;
-        return ToolResult::Success(session.snapshot());
-    };
+        return Ok(session.snapshot());
+    }
 
-    let tool_result = match result {
+    let tool_result = match session.result().await {
         Ok(mut output) => {
             let observation = super::bash_rtk::compact(
                 ctx,
@@ -196,13 +171,13 @@ pub(super) async fn exec(
                     _ => tracing::warn!("Canvas output reduction accounting unavailable"),
                 }
             }
-            let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-            let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
 
             // macOS: filter sandbox-exec deprecation warning
             #[cfg(target_os = "macos")]
             let stderr = if ctx.sandbox.enabled {
-                sandbox::filter_seatbelt_warnings(&stderr)
+                sandbox::filter_seatbelt_warnings(&stderr).into()
             } else {
                 stderr
             };
@@ -221,9 +196,9 @@ pub(super) async fn exec(
                 "bash: command completed"
             );
 
-            ToolResult::Success(payload)
+            Ok(payload)
         }
-        Err(message) => ToolResult::Error(message),
+        Err(message) => Err(message.into()),
     };
     // Stay armed across full-artifact reads, RTK and accounting awaits: an
     // interrupt there must still push the already-completed result exactly once.
@@ -233,11 +208,12 @@ pub(super) async fn exec(
 
 pub(super) fn completed_payload(exit_code: i32, stdout: &str, stderr: &str) -> Value {
     let max_len = 50_000;
+    let exceeds = |stream: &str| stream.chars().nth(max_len).is_some();
     json!({
         "status": "completed",
         "exit_code": exit_code,
-        "stdout_truncated": stdout.chars().count() > max_len,
-        "stderr_truncated": stderr.chars().count() > max_len,
+        "stdout_truncated": exceeds(stdout),
+        "stderr_truncated": exceeds(stderr),
         "stdout": truncate(stdout, max_len),
         "stderr": truncate(stderr, max_len),
     })
@@ -323,48 +299,52 @@ mod tests {
     const WS: &str = "/workspace/agents/a1";
 
     #[test]
-    fn capped_result_has_only_command_fields_and_no_filter_accounting() {
-        let stderr = "G".repeat(60_000);
-        let payload = completed_payload(0, "compact", &stderr);
-        assert_eq!(payload["stderr_truncated"], true);
-        assert_eq!(payload["stdout_truncated"], false);
-        assert!(payload.get("rtk").is_none());
-        assert!(payload.get("stdout_original_bytes").is_none());
-        let serialized = payload.to_string();
-        let head: String = serialized.chars().take(30_000).collect();
-        for forbidden in ["rtk", "notice", "raw_stdout_path", "estimated_saved"] {
-            assert!(!head.contains(forbidden));
-        }
-        assert!(payload["stderr"].as_str().unwrap().ends_with("…"));
+    fn capped_result_has_only_command_fields() {
+        let payload = completed_payload(0, "compact", &"G".repeat(60_000));
+        assert_eq!(
+            payload,
+            json!({
+                "status": "completed",
+                "exit_code": 0,
+                "stdout_truncated": false,
+                "stderr_truncated": true,
+                "stdout": "compact",
+                "stderr": "G".repeat(50_000) + "…",
+            })
+        );
     }
 
     #[test]
-    fn long_timeouts_survive_up_to_the_default_max() {
+    fn timeout_ms_errors_instead_of_clamping_or_defaulting() {
         let cfg = crate::config::BashConfig::default();
         let args = json!({"timeout_ms": 900_000});
         assert_eq!(
             validate_timeout(&args, cfg.default_timeout_ms, cfg.max_timeout_ms),
-            Ok(900_000)
+            Ok(900_000),
+            "long timeouts survive up to the default max"
         );
-    }
-
-    #[test]
-    fn over_max_request_errors_instead_of_clamping() {
-        let err = validate_timeout(&json!({"timeout_ms": 900_000}), 30_000, 120_000)
-            .expect_err("over-max timeout_ms must error");
+        for (args, default, expected, why) in [
+            (
+                json!({"timeout_ms": 120_000}),
+                30_000,
+                120_000,
+                "exactly max",
+            ),
+            (json!({"timeout_ms": 5000}), 30_000, 5000, "in range"),
+            (json!({"command": "ls"}), 30_000, 30_000, "omitted"),
+            (json!({"timeout_ms": null}), 30_000, 30_000, "null"),
+            (json!({}), 200_000, 120_000, "misconfigured default > max"),
+        ] {
+            assert_eq!(
+                validate_timeout(&args, default, 120_000),
+                Ok(expected),
+                "{why}"
+            );
+        }
         assert_eq!(
-            err,
-            "timeout_ms 900000 exceeds the maximum 120000; retry with a lower value"
+            validate_timeout(&json!({"timeout_ms": 900_000}), 30_000, 120_000),
+            Err("timeout_ms 900000 exceeds the maximum 120000; retry with a lower value".into())
         );
-        // Exactly max is allowed.
-        assert_eq!(
-            validate_timeout(&json!({"timeout_ms": 120_000}), 30_000, 120_000),
-            Ok(120_000)
-        );
-    }
-
-    #[test]
-    fn invalid_timeout_ms_is_rejected_not_silently_defaulted() {
         for bad in [json!(-1), json!(300000.5), json!("300000"), json!(0)] {
             let rendered = bad.to_string();
             let err = validate_timeout(&json!({"timeout_ms": bad}), 30_000, 120_000)
@@ -372,10 +352,6 @@ mod tests {
             assert!(err.contains("Invalid timeout_ms"), "got: {err}");
             assert!(err.contains(&rendered), "must echo offender, got: {err}");
         }
-        assert_eq!(
-            validate_timeout(&json!({"timeout_ms": 5000}), 30_000, 120_000),
-            Ok(5000)
-        );
     }
 
     #[test]
@@ -395,44 +371,32 @@ mod tests {
     }
 
     #[test]
-    fn omitted_or_null_timeout_uses_default() {
-        assert_eq!(
-            validate_timeout(&json!({"command": "ls"}), 30_000, 120_000),
-            Ok(30_000)
-        );
-        assert_eq!(
-            validate_timeout(&json!({"timeout_ms": null}), 30_000, 120_000),
-            Ok(30_000)
-        );
-        // Misconfigured default > max still respects the cap.
-        assert_eq!(validate_timeout(&json!({}), 200_000, 120_000), Ok(120_000));
-    }
-
-    #[test]
-    fn explicit_absolute_working_dir_passes_through() {
-        let dir = effective_working_dir(Some("/tmp/x"), Some(Path::new(WS)), Some("/workspace"));
-        assert_eq!(dir, Some(PathBuf::from("/tmp/x")));
-    }
-
-    #[test]
-    fn explicit_relative_working_dir_resolves_in_workspace() {
-        let dir = effective_working_dir(Some("myrepo"), Some(Path::new(WS)), Some("/workspace"));
-        assert_eq!(dir, Some(PathBuf::from("/workspace/agents/a1/myrepo")));
-    }
-
-    #[test]
-    fn omitted_working_dir_defaults_to_workspace_then_config() {
-        let dir = effective_working_dir(None, Some(Path::new(WS)), Some("/workspace"));
-        assert_eq!(dir, Some(PathBuf::from(WS)));
-        let dir = effective_working_dir(None, None, Some("/workspace"));
-        assert_eq!(dir, Some(PathBuf::from("/workspace")));
-        assert_eq!(effective_working_dir(None, None, None), None);
-    }
-
-    #[test]
-    fn explicit_relative_without_workspace_uses_config_working_dir() {
-        let dir = effective_working_dir(Some("sub"), None, Some("/workspace"));
-        assert_eq!(dir, Some(PathBuf::from("/workspace/sub")));
+    fn working_dir_prefers_explicit_then_workspace_then_config() {
+        let ws = Some(Path::new(WS));
+        for (explicit, workspace, config, expected) in [
+            (Some("/tmp/x"), ws, Some("/workspace"), Some("/tmp/x")),
+            (
+                Some("myrepo"),
+                ws,
+                Some("/workspace"),
+                Some("/workspace/agents/a1/myrepo"),
+            ),
+            (
+                Some("sub"),
+                None,
+                Some("/workspace"),
+                Some("/workspace/sub"),
+            ),
+            (None, ws, Some("/workspace"), Some(WS)),
+            (None, None, Some("/workspace"), Some("/workspace")),
+            (None, None, None, None),
+        ] {
+            assert_eq!(
+                effective_working_dir(explicit, workspace, config),
+                expected.map(PathBuf::from),
+                "{explicit:?} {workspace:?} {config:?}"
+            );
+        }
     }
 
     #[test]

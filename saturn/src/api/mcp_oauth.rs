@@ -12,7 +12,7 @@ use axum::{Extension, Json, Router};
 use axum_extra::extract::cookie::{Cookie, CookieJar, SameSite};
 use serde::Deserialize;
 
-use super::{auth, db_error, error_response, AppState};
+use super::{auth, integrations, ApiError, AppState};
 use crate::db;
 use crate::events::{self, IntegrationActor, SystemEvent};
 use crate::mcp::remote::{self, oauth};
@@ -71,20 +71,20 @@ async fn authorize(
     Query(query): Query<AuthorizeQuery>,
     headers: HeaderMap,
     body: axum::body::Bytes,
-) -> Response {
+) -> Result<Response, ApiError> {
     if crate::tools::ssrf_guard::running_on_fly() {
-        return error_response(
+        return Err(ApiError::new(
             StatusCode::NOT_IMPLEMENTED,
             "oauth_unsupported_hosted",
             "Remote MCP OAuth is not available on hosted Saturn yet; use a bearer token",
-        );
+        ));
     }
     if !super::operator::has_callback_authority(&state, &headers) {
-        return super::operator::forbidden();
+        return Ok(super::operator::forbidden());
     }
     let desktop_expiry = if query.desktop {
         let Some(expiry) = super::operator::local_launcher_expiry(&state, &headers) else {
-            return super::operator::forbidden();
+            return Ok(super::operator::forbidden());
         };
         Some(expiry)
     } else {
@@ -102,46 +102,33 @@ async fn authorize(
         match serde_json::from_slice::<oauth::ClientInput>(&body) {
             Ok(client) if json => Some(client),
             _ => {
-                return error_response(
-                    StatusCode::BAD_REQUEST,
+                return Err(ApiError::bad_request(
                     "invalid_oauth_client",
                     "Invalid OAuth client setup. Reopen setup and check the client details.",
-                )
+                ))
             }
         }
     };
-    let row = match db::get_integration(&state.pool, &int_id).await {
-        Ok(Some(row)) => row,
-        Ok(None) => {
-            return error_response(StatusCode::NOT_FOUND, "not_found", "Integration not found")
-        }
-        Err(e) => return db_error(e),
-    };
+    let row = integrations::find(&state, &int_id).await?;
     if let Some(agent_id) = &query.agent_id {
-        match remote::waiters::agent_can_reach(&state.pool, &row.id, agent_id).await {
-            Ok(true) => {}
-            Ok(false) => {
-                return error_response(StatusCode::NOT_FOUND, "not_found", "Integration not found")
-            }
-            Err(e) => return db_error(e),
+        if !remote::waiters::agent_can_reach(&state.pool, &row.id, agent_id).await? {
+            return Err(integrations::not_found());
         }
         if !remote::needs_authorization(&row) {
-            return error_response(
-                StatusCode::CONFLICT,
+            return Err(ApiError::conflict(
                 "not_awaiting_authorization",
                 "Integration is not waiting for authorization",
-            );
+            ));
         }
     }
     if !remote::is_oauth_remote(&row) {
-        return error_response(
-            StatusCode::CONFLICT,
+        return Err(ApiError::conflict(
             "not_oauth",
             "Only OAuth remote MCP integrations can be authorized",
-        );
+        ));
     }
     let Some(server) = row.config.get("server_target").and_then(|v| v.as_str()) else {
-        return error_response(StatusCode::CONFLICT, "not_oauth", "Integration has no URL");
+        return Err(ApiError::conflict("not_oauth", "Integration has no URL"));
     };
     let inline = query.agent_id.map(|agent_id| oauth::InlineContext {
         user_id: user.id.clone(),
@@ -149,11 +136,9 @@ async fn authorize(
         canvas_id: state.config.paths.canvas_id.clone(),
         server: server.to_string(),
     });
-    let redirect = match redirect_uri(&state, &headers) {
-        Ok(uri) => uri,
-        Err(msg) => return error_response(StatusCode::CONFLICT, "callback_base_unavailable", &msg),
-    };
-    match oauth::start(
+    let redirect = redirect_uri(&state, &headers)
+        .map_err(|msg| ApiError::conflict("callback_base_unavailable", msg))?;
+    let started = oauth::start(
         &state.pool,
         &state.credential_key,
         &row.id,
@@ -163,35 +148,29 @@ async fn authorize(
         input,
     )
     .await
-    {
-        Ok(oauth::Start::Setup(setup)) => {
+    .map_err(|msg| {
+        tracing::warn!(integration_id = %row.id, error = %msg, "mcp oauth: start failed");
+        ApiError::new(StatusCode::BAD_GATEWAY, "authorization_unavailable", msg)
+    })?;
+    Ok(match started {
+        oauth::Start::Setup(setup) => {
             let mut setup = serde_json::json!(setup);
             if let Some(guide) = row.config.get("oauth_guide").and_then(|value| {
                 crate::tools::create_remote_mcp_integration::validated_guide(value).ok()
             }) {
                 setup["guide"] = guide;
             }
-            (
-                [(header::CACHE_CONTROL, "no-store")],
-                Json(serde_json::json!({"setup":setup})),
-            )
-                .into_response()
+            let body = Json(serde_json::json!({"setup":setup}));
+            ([(header::CACHE_CONTROL, "no-store")], body).into_response()
         }
-        Ok(oauth::Start::Ready(started)) => match desktop_expiry {
+        oauth::Start::Ready(started) => match desktop_expiry {
             Some(expiry) => launches.prepare(&state, row.id, user.id, redirect, expiry, started),
-            None => provider_link(
-                &state,
-                &row.id,
-                &redirect,
-                CookieJar::from_headers(&headers),
-                started,
-            ),
+            None => {
+                let jar = CookieJar::from_headers(&headers);
+                provider_link(&state, &row.id, &redirect, jar, started)
+            }
         },
-        Err(msg) => {
-            tracing::warn!(integration_id = %row.id, error = %msg, "mcp oauth: start failed");
-            error_response(StatusCode::BAD_GATEWAY, "authorization_unavailable", &msg)
-        }
-    }
+    })
 }
 
 fn provider_link(
@@ -346,15 +325,12 @@ async fn callback(
         }
     };
     let cleared = jar.remove(Cookie::build(cookie_name(&integration_id)).path(cookie_path(&state)));
-    let row = match db::get_integration(&state.pool, &integration_id).await {
-        Ok(Some(row)) => row,
-        _ => {
-            return page(
-                StatusCode::GONE,
-                "Integration removed",
-                "Nothing to connect.",
-            )
-        }
+    let Ok(Some(row)) = db::get_integration(&state.pool, &integration_id).await else {
+        return page(
+            StatusCode::GONE,
+            "Integration removed",
+            "Nothing to connect.",
+        );
     };
     let connected = match remote::spec_from_row(&state.pool, &state.credential_key, &row).await {
         Ok(spec) => state.mcp.register_remote(spec).await.map(|_| ()),
@@ -368,17 +344,17 @@ async fn callback(
     .await;
     events::emit(
         &state.events,
-        SystemEvent::IntegrationUpdated {
-            id: row.id.clone(),
+        SystemEvent::integration_updated(
+            &row.id,
             agent_id,
-            kind: "mcp".into(),
-            fields_changed: vec!["status".into()],
-            by: if row.created_by_kind == "user" {
+            "mcp",
+            ["status"],
+            if row.created_by_kind == "user" {
                 IntegrationActor::User(row.created_by_id.clone())
             } else {
                 IntegrationActor::Agent(row.created_by_id.clone())
             },
-        },
+        ),
     );
     let response = match connected {
         Ok(()) => page(

@@ -6,7 +6,7 @@
 //! info so change requests go via plain `send_message` — no dedicated tool.
 
 use super::skill_search::{self, MatchKind, SearchFields};
-use super::{ToolContext, ToolResult};
+use super::{Args, ToolContext, ToolOut};
 use crate::db::{self, Skill};
 use genai::chat::Tool;
 use serde_json::{json, Value};
@@ -31,28 +31,27 @@ pub fn tool() -> Tool {
         }))
 }
 
-pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
+pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolOut {
     if !ctx.skills.enabled {
-        return ToolResult::Error("Skill system is disabled on this canvas.".into());
+        return Err("Skill system is disabled on this canvas.".into());
     }
     let query = args
-        .get("query")
-        .and_then(|v| v.as_str())
+        .opt_str("query")
         .map(str::trim)
         .filter(|q| !q.is_empty());
-
-    let skills = match db::list_skills(ctx.pool).await {
-        Ok(s) => s,
-        Err(e) => return ToolResult::Error(format!("DB error listing skills: {}", e)),
-    };
+    let skills = db::list_skills(ctx.pool)
+        .await
+        .map_err(|e| format!("DB error listing skills: {}", e))?;
 
     // Caller's loadout (fork reads through its parent) for the `attached` flag.
     let loadout_owner = ctx.ephemeral_parent_id.unwrap_or(ctx.agent_id);
     let attached_names: std::collections::HashSet<String> =
-        match db::list_attached_skills(ctx.pool, loadout_owner).await {
-            Ok(rows) => rows.into_iter().map(|a| a.skill.name).collect(),
-            Err(e) => return ToolResult::Error(format!("DB error listing attachments: {}", e)),
-        };
+        db::list_attached_skills(ctx.pool, loadout_owner)
+            .await
+            .map_err(|e| format!("DB error listing attachments: {}", e))?
+            .into_iter()
+            .map(|a| a.skill.name)
+            .collect();
 
     let mut matched: Vec<_> = skills
         .iter()
@@ -96,7 +95,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         }));
     }
 
-    ToolResult::Success(json!({ "skills": out, "count": out.len() }))
+    Ok(json!({ "skills": out, "count": out.len() }))
 }
 
 /// Resolve a skill's owner → {id, title, status}; Null when unowned. An

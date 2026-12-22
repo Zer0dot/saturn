@@ -4,20 +4,16 @@ use super::*;
 fn file_paths_inside_workspace_allow_and_escapes_judge() {
     let f = fixture();
     let r = roots(&f);
-    assert_eq!(classify_path("notes.txt", &r), Verdict::Allow);
-    assert_eq!(classify_path("sub/dir/new.txt", &r), Verdict::Allow);
-    assert!(matches!(
-        classify_path(&f.outside.join("secret.txt").display().to_string(), &r),
-        Verdict::Judge(_)
-    ));
-    assert!(matches!(
-        classify_path("../outside/secret.txt", &r),
-        Verdict::Judge(_)
-    ));
-    assert!(matches!(
-        classify_path("missing/../../outside/x", &r),
-        Verdict::Block(_)
-    ));
+    let secret = f.outside.join("secret.txt").display().to_string();
+    for (path, want) in [
+        ("notes.txt", "allow"),
+        ("sub/dir/new.txt", "allow"),
+        (&secret, "judge"),
+        ("../outside/secret.txt", "judge"),
+        ("missing/../../outside/x", "block"),
+    ] {
+        assert_eq!(kind(&classify_path(path, &r)), want, "{path}");
+    }
 }
 
 #[cfg(unix)]
@@ -29,10 +25,6 @@ fn symlink_out_of_workspace_is_not_trusted() {
     assert!(matches!(
         classify_path("link/secret.txt", &r),
         Verdict::Block(reason) if reason.contains("symlink")
-    ));
-    assert!(matches!(
-        classify_path(&f.outside.join("secret.txt").display().to_string(), &r),
-        Verdict::Judge(_)
     ));
 }
 
@@ -67,6 +59,9 @@ fn writes_to_exec_bearing_paths_are_judged_with_their_content() {
     let r = roots(&f);
     std::fs::write(f.ws.join("tool"), "").unwrap();
     std::fs::set_permissions(f.ws.join("tool"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(exec_bearing_canonical(&f.ws.join("tool")));
+    std::fs::set_permissions(&f.ws, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(!exec_bearing_canonical(&f.ws));
     for path in [
         "Makefile",
         "justfile",
@@ -177,15 +172,10 @@ fn symlink_to_protected_state_blocks() {
     let f = fixture();
     let db = f.protected.paths()[0].clone();
     std::os::unix::fs::symlink(&db, f.ws.join("db-link")).unwrap();
-    assert!(matches!(
-        classify_path("db-link", &roots(&f)),
-        Verdict::Block(_)
-    ));
     std::fs::write(f.ws.join("secrets.env"), "").unwrap();
-    assert!(matches!(
-        classify_path("secrets.env", &roots(&f)),
-        Verdict::Block(_)
-    ));
+    for path in ["db-link", "secrets.env"] {
+        assert_eq!(kind(&classify_path(path, &roots(&f))), "block", "{path}");
+    }
 }
 
 #[cfg(unix)]

@@ -1,488 +1,256 @@
-use super::*;
+use crate::common::{create_test_agent, test_pool, ToolResultExt, ToolRig, WAIT_DEADLINE};
+use crate::support::*;
+use saturn::api::integrations::WatcherConfig;
+use saturn::db;
+use saturn::events::SystemEvent;
+use saturn::tools::{execute_tool, ToolContext};
+use serde_json::json;
 
+/// `list_due_watchers` filters `enabled` in SQL: the only guard against
+/// re-running a paused watcher.
 #[tokio::test]
 async fn disabled_watcher_excluded_from_list_due_watchers() {
-    // SQL filter `COALESCE(json_extract(config,'$.enabled'),1)=1` is the
-    // only guard against re-running a paused watcher; probes it directly.
-    let pool = crate::common::test_pool().await;
-    let agent = crate::common::create_test_agent(&pool, "watcher-target", None).await;
-
+    let pool = test_pool().await;
+    let agent = create_test_agent(&pool, "watcher-target", None).await;
     let now = chrono::Utc::now().timestamp();
-
-    // One enabled, due-now → should appear.
-    let enabled_cfg = WatcherConfig {
-        on_fire_message: "f".into(),
-        ..shell_watcher("echo en".into())
-    };
-    let enabled_id = make_watcher(&pool, &agent.id, &enabled_cfg, now).await;
-
-    // One disabled, due-now → must NOT appear.
-    let disabled_cfg = WatcherConfig {
+    let enabled = watcher_cfg("echo en");
+    let disabled = WatcherConfig {
         enabled: false,
-        ..enabled_cfg.clone()
+        ..enabled.clone()
     };
-    let disabled_id = make_watcher(&pool, &agent.id, &disabled_cfg, now).await;
+    let enabled_id = make_watcher(&pool, &agent.id, &enabled, now).await;
+    let disabled_id = make_watcher(&pool, &agent.id, &disabled, now).await;
 
-    let due = db::list_due_watchers(&pool, now)
-        .await
-        .expect("list_due_watchers");
-    let ids: Vec<&String> = due.iter().map(|i| &i.id).collect();
-    assert!(ids.contains(&&enabled_id), "enabled watcher must appear");
+    let due = db::list_due_watchers(&pool, now).await.unwrap();
+    assert!(due.iter().any(|i| i.id == enabled_id), "enabled is due");
     assert!(
-        !ids.contains(&&disabled_id),
-        "disabled watcher must be filtered at SQL level"
+        due.iter().all(|i| i.id != disabled_id),
+        "disabled is filtered"
     );
 }
 
+/// The no-fire arm of `update_watcher_after_poll` leaves `last_fire_at` alone.
 #[tokio::test]
 async fn last_fire_at_preserved_across_subsequent_no_fire_poll() {
-    // A fire sets `last_fire_at`; a later no-fire poll must leave it at the
-    // prior value — `update_watcher_after_poll`'s no-fire arm omits it from SET.
-    let pool = crate::common::test_pool().await;
-    let agent = crate::common::create_test_agent(&pool, "watcher-target", None).await;
-
-    let cfg = WatcherConfig {
-        on_fire_message: "f".into(),
-        persistent: true,
-        ..shell_watcher("echo placeholder".into())
-    };
-    let now = chrono::Utc::now().timestamp();
-    let watcher_id = make_watcher(&pool, &agent.id, &cfg, now).await;
-
-    let t1 = now;
-    db::update_watcher_after_poll(
-        &pool,
-        &watcher_id,
-        now + 30, // next_fire_at
-        Some(t1), // fire timestamp
-        t1,       // last_polled_at
-        0,
-        &serde_json::json!([]),
-        None,
-        &db::WatcherPollDiag::default(),
-    )
-    .await
-    .expect("simulated fire update");
-    assert_eq!(fetch_last_fire_at(&pool, &watcher_id).await, Some(t1));
-
+    let pool = test_pool().await;
+    let agent = create_test_agent(&pool, "watcher-target", None).await;
+    let t1 = chrono::Utc::now().timestamp();
     let t2 = t1 + 30;
-    db::update_watcher_after_poll(
-        &pool,
-        &watcher_id,
-        now + 60,
-        None, // no fire this time
-        t2,
-        0,
-        &serde_json::json!([]),
-        None,
-        &db::WatcherPollDiag::default(),
-    )
-    .await
-    .expect("simulated no-fire update");
-
-    assert_eq!(
-        fetch_last_fire_at(&pool, &watcher_id).await,
-        Some(t1),
-        "no-fire poll must preserve last_fire_at from prior fire"
-    );
-
-    let post = fetch_config(&pool, &watcher_id).await;
-    assert_eq!(post.last_polled_at, Some(t2));
+    let id = make_watcher(&pool, &agent.id, &watcher_cfg("echo placeholder"), t1).await;
+    for (next_fire_at, fired_at, polled_at) in [(t1 + 30, Some(t1), t1), (t1 + 60, None, t2)] {
+        let diag = db::WatcherPollDiag::default();
+        db::update_watcher_after_poll(
+            &pool,
+            &id,
+            next_fire_at,
+            fired_at,
+            polled_at,
+            0,
+            &json!([]),
+            None,
+            &diag,
+        )
+        .await
+        .unwrap();
+        assert_eq!(integration_row(&pool, &id).await.last_fire_at, Some(t1));
+    }
+    assert_eq!(fetch_config(&pool, &id).await.last_polled_at, Some(t2));
 }
 
 #[tokio::test]
 async fn fire_emits_trigger_fired_and_message_sent_events() {
-    use saturn::events::SystemEvent;
-
-    let pool = crate::common::test_pool().await;
-    let agent = crate::common::create_test_agent(&pool, "watcher-target", None).await;
-
+    let pool = test_pool().await;
+    let agent = create_test_agent(&pool, "watcher-target", None).await;
     let cfg = WatcherConfig {
-        on_fire_message: "f".into(),
         persistent: true,
-        ..shell_watcher("echo signal".into())
+        ..watcher_cfg("echo signal")
     };
-    let now = chrono::Utc::now().timestamp();
-    let watcher_id = make_watcher(&pool, &agent.id, &cfg, now).await;
+    let id = make_watcher(&pool, &agent.id, &cfg, chrono::Utc::now().timestamp()).await;
+    let rig = WatcherRig::new();
+    let mut rx = rig.events.subscribe();
 
-    let (events_tx, mut events_rx) = broadcast::channel(64);
-    let runtime = WatcherRuntime::new();
-
-    runtime
-        .tick(
-            &pool,
-            &events_tx,
-            &watcher_test_config(),
-            &disabled_sandbox(),
-            &crate::common::test_credential_key(),
-            &crate::common::empty_interrupt_map(),
-        )
-        .await
-        .expect("tick");
-
-    let mut saw_message_sent = false;
-    let mut saw_trigger_fired = false;
-    let mut saw_status_change = false;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while std::time::Instant::now() < deadline
-        && !(saw_message_sent && saw_trigger_fired && saw_status_change)
-    {
-        let recv =
-            tokio::time::timeout(std::time::Duration::from_millis(100), events_rx.recv()).await;
-        match recv {
-            Ok(Ok(SystemEvent::TriggerFired {
+    rig.tick(&pool).await;
+    let (mut fired, mut sent, mut status) = (false, false, false);
+    while !(fired && sent && status) {
+        let event = tokio::time::timeout(WAIT_DEADLINE, rx.recv())
+            .await
+            .unwrap_or_else(|_| panic!("fired={fired} sent={sent} status={status}"))
+            .unwrap();
+        match event {
+            SystemEvent::TriggerFired {
                 integration_id,
                 kind,
                 ..
-            })) if integration_id == watcher_id => {
+            } if integration_id == id => {
                 assert_eq!(kind, "watcher");
-                saw_trigger_fired = true;
+                fired = true;
             }
-            Ok(Ok(SystemEvent::MessageSent { to, .. })) if to == agent.id => {
-                saw_message_sent = true;
-            }
-            Ok(Ok(SystemEvent::IntegrationUpdated {
-                id, fields_changed, ..
-            })) if id == watcher_id => {
+            SystemEvent::MessageSent { to, .. } if to == agent.id => sent = true,
+            SystemEvent::IntegrationUpdated {
+                id: updated,
+                fields_changed,
+                ..
+            } if updated == id => {
                 assert_eq!(fields_changed, ["status"]);
-                assert!(fetch_config(&pool, &watcher_id)
-                    .await
-                    .last_polled_at
-                    .is_some());
-                saw_status_change = true;
+                let persisted = fetch_config(&pool, &id).await.last_polled_at;
+                assert!(persisted.is_some(), "status is published after it persists");
+                status = true;
             }
-            Ok(Ok(_)) => {}           // unrelated events; keep draining
-            Ok(Err(_)) | Err(_) => {} // recv error or timeout — keep polling
+            _ => {}
         }
     }
-    assert!(
-        saw_message_sent,
-        "MessageSent for the agent must be emitted"
-    );
-    assert!(
-        saw_status_change,
-        "first poll must publish its persisted status"
-    );
-    assert!(
-        saw_trigger_fired,
-        "TriggerFired for the watcher must be emitted"
-    );
 }
 
+/// A watcher whose only target is terminated neither polls nor counts an
+/// error, but its timer still advances so the row does not busy-loop.
 #[tokio::test]
 async fn skip_and_advance_when_only_attached_agent_is_terminated() {
-    // Orphaned watcher (target agent terminated): no fire, no error, but DO
-    // advance next_fire_at so the row doesn't busy-loop.
-    let pool = crate::common::test_pool().await;
-    let agent = crate::common::create_test_agent(&pool, "watcher-target", None).await;
-    db::transition_agent_status(
-        &pool,
-        &agent.id,
-        db::AgentStatus::Idle,
-        db::AgentStatus::Terminated,
-    )
-    .await
-    .expect("terminate");
-
-    let cfg = WatcherConfig {
-        on_fire_message: "f".into(),
-        ..shell_watcher("echo would-fire".into())
-    };
-    let now = chrono::Utc::now().timestamp();
-    let watcher_id = make_watcher(&pool, &agent.id, &cfg, now).await;
-
-    let runtime = WatcherRuntime::new();
-    let (events_tx, _events_rx) = broadcast::channel(64);
-    runtime
-        .tick(
-            &pool,
-            &events_tx,
-            &watcher_test_config(),
-            &disabled_sandbox(),
-            &crate::common::test_credential_key(),
-            &crate::common::empty_interrupt_map(),
-        )
+    let pool = test_pool().await;
+    let agent = create_test_agent(&pool, "watcher-target", None).await;
+    let (idle, terminated) = (db::AgentStatus::Idle, db::AgentStatus::Terminated);
+    db::transition_agent_status(&pool, &agent.id, idle, terminated)
         .await
-        .expect("tick");
+        .unwrap();
+    let now = chrono::Utc::now().timestamp();
+    let id = make_watcher(&pool, &agent.id, &watcher_cfg("echo would-fire"), now).await;
 
-    // Readiness bookkeeping completes without claiming an actual poll.
-    let pool_clone = pool.clone();
-    let id = watcher_id.clone();
-    wait_for_async(move || {
-        let pool = pool_clone.clone();
-        let id = id.clone();
-        async move {
-            fetch_config(&pool, &id).await.last_poll_outcome.as_deref() == Some("skipped_no_target")
-        }
+    WatcherRig::new().tick(&pool).await;
+    let post = wait_watcher(&pool, &id, |c| {
+        c.last_poll_outcome.as_deref() == Some("skipped_no_target")
     })
     .await;
 
-    let inbox = db::get_agent_inbox(&pool, &agent.id, true)
-        .await
-        .expect("inbox");
-    assert!(
-        inbox.is_empty(),
-        "terminated agent must not receive trigger messages"
-    );
-    assert_eq!(fetch_last_fire_at(&pool, &watcher_id).await, None);
-    let post = fetch_config(&pool, &watcher_id).await;
+    assert!(inbox(&pool, &agent.id).await.is_empty());
     assert_eq!(post.last_polled_at, None, "no external poll ran");
-    assert_eq!(
-        post.consecutive_errors, 0,
-        "terminated-agent skip is not the watcher's fault — no error increment"
-    );
-
-    let next = fetch_next_fire_at(&pool, &watcher_id).await.unwrap();
-    assert!(
-        next > now,
-        "next_fire_at must advance past `now` to avoid re-tick spam; got next={}, now={}",
-        next,
-        now
-    );
+    assert_eq!(post.consecutive_errors, 0);
+    let row = integration_row(&pool, &id).await;
+    assert_eq!(row.last_fire_at, None);
+    assert!(row.next_fire_at.unwrap() > now, "timer advances");
 }
 
+/// The full stdout goes to `.watcher/<id>.last_output` in the agent's
+/// workspace; the fire message inlines only the 4 KB head plus that path.
 #[tokio::test]
 async fn fire_writes_full_stdout_to_overflow_file() {
-    // Full stdout (uncapped) is written to .watcher/<int_id>.last_output
-    // under the agent workspace; read_file can pick it up next turn.
-    let pool = crate::common::test_pool().await;
-    let agent = crate::common::create_test_agent(&pool, "watcher-target", None).await;
-    let (config, _workspace_root, agent_dir) = watcher_test_config_with_workspace(&agent.id);
-
-    // Payload exceeds the 4KB inline cap so the file must hold the full thing.
+    let pool = test_pool().await;
+    let agent = create_test_agent(&pool, "watcher-target", None).await;
+    let root = tempfile::tempdir().unwrap();
+    let agent_dir = root.path().join("agents").join(&agent.id);
+    std::fs::create_dir_all(&agent_dir).unwrap();
     let big_payload = "x".repeat(8192);
     let cfg = WatcherConfig {
         on_fire_message: "Inline head: {stdout}\nFull at: {overflow_path}".into(),
         persistent: true,
-        ..shell_watcher(format!("printf '{}'", big_payload))
+        ..watcher_cfg(format!("printf '{big_payload}'"))
     };
-    let now = chrono::Utc::now().timestamp();
-    let watcher_id = make_watcher(&pool, &agent.id, &cfg, now).await;
+    let id = make_watcher(&pool, &agent.id, &cfg, chrono::Utc::now().timestamp()).await;
 
-    let runtime = WatcherRuntime::new();
-    let (events_tx, _events_rx) = broadcast::channel(64);
-    runtime
-        .tick(
-            &pool,
-            &events_tx,
-            &config,
-            &disabled_sandbox(),
-            &crate::common::test_credential_key(),
-            &crate::common::empty_interrupt_map(),
-        )
-        .await
-        .expect("tick");
+    WatcherRig::with_workspace(root.path()).tick(&pool).await;
+    let inbox = wait_inbox(&pool, &agent.id, 1).await;
 
-    let agent_id = agent.id.clone();
-    let pool_clone = pool.clone();
-    wait_for_async(move || {
-        let pool = pool_clone.clone();
-        let aid = agent_id.clone();
-        async move {
-            db::get_agent_inbox(&pool, &aid, true)
-                .await
-                .map(|m| !m.is_empty())
-                .unwrap_or(false)
-        }
-    })
-    .await;
-
-    let overflow_path = agent_dir
-        .join(".watcher")
-        .join(format!("{}.last_output", watcher_id));
-    assert!(
-        overflow_path.exists(),
-        "overflow file must be written at {}",
-        overflow_path.display()
-    );
-    let contents = std::fs::read_to_string(&overflow_path).expect("read overflow");
-    assert_eq!(contents.len(), big_payload.len());
-    assert_eq!(contents, big_payload);
-
-    let inbox = db::get_agent_inbox(&pool, &agent.id, true).await.unwrap();
-    let msg = &inbox[0].payload;
-    assert!(
-        msg.contains(&overflow_path.to_string_lossy().to_string()),
-        "fire message must include overflow path; got: {}",
-        msg
-    );
-    assert!(
-        !msg.contains(&big_payload),
-        "fire message must NOT inline the full payload (only the 4KB head)"
-    );
+    let overflow = agent_dir.join(".watcher").join(format!("{id}.last_output"));
+    assert_eq!(std::fs::read_to_string(&overflow).unwrap(), big_payload);
+    let message = &inbox[0].payload;
+    assert!(message.contains(&*overflow.to_string_lossy()), "{message}");
+    assert!(!message.contains(&big_payload), "only the head is inlined");
 }
 
+/// `on_fire_message` placeholders are substituted under the auto-prepended
+/// `[trigger:watcher:<id>]` prefix the prompt's trigger rule depends on.
 #[tokio::test]
 async fn fire_message_substitutes_template_placeholders() {
-    // `on_fire_message` is the prompt body; {stdout}/{timestamp}/{watcher_name}/
-    // {watcher_id} placeholders are substituted before delivery.
-    let pool = crate::common::test_pool().await;
-    let agent = crate::common::create_test_agent(&pool, "watcher-target", None).await;
-    let (config, _workspace_root, _agent_dir) = watcher_test_config_with_workspace(&agent.id);
-
+    let pool = test_pool().await;
+    let agent = create_test_agent(&pool, "watcher-target", None).await;
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(root.path().join("agents").join(&agent.id)).unwrap();
     let cfg = WatcherConfig {
         on_fire_message: "WATCHER={watcher_name} ID={watcher_id} STDOUT_HEAD={stdout}".into(),
         persistent: true,
-        ..shell_watcher("echo telegram-payload-here".into())
+        ..watcher_cfg("echo telegram-payload-here")
     };
-    let now = chrono::Utc::now().timestamp();
-    let watcher_id = make_watcher(&pool, &agent.id, &cfg, now).await;
-    let runtime = WatcherRuntime::new();
-    let (events_tx, _events_rx) = broadcast::channel(64);
-    runtime
-        .tick(
-            &pool,
-            &events_tx,
-            &config,
-            &disabled_sandbox(),
-            &crate::common::test_credential_key(),
-            &crate::common::empty_interrupt_map(),
-        )
-        .await
-        .expect("tick");
+    let id = make_watcher(&pool, &agent.id, &cfg, chrono::Utc::now().timestamp()).await;
 
-    let agent_id = agent.id.clone();
-    let pool_clone = pool.clone();
-    wait_for_async(move || {
-        let pool = pool_clone.clone();
-        let aid = agent_id.clone();
-        async move {
-            db::get_agent_inbox(&pool, &aid, true)
-                .await
-                .map(|m| !m.is_empty())
-                .unwrap_or(false)
-        }
-    })
-    .await;
+    WatcherRig::with_workspace(root.path()).tick(&pool).await;
+    let payload = &wait_inbox(&pool, &agent.id, 1).await[0].payload;
 
-    let inbox = db::get_agent_inbox(&pool, &agent.id, true).await.unwrap();
-    let payload = &inbox[0].payload;
-
-    assert!(payload.contains("WATCHER=test-watcher"), "got: {}", payload);
     assert!(
-        payload.contains(&format!("ID={}", watcher_id)),
-        "got: {}",
-        payload
+        payload.starts_with(&format!("[trigger:watcher:{id}]")),
+        "{payload}"
     );
-    assert!(
-        payload.contains("STDOUT_HEAD=telegram-payload-here"),
-        "got: {}",
-        payload
-    );
-    // Auto-prepended trigger prefix is present (the prompt's trigger rule depends).
-    assert!(payload.starts_with("[trigger:watcher:"), "got: {}", payload);
-    assert!(payload.contains(&watcher_id));
+    for part in [
+        "WATCHER=test-watcher",
+        &format!("ID={id}"),
+        "STDOUT_HEAD=telegram-payload-here",
+    ] {
+        assert!(payload.contains(part), "{part}: {payload}");
+    }
 }
 
 #[tokio::test]
 async fn delete_watcher_removes_overflow_file() {
-    // cleanup_overflow_file is private to the tool module, so this replicates
-    // its behavior (detach_or_delete_integration + manual file removal).
-    let pool = crate::common::test_pool().await;
-    let agent = crate::common::create_test_agent(&pool, "watcher-target", None).await;
-    let (_config, _workspace_root, agent_dir) = watcher_test_config_with_workspace(&agent.id);
+    let pool = test_pool().await;
+    let agent = create_test_agent(&pool, "watcher-target", None).await;
+    let id = make_watcher(&pool, &agent.id, &watcher_cfg("echo data"), 0).await;
+    let workspace = tempfile::tempdir().unwrap();
+    let overflow = workspace
+        .path()
+        .join(".watcher")
+        .join(format!("{id}.last_output"));
+    std::fs::create_dir_all(overflow.parent().unwrap()).unwrap();
+    std::fs::write(&overflow, "prior fire payload").unwrap();
 
-    let cfg = WatcherConfig {
-        persistent: true,
-        ..shell_watcher("echo data".into())
+    let rig = ToolRig::new(&pool);
+    let ctx = ToolContext {
+        workspace_dir: Some(workspace.path()),
+        ..rig.ctx(&agent.id)
     };
-    let now = chrono::Utc::now().timestamp();
-    let watcher_id = make_watcher(&pool, &agent.id, &cfg, now).await;
-
-    // Pre-create the overflow file as if a fire had happened.
-    let watcher_dir = agent_dir.join(".watcher");
-    std::fs::create_dir_all(&watcher_dir).unwrap();
-    let overflow_path = watcher_dir.join(format!("{}.last_output", watcher_id));
-    std::fs::write(&overflow_path, b"prior fire payload").unwrap();
-    assert!(overflow_path.exists());
-
-    let outcome = db::detach_or_delete_integration(&pool, &agent.id, &watcher_id)
+    execute_tool(&ctx, "delete_watcher", &json!({"integration_id": id}))
         .await
-        .unwrap();
-    assert_eq!(outcome, db::DetachOutcome::DetachedAndDeleted);
-    let _ = std::fs::remove_file(&overflow_path);
+        .ok();
 
     assert!(
-        !overflow_path.exists(),
-        "delete_watcher should remove the overflow file"
+        !overflow.exists(),
+        "delete_watcher removes the overflow file"
     );
+    assert!(db::get_integration(&pool, &id).await.unwrap().is_none());
 }
 
+/// Deleting a watcher purges its queued fires (else they drain on the next
+/// dispatch) but keeps processed history and other watchers' messages.
 #[tokio::test]
 async fn delete_pending_trigger_messages_purges_only_matching_unprocessed() {
-    // Deleting a watcher must purge its enqueued [trigger:watcher:<id>] inbox
-    // messages (else stale fires drain on next dispatch); the SQL filter matches
-    // the prefix, is scoped to unprocessed, and leaves other watchers/history alone.
-    let pool = crate::common::test_pool().await;
-    let agent = crate::common::create_test_agent(&pool, "watcher-target", None).await;
-
-    let doomed_id = "doomed-watcher-id";
-    let other_id = "other-watcher-id";
-    let doomed_unprocessed = db::create_message(
-        &pool,
-        db::NewMessage {
-            msg_type: db::MessageType::System,
-            ..db::NewMessage::new(
-                &db::MessageSender::System,
-                &agent.id,
-                &format!("[trigger:watcher:{}]\nfire-1", doomed_id),
-            )
-        },
-    )
-    .await
-    .unwrap();
-    let doomed_processed = db::create_message(
-        &pool,
-        db::NewMessage {
-            msg_type: db::MessageType::System,
-            ..db::NewMessage::new(
-                &db::MessageSender::System,
-                &agent.id,
-                &format!("[trigger:watcher:{}]\nfire-0-already-seen", doomed_id),
-            )
-        },
-    )
-    .await
-    .unwrap();
-    db::mark_message_processed(&pool, &doomed_processed.id)
+    let pool = test_pool().await;
+    let agent = create_test_agent(&pool, "watcher-target", None).await;
+    let pending = "[trigger:watcher:doomed-watcher-id]\nfire-1";
+    let seen = "[trigger:watcher:doomed-watcher-id]\nfire-0-already-seen";
+    let other = "[trigger:watcher:other-watcher-id]\nunrelated";
+    system_message(&pool, &agent.id, pending).await;
+    let processed = system_message(&pool, &agent.id, seen).await;
+    db::mark_message_processed(&pool, &processed.id)
         .await
         .unwrap();
-    let other_msg = db::create_message(
-        &pool,
-        db::NewMessage {
-            msg_type: db::MessageType::System,
-            ..db::NewMessage::new(
-                &db::MessageSender::System,
-                &agent.id,
-                &format!("[trigger:watcher:{}]\nunrelated", other_id),
-            )
-        },
-    )
-    .await
-    .unwrap();
+    system_message(&pool, &agent.id, other).await;
 
-    let purged = db::delete_pending_trigger_messages(&pool, "watcher", doomed_id)
+    let purged = db::delete_pending_trigger_messages(&pool, "watcher", "doomed-watcher-id")
         .await
         .unwrap();
-    assert_eq!(
-        purged, 1,
-        "exactly one unprocessed doomed-watcher message should purge"
-    );
+    assert_eq!(purged, 1, "only the unprocessed doomed message");
 
-    let inbox = db::get_agent_inbox(&pool, &agent.id, true).await.unwrap();
-    let payloads: Vec<&str> = inbox.iter().map(|m| m.payload.as_str()).collect();
+    let left: Vec<String> = inbox(&pool, &agent.id)
+        .await
+        .into_iter()
+        .map(|m| m.payload)
+        .collect();
     assert!(
-        !payloads
-            .iter()
-            .any(|p| p.contains(&doomed_unprocessed.payload)),
-        "doomed-watcher unprocessed message must be gone"
+        !left.iter().any(|p| p.contains(pending)),
+        "doomed fire purged"
     );
     assert!(
-        payloads.iter().any(|p| p.contains("fire-0-already-seen")),
-        "doomed-watcher already-processed history row must be preserved (audit trail)"
+        left.iter().any(|p| p.contains("fire-0-already-seen")),
+        "history kept"
     );
     assert!(
-        payloads.iter().any(|p| p.contains(&other_msg.payload)),
-        "other watcher's message must NOT be touched"
+        left.iter().any(|p| p.contains(other)),
+        "other watcher untouched"
     );
 }

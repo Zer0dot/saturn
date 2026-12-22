@@ -1,35 +1,31 @@
 use crate::{api::AppState, db};
 use serde_json::{json, Value};
 
+const SENSITIVE_PARTS: &[&str] = &[
+    "secret",
+    "password",
+    "passwd",
+    "credential",
+    "authorization",
+    "token",
+    "apikey",
+    "privatekey",
+    "accesskey",
+];
+const SENSITIVE_KEYS: &[&str] = &["key", "cookie", "setcookie", "env", "environment"];
+
 fn sensitive(key: &str) -> bool {
     let key = key
         .chars()
         .filter(char::is_ascii_alphanumeric)
         .flat_map(char::to_lowercase)
         .collect::<String>();
-    key.contains("secret")
-        || key.contains("password")
-        || key.contains("passwd")
-        || key.contains("credential")
-        || key.contains("authorization")
-        || key.contains("token")
-        || key.contains("apikey")
-        || key.contains("privatekey")
-        || key.contains("accesskey")
-        || key == "key"
-        || key == "cookie"
-        || key == "setcookie"
-        || key == "env"
-        || key == "environment"
+    SENSITIVE_PARTS.iter().any(|part| key.contains(part)) || SENSITIVE_KEYS.contains(&key.as_str())
 }
 
 fn secret_strings(value: &Value, values: &mut Vec<String>) {
     match value {
-        Value::String(s) => {
-            if !s.is_empty() {
-                values.push(s.clone());
-            }
-        }
+        Value::String(s) if !s.is_empty() => values.push(s.clone()),
         Value::Array(items) => {
             for item in items {
                 secret_strings(item, values);

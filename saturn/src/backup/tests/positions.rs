@@ -47,14 +47,8 @@ async fn export_includes_viz_when_configured() {
     let viz_member = import_archive::unpack(bytes.as_slice(), out.path(), 64 * 1024 * 1024)
         .unwrap()
         .viz;
-    let viz_snap = open_readonly(&viz_member.expect("viz member present"))
-        .await
-        .unwrap();
-    let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM positions")
-        .fetch_one(&viz_snap)
-        .await
-        .unwrap();
-    assert_eq!(n, 1);
+    let viz_snap = open_readonly(&viz_member.expect("viz member present")).await;
+    assert_eq!(count(&viz_snap, "SELECT COUNT(*) FROM positions").await, 1);
     viz_snap.close().await;
 }
 
@@ -79,7 +73,7 @@ async fn viz_round_trip_via_stage_and_apply() {
     assert!(apply_staged(dest_db_str).unwrap());
     assert!(apply_staged(dest_viz_str).unwrap());
 
-    let viz_reopened = open_readonly(&dest_viz).await.unwrap();
+    let viz_reopened = open_readonly(&dest_viz).await;
     let xy: (f64, f64) = sqlx::query_as("SELECT x, y FROM positions WHERE node_id = 'n1'")
         .fetch_one(&viz_reopened)
         .await

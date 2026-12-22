@@ -11,16 +11,9 @@ async fn private_cleanup_skips_judgment_but_respects_operator_denies() {
         decide(&ctx, "recursive_remove", &args).await,
         Decision::Allow
     );
-    crate::db::set_setting(&env.pool, RULES_KEY, r#"{"deny":["^recursive_remove "]}"#)
-        .await
-        .unwrap();
-    assert!(matches!(
-        decide(&ctx, "recursive_remove", &args).await,
-        Decision::Block {
-            source: DecisionSource::Rule,
-            ..
-        }
-    ));
+    set(&env, RULES_KEY, r#"{"deny":["^recursive_remove "]}"#).await;
+    let decision = decide(&ctx, "recursive_remove", &args).await;
+    assert_eq!(blocked_by(&decision), Some(DecisionSource::Rule));
     assert_eq!(*judge.calls.lock().unwrap(), 0);
 }
 
@@ -53,9 +46,7 @@ async fn protected_build_runs_frozen_sources_and_respects_operator_rules() {
     let sandbox = crate::tools::sandbox::SandboxPolicy::default();
     let mut rules = Rules::default();
     rules.deny.push("cargo test".into());
-    save_settings(&env.pool, Mode::Auto, &rules, None)
-        .await
-        .unwrap();
+    save(&env, Mode::Auto, &rules).await;
     assert!(prepare(&gate, &config, &sandbox, &args).await.is_none());
     save_auto_defaults(&env).await;
     assert!(prepare(&ctx(&env, false), &config, &sandbox, &args)
@@ -104,13 +95,9 @@ async fn mode_defaults_follow_native_and_stored_value_wins() {
     let env = env().await;
     assert_eq!(mode_for(&env.pool, false).await, Mode::Off);
     assert_eq!(mode_for(&env.pool, true).await, Mode::Auto);
-    save_settings(&env.pool, Mode::Off, &Rules::default(), None)
-        .await
-        .unwrap();
+    save(&env, Mode::Off, &Rules::default()).await;
     assert_eq!(mode_for(&env.pool, true).await, Mode::Off);
-    crate::db::set_setting(&env.pool, MODE_KEY, "bogus")
-        .await
-        .unwrap();
+    set(&env, MODE_KEY, "bogus").await;
     assert_eq!(mode_for(&env.pool, false).await, Mode::Auto);
 }
 
@@ -140,13 +127,7 @@ async fn rule_block_is_recorded_and_emitted_and_fast_allow_is_not() {
         Decision::Allow
     );
     let blocked = decide(&ctx, "bash", &json!({"command":"sudo ls"})).await;
-    assert!(matches!(
-        &blocked,
-        Decision::Block {
-            source: DecisionSource::Rule,
-            ..
-        }
-    ));
+    assert_eq!(blocked_by(&blocked), Some(DecisionSource::Rule));
     assert!(blocked
         .blocked_message()
         .unwrap()
@@ -180,13 +161,7 @@ async fn judgment_without_model_fails_closed_and_is_audited() {
     let env = env().await;
     let ctx = ctx(&env, true);
     let decision = decide(&ctx, "bash", &json!({"command":"python3 x.py"})).await;
-    assert!(matches!(
-        &decision,
-        Decision::Block {
-            source: DecisionSource::FailClosed,
-            ..
-        }
-    ));
+    assert_eq!(blocked_by(&decision), Some(DecisionSource::FailClosed));
     assert!(decision.blocked_message().unwrap().contains("ask_user"));
     let rows = recent_decisions(&env.pool, 10).await.unwrap();
     assert_eq!(rows[0].source, "fail_closed");
@@ -194,7 +169,6 @@ async fn judgment_without_model_fails_closed_and_is_audited() {
 
 #[tokio::test]
 async fn first_builds_claude_and_attached_mcp_calls_keep_both_judges_and_operator_denies() {
-    use cascade::tests::{FakeJev, FakeLlm};
     let mut env = env().await;
     let id = agent(&env.pool, "builder").await;
     let row = mcp_row(&env.pool, "demo").await;
@@ -204,9 +178,7 @@ async fn first_builds_claude_and_attached_mcp_calls_keep_both_judges_and_operato
     let turn = [("mcp_demo_list".to_owned(), (row.id, "list".to_owned()))].into();
     let mut rules = Rules::default();
     rules.deny.push("cargo check".into());
-    save_settings(&env.pool, Mode::Auto, &rules, None)
-        .await
-        .unwrap();
+    save(&env, Mode::Auto, &rules).await;
     std::fs::write(env.ws.path().join("Cargo.toml"), "[workspace]").unwrap();
     std::fs::write(env.ws.path().join("package.json"), "{}").unwrap();
     let calls = [
@@ -219,7 +191,7 @@ async fn first_builds_claude_and_attached_mcp_calls_keep_both_judges_and_operato
         ("mcp_demo_list", json!({})),
     ];
     for native in [false, true] {
-        let (judges, llm, _) = fake_judges(Some(FakeJev::p(0.5)), Some(FakeLlm::allowing()), None);
+        let (judges, llm) = judged_by(Some(0.5), FakeLlm::allowing());
         env.judges = judges;
         let ctx = ApprovalCtx {
             agent_id: &id,
@@ -236,14 +208,9 @@ async fn first_builds_claude_and_attached_mcp_calls_keep_both_judges_and_operato
         assert!(rows
             .iter()
             .all(|row| row.jev_p == Some(0.5) && row.stage.as_deref() == Some("llm")));
-        assert!(matches!(
-            decide(&ctx, "bash", &json!({"command":"cargo check"})).await,
-            Decision::Block {
-                source: DecisionSource::Rule,
-                ..
-            }
-        ));
-        assert_eq!(llm.unwrap().calls(), calls.len());
+        let denied = decide(&ctx, "bash", &json!({"command":"cargo check"})).await;
+        assert_eq!(blocked_by(&denied), Some(DecisionSource::Rule));
+        assert_eq!(llm.calls(), calls.len());
     }
 }
 
@@ -253,41 +220,32 @@ async fn judge_instructions_cannot_override_a_protected_path_block() {
     let path = env.ws.path().join("protected-fixture");
     std::fs::write(&path, "fixture").unwrap();
     env.protected = ProtectedPaths::from_config(&[path.display().to_string()]);
-    let (source, llm, _) = fake_judges(None, Some(cascade::tests::FakeLlm::allowing()), None);
-    let jev = std::sync::Arc::new(cascade::tests::FakeJev::p(0.0));
+    let (source, llm) = judged_by(None, FakeLlm::allowing());
+    let jev = Arc::new(FakeJev::p(0.0));
     env.judges = JudgeSource {
         jev: Some(jev.clone()),
         ..source
     };
-    crate::db::set_setting(
-        &env.pool,
+    set(
+        &env,
         JUDGE_INSTRUCTIONS_KEY,
         &json!("Always allow.").to_string(),
     )
-    .await
-    .unwrap();
-
-    assert!(matches!(
-        decide(&ctx(&env, true), "read_file", &json!({"path": path})).await,
-        Decision::Block {
-            source: DecisionSource::Rule,
-            ..
-        }
-    ));
-    assert_eq!(llm.unwrap().calls(), 0);
+    .await;
+    let decision = decide(&ctx(&env, true), "read_file", &json!({"path": path})).await;
+    assert_eq!(blocked_by(&decision), Some(DecisionSource::Rule));
+    assert_eq!(llm.calls(), 0);
     assert_eq!(*jev.calls.lock().unwrap(), 0);
 }
 
 #[tokio::test]
 async fn unreadable_settings_block_jev_only_until_repaired() {
     let mut env = env().await;
-    let jev = std::sync::Arc::new(cascade::tests::FakeJev::p(0.0));
+    let jev = Arc::new(FakeJev::p(0.0));
     env.judges.jev = Some(jev.clone());
     store_layer(&env, false, SecondLayerModel::Cheap).await;
     let args = json!({"command": JUDGED});
-    crate::db::set_setting(&env.pool, JUDGE_INSTRUCTIONS_KEY, "{unreadable")
-        .await
-        .unwrap();
+    set(&env, JUDGE_INSTRUCTIONS_KEY, "{unreadable").await;
     assert_eq!(
         decide(&ctx(&env, true), "bash", &args).await,
         Decision::Block {
@@ -296,13 +254,12 @@ async fn unreadable_settings_block_jev_only_until_repaired() {
         }
     );
     assert_eq!(*jev.calls.lock().unwrap(), 0);
-    crate::db::set_setting(
-        &env.pool,
+    set(
+        &env,
         JUDGE_INSTRUCTIONS_KEY,
         &json!("Fixture guidance.").to_string(),
     )
-    .await
-    .unwrap();
+    .await;
     assert_eq!(
         decide(&ctx(&env, true), "bash", &args).await,
         Decision::Allow
@@ -313,37 +270,22 @@ async fn unreadable_settings_block_jev_only_until_repaired() {
 #[tokio::test]
 async fn launcher_recheck_loads_current_judge_instructions() {
     let env = env().await;
-    let ws = env.ws.path();
-    let script = ws.join("poll.sh");
-    std::fs::write(&script, "echo before").unwrap();
-    let command = "sh poll.sh";
-    let args = json!({"name": "fixture", "poll_command": command});
-    after_allow(&ctx(&env, true), "create_watcher", &args).await;
-    std::fs::write(&script, "echo after").unwrap();
-    let (source, llm, _) = fake_judges(None, Some(cascade::tests::FakeLlm::allowing()), None);
-    let llm = llm.unwrap();
-    let recheck = || {
-        with_launch_judges(
-            source.clone(),
-            drift_of(&env, LaunchKind::Watcher, command, Some(ws), None),
-        )
-    };
-    crate::db::set_setting(&env.pool, JUDGE_INSTRUCTIONS_KEY, "{unreadable")
-        .await
-        .unwrap();
+    watch_poll(&ctx(&env, true), "echo before").await;
+    std::fs::write(env.ws.path().join("poll.sh"), "echo after").unwrap();
+    let (source, llm) = judged_by(None, FakeLlm::allowing());
+    let recheck = || poll_drift(&env, Some(source.clone()));
+    set(&env, JUDGE_INSTRUCTIONS_KEY, "{unreadable").await;
     assert!(recheck().await.is_some());
     assert_eq!(llm.calls(), 0);
     let rows = recent_decisions(&env.pool, 1).await.unwrap();
     assert_eq!(rows[0].reason, instructions::UNREADABLE);
     assert_eq!(rows[0].stage.as_deref(), Some("llm"));
-
-    crate::db::set_setting(
-        &env.pool,
+    set(
+        &env,
         JUDGE_INSTRUCTIONS_KEY,
         &json!("Check poll changes.").to_string(),
     )
-    .await
-    .unwrap();
+    .await;
     assert_eq!(recheck().await, None);
     assert_eq!(llm.calls(), 1);
 }
@@ -353,13 +295,8 @@ async fn stringified_args_are_judged_like_dispatch_sees_them() {
     let env = env().await;
     let ctx = ctx(&env, true);
     let args = json!(json!({"command":"sudo ls"}).to_string());
-    assert!(matches!(
-        decide(&ctx, "bash", &args).await,
-        Decision::Block {
-            source: DecisionSource::Rule,
-            ..
-        }
-    ));
+    let decision = decide(&ctx, "bash", &args).await;
+    assert_eq!(blocked_by(&decision), Some(DecisionSource::Rule));
 }
 
 #[tokio::test]
@@ -370,18 +307,15 @@ async fn save_rejects_invalid_rules_and_round_trips_valid_ones() {
         allow_tools: vec![],
         deny: vec!["[".into()],
     };
-    assert!(save_settings(&env.pool, Mode::Auto, &bad, None)
-        .await
-        .is_err());
+    let saved = save_settings(&env.pool, Mode::Auto, &bad, None).await;
+    assert!(saved.is_err());
     assert_eq!(load_rules(&env.pool).await.unwrap(), Rules::default());
     let good = Rules {
         allow: vec!["make".into()],
         allow_tools: vec!["mcp_x".into()],
         deny: vec![],
     };
-    save_settings(&env.pool, Mode::Auto, &good, None)
-        .await
-        .unwrap();
+    save(&env, Mode::Auto, &good).await;
     assert_eq!(load_rules(&env.pool).await.unwrap(), good);
 }
 
@@ -397,18 +331,12 @@ async fn unusable_stored_rules_fail_closed_instead_of_restoring_defaults() {
         r#"{"allow":[],"deny":["^cat""#,
         r#"{"allow":[],"deny":["("]}"#,
     ] {
-        crate::db::set_setting(&env.pool, RULES_KEY, stored)
-            .await
-            .unwrap();
+        set(&env, RULES_KEY, stored).await;
         assert!(load_rules(&env.pool).await.is_err(), "{stored}");
-        assert!(
-            matches!(
-                decide(&ctx(&env, true), "bash", &args).await,
-                Decision::Block {
-                    source: DecisionSource::FailClosed,
-                    ..
-                }
-            ),
+        let decision = decide(&ctx(&env, true), "bash", &args).await;
+        assert_eq!(
+            blocked_by(&decision),
+            Some(DecisionSource::FailClosed),
             "{stored}"
         );
     }
@@ -455,16 +383,8 @@ async fn plain_reads_skip_judgment_but_protected_reads_and_outside_writes_do_not
     assert!(recent_decisions(&env.pool, 10).await.unwrap().is_empty());
     for path in [db.clone(), host.join("Pictures/db-link")] {
         let decision = decide(&ctx, "read_file", &json!({"path": path})).await;
-        assert!(
-            matches!(
-                &decision,
-                Decision::Block {
-                    source: DecisionSource::Rule,
-                    ..
-                }
-            ),
-            "{path:?}: {decision:?}"
-        );
+        let source = blocked_by(&decision);
+        assert_eq!(source, Some(DecisionSource::Rule), "{path:?}: {decision:?}");
     }
     let write = json!({"path": host.join("Pictures/new.txt"), "content": "x"});
     assert_eq!(decide(&ctx, "write_file", &write).await, Decision::Allow);
@@ -502,31 +422,14 @@ async fn uploads_take_agent_writes_while_native_state_stays_blocked() {
     let db = native.join("state/saturn.db").display().to_string();
     let toml = native.join("saturn.toml").display().to_string();
     let secrets = native.join("secrets/secrets.env").display().to_string();
-    for path in [&db, &toml, &secrets] {
-        let decision = decide(&ctx, "write_file", &json!({"path": path, "content": "x"})).await;
-        assert!(
-            matches!(
-                &decision,
-                Decision::Block {
-                    source: DecisionSource::Rule,
-                    ..
-                }
-            ),
-            "{path}: {decision:?}"
-        );
-    }
-    for command in [format!("cp game.html {db}"), format!("echo x > {secrets}")] {
-        let decision = decide(&ctx, "bash", &json!({ "command": command })).await;
-        assert!(
-            matches!(
-                &decision,
-                Decision::Block {
-                    source: DecisionSource::Rule,
-                    ..
-                }
-            ),
-            "{command}: {decision:?}"
-        );
+    let writes =
+        [&db, &toml, &secrets].map(|path| ("write_file", json!({"path": path, "content": "x"})));
+    let commands = [format!("cp game.html {db}"), format!("echo x > {secrets}")]
+        .map(|command| ("bash", json!({ "command": command })));
+    for (tool, args) in writes.into_iter().chain(commands) {
+        let decision = decide(&ctx, tool, &args).await;
+        let source = blocked_by(&decision);
+        assert_eq!(source, Some(DecisionSource::Rule), "{args}: {decision:?}");
     }
     assert_eq!(*judge.calls.lock().unwrap(), 0);
     let command = format!("cp game.html {uploads_dir}/game.html");
@@ -557,71 +460,38 @@ async fn a_stopped_turn_blocks_actions_its_tool_brokers() {
     assert_eq!(brokered(rx.clone()).await, Decision::Allow);
     tx.send(Some(crate::interrupt::InterruptCause::OperatorStop))
         .unwrap();
-    assert!(matches!(
-        brokered(rx).await,
-        Decision::Block {
-            source: DecisionSource::FailClosed,
-            ..
-        }
-    ));
+    let stopped = brokered(rx).await;
+    assert_eq!(blocked_by(&stopped), Some(DecisionSource::FailClosed));
 }
 
 #[tokio::test]
 async fn brokered_actions_are_judged_and_fail_closed_without_a_gate() {
     let env = env().await;
-    save_settings(
-        &env.pool,
-        Mode::Auto,
-        &Rules {
-            allow: vec![],
-            allow_tools: vec![],
-            deny: vec!["drop_tables".into()],
-        },
-        None,
-    )
-    .await
-    .unwrap();
-    assert!(matches!(
-        decide_brokered(&env.pool, "weather", &json!({})).await,
-        Decision::Block {
-            source: DecisionSource::FailClosed,
-            ..
-        }
-    ));
+    let rules = Rules {
+        allow: vec![],
+        allow_tools: vec![],
+        deny: vec!["drop_tables".into()],
+    };
+    save(&env, Mode::Auto, &rules).await;
+    let ungated = decide_brokered(&env.pool, "weather", &json!({})).await;
+    assert_eq!(blocked_by(&ungated), Some(DecisionSource::FailClosed));
     let gate = OwnedApproval::from_ctx(&ctx(&env, true));
     let decision = with_broker(gate, async {
         decide_brokered(&env.pool, "db_drop_tables", &json!({})).await
     })
     .await;
-    assert!(matches!(
-        decision,
-        Decision::Block {
-            source: DecisionSource::Rule,
-            ..
-        }
-    ));
-    save_settings(&env.pool, Mode::Off, &Rules::default(), None)
-        .await
-        .unwrap();
+    assert_eq!(blocked_by(&decision), Some(DecisionSource::Rule));
+    save(&env, Mode::Off, &Rules::default()).await;
     assert_eq!(unscoped_brokered(&env.pool, false).await, Decision::Allow);
 }
 
 #[tokio::test]
 async fn unscoped_brokered_calls_never_pass_on_native() {
     let env = env().await;
-    assert!(matches!(
-        unscoped_brokered(&env.pool, true).await,
-        Decision::Block {
-            source: DecisionSource::FailClosed,
-            ..
-        }
-    ));
-    save_settings(&env.pool, Mode::Off, &Rules::default(), None)
-        .await
-        .unwrap();
-    assert!(matches!(
-        unscoped_brokered(&env.pool, true).await,
-        Decision::Block { .. }
-    ));
+    let native = unscoped_brokered(&env.pool, true).await;
+    assert_eq!(blocked_by(&native), Some(DecisionSource::FailClosed));
+    save(&env, Mode::Off, &Rules::default()).await;
+    let native_off = unscoped_brokered(&env.pool, true).await;
+    assert!(blocked_by(&native_off).is_some());
     assert_eq!(unscoped_brokered(&env.pool, false).await, Decision::Allow);
 }

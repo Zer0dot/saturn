@@ -19,13 +19,9 @@ pub async fn load_parsed(
     root: &Path,
     name: &str,
 ) -> Result<(Skill, ParsedSkill), LoadError> {
-    let skill = match db::get_skill(pool, name).await {
-        Ok(Some(s)) => s,
-        Ok(None) => return Err(LoadError::NotFound),
-        Err(e) => return Err(LoadError::Db(e)),
-    };
-    let parsed = read_and_parse(root, name)?;
-    Ok((skill, parsed))
+    let skill = db::get_skill(pool, name).await.map_err(LoadError::Db)?;
+    let skill = skill.ok_or(LoadError::NotFound)?;
+    Ok((skill, read_and_parse(root, name)?))
 }
 
 /// Read + parse SKILL.md from disk (the disk half of the load triple), for
@@ -46,7 +42,7 @@ pub enum OwnerGate {
     Allowed(Box<Skill>),
 }
 
-/// Fetch the skill and apply the edit/delete ACL ([`ownership::can_edit`]).
+/// Fetch the skill and apply the edit/delete ACL ([`ownership::edit_denial`]).
 /// Callers render the not-found / denied copy specific to their verb.
 pub async fn load_owner_gated(
     pool: &db::SqlitePool,

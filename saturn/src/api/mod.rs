@@ -116,35 +116,21 @@ pub struct AppState {
 
 impl AppState {
     fn is_valid_scout_model(&self, value: &str) -> bool {
-        matches!(value, "cheap" | "normal" | "powerful")
+        settings::tier_keys(value).is_some()
             || (value != "@chat" && self.is_valid_model_value(value))
     }
 
-    /// Registry validation (`Config::is_valid_model_value`) extended with
-    /// runtime-discovered Anthropic ids, so new releases dispatch without a
-    /// rebuild, and with the custom-provider models that exist right now.
-    ///
-    /// The live override map is what makes a `<ns>::<model>` pinnable: without
-    /// an entry the name has no endpoint or key of its own and would dispatch
-    /// on the adapter's BYOK slot.
+    /// `Config::is_valid_model_value` plus runtime-discovered ids and the live
+    /// override map. A `<ns>::<model>` without a map entry has no endpoint or
+    /// key of its own and would dispatch on the adapter's BYOK slot.
     pub fn is_valid_model_value(&self, value: &str) -> bool {
         let model = self.config.resolve_model(value);
-        if let Some(entry) = self
-            .models_overrides
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(&model)
-        {
+        if let Some(entry) = read(&self.models_overrides).get(&model) {
             return !entry.retired;
         }
-        if self.config.is_valid_model_value(value) {
-            return true;
-        }
-        let guard = self
-            .discovered_models
-            .read()
-            .unwrap_or_else(|p| p.into_inner());
-        crate::model_discovery::find_discovered(&guard, value).is_some()
+        self.config.is_valid_model_value(value)
+            || crate::model_discovery::find_discovered(&read(&self.discovered_models), value)
+                .is_some()
     }
 }
 
@@ -224,12 +210,11 @@ fn error_response(status: StatusCode, code: &str, message: &str) -> Response {
     ApiError::new(status, code, message).into_response()
 }
 
-async fn ensure_agent_exists(state: &AppState, agent_id: &str) -> Result<(), Response> {
-    match crate::db::agent_exists(&state.pool, agent_id).await {
-        Ok(true) => Ok(()),
-        Ok(false) => Err(ApiError::agent_not_found().into_response()),
-        Err(e) => Err(db_error(e)),
+async fn ensure_agent_exists(state: &AppState, id: &str) -> Result<(), ApiError> {
+    if !crate::db::agent_exists(&state.pool, id).await? {
+        return Err(ApiError::agent_not_found());
     }
+    Ok(())
 }
 
 /// Loads an agent or the canonical 404/500 response.
@@ -267,14 +252,11 @@ pub(crate) async fn require_live_agent(
     id: &str,
     terminated_message: &str,
 ) -> Result<crate::db::Agent, Response> {
-    match crate::db::get_agent(pool, id).await {
-        Ok(Some(a)) if a.status == crate::db::AgentStatus::Terminated => {
-            Err(ApiError::conflict("agent_terminated", terminated_message).into_response())
-        }
-        Ok(Some(a)) => Ok(a),
-        Ok(None) => Err(ApiError::agent_not_found().into_response()),
-        Err(e) => Err(db_error(e)),
+    let agent = require_agent(pool, id).await?;
+    if agent.status == crate::db::AgentStatus::Terminated {
+        return Err(ApiError::conflict("agent_terminated", terminated_message).into_response());
     }
+    Ok(agent)
 }
 
 /// `require_live_agent` + ephemeral-fork rejection, for endpoints forking a
@@ -301,6 +283,18 @@ pub(crate) async fn require_live_persistent_agent(
         Err(e) => ApiError::from(e),
     };
     Err(error.into_response())
+}
+
+/// Read guard that ignores poisoning; writers never leave partial state.
+pub(crate) fn read<T>(lock: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
+    lock.read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Write guard that ignores poisoning, so a panic elsewhere drops no update.
+fn write<T>(lock: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
+    lock.write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Verify each path canonicalizes to a location inside `uploads_dir`.

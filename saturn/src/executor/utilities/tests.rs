@@ -1,16 +1,59 @@
 use super::*;
 use crate::context;
 use crate::provider_keys::ProviderName;
+use genai::chat::ReasoningEffort;
+use serde_json::json;
+
+fn mock_client(server: &wiremock::MockServer) -> genai::Client {
+    let endpoint = format!("{}/", server.uri());
+    let resolver = genai::resolver::ServiceTargetResolver::from_resolver_fn(
+        move |mut target: genai::ServiceTarget| {
+            target.endpoint = genai::resolver::Endpoint::from_owned(endpoint.clone());
+            target.auth = genai::resolver::AuthData::from_single("test-key");
+            Ok(target)
+        },
+    );
+    genai::Client::builder()
+        .with_service_target_resolver(resolver)
+        .build()
+        .expect("genai client builds")
+}
 
 #[test]
-fn off_plus_moonshot_sends_thinking_disabled_body() {
-    let opts = provider_chat_options("off", Some(ProviderName::Moonshot), true, "kimi-k2.6");
+fn effort_dialects_by_provider_and_model() {
+    let moonshot = Some(ProviderName::Moonshot);
+    let opus = "claude-opus-4-8";
+    for (effort, provider, supports_disable, model) in [
+        ("off", moonshot, false, "kimi-k2.7-code"), // 400s on `disabled`
+        ("off", Some(ProviderName::OpenAI), true, opus),
+        ("off", Some(ProviderName::Anthropic), true, opus),
+        ("off", None, true, opus),
+        ("", moonshot, true, "kimi-k2.6"), // unset is not off
+    ] {
+        let opts = provider_chat_options(effort, provider, supports_disable, model);
+        let case = format!("{provider:?} {model} {effort:?}");
+        assert!(opts.extra_body.is_none(), "{case}");
+        assert!(opts.reasoning_effort.is_none(), "{case}");
+    }
+    let kimi_off = provider_chat_options("off", moonshot, true, "kimi-k2.6");
     assert_eq!(
-        opts.extra_body,
-        Some(serde_json::json!({"thinking": {"type": "disabled"}})),
-        "Moonshot models think by default; explicit off must send the disable dialect"
+        kimi_off.extra_body,
+        Some(json!({"thinking": {"type": "disabled"}})),
+        "Moonshot thinks by default; explicit off must send the disable dialect"
     );
-    assert!(opts.reasoning_effort.is_none());
+    assert!(kimi_off.reasoning_effort.is_none());
+    for (provider, supports_disable, model) in [
+        (moonshot, true, "kimi-k2.6"),
+        (None, false, "claude-sonnet-4-6"),
+        (None, false, opus),
+    ] {
+        let opts = provider_chat_options("high", provider, supports_disable, model);
+        assert!(opts.extra_body.is_none(), "{model} must not be shimmed");
+        assert!(
+            matches!(opts.reasoning_effort, Some(ReasoningEffort::High)),
+            "{model}"
+        );
+    }
 }
 
 #[test]
@@ -23,7 +66,7 @@ fn off_disables_reasoning_only_for_openrouter_openai_wire_models() {
     };
     assert_eq!(
         shaped("off", glm, router),
-        Some(serde_json::json!({"reasoning": {"effort": "none"}}))
+        Some(json!({"reasoning": {"effort": "none"}}))
     );
     assert_eq!(shaped("high", glm, router), None);
     for endpoint in [
@@ -39,44 +82,7 @@ fn off_disables_reasoning_only_for_openrouter_openai_wire_models() {
 }
 
 #[test]
-fn off_plus_moonshot_without_disable_support_sends_nothing() {
-    // kimi-k2.7-code forces thinking on (400s on `disabled`). `off` must
-    // become a best-effort no-op for it, not an error-triggering body.
-    let opts = provider_chat_options("off", Some(ProviderName::Moonshot), false, "kimi-k2.7-code");
-    assert!(opts.extra_body.is_none());
-    assert!(opts.reasoning_effort.is_none());
-}
-
-#[test]
-fn off_on_other_providers_leaves_options_unset() {
-    // genai sends reasoning_effort for ANY model when set, and OpenAI
-    // rejects it on non-reasoning models - so off stays "unset" outside
-    // Moonshot rather than sending an explicit "none".
-    for provider in [
-        Some(ProviderName::OpenAI),
-        Some(ProviderName::Anthropic),
-        None,
-    ] {
-        let opts = provider_chat_options("off", provider, true, "claude-opus-4-8");
-        assert!(opts.extra_body.is_none());
-        assert!(opts.reasoning_effort.is_none());
-    }
-}
-
-#[test]
-fn effort_keyword_is_provider_agnostic() {
-    let opts = provider_chat_options("high", Some(ProviderName::Moonshot), true, "kimi-k2.6");
-    assert!(matches!(
-        opts.reasoning_effort,
-        Some(genai::chat::ReasoningEffort::High)
-    ));
-    assert!(opts.extra_body.is_none());
-}
-
-#[test]
 fn xhigh_and_max_are_retained_only_for_extended_effort_adapters() {
-    use genai::chat::ReasoningEffort;
-
     for (effort, expected) in [
         ("xhigh", ReasoningEffort::XHigh),
         ("max", ReasoningEffort::Max),
@@ -95,7 +101,6 @@ fn xhigh_and_max_are_retained_only_for_extended_effort_adapters() {
             Some(expected.variant_name()),
             "Codex must retain {effort}"
         );
-
         for model in ["kimi-k3", "openai::kimi-k3"] {
             let kimi = provider_chat_options(effort, Some(ProviderName::Moonshot), true, model);
             assert!(
@@ -104,7 +109,6 @@ fn xhigh_and_max_are_retained_only_for_extended_effort_adapters() {
             );
         }
     }
-
     let opus = provider_chat_options("xhigh", None, false, "claude-opus-4-8");
     assert!(matches!(
         opus.reasoning_effort,
@@ -126,7 +130,7 @@ async fn codex_wire_request_carries_extended_reasoning_effort() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/responses"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "id": "resp_1",
             "status": "completed",
             "model": "gpt-5.5",
@@ -137,21 +141,8 @@ async fn codex_wire_request_carries_extended_reasoning_effort() {
         })))
         .mount(&server)
         .await;
-
-    let endpoint = format!("{}/", server.uri());
-    let resolver = genai::resolver::ServiceTargetResolver::from_resolver_fn(
-        move |mut target: genai::ServiceTarget| {
-            target.endpoint = genai::resolver::Endpoint::from_owned(endpoint.clone());
-            target.auth = genai::resolver::AuthData::from_single("test-key");
-            Ok(target)
-        },
-    );
-    let client = genai::Client::builder()
-        .with_service_target_resolver(resolver)
-        .build()
-        .expect("genai client builds");
+    let client = mock_client(&server);
     let model = "openai_resp::gpt-5.5";
-
     for effort in ["xhigh", "max"] {
         let opts = provider_chat_options(effort, Some(ProviderName::OpenAI), false, model);
         client
@@ -175,73 +166,41 @@ async fn codex_wire_request_carries_extended_reasoning_effort() {
 }
 
 #[test]
-fn unset_effort_is_not_off() {
-    // "" means never-configured, not "disable" - no dialect fires.
-    let opts = provider_chat_options("", Some(ProviderName::Moonshot), true, "kimi-k2.6");
-    assert!(opts.extra_body.is_none());
-    assert!(opts.reasoning_effort.is_none());
-}
-
-fn fallback_beta_headers_json(opts: &ChatOptions) -> Option<serde_json::Value> {
-    opts.extra_headers
-        .as_ref()
-        .map(|h| serde_json::to_value(h).unwrap())
-}
-
-#[test]
-fn fable_sends_adaptive_body_not_enabled_budget() {
-    // The shim must send adaptive + output_config.effort and never set
-    // reasoning_effort (genai would derive a conflicting body). Classifier
-    // models also opt into the server-side refusal fallback: body param +
-    // the beta header on the same request (the param 400s headerless).
-    let opts = provider_chat_options("high", None, false, "claude-fable-5");
-    assert_eq!(
-        opts.extra_body,
-        Some(serde_json::json!({
-            "thinking": {"type": "adaptive", "display": "summarized"},
-            "output_config": {"effort": "high"},
-            "fallbacks": [{"model": "claude-opus-4-8"}],
-        }))
-    );
-    assert_eq!(
-        fallback_beta_headers_json(&opts),
-        Some(serde_json::json!({"anthropic-beta": "server-side-fallback-2026-06-01"}))
-    );
-    assert!(opts.reasoning_effort.is_none());
-}
-
-#[test]
-fn opus_5_shimmed_with_refusal_fallback() {
-    // Opus 5 needs the shim (genai's opus regex misses the bare id) and
-    // carries refusal classifiers, so it gets fallbacks + header too.
-    let opts = provider_chat_options("high", None, false, "claude-opus-5");
-    assert_eq!(
-        opts.extra_body,
-        Some(serde_json::json!({
-            "thinking": {"type": "adaptive", "display": "summarized"},
-            "output_config": {"effort": "high"},
-            "fallbacks": [{"model": "claude-opus-4-8"}],
-        }))
-    );
-    assert_eq!(
-        fallback_beta_headers_json(&opts),
-        Some(serde_json::json!({"anthropic-beta": "server-side-fallback-2026-06-01"}))
-    );
-    assert!(opts.reasoning_effort.is_none());
+fn shim_models_send_adaptive_bodies_and_the_fallback_beta_header_together() {
+    for (effort, model, output_effort, fallback) in [
+        ("high", "claude-fable-5", Some("high"), true),
+        ("high", "claude-opus-5", Some("high"), true),
+        ("medium", "claude-sonnet-5", Some("medium"), false),
+        ("off", "claude-fable-5", None, true),
+    ] {
+        let mut body = json!({"thinking": {"type": "adaptive", "display": "summarized"}});
+        if let Some(output_effort) = output_effort {
+            body["output_config"] = json!({ "effort": output_effort });
+        }
+        if fallback {
+            body["fallbacks"] = json!([{"model": "claude-opus-4-8"}]);
+        }
+        let header = fallback.then(|| json!({"anthropic-beta": "server-side-fallback-2026-06-01"}));
+        let opts = provider_chat_options(effort, None, false, model);
+        assert_eq!(opts.extra_body, Some(body), "{model} {effort}");
+        let headers = opts
+            .extra_headers
+            .as_ref()
+            .map(|h| serde_json::to_value(h).unwrap());
+        assert_eq!(headers, header, "{model}: header rides with `fallbacks`");
+        assert!(opts.reasoning_effort.is_none(), "{model} {effort}");
+    }
 }
 
 #[tokio::test]
 async fn anthropic_wire_request_carries_fallbacks_and_beta_header() {
-    // Wire-level lock: ChatOptions assertions alone can't prove genai
-    // actually forwards extra_body and extra_headers onto the request.
-    // Point a real genai client at a mock server and assert on the wire.
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/messages"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "id": "msg_1", "type": "message", "role": "assistant",
             "model": "claude-fable-5",
             "content": [{"type": "text", "text": "ok"}],
@@ -250,23 +209,9 @@ async fn anthropic_wire_request_carries_fallbacks_and_beta_header() {
         })))
         .mount(&server)
         .await;
-
-    let endpoint = format!("{}/", server.uri());
-    let resolver = genai::resolver::ServiceTargetResolver::from_resolver_fn(
-        move |mut target: genai::ServiceTarget| {
-            target.endpoint = genai::resolver::Endpoint::from_owned(endpoint.clone());
-            target.auth = genai::resolver::AuthData::from_single("test-key");
-            Ok(target)
-        },
-    );
-    let client = genai::Client::builder()
-        .with_service_target_resolver(resolver)
-        .build()
-        .expect("genai client builds");
-
     let opts = provider_chat_options("high", None, false, "claude-fable-5");
     let req = genai::chat::ChatRequest::new(vec![ChatMessage::user("hi")]);
-    client
+    mock_client(&server)
         .exec_chat("claude-fable-5", req, Some(&opts))
         .await
         .expect("mock chat should succeed");
@@ -277,7 +222,7 @@ async fn anthropic_wire_request_carries_fallbacks_and_beta_header() {
     let body: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
     assert_eq!(
         body["fallbacks"],
-        serde_json::json!([{"model": "claude-opus-4-8"}]),
+        json!([{"model": "claude-opus-4-8"}]),
         "fallbacks must reach the wire, got body: {body}"
     );
     assert_eq!(body["thinking"]["type"], "adaptive");
@@ -292,107 +237,19 @@ async fn anthropic_wire_request_carries_fallbacks_and_beta_header() {
 }
 
 #[test]
-fn sonnet_5_shimmed_but_sonnet_4_6_and_opus_4_8_are_not() {
-    // sonnet-5 shims (explicit display/effort); sonnet-4-6 and opus-4-8
-    // stay on the normal reasoning_effort path, no extra_body. sonnet-5
-    // has no refusal classifier → no fallbacks key, no beta header.
-    let s5 = provider_chat_options("medium", None, false, "claude-sonnet-5");
-    assert_eq!(
-        s5.extra_body,
-        Some(serde_json::json!({
-            "thinking": {"type": "adaptive", "display": "summarized"},
-            "output_config": {"effort": "medium"},
-        }))
-    );
-    assert!(
-        s5.extra_headers.is_none(),
-        "no beta header without the param"
-    );
-    for m in ["claude-sonnet-4-6", "claude-opus-4-8"] {
-        let opts = provider_chat_options("high", None, false, m);
-        assert!(opts.extra_body.is_none(), "{m} must not be shimmed");
-        assert!(matches!(
-            opts.reasoning_effort,
-            Some(genai::chat::ReasoningEffort::High)
-        ));
-    }
-}
-
-#[test]
-fn fable_off_keeps_adaptive_without_effort() {
-    // Always-on models can't disable thinking; "off" just omits the effort
-    // knob, leaving adaptive thinking with the model's own default.
-    let opts = provider_chat_options("off", None, false, "claude-fable-5");
-    assert_eq!(
-        opts.extra_body,
-        Some(serde_json::json!({
-            "thinking": {"type": "adaptive", "display": "summarized"},
-            "fallbacks": [{"model": "claude-opus-4-8"}],
-        }))
-    );
-    assert!(opts.extra_headers.is_some(), "beta header rides the param");
-    assert!(opts.reasoning_effort.is_none());
-}
-
-#[test]
-fn refusal_stop_detected_by_raw_string_only() {
+fn stop_reason_classifiers() {
     use genai::chat::StopReason;
-    // StopReason's PartialEq compares discriminant only, so Other("refusal")
-    // must be matched by raw string — any other Other(...) is not a refusal.
+    // StopReason's PartialEq compares discriminants only: match the raw string.
     assert!(is_refusal_stop(Some(&StopReason::Other("refusal".into()))));
-    assert!(!is_refusal_stop(Some(&StopReason::Other("failed".into()))));
-    assert!(!is_refusal_stop(Some(&StopReason::Completed(
-        "end_turn".into()
-    ))));
-    assert!(!is_refusal_stop(Some(&StopReason::ContentFilter(
-        "content_filter".into()
-    ))));
+    for other in [
+        StopReason::Other("failed".into()),
+        StopReason::Completed("end_turn".into()),
+        StopReason::ContentFilter("content_filter".into()),
+    ] {
+        assert!(!is_refusal_stop(Some(&other)), "{other:?}");
+    }
     assert!(!is_refusal_stop(None));
-}
 
-#[test]
-fn cut_off_tool_arguments_become_an_empty_object() {
-    let whole = ToolCall {
-        call_id: "whole".into(),
-        fn_name: "bash".into(),
-        fn_arguments: serde_json::json!({"command": "ls"}),
-        thought_signatures: None,
-    };
-    let cut = ToolCall {
-        call_id: "cut".into(),
-        fn_name: "write_file".into(),
-        fn_arguments: serde_json::json!("{\"path\":\"a\",\"content\":\"hal"),
-        thought_signatures: None,
-    };
-    let mut calls = vec![whole.clone(), cut.clone()];
-    let mut msg = ChatMessage::assistant(MessageContent::from_parts(vec![
-        ContentPart::ToolCall(whole),
-        ContentPart::ToolCall(cut),
-    ]));
-    let ids = stub_cut_off_tool_calls(&mut msg, &mut calls);
-    assert_eq!(ids.into_iter().collect::<Vec<_>>(), vec!["cut".to_string()]);
-    assert_eq!(calls[1].fn_arguments, serde_json::json!({}));
-    assert_eq!(calls[0].fn_arguments, serde_json::json!({"command": "ls"}));
-    let stored: Vec<_> = msg.content.tool_calls().into_iter().cloned().collect();
-    assert_eq!(stored[1].fn_arguments, serde_json::json!({}));
-}
-
-#[test]
-fn truncation_notice_is_a_user_row_not_the_models_voice() {
-    let notice = truncation_notice();
-    assert_eq!(notice.role, genai::chat::ChatRole::User);
-    let text: String = notice
-        .content
-        .parts()
-        .iter()
-        .filter_map(|p| p.as_text())
-        .collect();
-    assert!(text.contains("cut off"), "notice must say what happened");
-}
-
-#[test]
-fn truncated_stop_matches_only_the_token_ceiling() {
-    use genai::chat::StopReason;
     for raw in ["max_tokens", "MAX_TOKENS", "length"] {
         assert!(
             is_truncated_stop(Some(&StopReason::from(raw.to_string()))),
@@ -409,34 +266,81 @@ fn truncated_stop_matches_only_the_token_ceiling() {
 }
 
 #[test]
-fn cap_tool_response_passes_short_content_through_untouched() {
-    let small = serde_json::json!({"results": ["a", "b", "c"]}).to_string();
-    let out = cap_tool_response(small.clone(), "web_search");
-    assert_eq!(out, small);
-}
-
-fn send_msg_args(to: &str) -> serde_json::Value {
-    serde_json::json!({ "to_agent": to, "payload": "hi" })
+fn cut_off_tool_arguments_become_an_empty_object() {
+    let whole = ToolCall {
+        call_id: "whole".into(),
+        fn_name: "bash".into(),
+        fn_arguments: json!({"command": "ls"}),
+        thought_signatures: None,
+    };
+    let cut = ToolCall {
+        call_id: "cut".into(),
+        fn_name: "write_file".into(),
+        fn_arguments: json!("{\"path\":\"a\",\"content\":\"hal"),
+        thought_signatures: None,
+    };
+    let mut calls = vec![whole.clone(), cut.clone()];
+    let mut msg = ChatMessage::assistant(MessageContent::from_parts(vec![
+        ContentPart::ToolCall(whole),
+        ContentPart::ToolCall(cut),
+    ]));
+    let ids = stub_cut_off_tool_calls(&mut msg, &mut calls);
+    assert_eq!(ids.into_iter().collect::<Vec<_>>(), vec!["cut".to_string()]);
+    assert_eq!(calls[1].fn_arguments, json!({}));
+    assert_eq!(calls[0].fn_arguments, json!({"command": "ls"}));
+    let stored: Vec<_> = msg.content.tool_calls().into_iter().cloned().collect();
+    assert_eq!(stored[1].fn_arguments, json!({}));
 }
 
 #[test]
-fn dup_cap_allows_calls_under_limit() {
+fn truncation_notice_is_a_user_row_not_the_models_voice() {
+    let notice = truncation_notice();
+    assert_eq!(notice.role, genai::chat::ChatRole::User);
+    let text: String = notice
+        .content
+        .parts()
+        .iter()
+        .filter_map(|p| p.as_text())
+        .collect();
+    assert!(text.contains("cut off"), "notice must say what happened");
+}
+
+#[test]
+fn cap_tool_response_envelopes_only_oversize_content() {
+    let small = json!({"results": ["a", "b", "c"]}).to_string();
+    assert_eq!(cap_tool_response(small.clone(), "web_search"), small);
+
+    let big = "x".repeat(MAX_TOOL_RESPONSE_CHARS + 10_000);
+    let out = cap_tool_response(big.clone(), "web_search");
+    let parsed: serde_json::Value =
+        serde_json::from_str(&out).expect("envelope must be valid JSON");
+    assert_eq!(parsed["truncated"], json!(true));
+    assert_eq!(parsed["original_len"].as_u64().unwrap() as usize, big.len());
+    assert_eq!(parsed["tool_name"], json!("web_search"));
+    assert_eq!(
+        parsed["head"].as_str().unwrap().len(),
+        MAX_TOOL_RESPONSE_CHARS
+    );
+    assert!(parsed["note"].as_str().unwrap().contains("truncated"));
+
+    // The envelope overhead stays small, never close to 2x the cap.
+    let out = cap_tool_response(
+        "y".repeat(MAX_TOOL_RESPONSE_CHARS * 2),
+        "mcp_telegram_send_message",
+    );
+    assert!(out.len() < MAX_TOOL_RESPONSE_CHARS + 1_000);
+}
+
+#[test]
+fn send_message_dup_cap_is_per_target_and_send_message_only() {
+    let send = |to: &str| json!({ "to_agent": to, "payload": "hi" });
+    let (alice, bob) = (send("alice"), send("bob"));
     let mut c = HashMap::new();
-    let args = send_msg_args("alice");
     for _ in 0..3 {
-        assert!(check_send_message_dup_cap(&mut c, "send_message", &args, 3).is_none());
+        assert!(check_send_message_dup_cap(&mut c, "send_message", &alice, 3).is_none());
     }
     assert_eq!(c.get("send_message:alice").copied(), Some(3));
-}
-
-#[test]
-fn dup_cap_blocks_fourth_call_to_same_target() {
-    let mut c = HashMap::new();
-    let args = send_msg_args("alice");
-    for _ in 0..3 {
-        check_send_message_dup_cap(&mut c, "send_message", &args, 3);
-    }
-    let err = check_send_message_dup_cap(&mut c, "send_message", &args, 3)
+    let err = check_send_message_dup_cap(&mut c, "send_message", &alice, 3)
         .expect("fourth call must be blocked");
     assert!(err.contains("alice"), "error must name the target: {err}");
     assert!(err.contains("cap: 3"), "error must name the cap: {err}");
@@ -444,66 +348,39 @@ fn dup_cap_blocks_fourth_call_to_same_target() {
         err.contains("End your turn"),
         "error must give corrective action: {err}"
     );
-    // Counter must NOT increment past the cap.
-    assert_eq!(c.get("send_message:alice").copied(), Some(3));
-}
-
-#[test]
-fn dup_cap_per_target() {
-    let mut c = HashMap::new();
-    let alice = send_msg_args("alice");
-    let bob = send_msg_args("bob");
-    for _ in 0..3 {
-        check_send_message_dup_cap(&mut c, "send_message", &alice, 3);
-    }
-    assert!(
-        check_send_message_dup_cap(&mut c, "send_message", &alice, 3).is_some(),
-        "alice should be capped"
+    assert_eq!(
+        c.get("send_message:alice").copied(),
+        Some(3),
+        "no count past the cap"
     );
     assert!(
         check_send_message_dup_cap(&mut c, "send_message", &bob, 3).is_none(),
-        "bob has its own counter and should pass"
+        "bob has its own counter"
     );
-}
 
-#[test]
-fn dup_cap_only_applies_to_send_message() {
     let mut c = HashMap::new();
-    let args = send_msg_args("alice");
     for _ in 0..50 {
-        assert!(
-            check_send_message_dup_cap(&mut c, "ask_agent", &args, 3).is_none(),
-            "ask_agent is not capped"
-        );
-        assert!(
-            check_send_message_dup_cap(&mut c, "spawn_agent", &args, 3).is_none(),
-            "spawn_agent is not capped"
-        );
+        for tool in ["ask_agent", "spawn_agent"] {
+            assert!(check_send_message_dup_cap(&mut c, tool, &alice, 3).is_none());
+        }
     }
-}
-
-#[test]
-fn dup_cap_missing_to_agent_returns_none() {
-    // send_message used to respond to a callback derives the recipient
-    // via db lookup, not the `to_agent` arg — those calls must bypass.
-    let mut c = HashMap::new();
-    let args = serde_json::json!({ "callback_id": "cb-1", "payload": "ok" });
+    // A callback reply derives its recipient from the DB, not `to_agent`.
+    let reply = json!({ "callback_id": "cb-1", "payload": "ok" });
     for _ in 0..10 {
-        assert!(check_send_message_dup_cap(&mut c, "send_message", &args, 3).is_none());
+        assert!(check_send_message_dup_cap(&mut c, "send_message", &reply, 3).is_none());
     }
-    assert!(c.is_empty(), "no counter entry when to_agent is absent");
+    assert!(c.is_empty(), "only capped sends are counted");
 }
 
 #[test]
 fn failed_call_cap_trips_after_consecutive_identical_errors() {
     let mut c = HashMap::new();
-    let args = serde_json::json!({"questions": "[broken]"});
+    let args = json!({"questions": "[broken]"});
     let fp = args_fingerprint("ask_user", &args);
     for _ in 0..3 {
         assert!(check_failed_call_cap(&c, fp, 3).is_none());
         record_tool_outcome(&mut c, fp, true);
     }
-    // 4th identical call: short-circuited with the do-not-retry error.
     let err = check_failed_call_cap(&c, fp, 3).expect("breaker trips");
     assert!(err.contains("failed 3 times"), "{err}");
     assert!(err.contains("Do NOT retry"), "{err}");
@@ -512,127 +389,80 @@ fn failed_call_cap_trips_after_consecutive_identical_errors() {
 #[test]
 fn failed_call_cap_resets_on_success_and_ignores_different_args() {
     let mut c = HashMap::new();
-    let args = serde_json::json!({"path": "/a"});
+    let args = json!({"path": "/a"});
     let fp = args_fingerprint("read_file", &args);
     record_tool_outcome(&mut c, fp, true);
     record_tool_outcome(&mut c, fp, true);
-    // A success clears the streak — only CONSECUTIVE failures count.
     record_tool_outcome(&mut c, fp, false);
     record_tool_outcome(&mut c, fp, true);
     assert!(check_failed_call_cap(&c, fp, 3).is_none());
 
-    // Different args (or tool) hash to a different fingerprint.
-    let other = args_fingerprint("read_file", &serde_json::json!({"path": "/b"}));
+    let other = args_fingerprint("read_file", &json!({"path": "/b"}));
     assert_ne!(fp, other);
     assert!(check_failed_call_cap(&c, other, 3).is_none());
     assert_ne!(fp, args_fingerprint("write_file", &args));
 }
 
 #[test]
-fn cap_tool_response_truncates_oversize_content_into_envelope() {
-    let big = "x".repeat(MAX_TOOL_RESPONSE_CHARS + 10_000);
-    let original_len = big.len();
-    let out = cap_tool_response(big, "web_search");
-    let parsed: serde_json::Value =
-        serde_json::from_str(&out).expect("envelope must be valid JSON");
-    assert_eq!(parsed["truncated"], serde_json::json!(true));
-    assert_eq!(
-        parsed["original_len"].as_u64().unwrap() as usize,
-        original_len
-    );
-    assert_eq!(parsed["tool_name"], serde_json::json!("web_search"));
-    let head = parsed["head"].as_str().unwrap();
-    assert_eq!(head.len(), MAX_TOOL_RESPONSE_CHARS);
-    assert!(parsed["note"].as_str().unwrap().contains("truncated"));
-}
-
-#[test]
-fn cap_tool_response_keeps_envelope_size_dominated_by_head() {
-    let big = "y".repeat(MAX_TOOL_RESPONSE_CHARS * 2);
-    let out = cap_tool_response(big, "mcp_telegram_send_message");
-    // Envelope (truncated/original_len/tool_name/note) is bounded; the
-    // capped output should be MAX + a small overhead, never close to 2×.
-    assert!(out.len() < MAX_TOOL_RESPONSE_CHARS + 1_000);
-}
-
-#[test]
 fn count_tools_def_tokens_scales_with_number_of_tools() {
-    let one = vec![genai::chat::Tool::new("t1")
-        .with_description("does the thing")
-        .with_schema(serde_json::json!({"type": "object"}))];
-    let many: Vec<_> = (0..10)
-        .map(|i| {
-            genai::chat::Tool::new(format!("t{}", i))
-                .with_description("does the thing")
-                .with_schema(serde_json::json!({"type": "object"}))
-        })
-        .collect();
-    let one_tokens = context::count_tools_def_tokens(&one);
-    let many_tokens = context::count_tools_def_tokens(&many);
-    assert!(
-        one_tokens > 0,
-        "single tool should contribute non-zero tokens"
-    );
-    // Not exactly 10× because of name digit length, but clearly larger.
+    let tool = |i: usize| {
+        genai::chat::Tool::new(format!("t{i}"))
+            .with_description("does the thing")
+            .with_schema(json!({"type": "object"}))
+    };
+    let one_tokens = context::count_tools_def_tokens(&[tool(1)]);
+    let many_tokens = context::count_tools_def_tokens(&(0..10).map(tool).collect::<Vec<_>>());
+    assert!(one_tokens > 0);
     assert!(
         many_tokens > one_tokens * 5,
-        "many_tokens={} should be substantially larger than one_tokens={}",
-        many_tokens,
-        one_tokens,
+        "many_tokens={many_tokens} should be substantially larger than one_tokens={one_tokens}"
     );
 }
 
 #[test]
-fn interrupted_tool_result_payload_carries_cause_and_interrupted_flag() {
-    // Wire-shape regression: next-turn LLM sees these as structured tool
-    // failures; visualizer surfaces them as "interrupted" rows.
-    let s = interrupted_tool_result_payload(
+fn interrupted_tool_result_payload_carries_cause_and_state() {
+    use crate::interrupt::InterruptCause;
+    use crate::tools::DispatchState;
+    let payload = |tool, cause, state: &DispatchState| {
+        interrupted_tool_result_payload(tool, cause, state)
+            .map(|s| serde_json::from_str::<serde_json::Value>(&s).unwrap())
+    };
+    let v = payload(
         "bash",
-        crate::interrupt::InterruptCause::OperatorStop,
-        &crate::tools::DispatchState::NotStarted,
+        InterruptCause::OperatorStop,
+        &DispatchState::NotStarted,
     )
     .expect("OperatorStop must yield a synthetic payload");
-    let v: serde_json::Value = serde_json::from_str(&s).unwrap();
     assert_eq!(v["state"], "not_started");
     assert_eq!(v["interrupted"], true);
     assert_eq!(v["cause"], "operator_stop");
+    let error = v["error"].as_str().unwrap();
     assert!(
-        v["error"].as_str().unwrap().contains("bash"),
-        "error string should name the tool, got: {}",
-        v["error"]
-    );
-    assert!(
-        v["error"].as_str().unwrap().contains("operator_stop"),
-        "error string should name the cause"
+        error.contains("bash") && error.contains("operator_stop"),
+        "{error}"
     );
 
-    let p = interrupted_tool_result_payload(
+    let v = payload(
         "http_get",
-        crate::interrupt::InterruptCause::PriorityMessage,
-        &crate::tools::DispatchState::Unknown,
+        InterruptCause::PriorityMessage,
+        &DispatchState::Unknown,
     )
     .expect("PriorityMessage must yield a synthetic payload");
-    let v: serde_json::Value = serde_json::from_str(&p).unwrap();
     assert_eq!(v["state"], "unknown");
     assert_eq!(v["cause"], "priority_message");
-}
 
-#[test]
-fn interrupted_tool_result_payload_is_none_for_terminated() {
-    // No next prompt after a termination, so no synthetic tool_result.
-    assert!(interrupted_tool_result_payload(
+    // No next prompt after a termination needs the balance.
+    let terminated = payload(
         "send_message",
-        crate::interrupt::InterruptCause::Terminated,
-        &crate::tools::DispatchState::NotStarted,
-    )
-    .is_none());
+        InterruptCause::Terminated,
+        &DispatchState::NotStarted,
+    );
+    assert!(terminated.is_none());
 }
 
 #[test]
-fn redact_tool_args_replaces_sensitive_key_values_with_redacted_marker() {
-    // Each canonical sensitive-key variant maps to [REDACTED] regardless
-    // of value length. Locks the SENSITIVE_KEY_SUBSTRINGS list.
-    for key in [
+fn redact_tool_args_hides_sensitive_keys_and_truncates_long_values() {
+    let sensitive = [
         "token",
         "password",
         "passwd",
@@ -642,29 +472,6 @@ fn redact_tool_args_replaces_sensitive_key_values_with_redacted_marker() {
         "apikey",
         "authorization",
         "credential",
-    ] {
-        let args = serde_json::json!({ key: "sk-actually-a-real-looking-token" });
-        let out = redact_tool_args(&args);
-        assert!(
-            out.contains("[REDACTED]"),
-            "{} should redact; got: {}",
-            key,
-            out
-        );
-        assert!(
-            !out.contains("sk-actually-a-real-looking-token"),
-            "{} must NOT leak value; got: {}",
-            key,
-            out
-        );
-    }
-}
-
-#[test]
-fn redact_tool_args_case_insensitive_substring_match_on_key() {
-    // Catches case variants and substring keys: `apiKey`, `BearerToken`,
-    // `OAuthSecret`, `clientCredential`, `pAsSwOrD`.
-    for key in [
         "apiKey",
         "BearerToken",
         "OAuthSecret",
@@ -672,85 +479,99 @@ fn redact_tool_args_case_insensitive_substring_match_on_key() {
         "pAsSwOrD",
         "MY_API_KEY",
         "authToken",
-    ] {
-        let args = serde_json::json!({ key: "leaky-value-xyz" });
-        let out = redact_tool_args(&args);
+    ];
+    for key in sensitive {
+        let out = redact_tool_args(&json!({ key: "sk-actually-a-real-looking-token" }));
         assert!(
             out.contains("[REDACTED]"),
-            "{} should redact; got: {}",
-            key,
-            out
+            "{key} should redact; got: {out}"
         );
         assert!(
-            !out.contains("leaky-value-xyz"),
-            "{} must NOT leak value; got: {}",
-            key,
-            out
+            !out.contains("sk-actually"),
+            "{key} must not leak; got: {out}"
         );
     }
-}
 
-#[test]
-fn redact_tool_args_truncates_non_sensitive_long_values_with_char_count() {
-    // Long `payload` (non-sensitive key) gets truncated, not redacted.
-    let long_val = "x".repeat(200);
-    let args = serde_json::json!({ "payload": long_val.clone() });
-    let out = redact_tool_args(&args);
-    assert!(out.contains("payload:"));
+    let long = redact_tool_args(&json!({ "payload": "x".repeat(200) }));
+    assert!(long.contains("payload:"));
     assert!(
-        out.contains("(200 chars)"),
-        "should include char count; got: {}",
-        out
+        long.contains("(200 chars)") && long.contains("..."),
+        "{long}"
     );
+    assert!(long.len() < 200, "{long}");
+
+    let short = redact_tool_args(&json!({ "to_agent": "alice", "msg_type": "standard" }));
     assert!(
-        out.contains("..."),
-        "should include truncation marker; got: {}",
-        out
+        short.contains("alice") && short.contains("standard"),
+        "{short}"
     );
-    // Truncated head is 80 chars + overhead, not the full 200.
-    assert!(
-        out.len() < long_val.len(),
-        "output should be shorter than input"
-    );
-}
+    assert!(!short.contains("[REDACTED]"));
 
-#[test]
-fn redact_tool_args_passes_short_non_sensitive_values_through() {
-    let args = serde_json::json!({ "to_agent": "alice", "msg_type": "standard" });
-    let out = redact_tool_args(&args);
-    // Both values present, not redacted, not truncated.
-    assert!(out.contains("alice"), "got: {}", out);
-    assert!(out.contains("standard"), "got: {}", out);
-    assert!(!out.contains("[REDACTED]"));
-}
+    assert!(redact_tool_args(&json!(["a", "b", "c"])).contains('a'));
+    assert_eq!(redact_tool_args(&json!(42)), "42");
 
-#[test]
-fn redact_tool_args_handles_non_object_args() {
-    // Array / scalar — fall back to length-only truncation.
-    let arr = serde_json::json!(["a", "b", "c"]);
-    let out = redact_tool_args(&arr);
-    assert!(out.contains("a"));
-
-    let scalar = serde_json::json!(42);
-    assert_eq!(redact_tool_args(&scalar), "42");
-}
-
-#[test]
-fn redact_tool_args_multiple_sensitive_keys_all_redacted_independently() {
-    let args = serde_json::json!({
+    let mixed = redact_tool_args(&json!({
         "url": "https://api.example.com/v1",
         "bearer": "sk-abc-123",
         "api_key": "key-xyz-456",
         "method": "POST",
-    });
-    let out = redact_tool_args(&args);
-    // Sensitive keys both redacted.
-    assert!(out.contains("bearer: [REDACTED]"), "got: {}", out);
-    assert!(out.contains("api_key: [REDACTED]"), "got: {}", out);
-    // Non-sensitive keys pass through with values.
-    assert!(out.contains("https://api.example.com/v1"));
-    assert!(out.contains("POST"));
-    // No plaintext credentials leak.
-    assert!(!out.contains("sk-abc-123"));
-    assert!(!out.contains("key-xyz-456"));
+    }));
+    assert!(mixed.contains("bearer: [REDACTED]"), "{mixed}");
+    assert!(mixed.contains("api_key: [REDACTED]"), "{mixed}");
+    assert!(mixed.contains("https://api.example.com/v1") && mixed.contains("POST"));
+    assert!(!mixed.contains("sk-abc-123") && !mixed.contains("key-xyz-456"));
+}
+
+#[test]
+fn integration_mutating_tool_set_is_pinned() {
+    let mut mutating: Vec<&str> = crate::tools::builtin_tool_names()
+        .iter()
+        .copied()
+        .filter(|name| crate::tools::spec(name).is_some_and(|s| s.mutates_integrations))
+        .collect();
+    mutating.sort_unstable();
+    assert_eq!(
+        mutating,
+        [
+            "attach_integration",
+            "create_http_integration",
+            "create_inbound_webhook",
+            "create_mcp_integration",
+            "create_remote_mcp_integration",
+            "create_schedule",
+            "delete_http_integration",
+            "delete_schedule",
+            "install_common_integration",
+            "uninstall_common_integration",
+            "update_http_integration",
+            "update_schedule",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn recursive_remove_is_offered_only_with_both_private_dirs() {
+    let pool = crate::test_support::pool().await;
+    let agent = crate::test_support::agent(&pool, "catalog").await;
+    let dir = Some(std::path::PathBuf::from("/nonexistent/private"));
+    for (workspace_dir, shared_dir) in [
+        (None, None),
+        (dir.clone(), None),
+        (None, dir.clone()),
+        (dir.clone(), dir.clone()),
+    ] {
+        let both = workspace_dir.is_some() && shared_dir.is_some();
+        let mut ctx = ExecutorContext::for_tests(pool.clone(), crate::Config::default());
+        ctx.workspace_dir = workspace_dir;
+        ctx.shared_dir = shared_dir;
+        let (tools, ..) = ctx.build_tool_artifacts(&agent).await;
+        let offered = tools
+            .iter()
+            .any(|tool| tool.name.to_string() == "recursive_remove");
+        assert_eq!(
+            offered,
+            both && crate::tools::recursive_remove_available(),
+            "both private dirs set: {both}"
+        );
+    }
 }

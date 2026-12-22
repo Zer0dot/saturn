@@ -7,7 +7,7 @@ use serde_json::Value as JsonValue;
 use super::{McpError, McpSupervisor};
 
 impl McpSupervisor {
-    /// Tool-catalog snapshot; cloned to avoid holding the lock across await.
+    /// Tool-catalog snapshot, cloned so no lock is held across an await.
     pub async fn list_tools(&self, integration_id: &str) -> Result<Vec<McpTool>, McpError> {
         let handles = self.inner.handles.read().await;
         let handle = handles
@@ -16,7 +16,7 @@ impl McpSupervisor {
         Ok(handle.tools.clone())
     }
 
-    /// Invokes an MCP tool; drops the lock before awaiting so calls don't serialize.
+    /// Invokes an MCP tool without holding the handle lock across the call.
     pub async fn call_tool(
         &self,
         integration_id: &str,
@@ -60,16 +60,23 @@ impl McpSupervisor {
                 .await
                 .unwrap_or_else(|| McpError::NotRegistered(integration_id.to_string())));
         };
-        let result = self
-            .call_peer(
-                integration_id,
-                peer,
-                needs_auth,
-                tool_name,
-                arguments,
-                inline,
-            )
-            .await;
+        let mut params = CallToolRequestParams::new(tool_name.to_string());
+        params.arguments = arguments;
+        let limit = self.timing().call;
+        let mut result = match tokio::time::timeout(limit, peer.call_tool(params)).await {
+            Ok(result) => result.map_err(McpError::Service),
+            Err(_) => Err(McpError::CallTimeout(limit.as_secs())),
+        };
+        if let (Err(_), Some(flag)) = (&result, &needs_auth) {
+            if flag.load(std::sync::atomic::Ordering::SeqCst) {
+                if let Some(parked) = self
+                    .park_for_authorization(integration_id, flag, inline)
+                    .await
+                {
+                    result = Err(parked);
+                }
+            }
+        }
         if secrets.is_empty() {
             return result;
         }
@@ -85,56 +92,16 @@ impl McpSupervisor {
             Err(e) => Err(McpError::Redacted(redact(&e.to_string(), &secrets))),
         }
     }
-
-    async fn call_peer(
-        &self,
-        integration_id: &str,
-        peer: rmcp::Peer<rmcp::RoleClient>,
-        needs_auth: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-        tool_name: &str,
-        arguments: Option<serde_json::Map<String, JsonValue>>,
-        inline: bool,
-    ) -> Result<CallToolResult, McpError> {
-        let mut params = CallToolRequestParams::new(tool_name.to_string());
-        params.arguments = arguments;
-        let limit = self.timing().call;
-        let result = match tokio::time::timeout(limit, peer.call_tool(params)).await {
-            Ok(result) => result.map_err(McpError::Service),
-            Err(_) => Err(McpError::CallTimeout(limit.as_secs())),
-        };
-        if let (Err(_), Some(flag)) = (&result, &needs_auth) {
-            if flag.load(std::sync::atomic::Ordering::SeqCst) {
-                if let Some(parked) = self
-                    .park_for_authorization(integration_id, flag, inline)
-                    .await
-                {
-                    return Err(parked);
-                }
-            }
-        }
-        result
-    }
 }
 
 /// Translates an MCP `Tool` into `genai::chat::Tool`, preserving the name verbatim.
 pub fn translate_tool(t: &McpTool) -> genai::chat::Tool {
-    let schema_value: JsonValue = serde_json::Value::Object((*t.input_schema).clone());
-    let mut tool = genai::chat::Tool::new(t.name.to_string()).with_schema(schema_value);
-    if let Some(desc) = t.description.as_deref() {
-        tool = tool.with_description(desc.to_string());
-    }
-    tool
+    translate_tool_as(&t.name, t)
 }
 
-/// Namespaced as `mcp_{integration}_{tool}`; unique per agent, capped 64 chars.
+/// Namespaced as `mcp_{integration}_{tool}`.
 pub fn translate_tool_namespaced(integration_name: &str, t: &McpTool) -> genai::chat::Tool {
-    let schema_value: JsonValue = serde_json::Value::Object((*t.input_schema).clone());
-    let namespaced = format!("mcp_{}_{}", integration_name, t.name);
-    let mut tool = genai::chat::Tool::new(namespaced).with_schema(schema_value);
-    if let Some(desc) = t.description.as_deref() {
-        tool = tool.with_description(desc.to_string());
-    }
-    tool
+    translate_tool_as(&format!("mcp_{}_{}", integration_name, t.name), t)
 }
 
 /// An agent's namespaced MCP tools. A name two catalogs both produce is
@@ -166,27 +133,18 @@ impl McpNamespace {
         tools.retain(|(name, _, _)| !ambiguous.contains(name));
         Self { tools, ambiguous }
     }
-
-    /// The integration a namespaced name dispatches to.
-    pub fn owner(&self, name: &str) -> Option<&str> {
-        self.tools
-            .iter()
-            .find(|(namespaced, _, _)| namespaced == name)
-            .map(|(_, id, _)| id.as_str())
-    }
 }
 
 impl McpSupervisor {
     /// Resolves `rows`' MCP integrations against their live catalogs; rows
     /// that are not registered contribute no tools.
     pub async fn namespace(&self, rows: &[crate::db::Integration]) -> McpNamespace {
-        let mut catalogs = Vec::new();
-        for row in rows.iter().filter(|row| row.kind == "mcp") {
-            if let Ok(tools) = self.list_tools(&row.id).await {
-                catalogs.push((row.id.as_str(), row.title.as_str(), tools));
-            }
-        }
-        McpNamespace::from_catalogs(catalogs)
+        let handles = self.inner.handles.read().await;
+        let mcp = rows.iter().filter(|row| row.kind == "mcp");
+        McpNamespace::from_catalogs(mcp.filter_map(|row| {
+            let tools = handles.get(&row.id)?.tools.clone();
+            Some((row.id.as_str(), row.title.as_str(), tools))
+        }))
     }
 }
 
@@ -215,9 +173,18 @@ mod namespace_tests {
             ("a", "lin", vec![tool("issues"), tool("x_teams")]),
             ("b", "lin_x", vec![tool("issues"), tool("teams")]),
         ]);
-        assert_eq!(ns.owner("mcp_lin_issues"), Some("a"));
-        assert_eq!(ns.owner("mcp_lin_x_issues"), Some("b"));
-        assert_eq!(ns.owner("mcp_lin_x_teams"), None);
+        let owners: Vec<_> = ns
+            .tools
+            .iter()
+            .map(|(name, id, tool)| (name.as_str(), id.as_str(), tool.name.as_ref()))
+            .collect();
+        assert_eq!(
+            owners,
+            [
+                ("mcp_lin_issues", "a", "issues"),
+                ("mcp_lin_x_issues", "b", "issues")
+            ]
+        );
         assert!(ns.ambiguous.contains("mcp_lin_x_teams"));
         assert_eq!(ns.ambiguous.len(), 1);
     }

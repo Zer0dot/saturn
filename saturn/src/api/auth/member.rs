@@ -1,6 +1,6 @@
 //! Canvas membership gate: a members-only canvas serves only its members.
 
-use crate::api::{db_error, error_response, AppState};
+use crate::api::{ApiError, AppState};
 use crate::db::{self, User};
 use axum::extract::{Request, State};
 use axum::http::StatusCode;
@@ -26,13 +26,14 @@ impl MemberGate {
     }
 }
 
+/// 403 whose `error` the client matches on.
 pub fn not_canvas_member() -> Response {
-    // The client matches on `error`.
-    error_response(
+    ApiError::new(
         StatusCode::FORBIDDEN,
         "not_canvas_member",
         "not_canvas_member",
     )
+    .into_response()
 }
 
 /// Runs inside `require_auth`. A runtime without a user store, and a canvas
@@ -46,7 +47,7 @@ pub async fn require_member(State(gate): State<MemberGate>, req: Request, next: 
     match attached {
         Ok(true) => {}
         Ok(false) => return next.run(req).await,
-        Err(e) => return db_error(e),
+        Err(e) => return ApiError::from(e).into_response(),
     }
     let Some(user) = req.extensions().get::<User>() else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
@@ -54,6 +55,6 @@ pub async fn require_member(State(gate): State<MemberGate>, req: Request, next: 
     match db::may_use_canvas(pool, &gate.state.config.paths.canvas_id, &user.id).await {
         Ok(true) => next.run(req).await,
         Ok(false) => not_canvas_member(),
-        Err(e) => db_error(e),
+        Err(e) => ApiError::from(e).into_response(),
     }
 }

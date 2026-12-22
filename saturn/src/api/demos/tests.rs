@@ -8,25 +8,6 @@ use http_body_util::BodyExt;
 use serde_json::json;
 use tower::ServiceExt;
 
-fn local_target(registry: &DemoRegistry, port: u16) -> String {
-    local_target_for(registry, "fixture-agent", port)
-}
-
-fn local_target_for(registry: &DemoRegistry, agent_id: &str, port: u16) -> String {
-    let (stop, _) = watch::channel(false);
-    let id = uuid::Uuid::new_v4().to_string();
-    registry.0.lock().unwrap().targets.insert(
-        id.clone(),
-        Arc::new(Target {
-            agent_id: agent_id.into(),
-            port,
-            endpoint: Endpoint::Native,
-            stop,
-        }),
-    );
-    id
-}
-
 async fn fixture_app() -> (u16, tokio::task::JoinHandle<()>) {
     let app = Router::new()
         .route("/", get(|| async { Html(r##"
@@ -72,6 +53,14 @@ async fn fixture_app() -> (u16, tokio::task::JoinHandle<()>) {
     (port, task)
 }
 
+fn broker(registry: DemoRegistry) -> Router {
+    routes::<DemoState>().with_state(DemoState {
+        registry,
+        api_base: "/api/v1".into(),
+        app_origin: None,
+    })
+}
+
 fn http_request(id: &str, body: serde_json::Value) -> Request {
     Request::builder()
         .method("POST")
@@ -85,12 +74,8 @@ fn http_request(id: &str, body: serde_json::Value) -> Request {
 async fn http_strips_human_secrets_and_trusted_response_headers() {
     let (port, task) = fixture_app().await;
     let registry = DemoRegistry::default();
-    let id = local_target(&registry, port);
-    let app = routes::<DemoState>().with_state(DemoState {
-        registry,
-        api_base: "/api/v1".into(),
-        app_origin: None,
-    });
+    let id = registry.insert_test_target("fixture-agent", port);
+    let app = broker(registry);
     let response = app.clone().oneshot(http_request(&id, json!({
         "method": "POST", "path": "/echo", "body_base64": "dGVzdA==", "headers": {
             "cookie": "saturn_operator=SECRET", "authorization": "Bearer SECRET", "x-saturn-edge-proof": "SECRET", "x-forwarded-host": "evil", "host": "core:3000", "connection": "upgrade", "content-type": "text/plain"
@@ -126,12 +111,8 @@ async fn http_strips_human_secrets_and_trusted_response_headers() {
 async fn requests_cannot_choose_core_or_external_targets() {
     let (port, task) = fixture_app().await;
     let registry = DemoRegistry::default();
-    let id = local_target(&registry, port);
-    let app = routes::<DemoState>().with_state(DemoState {
-        registry: registry.clone(),
-        api_base: "/api/v1".into(),
-        app_origin: None,
-    });
+    let id = registry.insert_test_target("fixture-agent", port);
+    let app = broker(registry.clone());
     for path in [
         "http://127.0.0.1:3000/api/v1/agents",
         "//core:3000/",
@@ -180,16 +161,48 @@ async fn requests_cannot_choose_core_or_external_targets() {
 }
 
 #[tokio::test]
+async fn dead_upstream_answers_404_and_revokes_registration() {
+    // Bound but never listening: connects are refused and no test can reuse it.
+    let held = tokio::net::TcpSocket::new_v4().unwrap();
+    held.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let port = held.local_addr().unwrap().port();
+    let registry = DemoRegistry::default();
+    let id = registry.insert_test_target("fixture-agent", port);
+    let response = broker(registry.clone())
+        .oneshot(http_request(&id, json!({"method": "GET", "path": "/"})))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["code"], "demo_unavailable");
+    assert!(registry.target(&id).is_none());
+
+    let id = registry.insert_test_target("fixture-agent", port);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = broker(registry.clone());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let url = format!("ws://{addr}/demos/{id}/ws?path=/ws");
+    match tokio_tungstenite::connect_async(url).await {
+        Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        }
+        other => panic!("expected a 404 upgrade refusal, got {other:?}"),
+    }
+    assert!(registry.target(&id).is_none());
+    server.abort();
+    drop(held);
+}
+
+#[tokio::test]
 async fn sse_response_is_streamed_before_upstream_closes() {
     let (port, task) = fixture_app().await;
     let registry = DemoRegistry::default();
-    let id = local_target(&registry, port);
-    let response = routes::<DemoState>()
-        .with_state(DemoState {
-            registry,
-            api_base: "/api/v1".into(),
-            app_origin: None,
-        })
+    let id = registry.insert_test_target("fixture-agent", port);
+    let response = broker(registry)
         .oneshot(http_request(&id, json!({"method": "GET", "path": "/sse"})))
         .await
         .unwrap();
@@ -216,23 +229,14 @@ fn reserved_core_ports_cannot_be_registered() {
 #[tokio::test]
 async fn agent_stop_revokes_only_owned_registrations() {
     let registry = DemoRegistry::default();
-    let first = local_target(&registry, 42421);
-    let second = local_target(&registry, 42422);
+    let first = registry.insert_test_target("fixture-agent", 42421);
+    let second = registry.insert_test_target("fixture-agent", 42422);
     // Distinct ownership is assigned by trusted dispatcher, never caller JSON.
-    let (stop, _) = watch::channel(false);
-    registry.0.lock().unwrap().targets.insert(
-        "other".into(),
-        Arc::new(Target {
-            agent_id: "other-agent".into(),
-            port: 42423,
-            endpoint: Endpoint::Native,
-            stop,
-        }),
-    );
+    let other = registry.insert_test_target("other-agent", 42423);
     registry.stop_agent("fixture-agent");
     assert!(registry.target(&first).is_none());
     assert!(registry.target(&second).is_none());
-    assert!(registry.target("other").is_some());
+    assert!(registry.target(&other).is_some());
 }
 
 /// Real-browser local transport fixture only. Namespace/launch behavior has a separate isolated-host gate.
@@ -240,8 +244,8 @@ async fn agent_stop_revokes_only_owned_registrations() {
 #[ignore = "manual: needs a real browser driving the local transport fixture"]
 async fn browser_fixture() {
     let (port, _app_task) = fixture_app().await;
-    let state = browser_state().await;
-    let id = local_target(&state.demos, port);
+    let state = app_state().await;
+    let id = state.demos.insert_test_target("fixture-agent", port);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let server_port = listener.local_addr().unwrap().port();
     let mut info =
@@ -310,8 +314,8 @@ async fn browser_fixture() {
         .unwrap();
 }
 
-async fn browser_state() -> AppState {
-    use crate::{config::Config, db};
+pub(in crate::api) async fn app_state() -> AppState {
+    use crate::config::Config;
     use std::sync::{atomic::AtomicUsize, RwLock};
     let mut config = Config::default();
     config.selfhost.operator_token =
@@ -322,14 +326,7 @@ async fn browser_state() -> AppState {
         "test_credential_key_00000000000000000000000000000",
     ));
     let tiers = config.resolve_tiers().unwrap();
-    let options = sqlx::sqlite::SqliteConnectOptions::new().in_memory(true);
-    let pool = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(options)
-        .await
-        .unwrap();
-    db::run_migrations(&pool).await.unwrap();
-    db::ensure_system_user(&pool).await.unwrap();
+    let pool = crate::test_support::pool().await;
     let (events, _) = tokio::sync::broadcast::channel(1024);
     AppState {
         pool: pool.clone(),
@@ -459,11 +456,15 @@ async fn descendant_stopped(pid: i32) {
     .unwrap();
 }
 
+/// A shell that backgrounds `sleep 60`, records its pid, then runs `tail`.
 #[cfg(target_os = "linux")]
-async fn descendant_pid(path: &std::path::Path) -> i32 {
-    tokio::time::timeout(Duration::from_secs(3), async {
+async fn with_descendant(tail: &str) -> (AppProcess, i32) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("descendant.pid");
+    let process = child(&format!("sleep 60 & echo $! > {}; {tail}", path.display())).await;
+    let pid = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
-            if let Ok(contents) = std::fs::read_to_string(path) {
+            if let Ok(contents) = std::fs::read_to_string(&path) {
                 if let Ok(pid) = contents.trim().parse() {
                     break pid;
                 }
@@ -472,21 +473,15 @@ async fn descendant_pid(path: &std::path::Path) -> i32 {
         }
     })
     .await
-    .unwrap()
+    .unwrap();
+    (process, pid)
 }
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn natural_app_exit_cleans_live_descendant_before_reaping() {
     let registry = DemoRegistry::default();
-    let dir = tempfile::tempdir().unwrap();
-    let pidfile = dir.path().join("descendant.pid");
-    let process = child(&format!(
-        "sleep 60 & echo $! > {}; exit 0",
-        pidfile.display()
-    ))
-    .await;
-    let pid = descendant_pid(&pidfile).await;
+    let (process, pid) = with_descendant("exit 0").await;
     let id = registry
         .register(
             "natural-exit",
@@ -506,14 +501,7 @@ async fn failed_registration_drop_cleans_live_descendant() {
     let registry = DemoRegistry::default();
     let epoch = registry.publication_epoch("startup-failure");
     registry.stop_agent("startup-failure");
-    let dir = tempfile::tempdir().unwrap();
-    let pidfile = dir.path().join("descendant.pid");
-    let process = child(&format!(
-        "sleep 60 & echo $! > {}; exit 0",
-        pidfile.display()
-    ))
-    .await;
-    let pid = descendant_pid(&pidfile).await;
+    let (process, pid) = with_descendant("exit 0").await;
     assert!(registry
         .register("startup-failure", 42442, Endpoint::Native, process, epoch)
         .is_err());
@@ -523,10 +511,7 @@ async fn failed_registration_drop_cleans_live_descendant() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn cancelled_startup_drop_cleans_live_descendant() {
-    let dir = tempfile::tempdir().unwrap();
-    let pidfile = dir.path().join("descendant.pid");
-    let process = child(&format!("sleep 60 & echo $! > {}; wait", pidfile.display())).await;
-    let pid = descendant_pid(&pidfile).await;
+    let (process, pid) = with_descendant("wait").await;
     let (ready, started) = tokio::sync::oneshot::channel();
     let task = tokio::spawn(async move {
         let _process = process;
@@ -541,8 +526,8 @@ async fn cancelled_startup_drop_cleans_live_descendant() {
 
 #[tokio::test]
 async fn every_demo_route_requires_human_authority_and_trusted_origin() {
-    let state = browser_state().await;
-    let id = local_target(&state.demos, 42434);
+    let state = app_state().await;
+    let id = state.demos.insert_test_target("fixture-agent", 42434);
     let token = state.config.selfhost.operator_token.clone().unwrap();
     let app = super::super::router(state);
     let login = Request::builder()
@@ -629,20 +614,17 @@ async fn every_demo_route_requires_human_authority_and_trusted_origin() {
 }
 
 async fn fixture_agent(pool: &sqlx::SqlitePool, title: &str) -> String {
-    crate::db::create_agent(pool, crate::db::NewAgent::new(title))
-        .await
-        .unwrap()
-        .id
+    crate::test_support::agent(pool, title).await.id
 }
 
 #[tokio::test]
 async fn lifecycle_events_revoke_only_the_stopped_or_terminated_agent() {
     use crate::events::SystemEvent;
-    let state = browser_state().await;
+    let state = app_state().await;
     let first_agent = fixture_agent(&state.pool, "first-publisher").await;
     let second_agent = fixture_agent(&state.pool, "second-publisher").await;
-    let first = local_target_for(&state.demos, &first_agent, 42500);
-    let second = local_target_for(&state.demos, &second_agent, 42501);
+    let first = state.demos.insert_test_target(&first_agent, 42500);
+    let second = state.demos.insert_test_target(&second_agent, 42501);
     let epoch = state.demos.publication_epoch(&first_agent);
     let (sender, receiver) = tokio::sync::broadcast::channel(8);
     let hook = state.demos.bind_lifecycle(state.pool.clone(), receiver);
@@ -669,9 +651,9 @@ async fn lifecycle_events_revoke_only_the_stopped_or_terminated_agent() {
 #[tokio::test]
 async fn lag_closure_and_hook_cancellation_fail_closed() {
     use crate::events::SystemEvent;
-    let state = browser_state().await;
+    let state = app_state().await;
     let agent = fixture_agent(&state.pool, "lag-publisher").await;
-    let id = local_target_for(&state.demos, &agent, 42502);
+    let id = state.demos.insert_test_target(&agent, 42502);
     let epoch = state.demos.publication_epoch(&agent);
     let (sender, receiver) = tokio::sync::broadcast::channel(1);
     // Overflow before the hook starts with NON-revoking events: only Lagged can revoke this entry.
@@ -681,13 +663,13 @@ async fn lag_closure_and_hook_cancellation_fail_closed() {
     let hook = state.demos.bind_lifecycle(state.pool.clone(), receiver);
     disappears(&state.demos, &id).await;
     assert!(state.demos.publication_epoch(&agent) != epoch);
-    let id = local_target_for(&state.demos, &agent, 42503);
+    let id = state.demos.insert_test_target(&agent, 42503);
     drop(sender);
     hook.await.unwrap();
     assert!(state.demos.target(&id).is_none());
     let (_sender, receiver) = tokio::sync::broadcast::channel(8);
     let hook = state.demos.bind_lifecycle(state.pool.clone(), receiver);
-    let id = local_target_for(&state.demos, &agent, 42504);
+    let id = state.demos.insert_test_target(&agent, 42504);
     hook.abort();
     let _ = hook.await;
     assert!(state.demos.target(&id).is_none());
@@ -695,9 +677,9 @@ async fn lag_closure_and_hook_cancellation_fail_closed() {
 
 #[tokio::test]
 async fn periodic_db_check_covers_a_missing_termination_event() {
-    let state = browser_state().await;
+    let state = app_state().await;
     let agent = fixture_agent(&state.pool, "silent-termination").await;
-    let id = local_target_for(&state.demos, &agent, 42505);
+    let id = state.demos.insert_test_target(&agent, 42505);
     let (sender, receiver) = tokio::sync::broadcast::channel(8);
     let hook = state.demos.bind_lifecycle(state.pool.clone(), receiver);
     crate::db::force_terminate_agent(&state.pool, &agent)
@@ -733,14 +715,14 @@ async fn lifecycle_epochs_reject_unregistered_inflight_app_after_stop_or_lag() {
 #[tokio::test]
 async fn publication_checks_missing_dead_or_lifecycle_changed_trusted_agent() {
     use crate::tools::publish_app::{finish_publication, require_live_agent};
-    let state = browser_state().await;
+    let state = app_state().await;
     assert!(require_live_agent(&state.pool, "not-an-agent")
         .await
         .is_err());
     let agent = fixture_agent(&state.pool, "publication-race").await;
     assert!(require_live_agent(&state.pool, &agent).await.is_ok());
     let epoch = state.demos.publication_epoch(&agent);
-    let id = local_target_for(&state.demos, &agent, 42507);
+    let id = state.demos.insert_test_target(&agent, 42507);
     assert!(
         finish_publication(&state.pool, &state.demos, &agent, &id, epoch)
             .await
@@ -748,7 +730,7 @@ async fn publication_checks_missing_dead_or_lifecycle_changed_trusted_agent() {
     );
     // A stop during startup can leave DB status idle, so epoch validation is necessary in addition to DB liveness.
     state.demos.stop_agent(&agent);
-    let replacement = local_target_for(&state.demos, &agent, 42508);
+    let replacement = state.demos.insert_test_target(&agent, 42508);
     assert!(
         finish_publication(&state.pool, &state.demos, &agent, &replacement, epoch)
             .await
@@ -756,7 +738,7 @@ async fn publication_checks_missing_dead_or_lifecycle_changed_trusted_agent() {
     );
     assert!(state.demos.target(&replacement).is_none());
     let epoch = state.demos.publication_epoch(&agent);
-    let id = local_target_for(&state.demos, &agent, 42509);
+    let id = state.demos.insert_test_target(&agent, 42509);
     crate::db::force_terminate_agent(&state.pool, &agent)
         .await
         .unwrap();
@@ -771,9 +753,9 @@ async fn publication_checks_missing_dead_or_lifecycle_changed_trusted_agent() {
 
 #[tokio::test]
 async fn db_failure_revokes_existing_app_and_rejects_postpublication_race() {
-    let state = browser_state().await;
+    let state = app_state().await;
     let agent = fixture_agent(&state.pool, "db-failure-publisher").await;
-    let id = local_target_for(&state.demos, &agent, 42510);
+    let id = state.demos.insert_test_target(&agent, 42510);
     let epoch = state.demos.publication_epoch(&agent);
     state.pool.close().await;
     assert!(crate::tools::publish_app::finish_publication(
@@ -786,7 +768,7 @@ async fn db_failure_revokes_existing_app_and_rejects_postpublication_race() {
     .await
     .is_err());
     assert!(state.demos.target(&id).is_none());
-    let id = local_target_for(&state.demos, &agent, 42511);
+    let id = state.demos.insert_test_target(&agent, 42511);
     let (sender, receiver) = tokio::sync::broadcast::channel(8);
     let hook = state.demos.bind_lifecycle(state.pool.clone(), receiver);
     disappears(&state.demos, &id).await;

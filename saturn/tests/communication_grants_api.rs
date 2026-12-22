@@ -1,16 +1,13 @@
 mod common;
 
 use axum::body::Body;
-use axum::http::{Method, StatusCode};
-use axum::response::Response;
-use axum::Router;
-use common::{body_json, json_req, make_test_cookie, req, test_app_authed};
+use axum::http::{Method, Request, StatusCode};
+use common::{json_req, Api, Reply};
 use proptest::prelude::*;
 use saturn::db;
 use saturn::tools::mcp_catalog::find_by_slug;
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
-use tower::ServiceExt;
 
 async fn telegram_connector(pool: &SqlitePool, credential_owner: &str) -> String {
     let agent = common::create_test_agent(pool, "telegram-agent", None).await;
@@ -91,40 +88,27 @@ fn endpoint(integration_id: &str) -> String {
     format!("/api/v1/settings/tool-approval/communication-grants/{integration_id}")
 }
 
-async fn send(app: &Router, method: Method, path: &str, cookie: &str) -> Response {
-    let request = if method == Method::PUT {
-        json_req(
-            method,
-            path,
-            cookie,
-            &json!({"allow_any_destination": true}),
-        )
-    } else {
-        req(method, path, cookie)
-    };
-    app.clone().oneshot(request).await.unwrap()
+async fn send(api: &Api, method: Method, path: &str) -> Reply {
+    let body = (method == Method::PUT).then(|| json!({"allow_any_destination": true}));
+    api.call(method, path, body).await
 }
 
-async fn assert_grant(app: &Router, path: &str, cookie: &str, expected: bool) {
-    let response = send(app, Method::GET, path, cookie).await;
-    assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(response.headers()["cache-control"], "no-store");
-    assert_eq!(
-        body_json(response).await,
-        json!({"allow_any_destination": expected})
-    );
+async fn assert_grant(api: &Api, path: &str, expected: bool) {
+    let reply = api.get(path).await;
+    assert_eq!(reply.header("cache-control"), "no-store");
+    assert_eq!(reply.ok(), json!({"allow_any_destination": expected}));
 }
 
 #[tokio::test]
 async fn communication_consent_requires_explicit_true_and_revokes_idempotently() {
-    let (app, pool, cookie) = test_app_authed().await;
+    let (api, pool) = Api::authed().await;
     let user = db::get_user_by_name(&pool, "test_user")
         .await
         .unwrap()
         .unwrap();
     let connector = telegram_connector(&pool, &user.id).await;
     let path = endpoint(&connector);
-    assert_grant(&app, &path, &cookie, false).await;
+    assert_grant(&api, &path, false).await;
 
     for body in [
         "{}",
@@ -135,57 +119,43 @@ async fn communication_consent_requires_explicit_true_and_revokes_idempotently()
         r#"{"allow_any_destination":true,"allow_any_destination":true}"#,
         r#"{"allow_any_destination":true,"credential_hash":"do-not-echo"}"#,
     ] {
-        let (parts, _) = json_req(Method::PUT, &path, &cookie, &json!(null)).into_parts();
-        let response = app
-            .clone()
-            .oneshot(axum::http::Request::from_parts(parts, Body::from(body)))
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{body}");
+        let (parts, _) = json_req(Method::PUT, &path, &api.cookie, &json!(null)).into_parts();
+        let reply = api.send(Request::from_parts(parts, Body::from(body))).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{body}");
         assert_eq!(
-            body_json(response).await,
+            reply.body,
             json!({
                 "code": "invalid_body",
                 "error": "expected {\"allow_any_destination\": true}",
-            })
+            }),
+            "{body}"
         );
     }
-    assert_grant(&app, &path, &cookie, false).await;
+    assert_grant(&api, &path, false).await;
 
-    let wildcard = endpoint("*");
-    assert_eq!(
-        send(&app, Method::PUT, &wildcard, &cookie).await.status(),
-        StatusCode::NOT_FOUND
-    );
-    assert_eq!(
-        send(&app, Method::PUT, &path, &cookie).await.status(),
-        StatusCode::NO_CONTENT
-    );
-    assert_grant(&app, &path, &cookie, true).await;
+    send(&api, Method::PUT, &endpoint("*"))
+        .await
+        .is(StatusCode::NOT_FOUND);
+    send(&api, Method::PUT, &path)
+        .await
+        .is(StatusCode::NO_CONTENT);
+    assert_grant(&api, &path, true).await;
 
     let legacy = format!("/api/v1/settings/tool-approval/telegram-grants/{connector}");
     for method in [Method::GET, Method::PUT, Method::DELETE] {
-        let response = app
-            .clone()
-            .oneshot(json_req(
-                method,
-                &legacy,
-                &cookie,
-                &json!({"allow_any_chat": true}),
-            ))
+        let body = json!({"allow_any_chat": true});
+        api.call(method, &legacy, Some(body))
             .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            .is(StatusCode::NOT_FOUND);
     }
-    assert_grant(&app, &path, &cookie, true).await;
+    assert_grant(&api, &path, true).await;
 
     for _ in 0..2 {
-        assert_eq!(
-            send(&app, Method::DELETE, &path, &cookie).await.status(),
-            StatusCode::NO_CONTENT
-        );
+        send(&api, Method::DELETE, &path)
+            .await
+            .is(StatusCode::NO_CONTENT);
     }
-    assert_grant(&app, &path, &cookie, false).await;
+    assert_grant(&api, &path, false).await;
 }
 
 #[tokio::test]
@@ -195,8 +165,8 @@ async fn communication_consent_requires_both_operator_authority_and_canvas_membe
     let config = common::test_config();
     let (home, state) =
         common::test_app_on_user_store(config.clone(), dir.path(), &store, "default").await;
-    let owner_cookie = make_test_cookie(&home, "owner").await.unwrap();
-    let outsider_cookie = make_test_cookie(&home, "outsider").await.unwrap();
+    let owner_cookie = Api::login(&home, "owner").await.cookie;
+    let outsider_cookie = Api::login(&home, "outsider").await.cookie;
     let owner = db::get_user_by_name(&state.pool, "owner")
         .await
         .unwrap()
@@ -207,26 +177,24 @@ async fn communication_consent_requires_both_operator_authority_and_canvas_membe
     let (app, state) = common::test_app_on_user_store(config, dir.path(), &store, &canvas.id).await;
     let path = endpoint(&telegram_connector(&state.pool, &owner.id).await);
     let (member_only, operator_only) = owner_cookie.split_once("; ").unwrap();
+    let owner = Api::new(&app, &owner_cookie);
 
     for method in [Method::GET, Method::PUT, Method::DELETE] {
-        let unauthenticated = send(&app, method.clone(), &path, operator_only).await;
-        assert_eq!(unauthenticated.status(), StatusCode::UNAUTHORIZED);
-        let no_authority = send(&app, method.clone(), &path, member_only).await;
-        assert_eq!(no_authority.status(), StatusCode::FORBIDDEN);
-        assert_eq!(
-            body_json(no_authority).await["code"],
-            "human_authority_required"
-        );
-        let nonmember = send(&app, method, &path, &outsider_cookie).await;
-        assert_eq!(nonmember.status(), StatusCode::FORBIDDEN);
-        assert_eq!(body_json(nonmember).await["code"], "not_canvas_member");
+        send(&Api::new(&app, operator_only), method.clone(), &path)
+            .await
+            .is(StatusCode::UNAUTHORIZED);
+        send(&Api::new(&app, member_only), method.clone(), &path)
+            .await
+            .code(StatusCode::FORBIDDEN, "human_authority_required");
+        send(&Api::new(&app, &outsider_cookie), method, &path)
+            .await
+            .code(StatusCode::FORBIDDEN, "not_canvas_member");
     }
-    assert_grant(&app, &path, &owner_cookie, false).await;
-    assert_eq!(
-        send(&app, Method::PUT, &path, &owner_cookie).await.status(),
-        StatusCode::NO_CONTENT
-    );
-    assert_grant(&app, &path, &owner_cookie, true).await;
+    assert_grant(&owner, &path, false).await;
+    send(&owner, Method::PUT, &path)
+        .await
+        .is(StatusCode::NO_CONTENT);
+    assert_grant(&owner, &path, true).await;
 }
 
 #[test]
@@ -235,7 +203,7 @@ fn communication_consent_accepts_only_the_exact_true_object() {
         .enable_all()
         .build()
         .unwrap();
-    let (app, _, cookie) = runtime.block_on(test_app_authed());
+    let (api, _) = runtime.block_on(Api::authed());
     let path = endpoint("*");
     let values = prop_oneof![
         Just(Value::Null),
@@ -259,19 +227,14 @@ fn communication_consent_accepts_only_the_exact_true_object() {
     ];
     proptest::test_runner::TestRunner::default()
         .run(&bodies, |body| {
-            let response = runtime
-                .block_on(
-                    app.clone()
-                        .oneshot(json_req(Method::PUT, &path, &cookie, &body)),
-                )
-                .unwrap();
             // The invalid target trips runtime validation only after the request body passes.
             let expected = if body == json!({"allow_any_destination": true}) {
                 StatusCode::NOT_FOUND
             } else {
                 StatusCode::BAD_REQUEST
             };
-            prop_assert_eq!(response.status(), expected);
+            let reply = runtime.block_on(api.put(&path, body));
+            prop_assert_eq!(reply.status, expected);
             Ok(())
         })
         .unwrap();

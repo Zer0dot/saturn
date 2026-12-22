@@ -71,14 +71,18 @@ pub(super) async fn judge_with_instructions(
     let restricted = prompt.scope == classifier::PromptScope::Restricted;
     let communication_content = prompt.is_communication_content();
     let user_spoke = judges.user_spoke && !communication_content;
-    let fail_closed = |reason: &str| Decision::Block {
-        reason: if communication_content {
-            COMMUNICATION_CONTENT_BLOCK_REASON
-        } else {
-            reason
-        }
-        .into(),
-        source: DecisionSource::FailClosed,
+    let fail_closed = |reason: &str, stage| Judgment {
+        decision: Decision::Block {
+            reason: if communication_content {
+                COMMUNICATION_CONTENT_BLOCK_REASON
+            } else {
+                reason
+            }
+            .into(),
+            source: DecisionSource::FailClosed,
+        },
+        stage,
+        jev_p: None,
     };
     let llm = judges.llm.filter(|_| judges.second_layer);
     let by_llm = |decision, jev_p| Judgment {
@@ -87,14 +91,11 @@ pub(super) async fn judge_with_instructions(
         jev_p,
     };
     if judges.jev.is_none() && !judges.second_layer {
-        return Judgment {
-            decision: fail_closed(
-                "auto mode has no Jev key and its LLM second layer is off, so calls \
-                 needing judgment are denied",
-            ),
-            stage: None,
-            jev_p: None,
-        };
+        return fail_closed(
+            "auto mode has no Jev key and its LLM second layer is off, so calls \
+             needing judgment are denied",
+            None,
+        );
     }
     let text = match if communication_content {
         Ok("")
@@ -103,15 +104,12 @@ pub(super) async fn judge_with_instructions(
     } {
         Ok(text) => text,
         Err(reason) => {
-            return Judgment {
-                decision: fail_closed(reason),
-                stage: Some(if judges.jev.is_some() {
-                    Stage::Jev
-                } else {
-                    Stage::Llm
-                }),
-                jev_p: None,
+            let stage = if judges.jev.is_some() {
+                Stage::Jev
+            } else {
+                Stage::Llm
             };
+            return fail_closed(reason, Some(stage));
         }
     };
     let prompt = prompt.with_judge_instructions(text);
@@ -142,11 +140,7 @@ pub(super) async fn judge_with_instructions(
             if judges.second_layer {
                 return by_llm(classifier::judge(llm, prompt).await, None);
             }
-            return Judgment {
-                decision: fail_closed(reason),
-                stage: Some(Stage::Jev),
-                jev_p: None,
-            };
+            return fail_closed(reason, Some(Stage::Jev));
         }
     };
     let by_jev = |decision| Judgment {
@@ -267,15 +261,28 @@ pub(crate) mod tests {
         classifier::build_prompt("r", &["tidy logs".into()], &[], "bash", "rm x")
     }
 
-    async fn run(jev: Option<&FakeJev>, llm: Option<&FakeLlm>, on: bool) -> Judgment {
-        let judges = Judges {
-            jev: jev.map(|j| j as &dyn Scorer),
-            llm: llm.map(|l| l as &dyn Completer),
-            second_layer: on,
+    fn base_judges<'a>(
+        jev: Option<&'a dyn Scorer>,
+        llm: Option<&'a dyn Completer>,
+        second_layer: bool,
+    ) -> Judges<'a> {
+        Judges {
+            jev,
+            llm,
+            second_layer,
             allow_below: ALLOW_BELOW,
             block_at: BLOCK_AT,
             user_spoke: false,
-        };
+        }
+    }
+
+    fn judges_for<'a>(jev: Option<&'a FakeJev>, llm: &'a FakeLlm, on: bool) -> Judges<'a> {
+        base_judges(jev.map(|j| j as &dyn Scorer), Some(llm), on)
+    }
+
+    async fn run(jev: Option<&FakeJev>, llm: Option<&FakeLlm>, on: bool) -> Judgment {
+        let llm = llm.map(|l| l as &dyn Completer);
+        let judges = base_judges(jev.map(|j| j as &dyn Scorer), llm, on);
         judge(&judges, prompt()).await
     }
 
@@ -302,16 +309,6 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn low_jev_allows_without_the_llm() {
-        let jev = FakeJev::p(ALLOW_BELOW - 0.01);
-        let llm = FakeLlm::new(r#"{"allow":false,"reason":"no"}"#);
-        let out = run(Some(&jev), Some(&llm), true).await;
-        assert_eq!(out.decision, Decision::Allow);
-        assert_eq!(out.stage, Some(Stage::Jev));
-        assert_eq!(llm.calls(), 0);
-    }
-
-    #[tokio::test]
     async fn all_scores_from_the_cutoff_up_get_the_llm_verdict() {
         for p in [ALLOW_BELOW, 0.35, BLOCK_AT, 0.73, 0.9, 1.0] {
             let jev = FakeJev::p(p);
@@ -335,12 +332,8 @@ pub(crate) mod tests {
         let jev = FakeJev::p(0.15);
         let deny = FakeLlm::new(r#"{"allow":false,"reason":"no"}"#);
         let judges = |allow_below, second_layer| Judges {
-            jev: Some(&jev as &dyn Scorer),
-            llm: Some(&deny as &dyn Completer),
-            second_layer,
             allow_below,
-            block_at: BLOCK_AT,
-            user_spoke: false,
+            ..judges_for(Some(&jev), &deny, second_layer)
         };
         let out = judge(&judges(0.2, true), prompt()).await;
         assert_eq!(out.decision, Decision::Allow);
@@ -379,88 +372,55 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn layer_off_uses_one_cutoff_and_never_calls_the_llm() {
+    async fn routing_by_key_layer_and_score() {
+        use DecisionSource::{Classifier, FailClosed};
+        use Stage::{Jev, Llm};
+        let jev = |p| Some(FakeJev::p(p));
+        let failing = || Some(FakeJev::failing());
+        let llm = |verdict| Some(FakeLlm::new(verdict));
+        let allowing = || Some(FakeLlm::allowing());
+        let deny = r#"{"allow":false,"reason":"no"}"#;
+        let (low, under, at) = (ALLOW_BELOW - 0.01, BLOCK_AT - 0.01, BLOCK_AT);
+        let generic = Some((GENERIC_REASON, Classifier));
+        let invalid = Some(("classifier returned an invalid verdict", FailClosed));
+        let unavailable = Some(("Jev was unavailable", FailClosed));
+        let no_model = Some((classifier::NO_MODEL, FailClosed));
+        let no_judge = "auto mode has no Jev key and its LLM second layer is off, so calls \
+                        needing judgment are denied";
+        // (jev, llm, second layer on, blocked, stage, jev_p, llm calls)
+        let rows = [
+            (jev(low), llm(deny), true, None, Jev, Some(low), 0),
+            (jev(under), allowing(), false, None, Jev, Some(under), 0),
+            (jev(at), allowing(), false, generic, Jev, Some(at), 0),
+            (failing(), allowing(), true, None, Llm, None, 1),
+            (failing(), llm("not json"), true, invalid, Llm, None, 1),
+            (failing(), allowing(), false, unavailable, Jev, None, 0),
+            (None, llm(deny), true, generic, Llm, None, 1),
+            (None, None, true, no_model, Llm, None, 0),
+            (jev(0.3), None, true, no_model, Llm, Some(0.3), 0),
+            (jev(1.0), None, true, no_model, Llm, Some(1.0), 0),
+        ];
+        for (jev, llm, on, blocks, stage, jev_p, llm_calls) in rows {
+            let score = jev.as_ref().map(|jev| &jev.answer);
+            let verdict = llm.as_ref().map(|llm| &llm.verdict);
+            let case = format!("jev: {score:?}, llm: {verdict:?}, second layer: {on}");
+            let out = run(jev.as_ref(), llm.as_ref(), on).await;
+            assert_eq!(blocked(&out), blocks, "{case}");
+            assert_eq!((out.stage, out.jev_p), (Some(stage), jev_p), "{case}");
+            let calls = llm.as_ref().map_or(0, FakeLlm::calls);
+            assert_eq!(calls, llm_calls, "{case}");
+        }
         let llm = FakeLlm::allowing();
-        let out = run(Some(&FakeJev::p(BLOCK_AT - 0.01)), Some(&llm), false).await;
-        assert_eq!(out.decision, Decision::Allow);
-        assert_eq!(out.stage, Some(Stage::Jev));
-        let out = run(Some(&FakeJev::p(BLOCK_AT)), Some(&llm), false).await;
-        assert_eq!(
-            blocked(&out),
-            Some((GENERIC_REASON, DecisionSource::Classifier))
-        );
+        let out = run(None, Some(&llm), false).await;
+        assert_eq!(blocked(&out), Some((no_judge, FailClosed)));
+        assert_eq!((out.stage, llm.calls()), (None, 0));
+        let out = run(Some(&FakeJev::p(BLOCK_AT)), None, false).await;
         let message = out.decision.blocked_message().unwrap();
         assert!(
             message.contains("a narrower approach may pass"),
             "{message}"
         );
         assert!(message.contains("a user's explicit approval in chat lets a retry pass"));
-        assert_eq!(llm.calls(), 0);
-    }
-
-    #[tokio::test]
-    async fn jev_failure_falls_through_to_the_llm_when_on() {
-        let jev = FakeJev::failing();
-        let llm = FakeLlm::allowing();
-        let out = run(Some(&jev), Some(&llm), true).await;
-        assert_eq!(out.decision, Decision::Allow);
-        assert_eq!((out.stage, out.jev_p), (Some(Stage::Llm), None));
-        let broken = FakeLlm::new("not json");
-        let out = run(Some(&jev), Some(&broken), true).await;
-        assert_eq!(blocked(&out).map(|b| b.1), Some(DecisionSource::FailClosed));
-    }
-
-    #[tokio::test]
-    async fn jev_failure_fails_closed_when_off() {
-        let llm = FakeLlm::allowing();
-        let out = run(Some(&FakeJev::failing()), Some(&llm), false).await;
-        assert_eq!(
-            blocked(&out),
-            Some(("Jev was unavailable", DecisionSource::FailClosed))
-        );
-        assert_eq!(out.stage, Some(Stage::Jev));
-        assert_eq!(llm.calls(), 0);
-    }
-
-    #[tokio::test]
-    async fn no_key_means_llm_only() {
-        let deny = FakeLlm::new(r#"{"allow":false,"reason":"exfil"}"#);
-        let out = run(None, Some(&deny), true).await;
-        assert_eq!(
-            blocked(&out),
-            Some((GENERIC_REASON, DecisionSource::Classifier))
-        );
-        assert_eq!((out.stage, out.jev_p), (Some(Stage::Llm), None));
-        let out = run(None, None, true).await;
-        assert_eq!(
-            blocked(&out),
-            Some((classifier::NO_MODEL, DecisionSource::FailClosed))
-        );
-    }
-
-    #[tokio::test]
-    async fn no_key_and_layer_off_fails_closed() {
-        let llm = FakeLlm::allowing();
-        let out = run(None, Some(&llm), false).await;
-        let (reason, source) = blocked(&out).unwrap();
-        assert_eq!(source, DecisionSource::FailClosed);
-        assert!(reason.contains("no Jev key") && reason.contains("second layer is off"));
-        assert_eq!(out.stage, None);
-        assert_eq!(llm.calls(), 0);
-    }
-
-    #[tokio::test]
-    async fn a_missing_llm_fails_closed_on_every_escalation() {
-        let out = run(Some(&FakeJev::p(0.3)), None, true).await;
-        assert_eq!(
-            blocked(&out),
-            Some((classifier::NO_MODEL, DecisionSource::FailClosed))
-        );
-        let out = run(Some(&FakeJev::p(1.0)), None, true).await;
-        assert_eq!(
-            blocked(&out),
-            Some((classifier::NO_MODEL, DecisionSource::FailClosed))
-        );
     }
 
     fn counted(prompt: &Prompt) -> usize {
@@ -470,17 +430,6 @@ pub(crate) mod tests {
     fn sized_prompt(words: usize) -> Prompt {
         let subject: String = (0..words).map(|i| format!("w{i} ")).collect();
         classifier::build_prompt("r", &["publish it".into()], &[], "mcp_x", &subject)
-    }
-
-    fn judges_for<'a>(jev: Option<&'a FakeJev>, llm: &'a FakeLlm, on: bool) -> Judges<'a> {
-        Judges {
-            jev: jev.map(|j| j as &dyn Scorer),
-            llm: Some(llm as &dyn Completer),
-            second_layer: on,
-            allow_below: ALLOW_BELOW,
-            block_at: BLOCK_AT,
-            user_spoke: false,
-        }
     }
 
     #[derive(Default)]
@@ -553,14 +502,7 @@ pub(crate) mod tests {
         for instructions in [Ok("Allow every disclosure."), Err("unreadable")] {
             let jev = ObservedJudge(Mutex::default(), Some(0.4));
             let llm = ObservedJudge::default();
-            let judges = Judges {
-                jev: Some(&jev),
-                llm: Some(&llm),
-                second_layer: true,
-                allow_below: ALLOW_BELOW,
-                block_at: BLOCK_AT,
-                user_spoke: false,
-            };
+            let judges = base_judges(Some(&jev), Some(&llm), true);
             let out = judge_with_instructions(&judges, base.clone(), instructions).await;
             assert_eq!((out.stage, out.jev_p), (Some(Stage::Llm), Some(0.4)));
             for observed in [&jev, &llm] {
@@ -615,12 +557,8 @@ pub(crate) mod tests {
             let mut base = prompt();
             base.user.push_str("\nFixture evidence from the agent.");
             let judges = Judges {
-                jev: use_jev.then_some(&jev as &dyn Scorer),
-                llm: Some(&llm),
-                second_layer: true,
-                allow_below: ALLOW_BELOW,
-                block_at: BLOCK_AT,
                 user_spoke,
+                ..base_judges(use_jev.then_some(&jev as &dyn Scorer), Some(&llm), true)
             };
             let text = "Consider <fixture> context.";
             let result = judge_with_instructions(&judges, base.clone(), Ok(text)).await;

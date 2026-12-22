@@ -34,6 +34,7 @@ mod get_timezone;
 pub mod http_integration;
 mod install_common_integration;
 pub mod integration_auth;
+mod integration_update;
 mod list_common_integrations;
 mod list_http_integrations;
 mod list_pending_callbacks;
@@ -71,6 +72,8 @@ mod spawn_agent;
 pub mod ssrf_guard;
 mod target_ref;
 pub(crate) mod task_metadata;
+#[cfg(test)]
+pub(crate) mod test_rig;
 mod tool_action;
 mod tool_job;
 mod tool_output;

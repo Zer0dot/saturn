@@ -3,7 +3,7 @@
 //! or LAN. This is only a name tag; operator middleware separately verifies
 //! human authority before granting access to runtime management.
 
-use super::{db_error, error_response, validate_display_name, validate_timezone, AppState};
+use super::{validate_display_name, validate_timezone, ApiError, AppState};
 use crate::db::{self, User};
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -44,29 +44,29 @@ fn single_identity(headers: &HeaderMap) -> Option<String> {
 
 /// Gates authed routes: the cookie's id must name an existing user.
 pub async fn require_auth(State(state): State<AppState>, mut req: Request, next: Next) -> Response {
-    let Some(id) = single_identity(req.headers()) else {
-        return error_response(StatusCode::UNAUTHORIZED, "unauthorized", "Not logged in");
-    };
+    match authenticate(&state, req.headers()).await {
+        Ok(user) => {
+            req.extensions_mut().insert(user);
+            next.run(req).await
+        }
+        Err(error) => error.into_response(),
+    }
+}
+
+async fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<User, ApiError> {
+    let unauthorized =
+        |message: &str| ApiError::new(StatusCode::UNAUTHORIZED, "unauthorized", message);
+    let id = single_identity(headers).ok_or_else(|| unauthorized("Not logged in"))?;
     if is_reserved_identity(&id) {
-        return error_response(
+        return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "forbidden",
             "'system' is a reserved identity",
-        );
+        ));
     }
-    let user = match db::get_user(&state.pool, &id).await {
-        Ok(Some(u)) => u,
-        Ok(None) => {
-            return error_response(
-                StatusCode::UNAUTHORIZED,
-                "unauthorized",
-                "Unknown user; log in again",
-            );
-        }
-        Err(e) => return db_error(e),
-    };
-    req.extensions_mut().insert(user);
-    next.run(req).await
+    db::get_user(&state.pool, &id)
+        .await?
+        .ok_or_else(|| unauthorized("Unknown user; log in again"))
 }
 
 /// Session lookup for public routes that redirect instead of 401ing (the
@@ -75,13 +75,10 @@ pub async fn session_user(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<Option<User>, sqlx::Error> {
-    let Some(id) = single_identity(headers) else {
-        return Ok(None);
-    };
-    if is_reserved_identity(&id) {
-        return Ok(None);
+    match single_identity(headers) {
+        Some(id) if !is_reserved_identity(&id) => db::get_user(&state.pool, &id).await,
+        _ => Ok(None),
     }
-    db::get_user(&state.pool, &id).await
 }
 
 pub fn public_routes() -> Router<AppState> {
@@ -118,43 +115,27 @@ async fn login(
     State(state): State<AppState>,
     jar: CookieJar,
     Json(body): Json<LoginRequest>,
-) -> Response {
-    let trimmed = match validate_display_name(&body.display_name) {
-        Ok(name) => name,
-        Err(resp) => return resp,
-    };
-    let validated_tz = match validate_timezone(body.timezone.as_deref()) {
-        Ok(tz) => tz,
-        Err(resp) => return resp,
-    };
+) -> Result<Response, ApiError> {
+    let trimmed = validate_display_name(&body.display_name)?;
+    let validated_tz = validate_timezone(body.timezone.as_deref())?;
 
-    let existing = match db::get_user_by_name(&state.pool, trimmed).await {
-        Ok(u) => u,
-        Err(e) => return db_error(e),
-    };
-    let mut user = match existing {
+    let mut user = match db::get_user_by_name(&state.pool, trimmed).await? {
         Some(u) if body.existing => u,
-        Some(u) => return name_exists(&u.display_name),
+        Some(u) => return Ok(name_exists(&u.display_name)),
         None => {
-            match db::find_user_display_name_nocase(&state.pool, trimmed).await {
-                Ok(Some(stored)) => return name_exists(&stored),
-                Ok(None) => {}
-                Err(e) => return db_error(e),
+            if let Some(stored) = db::find_user_display_name_nocase(&state.pool, trimmed).await? {
+                return Ok(name_exists(&stored));
             }
-            if let Err(msg) = db::check_user_name_available(&state.pool, trimmed).await {
-                return error_response(StatusCode::CONFLICT, "name_collision", &msg);
-            }
-            match db::create_or_get_user_by_name(&state.pool, trimmed).await {
-                Ok(u) => u,
-                Err(e) => return super::login_name_error(e),
-            }
+            db::check_user_name_available(&state.pool, trimmed)
+                .await
+                .map_err(|msg| ApiError::conflict("name_collision", msg))?;
+            db::create_or_get_user_by_name(&state.pool, trimmed)
+                .await
+                .map_err(super::login_name_error)?
         }
     };
-
     if let Some(tz) = validated_tz {
-        if let Err(e) = db::set_user_timezone(&state.pool, &user.id, Some(&tz)).await {
-            return db_error(e);
-        }
+        db::set_user_timezone(&state.pool, &user.id, Some(&tz)).await?;
         user.timezone = Some(tz);
     }
 
@@ -164,8 +145,7 @@ async fn login(
         .path("/")
         .max_age(cookie::time::Duration::seconds(COOKIE_MAX_AGE_SECS))
         .build();
-
-    (jar.add(cookie), Json(user)).into_response()
+    Ok((jar.add(cookie), Json(user)).into_response())
 }
 
 /// Clears the browser cookie; there is no server-side session to revoke.

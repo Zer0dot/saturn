@@ -1,9 +1,9 @@
 //! Canvas export/import: back up/restore the runtime DB (+ visualizer
-//! positions) as a `.tar.gz`. Export: `VACUUM INTO` snapshot, scrub plaintext
-//! secrets (obsolete GitHub login removed, webhook tokens nulled); encrypted
-//! secrets ride along inert. Import: validate (integrity + schema ceiling),
-//! stage as `*.import`; [`apply_staged`] swaps it in at next boot — no live
-//! pool hot-swap.
+//! positions and user store) as a `.tar.gz`. Export: `VACUUM INTO` snapshot,
+//! then scrub account logins (GitHub, Codex), webhook tokens and host-bound
+//! grants; other encrypted credentials ride along inert. Import: validate
+//! (integrity + schema ceiling), stage as `*.import`; [`apply_staged`] swaps
+//! it in at next boot — no live pool swap.
 
 mod import_archive;
 #[cfg(target_os = "linux")]
@@ -13,8 +13,8 @@ mod import_projection;
 #[cfg(target_os = "linux")]
 mod import_stage;
 
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
-use sqlx::SqlitePool;
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode};
+use sqlx::{ConnectOptions, Connection, SqliteConnection, SqlitePool};
 use std::path::{Path, PathBuf};
 
 /// Archive member names (top-level, no directory).
@@ -111,7 +111,12 @@ pub async fn export_bundle(
     if let Some(viz) = viz_path {
         if Path::new(viz).exists() {
             let dest = work.path().join(VIZ_DB_MEMBER);
-            vacuum_into_readonly(viz, &dest).await?;
+            let sql = vacuum_into_sql("main", &dest);
+            with_file(Path::new(viz), false, async |conn| {
+                sqlx::query(&sql).execute(conn).await?;
+                Ok(())
+            })
+            .await?;
             viz_snapshot = Some(dest);
         }
     }
@@ -202,7 +207,8 @@ pub(crate) async fn stage_import_reader(
 
     validate_runtime_db(&runtime_tmp).await?;
     if let Some(ref user) = user_tmp {
-        validate_user_db(user).await?;
+        let ceiling = Some(crate::db::user_store::LATEST_USER_STORE_MIGRATION_ID);
+        with_file(user, false, async |conn| validate(conn, ceiling).await).await?;
         fold_user_tables(&runtime_tmp, user).await?;
     }
     // Scrub on the way IN as well as out: a bundle from an older build, or a
@@ -210,7 +216,7 @@ pub(crate) async fn stage_import_reader(
     // importer's network without the importer ever approving it.
     scrub_imported_grants(&runtime_tmp).await?;
     if let Some(ref v) = viz_tmp {
-        validate_integrity(v).await?;
+        with_file(v, false, async |conn| validate(conn, None).await).await?;
     }
 
     let runtime_target = PathBuf::from(import_path(db_path));
@@ -311,9 +317,8 @@ where
 }
 
 /// Consent belongs to the current canvas, never to an exported or restored copy.
-async fn scrub_canvas_permissions(db: &mut sqlx::SqliteConnection) -> Result<(), sqlx::Error> {
-    // Older bundles may predate one or more of these tables. Keep receipts as
-    // replay tombstones, never as authority on a different canvas.
+/// Older bundles may predate these tables; receipts stay as replay tombstones.
+async fn scrub_canvas_permissions(db: &mut SqliteConnection) -> Result<(), sqlx::Error> {
     for (table, statement) in [
         (
             "authorization_callbacks",
@@ -353,34 +358,55 @@ async fn scrub_canvas_permissions(db: &mut sqlx::SqliteConnection) -> Result<(),
             "UPDATE main.communication_reply_events SET consumed = 1",
         ),
     ] {
-        let present: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM main.sqlite_master WHERE type='table' AND name=? COLLATE NOCASE)")
-            .bind(table).fetch_one(&mut *db).await?;
-        if present {
+        if has_table(db, "main", table).await? {
             sqlx::query(statement).execute(&mut *db).await?;
         }
     }
     Ok(())
 }
 
-async fn scrub_imported_grants(staged: &Path) -> Result<(), BackupError> {
-    let opts = SqliteConnectOptions::new()
-        .filename(staged)
-        .journal_mode(SqliteJournalMode::Delete)
+async fn has_table(
+    db: &mut SqliteConnection,
+    schema: &str,
+    table: &str,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(&format!(
+        "SELECT EXISTS(SELECT 1 FROM {schema}.sqlite_master \
+         WHERE type = 'table' AND name = ? COLLATE NOCASE)"
+    ))
+    .bind(table)
+    .fetch_one(db)
+    .await
+}
+
+/// Runs `f` on one connection to a scratch or uploaded file, then closes it.
+/// Writable connections use rollback journaling so no `-wal` sidecar remains.
+async fn with_file<T>(
+    path: &Path,
+    writable: bool,
+    f: impl AsyncFnOnce(&mut SqliteConnection) -> Result<T, BackupError>,
+) -> Result<T, BackupError> {
+    let options = SqliteConnectOptions::new()
+        .filename(path)
         .create_if_missing(false);
-    let conn = SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(opts)
-        .await?;
-    let result = async {
-        let mut db = conn.acquire().await?;
+    let options = if writable {
+        options.journal_mode(SqliteJournalMode::Delete)
+    } else {
+        options.read_only(true)
+    };
+    let mut conn = options.connect().await?;
+    let result = f(&mut conn).await;
+    let _ = conn.close().await;
+    result
+}
+
+async fn scrub_imported_grants(staged: &Path) -> Result<(), BackupError> {
+    with_file(staged, true, async |db| {
         // A split bundle can pair a current canvas with older user tables.
-        crate::db::scrub_retired_login(&mut db).await?;
-        scrub_canvas_permissions(&mut db).await
-    }
-    .await;
-    conn.close().await;
-    result?;
-    Ok(())
+        crate::db::scrub_retired_login(db).await?;
+        Ok(scrub_canvas_permissions(db).await?)
+    })
+    .await
 }
 
 /// Swap a staged `{path}.import` into place, if present. Call at boot *before*
@@ -415,25 +441,6 @@ async fn vacuum_into(pool: &SqlitePool, dest: &Path) -> Result<(), BackupError> 
     Ok(())
 }
 
-/// Snapshot a DB we don't own via a short-lived read-only connection — no
-/// journal-mode mutation, no contention with the owning process.
-async fn vacuum_into_readonly(src: &str, dest: &Path) -> Result<(), BackupError> {
-    let opts = SqliteConnectOptions::new()
-        .filename(src)
-        .read_only(true)
-        .create_if_missing(false);
-    let conn = SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(opts)
-        .await?;
-    let res = sqlx::query(&vacuum_into_sql("main", dest))
-        .execute(&conn)
-        .await;
-    conn.close().await;
-    res?;
-    Ok(())
-}
-
 /// `VACUUM <schema> INTO '<dest>'`. Path is server-controlled but quotes are doubled
 /// defensively — `VACUUM INTO` takes a string literal, not a bind parameter.
 fn vacuum_into_sql(schema: &str, dest: &Path) -> String {
@@ -444,16 +451,10 @@ fn vacuum_into_sql(schema: &str, dest: &Path) -> String {
 /// Clears obsolete GitHub OAuth rows, if this snapshot has the table. On a
 /// split install it lives in `us`; qualify both queries to avoid fallback.
 async fn scrub_obsolete_github_login(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut SqliteConnection,
     schema: &str,
 ) -> Result<bool, sqlx::Error> {
-    let exists: bool = sqlx::query_scalar(&format!(
-        "SELECT EXISTS(SELECT 1 FROM {schema}.sqlite_master \
-         WHERE type = 'table' AND name = 'github_connection')"
-    ))
-    .fetch_one(&mut *conn)
-    .await?;
-    if !exists {
+    if !has_table(conn, schema, "github_connection").await? {
         return Ok(false);
     }
     let deleted = sqlx::query(&format!("DELETE FROM {schema}.github_connection"))
@@ -462,24 +463,15 @@ async fn scrub_obsolete_github_login(
     Ok(deleted.rows_affected() > 0)
 }
 
-/// Scrubs secrets from the snapshots (rollback journal mode, so no `-wal`
-/// sidecars remain to fold back before packing). Webhook tokens must be
-/// cleared from both their column and the URL in config. This cannot reach
-/// secrets hand-authored into free-form config.
+/// Scrubs secrets from the snapshots. Webhook tokens are URL-as-capability
+/// secrets, cleared from both their column and the URL in config. This cannot
+/// reach secrets hand-authored into free-form config.
 async fn scrub_plaintext_secrets(
     snapshot: &Path,
     user_snapshot: Option<&Path>,
     canvas_id: &str,
 ) -> Result<(), BackupError> {
-    use sqlx::{ConnectOptions, Connection};
-    let mut conn = SqliteConnectOptions::new()
-        .filename(snapshot)
-        .journal_mode(SqliteJournalMode::Delete)
-        .create_if_missing(false)
-        .connect()
-        .await?;
-    let result = async {
-        let conn = &mut conn;
+    with_file(snapshot, true, async |conn| {
         // Attached under the name the runtime uses, so the statements below
         // reach each table wherever this install keeps it.
         if let Some(user) = user_snapshot {
@@ -491,8 +483,7 @@ async fn scrub_plaintext_secrets(
                 .execute(&mut *conn)
                 .await?;
         }
-        // Pre-user-store copies of the moved tables hold the same secrets
-        // (encrypted keys, GitHub credentials) and are dead weight elsewhere.
+        // Pre-user-store copies of the moved tables hold the same secrets.
         // Drop pins before packages, and GitHub rows before their users.
         let legacy: Vec<String> = sqlx::query_scalar(
             "SELECT name FROM main.sqlite_master WHERE type = 'table' AND substr(name, 1, ?) = ?
@@ -503,53 +494,16 @@ async fn scrub_plaintext_secrets(
         .fetch_all(&mut *conn)
         .await?;
         for table in &legacy {
-            sqlx::query(&format!(
-                "DROP TABLE main.\"{}\"",
-                table.replace('"', "\"\"")
-            ))
-            .execute(&mut *conn)
-            .await?;
+            let name = table.replace('"', "\"\"");
+            sqlx::query(&format!("DROP TABLE main.\"{name}\""))
+                .execute(&mut *conn)
+                .await?;
         }
         let removed_main_login = scrub_obsolete_github_login(conn, "main").await?;
-        // Installation id ties the canvas to one GitHub App account —
-        // meaningless elsewhere. Drop it (re-install is one click; no bearer
-        // token lives here) along with the installation-scoped repo pool.
-        sqlx::query("DELETE FROM github_installation")
-            .execute(&mut *conn)
-            .await?;
-        sqlx::query("DELETE FROM github_repo_pool")
-            .execute(&mut *conn)
-            .await?;
-        // Per-agent repo grants are likewise tied to the dropped installation.
-        sqlx::query("DELETE FROM github_agent_repo")
-            .execute(&mut *conn)
-            .await?;
-        sqlx::query("DELETE FROM settings WHERE key = ?")
-            .bind(crate::db::REPO_SCOPE_KEY)
-            .execute(&mut *conn)
-            .await?;
-        // Approved binaries are paths on the approving human's host.
-        sqlx::query("DELETE FROM settings WHERE key = ?")
-            .bind(crate::mcp::command_allowlist::SETTING_KEY)
-            .execute(&mut *conn)
-            .await?;
-        // Private-host grants are approvals for one human's own network. On
-        // another machine the same address is a different host entirely, and
-        // importing must not re-arm them without that human approving.
+        // Private-host grants and approvals belong to one human's own network.
         scrub_canvas_permissions(conn).await?;
-        // Encrypted App private key = full App control, tied to this
-        // instance's credential key — drop; it re-provisions on next setup.
-        sqlx::query("DELETE FROM github_app")
-            .execute(&mut *conn)
-            .await?;
-        // Encrypted PAT = the token owner's account access — drop likewise.
-        sqlx::query("DELETE FROM github_pat")
-            .execute(&mut *conn)
-            .await?;
-        // OAuth snapshots must not retain account credentials or orphaned pins.
-        sqlx::query("DELETE FROM codex_auth")
-            .execute(&mut *conn)
-            .await?;
+        // Pins to managed models go before their providers, or the restored
+        // canvas would dispatch them on a BYOK key.
         let orphaned: Vec<String> = sqlx::query_scalar(
             "SELECT p.wire_protocol || '::' || m.model_id FROM custom_models m \
              JOIN custom_providers p ON m.provider_id = p.id WHERE p.managed_by IS NOT NULL",
@@ -557,86 +511,66 @@ async fn scrub_plaintext_secrets(
         .fetch_all(&mut *conn)
         .await?;
         crate::db::unpin_models(&mut *conn, &orphaned).await?;
-        sqlx::query("DELETE FROM custom_providers WHERE managed_by IS NOT NULL")
-            .execute(&mut *conn)
-            .await?;
-        // Webhook tokens are URL-as-capability secrets: null the column AND
-        // strip it from config.url, or the token leaks via config; row survives.
-        sqlx::query("UPDATE integrations SET webhook_token = NULL WHERE webhook_token IS NOT NULL")
-            .execute(&mut *conn)
-            .await?;
-        sqlx::query(
+        // Credentials and capabilities bound to this instance.
+        let mut cleared = vec![
+            "DELETE FROM github_installation",
+            "DELETE FROM github_repo_pool",
+            "DELETE FROM github_agent_repo",
+            "DELETE FROM github_app",
+            "DELETE FROM github_pat",
+            "DELETE FROM codex_auth",
+            "DELETE FROM custom_providers WHERE managed_by IS NOT NULL",
+            "UPDATE integrations SET webhook_token = NULL WHERE webhook_token IS NOT NULL",
             "UPDATE integrations SET config = json_remove(config, '$.url') WHERE kind = 'webhook'",
-        )
-        .execute(&mut *conn)
-        .await?;
-        // Pins name a particular canvas/agent; a bundle of this canvas must
-        // not retain other canvases' agents or live invocation holds. The
-        // delete trigger gives newly unattached tools their final-detach window.
-        sqlx::query("DELETE FROM tool_pin_notices WHERE canvas != ?")
-            .bind(canvas_id)
-            .execute(&mut *conn)
-            .await?;
-        sqlx::query("DELETE FROM tool_pins WHERE canvas != ?")
-            .bind(canvas_id)
-            .execute(&mut *conn)
-            .await?;
-        sqlx::query("UPDATE tool_packages SET protected_until=0 WHERE protected_until!=0")
-            .execute(&mut *conn)
-            .await?;
+            // Invocation holds are live state of this process, not the bundle.
+            "UPDATE tool_packages SET protected_until=0 WHERE protected_until!=0",
+        ];
+        // Row deletes fire tool_last_detach, starting the final-detach window.
+        let mut other_canvases = vec![
+            "DELETE FROM tool_pin_notices WHERE canvas != ?",
+            "DELETE FROM tool_pins WHERE canvas != ?",
+        ];
         if user_snapshot.is_some() {
             scrub_obsolete_github_login(conn, "us").await?;
-            // The bundle is one canvas: other canvases' registry rows and
-            // members, pending invites and this host's key fingerprints
-            // have no business leaving with it.
-            sqlx::query("DELETE FROM us.canvas_invites")
-                .execute(&mut *conn)
-                .await?;
-            sqlx::query("DELETE FROM us.key_verifier")
-                .execute(&mut *conn)
-                .await?;
-            // A retired canvas is not part of any active canvas's export.
-            sqlx::query("DELETE FROM us.retired_canvases")
-                .execute(&mut *conn)
-                .await?;
-            sqlx::query("DELETE FROM us.canvas_import_receipts")
-                .execute(&mut *conn)
-                .await?;
-            sqlx::query("DELETE FROM us.canvas_members WHERE canvas_id != ?")
-                .bind(canvas_id)
-                .execute(&mut *conn)
-                .await?;
-            sqlx::query("DELETE FROM us.canvases WHERE id != ?")
-                .bind(canvas_id)
+            // The bundle is one canvas: other canvases' rows, invites, import
+            // receipts and this host's key fingerprints stay behind.
+            cleared.extend([
+                "DELETE FROM us.canvas_invites",
+                "DELETE FROM us.key_verifier",
+                "DELETE FROM us.retired_canvases",
+                "DELETE FROM us.canvas_import_receipts",
+            ]);
+            other_canvases.extend([
+                "DELETE FROM us.canvas_members WHERE canvas_id != ?",
+                "DELETE FROM us.canvases WHERE id != ?",
+            ]);
+        }
+        for sql in cleared {
+            sqlx::query(sql).execute(&mut *conn).await?;
+        }
+        for sql in other_canvases {
+            sqlx::query(sql).bind(canvas_id).execute(&mut *conn).await?;
+        }
+        // Repo scope and approved binary paths are bound to this host.
+        for key in [
+            crate::db::REPO_SCOPE_KEY,
+            crate::mcp::command_allowlist::SETTING_KEY,
+        ] {
+            sqlx::query("DELETE FROM settings WHERE key = ?")
+                .bind(key)
                 .execute(&mut *conn)
                 .await?;
         }
-        // Deleted rows and dropped tables can leave bytes in the snapshot
-        // file even after they are no longer queryable.
+        // Deleted rows and dropped tables leave bytes in the file.
         if removed_main_login || !legacy.is_empty() {
             sqlx::query("VACUUM main").execute(&mut *conn).await?;
         }
         if user_snapshot.is_some() {
             sqlx::query("VACUUM us").execute(&mut *conn).await?;
         }
-        Ok::<_, sqlx::Error>(())
-    }
-    .await;
-    let _ = conn.close().await;
-    result?;
-    Ok(())
-}
-
-/// Integrity + schema ceiling for a bundle's user-store snapshot.
-async fn validate_user_db(path: &Path) -> Result<(), BackupError> {
-    let conn = open_readonly(path).await?;
-    let result = async {
-        integrity_check(&conn).await?;
-        check_schema_ceiling(&conn, crate::db::user_store::LATEST_USER_STORE_MIGRATION_ID).await
-    }
-    .await;
-    conn.close().await;
-    result
+        Ok(())
+    })
+    .await
 }
 
 /// Puts a bundle's user-store tables back into its runtime DB, where a
@@ -644,34 +578,13 @@ async fn validate_user_db(path: &Path) -> Result<(), BackupError> {
 /// same way: into the host's user store, never over identity or credentials
 /// that are already there. A table the runtime DB still carries wins.
 async fn fold_user_tables(runtime: &Path, user: &Path) -> Result<(), BackupError> {
-    use sqlx::{ConnectOptions, Connection};
-    let mut conn = SqliteConnectOptions::new()
-        .filename(runtime)
-        .journal_mode(SqliteJournalMode::Delete)
-        .create_if_missing(false)
-        .connect()
-        .await?;
-    let result = async {
-        let conn = &mut conn;
+    with_file(runtime, true, async |conn| {
         sqlx::query("ATTACH DATABASE ? AS bundle")
             .bind(user.to_string_lossy().as_ref())
             .execute(&mut *conn)
             .await?;
         for table in crate::db::user_store::moved_tables() {
-            let exists = |schema: &'static str| {
-                format!(
-                    "SELECT COUNT(*) FROM {schema}.sqlite_master WHERE type = 'table' AND name = ?"
-                )
-            };
-            let in_bundle: i64 = sqlx::query_scalar(&exists("bundle"))
-                .bind(table)
-                .fetch_one(&mut *conn)
-                .await?;
-            let in_runtime: i64 = sqlx::query_scalar(&exists("main"))
-                .bind(table)
-                .fetch_one(&mut *conn)
-                .await?;
-            if in_bundle == 0 || in_runtime > 0 {
+            if !has_table(conn, "bundle", table).await? || has_table(conn, "main", table).await? {
                 continue;
             }
             sqlx::query(&format!(
@@ -683,71 +596,43 @@ async fn fold_user_tables(runtime: &Path, user: &Path) -> Result<(), BackupError
         sqlx::query("DETACH DATABASE bundle")
             .execute(&mut *conn)
             .await?;
-        Ok::<_, sqlx::Error>(())
-    }
-    .await;
-    let _ = conn.close().await;
-    result?;
-    Ok(())
+        Ok(())
+    })
+    .await
 }
 
-/// Full validation of an uploaded runtime DB: integrity + schema-version
-/// ceiling + presence of the core `agents` table.
 async fn validate_runtime_db(path: &Path) -> Result<(), BackupError> {
-    let conn = open_readonly(path).await?;
-    let result = async {
-        integrity_check(&conn).await?;
-        check_schema_ceiling(&conn, crate::db::LATEST_MIGRATION_ID).await?;
-        // Sanity: a real runtime DB has the agents table.
+    with_file(path, false, async |conn| {
+        validate(conn, Some(crate::db::LATEST_MIGRATION_ID)).await?;
+        // A real runtime DB has the agents table.
         sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM agents")
-            .fetch_one(&conn)
+            .fetch_one(conn)
             .await
             .map_err(|_| BackupError::IntegrityFailed)?;
         Ok(())
+    })
+    .await
+}
+
+/// Integrity check, then the schema ceiling when one applies.
+async fn validate(conn: &mut SqliteConnection, ceiling: Option<i64>) -> Result<(), BackupError> {
+    let row: String = sqlx::query_scalar("PRAGMA integrity_check")
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(|_| BackupError::IntegrityFailed)?;
+    if row != "ok" {
+        return Err(BackupError::IntegrityFailed);
     }
-    .await;
-    conn.close().await;
-    result
-}
-
-/// Integrity check only (used for the opaque positions DB).
-async fn validate_integrity(path: &Path) -> Result<(), BackupError> {
-    let conn = open_readonly(path).await?;
-    let result = integrity_check(&conn).await;
-    conn.close().await;
-    result
-}
-
-async fn open_readonly(path: &Path) -> Result<SqlitePool, BackupError> {
-    let opts = SqliteConnectOptions::new()
-        .filename(path)
-        .read_only(true)
-        .create_if_missing(false);
-    Ok(SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(opts)
-        .await?)
-}
-
-/// Missing schema_migrations (NULL→0) is fine; migrations run forward at boot.
-async fn check_schema_ceiling(conn: &SqlitePool, max: i64) -> Result<(), BackupError> {
+    let Some(max) = ceiling else {
+        return Ok(());
+    };
+    // Missing schema_migrations reads as 0; migrations run forward at boot.
     let found: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(id), 0) FROM schema_migrations")
         .fetch_one(conn)
         .await
         .unwrap_or(0);
     if found > max {
         return Err(BackupError::SchemaTooNew { found, max });
-    }
-    Ok(())
-}
-
-async fn integrity_check(conn: &SqlitePool) -> Result<(), BackupError> {
-    let row: String = sqlx::query_scalar("PRAGMA integrity_check")
-        .fetch_one(conn)
-        .await
-        .map_err(|_| BackupError::IntegrityFailed)?;
-    if row != "ok" {
-        return Err(BackupError::IntegrityFailed);
     }
     Ok(())
 }

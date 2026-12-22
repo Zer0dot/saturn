@@ -1,13 +1,14 @@
-use crate::common;
+use crate::common::{
+    agent_row, callback_row, create_test_agent, empty_interrupt_map, exec, scalar, terminate,
+    test_pool,
+};
+use crate::support::watch_agent;
 
 use saturn::db::{self, AgentStatus, CallbackStatus, MessageSender, Urgency};
 
 async fn expire(pool: &db::SqlitePool, agent: &db::Agent) {
-    sqlx::query("UPDATE agents SET last_activity = 0, idle_timeout_secs = 1 WHERE id = ?")
-        .bind(&agent.id)
-        .execute(pool)
-        .await
-        .unwrap();
+    let sql = "UPDATE agents SET last_activity = 0, idle_timeout_secs = 1 WHERE id = ?";
+    exec(pool, sql, &[&agent.id]).await;
 }
 
 async fn ask(
@@ -30,8 +31,8 @@ async fn ask(
 
 #[tokio::test]
 async fn stale_expiry_scan_rechecks_every_eligibility_condition() {
-    let pool = common::test_pool().await;
-    let other = common::create_test_agent(&pool, "other", None).await;
+    let pool = test_pool().await;
+    let other = create_test_agent(&pool, "other", None).await;
     for (index, change) in [
         "inbox",
         "executing",
@@ -44,7 +45,7 @@ async fn stale_expiry_scan_rechecks_every_eligibility_condition() {
     .iter()
     .enumerate()
     {
-        let agent = common::create_test_agent(&pool, &format!("stale-{index}"), None).await;
+        let agent = create_test_agent(&pool, &format!("stale-{index}"), None).await;
         expire(&pool, &agent).await;
         assert!(db::list_agents_for_termination(&pool, 1)
             .await
@@ -74,20 +75,13 @@ async fn stale_expiry_scan_rechecks_every_eligibility_condition() {
                     "recent" => "last_activity = strftime('%s', 'now')",
                     _ => unreachable!(),
                 };
-                sqlx::query(&format!("UPDATE agents SET {clause} WHERE id = ?"))
-                    .bind(&agent.id)
-                    .execute(&pool)
-                    .await
-                    .unwrap();
+                let sql = format!("UPDATE agents SET {clause} WHERE id = ?");
+                exec(&pool, &sql, &[&agent.id]).await;
             }
         }
         let (events, mut observed) = tokio::sync::broadcast::channel(16);
-        let interrupts = common::empty_interrupt_map();
-        let (sender, receiver) = tokio::sync::watch::channel(None);
-        interrupts
-            .lock()
-            .unwrap()
-            .insert(agent.id.clone(), sender.into());
+        let interrupts = empty_interrupt_map();
+        let receiver = watch_agent(&interrupts, &agent.id);
         let outcome = saturn::lifecycle::terminate_if_expired(
             &pool,
             &events,
@@ -103,11 +97,7 @@ async fn stale_expiry_scan_rechecks_every_eligibility_condition() {
             "stale {change} candidate must not terminate"
         );
         assert_ne!(
-            db::get_agent(&pool, &agent.id)
-                .await
-                .unwrap()
-                .unwrap()
-                .status,
+            agent_row(&pool, &agent.id).await.status,
             AgentStatus::Terminated
         );
         assert!(
@@ -123,27 +113,15 @@ async fn stale_expiry_scan_rechecks_every_eligibility_condition() {
 
 #[tokio::test]
 async fn callback_admission_before_expiry_blocks_it_then_forced_terminal_sweeps() {
-    let pool = common::test_pool().await;
-    let from = common::create_test_agent(&pool, "asker", None).await;
-    let to = common::create_test_agent(&pool, "recipient", None).await;
+    let pool = test_pool().await;
+    let from = create_test_agent(&pool, "asker", None).await;
+    let to = create_test_agent(&pool, "recipient", None).await;
     expire(&pool, &to).await;
     let (callback, _) = ask(&pool, &from, &to).await.unwrap();
     assert!(!db::claim_idle_agent_expiry(&pool, &to.id, 1).await.unwrap());
     let (events, _) = tokio::sync::broadcast::channel(16);
-    saturn::lifecycle::terminate(
-        &pool,
-        &events,
-        &Default::default(),
-        &common::empty_interrupt_map(),
-        &to.id,
-        "test",
-    )
-    .await
-    .unwrap();
-    let callback = db::get_callback(&pool, &callback.id)
-        .await
-        .unwrap()
-        .unwrap();
+    terminate(&pool, &events, &to.id, "test").await;
+    let callback = callback_row(&pool, &callback.id).await;
     assert_eq!(callback.status, CallbackStatus::Failed);
     assert_eq!(
         callback.fail_reason.as_deref(),
@@ -158,37 +136,22 @@ async fn callback_admission_before_expiry_blocks_it_then_forced_terminal_sweeps(
 #[tokio::test]
 async fn terminated_asker_or_recipient_cannot_admit_a_new_pending_obligation() {
     for terminate_sender in [false, true] {
-        let pool = common::test_pool().await;
-        let from = common::create_test_agent(&pool, "asker", None).await;
-        let to = common::create_test_agent(&pool, "recipient", None).await;
+        let pool = test_pool().await;
+        let from = create_test_agent(&pool, "asker", None).await;
+        let to = create_test_agent(&pool, "recipient", None).await;
         let doomed = if terminate_sender { &from } else { &to };
         let (events, _) = tokio::sync::broadcast::channel(16);
-        saturn::lifecycle::terminate(
-            &pool,
-            &events,
-            &Default::default(),
-            &common::empty_interrupt_map(),
-            &doomed.id,
-            "test",
-        )
-        .await
-        .unwrap();
+        terminate(&pool, &events, &doomed.id, "test").await;
         assert!(matches!(
             ask(&pool, &from, &to).await,
             Err(sqlx::Error::RowNotFound)
         ));
-        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM callbacks")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+        let count: i64 = scalar(&pool, "SELECT count(*) FROM callbacks", &[]).await;
         assert_eq!(
             count, 0,
             "rejected admission must not leave half a callback"
         );
-        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM messages")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+        let count: i64 = scalar(&pool, "SELECT count(*) FROM messages", &[]).await;
         assert_eq!(count, 0, "rejected admission must not leave half a message");
     }
 }
@@ -196,9 +159,9 @@ async fn terminated_asker_or_recipient_cannot_admit_a_new_pending_obligation() {
 #[tokio::test]
 async fn concurrent_admission_waiting_on_terminal_writer_observes_terminal_commit() {
     use futures::poll;
-    let pool = common::test_pool().await;
-    let from = common::create_test_agent(&pool, "asker", None).await;
-    let to = common::create_test_agent(&pool, "recipient", None).await;
+    let pool = test_pool().await;
+    let from = create_test_agent(&pool, "asker", None).await;
+    let to = create_test_agent(&pool, "recipient", None).await;
     let mut writer = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
     sqlx::query("UPDATE agents SET status = 'terminated' WHERE id = ?")
         .bind(&to.id)
@@ -212,18 +175,13 @@ async fn concurrent_admission_waiting_on_terminal_writer_observes_terminal_commi
     );
     writer.commit().await.unwrap();
     assert!(matches!(admission.await, Err(sqlx::Error::RowNotFound)));
-    assert_eq!(
-        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM callbacks")
-            .fetch_one(&pool)
-            .await
-            .unwrap(),
-        0
-    );
+    let count: i64 = scalar(&pool, "SELECT count(*) FROM callbacks", &[]).await;
+    assert_eq!(count, 0);
 }
 
 #[tokio::test]
 async fn thin_readiness_preserves_full_query_order_flags_and_workstream_filter() {
-    let pool = common::test_pool().await;
+    let pool = test_pool().await;
     for (name, sender, urgency, stream) in [
         ("normal", MessageSender::System, Urgency::Normal, None),
         ("machine", MessageSender::System, Urgency::Priority, None),
@@ -240,13 +198,9 @@ async fn thin_readiness_preserves_full_query_order_flags_and_workstream_filter()
             Some("wrong"),
         ),
     ] {
-        let agent = common::create_test_agent(&pool, name, None).await;
-        sqlx::query("UPDATE agents SET system_prompt = ?, workstream = 'selected' WHERE id = ?")
-            .bind("large-prompt".repeat(10000))
-            .bind(&agent.id)
-            .execute(&pool)
-            .await
-            .unwrap();
+        let agent = create_test_agent(&pool, name, None).await;
+        let sql = "UPDATE agents SET system_prompt = ?, workstream = 'selected' WHERE id = ?";
+        exec(&pool, sql, &[&"large-prompt".repeat(10000), &agent.id]).await;
         db::create_message(
             &pool,
             db::NewMessage {

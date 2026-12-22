@@ -1,9 +1,6 @@
-//! One path for resolving a callback with an answer.
-//!
-//! Two callers: the `send_message` tool, when a persistent agent answers an
-//! ask it holds, and the executor's end-of-turn harvest, when an ephemeral
-//! fork answers with its normal output. Delivery differs only by asker kind —
-//! agents have an inbox, users get SSE, system askers get neither.
+//! The one path that resolves a callback with an answer, used by the
+//! `send_message` tool and by a fork's end-of-turn harvest. Delivery differs
+//! by asker kind: agents have an inbox, users get SSE, system askers neither.
 
 use tokio::sync::broadcast;
 use tracing::{debug, info, warn};
@@ -37,29 +34,20 @@ pub enum Delivered {
     SyncSkill,
 }
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum AnswerError {
+    #[error("Callback not found")]
     NotFound,
+    #[error("You are not responsible for this callback")]
     NotResponsible,
+    #[error("Callback already {0:?}")]
     AlreadyResolved(CallbackStatus),
-    Db(String),
+    #[error("DB error: {0}")]
+    Db(#[from] sqlx::Error),
 }
 
-impl std::fmt::Display for AnswerError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NotFound => write!(f, "Callback not found"),
-            Self::NotResponsible => write!(f, "You are not responsible for this callback"),
-            Self::AlreadyResolved(status) => write!(f, "Callback already {:?}", status),
-            Self::Db(e) => write!(f, "DB error: {}", e),
-        }
-    }
-}
-
-/// Close out an ephemeral fork's ask at the end of its turn: deliver `answer`
-/// as the reply, or — when the turn produced none (`None`) or delivery fails —
-/// reap the fork so `terminate` fails the ask and the asker stops waiting.
-/// Nothing pings a fork, so an unsettled turn strands its asker forever.
+/// Delivers a fork's `answer` to its ask, or reaps the fork so the ask fails:
+/// nothing pings a fork, so an unsettled turn strands its asker forever.
 pub async fn settle_fork_ask(
     ctx: &AnswerCtx<'_>,
     agent: &db::Agent,
@@ -71,9 +59,7 @@ pub async fn settle_fork_ask(
     if agent.ephemeral_parent_id.is_none() {
         return Ok(());
     }
-    // Still waiting on help it delegated: that reply wakes the fork and its
-    // next turn answers. Strictly-pending only — an answered-but-unread reply
-    // is this very turn's input, and counting it would defer forever.
+    // Strictly pending: an answered-but-unread reply is this turn's input.
     if db::has_pending_outbound_ask(ctx.pool, &agent.id).await? {
         debug!(agent_id = %agent.id, "Fork still awaiting delegated work; answer deferred");
         return Ok(());
@@ -132,9 +118,8 @@ async fn reap_unanswered(ctx: &AnswerCtx<'_>, fork_id: &str) -> Result<(), sqlx:
     Ok(())
 }
 
-/// Resolve `callback_id` on `responder`'s behalf with `answer`, deliver it to
-/// the asker, then run the auto-terminate hook. The fulfill is a CAS claim, so
-/// concurrent callers can't double-deliver.
+/// Resolves `callback_id` for `responder_id` and delivers `answer`; the
+/// fulfill is a CAS claim, so concurrent callers can't double-deliver.
 pub async fn answer_callback(
     ctx: &AnswerCtx<'_>,
     responder_id: &str,
@@ -143,11 +128,9 @@ pub async fn answer_callback(
     attachments: Option<&[String]>,
     workstream: Option<&str>,
 ) -> Result<Delivered, AnswerError> {
-    let callback = match db::get_callback(ctx.pool, callback_id).await {
-        Ok(Some(cb)) => cb,
-        Ok(None) => return Err(AnswerError::NotFound),
-        Err(e) => return Err(AnswerError::Db(e.to_string())),
-    };
+    let callback = db::get_callback(ctx.pool, callback_id)
+        .await?
+        .ok_or(AnswerError::NotFound)?;
     if callback.to_agent.as_deref() != Some(responder_id) {
         return Err(AnswerError::NotResponsible);
     }
@@ -191,8 +174,7 @@ pub async fn answer_callback(
                 ctx.interrupt_map,
                 Some(ctx.sync_parked),
             )
-            .await
-            .map_err(|error| AnswerError::Db(error.to_string()))?
+            .await?
             .ok_or(AnswerError::AlreadyResolved(CallbackStatus::Fulfilled))?;
             events::emit(
                 ctx.events,
@@ -220,8 +202,8 @@ pub async fn answer_callback(
     }
 }
 
-/// CAS-claim `pending`, persist the payload, then emit. A lost claim means
-/// another path owns delivery; a failed store reverts so a retry re-claims.
+/// CAS-claims `pending`, stores the payload, then emits; a failed store
+/// reverts the claim so a retry re-claims.
 async fn claim_and_store(
     ctx: &AnswerCtx<'_>,
     callback_id: &str,
@@ -229,14 +211,10 @@ async fn claim_and_store(
     options: Vec<String>,
     follow_up: Option<SystemEvent>,
 ) -> Result<(), AnswerError> {
-    match db::fulfill_callback(ctx.pool, callback_id).await {
-        Ok(true) => {}
-        Ok(false) => return Err(AnswerError::AlreadyResolved(CallbackStatus::Fulfilled)),
-        Err(e) => return Err(AnswerError::Db(e.to_string())),
+    if !db::fulfill_callback(ctx.pool, callback_id).await? {
+        return Err(AnswerError::AlreadyResolved(CallbackStatus::Fulfilled));
     }
     if let Err(e) = db::set_callback_response_payload(ctx.pool, callback_id, answer).await {
-        // Nothing was emitted yet, so reverting the claim is enough for a
-        // retry — but a failed revert leaves an ask nobody can resolve.
         match db::reopen_callback(ctx.pool, callback_id).await {
             Ok(true) => {}
             other => warn!(
@@ -246,7 +224,7 @@ async fn claim_and_store(
                 "answer claim not reverted after a failed store — ask is stuck fulfilled"
             ),
         }
-        return Err(AnswerError::Db(e.to_string()));
+        return Err(e.into());
     }
     events::emit(
         ctx.events,

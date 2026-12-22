@@ -351,70 +351,32 @@ pub fn is_hard_denied_ip(ip: &IpAddr) -> bool {
 pub fn is_public_ip(ip: &IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
-            let octets = v4.octets();
-            // 0.0.0.0/8 — "this network" and unspecified
-            if octets[0] == 0 {
-                return false;
-            }
-            // 127.0.0.0/8 — loopback
-            if v4.is_loopback() {
-                return false;
-            }
-            // 10/8, 172.16/12, 192.168/16
-            if v4.is_private() {
-                return false;
-            }
-            // 169.254/16 — link-local (catches cloud metadata)
-            if v4.is_link_local() {
-                return false;
-            }
-            // 224.0.0.0/4 — multicast
-            if v4.is_multicast() {
-                return false;
-            }
-            // 255.255.255.255 — broadcast
-            if v4.is_broadcast() {
-                return false;
-            }
-            // 100.64/10 — CGNAT (treat as non-public to be safe)
-            if octets[0] == 100 && (octets[1] & 0xc0) == 64 {
-                return false;
-            }
-            // Metadata endpoints that live in otherwise-public space. Callers
-            // hard-deny these first, but `is_public_ip` is public API and
-            // "public" must never describe an address we refuse to reach.
-            if octets == [192, 0, 0, 192] || octets == [168, 63, 129, 16] {
-                return false;
-            }
-            true
+            let o = v4.octets();
+            !(o[0] == 0
+                || v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || (o[0] == 100 && (o[1] & 0xc0) == 64) // 100.64/10 CGNAT
+                // Metadata in public space: callers hard-deny these first, but
+                // "public" must never describe an address we refuse to reach.
+                || o == [192, 0, 0, 192]
+                || o == [168, 63, 129, 16])
         }
         IpAddr::V6(v6) => {
             // Must decode the same transition formats as `is_hard_denied_ip`,
-            // or a private v4 wearing a NAT64/6to4 spelling reads as public
-            // and skips the approval requirement entirely.
+            // or a private v4 in NAT64/6to4 spelling skips the approval gate.
             let embedded = embedded_ipv4s(v6);
             if !embedded.is_empty() {
                 return embedded.iter().all(|v4| is_public_ip(&IpAddr::V4(*v4)));
             }
-            if v6.is_loopback() {
-                return false;
-            }
-            if v6.is_unspecified() {
-                return false;
-            }
-            if v6.is_multicast() {
-                return false;
-            }
-            let segs = v6.segments();
-            // fe80::/10 — link-local
-            if (segs[0] & 0xffc0) == 0xfe80 {
-                return false;
-            }
-            // fc00::/7 — unique local
-            if (segs[0] & 0xfe00) == 0xfc00 {
-                return false;
-            }
-            true
+            let first = v6.segments()[0];
+            !(v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (first & 0xffc0) == 0xfe80 // fe80::/10 link-local
+                || (first & 0xfe00) == 0xfc00) // fc00::/7 unique local
         }
     }
 }
@@ -422,17 +384,9 @@ pub fn is_public_ip(ip: &IpAddr) -> bool {
 /// Forbidden on agent outbound requests: credential-bearing (Authorization/
 /// Cookie) and routing-sensitive (Host/Proxy-* — a divergent Host header can
 /// route past the SSRF check). Case-insensitive.
-pub const FORBIDDEN_HEADER_PREFIXES: &[&str] = &["proxy-"];
-pub const FORBIDDEN_HEADERS: &[&str] = &["authorization", "cookie", "host"];
-
 pub fn is_forbidden_header(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    if FORBIDDEN_HEADERS.contains(&lower.as_str()) {
-        return true;
-    }
-    FORBIDDEN_HEADER_PREFIXES
-        .iter()
-        .any(|p| lower.starts_with(p))
+    ["authorization", "cookie", "host"].contains(&lower.as_str()) || lower.starts_with("proxy-")
 }
 
 /// Validate header names at integration create/update time; rejects (not
@@ -460,7 +414,7 @@ mod props;
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::net::Ipv4Addr;
 
     /// One lock for every test that mutates process env. Must be module-level:
     /// a `static` inside each fn body is a *separate* mutex per function and
@@ -473,13 +427,19 @@ pub(crate) mod tests {
         ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    #[test]
-    fn async_wrappers_apply_the_same_policy() {
+    /// `env_guard` with the loopback bypass cleared.
+    fn no_bypass() -> std::sync::MutexGuard<'static, ()> {
+        let guard = env_guard();
         // SAFETY: env mutation; ENV_LOCK serializes every env-touching test.
-        let _g = env_guard();
         unsafe {
             std::env::remove_var(TEST_BYPASS_ENV);
         }
+        guard
+    }
+
+    #[test]
+    fn async_wrappers_apply_the_same_policy() {
+        let _g = no_bypass();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
@@ -505,19 +465,19 @@ pub(crate) mod tests {
 
     #[test]
     fn forbidden_headers_rejected_case_insensitively() {
-        assert!(is_forbidden_header("Authorization"));
-        assert!(is_forbidden_header("AUTHORIZATION"));
-        assert!(is_forbidden_header("cookie"));
-        assert!(is_forbidden_header("Host"));
-        assert!(is_forbidden_header("Proxy-Authorization"));
-        assert!(is_forbidden_header("proxy-connection"));
-        assert!(!is_forbidden_header("Content-Type"));
-        assert!(!is_forbidden_header("X-Api-Key"));
-        assert!(!is_forbidden_header("Accept"));
-    }
-
-    #[test]
-    fn validate_header_names_names_the_offender() {
+        for (name, forbidden) in [
+            ("Authorization", true),
+            ("AUTHORIZATION", true),
+            ("cookie", true),
+            ("Host", true),
+            ("Proxy-Authorization", true),
+            ("proxy-connection", true),
+            ("Content-Type", false),
+            ("X-Api-Key", false),
+            ("Accept", false),
+        ] {
+            assert_eq!(is_forbidden_header(name), forbidden, "{name}");
+        }
         assert!(validate_header_names(["Content-Type", "Accept"]).is_ok());
         let err = validate_header_names(["Content-Type", "Cookie"]).unwrap_err();
         assert!(
@@ -526,240 +486,57 @@ pub(crate) mod tests {
         );
     }
 
-    #[test]
-    fn ipv4_private_ranges_rejected() {
-        assert!(!is_public_ip(&IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))));
-        assert!(!is_public_ip(&IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))));
-        assert!(!is_public_ip(&IpAddr::V4(Ipv4Addr::new(172, 16, 0, 1))));
-        assert!(!is_public_ip(&IpAddr::V4(Ipv4Addr::new(172, 31, 255, 255))));
-        assert!(!is_public_ip(&IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))));
-        // 169.254/16 — link-local + AWS/GCP/Azure metadata
-        assert!(!is_public_ip(&IpAddr::V4(Ipv4Addr::new(
-            169, 254, 169, 254
-        ))));
-        // 100.64/10 — CGNAT
-        assert!(!is_public_ip(&IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1))));
-        assert!(!is_public_ip(&IpAddr::V4(Ipv4Addr::new(
-            100, 127, 255, 255
-        ))));
-        // 0/8
-        assert!(!is_public_ip(&IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0))));
-        // multicast
-        assert!(!is_public_ip(&IpAddr::V4(Ipv4Addr::new(224, 0, 0, 1))));
-        // broadcast
-        assert!(!is_public_ip(&IpAddr::V4(Ipv4Addr::new(
-            255, 255, 255, 255
-        ))));
-    }
+    /// Embedded-IPv4 spellings of loopback and metadata. A DNS64 resolver
+    /// synthesizing `64:ff9b::a9fe:a9fe` from an IMDS A record is the live case.
+    const SMUGGLED_DENIED: [&str; 7] = [
+        "::7f00:1",             // IPv4-compatible ::127.0.0.1
+        "::a9fe:a9fe",          // IPv4-compatible ::169.254.169.254
+        "::ffff:0:7f00:1",      // IPv4-translated
+        "64:ff9b::a9fe:a9fe",   // NAT64 well-known prefix
+        "64:ff9b:1::a9fe:a9fe", // NAT64 local-use prefix
+        "2002:7f00:1::",        // 6to4 127.0.0.1
+        "2002:a9fe:a9fe::",     // 6to4 169.254.169.254
+    ];
 
     #[test]
-    fn ipv4_public_ranges_allowed() {
-        assert!(is_public_ip(&IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))));
-        assert!(is_public_ip(&IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))));
-        // 100.128.0.0 — just outside CGNAT (100.64/10 ends at 100.127.255.255)
-        assert!(is_public_ip(&IpAddr::V4(Ipv4Addr::new(100, 128, 0, 1))));
-    }
-
-    #[test]
-    fn ipv6_private_ranges_rejected() {
-        assert!(!is_public_ip(&IpAddr::V6(Ipv6Addr::LOCALHOST)));
-        assert!(!is_public_ip(&IpAddr::V6(Ipv6Addr::UNSPECIFIED)));
-        // fe80::/10 link-local
-        assert!(!is_public_ip(&IpAddr::V6("fe80::1".parse().unwrap())));
-        assert!(!is_public_ip(&IpAddr::V6("febf::1".parse().unwrap())));
-        // fc00::/7 unique-local
-        assert!(!is_public_ip(&IpAddr::V6("fc00::1".parse().unwrap())));
-        assert!(!is_public_ip(&IpAddr::V6("fd00::1".parse().unwrap())));
-        // multicast ff00::/8
-        assert!(!is_public_ip(&IpAddr::V6("ff02::1".parse().unwrap())));
-    }
-
-    #[test]
-    fn ipv4_mapped_ipv6_inherits_v4_classification() {
-        // ::ffff:127.0.0.1 — loopback through v4-mapped form
-        assert!(!is_public_ip(&IpAddr::V6("::ffff:7f00:1".parse().unwrap())));
-        // ::ffff:169.254.169.254 — cloud metadata through v4-mapped form
-        assert!(!is_public_ip(&IpAddr::V6(
-            "::ffff:a9fe:a9fe".parse().unwrap()
-        )));
-        // ::ffff:8.8.8.8 — public through v4-mapped form
-        assert!(is_public_ip(&IpAddr::V6("::ffff:808:808".parse().unwrap())));
-    }
-
-    #[test]
-    fn ipv6_public_address_allowed() {
-        // Documentation prefix isn't denied; use a plausibly-public address instead.
-        assert!(is_public_ip(&IpAddr::V6(
-            "2606:4700:4700::1111".parse().unwrap()
-        )));
-    }
-
-    #[test]
-    fn validate_rejects_non_http_schemes() {
-        assert!(validate_url_for_ssrf("file:///etc/passwd", &HostGrants::none()).is_err());
-        assert!(validate_url_for_ssrf("ftp://example.com/", &HostGrants::none()).is_err());
-        assert!(validate_url_for_ssrf("javascript:alert(1)", &HostGrants::none()).is_err());
-        // gopher://, dict://, etc. would also be blocked — the family is wide.
-    }
-
-    #[test]
-    fn validate_rejects_malformed_url() {
-        assert!(validate_url_for_ssrf("not a url", &HostGrants::none()).is_err());
-        assert!(validate_url_for_ssrf("", &HostGrants::none()).is_err());
-        assert!(validate_url_for_ssrf("http://", &HostGrants::none()).is_err());
-    }
-
-    /// Rejection + bypass assertions combined in one serial test: the bypass
-    /// env var is process-global, so splitting across parallel `#[test]`s
-    /// would race and let the bypass leak into other assertions.
-    #[test]
-    fn rejection_paths_and_bypass_round_trip() {
-        // SAFETY: env mutation; ENV_LOCK serializes every env-touching test.
-        let _g = env_guard();
-
-        unsafe {
-            std::env::remove_var(TEST_BYPASS_ENV);
+    fn public_classification() {
+        let private = [
+            "127.0.0.1",
+            "10.0.0.1",
+            "172.16.0.1",
+            "172.31.255.255",
+            "192.168.1.1",
+            "169.254.169.254", // link-local + AWS/GCP/Azure metadata
+            "100.64.0.1",      // CGNAT
+            "100.127.255.255",
+            "0.0.0.0",
+            "224.0.0.1",
+            "255.255.255.255",
+            "::1",
+            "::",
+            "fe80::1",
+            "febf::1",
+            "fc00::1",
+            "fd00::1",
+            "ff02::1",
+            "::ffff:7f00:1",    // v4-mapped loopback
+            "::ffff:a9fe:a9fe", // v4-mapped metadata
+            // Teredo, client v4 inverted = 122.254.169.254
+            "2001:0:0:0:0:0:8501:5601",
+        ];
+        let public = [
+            "8.8.8.8",
+            "1.1.1.1",
+            "100.128.0.1", // just outside 100.64/10
+            "::ffff:808:808",
+            "2606:4700:4700::1111",
+        ];
+        // `is_public_ip` defaults to true, so every smuggled form must be
+        // asserted *not public*, not merely "denied or public".
+        let rows = private.iter().chain(&SMUGGLED_DENIED).map(|ip| (ip, false));
+        for (ip, expected) in rows.chain(public.iter().map(|ip| (ip, true))) {
+            assert_eq!(is_public_ip(&ip.parse().unwrap()), expected, "{ip}");
         }
-
-        let err = validate_url_for_ssrf(
-            "http://169.254.169.254/latest/meta-data/",
-            &HostGrants::none(),
-        )
-        .expect_err("AWS metadata URL must be rejected");
-        assert!(
-            err.contains("169.254.169.254") || err.contains("non-public"),
-            "metadata URL error should explain rejection: {}",
-            err
-        );
-        assert!(
-            validate_url_for_ssrf("http://127.0.0.1:3000/api/v1/agents", &HostGrants::none())
-                .is_err()
-        );
-        assert!(validate_url_for_ssrf("http://10.0.0.1/", &HostGrants::none()).is_err());
-        assert!(validate_url_for_ssrf("http://192.168.1.1/", &HostGrants::none()).is_err());
-
-        // Non-decimal IPv4 forms (known SSRF bypass class) — all must
-        // reject regardless of which check catches them.
-        assert!(
-            validate_url_for_ssrf("http://0/", &HostGrants::none()).is_err(),
-            "short-form `0` (→0.0.0.0) must be rejected"
-        );
-        assert!(
-            validate_url_for_ssrf("http://0x7f.0.0.1/", &HostGrants::none()).is_err(),
-            "hex IPv4 `0x7f.0.0.1` must not reach 127.0.0.1"
-        );
-        assert!(
-            validate_url_for_ssrf("http://2130706433/", &HostGrants::none()).is_err(),
-            "decimal-integer IPv4 `2130706433` must not reach 127.0.0.1"
-        );
-        assert!(
-            validate_url_for_ssrf("http://0177.0.0.1/", &HostGrants::none()).is_err(),
-            "octal IPv4 `0177.0.0.1` must not reach 127.0.0.1"
-        );
-
-        // IPv6 bracketed literals reject via DNS failure; locks the behavior so a
-        // future `parsed.host()` refactor can't silently skip IP classification.
-        assert!(
-            validate_url_for_ssrf("http://[::1]/", &HostGrants::none()).is_err(),
-            "IPv6 loopback literal must be rejected"
-        );
-        assert!(
-            validate_url_for_ssrf("http://[::ffff:7f00:1]/", &HostGrants::none()).is_err(),
-            "IPv4-mapped IPv6 loopback literal must be rejected"
-        );
-        assert!(
-            validate_url_for_ssrf("http://[::ffff:a9fe:a9fe]/", &HostGrants::none()).is_err(),
-            "IPv4-mapped IPv6 cloud-metadata literal must be rejected"
-        );
-        assert!(
-            validate_url_for_ssrf("http://[fe80::1]/", &HostGrants::none()).is_err(),
-            "IPv6 link-local literal must be rejected"
-        );
-
-        // Trailing-dot metadata: rejected because getaddrinfo refuses the
-        // dotted literal, not by address classification. Locked so a future
-        // resolver change can't turn it into a reachable spelling.
-        assert!(
-            validate_url_for_ssrf(
-                "http://169.254.169.254./latest/meta-data/",
-                &HostGrants::none()
-            )
-            .is_err(),
-            "trailing-dot form of cloud metadata must be rejected"
-        );
-
-        // Loopback should now pass — wiremock tests rely on this bypass.
-        unsafe {
-            std::env::set_var(TEST_BYPASS_ENV, "1");
-        }
-        let bypassed = validate_url_for_ssrf("http://127.0.0.1:9999/", &HostGrants::none());
-        assert!(
-            bypassed.is_ok(),
-            "bypass env var should let loopback through: {:?}",
-            bypassed
-        );
-
-        unsafe {
-            std::env::remove_var(TEST_BYPASS_ENV);
-        }
-    }
-
-    /// Grant-bearing rejection paths, serialized against the bypass env var for
-    /// the same reason as `rejection_paths_and_bypass_round_trip`.
-    #[test]
-    fn grants_open_only_the_approved_pair() {
-        // SAFETY: env mutation; ENV_LOCK serializes every env-touching test.
-        let _g = env_guard();
-        unsafe {
-            std::env::remove_var(TEST_BYPASS_ENV);
-        }
-
-        let granted = HostGrants::from_rows([("10.0.0.5", "10.0.0.5")]);
-        assert!(
-            validate_url_for_ssrf("http://10.0.0.5/status", &granted).is_ok(),
-            "approved (host, ip) pair must be reachable"
-        );
-        assert!(
-            validate_url_for_ssrf("http://10.0.0.6/status", &granted).is_err(),
-            "a grant must not extend to a neighbouring address"
-        );
-        assert!(
-            validate_url_for_ssrf("http://192.168.1.1/", &granted).is_err(),
-            "a grant must not extend to another private range"
-        );
-
-        // Host must match too: a grant recorded under a different name doesn't
-        // travel to whatever else resolves to the same address.
-        let wrong_host = HostGrants::from_rows([("nas.internal", "10.0.0.5")]);
-        assert!(
-            validate_url_for_ssrf("http://10.0.0.5/", &wrong_host).is_err(),
-            "grant is keyed on (host, ip) — host mismatch must still reject"
-        );
-
-        // Hard-denied addresses ignore grants entirely.
-        for url in [
-            "http://127.0.0.1:3000/api/v1/agents",
-            "http://169.254.169.254/latest/meta-data/",
-            "http://100.100.100.200/latest/meta-data/",
-        ] {
-            let host = url::Url::parse(url)
-                .unwrap()
-                .host_str()
-                .unwrap()
-                .to_string();
-            let forged = HostGrants::from_rows([(host.as_str(), host.as_str())]);
-            let err = validate_url_for_ssrf(url, &forged)
-                .expect_err("hard-denied address must reject even with a forged grant");
-            assert!(
-                err.contains("never reachable"),
-                "{url} should reject as hard-denied, got: {err}"
-            );
-        }
-
-        // A corrupt ip column drops that row without voiding the valid one.
-        let mixed = HostGrants::from_rows([("10.0.0.5", "not-an-ip"), ("10.0.0.7", "10.0.0.7")]);
-        assert!(validate_url_for_ssrf("http://10.0.0.5/", &mixed).is_err());
-        assert!(validate_url_for_ssrf("http://10.0.0.7/", &mixed).is_ok());
     }
 
     #[test]
@@ -773,14 +550,17 @@ pub(crate) mod tests {
             "fd00:ec2::254",
             "fe80::1",
             "::ffff:7f00:1",
+            // Oracle and the Azure WireServer sit in otherwise-public ranges.
+            "192.0.0.192",
+            "168.63.129.16",
         ];
-        for ip in denied {
+        for ip in denied.iter().chain(&SMUGGLED_DENIED) {
             assert!(
                 is_hard_denied_ip(&ip.parse().unwrap()),
-                "{ip} must be permanently blocked"
+                "{ip} must be blocked"
             );
         }
-        // Grantable: private but approvable, so NOT hard-denied.
+        // Private but approvable, so NOT hard-denied.
         for ip in [
             "10.0.0.1",
             "192.168.1.1",
@@ -796,141 +576,171 @@ pub(crate) mod tests {
         }
     }
 
-    /// `is_public_ip` defaults unrecognized addresses to public, so any
-    /// embedded-IPv4 form it doesn't decode would skip the deny set if the
-    /// public check ran first. A DNS64 resolver synthesizing `64:ff9b::a9fe:a9fe`
-    /// from an IMDS A record is the live case.
+    /// Every rejection path of `validate_url_for_ssrf`, with the grants each
+    /// URL is checked against. `Err("")` accepts any rejection reason.
     #[test]
-    fn embedded_ipv4_forms_cannot_smuggle_a_denied_address() {
-        let smuggled = [
-            "::7f00:1",                 // IPv4-compatible ::127.0.0.1
-            "::a9fe:a9fe",              // IPv4-compatible ::169.254.169.254
-            "::ffff:0:7f00:1",          // IPv4-translated
-            "64:ff9b::a9fe:a9fe",       // NAT64 well-known prefix
-            "64:ff9b:1::a9fe:a9fe",     // NAT64 local-use prefix
-            "2002:7f00:1::",            // 6to4 127.0.0.1
-            "2002:a9fe:a9fe::",         // 6to4 169.254.169.254
-            "2001:0:0:0:0:0:8501:5601", // Teredo, client v4 inverted = 122.254.169.254
+    fn url_validation_rejects_and_grants() {
+        let _g = no_bypass();
+        let pair = [("10.0.0.5", "10.0.0.5")];
+        type Case<'a> = (&'a str, &'a [(&'a str, &'a str)], Result<(), &'a str>);
+        let cases: [Case; 32] = [
+            ("file:///etc/passwd", &[], Err("")),
+            ("ftp://example.com/", &[], Err("")),
+            ("javascript:alert(1)", &[], Err("")),
+            ("not a url", &[], Err("")),
+            ("", &[], Err("")),
+            ("http://", &[], Err("")),
+            (
+                "http://169.254.169.254/latest/meta-data/",
+                &[],
+                Err("169.254.169.254"),
+            ),
+            ("http://127.0.0.1:3000/api/v1/agents", &[], Err("")),
+            ("http://10.0.0.1/", &[], Err("")),
+            ("http://192.168.1.1/", &[], Err("")),
+            // Non-decimal IPv4 forms are a known SSRF bypass class.
+            ("http://0/", &[], Err("")),
+            ("http://0x7f.0.0.1/", &[], Err("")),
+            ("http://2130706433/", &[], Err("")),
+            ("http://0177.0.0.1/", &[], Err("")),
+            // IPv6 literals are classified, not routed through DNS.
+            ("http://[::1]/", &[], Err("never reachable")),
+            ("http://[::ffff:7f00:1]/", &[], Err("")),
+            ("http://[::ffff:a9fe:a9fe]/", &[], Err("")),
+            ("http://[fe80::1]/", &[], Err("")),
+            ("http://[fd00::1]/", &[], Err("")),
+            // getaddrinfo refuses the trailing-dot metadata literal.
+            ("http://169.254.169.254./latest/meta-data/", &[], Err("")),
+            ("http://10.0.0.5/status", &pair, Ok(())),
+            ("http://10.0.0.6/status", &pair, Err("")),
+            ("http://192.168.1.1/", &pair, Err("")),
+            // Grants key on (host, ip): another name or address never matches.
+            ("http://10.0.0.5/", &[("nas.internal", "10.0.0.5")], Err("")),
+            (
+                "http://10.0.0.5/",
+                &[("10.0.0.5", "10.9.9.9")],
+                Err("no approval on record"),
+            ),
+            // Hard-denied addresses ignore even a forged grant.
+            (
+                "http://127.0.0.1:3000/api/v1/agents",
+                &[("127.0.0.1", "127.0.0.1")],
+                Err("never reachable"),
+            ),
+            (
+                "http://169.254.169.254/latest/meta-data/",
+                &[("169.254.169.254", "169.254.169.254")],
+                Err("never reachable"),
+            ),
+            (
+                "http://100.100.100.200/latest/meta-data/",
+                &[("100.100.100.200", "100.100.100.200")],
+                Err("never reachable"),
+            ),
+            // A private IPv4 in IPv6 clothing still needs a grant.
+            (
+                "http://[64:ff9b::a00:1]/",
+                &[],
+                Err("no approval on record"),
+            ),
+            ("http://[2002:a00:1::]/", &[], Err("no approval on record")),
+            ("http://[::a00:1]/", &[], Err("no approval on record")),
+            (
+                "http://[64:ff9b::c0a8:101]/",
+                &[],
+                Err("no approval on record"),
+            ),
         ];
-        // `is_public_ip` defaults to true, so asserting "denied OR public" can
-        // never fail — every one of these must be *not public*.
-        for s in smuggled {
-            let ip: IpAddr = s.parse().unwrap();
-            assert!(
-                !is_public_ip(&ip),
-                "{s} embeds a non-public IPv4 and must not read as public"
-            );
+        for (url, rows, expected) in cases {
+            let got = validate_url_for_ssrf(url, &HostGrants::from_rows(rows.iter().copied()));
+            match expected {
+                Ok(()) => assert!(got.is_ok(), "{url} must be reachable: {got:?}"),
+                Err(needle) => {
+                    let err = got.expect_err(url);
+                    assert!(err.contains(needle), "{url}: {err}");
+                }
+            }
         }
-        // The ones that really do embed a denied v4 must be hard-denied.
-        for s in [
-            "::7f00:1",
-            "::a9fe:a9fe",
-            "::ffff:0:7f00:1",
-            "64:ff9b::a9fe:a9fe",
-            "64:ff9b:1::a9fe:a9fe",
-            "2002:7f00:1::",
-            "2002:a9fe:a9fe::",
-        ] {
-            assert!(
-                is_hard_denied_ip(&s.parse().unwrap()),
-                "{s} embeds a hard-denied IPv4 and must be rejected"
-            );
-        }
-    }
 
-    /// A *grantable* private wearing a transition spelling must still require
-    /// approval — decoding it only in the hard-deny check would let 10.0.0.1
-    /// through as `64:ff9b::a00:1` with no grant at all.
-    #[test]
-    fn embedded_grantable_private_still_needs_a_grant() {
-        // SAFETY: env mutation; ENV_LOCK serializes every env-touching test.
-        let _g = env_guard();
+        // A corrupt ip column drops that row without voiding the valid one.
+        let mixed = HostGrants::from_rows([("10.0.0.5", "not-an-ip"), ("10.0.0.7", "10.0.0.7")]);
+        assert!(validate_url_for_ssrf("http://10.0.0.5/", &mixed).is_err());
+        assert!(validate_url_for_ssrf("http://10.0.0.7/", &mixed).is_ok());
+        // An approved ULA literal is reachable under its canonical host.
+        let host = canonical_host("[fd00::1]").unwrap();
+        let granted = HostGrants::from_rows([(host.as_str(), "fd00::1")]);
+        assert!(validate_url_for_ssrf("http://[fd00::1]/", &granted).is_ok());
+
+        // SAFETY: env mutation under ENV_LOCK; wiremock tests rely on this bypass.
+        unsafe {
+            std::env::set_var(TEST_BYPASS_ENV, "1");
+        }
+        let bypassed = validate_url_for_ssrf("http://127.0.0.1:9999/", &HostGrants::none());
         unsafe {
             std::env::remove_var(TEST_BYPASS_ENV);
         }
-
-        for url in [
-            "http://[64:ff9b::a00:1]/",    // NAT64 spelling of 10.0.0.1
-            "http://[2002:a00:1::]/",      // 6to4 spelling of 10.0.0.1
-            "http://[::a00:1]/",           // IPv4-compatible spelling
-            "http://[64:ff9b::c0a8:101]/", // NAT64 spelling of 192.168.1.1
-        ] {
-            let err = validate_url_for_ssrf(url, &HostGrants::none()).expect_err(
-                "a private IPv4 in IPv6 clothing must not be reachable without approval",
-            );
-            assert!(
-                err.contains("no approval on record"),
-                "{url} should require a grant, got: {err}"
-            );
-        }
+        assert!(
+            bypassed.is_ok(),
+            "bypass should let loopback through: {bypassed:?}"
+        );
     }
 
     /// ULA prefixes are randomly numbered, so hard-denying fdaa::/16 off Fly
     /// would permanently break ~1/256 of self-hosted LANs.
     #[test]
     fn fly_6pn_is_denied_only_on_fly() {
-        // SAFETY: env mutation; ENV_LOCK serializes every env-touching test.
         let _g = env_guard();
-
         let addr: IpAddr = "fdaa:0:1::3".parse().unwrap();
+        // SAFETY: env mutation; ENV_LOCK serializes every env-touching test.
         unsafe {
             std::env::remove_var("FLY_APP_NAME");
             std::env::remove_var("FLY_ALLOC_ID");
         }
-        assert!(
-            !is_hard_denied_ip(&addr),
-            "off Fly, fdaa::/16 is just someone's ULA — grantable"
-        );
+        assert!(!is_hard_denied_ip(&addr), "off Fly, fdaa::/16 is grantable");
         unsafe {
             std::env::set_var("FLY_APP_NAME", "tenant-app");
         }
-        assert!(
-            is_hard_denied_ip(&addr),
-            "on Fly, fdaa::/16 is the tenant fleet — never reachable"
-        );
+        let on_fly = is_hard_denied_ip(&addr);
         unsafe {
             std::env::remove_var("FLY_APP_NAME");
         }
+        assert!(on_fly, "on Fly, fdaa::/16 is the tenant fleet");
     }
 
-    /// Anything hard-denied must also read as non-public. Violating this is
-    /// how a "grantable private in IPv6 clothing" bypass gets re-armed: callers
-    /// that check public-first would skip the deny set.
+    /// Anything hard-denied must also read as non-public, or callers that
+    /// check public-first would skip the deny set.
     #[test]
     fn hard_denied_addresses_are_never_also_public() {
-        let mut cases: Vec<IpAddr> = vec![
-            "127.0.0.1".parse().unwrap(),
-            "169.254.169.254".parse().unwrap(),
-            "169.254.170.2".parse().unwrap(),
-            "100.100.100.200".parse().unwrap(),
-            "192.0.0.192".parse().unwrap(),
-            "168.63.129.16".parse().unwrap(),
-            "0.0.0.0".parse().unwrap(),
-            "255.255.255.255".parse().unwrap(),
-            "224.0.0.1".parse().unwrap(),
-            "::1".parse().unwrap(),
-            "fe80::1".parse().unwrap(),
-            "fd00:ec2::254".parse().unwrap(),
-        ];
-        // Same addresses in every IPv6 transition spelling.
+        let mut cases: Vec<IpAddr> = [
+            "127.0.0.1",
+            "169.254.169.254",
+            "169.254.170.2",
+            "100.100.100.200",
+            "192.0.0.192",
+            "168.63.129.16",
+            "0.0.0.0",
+            "255.255.255.255",
+            "224.0.0.1",
+            "::1",
+            "fe80::1",
+            "fd00:ec2::254",
+        ]
+        .iter()
+        .map(|ip| ip.parse().unwrap())
+        .collect();
         for v4 in [
             "127.0.0.1",
             "169.254.169.254",
             "192.0.0.192",
             "168.63.129.16",
         ] {
-            let o: Vec<u16> = v4
-                .parse::<Ipv4Addr>()
-                .unwrap()
-                .octets()
-                .chunks(2)
-                .map(|c| ((c[0] as u16) << 8) | c[1] as u16)
-                .collect();
+            let [a, b, c, d] = v4.parse::<Ipv4Addr>().unwrap().octets();
+            let (hi, lo) = (u16::from_be_bytes([a, b]), u16::from_be_bytes([c, d]));
             for s in [
-                format!("::{:x}:{:x}", o[0], o[1]),
-                format!("::ffff:0:{:x}:{:x}", o[0], o[1]),
-                format!("64:ff9b::{:x}:{:x}", o[0], o[1]),
-                format!("2002:{:x}:{:x}::", o[0], o[1]),
+                format!("::{hi:x}:{lo:x}"),
+                format!("::ffff:0:{hi:x}:{lo:x}"),
+                format!("64:ff9b::{hi:x}:{lo:x}"),
+                format!("2002:{hi:x}:{lo:x}::"),
             ] {
                 cases.push(s.parse().unwrap());
             }
@@ -941,63 +751,6 @@ pub(crate) mod tests {
                 "{ip} is hard-denied but still reads as public"
             );
         }
-    }
-
-    #[test]
-    fn metadata_outside_link_local_is_hard_denied() {
-        // Oracle and the Azure WireServer sit in otherwise-public ranges.
-        for s in ["192.0.0.192", "168.63.129.16"] {
-            assert!(
-                is_hard_denied_ip(&s.parse().unwrap()),
-                "{s} is a metadata endpoint and must never be reachable"
-            );
-        }
-        // Ordinary ULA stays grantable (Fly 6PN is env-gated — see
-        // `fly_6pn_is_denied_only_on_fly`).
-        assert!(!is_hard_denied_ip(&"fd00::1".parse().unwrap()));
-    }
-
-    /// IPv6 literals: `host_str` brackets them and `to_socket_addrs` rejects
-    /// brackets, so routing literals through DNS made every one unreachable
-    /// rather than classified.
-    #[test]
-    fn ipv6_literal_urls_classify_instead_of_failing_dns() {
-        // SAFETY: env mutation; ENV_LOCK serializes every env-touching test.
-        let _g = env_guard();
-        unsafe {
-            std::env::remove_var(TEST_BYPASS_ENV);
-        }
-
-        let err = validate_url_for_ssrf("http://[::1]/", &HostGrants::none()).unwrap_err();
-        assert!(
-            err.contains("never reachable"),
-            "IPv6 loopback literal should reject as hard-denied, got: {err}"
-        );
-        // ULA literal is grantable, and the grant must actually work.
-        let host = canonical_host("[fd00::1]").unwrap();
-        let granted = HostGrants::from_rows([(host.as_str(), "fd00::1")]);
-        assert!(
-            validate_url_for_ssrf("http://[fd00::1]/", &granted).is_ok(),
-            "an approved ULA literal must be reachable"
-        );
-        assert!(validate_url_for_ssrf("http://[fd00::1]/", &HostGrants::none()).is_err());
-    }
-
-    /// The pin is the anti-rebinding property: same host, different address.
-    #[test]
-    fn grant_rejects_matching_host_at_a_different_address() {
-        // SAFETY: env mutation; ENV_LOCK serializes every env-touching test.
-        let _g = env_guard();
-        unsafe {
-            std::env::remove_var(TEST_BYPASS_ENV);
-        }
-
-        let stale = HostGrants::from_rows([("10.0.0.5", "10.9.9.9")]);
-        let err = validate_url_for_ssrf("http://10.0.0.5/", &stale).unwrap_err();
-        assert!(
-            err.contains("no approval on record"),
-            "host matches but ip does not — must reject: {err}"
-        );
     }
 
     #[test]

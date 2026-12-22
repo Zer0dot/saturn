@@ -19,7 +19,7 @@ impl GithubAccess {
     pub(crate) fn auth(&self) -> Option<&GithubAuth> {
         match self {
             GithubAccess::Granted(auth) => Some(auth),
-            GithubAccess::NoRepositories { .. } | GithubAccess::Unavailable => None,
+            _ => None,
         }
     }
 }
@@ -32,10 +32,10 @@ pub(crate) async fn resolve_github_auth(
     token_cache: &GithubTokenCache,
     agent_id: &str,
 ) -> Option<GithubAuth> {
-    match resolve_github_access(pool, credential_key, github_config, token_cache, agent_id).await {
-        GithubAccess::Granted(auth) => Some(auth),
-        GithubAccess::NoRepositories { .. } | GithubAccess::Unavailable => None,
-    }
+    resolve_github_access(pool, credential_key, github_config, token_cache, agent_id)
+        .await
+        .auth()
+        .cloned()
 }
 
 /// Resolve the agent's GitHub access: an active PAT wins over the App;
@@ -48,40 +48,36 @@ pub(crate) async fn resolve_github_access(
     token_cache: &GithubTokenCache,
     agent_id: &str,
 ) -> GithubAccess {
-    // Active PAT branch: the token IS the credential — no minting, no repo
-    // scoping (a PAT can't be down-scoped). Undecryptable = no auth, never
-    // an App fallback (which would act as a different identity).
+    // A PAT can't be down-scoped. A read error or undecryptable PAT fails
+    // closed: an App fallback would act as a different identity.
     let pat_row = match db::get_github_pat(pool).await {
         Ok(p) => p,
-        // Fail closed: a DB error must not fall through to the App identity.
         Err(e) => {
             tracing::warn!(error = %e, "failed to read GitHub PAT; skipping GitHub auth");
             return GithubAccess::Unavailable;
         }
     };
-    if let Some(pat) = pat_row {
-        if pat.active {
-            return match crate::credentials::decrypt(credential_key, &pat.enc_token) {
-                Ok(token) => {
-                    let bot_email = match pat.user_id {
-                        Some(id) => format!("{}+{}@users.noreply.github.com", id, pat.login),
-                        None => format!("{}@users.noreply.github.com", pat.login),
-                    };
-                    GithubAccess::Granted(GithubAuth {
-                        token,
-                        account_login: pat.login.clone(),
-                        bot_login: pat.login,
-                        bot_email,
-                        effective_repos: None,
-                        pat: true,
-                    })
-                }
-                Err(_) => {
-                    tracing::warn!("GitHub PAT unreadable; skipping GitHub auth this turn");
-                    GithubAccess::Unavailable
-                }
-            };
-        }
+    if let Some(pat) = pat_row.filter(|pat| pat.active) {
+        return match crate::credentials::decrypt(credential_key, &pat.enc_token) {
+            Ok(token) => {
+                let bot_email = match pat.user_id {
+                    Some(id) => format!("{}+{}@users.noreply.github.com", id, pat.login),
+                    None => format!("{}@users.noreply.github.com", pat.login),
+                };
+                GithubAccess::Granted(GithubAuth {
+                    token,
+                    account_login: pat.login.clone(),
+                    bot_login: pat.login,
+                    bot_email,
+                    effective_repos: None,
+                    pat: true,
+                })
+            }
+            Err(_) => {
+                tracing::warn!("GitHub PAT unreadable; skipping GitHub auth this turn");
+                GithubAccess::Unavailable
+            }
+        };
     }
 
     // No App = feature off; unreadable stored key degrades rather than mis-mints.

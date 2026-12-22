@@ -1,15 +1,11 @@
-
-# Added by cargo
 .claude-memory/
 data/
-.env
 /target
 
 # Scratch / local-only dev tooling (manual test scripts, etc.)
 temp/
 
 # GitHub App private keys — never commit
-*.private-key.pem
 *.pem
 
 # approval_eval outputs (default dir and ad-hoc `--out *-out`)

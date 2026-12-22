@@ -1,4 +1,4 @@
-use super::{skill_body, ToolContext, ToolResult};
+use super::{skill_body, ToolContext, ToolOut};
 use crate::{
     api::scene_resources::validate_resources,
     db::{self, ScenePatch},
@@ -53,29 +53,24 @@ pub(crate) fn visible_text(text: &str, max: usize) -> bool {
     text.len() <= max && !FORBIDDEN.is_match(text) && VISIBLE.is_match(text)
 }
 
-pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
-    let Ok(Input {
+pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolOut {
+    let Input {
         list,
         scene_id,
         path,
         mut patch,
-    }) = serde_json::from_value(args.clone())
-    else {
-        return ToolResult::Error("Invalid scene arguments".into());
-    };
+    } = serde_json::from_value(args.clone()).map_err(|_| "Invalid scene arguments")?;
     if list {
         if args.as_object().is_none_or(|o| o.len() != 1) {
-            return ToolResult::Error("Use list:true alone".into());
+            return Err("Use list:true alone".into());
         }
-        return match db::list_scenes(ctx.pool, ctx.agent_id).await {
-            Ok(scenes) => ToolResult::Success(json!(scenes)),
-            Err(_) => ToolResult::Error("Failed to list scenes".into()),
-        };
+        let scenes = db::list_scenes(ctx.pool, ctx.agent_id)
+            .await
+            .map_err(|_| "Failed to list scenes")?;
+        return Ok(json!(scenes));
     }
     if patch.title.as_ref().is_some_and(|t| !visible_text(t, 120)) {
-        return ToolResult::Error(
-            "Title must be visible single-line text, at most 120 bytes".into(),
-        );
+        return Err("Title must be visible single-line text, at most 120 bytes".into());
     }
     if patch.height.is_some_and(|h| !(180..=1200).contains(&h))
         || !matches!(
@@ -88,57 +83,43 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         )
         || (patch.before.is_some() && patch.after.is_some())
     {
-        return ToolResult::Error(
-            "Invalid placement, height, status or conflicting anchors".into(),
-        );
+        return Err("Invalid placement, height, status or conflicting anchors".into());
     }
     if let Some(resources) = &patch.resources {
-        if let Err(error) = validate_resources(resources) {
-            return ToolResult::Error(error);
-        }
+        validate_resources(resources)?;
     }
-    let id = match scene_id.as_deref().map(Uuid::parse_str).transpose() {
-        Ok(id) => id.map(|id| id.to_string()),
-        Err(_) => return ToolResult::Error("Invalid scene_id".into()),
-    };
+    let id = scene_id
+        .as_deref()
+        .map(Uuid::parse_str)
+        .transpose()
+        .map_err(|_| "Invalid scene_id")?
+        .map(|id| id.to_string());
     if let Some(path) = path {
         if patch.source.is_some() {
-            return ToolResult::Error("Provide only one of source or path".into());
+            return Err("Provide only one of source or path".into());
         }
-        patch.source = Some(
-            match skill_body::read_body_file(
-                &path,
-                ctx.workspace_dir,
-                None,
-                ctx.config.bash.user.as_deref(),
-            )
+        let user = ctx.config.bash.user.as_deref();
+        let source = skill_body::read_body_file(&path, ctx.workspace_dir, None, user)
             .await
-            {
-                Ok(source) => source,
-                Err(_) => {
-                    return ToolResult::Error("Cannot read scene file in private workspace".into())
-                }
-            },
-        );
+            .map_err(|_| "Cannot read scene file in private workspace")?;
+        patch.source = Some(source);
     }
     if id.is_none() && (patch.title.is_none() || patch.source.is_none()) {
-        return ToolResult::Error("Create with title and either source or path".into());
+        return Err("Create with title and either source or path".into());
     }
     if patch == ScenePatch::default() {
-        return ToolResult::Error("Provide at least one change".into());
+        return Err("Provide at least one change".into());
     }
     if patch.source.as_ref().is_some_and(|source| {
         source.trim().is_empty() || source.len() > 128 * 1024 || source.contains('\0')
     }) {
-        return ToolResult::Error("Expected nonempty JS up to 128 KiB without NUL".into());
+        return Err("Expected nonempty JS up to 128 KiB without NUL".into());
     }
-    match db::publish_scene(ctx.pool, ctx.agent_id, id, patch).await {
-        Ok(Some(receipt)) => ToolResult::Success(json!(receipt)),
-        Ok(None) => {
-            ToolResult::Error("Requires a live owner and matching owned scene and anchor".into())
-        }
-        Err(_) => ToolResult::Error("Failed to save scene".into()),
-    }
+    let receipt = db::publish_scene(ctx.pool, ctx.agent_id, id, patch)
+        .await
+        .map_err(|_| "Failed to save scene")?
+        .ok_or("Requires a live owner and matching owned scene and anchor")?;
+    Ok(json!(receipt))
 }
 
 #[cfg(test)]

@@ -62,16 +62,8 @@ async fn assert_runtime_round_trip(has_obsolete_login_table: bool) {
     assert!(dest.exists());
     assert!(!Path::new(&import_path(dest_str)).exists());
 
-    let cfg = DatabaseConfig {
-        path: dest_str.to_string(),
-        ..Default::default()
-    };
-    let reopened = crate::create_pool(&cfg).await.unwrap();
-    let agents: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM agents")
-        .fetch_one(&reopened)
-        .await
-        .unwrap();
-    assert_eq!(agents, 1);
+    let reopened = crate::create_pool(&db_config(dest_str)).await.unwrap();
+    assert_eq!(count(&reopened, "SELECT COUNT(*) FROM agents").await, 1);
     let scene = crate::db::scene(&reopened, &agent, &receipt.scene_id)
         .await
         .unwrap()
@@ -80,11 +72,10 @@ async fn assert_runtime_round_trip(has_obsolete_login_table: bool) {
     assert_eq!(scene.placement, "left");
     assert_eq!(scene.resources, ["osm"]);
     if has_obsolete_login_table {
-        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM main.github_connection")
-            .fetch_one(&reopened)
-            .await
-            .unwrap();
-        assert_eq!(rows, 0);
+        assert_eq!(
+            count(&reopened, "SELECT COUNT(*) FROM main.github_connection").await,
+            0
+        );
     } else {
         assert!(!table_names(&dest)
             .await
@@ -95,7 +86,7 @@ async fn assert_runtime_round_trip(has_obsolete_login_table: bool) {
 }
 
 async fn table_names(path: &Path) -> Vec<String> {
-    let conn = open_readonly(path).await.unwrap();
+    let conn = open_readonly(path).await;
     let names = sqlx::query_scalar("SELECT name FROM sqlite_master WHERE type = 'table'")
         .fetch_all(&conn)
         .await
@@ -119,20 +110,18 @@ async fn export_with_user_store_strips_legacy_copies_and_round_trips() {
         .await
         .unwrap();
     original.close().await;
-    let cfg = DatabaseConfig {
-        path: db_str.clone(),
-        ..Default::default()
-    };
-    let pool = crate::db::user_store::open(&cfg, Some(&store), "default")
+    let pool = crate::db::user_store::open(&db_config(&db_str), Some(&store), "default")
         .await
         .unwrap();
-    let kept: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM main.sqlite_master WHERE name = 'legacy_p2_github_pat'",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert_eq!(kept, 1, "adoption keeps the canvas copy on disk");
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT COUNT(*) FROM main.sqlite_master WHERE name = 'legacy_p2_github_pat'"
+        )
+        .await,
+        1,
+        "adoption keeps the canvas copy on disk"
+    );
 
     let bytes = export_bundle_bytes(&pool, &db_str, None, "default")
         .await
@@ -173,26 +162,27 @@ async fn export_with_user_store_strips_legacy_copies_and_round_trips() {
             assert!(!raw.windows(secret.len()).any(|w| w == secret));
         }
     }
-    let snap = open_readonly(&user).await.unwrap();
-    integrity_check(&snap).await.unwrap();
-    for (sql, expected) in [
-        ("SELECT COUNT(*) FROM github_connection", 0),
-        ("SELECT COUNT(*) FROM github_pat", 0),
-        ("SELECT COUNT(*) FROM github_app", 0),
-        ("SELECT COUNT(*) FROM codex_auth", 0),
-        (
-            "SELECT COUNT(*) FROM custom_providers WHERE managed_by IS NOT NULL",
-            0,
-        ),
-        (
-            "SELECT COUNT(*) FROM custom_providers WHERE display_name = 'mine'",
-            1,
-        ),
-        ("SELECT COUNT(*) FROM users WHERE id = 'system'", 1),
-    ] {
-        let found: i64 = sqlx::query_scalar(sql).fetch_one(&snap).await.unwrap();
-        assert_eq!(found, expected, "{sql}");
-    }
+    assert_integrity(&user).await;
+    let snap = open_readonly(&user).await;
+    assert_counts(
+        &snap,
+        &[
+            ("SELECT COUNT(*) FROM github_connection", 0),
+            ("SELECT COUNT(*) FROM github_pat", 0),
+            ("SELECT COUNT(*) FROM github_app", 0),
+            ("SELECT COUNT(*) FROM codex_auth", 0),
+            (
+                "SELECT COUNT(*) FROM custom_providers WHERE managed_by IS NOT NULL",
+                0,
+            ),
+            (
+                "SELECT COUNT(*) FROM custom_providers WHERE display_name = 'mine'",
+                1,
+            ),
+            ("SELECT COUNT(*) FROM users WHERE id = 'system'", 1),
+        ],
+    )
+    .await;
     snap.close().await;
 
     // Restored onto a host with no user store yet: boot adopts the
@@ -214,11 +204,7 @@ async fn export_with_user_store_strips_legacy_copies_and_round_trips() {
         .await
         .unwrap();
     assert!(apply_staged(&dest).unwrap());
-    let cfg = DatabaseConfig {
-        path: dest,
-        ..Default::default()
-    };
-    let restored = crate::db::user_store::open(&cfg, Some(&dest_store), "default")
+    let restored = crate::db::user_store::open(&db_config(&dest), Some(&dest_store), "default")
         .await
         .unwrap();
     for sql in [
@@ -226,14 +212,12 @@ async fn export_with_user_store_strips_legacy_copies_and_round_trips() {
         "SELECT COUNT(*) FROM us.custom_providers WHERE display_name = 'mine'",
         "SELECT COUNT(*) FROM us.users WHERE id = 'system'",
     ] {
-        let found: i64 = sqlx::query_scalar(sql).fetch_one(&restored).await.unwrap();
-        assert_eq!(found, 1, "{sql}");
+        assert_eq!(count(&restored, sql).await, 1, "{sql}");
     }
-    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM us.github_connection")
-        .fetch_one(&restored)
-        .await
-        .unwrap();
-    assert_eq!(rows, 0);
+    assert_eq!(
+        count(&restored, "SELECT COUNT(*) FROM us.github_connection").await,
+        0
+    );
     restored.close().await;
 }
 
@@ -254,7 +238,7 @@ async fn imported_split_catalog_retires_old_login_even_without_cascades() {
     }
     fold_user_tables(&runtime, &user).await.unwrap();
     scrub_imported_grants(&runtime).await.unwrap();
-    let pool = open_readonly(&runtime).await.unwrap();
+    let pool = open_readonly(&runtime).await;
     assert!(sqlx::query_scalar::<_, bool>(
         "SELECT NOT EXISTS(SELECT 1 FROM sqlite_master WHERE name='claude_auth')
         AND NOT EXISTS(SELECT 1 FROM custom_providers)

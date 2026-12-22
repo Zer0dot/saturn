@@ -6,7 +6,7 @@
 //! non-serializing forks with a reduced toolset whose spawns cascade ephemeral.
 
 use super::target_ref::{self, Resolved};
-use super::{ToolContext, ToolResult};
+use super::{Args, ToolContext, ToolOut};
 use crate::db::{self, MessageSender};
 use crate::trigger_fork;
 use genai::chat::Tool;
@@ -48,78 +48,61 @@ pub fn tool() -> Tool {
         }))
 }
 
-pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
-    let Some(target_name) = args.get("target_agent").and_then(|v| v.as_str()) else {
-        return ToolResult::Error(
-            "Missing 'target_agent' (ID, 4+ char ID prefix, or exact title of the agent to ask)"
-                .into(),
-        );
-    };
-    let Some(question) = args.get("question").and_then(|v| v.as_str()) else {
-        return ToolResult::Error("Missing 'question'".into());
-    };
-
+pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolOut {
+    let target_name = args.opt_str("target_agent").ok_or(
+        "Missing 'target_agent' (ID, 4+ char ID prefix, or exact title of the agent to ask)",
+    )?;
+    let question = args.req_str("question")?;
     if question.trim().is_empty() {
-        return ToolResult::Error("Question must not be empty".into());
+        return Err("Question must not be empty".into());
     }
-
-    let options: Vec<String> = args
-        .get("options")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(String::from))
-                .collect()
-        })
-        .unwrap_or_default();
+    let options = args.str_list("options");
 
     let target = match target_ref::resolve_agent(ctx.pool, target_name).await {
         Ok(Resolved::Found(t)) => t,
         Ok(Resolved::NotFound) => {
-            return ToolResult::Error(format!(
+            return Err(format!(
                 "No active agent matches '{}' (full ID, unique 4+ char ID prefix, or exact title).{} \
                  Use `search_agents` to find IDs.",
                 target_name,
                 target_ref::not_found_hint(target_name)
-            ));
+            )
+            .into());
         }
-        Ok(Resolved::Ambiguous(msg)) => return ToolResult::Error(msg),
-        Err(e) => return ToolResult::Error(format!("DB error looking up target: {}", e)),
+        Ok(Resolved::Ambiguous(msg)) => return Err(msg.into()),
+        Err(e) => return Err(format!("DB error looking up target: {}", e).into()),
     };
 
     if target.id == ctx.agent_id {
-        return ToolResult::Error(
+        return Err(
             "Cannot ask yourself — `ask_agent` is for cross-agent queries. \
              If you're trying to think through something, just do it inline."
                 .into(),
         );
     }
-
     if target.status == db::AgentStatus::Terminated {
-        return ToolResult::Error(format!(
-            "Target agent '{}' is terminated and cannot be asked",
-            target_name
-        ));
+        return Err(
+            format!("Target agent '{target_name}' is terminated and cannot be asked").into(),
+        );
     }
-
     // Forks are answer-only — ask-a-fork would make ownership chains ambiguous.
     if target.ephemeral_parent_id.is_some() {
-        return ToolResult::Error(format!(
+        return Err(format!(
             "Target agent '{}' is itself an ephemeral fork — forks are answer-only. \
              Ask their parent ({:?}) instead, or ask a different persistent agent.",
             target_name, target.ephemeral_parent_id
-        ));
+        )
+        .into());
     }
 
     let snapshot = crate::ask_snapshot::capture(ctx.interrupt_map, &target.id);
-
+    let floor = ctx.config.callback_ping_interval_secs;
     let expected_wait = args
-        .get("expected_wait_secs")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(ctx.config.callback_ping_interval_secs)
-        .max(ctx.config.callback_ping_interval_secs);
+        .opt_u64("expected_wait_secs")
+        .unwrap_or(floor)
+        .max(floor);
     let asker = MessageSender::Agent(ctx.agent_id.to_string());
-    let round = match db::create_initial_ask(
+    let round = db::create_initial_ask(
         ctx.pool,
         &target,
         &asker,
@@ -129,13 +112,10 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         snapshot.as_deref(),
     )
     .await
-    {
-        Ok(round) => round,
-        Err(error) => return ToolResult::Error(format!("Could not create Ask: {error}")),
-    };
+    .map_err(|error| format!("Could not create Ask: {error}"))?;
     trigger_fork::emit_question_round(ctx.events, &round, &target.id, &asker, question, &options);
     info!(agent_id = %ctx.agent_id, target_id = %target.id, fork_id = %round.fork.id, "Ask side exchange created");
-    ToolResult::Success(json!({
+    Ok(json!({
         "status": "asked", "fork_id": round.fork.id, "callback_id": round.callback.id,
         "exchange_id": round.exchange_id,
         "note": "A read-only snapshot fork will answer via CallbackResponse. The target is not interrupted or changed; this execution terminates after answering."
@@ -145,6 +125,32 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{agent, pool};
+    use crate::tools::test_rig::Rig;
+
+    #[tokio::test]
+    async fn unanswerable_targets_and_blank_questions_are_refused() {
+        let pool = pool().await;
+        let caller = agent(&pool, "Caller").await;
+        let gone = agent(&pool, "Gone").await;
+        assert!(db::force_terminate_agent(&pool, &gone.id).await.unwrap());
+        let fork = db::create_ephemeral_agent(
+            &pool, "Fork", None, None, None, None, None, None, &caller.id, None,
+        )
+        .await
+        .unwrap();
+        let rig = Rig::new(&pool);
+        for (target, question, expected) in [
+            (&caller.id, "q", "Cannot ask yourself"),
+            (&caller.id, " ", "Question must not be empty"),
+            (&gone.id, "q", "is terminated and cannot be asked"),
+            (&fork.id, "q", "is itself an ephemeral fork"),
+        ] {
+            let args = json!({"target_agent": target, "question": question});
+            let refused = rig.run(&caller.id, "ask_agent", &args).await.unwrap_err();
+            assert!(refused.0.contains(expected), "{}", refused.0);
+        }
+    }
 
     /// Pins description framing (parallelism + zero-target-history) so edits
     /// don't erode routing vs `send_message`.

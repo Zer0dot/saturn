@@ -17,55 +17,42 @@ pub struct Frontmatter {
     pub name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub when_to_use: Option<String>,
     /// Accepts a space-separated string ("Bash(git *) Read") or a YAML
     /// sequence; kept as raw `serde_norway::Value`, normalized to
     /// `Vec<String>` downstream.
-    #[serde(
-        default,
-        rename = "allowed-tools",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "allowed-tools", skip_serializing_if = "Option::is_none")]
     pub allowed_tools: Option<serde_norway::Value>,
     /// `arguments` may be a space-separated string OR a YAML list (same dual
     /// shape as `allowed-tools`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub arguments: Option<serde_norway::Value>,
-    #[serde(
-        default,
-        rename = "argument-hint",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "argument-hint", skip_serializing_if = "Option::is_none")]
     pub argument_hint: Option<String>,
     #[serde(
-        default,
         rename = "disable-model-invocation",
         skip_serializing_if = "Option::is_none"
     )]
     pub disable_model_invocation: Option<bool>,
-    #[serde(
-        default,
-        rename = "user-invocable",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "user-invocable", skip_serializing_if = "Option::is_none")]
     pub user_invocable: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
     /// `fork` triggers Anthropic's isolated-subagent mode; Saturn is always
     /// isolated, so this is recorded but a no-op.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub context: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
     /// Path-glob hints for auto-trigger; recorded, never acted on.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub paths: Option<serde_norway::Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub shell: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub hooks: Option<serde_norway::Value>,
 
     /// Unknown frontmatter fields land here; re-emitted on save so newer
@@ -87,13 +74,13 @@ pub struct ParsedSkill {
 /// (older/imported skills lack one) → `created_by_agent_id: None`.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct SaturnSidecar {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub created_by_agent_id: Option<String>,
     #[serde(default)]
     pub created_at: i64,
     #[serde(default)]
     pub updated_at: i64,
     /// Skill this one was copied from by a fork.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub forked_from: Option<String>,
 }

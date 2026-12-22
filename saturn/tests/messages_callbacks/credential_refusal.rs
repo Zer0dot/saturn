@@ -1,361 +1,236 @@
-use crate::common::{
-    create_test_agent, exec_tool, make_test_cookie, test_app_authed,
-    test_app_with_config_and_state, test_config,
-};
-use axum::{
-    body::Body,
-    http::{Request, StatusCode},
-    response::Response,
-};
-use saturn::db::{self, CallbackStatus, CredentialPurpose, MessageType};
-use tower::ServiceExt;
+//! Declining a credential prompt resolves it as `User declined to answer.`
+//! without storing a credential or activating the integration it belongs to.
 
-async fn decline(app: &axum::Router, cookie: &str, agent: &str, callback: &str) -> Response {
-    app.clone()
-        .oneshot(
-            Request::post(format!(
-                "/api/v1/agents/{agent}/callbacks/{callback}/decline-credential"
-            ))
-            .header("Cookie", cookie)
-            .body(Body::empty())
-            .unwrap(),
-        )
-        .await
-        .unwrap()
+use crate::common::{
+    callback_row, create_test_agent, exec, exec_tool, test_app_with_config_and_state, test_config,
+    Api, ToolResultExt,
+};
+use crate::support::{credential_ask, integration, user_id};
+use axum::http::{Method, StatusCode};
+use saturn::db::{self, CallbackStatus, CredentialPurpose, Integration, MessageType};
+use serde_json::json;
+use sqlx::SqlitePool;
+
+const DECLINED: &str = "User declined to answer.";
+
+async fn decline(api: &Api, agent: &str, callback: &str) -> StatusCode {
+    let uri = format!("/api/v1/agents/{agent}/callbacks/{callback}/decline-credential");
+    api.call(Method::POST, &uri, None).await.status
 }
 
-async fn accept(app: &axum::Router, cookie: &str, agent: &str, callback: &str) -> Response {
-    app.clone()
-        .oneshot(
-            Request::post(format!("/api/v1/agents/{agent}/priority"))
-                .header("Cookie", cookie)
-                .header("Content-Type", "application/json")
-                .body(Body::from(
-                    serde_json::json!({"callback_id": callback, "payload": "User declined to answer."})
-                        .to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap()
+/// Answers through the priority route with the refusal's own wording.
+async fn accept(api: &Api, agent: &str, callback: &str) -> StatusCode {
+    let uri = format!("/api/v1/agents/{agent}/priority");
+    let body = json!({"callback_id": callback, "payload": DECLINED});
+    api.post(&uri, body).await.status
+}
+
+async fn saved(pool: &SqlitePool, id: &str) -> Integration {
+    db::get_integration(pool, id).await.unwrap().unwrap()
+}
+
+async fn credential_named(pool: &SqlitePool, name: &str) -> Option<String> {
+    db::get_credential_id_by_name(pool, name).await.unwrap()
+}
+
+async fn replies_to(pool: &SqlitePool, agent: &str, callback: &str) -> Vec<db::Message> {
+    let inbox = db::get_agent_inbox(pool, agent, true).await.unwrap();
+    inbox
+        .into_iter()
+        .filter(|msg| msg.callback_id.as_deref() == Some(callback))
+        .collect()
 }
 
 #[tokio::test]
 async fn credential_refusal_resolves_without_storing_or_activating() {
-    let (app, pool, cookie) = test_app_authed().await;
-    let user = db::get_user_by_name(&pool, "test_user")
-        .await
-        .unwrap()
-        .unwrap();
-    let agent = create_test_agent(&pool, "Requester", None).await;
+    let (api, pool) = Api::authed().await;
+    let user = user_id(&pool, "test_user").await;
+    let agent = create_test_agent(&pool, "Requester", None).await.id;
     for (kind, purpose, config) in [
         (
             "http",
             CredentialPurpose::Integration,
-            serde_json::json!({"credential_status": "pending_collection"}),
+            json!({"credential_status": "pending_collection"}),
         ),
         (
             "mcp",
             CredentialPurpose::Mcp,
-            serde_json::json!({"status": "pending_credentials", "command": "/fixture/not-to-be-executed"}),
+            json!({"status": "pending_credentials", "command": "/fixture/not-to-be-executed"}),
         ),
         (
             "watcher",
             CredentialPurpose::Watcher,
-            serde_json::json!({"poll_command":"true", "interval_seconds":60, "on_fire_message":"fixture", "timeout_seconds":1, "enabled":true, "credential_refs":[]}),
+            json!({"poll_command":"true", "interval_seconds":60, "on_fire_message":"fixture", "timeout_seconds":1, "enabled":true, "credential_refs":[]}),
         ),
     ] {
-        let integration = db::create_integration(
-            &pool,
-            kind,
-            kind,
-            kind,
-            &config.to_string(),
-            true,
-            "self_only",
-            "agent",
-            &agent.id,
-        )
-        .await
-        .unwrap();
-        let ask = db::MessageSender::Agent(agent.id.clone());
-        let callback = db::create_callback(
-            &pool,
-            db::NewCallback {
-                target_user: Some(&user.id),
-                question: Some("Provide `REFUSED_FIXTURE`"),
-                purpose: Some(purpose.as_str()),
-                purpose_ref: Some(&integration.id),
-                ..db::NewCallback::new(&ask, None, 300)
-            },
-        )
-        .await
-        .unwrap();
+        let integration = integration(&pool, kind, kind, &config, &agent).await;
+        let ask = |question| {
+            let purpose = Some(purpose.as_str());
+            credential_ask(
+                &pool,
+                &agent,
+                Some(&user),
+                question,
+                purpose,
+                Some(&integration.id),
+            )
+        };
+        let callback = ask("Provide `REFUSED_FIXTURE`").await;
+
         assert_eq!(
-            decline(&app, &cookie, &agent.id, &callback.id)
-                .await
-                .status(),
-            StatusCode::CREATED
+            decline(&api, &agent, &callback.id).await,
+            StatusCode::CREATED,
+            "{kind}"
         );
         assert_eq!(
-            decline(&app, &cookie, &agent.id, &callback.id)
-                .await
-                .status(),
-            StatusCode::CONFLICT
+            decline(&api, &agent, &callback.id).await,
+            StatusCode::CONFLICT,
+            "{kind}"
         );
-        let resolved = db::get_callback(&pool, &callback.id)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(resolved.status, CallbackStatus::Fulfilled);
+        let resolved = callback_row(&pool, &callback.id).await;
+        assert_eq!(resolved.status, CallbackStatus::Fulfilled, "{kind}");
         assert_eq!(
             resolved.response_payload.as_deref(),
-            Some("User declined to answer.")
+            Some(DECLINED),
+            "{kind}"
         );
-        let messages = db::get_agent_inbox(&pool, &agent.id, true).await.unwrap();
-        let mut replies = messages
-            .iter()
-            .filter(|msg| msg.callback_id.as_deref() == Some(callback.id.as_str()));
-        let reply = replies.next().unwrap();
-        assert_eq!(reply.msg_type, MessageType::CallbackResponse);
+        let replies = replies_to(&pool, &agent, &callback.id).await;
+        assert_eq!(replies.len(), 1, "{kind}");
+        assert_eq!(replies[0].msg_type, MessageType::CallbackResponse, "{kind}");
         assert_eq!(
-            reply.payload,
+            replies[0].payload,
             "Question:\n\nProvide `REFUSED_FIXTURE`\n\nAnswer: User declined to answer."
         );
-        assert!(replies.next().is_none());
-        let saved = db::get_integration(&pool, &integration.id)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(saved.config, config);
-        assert!(saved.credential_id.is_none());
-        assert!(saved.next_fire_at.is_none());
+        let untouched = saved(&pool, &integration.id).await;
+        assert_eq!(untouched.config, config, "{kind}");
+        assert!(untouched.credential_id.is_none(), "{kind}");
+        assert!(untouched.next_fire_at.is_none(), "{kind}");
         if purpose == CredentialPurpose::Integration {
-            assert!(db::get_credential_id_by_name(
-                &pool,
-                &format!("integration:{}", integration.id)
-            )
-            .await
-            .unwrap()
-            .is_none());
+            let name = format!("integration:{}", integration.id);
+            assert!(credential_named(&pool, &name).await.is_none());
             continue;
         }
 
         // Accepting another prompt for the same integration must not override refusal.
-        let sibling = db::create_callback(
-            &pool,
-            db::NewCallback {
-                target_user: Some(&user.id),
-                question: Some("Provide `SYNTHETIC_FIXTURE`"),
-                purpose: Some(purpose.as_str()),
-                purpose_ref: Some(&integration.id),
-                ..db::NewCallback::new(&ask, None, 300)
-            },
-        )
-        .await
-        .unwrap();
-        let answer = accept(&app, &cookie, &agent.id, &sibling.id).await;
-        assert_eq!(answer.status(), StatusCode::CREATED);
+        let sibling = ask("Provide `SYNTHETIC_FIXTURE`").await;
+        assert_eq!(accept(&api, &agent, &sibling.id).await, StatusCode::CREATED);
         let name = |env| format!("{kind}:{}:{env}", integration.id);
-        assert!(
-            db::get_credential_id_by_name(&pool, &name("REFUSED_FIXTURE"))
-                .await
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            db::get_credential_id_by_name(&pool, &name("SYNTHETIC_FIXTURE"))
-                .await
-                .unwrap()
-                .is_some()
-        );
-        let saved = db::get_integration(&pool, &integration.id)
+        assert!(credential_named(&pool, &name("REFUSED_FIXTURE"))
             .await
-            .unwrap()
-            .unwrap();
+            .is_none());
+        assert!(credential_named(&pool, &name("SYNTHETIC_FIXTURE"))
+            .await
+            .is_some());
+        let after = saved(&pool, &integration.id).await;
         if purpose == CredentialPurpose::Mcp {
-            assert_eq!(saved.config["status"], "pending_credentials");
+            assert_eq!(after.config["status"], "pending_credentials");
         } else {
-            assert!(saved.next_fire_at.is_none());
-            assert!(
-                !saturn::watcher::seed_if_credentials_ready(&pool, &integration.id)
-                    .await
-                    .unwrap()
-            );
+            assert!(after.next_fire_at.is_none());
+            let seeded = saturn::watcher::seed_if_credentials_ready(&pool, &integration.id)
+                .await
+                .unwrap();
+            assert!(!seeded);
         }
     }
 }
 
 #[tokio::test]
 async fn credential_refusal_requires_the_asking_agent_target_user_and_credential_kind() {
-    let (app, pool, cookie) = test_app_authed().await;
-    let user = db::get_user_by_name(&pool, "test_user")
-        .await
-        .unwrap()
-        .unwrap();
-    let other = make_test_cookie(&app, "other-refusal-user").await.unwrap();
-    let agent = create_test_agent(&pool, "Requester", None).await;
-    let wrong = create_test_agent(&pool, "Wrong agent", None).await;
-    let ask = db::MessageSender::Agent(agent.id.clone());
+    let (api, pool) = Api::authed().await;
+    let user = user_id(&pool, "test_user").await;
+    let other = Api::login(&api.app, "other-refusal-user").await;
+    let agent = create_test_agent(&pool, "Requester", None).await.id;
+    let wrong = create_test_agent(&pool, "Wrong agent", None).await.id;
     for (purpose, wrong_kind_status) in [
         (Some("integration_credential"), StatusCode::CREATED),
         (None, StatusCode::BAD_REQUEST),
     ] {
-        let callback = db::create_callback(
-            &pool,
-            db::NewCallback {
-                target_user: Some(&user.id),
-                question: Some("Fixture prompt"),
-                purpose,
-                ..db::NewCallback::new(&ask, None, 300)
-            },
-        )
-        .await
-        .unwrap();
+        let callback =
+            credential_ask(&pool, &agent, Some(&user), "Fixture prompt", purpose, None).await;
         assert_eq!(
-            decline(&app, &other, &agent.id, &callback.id)
-                .await
-                .status(),
+            decline(&other, &agent, &callback.id).await,
             StatusCode::FORBIDDEN
         );
         assert_eq!(
-            decline(&app, &cookie, &wrong.id, &callback.id)
-                .await
-                .status(),
+            decline(&api, &wrong, &callback.id).await,
             StatusCode::BAD_REQUEST
         );
         assert_eq!(
-            db::get_callback(&pool, &callback.id)
-                .await
-                .unwrap()
-                .unwrap()
-                .status,
+            callback_row(&pool, &callback.id).await.status,
             CallbackStatus::Pending
         );
-        assert_eq!(
-            decline(&app, &cookie, &agent.id, &callback.id)
-                .await
-                .status(),
-            wrong_kind_status
-        );
+        assert_eq!(decline(&api, &agent, &callback.id).await, wrong_kind_status);
     }
 }
 
 #[tokio::test]
 async fn credential_refusal_blocks_reenabled_watcher_even_with_a_legacy_cursor() {
-    let (app, pool, cookie) = test_app_authed().await;
-    let agent = create_test_agent(&pool, "Requester", None).await;
-    let watcher = db::create_integration(
+    let (api, pool) = Api::authed().await;
+    let agent = create_test_agent(&pool, "Requester", None).await.id;
+    let config = json!({"enabled": false, "poll_command": "true", "interval_seconds": 60,
+        "on_fire_message": "unused", "timeout_seconds": 1, "credential_refs": []});
+    let watcher = integration(&pool, "watcher", "Fixture watcher", &config, &agent).await;
+    let purpose = Some("watcher_credential");
+    let cb = credential_ask(
         &pool,
-        "watcher",
-        "watcher",
-        "Fixture watcher",
-        &serde_json::json!({"enabled": false, "poll_command": "true", "interval_seconds": 60,
-            "on_fire_message": "unused", "timeout_seconds": 1, "credential_refs": []})
-        .to_string(),
-        true,
-        "self_only",
-        "agent",
-        &agent.id,
+        &agent,
+        None,
+        "Provide `FIXTURE`",
+        purpose,
+        Some(&watcher.id),
     )
-    .await
-    .unwrap();
-    let cb = db::create_callback(
-        &pool,
-        db::NewCallback {
-            question: Some("Provide `FIXTURE`"),
-            purpose: Some("watcher_credential"),
-            purpose_ref: Some(&watcher.id),
-            ..db::NewCallback::new(&db::MessageSender::Agent(agent.id.clone()), None, 300)
-        },
-    )
-    .await
-    .unwrap();
-
-    let enable = |enabled| {
-        exec_tool(
-            &pool,
-            &agent.id,
-            "update_watcher",
-            serde_json::json!({
-                "integration_id": watcher.id, "enabled": enabled,
-            }),
-        )
+    .await;
+    let enable = |enabled: bool| {
+        let args = json!({ "integration_id": watcher.id, "enabled": enabled });
+        exec_tool(&pool, &agent, "update_watcher", args)
     };
-    assert!(matches!(
-        enable(true).await,
-        saturn::tools::ToolResult::Success(_)
-    ));
-    let saved = db::get_integration(&pool, &watcher.id)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(saved.config["enabled"], true);
-    assert_eq!(saved.next_fire_at, None);
 
+    enable(true).await.ok();
+    let enabled = saved(&pool, &watcher.id).await;
+    assert_eq!(enabled.config["enabled"], true);
+    assert_eq!(enabled.next_fire_at, None);
     db::set_integration_next_fire_at(&pool, &watcher.id, 1)
         .await
         .unwrap();
     assert!(db::list_due_watchers(&pool, 1).await.unwrap().is_empty());
-    assert_eq!(
-        decline(&app, &cookie, &agent.id, &cb.id).await.status(),
-        StatusCode::CREATED
-    );
+
+    assert_eq!(decline(&api, &agent, &cb.id).await, StatusCode::CREATED);
     for enabled in [false, true] {
-        assert!(matches!(
-            enable(enabled).await,
-            saturn::tools::ToolResult::Success(_)
-        ));
+        enable(enabled).await.ok();
     }
-    let saved = db::get_integration(&pool, &watcher.id)
-        .await
-        .unwrap()
-        .unwrap();
     assert_eq!(
-        saved.next_fire_at,
+        saved(&pool, &watcher.id).await.next_fire_at,
         Some(1),
         "refused watcher was not reseeded"
     );
     assert!(db::list_due_watchers(&pool, 1).await.unwrap().is_empty());
 }
 
+/// Both serial orders and both concurrent poll orders share one invariant.
 #[tokio::test]
 async fn credential_refusal_and_acceptance_obey_first_resolution_wins() {
-    let (app, pool, cookie) = test_app_authed().await;
-    let agent = create_test_agent(&pool, "Requester", None).await;
-    let asker = db::MessageSender::Agent(agent.id.clone());
-
-    // Both serial orders and both concurrent poll orders share the same invariant.
+    let (api, pool) = Api::authed().await;
+    let agent = create_test_agent(&pool, "Requester", None).await.id;
+    let config = json!({"credential_status": "pending_collection"});
     for (case, first) in [Some(true), Some(false), None, None]
         .into_iter()
         .enumerate()
     {
-        let integration = db::create_integration(
+        let integration =
+            integration(&pool, "http", &format!("Fixture {case}"), &config, &agent).await;
+        let purpose = Some("integration_credential");
+        let cb = credential_ask(
             &pool,
-            "http",
-            "http",
-            &format!("Fixture {case}"),
-            r#"{"credential_status":"pending_collection"}"#,
-            true,
-            "self_only",
-            "agent",
-            &agent.id,
+            &agent,
+            None,
+            "Synthetic value",
+            purpose,
+            Some(&integration.id),
         )
-        .await
-        .unwrap();
-        let cb = db::create_callback(
-            &pool,
-            db::NewCallback {
-                question: Some("Synthetic value"),
-                purpose: Some("integration_credential"),
-                purpose_ref: Some(&integration.id),
-                ..db::NewCallback::new(&asker, None, 300)
-            },
-        )
-        .await
-        .unwrap();
-        let submit = accept(&app, &cookie, &agent.id, &cb.id);
-        let refuse = decline(&app, &cookie, &agent.id, &cb.id);
+        .await;
+
+        let submit = accept(&api, &agent, &cb.id);
+        let refuse = decline(&api, &agent, &cb.id);
         let (accepted, declined) = match first {
             Some(true) => (submit.await, refuse.await),
             Some(false) => {
@@ -368,51 +243,34 @@ async fn credential_refusal_and_acceptance_obey_first_resolution_wins() {
                 (submitted, refused)
             }
         };
-        let (winner, loser) = (accepted.status(), declined.status());
-        let accept_won = winner == StatusCode::CREATED;
-        assert_eq!(
-            (winner, loser),
-            if accept_won {
-                (StatusCode::CREATED, StatusCode::CONFLICT)
-            } else {
-                (StatusCode::CONFLICT, StatusCode::CREATED)
-            }
-        );
+        let accept_won = accepted == StatusCode::CREATED;
+        let expected_statuses = match accept_won {
+            true => (StatusCode::CREATED, StatusCode::CONFLICT),
+            false => (StatusCode::CONFLICT, StatusCode::CREATED),
+        };
+        assert_eq!((accepted, declined), expected_statuses, "case {case}");
         if let Some(first) = first {
-            assert_eq!(accept_won, first);
+            assert_eq!(accept_won, first, "case {case}");
         }
 
-        let expected = if accept_won {
-            CredentialPurpose::Integration.agent_history_hint()
-        } else {
-            "User declined to answer."
+        let expected = match accept_won {
+            true => CredentialPurpose::Integration.agent_history_hint(),
+            false => DECLINED,
         };
-        let resolved = db::get_callback(&pool, &cb.id).await.unwrap().unwrap();
+        let resolved = callback_row(&pool, &cb.id).await;
         assert_eq!(resolved.status, CallbackStatus::Fulfilled);
         assert_eq!(resolved.response_payload.as_deref(), Some(expected));
-        let stored =
-            db::get_credential_id_by_name(&pool, &format!("integration:{}", integration.id))
-                .await
-                .unwrap();
+        let stored = credential_named(&pool, &format!("integration:{}", integration.id)).await;
         assert_eq!(stored.is_some(), accept_won);
-        let saved = db::get_integration(&pool, &integration.id)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(saved.credential_id, stored);
-        assert_eq!(
-            saved.config["credential_status"],
-            if accept_won {
-                "set"
-            } else {
-                "pending_collection"
-            }
-        );
-        let messages = db::get_agent_inbox(&pool, &agent.id, true).await.unwrap();
-        let replies: Vec<_> = messages
-            .iter()
-            .filter(|msg| msg.callback_id.as_deref() == Some(cb.id.as_str()))
-            .collect();
+        let after = saved(&pool, &integration.id).await;
+        assert_eq!(after.credential_id, stored);
+        let status = if accept_won {
+            "set"
+        } else {
+            "pending_collection"
+        };
+        assert_eq!(after.config["credential_status"], status);
+        let replies = replies_to(&pool, &agent, &cb.id).await;
         assert_eq!(replies.len(), 1);
         assert_eq!(replies[0].msg_type, MessageType::CallbackResponse);
         assert!(replies[0].payload.ends_with(&format!("Answer: {expected}")));
@@ -422,17 +280,14 @@ async fn credential_refusal_and_acceptance_obey_first_resolution_wins() {
 #[tokio::test]
 async fn credential_refusal_never_activates_with_unpublished_or_failed_siblings() {
     let (app, state) = test_app_with_config_and_state(test_config()).await;
+    let api = Api::login(&app, "credential-readiness-fixture").await;
     let pool = &state.pool;
-    let cookie = make_test_cookie(&app, "credential-readiness-fixture")
-        .await
-        .unwrap();
-    let agent = create_test_agent(pool, "Requester", None).await;
-    let asker = db::MessageSender::Agent(agent.id.clone());
+    let agent = create_test_agent(pool, "Requester", None).await.id;
     for (kind, purpose, config) in [
         (
             "mcp",
             CredentialPurpose::Mcp,
-            serde_json::json!({
+            json!({
                 "status":"pending_credentials", "command":"/fixture/not-to-be-executed",
                 "env_var_names":["SYNTHETIC", "LATER"],
             }),
@@ -440,78 +295,47 @@ async fn credential_refusal_never_activates_with_unpublished_or_failed_siblings(
         (
             "watcher",
             CredentialPurpose::Watcher,
-            serde_json::json!({
+            json!({
                 "enabled": true, "poll_command":"true", "interval_seconds":60,
                 "on_fire_message":"unused", "timeout_seconds":1, "credential_refs":[],
                 "credential_collection_count": 2,
             }),
         ),
     ] {
-        let integration = db::create_integration(
-            pool,
-            kind,
-            kind,
-            kind,
-            &config.to_string(),
-            true,
-            "self_only",
-            "agent",
-            &agent.id,
-        )
-        .await
-        .unwrap();
-        let add = |question| {
-            db::create_callback(
-                pool,
-                db::NewCallback {
-                    question: Some(question),
-                    purpose: Some(purpose.as_str()),
-                    purpose_ref: Some(&integration.id),
-                    ..db::NewCallback::new(&asker, None, 300)
-                },
-            )
+        let integration = integration(pool, kind, kind, &config, &agent).await;
+        let ask = |question| {
+            let purpose = Some(purpose.as_str());
+            credential_ask(pool, &agent, None, question, purpose, Some(&integration.id))
         };
-        let first = add("Provide `SYNTHETIC`").await.unwrap();
-        assert_eq!(
-            accept(&app, &cookie, &agent.id, &first.id).await.status(),
-            StatusCode::CREATED
-        );
-        let saved = db::get_integration(pool, &integration.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let first = ask("Provide `SYNTHETIC`").await;
+        assert_eq!(accept(&api, &agent, &first.id).await, StatusCode::CREATED);
+        let after_first = saved(pool, &integration.id).await;
         if purpose == CredentialPurpose::Mcp {
-            assert_eq!(saved.config["status"], "pending_credentials");
+            assert_eq!(after_first.config["status"], "pending_credentials");
         } else {
-            assert!(saved.next_fire_at.is_none());
+            assert!(after_first.next_fire_at.is_none());
         }
-        let second = add("Provide `LATER`").await.unwrap();
-        sqlx::query(
+
+        let second = ask("Provide `LATER`").await;
+        exec(
+            pool,
             "CREATE TRIGGER fail_credential_insert BEFORE INSERT ON credentials
-            BEGIN SELECT RAISE(ABORT, 'fixture storage failure'); END",
+             BEGIN SELECT RAISE(ABORT, 'fixture storage failure'); END",
+            &[],
         )
-        .execute(pool)
-        .await
-        .unwrap();
-        assert_eq!(
-            accept(&app, &cookie, &agent.id, &second.id).await.status(),
-            StatusCode::INTERNAL_SERVER_ERROR
-        );
-        let failed = db::get_callback(pool, &second.id).await.unwrap().unwrap();
+        .await;
+        let status = accept(&api, &agent, &second.id).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{kind}");
+        let failed = callback_row(pool, &second.id).await;
         assert_eq!(
             failed.status,
             CallbackStatus::Pending,
             "storage failure leaves the prompt actionable"
         );
         assert!(failed.response_payload.is_none());
-        sqlx::query("DROP TRIGGER fail_credential_insert")
-            .execute(pool)
-            .await
-            .unwrap();
-        assert_eq!(
-            decline(&app, &cookie, &agent.id, &second.id).await.status(),
-            StatusCode::CREATED
-        );
+        exec(pool, "DROP TRIGGER fail_credential_insert", &[]).await;
+        assert_eq!(decline(&api, &agent, &second.id).await, StatusCode::CREATED);
+
         if purpose == CredentialPurpose::Mcp {
             saturn::mcp::replay_existing_integrations(
                 pool.clone(),
@@ -519,57 +343,45 @@ async fn credential_refusal_never_activates_with_unpublished_or_failed_siblings(
                 state.credential_key.clone(),
             )
             .await;
-            let saved = db::get_integration(pool, &integration.id)
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(saved.config["status"], "pending_credentials");
+            let replayed = saved(pool, &integration.id).await;
+            assert_eq!(replayed.config["status"], "pending_credentials");
         } else {
-            let saved = db::get_integration(pool, &integration.id)
+            let after = saved(pool, &integration.id).await;
+            assert_eq!(after.config["credential_refs"].as_array().unwrap().len(), 1);
+            assert!(after.next_fire_at.is_none());
+            let seeded = saturn::watcher::seed_if_credentials_ready(pool, &integration.id)
                 .await
-                .unwrap()
                 .unwrap();
-            assert_eq!(saved.config["credential_refs"].as_array().unwrap().len(), 1);
-            assert!(saved.next_fire_at.is_none());
-            assert!(
-                !saturn::watcher::seed_if_credentials_ready(pool, &integration.id)
-                    .await
-                    .unwrap()
-            );
+            assert!(!seeded);
         }
     }
 }
 
 #[tokio::test]
 async fn legacy_watcher_with_durable_credential_ref_remains_schedulable() {
-    let (app, pool, cookie) = test_app_authed().await;
-    let agent = create_test_agent(&pool, "Requester", None).await;
-    let watcher = db::create_integration(&pool, "watcher", "watcher", "Legacy watcher",
-        r#"{"enabled":true,"poll_command":"true","interval_seconds":60,"on_fire_message":"unused","credential_refs":[]}"#,
-        true, "self_only", "agent", &agent.id).await.unwrap();
-    let callback = db::create_callback(
+    let (api, pool) = Api::authed().await;
+    let agent = create_test_agent(&pool, "Requester", None).await.id;
+    let config = json!({"enabled":true,"poll_command":"true","interval_seconds":60,"on_fire_message":"unused","credential_refs":[]});
+    let watcher = integration(&pool, "watcher", "Legacy watcher", &config, &agent).await;
+    let purpose = Some("watcher_credential");
+    let callback = credential_ask(
         &pool,
-        db::NewCallback {
-            question: Some("Provide `FIXTURE`"),
-            purpose: Some("watcher_credential"),
-            purpose_ref: Some(&watcher.id),
-            ..db::NewCallback::new(&db::MessageSender::Agent(agent.id.clone()), None, 300)
-        },
+        &agent,
+        None,
+        "Provide `FIXTURE`",
+        purpose,
+        Some(&watcher.id),
     )
-    .await
-    .unwrap();
+    .await;
+
     assert_eq!(
-        accept(&app, &cookie, &agent.id, &callback.id)
-            .await
-            .status(),
+        accept(&api, &agent, &callback.id).await,
         StatusCode::CREATED
     );
-    db::set_callback_response_payload(&pool, &callback.id, "User declined to answer.")
+    db::set_callback_response_payload(&pool, &callback.id, DECLINED)
         .await
         .unwrap();
-    assert!(db::list_due_watchers(&pool, i64::MAX)
-        .await
-        .unwrap()
-        .iter()
-        .any(|row| row.id == watcher.id));
+
+    let due = db::list_due_watchers(&pool, i64::MAX).await.unwrap();
+    assert!(due.iter().any(|row| row.id == watcher.id));
 }

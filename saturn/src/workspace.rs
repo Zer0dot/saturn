@@ -69,15 +69,11 @@ fn run_bounded(cmd: &mut std::process::Command) {
 
 /// Takes the dir away from a still-live agent, so it can't swap a child for a
 /// symlink between the file-type check below and git's own path resolution.
-#[cfg(unix)]
 fn seal_against_swaps(dir: &Path) {
     use std::os::unix::fs::PermissionsExt;
     let _ = std::os::unix::fs::chown(dir, Some(0), Some(0));
     let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
 }
-
-#[cfg(not(unix))]
-fn seal_against_swaps(_dir: &Path) {}
 
 /// Deregisters worktrees the agent added directly under its dir (depth 1, the
 /// `$WS/<repo>` layout agents are told to use), so the repo they came from
@@ -231,21 +227,16 @@ fn mount_safe(_dir: &Path) -> bool {
 
 /// Runtime-owned container. Only the leaf is agent-owned.
 pub fn ensure_agents_container(root: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     let dir = root.join("agents");
     std::fs::create_dir_all(&dir)?;
     if !std::fs::symlink_metadata(&dir)?.is_dir() {
         return Err(std::io::Error::other("agents container is not a directory"));
     }
-    #[cfg(unix)]
-    {
-        // SAFETY: geteuid/getegid are thread-safe and infallible.
-        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
-        std::os::unix::fs::chown(&dir, Some(uid), Some(gid))?;
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755))?;
-    }
-    Ok(())
+    // SAFETY: geteuid/getegid are thread-safe and infallible.
+    let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    std::os::unix::fs::chown(&dir, Some(uid), Some(gid))?;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755))
 }
 
 #[cfg(target_os = "macos")]
@@ -270,7 +261,6 @@ fn macos_system_alias(path: &Path) -> PathBuf {
 }
 
 /// The entire route from `/` to `agents/` must resist agent-side renames.
-#[cfg(unix)]
 pub(crate) fn protected_ancestry(dir: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
     // SAFETY: geteuid is thread-safe and infallible.
@@ -316,11 +306,6 @@ pub(crate) fn protected_ancestry(dir: &Path) -> bool {
         }
         child = parent;
     }
-}
-
-#[cfg(not(unix))]
-fn protected_ancestry(_dir: &Path) -> bool {
-    true
 }
 
 /// Creates an agent leaf only while its DB row is live. The per-id lock
@@ -399,15 +384,9 @@ fn is_agent_id(name: &str) -> bool {
         .unwrap_or(false)
 }
 
-#[cfg(unix)]
 fn device_of(path: &Path) -> Option<u64> {
     use std::os::unix::fs::MetadataExt;
     std::fs::symlink_metadata(path).ok().map(|m| m.dev())
-}
-
-#[cfg(not(unix))]
-fn device_of(_path: &Path) -> Option<u64> {
-    None
 }
 
 /// A differing device means a mount the operator placed under `agents/`, never
@@ -616,7 +595,6 @@ mod tests {
         assert!(on_same_device(Some(7), None));
     }
 
-    #[cfg(unix)]
     #[test]
     fn agents_container_is_runtime_owned_and_not_agent_writable() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -667,7 +645,6 @@ mod tests {
         ));
     }
 
-    #[cfg(unix)]
     #[test]
     fn sealing_drops_every_non_owner_permission() {
         use std::os::unix::fs::PermissionsExt;

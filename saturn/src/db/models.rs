@@ -2,6 +2,29 @@
 
 use serde::{Deserialize, Serialize};
 
+/// `as_str` and `FromStr` over the persisted wire strings of a unit enum.
+macro_rules! wire_strings {
+    ($ty:ident { $($variant:ident => $wire:literal),+ $(,)? }) => {
+        impl $ty {
+            pub fn as_str(&self) -> &'static str {
+                match self {
+                    $(Self::$variant => $wire,)+
+                }
+            }
+        }
+
+        impl std::str::FromStr for $ty {
+            type Err = ();
+            fn from_str(s: &str) -> Result<Self, Self::Err> {
+                match s {
+                    $($wire => Ok(Self::$variant),)+
+                    _ => Err(()),
+                }
+            }
+        }
+    };
+}
+
 /// Human participant on the canvas; auth via signed session cookie with id.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct User {
@@ -31,31 +54,13 @@ pub enum AgentStatus {
     Terminated,   // Done or expired
 }
 
-impl AgentStatus {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Idle => "idle",
-            Self::Executing => "executing",
-            Self::Reconnecting => "reconnecting",
-            Self::Errored => "errored",
-            Self::Terminated => "terminated",
-        }
-    }
-}
-
-impl std::str::FromStr for AgentStatus {
-    type Err = ();
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "idle" => Ok(Self::Idle),
-            "executing" => Ok(Self::Executing),
-            "reconnecting" => Ok(Self::Reconnecting),
-            "errored" => Ok(Self::Errored),
-            "terminated" => Ok(Self::Terminated),
-            _ => Err(()),
-        }
-    }
-}
+wire_strings!(AgentStatus {
+    Idle => "idle",
+    Executing => "executing",
+    Reconnecting => "reconnecting",
+    Errored => "errored",
+    Terminated => "terminated",
+});
 
 /// Client crop state over the original avatar image. `x`/`y` = crop-square
 /// top-left in source-image pixels; `zoom` >= 1 is the multiplier over the
@@ -122,7 +127,7 @@ pub struct Agent {
 
 /// Connected GitHub App installation (singleton row, `id = 1`). No token is
 /// stored: installation tokens are minted on demand, scoped to installed repos.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, sqlx::FromRow)]
 pub struct GithubInstallation {
     pub installation_id: i64,
     /// Account (org/user) the App is installed on.
@@ -143,7 +148,7 @@ pub struct GithubInstallation {
 /// GitHub App registration — which App we authenticate as (singleton, `id =
 /// 1`); distinct from `GithubInstallation` (where the App is installed).
 /// `enc_*` fields are ChaCha20-Poly1305 ciphertext, decrypted only at resolve.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, sqlx::FromRow)]
 pub struct GithubApp {
     /// Numeric GitHub App id (the JWT `iss`).
     pub app_id: i64,
@@ -169,7 +174,7 @@ pub struct GithubApp {
 /// GitHub personal access token (singleton, `id = 1`) — the advanced
 /// alternative to App auth. Coexists with the App rows; `active` picks which
 /// credential agents use. `enc_token` is ChaCha20-Poly1305 ciphertext.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, sqlx::FromRow)]
 pub struct GithubPat {
     /// The PAT, encrypted at rest.
     pub enc_token: Vec<u8>,
@@ -186,7 +191,7 @@ pub struct GithubPat {
 
 /// One repo in the canvas pool agents' tokens are scoped to. `id` is GitHub's
 /// numeric repo id; `full_name` is `owner/repo`.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, sqlx::FromRow)]
 pub struct GithubRepo {
     pub id: i64,
     pub full_name: String,
@@ -224,33 +229,14 @@ pub enum MessageType {
     System,           // System-generated message (e.g., callback ping from dispatcher)
 }
 
-impl MessageType {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Standard => "standard",
-            Self::CallbackRequest => "callback_request",
-            Self::CallbackResponse => "callback_response",
-            Self::CallbackFailed => "callback_failed",
-            Self::WorkstreamInvite => "workstream_invite",
-            Self::System => "system",
-        }
-    }
-}
-
-impl std::str::FromStr for MessageType {
-    type Err = ();
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Ok(match s {
-            "standard" => Self::Standard,
-            "callback_request" => Self::CallbackRequest,
-            "callback_response" => Self::CallbackResponse,
-            "callback_failed" => Self::CallbackFailed,
-            "workstream_invite" => Self::WorkstreamInvite,
-            "system" => Self::System,
-            _ => return Err(()),
-        })
-    }
-}
+wire_strings!(MessageType {
+    Standard => "standard",
+    CallbackRequest => "callback_request",
+    CallbackResponse => "callback_response",
+    CallbackFailed => "callback_failed",
+    WorkstreamInvite => "workstream_invite",
+    System => "system",
+});
 
 /// Delivery class, orthogonal to [`MessageType`]. `Priority` messages sort
 /// ahead of everything in the recipient's queue (msg_type rank breaks ties),
@@ -264,27 +250,14 @@ pub enum Urgency {
     Priority,
 }
 
-impl Urgency {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Normal => "normal",
-            Self::Priority => "priority",
-        }
-    }
+wire_strings!(Urgency {
+    Normal => "normal",
+    Priority => "priority",
+});
 
+impl Urgency {
     pub fn is_priority(&self) -> bool {
         matches!(self, Self::Priority)
-    }
-}
-
-impl std::str::FromStr for Urgency {
-    type Err = ();
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Ok(match s {
-            "normal" => Self::Normal,
-            "priority" => Self::Priority,
-            _ => return Err(()),
-        })
     }
 }
 
@@ -342,27 +315,11 @@ pub enum CallbackStatus {
     Failed,    // Responder terminated without responding
 }
 
-impl CallbackStatus {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Pending => "pending",
-            Self::Fulfilled => "fulfilled",
-            Self::Failed => "failed",
-        }
-    }
-}
-
-impl std::str::FromStr for CallbackStatus {
-    type Err = ();
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "pending" => Ok(Self::Pending),
-            "fulfilled" => Ok(Self::Fulfilled),
-            "failed" => Ok(Self::Failed),
-            _ => Err(()),
-        }
-    }
-}
+wire_strings!(CallbackStatus {
+    Pending => "pending",
+    Fulfilled => "fulfilled",
+    Failed => "failed",
+});
 
 /// Coarse classification of what a callback IS, derived from existing fields
 /// (`asker.kind × purpose × to_agent`) so API clients don't reconstruct it.
@@ -397,9 +354,8 @@ impl std::str::FromStr for CallbackRole {
     }
 }
 
-/// Why an agent's responder-side callbacks are failing. Threaded through
-/// `db::fail_pending_obligations` so the cascade message and SSE
-/// `CallbackFailed.reason` both name the real event, not always "terminated".
+/// Why an agent's responder-side callbacks are failing; names the event in
+/// both the cascade message and SSE `CallbackFailed.reason`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ObligationFailReason {
     Terminated,
@@ -415,9 +371,7 @@ impl ObligationFailReason {
         }
     }
 
-    /// Payload text written into the agent-asker's inbox cascade message.
-    /// The asker's next turn sees this verbatim — short, declarative, and
-    /// distinct enough that operators reading logs can tell the two paths apart.
+    /// Cascade message text the asker's next turn sees verbatim.
     pub fn cascade_inbox_payload(&self) -> &'static str {
         match self {
             Self::Terminated => "Agent terminated without fulfilling callback obligation",
@@ -426,14 +380,11 @@ impl ObligationFailReason {
     }
 }
 
-/// One question within a batched `ask_user` call. N of these are stored on
-/// ONE callback's `sub_questions` column so the user answers the whole batch
-/// at once and the agent gets ONE combined response pairing question→answer.
+/// One question of a batched `ask_user`, stored together on one callback.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubQuestion {
     pub question: String,
-    /// Per-question choices; empty for free-form. Mirrors the scalar `options`
-    /// shape so multiple-choice keeps working per question within a batch.
+    /// Per-question choices; empty for free-form.
     #[serde(default)]
     pub options: Vec<String>,
 }
@@ -486,48 +437,31 @@ pub struct Callback {
 pub const DECLINED_CREDENTIAL_ANSWER: &str = "User declined to answer.";
 
 /// Closed set of `Callback::purpose` values carrying a credential plaintext
-/// back to Saturn. Every redaction surface routes through `parse` and the
-/// variant's methods — adding a variant fails the build until `as_str` and
-/// `agent_history_hint` handle it exhaustively. Non-credential callbacks
-/// (`purpose = None`) never construct this enum.
+/// back to Saturn; every redaction surface routes through `parse`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CredentialPurpose {
-    /// HTTP integration: single credential per integration, substituted into
-    /// the request URL or auth header at fire time.
+    /// HTTP integration: one credential, substituted at request time.
     Integration,
-    /// MCP server env-var credential. One callback (and one variant
-    /// instance) per env var; the supervisor registers the server only after
-    /// every env var's credential has been collected.
+    /// One MCP server env var; the server registers once all are collected.
     Mcp,
     /// Watcher poll-command env credential.
     Watcher,
 }
 
+// Persisted in `callbacks.purpose`; renaming one needs a data migration.
+wire_strings!(CredentialPurpose {
+    Integration => "integration_credential",
+    Mcp => "mcp_credential",
+    Watcher => "watcher_credential",
+});
+
 impl CredentialPurpose {
-    /// Wire-format string persisted in `callbacks.purpose`, matched by
-    /// `handle_callback_response`. **Stable** — changing a value is a
-    /// database-breaking migration; `wire_format_strings_are_stable` locks it.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Integration => "integration_credential",
-            Self::Mcp => "mcp_credential",
-            Self::Watcher => "watcher_credential",
-        }
-    }
-
-    /// Inverse of `as_str`; `None` for unknown strings — callers filter
-    /// non-credential callbacks (`purpose = None`) via `Option::and_then`.
+    /// Inverse of `as_str`; `None` for non-credential purposes.
     pub fn parse(s: &str) -> Option<Self> {
-        match s {
-            "integration_credential" => Some(Self::Integration),
-            "mcp_credential" => Some(Self::Mcp),
-            "watcher_credential" => Some(Self::Watcher),
-            _ => None,
-        }
+        s.parse().ok()
     }
 
-    /// Redacted answer shown to the agent in history; wording differs per
-    /// variant so the agent knows where its credential is being used.
+    /// Redacted answer shown to the agent in history.
     pub fn agent_history_hint(self) -> &'static str {
         match self {
             Self::Integration => "[credential supplied; Saturn will substitute at request time]",
@@ -543,124 +477,91 @@ impl CredentialPurpose {
 }
 
 #[cfg(test)]
-mod message_type_tests {
-    use super::MessageType;
+mod wire_string_tests {
+    use super::*;
+    use std::fmt::Debug;
     use std::str::FromStr;
 
-    /// Wire-format stability for `msg_type` literals. Bumping any of these is
-    /// a database-affecting rename — existing rows would fail to parse.
-    #[test]
-    fn wire_format_strings_are_stable() {
-        assert_eq!(MessageType::Standard.as_str(), "standard");
-        assert_eq!(MessageType::CallbackRequest.as_str(), "callback_request");
-        assert_eq!(MessageType::CallbackResponse.as_str(), "callback_response");
-        assert_eq!(MessageType::CallbackFailed.as_str(), "callback_failed");
-        assert_eq!(MessageType::WorkstreamInvite.as_str(), "workstream_invite");
-        assert_eq!(MessageType::System.as_str(), "system");
-    }
-
-    /// Round-trip every variant through `as_str` + `FromStr`. Catches any
-    /// arm where the two halves drift (e.g., new variant added to `as_str`
-    /// but not to `from_str`).
-    #[test]
-    fn round_trips_every_variant() {
-        for v in [
-            MessageType::Standard,
-            MessageType::CallbackRequest,
-            MessageType::CallbackResponse,
-            MessageType::CallbackFailed,
-            MessageType::WorkstreamInvite,
-            MessageType::System,
-        ] {
-            assert_eq!(
-                MessageType::from_str(v.as_str()),
-                Ok(v.clone()),
-                "round-trip failed for {:?}",
-                v
-            );
+    fn check<T: FromStr<Err = ()> + PartialEq + Debug>(
+        as_str: fn(&T) -> &'static str,
+        table: impl IntoIterator<Item = (T, &'static str)>,
+    ) {
+        for (variant, wire) in table {
+            assert_eq!(as_str(&variant), wire);
+            assert_eq!(T::from_str(wire), Ok(variant));
         }
     }
 
-    /// `user_priority` is a retired wire string for the old Priority type —
-    /// parsing it must return Err so a stray reference fails loudly.
+    /// These literals are persisted; renaming one breaks every stored row.
     #[test]
-    fn legacy_user_priority_literal_no_longer_parses() {
-        assert_eq!(MessageType::from_str("user_priority"), Err(()));
-    }
-
-    /// `priority` left the msg_type enum in migration 017 — FromStr rejects
-    /// it; `row_to_message` handles the legacy literal explicitly instead.
-    #[test]
-    fn priority_is_no_longer_a_message_type() {
-        assert_eq!(MessageType::from_str("priority"), Err(()));
-    }
-
-    /// Wire-format stability + round-trip for the urgency column literals.
-    #[test]
-    fn urgency_wire_format_is_stable_and_round_trips() {
-        use super::Urgency;
-        assert_eq!(Urgency::Normal.as_str(), "normal");
-        assert_eq!(Urgency::Priority.as_str(), "priority");
-        assert_eq!(Urgency::default(), Urgency::Normal);
-        for u in [Urgency::Normal, Urgency::Priority] {
-            assert_eq!(Urgency::from_str(u.as_str()), Ok(u));
-        }
-    }
-}
-
-#[cfg(test)]
-mod credential_purpose_tests {
-    use super::CredentialPurpose;
-
-    /// Wire-format stability: these strings persist in `callbacks.purpose`.
-    /// Changing any breaks every in-flight callback at upgrade time — rename
-    /// only with a SQL migration that rewrites existing rows in lockstep.
-    #[test]
-    fn wire_format_strings_are_stable() {
-        assert_eq!(
-            CredentialPurpose::Integration.as_str(),
-            "integration_credential"
+    fn wire_strings_are_stable_and_round_trip() {
+        check(
+            MessageType::as_str,
+            [
+                (MessageType::Standard, "standard"),
+                (MessageType::CallbackRequest, "callback_request"),
+                (MessageType::CallbackResponse, "callback_response"),
+                (MessageType::CallbackFailed, "callback_failed"),
+                (MessageType::WorkstreamInvite, "workstream_invite"),
+                (MessageType::System, "system"),
+            ],
         );
-        assert_eq!(CredentialPurpose::Mcp.as_str(), "mcp_credential");
-        assert_eq!(CredentialPurpose::Watcher.as_str(), "watcher_credential");
-    }
-
-    #[test]
-    fn round_trips_through_as_str_and_parse() {
-        for p in [
-            CredentialPurpose::Integration,
-            CredentialPurpose::Mcp,
-            CredentialPurpose::Watcher,
-        ] {
-            assert_eq!(
-                CredentialPurpose::parse(p.as_str()),
-                Some(p),
-                "round-trip failed for {:?}",
-                p
-            );
+        check(
+            Urgency::as_str,
+            [(Urgency::Normal, "normal"), (Urgency::Priority, "priority")],
+        );
+        assert_eq!(Urgency::default(), Urgency::Normal);
+        check(
+            AgentStatus::as_str,
+            [
+                (AgentStatus::Idle, "idle"),
+                (AgentStatus::Executing, "executing"),
+                (AgentStatus::Reconnecting, "reconnecting"),
+                (AgentStatus::Errored, "errored"),
+                (AgentStatus::Terminated, "terminated"),
+            ],
+        );
+        check(
+            CallbackStatus::as_str,
+            [
+                (CallbackStatus::Pending, "pending"),
+                (CallbackStatus::Fulfilled, "fulfilled"),
+                (CallbackStatus::Failed, "failed"),
+            ],
+        );
+        check(
+            AttachedBy::as_str,
+            [
+                (AttachedBy::Scout, "scout"),
+                (AttachedBy::SelfAttached, "self"),
+                (AttachedBy::User, "user"),
+            ],
+        );
+        let purposes = [
+            (CredentialPurpose::Integration, "integration_credential"),
+            (CredentialPurpose::Mcp, "mcp_credential"),
+            (CredentialPurpose::Watcher, "watcher_credential"),
+        ];
+        check(CredentialPurpose::as_str, purposes);
+        for (purpose, wire) in purposes {
+            assert!(!purpose.agent_history_hint().is_empty(), "{wire}");
         }
     }
 
+    /// `user_priority` and `priority` were retired from `msg_type`; legacy
+    /// rows are mapped by `row_to_message`, never by `FromStr`.
     #[test]
-    fn parse_rejects_non_credential_strings() {
-        assert_eq!(CredentialPurpose::parse(""), None);
-        assert_eq!(CredentialPurpose::parse("ask_user"), None);
-        assert_eq!(CredentialPurpose::parse("integration_credential_v2"), None);
-        assert_eq!(CredentialPurpose::parse("INTEGRATION_CREDENTIAL"), None);
-    }
-
-    #[test]
-    fn agent_history_hint_is_non_empty_for_every_variant() {
-        for p in [
-            CredentialPurpose::Integration,
-            CredentialPurpose::Mcp,
-            CredentialPurpose::Watcher,
+    fn retired_and_unknown_wire_strings_are_rejected() {
+        for wire in ["user_priority", "priority"] {
+            assert_eq!(MessageType::from_str(wire), Err(()), "{wire}");
+        }
+        for wire in [
+            "",
+            "ask_user",
+            "integration_credential_v2",
+            "INTEGRATION_CREDENTIAL",
         ] {
-            assert!(
-                !p.agent_history_hint().is_empty(),
-                "hint must be non-empty for {:?}",
-                p
-            );
+            assert_eq!(CredentialPurpose::parse(wire), None, "{wire}");
         }
     }
 }
@@ -700,19 +601,12 @@ pub struct AgentRow {
 }
 
 /// Dispatch-ready agent + urgency flags over its eligible unprocessed messages.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, sqlx::FromRow)]
 pub struct ReadyAgent {
+    #[sqlx(flatten)]
     pub agent: Agent,
     /// Has a user-sent priority message: dispatches past the concurrency cap.
     pub user_priority: bool,
-}
-
-/// Raw row for `list_ready_agents`. Use row_to_ready_agent() to convert.
-#[derive(sqlx::FromRow)]
-pub struct ReadyAgentRow {
-    #[sqlx(flatten)]
-    pub agent: AgentRow,
-    pub user_priority: i64, // INTEGER 0/1, converted to bool
 }
 
 /// Raw row from messages table. Use row_to_message() to convert to Message.
@@ -762,7 +656,7 @@ pub struct CallbackRow {
 
 /// Tracks a file read for optimistic concurrency in edit_file/write_file.
 /// Agents must read a file before editing it, and the hash must match.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
 pub struct FileRead {
     pub agent_id: String,
     pub file_path: String, // Normalized absolute path
@@ -770,23 +664,13 @@ pub struct FileRead {
     pub read_at: i64,      // Unix timestamp
 }
 
-/// Raw row from file_reads table.
-#[derive(sqlx::FromRow)]
-pub struct FileReadRow {
-    pub agent_id: String,
-    pub file_path: String,
-    pub file_hash: String,
-    pub read_at: i64,
-}
-
 /// A server-side configuration that grants an agent a tool when connected.
-/// Today: HTTP endpoints; future: schedules, inbound webhooks, MCP servers.
 /// `created_by_kind`/`created_by_id` mirror `MessageSender`'s polymorphic
 /// shape — only `user` and `agent` are valid here (system never creates one).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Integration {
     pub id: String,
-    pub kind: String,      // "http" | future: "schedule" | "webhook" | "mcp"
+    pub kind: String,      // "http" | "schedule" | "webhook" | "mcp" | "watcher"
     pub node_type: String, // legacy mirror of kind for HTTP shape parity
     pub title: String,
     pub config: serde_json::Value, // kind-specific configuration
@@ -909,22 +793,15 @@ pub enum AttachedBy {
     User,
 }
 
-impl AttachedBy {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Scout => "scout",
-            Self::SelfAttached => "self",
-            Self::User => "user",
-        }
-    }
+wire_strings!(AttachedBy {
+    Scout => "scout",
+    SelfAttached => "self",
+    User => "user",
+});
 
+impl AttachedBy {
     pub fn parse(s: &str) -> Option<Self> {
-        match s {
-            "scout" => Some(Self::Scout),
-            "self" => Some(Self::SelfAttached),
-            "user" => Some(Self::User),
-            _ => None,
-        }
+        s.parse().ok()
     }
 }
 
@@ -985,7 +862,7 @@ pub enum HistoryOrder {
 /// integrations, and webhook shared-secret validation. `encrypted_value` is
 /// opaque ciphertext: redacted in `Debug`, never serialized or returned in
 /// API responses. Decryption goes through `crate::credentials::decrypt`.
-#[derive(Clone)]
+#[derive(Clone, sqlx::FromRow)]
 pub struct Credential {
     pub id: String,
     pub owner_user_id: String,
@@ -1007,15 +884,6 @@ impl std::fmt::Debug for Credential {
             .field("created_at", &self.created_at)
             .finish()
     }
-}
-
-#[derive(sqlx::FromRow)]
-pub struct CredentialRow {
-    pub id: String,
-    pub owner_user_id: String,
-    pub name: String,
-    pub encrypted_value: Vec<u8>,
-    pub created_at: i64,
 }
 
 /// A registered custom LLM provider (hosted OpenAI-compatible gateway). The

@@ -1,9 +1,14 @@
+//! RTK savings: the read-only canvas endpoint, idempotent per-execution
+//! rounding, and survival across export/import, restart and migration 024.
+
 use crate::common::*;
-use axum::body::Body;
-use axum::http::{Request, StatusCode};
+use axum::http::{Method, StatusCode};
+use saturn::config::DatabaseConfig;
 use saturn::db::{self, RtkObservation};
+use sqlx::SqlitePool;
 use std::io::Read;
-use tower::ServiceExt;
+
+const SAVINGS: &str = "/api/v1/canvas/rtk-savings";
 
 fn observation(id: &str, input_bytes: usize, output_bytes: usize) -> RtkObservation {
     RtkObservation {
@@ -16,71 +21,30 @@ fn observation(id: &str, input_bytes: usize, output_bytes: usize) -> RtkObservat
 
 #[tokio::test]
 async fn canvas_savings_are_authenticated_read_only_and_not_cross_canvas() {
-    let (app, pool, cookie) = test_app_authed().await;
-    let response = app
-        .clone()
-        .oneshot(get_req("/api/v1/canvas/rtk-savings", &cookie))
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let zero = body_json(response).await;
+    let (api, pool) = Api::authed().await;
+    let zero = api.get(SAVINGS).await.ok();
     assert_eq!(zero["observations"], 0);
     assert_eq!(zero["estimated_saved_tokens"], 0);
     db::record_rtk_observation(&pool, &observation("one", 5, 4))
         .await
         .unwrap();
-    let response = app
-        .clone()
-        .oneshot(get_req("/api/v1/canvas/rtk-savings", &cookie))
-        .await
-        .unwrap();
-    let body = body_json(response).await;
+    let body = api.get(SAVINGS).await.ok();
     assert_eq!(body["observations"], 1);
     assert_eq!(body["estimated_saved_tokens"], 1);
     assert_eq!(body["canvas_id"], zero["canvas_id"]);
-    let response = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/api/v1/canvas/rtk-savings")
-                .body(Body::empty())
-                .unwrap(),
-        )
+    Api::anon(&api.app)
+        .get(SAVINGS)
         .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-    let response = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/v1/canvas/rtk-savings")
-                .header("Cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
-    let (other_app, _, other_cookie) = test_app_authed().await;
-    let other = body_json(
-        other_app
-            .oneshot(get_req("/api/v1/canvas/rtk-savings", &other_cookie))
-            .await
-            .unwrap(),
-    )
-    .await;
+        .is(StatusCode::UNAUTHORIZED);
+    let reply = api.call(Method::POST, SAVINGS, None).await;
+    reply.is(StatusCode::METHOD_NOT_ALLOWED);
+
+    let (other, _) = Api::authed().await;
+    let other = other.get(SAVINGS).await.body;
     assert_ne!(other["canvas_id"], body["canvas_id"]);
     assert_eq!(other["observations"], 0);
-    sqlx::query("DROP TABLE rtk_observations")
-        .execute(&pool)
-        .await
-        .unwrap();
-    let response = app
-        .oneshot(get_req("/api/v1/canvas/rtk-savings", &cookie))
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    exec(&pool, "DROP TABLE rtk_observations", &[]).await;
+    api.get(SAVINGS).await.is(StatusCode::INTERNAL_SERVER_ERROR);
 }
 
 #[tokio::test]
@@ -113,11 +77,7 @@ async fn duplicate_observations_are_idempotent_and_rounding_is_per_execution() {
         (3, 14, 11, 2)
     );
     let agent = create_test_agent(&pool, "discarded", None).await;
-    sqlx::query("DELETE FROM agents WHERE id = ?")
-        .bind(&agent.id)
-        .execute(&pool)
-        .await
-        .unwrap();
+    exec(&pool, "DELETE FROM agents WHERE id = ?", &[&agent.id]).await;
     assert_eq!(db::get_canvas_rtk_savings(&pool).await.unwrap(), total);
     db::record_rtk_observation(&pool, &observation("invalid-reduction", 4, 4))
         .await
@@ -125,35 +85,55 @@ async fn duplicate_observations_are_idempotent_and_rounding_is_per_execution() {
     assert_eq!(db::get_canvas_rtk_savings(&pool).await.unwrap(), total);
 }
 
-#[tokio::test]
-async fn canvas_savings_survive_export_import_and_restart() {
-    let directory = tempfile::tempdir().unwrap();
-    let mut config = saturn::config::DatabaseConfig {
-        path: directory.path().join("original.db").display().to_string(),
+/// A file-backed canvas database at `dir/name`, migrated.
+async fn canvas_db(dir: &std::path::Path, name: &str) -> (SqlitePool, DatabaseConfig) {
+    let config = DatabaseConfig {
+        path: dir.join(name).display().to_string(),
         ..Default::default()
     };
     let pool = db::create_pool(&config).await.unwrap();
     db::run_migrations(&pool).await.unwrap();
-    db::record_rtk_observation(&pool, &observation("persisted", 500, 4))
-        .await
-        .unwrap();
-    let before = db::get_canvas_rtk_savings(&pool).await.unwrap();
-    let (mut spool, _) = saturn::backup::export_bundle(&pool, &config.path, None, "default")
+    (pool, config)
+}
+
+/// Exports `pool`, closes it, and imports the bundle at `dir/name`, migrated.
+async fn reimport(
+    pool: SqlitePool,
+    from: &DatabaseConfig,
+    dir: &std::path::Path,
+    name: &str,
+) -> SqlitePool {
+    let (mut spool, _) = saturn::backup::export_bundle(&pool, &from.path, None, "default")
         .await
         .unwrap();
     let mut bundle = Vec::new();
     spool.read_to_end(&mut bundle).unwrap();
     pool.close().await;
+    let to = DatabaseConfig {
+        path: dir.join(name).display().to_string(),
+        ..Default::default()
+    };
+    saturn::backup::stage_import(bundle, &to.path, None, 64 * 1024 * 1024)
+        .await
+        .unwrap();
+    assert!(saturn::backup::apply_staged(&to.path).unwrap());
+    let imported = db::create_pool(&to).await.unwrap();
+    db::run_migrations(&imported).await.unwrap();
+    imported
+}
+
+#[tokio::test]
+async fn canvas_savings_survive_export_import_and_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let (pool, config) = canvas_db(dir.path(), "original.db").await;
+    db::record_rtk_observation(&pool, &observation("persisted", 500, 4))
+        .await
+        .unwrap();
+    let before = db::get_canvas_rtk_savings(&pool).await.unwrap();
+    let imported = reimport(pool, &config, dir.path(), "imported.db").await;
     let reopened = db::create_pool(&config).await.unwrap();
     assert_eq!(db::get_canvas_rtk_savings(&reopened).await.unwrap(), before);
     reopened.close().await;
-    config.path = directory.path().join("imported.db").display().to_string();
-    saturn::backup::stage_import(bundle, &config.path, None, 64 * 1024 * 1024)
-        .await
-        .unwrap();
-    assert!(saturn::backup::apply_staged(&config.path).unwrap());
-    let imported = db::create_pool(&config).await.unwrap();
-    db::run_migrations(&imported).await.unwrap();
     assert_eq!(db::get_canvas_rtk_savings(&imported).await.unwrap(), before);
     db::record_rtk_observation(&imported, &observation("persisted", 500, 4))
         .await
@@ -163,27 +143,10 @@ async fn canvas_savings_survive_export_import_and_restart() {
 
 #[tokio::test]
 async fn old_canvas_bundle_migrates_to_a_new_zero_estimate() {
-    let directory = tempfile::tempdir().unwrap();
-    let mut config = saturn::config::DatabaseConfig {
-        path: directory.path().join("old.db").display().to_string(),
-        ..Default::default()
-    };
-    let pool = db::create_pool(&config).await.unwrap();
-    db::run_migrations(&pool).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (pool, config) = canvas_db(dir.path(), "old.db").await;
     sqlx::raw_sql("DROP TABLE rtk_observations; DROP TABLE rtk_canvas; DELETE FROM schema_migrations WHERE id = 24;").execute(&pool).await.unwrap();
-    let (mut spool, _) = saturn::backup::export_bundle(&pool, &config.path, None, "default")
-        .await
-        .unwrap();
-    let mut archive = Vec::new();
-    spool.read_to_end(&mut archive).unwrap();
-    pool.close().await;
-    config.path = directory.path().join("new.db").display().to_string();
-    saturn::backup::stage_import(archive, &config.path, None, 64 * 1024 * 1024)
-        .await
-        .unwrap();
-    assert!(saturn::backup::apply_staged(&config.path).unwrap());
-    let imported = db::create_pool(&config).await.unwrap();
-    db::run_migrations(&imported).await.unwrap();
+    let imported = reimport(pool, &config, dir.path(), "new.db").await;
     let total = db::get_canvas_rtk_savings(&imported).await.unwrap();
     assert!(!total.canvas_id.is_empty());
     assert_eq!(total.observations, 0);
@@ -224,11 +187,7 @@ async fn interrupted_migration_retries_preserve_canvas_and_observations() {
         );
         db::run_migrations(&pool).await.unwrap();
         assert_eq!(db::get_canvas_rtk_savings(&pool).await.unwrap(), after);
-        let receipt: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM schema_migrations WHERE id = 24")
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-        assert_eq!(receipt, 1);
+        let receipts = "SELECT COUNT(*) FROM schema_migrations WHERE id = 24";
+        assert_eq!(scalar::<i64>(&pool, receipts, &[]).await, 1);
     }
 }

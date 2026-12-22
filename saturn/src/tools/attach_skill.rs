@@ -5,7 +5,7 @@
 //! deny-list with a scout carve-out.
 
 use super::create_skill::resolve_author;
-use super::{ToolContext, ToolResult};
+use super::{Args, ToolContext, ToolOut};
 use crate::db::{self, AttachedBy};
 use crate::events::{self, SystemEvent};
 use genai::chat::Tool;
@@ -28,23 +28,22 @@ pub fn tool() -> Tool {
         }))
 }
 
-pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
+pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolOut {
     if !ctx.skills.enabled {
-        return ToolResult::Error("Skill system is disabled on this canvas.".into());
+        return Err("Skill system is disabled on this canvas.".into());
     }
-    let Some(name) = args.get("name").and_then(|v| v.as_str()) else {
-        return ToolResult::Error("Missing 'name' (the skill to attach).".into());
-    };
-
-    match db::get_skill(ctx.pool, name).await {
-        Ok(Some(_)) => {}
-        Ok(None) => {
-            return ToolResult::Error(format!(
-                "No skill named '{}'. Use `browse_skills` to see what's available.",
-                name
-            ));
-        }
-        Err(e) => return ToolResult::Error(format!("DB error looking up skill: {}", e)),
+    let name = args
+        .opt_str("name")
+        .ok_or("Missing 'name' (the skill to attach).")?;
+    let found = db::get_skill(ctx.pool, name)
+        .await
+        .map_err(|e| format!("DB error looking up skill: {}", e))?;
+    if found.is_none() {
+        return Err(format!(
+            "No skill named '{}'. Use `browse_skills` to see what's available.",
+            name
+        )
+        .into());
     }
 
     let target = resolve_author(ctx.is_skill_scout, ctx.agent_id, ctx.ephemeral_parent_id);
@@ -63,39 +62,37 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     if ctx.is_skill_scout
         && crate::interrupt::terminal_signal_pending(ctx.interrupt_map, ctx.agent_id)
     {
-        return ToolResult::Error("Skill scout turn was stopped.".into());
+        return Err("Skill scout turn was stopped.".into());
     }
     let attached = if ctx.is_skill_scout {
-        match db::scout_attach_skill(ctx.pool, ctx.agent_id, target, name, now).await {
-            Ok(Some(changed)) => Ok(changed),
-            Ok(None) => return ToolResult::Error("Skill scout run is no longer active.".into()),
-            Err(e) => Err(e),
-        }
+        db::scout_attach_skill(ctx.pool, ctx.agent_id, target, name, now)
+            .await
+            .map_err(|e| format!("DB error attaching skill: {}", e))?
+            .ok_or("Skill scout run is no longer active.")?
     } else {
-        db::attach_skill(ctx.pool, target, name, attached_by, now).await
+        db::attach_skill(ctx.pool, target, name, attached_by, now)
+            .await
+            .map_err(|e| format!("DB error attaching skill: {}", e))?
     };
-    match attached {
-        Ok(true) => {
-            events::emit(
-                ctx.events,
-                SystemEvent::SkillAttached {
-                    agent_id: target.to_string(),
-                    skill_name: name.to_string(),
-                    attached_by: attached_by.as_str().to_string(),
-                },
-            );
-            info!(agent_id = %target, skill = %name, by = attached_by.as_str(), "attach_skill: attached");
-            ToolResult::Success(json!({
-                "status": "attached",
-                "skill": name,
-                "note": "Pinned into the SKILLS prompt section; visible there after the next \
-                         compaction. Invocable via `use_skill` right away."
-            }))
-        }
-        Ok(false) => ToolResult::Success(json!({
+    if !attached {
+        return Ok(json!({
             "status": "already_attached",
             "skill": name,
-        })),
-        Err(e) => ToolResult::Error(format!("DB error attaching skill: {}", e)),
+        }));
     }
+    events::emit(
+        ctx.events,
+        SystemEvent::SkillAttached {
+            agent_id: target.to_string(),
+            skill_name: name.to_string(),
+            attached_by: attached_by.as_str().to_string(),
+        },
+    );
+    info!(agent_id = %target, skill = %name, by = attached_by.as_str(), "attach_skill: attached");
+    Ok(json!({
+        "status": "attached",
+        "skill": name,
+        "note": "Pinned into the SKILLS prompt section; visible there after the next \
+                 compaction. Invocable via `use_skill` right away."
+    }))
 }

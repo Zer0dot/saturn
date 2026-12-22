@@ -6,11 +6,9 @@
 mod guide;
 pub(crate) use guide::validated_guide;
 
-use super::create_mcp_integration::{
-    check_mcp_name_free, clash_note, clashing_tool_names, mcp_name,
-};
+use super::create_mcp_integration::{check_mcp_name_free, connected_tools, mcp_name};
 use super::integration_auth::{create_attached_integration, request_integration_credential};
-use super::{ToolContext, ToolResult};
+use super::{Args, ToolContext, ToolOut, ToolResult};
 use crate::api::integrations::{CredentialStatus, McpServerKind, McpStatus};
 use crate::db;
 use crate::events::{self, IntegrationActor, SystemEvent};
@@ -70,8 +68,8 @@ pub async fn exec(
     ctx: &ToolContext<'_>,
     args: &Value,
     activity: Option<&mut super::ToolActivity>,
-) -> ToolResult {
-    create(ctx, args, activity, None).await
+) -> ToolOut {
+    connect(ctx, args, activity, None).await
 }
 
 pub(super) async fn create(
@@ -80,59 +78,52 @@ pub(super) async fn create(
     activity: Option<&mut super::ToolActivity>,
     catalog_slug: Option<&str>,
 ) -> ToolResult {
-    let name = match mcp_name(args) {
-        Ok(n) => n,
-        Err(msg) => return ToolResult::Error(msg),
-    };
-    let raw_url = match args.get("url").and_then(|v| v.as_str()) {
+    connect(ctx, args, activity, catalog_slug).await.into()
+}
+
+async fn connect(
+    ctx: &ToolContext<'_>,
+    args: &Value,
+    activity: Option<&mut super::ToolActivity>,
+    catalog_slug: Option<&str>,
+) -> ToolOut {
+    let name = mcp_name(args)?;
+    let raw_url = match args.opt_str("url") {
         Some(u) if !u.trim().is_empty() => u.trim(),
-        _ => return ToolResult::Error("Missing or empty 'url'".into()),
+        _ => return Err("Missing or empty 'url'".into()),
     };
-    let (url, url_names) = match validate_url(raw_url) {
-        Ok(v) => v,
-        Err(msg) => return ToolResult::Error(format!("url rejected: {msg}")),
-    };
-    let bearer = match args.get("auth").and_then(|v| v.as_str()).unwrap_or("oauth") {
+    let (url, url_names) = validate_url(raw_url).map_err(|msg| format!("url rejected: {msg}"))?;
+    let bearer = match args.opt_str("auth").unwrap_or("oauth") {
         "oauth" => false,
         "bearer" => true,
-        other => {
-            return ToolResult::Error(format!("auth must be 'oauth' or 'bearer', got '{other}'"))
-        }
+        other => return Err(format!("auth must be 'oauth' or 'bearer', got '{other}'").into()),
     };
     let guide = match args.get("oauth_guide") {
         None => None,
-        Some(_) if bearer => return ToolResult::Error("oauth_guide requires OAuth".into()),
-        Some(value) if catalog_slug.is_some() => match validated_guide(value) {
-            Ok(guide) => Some(guide),
-            Err(msg) => return ToolResult::Error(msg),
-        },
+        Some(_) if bearer => return Err("oauth_guide requires OAuth".into()),
+        Some(value) if catalog_slug.is_some() => Some(validated_guide(value)?),
         Some(value) => {
-            let guide = match validated_guide(value) {
-                Ok(g) => g,
-                Err(msg) => return ToolResult::Error(msg),
-            };
-            match db::update_pending_mcp_guide(ctx.pool, ctx.agent_id, name, &url, &guide).await {
-                Ok(Some(id)) => {
-                    events::emit(
-                        ctx.events,
-                        SystemEvent::IntegrationUpdated {
-                            id: id.clone(),
-                            agent_id: ctx.agent_id.to_string(),
-                            kind: "mcp".into(),
-                            fields_changed: vec!["oauth_guide".into()],
-                            by: IntegrationActor::Agent(ctx.agent_id.to_string()),
-                        },
-                    );
-                    return needs_authorization(name, id, activity);
-                }
-                Ok(None) => Some(guide),
-                Err(e) => return ToolResult::Error(format!("Failed to update OAuth guide: {e}")),
+            let guide = validated_guide(value)?;
+            let pending = db::update_pending_mcp_guide(ctx.pool, ctx.agent_id, name, &url, &guide)
+                .await
+                .map_err(|e| format!("Failed to update OAuth guide: {e}"))?;
+            if let Some(id) = pending {
+                events::emit(
+                    ctx.events,
+                    SystemEvent::integration_updated(
+                        id.clone(),
+                        ctx.agent_id,
+                        "mcp",
+                        ["oauth_guide"],
+                        IntegrationActor::Agent(ctx.agent_id.to_string()),
+                    ),
+                );
+                return Ok(needs_authorization(name, id, activity));
             }
+            Some(guide)
         }
     };
-    if let Err(msg) = check_mcp_name_free(ctx, name).await {
-        return ToolResult::Error(msg);
-    }
+    check_mcp_name_free(ctx, name).await?;
 
     let mut secrets: Vec<String> = Vec::new();
     if bearer {
@@ -156,29 +147,22 @@ pub(super) async fn create(
     if let Some(guide) = guide {
         config["oauth_guide"] = guide;
     }
-    let integration = match create_attached_integration(
+    let integration = create_attached_integration(
         ctx.pool,
         ctx.events,
         db::NewAttachedIntegration::by_agent("mcp", name, &config.to_string(), ctx.agent_id),
         IntegrationActor::Agent(ctx.agent_id.to_string()),
     )
     .await
-    {
-        Ok(i) => i,
-        Err(e) => return ToolResult::Error(format!("Failed to create integration row: {e}")),
-    };
+    .map_err(|e| format!("Failed to create integration row: {e}"))?;
 
     if pending {
-        let agent_title = match db::get_agent(ctx.pool, ctx.agent_id).await {
-            Ok(Some(a)) => a.title,
-            _ => ctx.agent_id.to_string(),
-        };
+        let agent_title = ctx.agent_title().await;
         let mut callbacks = Vec::with_capacity(secrets.len());
         for secret in &secrets {
             let question = if secret == BEARER_ENV {
                 let hint = args
-                    .get("token_prompt")
-                    .and_then(|v| v.as_str())
+                    .opt_str("token_prompt")
                     .unwrap_or("the server's API token");
                 format!(
                     "Provide bearer token `{BEARER_ENV}` for remote MCP server '{name}' \
@@ -196,7 +180,7 @@ pub(super) async fn create(
                      the agent: {hint}"
                 )
             };
-            match request_integration_credential(
+            let callback_id = request_integration_credential(
                 ctx.pool,
                 ctx.events,
                 ctx.agent_id,
@@ -206,14 +190,10 @@ pub(super) async fn create(
                 question,
             )
             .await
-            {
-                Ok(callback_id) => {
-                    callbacks.push(json!({"callback_id": callback_id, "name": secret}))
-                }
-                Err(e) => return ToolResult::Error(format!("Failed to request '{secret}': {e}")),
-            }
+            .map_err(|e| format!("Failed to request '{secret}': {e}"))?;
+            callbacks.push(json!({"callback_id": callback_id, "name": secret}));
         }
-        return ToolResult::Success(json!({
+        return Ok(json!({
             "status": McpStatus::PendingCredentials,
             "integration_id": integration.id,
             "pending_credentials": callbacks,
@@ -225,10 +205,9 @@ pub(super) async fn create(
         }));
     }
 
-    let spec = match remote::spec_from_row(ctx.pool, ctx.credential_key, &integration).await {
-        Ok(spec) => spec,
-        Err(e) => return ToolResult::Error(format!("Failed to prepare remote server: {e}")),
-    };
+    let spec = remote::spec_from_row(ctx.pool, ctx.credential_key, &integration)
+        .await
+        .map_err(|e| format!("Failed to prepare remote server: {e}"))?;
     let result = if activity.is_some() {
         ctx.mcp.register_remote_for_tool(spec).await
     } else {
@@ -236,30 +215,24 @@ pub(super) async fn create(
     };
     match result {
         Ok(tools) => {
-            let rows = crate::db::get_integrations_for_agent(ctx.pool, ctx.agent_id)
-                .await
-                .unwrap_or_default();
-            let clashes = clashing_tool_names(ctx.mcp, &rows, &integration).await;
-            let names: Vec<String> = tools
-                .iter()
-                .map(|t| format!("mcp_{}_{}", name, t.name))
-                .filter(|n| !clashes.contains(n))
-                .collect();
-            ToolResult::Success(json!({
+            let (names, clash_note) = connected_tools(ctx, &integration, &tools).await;
+            Ok(json!({
                 "status": McpStatus::Connected,
                 "integration_id": integration.id,
                 "tool_names": names,
                 "note": format!(
-                    "Remote MCP integration '{name}' connected; its tools are callable now.{}",
-                    clash_note(&clashes)
+                    "Remote MCP integration '{name}' connected; its tools are callable now.{clash_note}"
                 ),
             }))
         }
-        Err(McpError::NeedsAuthorization(_)) => needs_authorization(name, integration.id, activity),
-        Err(e) => ToolResult::Error(format!(
+        Err(McpError::NeedsAuthorization(_)) => {
+            Ok(needs_authorization(name, integration.id, activity))
+        }
+        Err(e) => Err(format!(
             "Remote MCP integration '{name}' was created but did not connect yet: {e}. \
              Saturn keeps retrying in the background; its tools appear once it connects."
-        )),
+        )
+        .into()),
     }
 }
 
@@ -267,18 +240,18 @@ fn needs_authorization(
     name: &str,
     id: String,
     activity: Option<&mut super::ToolActivity>,
-) -> ToolResult {
+) -> Value {
     let note = if let Some(activity) = activity {
         activity.awaiting_authorization.push(id.clone());
         format!("{name} needs the user to authorize it in chat. End your turn; Saturn will let you know when it connects.")
     } else {
         remote::needs_authorization_message(name)
     };
-    ToolResult::Success(json!({
+    json!({
         "status": McpStatus::NeedsAuthorization,
         "integration_id": id,
         "note": note,
-    }))
+    })
 }
 
 #[cfg(test)]

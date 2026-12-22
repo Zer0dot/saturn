@@ -1,7 +1,7 @@
 use super::auth::CurrentUser;
 use super::{
     db_error, ensure_agent_exists, error_response, require_live_agent,
-    validate_attachments_in_uploads_dir, validate_pagination, AppState,
+    validate_attachments_in_uploads_dir, validate_pagination, ApiError, AppState,
 };
 use crate::db::{self, CallbackStatus, CredentialPurpose, MessageSender, MessageType, User};
 use crate::events::{self, SystemEvent};
@@ -50,29 +50,20 @@ pub struct MessagePayload {
 }
 
 /// Bad uploads-dir config → 500; bad client paths → 400.
-fn validate_attachments(
-    attachments: &[String],
-    upload_dir: &str,
-) -> Result<(), (StatusCode, String)> {
+fn validate_attachments(attachments: &[String], upload_dir: &str) -> Result<(), ApiError> {
     validate_attachments_in_uploads_dir(attachments, upload_dir).map_err(|msg| {
         let status = if msg == "Upload directory not configured" {
             StatusCode::INTERNAL_SERVER_ERROR
         } else {
             StatusCode::BAD_REQUEST
         };
-        (status, msg)
+        ApiError::new(status, "invalid_attachment", msg)
     })
 }
 
-/// Whether `purpose` is a known credential kind (`CredentialPurpose::parse`).
-fn purpose_is_credential(purpose: Option<&str>) -> bool {
-    purpose.and_then(CredentialPurpose::parse).is_some()
-}
-
-/// Log preview for callback responses: credential answers are redacted
-/// (logs sit outside the at-rest encrypt boundary); others get a 200-char preview.
+/// Credential answers are redacted: logs sit outside the at-rest encryption.
 fn callback_payload_log_preview(purpose: Option<&str>, payload: &str) -> String {
-    if purpose_is_credential(purpose) {
+    if purpose.and_then(CredentialPurpose::parse).is_some() {
         "[credential redacted]".to_string()
     } else {
         truncate(payload, 200)
@@ -176,34 +167,23 @@ async fn get_inbox(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Query(query): Query<InboxQuery>,
-) -> Response {
-    if let Err(resp) = ensure_agent_exists(&state, &id).await {
-        return resp;
-    }
-
-    match db::get_agent_inbox(&state.pool, &id, query.include_processed).await {
-        Ok(messages) => Json(messages).into_response(),
-        Err(e) => db_error(e),
-    }
+) -> Result<Json<Vec<db::Message>>, ApiError> {
+    ensure_agent_exists(&state, &id).await?;
+    let messages = db::get_agent_inbox(&state.pool, &id, query.include_processed).await?;
+    Ok(Json(messages))
 }
 
 async fn get_outbox(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Query(query): Query<OutboxQuery>,
-) -> Response {
+) -> Result<Response, ApiError> {
     if let Err(resp) = validate_pagination(query.limit, query.offset) {
-        return resp;
+        return Ok(resp);
     }
-
-    if let Err(resp) = ensure_agent_exists(&state, &id).await {
-        return resp;
-    }
-
-    match db::get_agent_outbox(&state.pool, &id, query.limit, query.offset).await {
-        Ok(messages) => Json(messages).into_response(),
-        Err(e) => db_error(e),
-    }
+    ensure_agent_exists(&state, &id).await?;
+    let messages = db::get_agent_outbox(&state.pool, &id, query.limit, query.offset).await?;
+    Ok(Json(messages).into_response())
 }
 
 async fn post_inbox(
@@ -245,11 +225,7 @@ async fn post_priority(
 }
 
 fn callback_already_resolved() -> Response {
-    error_response(
-        StatusCode::CONFLICT,
-        "callback_already_resolved",
-        "Callback is already resolved",
-    )
+    ApiError::conflict("callback_already_resolved", "Callback is already resolved").into_response()
 }
 
 fn emit_callback_fulfilled(state: &AppState, callback: &db::Callback, answer: &str) {
@@ -261,6 +237,25 @@ fn emit_callback_fulfilled(state: &AppState, callback: &db::Callback, answer: &s
             options: callback.options.clone().unwrap_or_default(),
         },
     );
+}
+
+fn callback_delivered(
+    state: &AppState,
+    message: &db::Message,
+    callback_id: &str,
+    purpose: Option<&str>,
+    payload: &str,
+) -> Response {
+    tracing::info!(
+        target: "saturn::api",
+        agent_id = %message.to_agent,
+        message_id = %message.id,
+        callback_id = %callback_id,
+        payload_preview = %callback_payload_log_preview(purpose, payload),
+        "User callback response received via HTTP API"
+    );
+    events::emit_message_sent(&state.events, message);
+    (StatusCode::CREATED, Json(message)).into_response()
 }
 
 async fn decline_credential(
@@ -310,10 +305,8 @@ async fn post_message_impl(
     }
 
     if !body.attachments.is_empty() {
-        if let Err((status, msg)) =
-            validate_attachments(&body.attachments, &state.config.uploads.dir)
-        {
-            return error_response(status, "invalid_attachment", &msg);
+        if let Err(error) = validate_attachments(&body.attachments, &state.config.uploads.dir) {
+            return error.into_response();
         }
     }
 
@@ -322,11 +315,7 @@ async fn post_message_impl(
             .await;
     }
 
-    let atts = if body.attachments.is_empty() {
-        None
-    } else {
-        Some(body.attachments.as_slice())
-    };
+    let atts = (!body.attachments.is_empty()).then_some(body.attachments.as_slice());
     let sender = MessageSender::User(user.id.clone());
     let delivered = db::publish_user_message(
         &state.pool,
@@ -365,6 +354,36 @@ async fn post_message_impl(
     }
 }
 
+/// A pending user-facing callback this agent asked; a targeted one only its user.
+fn check_answerable(
+    callback: &db::Callback,
+    agent_id: &str,
+    user_id: &str,
+) -> Result<(), ApiError> {
+    if callback.to_agent.is_some() {
+        let message = "This callback is not addressed to the user";
+        return Err(ApiError::bad_request("invalid_callback", message));
+    }
+    if callback.status != CallbackStatus::Pending {
+        let message = format!("Callback is already {:?}", callback.status);
+        return Err(ApiError::conflict("callback_already_resolved", message));
+    }
+    // User/system-asker callbacks fulfill via send_message instead.
+    if !matches!(&callback.asker, MessageSender::Agent(id) if id == agent_id) {
+        let message = "Callback asker does not match the target agent";
+        return Err(ApiError::bad_request("wrong_agent", message));
+    }
+    if callback
+        .target_user_id
+        .as_deref()
+        .is_some_and(|id| id != user_id)
+    {
+        let message = "This callback is addressed to a different user";
+        return Err(ApiError::new(StatusCode::FORBIDDEN, "wrong_user", message));
+    }
+    Ok(())
+}
+
 /// Validates, fulfills, and records a user's ask_user callback response.
 async fn handle_callback_response(
     state: &AppState,
@@ -391,48 +410,9 @@ async fn handle_callback_response(
         }
         Err(e) => return db_error(e),
     };
-
-    // Must be user-facing (to_agent=NULL).
-    if callback.to_agent.is_some() {
-        return error_response(
-            StatusCode::BAD_REQUEST,
-            "invalid_callback",
-            "This callback is not addressed to the user",
-        );
+    if let Err(e) = check_answerable(&callback, agent_id, &user.id) {
+        return e.into_response();
     }
-
-    if callback.status != CallbackStatus::Pending {
-        return error_response(
-            StatusCode::CONFLICT,
-            "callback_already_resolved",
-            &format!("Callback is already {:?}", callback.status),
-        );
-    }
-
-    // Asker must be the target agent; user/system-asker callbacks fulfill via send_message.
-    let asker_agent_ok = matches!(
-        &callback.asker,
-        crate::db::MessageSender::Agent(id) if id == agent_id
-    );
-    if !asker_agent_ok {
-        return error_response(
-            StatusCode::BAD_REQUEST,
-            "wrong_agent",
-            "Callback asker does not match the target agent",
-        );
-    }
-
-    // A targeted callback may only be answered by its target user.
-    if let Some(ref target_id) = callback.target_user_id {
-        if target_id != &user.id {
-            return error_response(
-                StatusCode::FORBIDDEN,
-                "wrong_user",
-                "This callback is addressed to a different user",
-            );
-        }
-    }
-
     let credential_purpose = callback
         .purpose
         .as_deref()
@@ -458,15 +438,19 @@ async fn handle_callback_response(
         .map(CredentialPurpose::agent_history_hint)
         .unwrap_or(payload);
     let sender = MessageSender::User(user.id.clone());
-    let framed_payload = frame_ask_user_answer(
-        callback.question.as_deref(),
-        callback.options.as_deref(),
-        callback.sub_questions.as_deref(),
-        public_answer,
-        public_purpose,
-    );
+    // Frames with the original question so the agent can disambiguate a lost tool_call.
+    let frame = |answer: &str| {
+        frame_ask_user_answer(
+            callback.question.as_deref(),
+            callback.options.as_deref(),
+            callback.sub_questions.as_deref(),
+            answer,
+            public_purpose,
+        )
+    };
     let atts = (!attachments.is_empty()).then_some(attachments);
     if public_purpose.is_none() {
+        let framed_payload = frame(public_answer);
         let delivery = db::CallbackInboxDelivery {
             sender: &sender,
             recipient: agent_id,
@@ -507,30 +491,10 @@ async fn handle_callback_response(
                     stopped,
                 )
                 .await;
-                events::emit(
-                    &state.events,
-                    SystemEvent::CallbackFulfilled {
-                        id: callback_id.to_string(),
-                        response: public_answer.to_string(),
-                        options: callback.options.clone().unwrap_or_default(),
-                    },
-                );
-                tracing::info!(
-                    target: "saturn::api",
-                    agent_id = %agent_id,
-                    message_id = %message.id,
-                    callback_id = %callback_id,
-                    payload_preview = %callback_payload_log_preview(None, payload),
-                    "User callback response received via HTTP API"
-                );
-                events::emit_message_sent(&state.events, &message);
-                (StatusCode::CREATED, Json(message)).into_response()
+                emit_callback_fulfilled(state, &callback, public_answer);
+                callback_delivered(state, &message, callback_id, None, payload)
             }
-            Ok(None) => error_response(
-                StatusCode::CONFLICT,
-                "callback_already_resolved",
-                "Callback is already resolved",
-            ),
+            Ok(None) => callback_already_resolved(),
             Ok(Some(
                 db::CallbackAnswerPublication::RecipientGone
                 | db::CallbackAnswerPublication::Direct,
@@ -542,7 +506,6 @@ async fn handle_callback_response(
             Err(response) => response,
         };
     }
-    // The guard spans hooks, not a SQLite or interrupt mutex.
     // A repo-grant approval by someone who may not grant is answered with
     // the refusal instead, decided before anything is written.
     let refusal = if callback.purpose.as_deref() == Some(crate::tools::request_github_repo::PURPOSE)
@@ -555,6 +518,7 @@ async fn handle_callback_response(
         None
     };
     let mut public_answer = refusal.unwrap_or(public_answer);
+    // The guard spans hooks, not a SQLite or interrupt mutex.
     let _publication = crate::callback_delivery::UserAnswerGuard::new(agent_id);
     let credential_outcome =
         if let Some(purpose @ (CredentialPurpose::Mcp | CredentialPurpose::Watcher)) =
@@ -602,41 +566,24 @@ async fn handle_callback_response(
     if let Err(resp) = credential_outcome {
         return resp;
     }
-
-    // Non-credential hook (answer not redacted): records the per-agent GitHub repo grant.
-    if callback.purpose.as_deref() == Some(crate::tools::request_github_repo::PURPOSE) {
-        if let Err(resp) =
+    // GitHub reads the public (maybe refused) answer; others the raw payload.
+    let granted = match callback.purpose.as_deref() {
+        Some(crate::tools::request_github_repo::PURPOSE) => {
             github_grant::handle_github_repo_grant(state, agent_id, &callback, public_answer).await
-        {
-            return resp;
         }
-    }
-
-    // Same shape: records the per-agent private-host grant on approval.
-    if callback.purpose.as_deref() == Some(crate::tools::request_private_host::PURPOSE) {
-        if let Err(resp) =
+        Some(crate::tools::request_private_host::PURPOSE) => {
             private_host_grant::handle_private_host_grant(state, agent_id, &callback, payload).await
-        {
-            return resp;
         }
-    }
-    if callback.purpose.as_deref() == Some(crate::mcp::command_allowlist::PURPOSE) {
-        if let Err(resp) =
+        Some(crate::mcp::command_allowlist::PURPOSE) => {
             mcp_command_grant::handle_mcp_command_grant(state, &callback, payload).await
-        {
-            return resp;
         }
+        _ => Ok(()),
+    };
+    if let Err(resp) = granted {
+        return resp;
     }
 
-    // Frames with the original question so the agent can disambiguate a lost tool_call.
-    let framed_payload = frame_ask_user_answer(
-        callback.question.as_deref(),
-        callback.options.as_deref(),
-        callback.sub_questions.as_deref(),
-        public_answer,
-        callback.purpose.as_deref(),
-    );
-    let sender = MessageSender::User(user.id.clone());
+    let framed_payload = frame(public_answer);
     // Answers get priority treatment: wake a mid-turn asker. Signal BEFORE
     // creating the message (same dispatcher race as post_message_impl).
     crate::interrupt::signal(
@@ -655,18 +602,7 @@ async fn handle_callback_response(
     )
     .await
     {
-        Ok(msg) => {
-            tracing::info!(
-                target: "saturn::api",
-                agent_id = %agent_id,
-                message_id = %msg.id,
-                callback_id = %callback_id,
-                payload_preview = %callback_payload_log_preview(callback.purpose.as_deref(), payload),
-                "User callback response received via HTTP API"
-            );
-            events::emit_message_sent(&state.events, &msg);
-            (StatusCode::CREATED, Json(msg)).into_response()
-        }
+        Ok(message) => callback_delivered(state, &message, callback_id, public_purpose, payload),
         Err(e) => db_error(e),
     }
 }
@@ -674,49 +610,39 @@ async fn handle_callback_response(
 async fn delete_message(
     State(state): State<AppState>,
     Path((agent_id, msg_id)): Path<(String, String)>,
-) -> Response {
-    let msg = match db::get_message(&state.pool, &msg_id).await {
-        Ok(Some(m)) => m,
-        Ok(None) => return error_response(StatusCode::NOT_FOUND, "not_found", "Message not found"),
-        Err(e) => return db_error(e),
-    };
-
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let msg = db::get_message(&state.pool, &msg_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("not_found", "Message not found"))?;
     if msg.to_agent != agent_id {
-        return error_response(
+        return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "wrong_agent",
             "Message does not belong to this agent's inbox",
-        );
+        ));
     }
-
     if msg.processed {
-        return error_response(
-            StatusCode::CONFLICT,
+        return Err(ApiError::conflict(
             "already_processed",
             "Cannot delete an already processed message",
-        );
+        ));
     }
-
-    match db::delete_unprocessed_message(&state.pool, &msg_id).await {
-        Ok(true) => {
-            let _ = apply_inbox_message_cascade(&state, &msg).await;
-            events::emit(
-                &state.events,
-                SystemEvent::MessageDeleted {
-                    id: msg_id.clone(),
-                    agent_id: agent_id.clone(),
-                    reason: "user_deleted".to_string(),
-                },
-            );
-            Json(serde_json::json!({ "deleted": true })).into_response()
-        }
-        Ok(false) => error_response(
-            StatusCode::CONFLICT,
+    if !db::delete_unprocessed_message(&state.pool, &msg_id).await? {
+        return Err(ApiError::conflict(
             "already_processed",
             "Message was processed before it could be deleted",
-        ),
-        Err(e) => db_error(e),
+        ));
     }
+    apply_inbox_message_cascade(&state, &msg).await;
+    events::emit(
+        &state.events,
+        SystemEvent::MessageDeleted {
+            id: msg_id,
+            agent_id,
+            reason: "user_deleted".to_string(),
+        },
+    );
+    Ok(Json(serde_json::json!({ "deleted": true })))
 }
 
 /// Outcome of the inbox-delete cascade; shared by single- and bulk-delete.
@@ -848,76 +774,121 @@ pub(crate) async fn clear_inbox_inner(
     Ok(outcome)
 }
 
-async fn clear_inbox(State(state): State<AppState>, Path(agent_id): Path<String>) -> Response {
-    if let Err(resp) = ensure_agent_exists(&state, &agent_id).await {
-        return resp;
-    }
-
-    let outcome = match clear_inbox_inner(&state, &agent_id).await {
-        Ok(o) => o,
-        Err(e) => return db_error(e),
-    };
-
-    Json(serde_json::json!({
+async fn clear_inbox(
+    State(state): State<AppState>,
+    Path(agent_id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    ensure_agent_exists(&state, &agent_id).await?;
+    let outcome = clear_inbox_inner(&state, &agent_id).await?;
+    Ok(Json(serde_json::json!({
         "deleted": outcome.deleted,
         "callbacks_failed": outcome.callbacks_failed,
         "auto_terminated_forks": outcome.auto_terminated_forks,
-    }))
-    .into_response()
+    })))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn callback_payload_log_preview_redacts_integration_credential() {
-        assert_eq!(
-            callback_payload_log_preview(Some("integration_credential"), "sk-secret-token-xyz"),
-            "[credential redacted]"
-        );
+    #[tokio::test]
+    async fn attachments_outside_uploads_dir_never_reach_the_inbox() {
+        let uploads = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let inside = uploads.path().join("ok.txt");
+        let stray = outside.path().join("secret.txt");
+        std::fs::write(&inside, "ok").unwrap();
+        std::fs::write(&stray, "secret").unwrap();
+        let uploads_dir = uploads.path().display().to_string();
+        let outside_name = outside.path().file_name().unwrap().to_str().unwrap();
+        let traversal = format!("{uploads_dir}/../{outside_name}/secret.txt");
+        assert!(validate_attachments(&[inside.display().to_string()], &uploads_dir).is_ok());
+        let mut state = crate::api::demos::app_state().await;
+        let agent = crate::test_support::agent(&state.pool, "recipient").await;
+        let user = User {
+            id: "sender".into(),
+            display_name: "Sender".into(),
+            timezone: None,
+            created_at: 0,
+        };
+        let missing_dir = uploads.path().join("absent").display().to_string();
+        for (dir, attachment, status) in [
+            (
+                &uploads_dir,
+                stray.display().to_string(),
+                StatusCode::BAD_REQUEST,
+            ),
+            (&uploads_dir, traversal, StatusCode::BAD_REQUEST),
+            (
+                &uploads_dir,
+                format!("{uploads_dir}/nope.txt"),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                &missing_dir,
+                inside.display().to_string(),
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
+        ] {
+            let mut config = (*state.config).clone();
+            config.uploads.dir = dir.clone();
+            state.config = std::sync::Arc::new(config);
+            let body = MessagePayload {
+                payload: "hi".into(),
+                attachments: vec![attachment.clone()],
+                callback_id: None,
+                reservation_id: None,
+            };
+            let path = Path(agent.id.clone());
+            let response = post_inbox(
+                State(state.clone()),
+                CurrentUser(user.clone()),
+                path,
+                Json(body),
+            )
+            .await;
+            assert_eq!(response.status(), status, "{attachment}");
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["code"], "invalid_attachment", "{attachment}");
+        }
+        let inbox = db::get_agent_inbox(&state.pool, &agent.id, true)
+            .await
+            .unwrap();
+        assert!(inbox.is_empty());
     }
 
     #[test]
-    fn callback_payload_log_preview_redacts_mcp_credential() {
-        assert_eq!(
-            callback_payload_log_preview(Some("mcp_credential"), "bot-token-123"),
-            "[credential redacted]"
-        );
-    }
-
-    #[test]
-    fn callback_payload_log_preview_redacts_watcher_credential() {
-        assert_eq!(
-            callback_payload_log_preview(Some("watcher_credential"), "AKIA-aws-secret"),
-            "[credential redacted]"
-        );
-    }
-
-    #[test]
-    fn callback_payload_log_preview_preserves_non_credential_preview() {
-        assert_eq!(
-            callback_payload_log_preview(None, "the answer is yes"),
-            "the answer is yes"
-        );
-        // Unknown ≠ credential; new purposes update this fn + frame_ask_user_answer.
-        assert_eq!(
-            callback_payload_log_preview(Some("some_future_non_credential_purpose"), "hello"),
-            "hello"
-        );
-    }
-
-    #[test]
-    fn callback_payload_log_preview_truncates_long_non_credential() {
+    fn callback_payload_log_preview_redacts_only_credential_purposes() {
+        for (purpose, payload, expected) in [
+            (
+                Some("integration_credential"),
+                "sk-secret-token-xyz",
+                "[credential redacted]",
+            ),
+            (
+                Some("mcp_credential"),
+                "bot-token-123",
+                "[credential redacted]",
+            ),
+            (
+                Some("watcher_credential"),
+                "AKIA-aws-secret",
+                "[credential redacted]",
+            ),
+            (None, "the answer is yes", "the answer is yes"),
+            // Unknown is not a credential; new purposes update this table.
+            (Some("some_future_non_credential_purpose"), "hello", "hello"),
+            (Some("ask_user"), "hello", "hello"),
+            (Some(""), "hello", "hello"),
+        ] {
+            let preview = callback_payload_log_preview(purpose, payload);
+            assert_eq!(preview, expected, "{purpose:?}");
+        }
         let long = "x".repeat(500);
-        let preview = callback_payload_log_preview(None, &long);
-        // Wrap shape is util::truncate's job; we just assert "shorter than input".
-        assert!(
-            preview.len() < long.len(),
-            "non-credential preview should be truncated; got {} chars from {} input",
-            preview.len(),
-            long.len()
-        );
+        assert!(callback_payload_log_preview(None, &long).len() < long.len());
     }
 
     fn subs() -> Vec<crate::db::SubQuestion> {
@@ -931,24 +902,6 @@ mod tests {
                 options: vec![],
             },
         ]
-    }
-
-    #[test]
-    fn frame_batched_answer_pairs_each_question_to_its_answer() {
-        let payload = serde_json::json!([
-            { "question": "Which database?", "answer": "postgres" },
-            { "question": "Deploy now?", "answer": "yes" },
-        ])
-        .to_string();
-        let out = frame_batched_answer(&subs(), &payload);
-        assert!(out.contains("Which database?"));
-        assert!(out.contains("Options: postgres, sqlite"));
-        assert!(out.contains("Answer: postgres"));
-        assert!(out.contains("Deploy now?"));
-        assert!(out.contains("Answer: yes"));
-        // A free-form sub-question shows no Options line.
-        let deploy_block = out.split("Deploy now?").nth(1).unwrap();
-        assert!(!deploy_block.contains("Options:"));
     }
 
     #[test]
@@ -1016,20 +969,6 @@ mod tests {
     }
 
     #[test]
-    fn frame_ask_user_answer_routes_batches_to_batched_framing() {
-        let s = subs();
-        let payload = serde_json::json!([
-            { "question": "Which database?", "answer": "postgres" },
-            { "question": "Deploy now?", "answer": "yes" },
-        ])
-        .to_string();
-        // sub_questions present (non-empty) → batched path, ignoring scalar args.
-        let out = frame_ask_user_answer(None, None, Some(&s), &payload, None);
-        assert!(out.contains("Which database?"));
-        assert!(out.contains("Deploy now?"));
-    }
-
-    #[test]
     fn frame_ask_user_answer_empty_sub_questions_uses_scalar_path() {
         // An empty sub_questions slice must not hijack the single-question path.
         let out = frame_ask_user_answer(Some("Q?"), None, Some(&[]), "A", None);
@@ -1054,27 +993,18 @@ mod tests {
     }
 
     #[test]
-    fn frame_batched_answer_separates_entries_with_a_blank_line() {
+    fn batched_answers_pair_in_order_with_blank_line_separators() {
         let payload = serde_json::json!([
             { "question": "Which database?", "answer": "postgres" },
             { "question": "Deploy now?", "answer": "yes" },
         ])
         .to_string();
-        let out = frame_batched_answer(&subs(), &payload);
-        assert_eq!(
-            out,
+        let expected =
             "Question:\n\nWhich database?\n\nOptions: postgres, sqlite\n\nAnswer: postgres\n\n\
-             Question:\n\nDeploy now?\n\nAnswer: yes\n"
-        );
-    }
-
-    #[test]
-    fn purpose_is_credential_matches_known_purposes() {
-        assert!(purpose_is_credential(Some("integration_credential")));
-        assert!(purpose_is_credential(Some("mcp_credential")));
-        assert!(purpose_is_credential(Some("watcher_credential")));
-        assert!(!purpose_is_credential(None));
-        assert!(!purpose_is_credential(Some("ask_user")));
-        assert!(!purpose_is_credential(Some("")));
+             Question:\n\nDeploy now?\n\nAnswer: yes\n";
+        assert_eq!(frame_batched_answer(&subs(), &payload), expected);
+        // Non-empty sub_questions take the batched path, ignoring scalar args.
+        let routed = frame_ask_user_answer(Some("Q?"), None, Some(&subs()), &payload, None);
+        assert_eq!(routed, expected);
     }
 }

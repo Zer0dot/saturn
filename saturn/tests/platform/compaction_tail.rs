@@ -1,219 +1,201 @@
 //! History persistence and explicit truncation.
 
-use genai::chat::{ChatMessage, ChatRole, ContentPart, MessageContent};
-use saturn::context::format_summary_message;
+use crate::common::{
+    connections_in_use, create_test_agent, drain, fork, history_len, scalar, test_pool, wait_until,
+    WAIT_DEADLINE,
+};
+use genai::chat::{ChatMessage, ChatRole};
+use saturn::context::{count_history_tokens, force_truncate_to_budget, format_summary_message};
 use saturn::db;
-
-use crate::common::test_pool;
-
-fn user_msg(text: &str) -> ChatMessage {
-    ChatMessage {
-        role: ChatRole::User,
-        content: MessageContent::from_text(text),
-        options: None,
-    }
-}
-
-fn assistant_text(text: &str) -> ChatMessage {
-    ChatMessage {
-        role: ChatRole::Assistant,
-        content: MessageContent::from_text(text),
-        options: None,
-    }
-}
+use saturn::events::SystemEvent;
+use sqlx::SqlitePool;
+use tokio::sync::broadcast;
 
 /// Produces ~`approx_tokens` of text (cl100k_base ~1 token/word for ASCII).
 fn padding(approx_tokens: usize) -> String {
-    let word = "lorem ";
-    word.repeat(approx_tokens)
+    "lorem ".repeat(approx_tokens)
 }
 
-#[tokio::test]
-async fn prefix_compaction_remaps_live_fork_snapshots() {
-    // Seqs are AUTOINCREMENT: reinserted tail rows all sit above any
-    // pre-compaction bound, so an unremapped fork would inherit an EMPTY
-    // view. The remap must keep the fork's logical view: summary + tail
-    // rows that were within its old bound.
-    let pool = test_pool().await;
-    let parent = db::create_agent(&pool, db::NewAgent::new("remap-parent"))
-        .await
-        .unwrap();
-    for (label, m) in [
-        ("user", user_msg("u1")),
-        ("self", assistant_text("a1")),
-        ("user", user_msg("u2")),
-        ("self", assistant_text("a2")),
-        ("self", assistant_text("a3")),
-    ] {
-        db::append_history_message(&pool, &parent.id, &m, None, Some(label))
+/// Appends `rows` under `label` (`None`: `user` for user rows, else `self`)
+/// and returns the agent's own rowids.
+async fn seed(
+    pool: &SqlitePool,
+    agent_id: &str,
+    label: Option<&str>,
+    rows: &[ChatMessage],
+) -> Vec<i64> {
+    for row in rows {
+        let by_role = if row.role == ChatRole::User {
+            "user"
+        } else {
+            "self"
+        };
+        let label = label.unwrap_or(by_role);
+        db::append_history_message(pool, agent_id, row, None, Some(label))
             .await
             .unwrap();
     }
-    let rowids = db::get_own_history_rowids(&pool, &parent.id).await.unwrap();
+    db::get_own_history_rowids(pool, agent_id).await.unwrap()
+}
 
-    // Fork snapshotted up to a2 (4th row) — sees [u1, a1, u2, a2] inherited.
-    let fork = db::create_ephemeral_agent(
-        &pool,
-        "remap-fork",
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        &parent.id,
-        Some(rowids[3]),
-    )
-    .await
-    .unwrap();
-
-    // Compact keeping [a2, a3] as the tail.
-    db::replace_history_prefix_with_summary(
-        &pool,
-        &parent.id,
-        &assistant_text("summary of u1/a1/u2"),
-        rowids[3],
-    )
-    .await
-    .unwrap();
-
-    let view = db::get_history_messages(&pool, &fork.id).await.unwrap();
-    let texts: Vec<String> = view
+fn users(texts: &[String]) -> Vec<ChatMessage> {
+    texts
         .iter()
-        .map(|m| match m.content.parts().first() {
-            Some(ContentPart::Text(t)) => t.clone(),
-            other => panic!("expected text part, got {other:?}"),
-        })
-        .collect();
-    assert_eq!(
-        texts,
-        vec!["summary of u1/a1/u2".to_string(), "a2".to_string()],
-        "fork must see summary + the tail rows inside its old bound"
-    );
+        .map(|t| ChatMessage::user(t.as_str()))
+        .collect()
+}
+
+async fn texts(pool: &SqlitePool, agent_id: &str) -> Vec<String> {
+    let history = db::get_history_messages(pool, agent_id).await.unwrap();
+    history
+        .iter()
+        .map(|m| m.content.joined_texts().expect("text row"))
+        .collect()
+}
+
+async fn truncate(pool: &SqlitePool, agent_id: &str, budget: usize) -> usize {
+    force_truncate_to_budget(pool, agent_id, budget, &broadcast::channel(8).0)
+        .await
+        .unwrap()
 }
 
 #[tokio::test]
-async fn prefix_compaction_maps_pre_tail_snapshot_to_summary() {
-    // Fork bound entirely inside the summarized prefix → its view becomes
-    // just the summary, never an empty inherited slice.
-    let pool = test_pool().await;
-    let parent = db::create_agent(&pool, db::NewAgent::new("pretail-parent"))
-        .await
-        .unwrap();
-    for m in [
-        user_msg("u1"),
-        assistant_text("a1"),
-        user_msg("u2"),
-        assistant_text("a2"),
+async fn compaction_remaps_live_fork_snapshots() {
+    let (u, a) = (ChatMessage::user, ChatMessage::assistant);
+    // Seqs are AUTOINCREMENT: an unremapped bound sits below every reinserted
+    // row, so the fork would inherit an empty view.
+    for (why, label, rows, fork_at, tail_at, summary, want) in [
+        (
+            "prefix: summary + the tail rows inside the fork's old bound",
+            None,
+            vec![u("u1"), a("a1"), u("u2"), a("a2"), a("a3")],
+            3,
+            Some(3),
+            "summary of u1/a1/u2",
+            vec!["summary of u1/a1/u2", "a2"],
+        ),
+        (
+            "prefix: a pre-tail bound maps to the summary row",
+            Some("self"),
+            vec![u("u1"), a("a1"), u("u2"), a("a2")],
+            1,
+            Some(2),
+            "S",
+            vec!["S"],
+        ),
+        (
+            "whole replace: the bound maps to the summary row",
+            Some("self"),
+            vec![u("u1"), a("a1")],
+            1,
+            None,
+            "W",
+            vec!["W"],
+        ),
     ] {
-        db::append_history_message(&pool, &parent.id, &m, None, Some("self"))
-            .await
-            .unwrap();
+        let pool = test_pool().await;
+        let parent = create_test_agent(&pool, "parent", None).await;
+        let rowids = seed(&pool, &parent.id, label, &rows).await;
+        let fork = fork(&pool, "fork", &parent, Some(rowids[fork_at])).await;
+        let summary = ChatMessage::assistant(summary);
+        match tail_at {
+            Some(i) => {
+                db::replace_history_prefix_with_summary(&pool, &parent.id, &summary, rowids[i])
+                    .await
+                    .unwrap()
+            }
+            None => db::replace_history_with_summary(&pool, &parent.id, &summary)
+                .await
+                .unwrap(),
+        }
+        assert_eq!(texts(&pool, &fork.id).await, want, "{why}");
     }
-    let rowids = db::get_own_history_rowids(&pool, &parent.id).await.unwrap();
-    let fork = db::create_ephemeral_agent(
-        &pool,
-        "pretail-fork",
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        &parent.id,
-        Some(rowids[1]),
-    )
-    .await
-    .unwrap();
-
-    db::replace_history_prefix_with_summary(&pool, &parent.id, &assistant_text("S"), rowids[2])
-        .await
-        .unwrap();
-
-    let view = db::get_history_messages(&pool, &fork.id).await.unwrap();
-    assert_eq!(view.len(), 1, "pre-tail bound maps to the summary row");
-    assert!(matches!(
-        view[0].content.parts().first(),
-        Some(ContentPart::Text(t)) if t == "S"
-    ));
 }
 
 #[tokio::test]
-async fn force_truncate_drops_oldest_rows_until_the_history_fits() {
-    // The escape hatch behind /retry: summarization already failed, so the
-    // only way back is to drop history — visibly, and never all of it.
+async fn whole_replace_drops_the_forks_own_inherited_bound() {
+    // The summary covers the inherited rows, so the bound must go: leaving it
+    // re-prepends the parent prefix on every load, and a fork whose inherited
+    // history alone clears the threshold re-summarizes it every turn forever.
     let pool = test_pool().await;
-    let agent = db::create_agent(&pool, db::NewAgent::new("trunc"))
-        .await
-        .unwrap();
-    for i in 0..6 {
-        let m = user_msg(&format!("{} row {i}", padding(2_000)));
-        db::append_history_message(&pool, &agent.id, &m, None, Some("self"))
-            .await
-            .unwrap();
-    }
-
-    let dropped = saturn::context::force_truncate_to_budget(
-        &pool,
-        &agent.id,
-        5_000,
-        &tokio::sync::broadcast::channel(8).0,
-    )
-    .await
-    .unwrap();
-    assert!(dropped > 0, "an over-threshold history must lose rows");
-
-    let after = db::get_history_messages(&pool, &agent.id).await.unwrap();
-    assert!(
-        saturn::context::count_history_tokens(&after) <= 5_000,
-        "what remains must fit the threshold"
+    let parent = create_test_agent(&pool, "parent", None).await;
+    let rows = [
+        ChatMessage::user("p1"),
+        ChatMessage::assistant("p2"),
+        ChatMessage::user("p3"),
+    ];
+    let rowids = seed(&pool, &parent.id, Some("self"), &rows).await;
+    let fork = fork(&pool, "fork", &parent, Some(rowids[2])).await;
+    seed(&pool, &fork.id, None, &[ChatMessage::assistant("f1")]).await;
+    assert_eq!(
+        texts(&pool, &fork.id).await,
+        ["p1", "p2", "p3", "f1"],
+        "fork starts with 3 inherited + 1 own"
     );
-    let head = format!("{:?}", after[0]);
-    assert!(head.contains("TRUNCATED HISTORY"), "loss must be visible");
 
-    // Idempotent: a history already under the threshold is left alone.
-    let again = saturn::context::force_truncate_to_budget(
-        &pool,
-        &agent.id,
-        5_000,
-        &tokio::sync::broadcast::channel(8).0,
-    )
-    .await
-    .unwrap();
-    assert_eq!(again, 0);
+    let summary = format_summary_message(999, "everything so far");
+    db::replace_history_with_summary(&pool, &fork.id, &summary)
+        .await
+        .unwrap();
+
+    let after = db::get_history_messages(&pool, &fork.id).await.unwrap();
+    assert_eq!(after.len(), 1, "compacted fork keeps only its summary");
+    assert_eq!(texts(&pool, &parent.id).await.len(), 3, "parent untouched");
 }
 
 #[tokio::test]
-async fn force_truncate_pays_for_the_marker_row_it_adds() {
-    // Stopping the moment the survivors fit, then inserting the marker, can
-    // land the history back over budget — the retried turn compacts again and
-    // re-halts, so the operator's escape hatch does nothing.
-    let pool = test_pool().await;
-    let agent = db::create_agent(&pool, db::NewAgent::new("marker"))
-        .await
-        .unwrap();
+async fn force_truncate_drops_the_fewest_oldest_rows_and_pays_for_its_marker() {
+    let numbered = |n: usize, tokens: usize| -> Vec<String> {
+        (0..n)
+            .map(|i| format!("{} row{i}", padding(tokens)))
+            .collect()
+    };
     let row = padding(1_000);
     let row_cost = saturn::context::count_tokens(&row);
-    for _ in 0..6 {
-        db::append_history_message(&pool, &agent.id, &user_msg(&row), None, Some("self"))
-            .await
-            .unwrap();
+    // The escape hatch behind /retry: summarization already failed, so the only
+    // way back is to drop history, visibly, and the smallest bite that works.
+    for (why, rows, budget, want_dropped) in [
+        (
+            "drops oldest until it fits",
+            numbered(6, 2_000),
+            5_000,
+            None,
+        ),
+        // Survivors flush against the budget: the marker must still fit.
+        ("pays for its marker", vec![row; 6], row_cost * 3, None),
+        (
+            "takes the smallest bite",
+            numbered(6, 1_000),
+            4_400,
+            Some(2),
+        ),
+        // Keeping one oversized row would bounce between halt and retry.
+        (
+            "drops one oversized row",
+            vec![padding(20_000)],
+            5_000,
+            Some(1),
+        ),
+    ] {
+        let pool = test_pool().await;
+        let agent = create_test_agent(&pool, "trunc", None).await;
+        seed(&pool, &agent.id, Some("self"), &users(&rows)).await;
+
+        let dropped = truncate(&pool, &agent.id, budget).await;
+        assert!(dropped > 0, "{why}: an over-budget history must lose rows");
+        if let Some(want) = want_dropped {
+            assert_eq!(dropped, want, "{why}");
+        }
+        let after = db::get_history_messages(&pool, &agent.id).await.unwrap();
+        let total = count_history_tokens(&after);
+        assert!(total <= budget, "{why}: {total} over {budget}");
+        let head = format!("{:?}", after[0]);
+        assert!(head.contains("TRUNCATED HISTORY"), "{why}: loss is visible");
+        let survivors = &texts(&pool, &agent.id).await[1..];
+        assert_eq!(survivors, &rows[dropped..], "{why}: newer rows verbatim");
+        let again = truncate(&pool, &agent.id, budget).await;
+        assert_eq!(again, 0, "{why}: a fitting history is left alone");
     }
-
-    // Exactly three rows' worth: the survivors land flush against it.
-    let budget = row_cost * 3;
-    saturn::context::force_truncate_to_budget(
-        &pool,
-        &agent.id,
-        budget,
-        &tokio::sync::broadcast::channel(8).0,
-    )
-    .await
-    .unwrap();
-
-    let after = db::get_history_messages(&pool, &agent.id).await.unwrap();
-    let total = saturn::context::count_history_tokens(&after);
-    assert!(total <= budget, "marker pushed {total} over {budget}");
 }
 
 #[tokio::test]
@@ -221,67 +203,29 @@ async fn force_truncate_announces_the_history_it_invalidated() {
     // Truncation reissues every rowid and seq below the marker; a client that
     // hears nothing keeps rendering rows the DB no longer has.
     let pool = test_pool().await;
-    let agent = db::create_agent(&pool, db::NewAgent::new("announce"))
-        .await
-        .unwrap();
-    for _ in 0..4 {
-        let m = user_msg(&padding(1_000));
-        db::append_history_message(&pool, &agent.id, &m, None, Some("self"))
-            .await
-            .unwrap();
-    }
-    let (tx, mut rx) = tokio::sync::broadcast::channel(16);
-
-    saturn::context::force_truncate_to_budget(&pool, &agent.id, 2_000, &tx)
-        .await
-        .unwrap();
-
-    let mut names = Vec::new();
-    while let Ok(ev) = rx.try_recv() {
-        match ev {
-            saturn::events::SystemEvent::CompactionStarted { .. } => names.push("started"),
-            saturn::events::SystemEvent::CompactionCompleted { .. } => names.push("completed"),
-            _ => {}
-        }
-    }
-    assert_eq!(names, vec!["started", "completed"], "one terminal event");
-}
-
-#[tokio::test]
-async fn force_truncate_drops_the_minimum_and_keeps_newer_rows_verbatim() {
-    // Dropping more than needed throws away recoverable context; this is the
-    // lossiest path in the system and must take the smallest bite that works.
-    let pool = test_pool().await;
-    let agent = db::create_agent(&pool, db::NewAgent::new("minimal"))
-        .await
-        .unwrap();
-    for i in 0..6 {
-        let m = user_msg(&format!("{} row{i}", padding(1_000)));
-        db::append_history_message(&pool, &agent.id, &m, None, Some("self"))
-            .await
-            .unwrap();
-    }
-
-    // ~6k total; a 4.4k threshold fits only once the two oldest are gone.
-    let dropped = saturn::context::force_truncate_to_budget(
+    let agent = create_test_agent(&pool, "announce", None).await;
+    seed(
         &pool,
         &agent.id,
-        4_400,
-        &tokio::sync::broadcast::channel(8).0,
+        Some("self"),
+        &users(&vec![padding(1_000); 4]),
     )
-    .await
-    .unwrap();
-    assert_eq!(dropped, 2, "must take the smallest bite that fits");
+    .await;
+    let (tx, mut rx) = broadcast::channel(16);
 
-    let after = db::get_history_messages(&pool, &agent.id).await.unwrap();
-    let text = format!("{after:?}");
-    assert!(
-        !text.contains("row0") && !text.contains("row1"),
-        "oldest go"
-    );
-    for kept in ["row2", "row3", "row4", "row5"] {
-        assert!(text.contains(kept), "{kept} must survive verbatim");
-    }
+    force_truncate_to_budget(&pool, &agent.id, 2_000, &tx)
+        .await
+        .unwrap();
+
+    let names: Vec<_> = drain(&mut rx)
+        .into_iter()
+        .filter_map(|event| match event {
+            SystemEvent::CompactionStarted { .. } => Some("started"),
+            SystemEvent::CompactionCompleted { .. } => Some("completed"),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(names, vec!["started", "completed"], "one terminal event");
 }
 
 #[tokio::test]
@@ -289,48 +233,13 @@ async fn force_truncate_refuses_a_fork_with_a_live_inherited_bound() {
     // Inherited rows aren't this agent's to delete; without the guard the
     // rowid index runs past the end and panics inside the retry handler.
     let pool = test_pool().await;
-    let parent = db::create_agent(&pool, db::NewAgent::new("tp"))
-        .await
-        .unwrap();
-    for i in 0..3 {
-        let m = user_msg(&format!("{} p{i}", padding(2_000)));
-        db::append_history_message(&pool, &parent.id, &m, None, Some("self"))
-            .await
-            .unwrap();
-    }
-    let rowids = db::get_own_history_rowids(&pool, &parent.id).await.unwrap();
-    let fork = db::create_ephemeral_agent(
-        &pool,
-        "tf",
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        &parent.id,
-        Some(rowids[2]),
-    )
-    .await
-    .unwrap();
-    db::append_history_message(
-        &pool,
-        &fork.id,
-        &user_msg(&padding(2_000)),
-        None,
-        Some("self"),
-    )
-    .await
-    .unwrap();
+    let parent = create_test_agent(&pool, "tp", None).await;
+    let parent_rows: Vec<_> = (0..3).map(|i| format!("{} p{i}", padding(2_000))).collect();
+    let rowids = seed(&pool, &parent.id, Some("self"), &users(&parent_rows)).await;
+    let fork = fork(&pool, "tf", &parent, Some(rowids[2])).await;
+    seed(&pool, &fork.id, Some("self"), &users(&[padding(2_000)])).await;
 
-    let dropped = saturn::context::force_truncate_to_budget(
-        &pool,
-        &fork.id,
-        1_000,
-        &tokio::sync::broadcast::channel(8).0,
-    )
-    .await
-    .unwrap();
+    let dropped = truncate(&pool, &fork.id, 1_000).await;
     assert_eq!(dropped, 0, "a fork's inherited rows are not ours to drop");
     assert_eq!(
         db::get_own_history_rowids(&pool, &fork.id)
@@ -343,65 +252,13 @@ async fn force_truncate_refuses_a_fork_with_a_live_inherited_bound() {
 }
 
 #[tokio::test]
-async fn force_truncate_converges_on_a_single_oversized_row() {
-    // One huge tool result or attachment can exceed the threshold alone.
-    // Keeping it would leave the prompt unservable and bounce the operator
-    // between halt and retry forever, so it goes too.
-    let pool = test_pool().await;
-    let agent = db::create_agent(&pool, db::NewAgent::new("one-row"))
-        .await
-        .unwrap();
-    db::append_history_message(
-        &pool,
-        &agent.id,
-        &user_msg(&padding(20_000)),
-        None,
-        Some("self"),
-    )
-    .await
-    .unwrap();
-
-    let dropped = saturn::context::force_truncate_to_budget(
-        &pool,
-        &agent.id,
-        5_000,
-        &tokio::sync::broadcast::channel(8).0,
-    )
-    .await
-    .unwrap();
-    assert_eq!(dropped, 1);
-
-    let after = db::get_history_messages(&pool, &agent.id).await.unwrap();
-    assert_eq!(after.len(), 1, "the marker is all that remains");
-    assert!(
-        saturn::context::count_history_tokens(&after) <= 5_000,
-        "retry must leave a servable prompt or it halts again"
-    );
-}
-
-#[tokio::test]
 async fn force_truncate_writes_nothing_when_already_under_threshold() {
-    // Reporting 0 must mean nothing was written — a "0 dropped" marker would
-    // GROW the history and churn every rowid, the opposite of the job.
+    // A "0 dropped" marker would grow the history and churn every rowid.
     let pool = test_pool().await;
-    let agent = db::create_agent(&pool, db::NewAgent::new("small"))
-        .await
-        .unwrap();
-    db::append_history_message(&pool, &agent.id, &user_msg("tiny"), None, Some("self"))
-        .await
-        .unwrap();
-    let before = db::get_own_history_rowids(&pool, &agent.id).await.unwrap();
+    let agent = create_test_agent(&pool, "small", None).await;
+    let before = seed(&pool, &agent.id, Some("self"), &users(&["tiny".into()])).await;
 
-    let dropped = saturn::context::force_truncate_to_budget(
-        &pool,
-        &agent.id,
-        5_000,
-        &tokio::sync::broadcast::channel(8).0,
-    )
-    .await
-    .unwrap();
-
-    assert_eq!(dropped, 0);
+    assert_eq!(truncate(&pool, &agent.id, 5_000).await, 0);
     assert_eq!(
         db::get_own_history_rowids(&pool, &agent.id).await.unwrap(),
         before,
@@ -410,168 +267,35 @@ async fn force_truncate_writes_nothing_when_already_under_threshold() {
 }
 
 #[tokio::test]
-async fn whole_replace_drops_the_forks_own_inherited_bound() {
-    // The summary covers the inherited rows, so the bound must go — leaving it
-    // re-prepends the parent prefix on every load, and a fork whose inherited
-    // history alone clears the threshold re-summarizes it every turn forever.
-    let pool = test_pool().await;
-    let parent = db::create_agent(&pool, db::NewAgent::new("conv-parent"))
-        .await
-        .unwrap();
-    for m in [user_msg("p1"), assistant_text("p2"), user_msg("p3")] {
-        db::append_history_message(&pool, &parent.id, &m, None, Some("self"))
-            .await
-            .unwrap();
-    }
-    let rowids = db::get_own_history_rowids(&pool, &parent.id).await.unwrap();
-
-    let fork = db::create_ephemeral_agent(
-        &pool,
-        "conv-fork",
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        &parent.id,
-        Some(rowids[2]),
-    )
-    .await
-    .unwrap();
-    db::append_history_message(&pool, &fork.id, &assistant_text("f1"), None, Some("self"))
-        .await
-        .unwrap();
-    assert_eq!(
-        db::get_history_messages(&pool, &fork.id)
-            .await
-            .unwrap()
-            .len(),
-        4,
-        "fork starts with 3 inherited + 1 own"
-    );
-
-    let summary = saturn::context::format_summary_message(999, "everything so far");
-    db::replace_history_with_summary(&pool, &fork.id, &summary)
-        .await
-        .unwrap();
-
-    let after = db::get_history_messages(&pool, &fork.id).await.unwrap();
-    assert_eq!(after.len(), 1, "compacted fork keeps only its summary");
-    // Parent is untouched — the fork only ever owned its own rows.
-    assert_eq!(
-        db::get_history_messages(&pool, &parent.id)
-            .await
-            .unwrap()
-            .len(),
-        3
-    );
-}
-
-#[tokio::test]
-async fn whole_replace_remaps_fork_snapshots_to_summary() {
-    let pool = test_pool().await;
-    let parent = db::create_agent(&pool, db::NewAgent::new("whole-parent"))
-        .await
-        .unwrap();
-    for m in [user_msg("u1"), assistant_text("a1")] {
-        db::append_history_message(&pool, &parent.id, &m, None, Some("self"))
-            .await
-            .unwrap();
-    }
-    let rowids = db::get_own_history_rowids(&pool, &parent.id).await.unwrap();
-    let fork = db::create_ephemeral_agent(
-        &pool,
-        "whole-fork",
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        &parent.id,
-        Some(rowids[1]),
-    )
-    .await
-    .unwrap();
-
-    db::replace_history_with_summary(&pool, &parent.id, &assistant_text("W"))
-        .await
-        .unwrap();
-
-    let view = db::get_history_messages(&pool, &fork.id).await.unwrap();
-    assert_eq!(view.len(), 1);
-    assert!(matches!(
-        view[0].content.parts().first(),
-        Some(ContentPart::Text(t)) if t == "W"
-    ));
-}
-
-#[tokio::test]
 async fn replace_history_prefix_with_summary_keeps_tail_verbatim() {
-    // View becomes [summary, ...tail]; tail rows keep from_label/created_at verbatim.
     let pool = test_pool().await;
-    let agent = db::create_agent(&pool, db::NewAgent::new("compact-tail"))
-        .await
-        .unwrap();
-
-    // Seed 5 rows; we'll keep the last 2 as the tail.
-    let msgs = [
-        ("user", user_msg("u1")),
-        ("self", assistant_text("a1")),
-        ("user", user_msg("u2")),
-        ("self", assistant_text("a2")),
-        ("self", assistant_text("a3-final")),
-    ];
-    for (label, m) in &msgs {
-        db::append_history_message(&pool, &agent.id, m, None, Some(label))
-            .await
-            .unwrap();
-    }
-
-    let rowids = db::get_own_history_rowids(&pool, &agent.id).await.unwrap();
+    let agent = create_test_agent(&pool, "compact-tail", None).await;
+    let (u, a) = (ChatMessage::user, ChatMessage::assistant);
+    let rows = [u("u1"), a("a1"), u("u2"), a("a2"), a("a3-final")];
+    let rowids = seed(&pool, &agent.id, None, &rows).await;
     assert_eq!(rowids.len(), 5);
-    let tail_start_rowid = rowids[3];
 
-    let summary = assistant_text("[COMPACTED HISTORY] summary text");
-    db::replace_history_prefix_with_summary(&pool, &agent.id, &summary, tail_start_rowid)
+    let summary = a("[COMPACTED HISTORY] summary text");
+    db::replace_history_prefix_with_summary(&pool, &agent.id, &summary, rowids[3])
         .await
         .unwrap();
 
     let view = db::get_history_messages(&pool, &agent.id).await.unwrap();
-    assert_eq!(view.len(), 3, "expected [summary, a2, a3-final]");
     assert_eq!(view[0].role, ChatRole::Assistant);
-    assert!(matches!(
-        view[0].content.parts().first(),
-        Some(ContentPart::Text(t)) if t.contains("summary text")
-    ));
-    assert!(matches!(
-        view[1].content.parts().first(),
-        Some(ContentPart::Text(t)) if t == "a2"
-    ));
-    assert!(matches!(
-        view[2].content.parts().first(),
-        Some(ContentPart::Text(t)) if t == "a3-final"
-    ));
-
-    // Pre-tail rows are gone; only summary + 2 tail rows remain.
-    let remaining: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM agent_history WHERE agent_id = ?")
-            .bind(&agent.id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert_eq!(remaining, 3);
+    assert_eq!(
+        texts(&pool, &agent.id).await,
+        ["[COMPACTED HISTORY] summary text", "a2", "a3-final"]
+    );
+    let remaining = history_len(&pool, &agent.id).await;
+    assert_eq!(remaining, 3, "pre-tail rows are gone");
 }
 
 #[test]
 fn summary_banner_carries_pretail_token_count() {
-    // Banner names only the summarized prefix's token count, not full history.
-    let msg = format_summary_message(12_345, "summary body here");
-    let text = match msg.content.parts().first() {
-        Some(ContentPart::Text(t)) => t.clone(),
-        _ => panic!("expected text part"),
-    };
+    let text = format_summary_message(12_345, "summary body here")
+        .content
+        .joined_texts()
+        .expect("text part");
     assert!(
         text.contains("12345 tokens compressed"),
         "banner must name the pre-tail token count; got: {text}"
@@ -581,43 +305,28 @@ fn summary_banner_carries_pretail_token_count() {
 
 #[tokio::test]
 async fn summary_created_at_sorts_before_tail_timestamps() {
-    // Tail rows keep their original timestamps and clients display them; a `now()` summary would render as newer than the tail below it. Invariant: summary's created_at is min(tail.created_at) - 1.
+    // Clients display tail timestamps; a `now()` summary would render newer.
     let pool = test_pool().await;
-    let agent = db::create_agent(&pool, db::NewAgent::new("ts-order"))
-        .await
-        .unwrap();
-    for m in &[
-        user_msg("u1"),
-        assistant_text("a1"),
-        user_msg("u2"),
-        assistant_text("a2"),
-    ] {
-        db::append_history_message(&pool, &agent.id, m, None, Some("user"))
-            .await
-            .unwrap();
-    }
-
-    let rowids = db::get_own_history_rowids(&pool, &agent.id).await.unwrap();
-    let tail_start = rowids[2];
-
-    // Snapshot tail's earliest created_at BEFORE compaction.
-    let earliest_tail_ts: i64 = sqlx::query_scalar(
-        "SELECT MIN(created_at) FROM agent_history WHERE agent_id = ? AND rowid >= ?",
-    )
-    .bind(&agent.id)
-    .bind(tail_start)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-
-    db::replace_history_prefix_with_summary(
+    let agent = create_test_agent(&pool, "ts-order", None).await;
+    let (u, a) = (ChatMessage::user, ChatMessage::assistant);
+    let rowids = seed(
         &pool,
         &agent.id,
-        &assistant_text("summary"),
-        tail_start,
+        Some("user"),
+        &[u("u1"), a("a1"), u("u2"), a("a2")],
     )
-    .await
-    .unwrap();
+    .await;
+    let tail_start = rowids[2].to_string();
+    let earliest_tail_ts: i64 = scalar(
+        &pool,
+        "SELECT MIN(created_at) FROM agent_history WHERE agent_id = ? AND rowid >= ?",
+        &[&agent.id, &tail_start],
+    )
+    .await;
+
+    db::replace_history_prefix_with_summary(&pool, &agent.id, &a("summary"), rowids[2])
+        .await
+        .unwrap();
 
     let rows: Vec<(String, i64)> = sqlx::query_as(
         "SELECT id, created_at FROM agent_history WHERE agent_id = ? ORDER BY created_at ASC",
@@ -626,10 +335,8 @@ async fn summary_created_at_sorts_before_tail_timestamps() {
     .fetch_all(&pool)
     .await
     .unwrap();
-
     assert_eq!(rows.len(), 3, "expected [summary, a1, a2] after compaction");
-    let summary_ts = rows[0].1;
-    let first_tail_ts = rows[1].1;
+    let (summary_ts, first_tail_ts) = (rows[0].1, rows[1].1);
     assert!(
         summary_ts < first_tail_ts,
         "summary ts {summary_ts} must sort before first tail ts {first_tail_ts}",
@@ -645,13 +352,9 @@ async fn summary_created_at_sorts_before_tail_timestamps() {
 async fn replace_history_prefix_rejects_non_positive_rowid() {
     // Bad rowids must error, not silently degrade to whole-replace/no-op.
     let pool = test_pool().await;
-    let agent = db::create_agent(&pool, db::NewAgent::new("rowid-guard"))
-        .await
-        .unwrap();
-    db::append_history_message(&pool, &agent.id, &user_msg("x"), None, Some("user"))
-        .await
-        .unwrap();
-    let summary = assistant_text("S");
+    let agent = create_test_agent(&pool, "rowid-guard", None).await;
+    seed(&pool, &agent.id, Some("user"), &users(&["x".into()])).await;
+    let summary = ChatMessage::assistant("S");
     let err = db::replace_history_prefix_with_summary(&pool, &agent.id, &summary, 0)
         .await
         .expect_err("zero rowid must be rejected");
@@ -664,35 +367,23 @@ async fn replace_history_prefix_rejects_non_positive_rowid() {
 
 #[tokio::test]
 async fn compaction_reissues_seqs_above_the_precompaction_max() {
-    // `seq` is never reused, so rows written after/by a compaction carry seqs strictly greater than any already served. Without AUTOINCREMENT, the delete-then-reinsert in both replace paths would reuse freed table-max rowids, colliding with seqs clients dedup on.
+    // `seq` is never reused: clients dedup on it, so both replace paths must
+    // issue seqs above every one already served.
     let pool = test_pool().await;
-    let agent = db::create_agent(&pool, db::NewAgent::new("seq-agent"))
-        .await
-        .unwrap();
-    for m in &[
-        user_msg("u1"),
-        assistant_text("a1"),
-        user_msg("u2"),
-        assistant_text("a2"),
-    ] {
-        db::append_history_message(&pool, &agent.id, m, None, Some("user"))
-            .await
-            .unwrap();
-    }
-
-    let rowids = db::get_own_history_rowids(&pool, &agent.id).await.unwrap();
-    let max_before_prefix = *rowids.last().unwrap();
-    let tail_start = rowids[2];
-
-    // Prefix compaction: summary + re-inserted tail all get fresh seqs.
-    db::replace_history_prefix_with_summary(
+    let agent = create_test_agent(&pool, "seq-agent", None).await;
+    let (u, a) = (ChatMessage::user, ChatMessage::assistant);
+    let rowids = seed(
         &pool,
         &agent.id,
-        &assistant_text("summary"),
-        tail_start,
+        Some("user"),
+        &[u("u1"), a("a1"), u("u2"), a("a2")],
     )
-    .await
-    .unwrap();
+    .await;
+    let max_before_prefix = *rowids.last().unwrap();
+
+    db::replace_history_prefix_with_summary(&pool, &agent.id, &a("summary"), rowids[2])
+        .await
+        .unwrap();
     let after_prefix = db::get_own_history_rowids(&pool, &agent.id).await.unwrap();
     assert_eq!(after_prefix.len(), 3, "expected [summary, u2, a2]");
     assert!(
@@ -701,9 +392,8 @@ async fn compaction_reissues_seqs_above_the_precompaction_max() {
          ({max_before_prefix}); got {after_prefix:?}"
     );
 
-    // Whole-history compaction: the single summary row too.
     let max_before_full = *after_prefix.last().unwrap();
-    db::replace_history_with_summary(&pool, &agent.id, &assistant_text("full summary"))
+    db::replace_history_with_summary(&pool, &agent.id, &a("full summary"))
         .await
         .unwrap();
     let after_full = db::get_own_history_rowids(&pool, &agent.id).await.unwrap();
@@ -726,14 +416,9 @@ async fn compaction_commit_rechecks_revision_after_waiting_for_the_writer_lock()
     .await
     .unwrap();
     db::run_migrations(&pool).await.unwrap();
-    let agent = db::create_agent(&pool, db::NewAgent::new("commit-window"))
-        .await
-        .unwrap();
-    for text in ["oldest", "middle", "newest"] {
-        db::append_history_message(&pool, &agent.id, &user_msg(text), None, Some("user"))
-            .await
-            .unwrap();
-    }
+    let agent = create_test_agent(&pool, "commit-window", None).await;
+    let rows = users(&["oldest".into(), "middle".into(), "newest".into()]);
+    seed(&pool, &agent.id, Some("user"), &rows).await;
     let snapshot = db::get_history_snapshot(&pool, &agent.id)
         .await
         .unwrap()
@@ -744,7 +429,7 @@ async fn compaction_commit_rechecks_revision_after_waiting_for_the_writer_lock()
         .execute(&mut *writer)
         .await
         .unwrap();
-    let changed = serde_json::to_string(&user_msg("same-count edit won")).unwrap();
+    let changed = serde_json::to_string(&ChatMessage::user("same-count edit won")).unwrap();
     sqlx::query(
         "UPDATE agent_history SET message_json = ? WHERE agent_id = ? AND rowid = \
          (SELECT MIN(rowid) FROM agent_history WHERE agent_id = ?)",
@@ -763,7 +448,7 @@ async fn compaction_commit_rechecks_revision_after_waiting_for_the_writer_lock()
             db::commit_history_compaction(
                 &pool,
                 &revision,
-                &assistant_text("stale summary"),
+                &ChatMessage::assistant("stale summary"),
                 db::HistoryCompactionMode::WholeReplace,
             )
             .await
@@ -771,10 +456,10 @@ async fn compaction_commit_rechecks_revision_after_waiting_for_the_writer_lock()
     });
     // The commit has checked out its own connection (the writer holds the
     // other) and must now be parked behind the writer's lock.
-    crate::common::wait_until(
+    wait_until(
         "commit reaches the locked database",
-        crate::common::WAIT_DEADLINE,
-        || async { commit.is_finished() || crate::common::connections_in_use(&pool) >= 2 },
+        WAIT_DEADLINE,
+        || async { commit.is_finished() || connections_in_use(&pool) >= 2 },
     )
     .await;
     assert!(
@@ -794,8 +479,10 @@ async fn compaction_commit_rechecks_revision_after_waiting_for_the_writer_lock()
             actual_rows: 3
         }
     ));
-    let history = db::get_history_messages(&pool, &agent.id).await.unwrap();
-    let rendered = format!("{history:?}");
+    let rendered = format!(
+        "{:?}",
+        db::get_history_messages(&pool, &agent.id).await.unwrap()
+    );
     assert!(rendered.contains("same-count edit won"), "{rendered}");
     assert!(!rendered.contains("stale summary"), "{rendered}");
 }

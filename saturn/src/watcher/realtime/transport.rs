@@ -82,3 +82,28 @@ pub(super) async fn discord_gateway(bot: &str) -> Result<Value, String> {
     .await?;
     serde_json::from_str(&body).map_err(|_| "Invalid Discord gateway response".into())
 }
+
+/// A connected loopback client and server socket.
+#[cfg(test)]
+pub(super) async fn pair() -> (Socket, Socket) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::join!(
+        async {
+            let stream = TcpStream::connect(address).await.unwrap();
+            tokio_tungstenite::client_async(
+                format!("ws://{address}/"),
+                MaybeTlsStream::Plain(stream),
+            )
+            .await
+            .unwrap()
+            .0
+        },
+        async {
+            let (stream, _) = listener.accept().await.unwrap();
+            tokio_tungstenite::accept_async(MaybeTlsStream::Plain(stream))
+                .await
+                .unwrap()
+        }
+    )
+}

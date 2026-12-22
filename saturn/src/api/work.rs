@@ -2,11 +2,9 @@
 //! canvas-wide wait graph of open agent→agent callbacks.
 
 use super::auth::CurrentUser;
-use super::{db_error, error_response, AppState};
+use super::{ApiError, AppState};
 use crate::db;
 use axum::extract::{Query, State};
-use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Json;
 use serde::{Deserialize, Serialize};
@@ -43,27 +41,23 @@ async fn get_recent(
     State(state): State<AppState>,
     CurrentUser(user): CurrentUser,
     Query(q): Query<RecentQuery>,
-) -> Response {
+) -> Result<Json<Vec<RecentEntry>>, ApiError> {
     let limit = q.limit.unwrap_or(RECENT_DEFAULT_LIMIT);
     if !(1..=RECENT_MAX_LIMIT).contains(&limit) {
-        return error_response(
-            StatusCode::BAD_REQUEST,
+        return Err(ApiError::bad_request(
             "invalid_query_param",
-            &format!("limit must be between 1 and {RECENT_MAX_LIMIT}"),
-        );
+            format!("limit must be between 1 and {RECENT_MAX_LIMIT}"),
+        ));
     }
-    match db::list_recent_user_sends(&state.pool, &user.id, limit).await {
-        Ok(rows) => Json(
-            rows.into_iter()
-                .map(|(agent_id, sent)| RecentEntry {
-                    agent_id,
-                    last_sent_at: rfc3339(sent),
-                })
-                .collect::<Vec<_>>(),
-        )
-        .into_response(),
-        Err(e) => db_error(e),
+    let rows = db::list_recent_user_sends(&state.pool, &user.id, limit).await?;
+    let mut recent = Vec::with_capacity(rows.len());
+    for (agent_id, sent) in rows {
+        recent.push(RecentEntry {
+            agent_id,
+            last_sent_at: rfc3339(sent),
+        });
     }
+    Ok(Json(recent))
 }
 
 #[derive(Serialize)]
@@ -87,11 +81,8 @@ struct WorkGraph {
     edges: Vec<WorkEdge>,
 }
 
-async fn get_work(State(state): State<AppState>) -> Response {
-    let waits = match db::list_open_agent_waits(&state.pool).await {
-        Ok(w) => w,
-        Err(e) => return db_error(e),
-    };
+async fn get_work(State(state): State<AppState>) -> Result<Json<WorkGraph>, ApiError> {
+    let waits = db::list_open_agent_waits(&state.pool).await?;
     let mut agents: Vec<WorkAgent> = Vec::new();
     let mut seen = HashSet::new();
     let mut edges = Vec::with_capacity(waits.len());
@@ -112,5 +103,5 @@ async fn get_work(State(state): State<AppState>) -> Response {
             created_at: rfc3339(wait.created_at),
         });
     }
-    Json(WorkGraph { agents, edges }).into_response()
+    Ok(Json(WorkGraph { agents, edges }))
 }

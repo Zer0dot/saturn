@@ -4,7 +4,7 @@ use genai::chat::Tool;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::{ToolContext, ToolResult};
+use super::{ToolContext, ToolOut};
 
 pub fn tool() -> Tool {
     Tool::new("show_integrations")
@@ -33,16 +33,11 @@ fn select_ids(available: Vec<String>, args: &Value) -> Result<Vec<String>, &'sta
     }
     let input: Input = serde_json::from_value(args.clone())
         .map_err(|_| "Pass an object with only an optional 'ids' array")?;
-    let Some(ids) = input.ids else {
-        return if args.get("ids").is_some() {
-            Err("'ids' must be a non-empty array")
-        } else {
-            Ok(available)
-        };
+    let ids = match input.ids {
+        Some(ids) if !ids.is_empty() => ids,
+        None if args.get("ids").is_none() => return Ok(available),
+        _ => return Err("'ids' must be a non-empty array"),
     };
-    if ids.is_empty() {
-        return Err("'ids' must be a non-empty array");
-    }
     let allowed: HashSet<_> = available.iter().collect();
     if ids.iter().any(|id| !allowed.contains(id)) {
         return Err("One or more integrations are not available to this agent");
@@ -54,25 +49,18 @@ fn select_ids(available: Vec<String>, args: &Value) -> Result<Vec<String>, &'sta
         .collect())
 }
 
-pub async fn exec(ctx: &ToolContext<'_>, args: &Value, shown: &mut Vec<String>) -> ToolResult {
-    let available = match crate::db::get_integrations_for_agent(ctx.pool, ctx.agent_id).await {
-        Ok(mut rows) => {
-            rows.sort_unstable_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
-            rows.into_iter().map(|row| row.id).collect()
-        }
-        Err(error) => {
+pub async fn exec(ctx: &ToolContext<'_>, args: &Value, shown: &mut Vec<String>) -> ToolOut {
+    let mut rows = crate::db::get_integrations_for_agent(ctx.pool, ctx.agent_id)
+        .await
+        .map_err(|error| {
             tracing::warn!(%error, "could not read integrations to show");
-            return ToolResult::Error("Could not read available integrations".into());
-        }
-    };
-    match select_ids(available, args) {
-        Ok(ids) => {
-            let count = ids.len();
-            shown.extend(ids);
-            ToolResult::Success(json!({"shown": count}))
-        }
-        Err(error) => ToolResult::Error(error.into()),
-    }
+            "Could not read available integrations"
+        })?;
+    rows.sort_unstable_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
+    let ids = select_ids(rows.into_iter().map(|row| row.id).collect(), args)?;
+    let count = ids.len();
+    shown.extend(ids);
+    Ok(json!({"shown": count}))
 }
 
 #[cfg(test)]

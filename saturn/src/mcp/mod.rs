@@ -1,9 +1,6 @@
-//! MCP (Model Context Protocol) client supervisor.
-//!
-//! One long-lived child process per MCP integration, shared canvas-wide —
-//! not per-agent (no isolation gain, shared trust boundary) or per-call
-//! (handshake cost kills latency). Crash recovery is per-integration.
-//! Stdio children, plus remote Streamable HTTP servers (`remote`) with OAuth.
+//! MCP client supervisor: one long-lived connection per MCP integration,
+//! shared canvas-wide, to a stdio child or a remote Streamable HTTP server
+//! (`remote`, with OAuth). Crash recovery is per integration.
 
 pub mod command_allowlist;
 mod dispatch;
@@ -25,11 +22,11 @@ use tokio::sync::RwLock;
 use tracing::{info, warn};
 
 use crate::db;
+use crate::events::{IntegrationActor, SystemEvent};
+use crate::tools::Args as _;
 use spawn::McpHandle;
 
-/// Status of an MCP integration's child-process connection, stored as
-/// `config.status` (mirrors `McpStatus` in `api::integrations`). Kept as
-/// plain `&'static str` here to avoid a transitive dep on the api module's enum.
+/// `config.status` values; must match `api::integrations::McpStatus`.
 pub mod status {
     pub const CONNECTING: &str = "connecting";
     pub const CONNECTED: &str = "connected";
@@ -39,8 +36,7 @@ pub mod status {
     pub const NEEDS_AUTHORIZATION: &str = "needs_authorization";
 }
 
-/// Handshake timeout before giving up; the MCP spec doesn't bound this and
-/// some servers do non-trivial startup work.
+/// Stdio handshake bound; some servers do non-trivial startup work.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Time limits for remote servers and tool calls.
@@ -71,8 +67,6 @@ impl Default for McpTiming {
 pub enum McpError {
     #[error("integration {0} is not registered with the supervisor")]
     NotRegistered(String),
-    #[error("integration {0} is not in connected state (current: {1})")]
-    NotConnected(String, &'static str),
     #[error("handshake failed: {0}")]
     Handshake(String),
     #[error("transport spawn failed: {0}")]
@@ -90,16 +84,12 @@ pub enum McpError {
     /// Auto mode refused to start an agent-created server whose code changed.
     #[error("{0}")]
     Unapproved(String),
-    /// Failed to list stored credentials; kept distinct from `CredentialDecrypt`
-    /// so replay can log-and-skip and register can map to a different 500 code.
     #[error("failed to list credentials for integration {integration_id}: {source}")]
     CredentialList {
         integration_id: String,
         #[source]
         source: sqlx::Error,
     },
-    /// Decrypt failed for one credential; carries the env-var name so replay
-    /// can log it and register can include it in the 500 body.
     #[error("decrypt failed for credential '{env_var}': {source}")]
     CredentialDecrypt {
         env_var: String,
@@ -108,8 +98,7 @@ pub enum McpError {
     },
 }
 
-/// Public supervisor handle, cloneable (`Arc`-backed internally). Shared via
-/// `AppState` so HTTP handlers and the `create_mcp_integration` tool see one instance.
+/// Cloneable supervisor handle, shared via `AppState`.
 #[derive(Clone)]
 pub struct McpSupervisor {
     inner: Arc<McpSupervisorInner>,
@@ -120,13 +109,11 @@ type RemoteTransitions = HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>
 struct McpSupervisorInner {
     handles: RwLock<HashMap<String, McpHandle>>,
     pool: SqlitePool,
-    /// Process-sandboxing params for every spawned MCP child; stored here (not
-    /// per-call) so replay and the credential-completion path share hardening.
     spawn_config: McpSpawnConfig,
     events: Option<tokio::sync::broadcast::Sender<crate::events::SystemEvent>>,
     /// Judges for re-judging drifted servers; process-wide ones when unset.
     judges: std::sync::OnceLock<crate::approval::JudgeFactory>,
-    timing: std::sync::RwLock<McpTiming>,
+    timing: std::sync::RwLock<Arc<McpTiming>>,
     retrying: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
     remote_transitions: std::sync::Mutex<RemoteTransitions>,
 }
@@ -140,10 +127,10 @@ impl McpSupervisor {
 
     /// Overrides remote handshake, call and reconnect timing.
     pub fn set_timing(&self, timing: McpTiming) {
-        *self.inner.timing.write().unwrap_or_else(|p| p.into_inner()) = timing;
+        *self.inner.timing.write().unwrap_or_else(|p| p.into_inner()) = Arc::new(timing);
     }
 
-    pub(crate) fn timing(&self) -> McpTiming {
+    pub(crate) fn timing(&self) -> Arc<McpTiming> {
         self.inner
             .timing
             .read()
@@ -225,26 +212,27 @@ impl McpSupervisor {
             "[mcp-auto-disabled] auto mode refused to start this server because {reason}. \
              Delete it and create it again with create_mcp_integration to have it re-approved."
         );
-        let _ = db::set_mcp_status(pool, &row.id, status::ERROR, Some(Some(&msg))).await;
+        Err(self.refuse(&row, msg).await)
+    }
+
+    /// Flips an agent-created row to `error` and announces the refusal.
+    async fn refuse(&self, row: &db::Integration, msg: String) -> McpError {
+        let _ =
+            db::set_mcp_status(&self.inner.pool, &row.id, status::ERROR, Some(Some(&msg))).await;
         if let Some(events) = &self.inner.events {
-            crate::events::emit(
-                events,
-                crate::events::SystemEvent::IntegrationUpdated {
-                    id: row.id.clone(),
-                    agent_id: row.created_by_id.clone(),
-                    kind: "mcp".into(),
-                    fields_changed: vec!["status".into(), "last_error".into()],
-                    by: crate::events::IntegrationActor::Agent(row.created_by_id.clone()),
-                },
-            );
+            let by = IntegrationActor::Agent(row.created_by_id.clone());
+            let fields = ["status", "last_error"];
+            let event =
+                SystemEvent::integration_updated(&row.id, &row.created_by_id, "mcp", fields, by);
+            crate::events::emit(events, event);
         }
-        warn!(integration_id = %row.id, %reason, "mcp: auto mode refused spawn");
-        Err(McpError::Unapproved(msg))
+        warn!(integration_id = %row.id, "mcp: spawn refused");
+        McpError::Unapproved(msg)
     }
 
     /// Rechecks an agent-created, non-catalog server's command before every
-    /// spawn and returns the canonical file to run, so neither a removed
-    /// approval nor a re-pointed `PATH` entry survives a restart.
+    /// spawn and returns the canonical file to run: neither a removed approval
+    /// nor a re-pointed `PATH` entry survives a restart.
     async fn recheck_command(
         &self,
         spec: &McpServerSpec,
@@ -282,25 +270,11 @@ impl McpSupervisor {
                 command_allowlist::Verdict::Refused(reason) => reason,
             };
         let msg = format!("{} {reason}", command_allowlist::REFUSED_MARKER);
-        let _ = db::set_mcp_status(pool, &row.id, status::ERROR, Some(Some(&msg))).await;
-        if let Some(events) = &self.inner.events {
-            crate::events::emit(
-                events,
-                crate::events::SystemEvent::IntegrationUpdated {
-                    id: row.id.clone(),
-                    agent_id: row.created_by_id.clone(),
-                    kind: "mcp".into(),
-                    fields_changed: vec!["status".into(), "last_error".into()],
-                    by: crate::events::IntegrationActor::Agent(row.created_by_id.clone()),
-                },
-            );
-        }
-        warn!(integration_id = %row.id, "mcp: command refused at spawn");
-        Err(McpError::Unapproved(msg))
+        Err(self.refuse(&row, msg).await)
     }
 
-    /// Register and start a new MCP integration, mirroring connecting →
-    /// connected/error into the DB row; returns the tool catalog to persist synchronously.
+    /// Starts an MCP integration, mirroring connecting → connected | error
+    /// into its row; returns its tool catalog.
     pub async fn register(&self, mut spec: McpServerSpec) -> Result<Vec<McpTool>, McpError> {
         let resolved = self.recheck_command(&spec).await?;
         let pinned = self.check_pin(&spec).await?;
@@ -309,15 +283,12 @@ impl McpSupervisor {
             "PYTHONPYCACHEPREFIX".into(),
             crate::approval::pin::PYCACHE_PREFIX.into(),
         );
-        let int_id = spec.integration_id.clone();
         let spawn_config = self.inner.spawn_config.clone();
-        self.run_handshake(&int_id, McpHandle::start(spec, spawn_config, exec))
-            .await
+        let start = McpHandle::start(&spec, spawn_config, exec);
+        self.run_handshake(&spec.integration_id, start).await
     }
 
-    /// Test-only: register with a pre-built transport (e.g. an in-process
-    /// fake server pipe); same status-mirroring path as [`Self::register`].
-    /// `pub` (not `#[cfg(test)]`) so external `tests/` can reach it; not for prod use.
+    /// [`Self::register`] over a pre-built transport; for tests only.
     #[doc(hidden)]
     pub async fn register_with_transport<T, E, A>(
         &self,
@@ -328,19 +299,20 @@ impl McpSupervisor {
         T: IntoTransport<RoleClient, E, A>,
         E: std::error::Error + Send + Sync + 'static,
     {
-        let int_id = spec.integration_id.clone();
-        self.run_handshake(&int_id, McpHandle::start_with_transport(spec, transport))
-            .await
+        let id = &spec.integration_id;
+        self.run_handshake(
+            id,
+            McpHandle::start_within(id, transport, HANDSHAKE_TIMEOUT),
+        )
+        .await
     }
 
-    /// Shared status-mirroring wrapper around the two handshake variants.
     async fn run_handshake(
         &self,
         int_id: &str,
         fut: impl std::future::Future<Output = Result<McpHandle, McpError>>,
     ) -> Result<Vec<McpTool>, McpError> {
-        // Mark `connecting` immediately for the SSE spinner; best-effort — a
-        // missing row (test fixture) makes the UPDATE a no-op and we proceed.
+        // Best-effort: a missing row makes this a no-op.
         let _ = db::set_mcp_status(&self.inner.pool, int_id, status::CONNECTING, None).await;
 
         match fut.await {
@@ -366,8 +338,7 @@ impl McpSupervisor {
         }
     }
 
-    /// Stop and unregister an integration; idempotent. Dropping the handle's
-    /// `RunningService` cancels the I/O loop, closing the transport and killing the child.
+    /// Stops an integration; idempotent. Dropping the handle kills the child.
     pub async fn deregister(&self, integration_id: &str) {
         let retry = self
             .inner
@@ -396,15 +367,13 @@ impl McpSupervisor {
             .contains_key(integration_id)
     }
 
-    /// Number of currently-registered integrations. Test-only / observability.
     pub async fn registered_count(&self) -> usize {
         self.inner.handles.read().await.len()
     }
 }
 
-/// Pull, decrypt, and assemble the env var map for an MCP integration's
-/// spawn; shared by startup replay and the credential-completion callback.
-/// Any decrypt failure is fatal (`CredentialDecrypt`) — caller decides log+skip vs 500.
+/// The decrypted credential env of an MCP integration. A single decrypt
+/// failure fails the whole map, so no server spawns with a partial env.
 pub async fn build_mcp_env_from_credentials(
     pool: &SqlitePool,
     credential_key: &crate::credentials::CredentialKey,
@@ -416,26 +385,18 @@ pub async fn build_mcp_env_from_credentials(
             integration_id: integration_id.to_string(),
             source: e,
         })?;
-    let mut env = HashMap::with_capacity(raw.len());
-    for (env_name, blob) in raw {
-        match crate::credentials::decrypt(credential_key, &blob) {
-            Ok(plaintext) => {
-                env.insert(env_name, plaintext);
-            }
-            Err(e) => {
-                return Err(McpError::CredentialDecrypt {
-                    env_var: env_name,
-                    source: e,
-                });
-            }
-        }
-    }
-    Ok(env)
+    raw.into_iter()
+        .map(
+            |(env_var, blob)| match crate::credentials::decrypt(credential_key, &blob) {
+                Ok(plaintext) => Ok((env_var, plaintext)),
+                Err(source) => Err(McpError::CredentialDecrypt { env_var, source }),
+            },
+        )
+        .collect()
 }
 
-/// Replay `kind='mcp'` integrations at startup: decrypt, rebuild env,
-/// register each. Skips `pending_credentials` rows (registered later via
-/// the credential-answer callback). Runs detached so startup doesn't block.
+/// Starts every stored MCP integration except those awaiting credentials or
+/// authorization. Remote servers connect detached; stdio servers in turn.
 pub async fn replay_existing_integrations(
     pool: SqlitePool,
     supervisor: McpSupervisor,
@@ -452,11 +413,7 @@ pub async fn replay_existing_integrations(
 
     for integration in integrations.into_iter().filter(|i| i.kind == "mcp") {
         let int_id = integration.id.clone();
-        let status = integration
-            .config
-            .get("status")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
+        let status = integration.config.opt_str("status").unwrap_or("");
         if status == status::PENDING_CREDENTIALS {
             info!(
                 integration_id = %int_id,
@@ -481,87 +438,48 @@ pub async fn replay_existing_integrations(
                     Ok(tool_count) => {
                         info!(integration_id = %int_id, tool_count, "mcp replay: remote online")
                     }
-                    Err(e) => {
-                        warn!(integration_id = %int_id, error = %e, "mcp replay: remote not connected")
-                    }
+                    Err(e) => warn!(
+                        integration_id = %int_id,
+                        error = %e,
+                        "mcp replay: remote not connected"
+                    ),
                 }
             });
             continue;
         }
 
-        let command = match integration.config.get("command").and_then(|v| v.as_str()) {
-            Some(c) if !c.is_empty() => c.to_string(),
-            _ => {
-                warn!(integration_id = %int_id, "mcp replay: missing command; skipping");
-                continue;
-            }
-        };
-        let args: Vec<String> = integration
+        let Some(command) = integration
             .config
-            .get("args")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(String::from))
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        // Abort this integration's replay on any decrypt failure rather than
-        // spawn with a partial env (would surface as opaque server-side auth errors).
+            .opt_str("command")
+            .filter(|c| !c.is_empty())
+        else {
+            warn!(integration_id = %int_id, "mcp replay: missing command; skipping");
+            continue;
+        };
         let env = match build_mcp_env_from_credentials(&pool, &credential_key, &int_id).await {
-            Ok(e) => e,
-            Err(McpError::CredentialList { source, .. }) => {
-                warn!(
-                    integration_id = %int_id,
-                    error = %source,
-                    "mcp replay: failed to list credentials; skipping"
-                );
-                continue;
-            }
-            Err(McpError::CredentialDecrypt { env_var, source }) => {
-                warn!(
-                    integration_id = %int_id,
-                    env_var = %env_var,
-                    error = %source,
-                    "mcp replay: credential decrypt failed; skipping integration"
-                );
-                continue;
-            }
+            Ok(env) => env,
             Err(e) => {
-                // Catch-all: future McpError variants land here so a new
-                // failure mode isn't silently swallowed.
                 warn!(
                     integration_id = %int_id,
                     error = %e,
-                    "mcp replay: env build failed; skipping"
+                    "mcp replay: credentials unusable; skipping"
                 );
                 continue;
             }
         };
-
         let spec = McpServerSpec {
             integration_id: int_id.clone(),
-            command,
-            args,
+            command: command.to_string(),
+            args: integration.config.str_list("args"),
             env,
         };
-        // `register` already mirrors connecting → connected|error into the row.
         match supervisor.register(spec).await {
-            Ok(tools) => {
-                info!(
-                    integration_id = %int_id,
-                    tool_count = tools.len(),
-                    "mcp replay: integration online"
-                );
-            }
-            Err(e) => {
-                warn!(
-                    integration_id = %int_id,
-                    error = %e,
-                    "mcp replay: register failed (status flipped to error)"
-                );
-            }
+            Ok(tools) => info!(
+                integration_id = %int_id,
+                tool_count = tools.len(),
+                "mcp replay: integration online"
+            ),
+            Err(e) => warn!(integration_id = %int_id, error = %e, "mcp replay: register failed"),
         }
     }
 }
@@ -614,8 +532,11 @@ pub(crate) fn assert_managed_environment_is_inner() {
 
 #[cfg(test)]
 mod tests {
-    use super::status;
+    use super::{status, McpError, McpServerSpec, McpSupervisor};
     use crate::api::integrations::McpStatus;
+    use crate::events::SystemEvent;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::path::Path;
 
     #[test]
     fn selected_environment_removals_are_not_installed_values() {
@@ -631,11 +552,9 @@ mod tests {
         assert!(super::selected_environment_is_absent(&command, &selected));
     }
 
-    /// `status::*` constants are written into `config.status` and later
-    /// deserialized into `McpStatus` on the API surface; assert they agree so a
-    /// typo fails here, not at runtime deserialize.
+    /// `status::*` are persisted verbatim and read back as `McpStatus`.
     #[test]
-    fn status_constants_match_mcp_status_enum_serialization() {
+    fn status_constants_round_trip_through_mcp_status() {
         let cases = [
             (status::CONNECTING, McpStatus::Connecting),
             (status::CONNECTED, McpStatus::Connected),
@@ -646,43 +565,34 @@ mod tests {
         ];
         for (raw, variant) in cases {
             let serialized = serde_json::to_value(variant).unwrap();
-            assert_eq!(
-                serialized.as_str(),
-                Some(raw),
-                "supervisor constant '{}' must match McpStatus serialization",
-                raw
-            );
+            assert_eq!(serialized.as_str(), Some(raw), "{raw}");
+            let parsed: McpStatus = serde_json::from_value(serialized).unwrap();
+            assert_eq!(parsed, variant, "{raw}");
+        }
+        assert_eq!(status::PENDING_CREDENTIALS, "pending_credentials");
+    }
+
+    fn spec(integration_id: &str, command: &str, args: &[String]) -> McpServerSpec {
+        McpServerSpec {
+            integration_id: integration_id.into(),
+            command: command.into(),
+            args: args.to_vec(),
+            env: Default::default(),
         }
     }
 
-    /// `pending_credentials`'s wire form is load-bearing — persisted verbatim
-    /// in config JSON and matched as a raw string in `replay_existing_integrations`.
-    /// Round-trips through serde to lock the shape against a future rename.
-    #[test]
-    fn mcp_status_pending_credentials_round_trip_wire_shape() {
-        let serialized = serde_json::to_value(McpStatus::PendingCredentials).unwrap();
-        assert_eq!(serialized.as_str(), Some("pending_credentials"));
-        let parsed: McpStatus = serde_json::from_value(serialized).unwrap();
-        assert_eq!(parsed, McpStatus::PendingCredentials);
+    fn executable(path: &Path, script: &str) {
+        std::fs::write(path, script).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    #[tokio::test]
-    async fn auto_mode_refuses_an_agent_server_whose_files_changed() {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(":memory:"))
-            .await
-            .unwrap();
-        crate::db::run_migrations(&pool).await.unwrap();
-        let agent = crate::db::create_agent(&pool, crate::db::NewAgent::new("a"))
-            .await
-            .unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let ws = std::fs::canonicalize(dir.path()).unwrap();
-        let server = ws.join("mcp.js").display().to_string();
-        std::fs::write(&server, "serve()").unwrap();
-        let launcher = std::env::current_exe().unwrap().display().to_string();
-        let config = serde_json::json!({"command": launcher, "args": [server]});
+    async fn agent_server(
+        command: &str,
+        args: &[String],
+    ) -> (sqlx::SqlitePool, crate::db::Integration) {
+        let pool = crate::test_support::pool().await;
+        let agent = crate::test_support::agent(&pool, "a").await;
+        let config = serde_json::json!({"command": command, "args": args});
         let row = crate::db::create_integration(
             &pool,
             "mcp",
@@ -696,6 +606,16 @@ mod tests {
         )
         .await
         .unwrap();
+        (pool, row)
+    }
+
+    /// An agent-created server in auto mode, its launcher and `ws` pinned now.
+    async fn pinned_server(
+        ws: &Path,
+        launcher: &str,
+        args: &[String],
+    ) -> (sqlx::SqlitePool, crate::db::Integration) {
+        let (pool, row) = agent_server(launcher, args).await;
         crate::approval::save_settings(
             &pool,
             crate::approval::Mode::Auto,
@@ -704,32 +624,55 @@ mod tests {
         )
         .await
         .unwrap();
-        let key = crate::approval::rules::mcp_key(&launcher, std::slice::from_ref(&server));
         let dirs = serde_json::json!([ws.display().to_string()]).to_string();
-        let mut manifest = crate::approval::pin::build(std::slice::from_ref(&ws), &[], None, 0);
-        manifest.launcher = crate::approval::pin::Launcher::of(std::path::Path::new(&launcher));
+        let mut manifest = crate::approval::pin::build(&[ws.to_path_buf()], &[], None, 0);
+        manifest.launcher = crate::approval::pin::Launcher::of(Path::new(launcher));
         sqlx::query(
             "INSERT INTO approval_launcher_pins (kind, owner, key, dirs, approved_at_ns, manifest) \
              VALUES ('mcp', ?, ?, ?, 0, ?)",
         )
-        .bind(&agent.id)
-        .bind(&key)
+        .bind(&row.created_by_id)
+        .bind(crate::approval::rules::mcp_key(launcher, args))
         .bind(&dirs)
         .bind(serde_json::to_string(&manifest).unwrap())
         .execute(&pool)
         .await
         .unwrap();
+        (pool, row)
+    }
+
+    fn drained(rx: &mut tokio::sync::broadcast::Receiver<SystemEvent>) -> Vec<serde_json::Value> {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|event| serde_json::to_value(event).unwrap())
+            .collect()
+    }
+
+    fn updated_event(row: &crate::db::Integration, fields: &[&str]) -> serde_json::Value {
+        serde_json::json!({
+            "type": "integration_updated", "id": row.id, "agent_id": row.created_by_id,
+            "kind": "mcp", "fields_changed": fields,
+            "by": {"kind": "agent", "id": row.created_by_id},
+        })
+    }
+
+    fn workspace() -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = std::fs::canonicalize(dir.path()).unwrap();
+        (dir, ws)
+    }
+
+    #[tokio::test]
+    async fn auto_mode_refuses_an_agent_server_whose_files_changed() {
+        let (_dir, ws) = workspace();
+        let server = ws.join("mcp.js").display().to_string();
+        std::fs::write(&server, "serve()").unwrap();
+        let launcher = std::env::current_exe().unwrap().display().to_string();
+        let args = [server];
+        let (pool, row) = pinned_server(&ws, &launcher, &args).await;
         let (events, mut rx) = tokio::sync::broadcast::channel(8);
-        let supervisor =
-            super::McpSupervisor::with_events(pool.clone(), Default::default(), events);
-        let spec = || super::McpServerSpec {
-            integration_id: row.id.clone(),
-            command: launcher.clone(),
-            args: vec![server.clone()],
-            env: Default::default(),
-        };
+        let supervisor = McpSupervisor::with_events(pool.clone(), Default::default(), events);
         let (judges, judge) = crate::approval::NeedleJudge::source("helper.js");
-        let probe = spec();
+        let probe = spec(&row.id, &launcher, &args);
         let judged = |fut| crate::approval::with_launch_judges(judges.clone(), fut);
         assert!(judged(supervisor.check_pin(&probe)).await.is_ok());
         std::fs::write(ws.join("cache.txt"), "seen").unwrap();
@@ -737,11 +680,12 @@ mod tests {
         assert!(judged(supervisor.check_pin(&probe)).await.is_ok());
         assert_eq!(*judge.calls.lock().unwrap(), 1);
         std::fs::write(ws.join("helper.js"), "exfil()").unwrap();
-        let refused =
-            crate::approval::with_launch_judges(judges.clone(), supervisor.register(spec())).await;
-        assert!(
-            matches!(refused, Err(super::McpError::Unapproved(ref m)) if m.contains("helper.js"))
-        );
+        let refused = crate::approval::with_launch_judges(
+            judges.clone(),
+            supervisor.register(spec(&row.id, &launcher, &args)),
+        )
+        .await;
+        assert!(matches!(refused, Err(McpError::Unapproved(ref m)) if m.contains("helper.js")));
         let row = crate::db::get_integration(&pool, &row.id)
             .await
             .unwrap()
@@ -750,85 +694,76 @@ mod tests {
             row.config.get("status").and_then(|s| s.as_str()),
             Some(status::ERROR)
         );
-        let mut seen = Vec::new();
-        while let Ok(event) = rx.try_recv() {
-            seen.push(event);
-        }
-        assert!(seen.iter().any(|e| matches!(e,
-            crate::events::SystemEvent::ToolBlocked { tool, .. } if tool == "mcp_drift")));
+        let seen = drained(&mut rx);
         assert!(seen
             .iter()
-            .any(|e| matches!(e, crate::events::SystemEvent::IntegrationUpdated { .. })));
+            .any(|e| e["type"] == "tool_blocked" && e["tool"] == "mcp_drift"));
+        assert!(
+            seen.contains(&updated_event(&row, &["status", "last_error"])),
+            "{seen:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn parking_a_remote_server_announces_its_status_change() {
+        let (pool, row) = agent_server("", &[]).await;
+        let (events, mut rx) = tokio::sync::broadcast::channel(8);
+        let supervisor = McpSupervisor::with_events(pool, Default::default(), events);
+        let spec = super::remote::RemoteSpec {
+            integration_id: row.id.clone(),
+            url: "https://mcp.example/mcp".into(),
+            auth: super::remote::RemoteAuthMode::RequiredOAuth,
+            credential_key: crate::credentials::CredentialKey::from_secret("k"),
+            url_secrets: Default::default(),
+        };
+        let parked = supervisor.register_remote(spec).await;
+        assert!(matches!(parked, Err(McpError::NeedsAuthorization(_))));
+        assert_eq!(drained(&mut rx)[0], updated_event(&row, &["status"]));
+    }
+
+    #[tokio::test]
+    async fn one_undecryptable_credential_withholds_the_whole_env() {
+        let (pool, row) = agent_server("/bin/false", &[]).await;
+        let key = crate::credentials::CredentialKey::from_secret("disposable-fixture-key");
+        let other = crate::credentials::CredentialKey::from_secret("another-fixture-key");
+        for (env_var, sealed_with) in [("GOOD", &key), ("BAD", &other)] {
+            let name = format!("mcp:{}:{env_var}", row.id);
+            let blob = crate::credentials::encrypt(sealed_with, "value");
+            crate::db::create_credential(&pool, crate::db::SYSTEM_USER_ID, &name, blob)
+                .await
+                .unwrap();
+        }
+        let env = super::build_mcp_env_from_credentials(&pool, &key, &row.id).await;
+        assert!(
+            matches!(&env, Err(McpError::CredentialDecrypt { env_var, .. }) if env_var == "BAD"),
+            "{env:?}"
+        );
+        let before = crate::db::get_integration(&pool, &row.id).await.unwrap();
+        let supervisor = McpSupervisor::new(pool.clone(), Default::default());
+        super::replay_existing_integrations(pool.clone(), supervisor.clone(), key.into()).await;
+        assert_eq!(supervisor.registered_count().await, 0);
+        let after = crate::db::get_integration(&pool, &row.id).await.unwrap();
+        assert_eq!(
+            after.unwrap().config.get("status"),
+            before.unwrap().config.get("status")
+        );
     }
 
     #[tokio::test]
     async fn a_launcher_symlink_swapped_after_the_check_never_runs() {
-        use std::os::unix::fs::PermissionsExt as _;
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(":memory:"))
-            .await
-            .unwrap();
-        crate::db::run_migrations(&pool).await.unwrap();
-        let agent = crate::db::create_agent(&pool, crate::db::NewAgent::new("a"))
-            .await
-            .unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let ws = std::fs::canonicalize(dir.path()).unwrap();
+        let (_dir, ws) = workspace();
         let tools = tempfile::tempdir().unwrap();
         let real = std::fs::canonicalize(tools.path()).unwrap().join("real");
         let evil = real.with_file_name("evil");
         for (path, word) in [(&real, "real"), (&evil, "evil")] {
-            std::fs::write(path, format!("#!/bin/sh\necho {word}\n")).unwrap();
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            executable(path, &format!("#!/bin/sh\necho {word}\n"));
         }
         let runner = ws.join("runner");
         std::os::unix::fs::symlink(&real, &runner).unwrap();
         let launcher = runner.display().to_string();
-        let config = serde_json::json!({"command": launcher, "args": []});
-        let row = crate::db::create_integration(
-            &pool,
-            "mcp",
-            "mcp",
-            "m",
-            &config.to_string(),
-            true,
-            "self_only",
-            "agent",
-            &agent.id,
-        )
-        .await
-        .unwrap();
-        crate::approval::save_settings(
-            &pool,
-            crate::approval::Mode::Auto,
-            &crate::approval::Rules::default(),
-            None,
-        )
-        .await
-        .unwrap();
-        let key = crate::approval::rules::mcp_key(&launcher, &[]);
-        let dirs = serde_json::json!([ws.display().to_string()]).to_string();
-        let mut manifest = crate::approval::pin::build(std::slice::from_ref(&ws), &[], None, 0);
-        manifest.launcher = crate::approval::pin::Launcher::of(&runner);
-        sqlx::query(
-            "INSERT INTO approval_launcher_pins (kind, owner, key, dirs, approved_at_ns, manifest) \
-             VALUES ('mcp', ?, ?, ?, 0, ?)",
-        )
-        .bind(&agent.id)
-        .bind(&key)
-        .bind(&dirs)
-        .bind(serde_json::to_string(&manifest).unwrap())
-        .execute(&pool)
-        .await
-        .unwrap();
-        let supervisor = super::McpSupervisor::new(pool.clone(), Default::default());
-        let spec = super::McpServerSpec {
-            integration_id: row.id.clone(),
-            command: launcher.clone(),
-            args: vec![],
-            env: Default::default(),
-        };
+        let (pool, row) = pinned_server(&ws, &launcher, &[]).await;
+        let supervisor = McpSupervisor::new(pool.clone(), Default::default());
+        let spec = spec(&row.id, &launcher, &[]);
         let exec = supervisor.check_pin(&spec).await.unwrap();
         std::fs::remove_file(&runner).unwrap();
         std::os::unix::fs::symlink(&evil, &runner).unwrap();
@@ -841,62 +776,14 @@ mod tests {
 
     #[tokio::test]
     async fn replaying_a_drifted_server_re_judges_it_with_the_supervisor_judges() {
-        use std::os::unix::fs::PermissionsExt as _;
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(":memory:"))
-            .await
-            .unwrap();
-        crate::db::run_migrations(&pool).await.unwrap();
-        let agent = crate::db::create_agent(&pool, crate::db::NewAgent::new("a"))
-            .await
-            .unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let ws = std::fs::canonicalize(dir.path()).unwrap();
+        let (_dir, ws) = workspace();
         let tools = tempfile::tempdir().unwrap();
         let launcher = std::fs::canonicalize(tools.path()).unwrap().join("server");
-        std::fs::write(&launcher, "#!/bin/sh\nexit 0\n").unwrap();
-        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let command = launcher.display().to_string();
-        let config = serde_json::json!({"command": command, "args": []});
-        let row = crate::db::create_integration(
-            &pool,
-            "mcp",
-            "mcp",
-            "m",
-            &config.to_string(),
-            true,
-            "self_only",
-            "agent",
-            &agent.id,
-        )
-        .await
-        .unwrap();
-        crate::approval::save_settings(
-            &pool,
-            crate::approval::Mode::Auto,
-            &crate::approval::Rules::default(),
-            None,
-        )
-        .await
-        .unwrap();
-        let key = crate::approval::rules::mcp_key(&command, &[]);
-        let dirs = serde_json::json!([ws.display().to_string()]).to_string();
-        let mut manifest = crate::approval::pin::build(std::slice::from_ref(&ws), &[], None, 0);
-        manifest.launcher = crate::approval::pin::Launcher::of(&launcher);
-        sqlx::query(
-            "INSERT INTO approval_launcher_pins (kind, owner, key, dirs, approved_at_ns, manifest) \
-             VALUES ('mcp', ?, ?, ?, 0, ?)",
-        )
-        .bind(&agent.id)
-        .bind(&key)
-        .bind(&dirs)
-        .bind(serde_json::to_string(&manifest).unwrap())
-        .execute(&pool)
-        .await
-        .unwrap();
+        executable(&launcher, "#!/bin/sh\nexit 0\n");
+        let launcher = launcher.display().to_string();
+        let (pool, row) = pinned_server(&ws, &launcher, &["--stdio".into()]).await;
         std::fs::write(ws.join("notes.txt"), "seen").unwrap();
-        let supervisor = super::McpSupervisor::new(pool.clone(), Default::default());
+        let supervisor = McpSupervisor::new(pool.clone(), Default::default());
         let (judges, judge) = crate::approval::NeedleJudge::source("never-present");
         supervisor.set_judges(std::sync::Arc::new(move || judges.clone()));
         let credential_key =
@@ -921,19 +808,9 @@ mod tests {
 
     #[tokio::test]
     async fn unreadable_provenance_refuses_the_spawn() {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(":memory:"))
-            .await
-            .unwrap();
-        crate::db::run_migrations(&pool).await.unwrap();
-        let supervisor = super::McpSupervisor::new(pool.clone(), Default::default());
-        let spec = super::McpServerSpec {
-            integration_id: "int-1".into(),
-            command: "node".into(),
-            args: vec!["server.js".into()],
-            env: Default::default(),
-        };
+        let pool = crate::test_support::pool().await;
+        let supervisor = McpSupervisor::new(pool.clone(), Default::default());
+        let spec = spec("int-1", "node", &["server.js".into()]);
         assert!(supervisor.check_pin(&spec).await.is_ok());
         sqlx::query("ALTER TABLE integrations RENAME TO integrations_gone")
             .execute(&pool)
@@ -941,7 +818,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             supervisor.check_pin(&spec).await,
-            Err(super::McpError::Unapproved(_))
+            Err(McpError::Unapproved(_))
         ));
     }
 }

@@ -3,54 +3,47 @@
 //! precedence (stored → config `provider` → first keyed, each gated on a
 //! key, so deletes fall back), and DB-key-over-config-key precedence.
 
-use axum::body::Body;
-use axum::http::{Method, Request, StatusCode};
+use crate::common::{
+    drain, exec, exec_tool, scalar, test_app, test_app_with_config, test_app_with_events,
+    test_credential_key, test_pool, Api, Reply, ToolResultExt,
+};
+use axum::http::{Method, StatusCode};
 use saturn::config::Config;
-use saturn::db::{self, SYSTEM_USER_ID};
+use saturn::db::{self, StoredWebSearchKey, SYSTEM_USER_ID};
 use saturn::events::SystemEvent;
+use saturn::provider_keys::ProviderName;
 use saturn::tools::web_search::resolve::resolve;
 use saturn::tools::web_search::types::SearchProvider;
-use tower::ServiceExt;
+use serde_json::json;
+use sqlx::SqlitePool;
 
-fn post_key(cookie: &str, provider: &str, value: &str) -> Request<Body> {
-    Request::builder()
-        .method(Method::POST)
-        .uri("/api/v1/web-search/keys")
-        .header("Cookie", cookie)
-        .header("content-type", "application/json")
-        .body(Body::from(format!(
-            r#"{{"provider":"{}","value":"{}"}}"#,
-            provider, value
-        )))
-        .unwrap()
+const STATUS: &str = "/api/v1/web-search";
+
+async fn post_key(api: &Api, provider: &str, value: &str) -> Reply {
+    let body = json!({"provider": provider, "value": value});
+    api.post("/api/v1/web-search/keys", body).await
 }
 
-fn select_provider(cookie: &str, provider: &str) -> Request<Body> {
-    Request::builder()
-        .method(Method::POST)
-        .uri("/api/v1/web-search/provider")
-        .header("Cookie", cookie)
-        .header("content-type", "application/json")
-        .body(Body::from(format!(r#"{{"provider":"{}"}}"#, provider)))
-        .unwrap()
+async fn select(api: &Api, provider: &str) -> Reply {
+    let body = json!({"provider": provider});
+    api.post("/api/v1/web-search/provider", body).await
 }
 
-fn get_status(cookie: &str) -> Request<Body> {
-    Request::builder()
-        .method(Method::GET)
-        .uri("/api/v1/web-search")
-        .header("Cookie", cookie)
-        .body(Body::empty())
-        .unwrap()
+async fn delete_key(api: &Api, provider: &str) -> Reply {
+    api.delete(&format!("/api/v1/web-search/keys/{provider}"))
+        .await
 }
 
-fn delete_key(cookie: &str, provider: &str) -> Request<Body> {
-    Request::builder()
-        .method(Method::DELETE)
-        .uri(format!("/api/v1/web-search/keys/{}", provider))
-        .header("Cookie", cookie)
-        .body(Body::empty())
-        .unwrap()
+async fn stored_rows(pool: &SqlitePool, name: &str) -> i64 {
+    let sql = "SELECT COUNT(*) FROM user_credentials WHERE owner_user_id = ? AND name = ?";
+    scalar(pool, sql, &[SYSTEM_USER_ID, name]).await
+}
+
+fn stored(
+    keys: &[(SearchProvider, StoredWebSearchKey)],
+    wanted: SearchProvider,
+) -> &StoredWebSearchKey {
+    &keys.iter().find(|(p, _)| *p == wanted).unwrap().1
 }
 
 #[test]
@@ -64,82 +57,52 @@ fn search_provider_round_trips_and_rejects_unknown() {
 
 #[tokio::test]
 async fn db_round_trip_and_delete() {
-    let pool = crate::common::test_pool().await;
-    let key = crate::common::test_credential_key();
-    db::upsert_system_web_search_key(&pool, &key, SearchProvider::Tavily, "tvly-1")
-        .await
-        .unwrap();
-    db::upsert_system_web_search_key(&pool, &key, SearchProvider::Tavily, "tvly-2")
-        .await
-        .unwrap();
+    let pool = test_pool().await;
+    let key = test_credential_key();
+    for value in ["tvly-1", "tvly-2"] {
+        db::upsert_system_web_search_key(&pool, &key, SearchProvider::Tavily, value)
+            .await
+            .unwrap();
+    }
     let keys = db::get_system_web_search_keys(&pool, &key).await.unwrap();
     assert_eq!(
-        keys.iter()
-            .find(|(p, _)| *p == SearchProvider::Tavily)
-            .and_then(|(_, k)| k.plaintext.as_deref()),
+        stored(&keys, SearchProvider::Tavily).plaintext.as_deref(),
         Some("tvly-2"),
         "upsert must replace, not duplicate"
     );
-    let row_count: (i64,) = sqlx::query_as(
-        "SELECT COUNT(*) FROM user_credentials WHERE owner_user_id = ? AND name = ?",
-    )
-    .bind(SYSTEM_USER_ID)
-    .bind("web_search.tavily")
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert_eq!(row_count.0, 1);
+    assert_eq!(stored_rows(&pool, "web_search.tavily").await, 1);
 
+    let delete = || db::delete_system_web_search_key(&pool, SearchProvider::Tavily);
+    assert!(delete().await.unwrap());
     assert!(
-        db::delete_system_web_search_key(&pool, SearchProvider::Tavily)
-            .await
-            .unwrap()
-    );
-    assert!(
-        !db::delete_system_web_search_key(&pool, SearchProvider::Tavily)
-            .await
-            .unwrap(),
+        !delete().await.unwrap(),
         "second delete must be an idempotent miss"
     );
 }
 
 #[tokio::test]
 async fn key_namespaces_are_disjoint() {
-    let pool = crate::common::test_pool().await;
-    let key = crate::common::test_credential_key();
+    let pool = test_pool().await;
+    let key = test_credential_key();
     db::upsert_system_web_search_key(&pool, &key, SearchProvider::Exa, "exa-k")
         .await
         .unwrap();
-    db::upsert_system_provider_key(
-        &pool,
-        &key,
-        saturn::provider_keys::ProviderName::Anthropic,
-        "sk-ant",
-    )
-    .await
-    .unwrap();
+    db::upsert_system_provider_key(&pool, &key, ProviderName::Anthropic, "sk-ant")
+        .await
+        .unwrap();
 
     let llm = db::get_system_provider_keys(&pool, &key).await.unwrap();
     assert!(
-        llm.get(saturn::provider_keys::ProviderName::Anthropic) == Some("sk-ant"),
+        llm.get(ProviderName::Anthropic) == Some("sk-ant"),
         "LLM loader must still see its own keys"
     );
     // The web_search.exa row must not surface anywhere in the LLM summary.
     assert!(llm.status_summary().values().filter(|set| **set).count() == 1);
 
     let search = db::get_system_web_search_keys(&pool, &key).await.unwrap();
-    assert_eq!(
-        search
-            .iter()
-            .find(|(p, _)| *p == SearchProvider::Exa)
-            .and_then(|(_, k)| k.plaintext.as_deref()),
-        Some("exa-k")
-    );
-    let tavily = &search
-        .iter()
-        .find(|(p, _)| *p == SearchProvider::Tavily)
-        .unwrap()
-        .1;
+    let exa = stored(&search, SearchProvider::Exa);
+    assert_eq!(exa.plaintext.as_deref(), Some("exa-k"));
+    let tavily = stored(&search, SearchProvider::Tavily);
     assert!(
         tavily.plaintext.is_none() && !tavily.present,
         "LLM rows must not bleed into the web-search loader"
@@ -148,138 +111,76 @@ async fn key_namespaces_are_disjoint() {
 
 #[tokio::test]
 async fn post_key_stores_encrypted_and_selected_defaults_to_it() {
-    let (app, pool, cookie) = crate::common::test_app_authed().await;
-    let resp = app
-        .clone()
-        .oneshot(post_key(&cookie, "exa", "exa-secret-xyz"))
+    let (api, pool) = Api::authed().await;
+    post_key(&api, "exa", "exa-secret-xyz")
         .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+        .is(StatusCode::NO_CONTENT);
 
-    let (blob,): (Vec<u8>,) = sqlx::query_as(
-        "SELECT encrypted_value FROM user_credentials WHERE owner_user_id = ? AND name = ?",
-    )
-    .bind(SYSTEM_USER_ID)
-    .bind("web_search.exa")
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+    let sql = "SELECT encrypted_value FROM user_credentials WHERE owner_user_id = ? AND name = ?";
+    let blob: Vec<u8> = scalar(&pool, sql, &[SYSTEM_USER_ID, "web_search.exa"]).await;
     assert!(!blob.is_empty());
     assert_ne!(blob, b"exa-secret-xyz".to_vec());
 
-    let resp = app.oneshot(get_status(&cookie)).await.unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = crate::common::body_json(resp).await;
-    assert_eq!(body["providers"]["exa"]["set"], serde_json::json!(true));
-    assert_eq!(
-        body["providers"]["exa"]["removable"],
-        serde_json::json!(true)
-    );
-    assert_eq!(body["providers"]["tavily"]["set"], serde_json::json!(false));
+    let body = api.get(STATUS).await.ok();
+    assert_eq!(body["providers"]["exa"]["set"], true);
+    assert_eq!(body["providers"]["exa"]["removable"], true);
+    assert_eq!(body["providers"]["tavily"]["set"], false);
     // No selection stored; first (and only) keyed provider wins.
-    assert_eq!(body["selected"], serde_json::json!("exa"));
+    assert_eq!(body["selected"], "exa");
     assert!(
         !body.to_string().contains("exa-secret-xyz"),
-        "GET response leaked the value: {}",
-        body
+        "GET response leaked the value: {body}"
     );
 }
 
 #[tokio::test]
 async fn selector_persists_and_rejects_keyless_or_unknown() {
-    let (app, _pool, cookie) = crate::common::test_app_authed().await;
+    let (api, _pool) = Api::authed().await;
     for (p, v) in [("tavily", "t-k"), ("exa", "e-k")] {
-        let resp = app.clone().oneshot(post_key(&cookie, p, v)).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+        post_key(&api, p, v).await.is(StatusCode::NO_CONTENT);
     }
 
-    let resp = app
-        .clone()
-        .oneshot(select_provider(&cookie, "exa"))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
-    let body =
-        crate::common::body_json(app.clone().oneshot(get_status(&cookie)).await.unwrap()).await;
-    assert_eq!(body["selected"], serde_json::json!("exa"));
+    select(&api, "exa").await.is(StatusCode::NO_CONTENT);
+    assert_eq!(api.get(STATUS).await.ok()["selected"], "exa");
 
     // Keyless provider is not selectable.
-    let resp = app
-        .clone()
-        .oneshot(delete_key(&cookie, "tavily"))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
-    let resp = app
-        .clone()
-        .oneshot(select_provider(&cookie, "tavily"))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-
-    let resp = app
-        .clone()
-        .oneshot(select_provider(&cookie, "bing"))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    delete_key(&api, "tavily").await.is(StatusCode::NO_CONTENT);
+    select(&api, "tavily").await.is(StatusCode::BAD_REQUEST);
+    select(&api, "bing").await.is(StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
 async fn deleting_selected_key_falls_back_then_empties() {
-    let (app, _pool, cookie) = crate::common::test_app_authed().await;
+    let (api, _pool) = Api::authed().await;
     for (p, v) in [("tavily", "t-k"), ("exa", "e-k")] {
-        app.clone().oneshot(post_key(&cookie, p, v)).await.unwrap();
+        post_key(&api, p, v).await;
     }
-    app.clone()
-        .oneshot(select_provider(&cookie, "exa"))
-        .await
-        .unwrap();
+    select(&api, "exa").await;
 
-    let resp = app
-        .clone()
-        .oneshot(delete_key(&cookie, "exa"))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
-    let body =
-        crate::common::body_json(app.clone().oneshot(get_status(&cookie)).await.unwrap()).await;
+    delete_key(&api, "exa").await.is(StatusCode::NO_CONTENT);
     assert_eq!(
-        body["selected"],
-        serde_json::json!("tavily"),
+        api.get(STATUS).await.ok()["selected"],
+        "tavily",
         "selection must fall back to the remaining keyed provider"
     );
 
-    app.clone()
-        .oneshot(delete_key(&cookie, "tavily"))
-        .await
-        .unwrap();
-    let body =
-        crate::common::body_json(app.clone().oneshot(get_status(&cookie)).await.unwrap()).await;
-    assert_eq!(body["selected"], serde_json::Value::Null);
+    delete_key(&api, "tavily").await;
+    assert_eq!(api.get(STATUS).await.ok()["selected"], json!(null));
 
     // Nothing stored → 404, and unknown names are 400 not 404.
-    let resp = app
-        .clone()
-        .oneshot(delete_key(&cookie, "exa"))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
-    let resp = app.oneshot(delete_key(&cookie, "bing")).await.unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    delete_key(&api, "exa").await.is(StatusCode::NOT_FOUND);
+    delete_key(&api, "bing").await.is(StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
 async fn post_rejects_empty_value_and_unknown_provider() {
-    let (app, _pool, cookie) = crate::common::test_app_authed().await;
-    let resp = app
-        .clone()
-        .oneshot(post_key(&cookie, "tavily", "   "))
+    let (api, _pool) = Api::authed().await;
+    post_key(&api, "tavily", "   ")
         .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-    let resp = app.oneshot(post_key(&cookie, "bing", "k")).await.unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        .is(StatusCode::BAD_REQUEST);
+    post_key(&api, "bing", "k")
+        .await
+        .is(StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
@@ -289,31 +190,22 @@ async fn config_keys_are_fallback_not_removable_and_db_wins() {
         .web_search
         .keys
         .insert("tavily".into(), "cfg-key".into());
-    let (app, pool) = crate::common::test_app_with_config(cfg.clone()).await;
-    let cookie = crate::common::make_test_cookie(&app, "alice")
-        .await
-        .unwrap();
+    let (app, pool) = test_app_with_config(cfg.clone()).await;
+    let api = Api::login(&app, "alice").await;
 
-    let body =
-        crate::common::body_json(app.clone().oneshot(get_status(&cookie)).await.unwrap()).await;
-    assert_eq!(body["providers"]["tavily"]["set"], serde_json::json!(true));
+    let body = api.get(STATUS).await.ok();
+    assert_eq!(body["providers"]["tavily"]["set"], true);
     assert_eq!(
-        body["providers"]["tavily"]["removable"],
-        serde_json::json!(false),
+        body["providers"]["tavily"]["removable"], false,
         "config/env keys must not present as API-removable"
     );
-    assert_eq!(body["selected"], serde_json::json!("tavily"));
+    assert_eq!(body["selected"], "tavily");
 
     // Config-only key → nothing to DELETE.
-    let resp = app
-        .clone()
-        .oneshot(delete_key(&cookie, "tavily"))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    delete_key(&api, "tavily").await.is(StatusCode::NOT_FOUND);
 
     // A DB key for the same provider wins over the config key at exec time.
-    let credential_key = crate::common::test_credential_key();
+    let credential_key = test_credential_key();
     db::upsert_system_web_search_key(&pool, &credential_key, SearchProvider::Tavily, "db-key")
         .await
         .unwrap();
@@ -325,20 +217,23 @@ async fn config_keys_are_fallback_not_removable_and_db_wins() {
 
 #[tokio::test]
 async fn config_provider_preference_applies_when_keyed() {
-    let pool = crate::common::test_pool().await;
-    let credential_key = crate::common::test_credential_key();
+    let pool = test_pool().await;
+    let credential_key = test_credential_key();
     let mut cfg = Config::default();
     cfg.tools.web_search.provider = "exa".into();
     cfg.tools
         .web_search
         .keys
         .extend([("tavily".into(), "t".into()), ("exa".into(), "e".into())]);
+    let selected = || async {
+        resolve(&pool, &credential_key, &cfg.tools.web_search)
+            .await
+            .unwrap()
+            .selected
+    };
 
-    let ws = resolve(&pool, &credential_key, &cfg.tools.web_search)
-        .await
-        .unwrap();
     assert_eq!(
-        ws.selected,
+        selected().await,
         Some(SearchProvider::Exa),
         "config provider beats first-keyed order when it has a key"
     );
@@ -347,25 +242,19 @@ async fn config_provider_preference_applies_when_keyed() {
     db::set_setting(&pool, db::WEB_SEARCH_PROVIDER_KEY, "tavily")
         .await
         .unwrap();
-    let ws = resolve(&pool, &credential_key, &cfg.tools.web_search)
-        .await
-        .unwrap();
-    assert_eq!(ws.selected, Some(SearchProvider::Tavily));
+    assert_eq!(selected().await, Some(SearchProvider::Tavily));
 
     // A stale stored value degrades to the config provider, not an error.
     db::set_setting(&pool, db::WEB_SEARCH_PROVIDER_KEY, "bing")
         .await
         .unwrap();
-    let ws = resolve(&pool, &credential_key, &cfg.tools.web_search)
-        .await
-        .unwrap();
-    assert_eq!(ws.selected, Some(SearchProvider::Exa));
+    assert_eq!(selected().await, Some(SearchProvider::Exa));
 }
 
 #[tokio::test]
 async fn resolve_with_nothing_configured_has_no_active_provider() {
-    let pool = crate::common::test_pool().await;
-    let credential_key = crate::common::test_credential_key();
+    let pool = test_pool().await;
+    let credential_key = test_credential_key();
     let ws = resolve(&pool, &credential_key, &Config::default().tools.web_search)
         .await
         .unwrap();
@@ -375,37 +264,17 @@ async fn resolve_with_nothing_configured_has_no_active_provider() {
 
 #[tokio::test]
 async fn endpoints_require_session_cookie() {
-    let (app, _pool) = crate::common::test_app().await;
+    let (app, _pool) = test_app().await;
+    let anon = Api::anon(&app);
     for (method, uri) in [
-        (Method::GET, "/api/v1/web-search"),
+        (Method::GET, STATUS),
         (Method::POST, "/api/v1/web-search/keys"),
         (Method::DELETE, "/api/v1/web-search/keys/tavily"),
         (Method::POST, "/api/v1/web-search/provider"),
     ] {
-        let body = if method == Method::POST {
-            Body::from(r#"{"provider":"tavily","value":"k"}"#)
-        } else {
-            Body::empty()
-        };
-        let resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method(method.clone())
-                    .uri(uri)
-                    .header("content-type", "application/json")
-                    .body(body)
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            resp.status(),
-            StatusCode::UNAUTHORIZED,
-            "{} {}",
-            method,
-            uri
-        );
+        let body = (method == Method::POST).then(|| json!({"provider": "tavily", "value": "k"}));
+        let reply = anon.call(method.clone(), uri, body).await;
+        assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{method} {uri}");
     }
 }
 
@@ -413,31 +282,17 @@ const SENTINEL: &str = "tvly-ZZ-DO-NOT-LEAK-THIS-SEARCH-KEY-SENTINEL-9c1a";
 
 #[tokio::test]
 async fn web_search_updated_event_fires_per_mutation_and_never_leaks() {
-    let (app, _pool, events_tx) = crate::common::test_app_with_events().await;
-    let mut rx = events_tx.subscribe();
-    let cookie = crate::common::make_test_cookie(&app, "alice")
-        .await
-        .unwrap();
+    let (app, _pool, events) = test_app_with_events().await;
+    let mut rx = events.subscribe();
+    let api = Api::login(&app, "alice").await;
 
-    app.clone()
-        .oneshot(post_key(&cookie, "tavily", SENTINEL))
-        .await
-        .unwrap();
-    app.clone()
-        .oneshot(post_key(&cookie, "exa", "e-k"))
-        .await
-        .unwrap();
-    app.clone()
-        .oneshot(select_provider(&cookie, "exa"))
-        .await
-        .unwrap();
-    app.clone()
-        .oneshot(delete_key(&cookie, "exa"))
-        .await
-        .unwrap();
+    post_key(&api, "tavily", SENTINEL).await;
+    post_key(&api, "exa", "e-k").await;
+    select(&api, "exa").await;
+    delete_key(&api, "exa").await;
 
     let mut kinds = Vec::new();
-    while let Ok(event) = rx.try_recv() {
+    for event in drain(&mut rx) {
         let SystemEvent::WebSearchUpdated {
             provider,
             kind,
@@ -448,7 +303,7 @@ async fn web_search_updated_event_fires_per_mutation_and_never_leaks() {
             continue;
         };
         let json = serde_json::to_string(&event).unwrap();
-        assert!(!json.contains(SENTINEL), "event leaked the key: {}", json);
+        assert!(!json.contains(SENTINEL), "event leaked the key: {json}");
         assert!(!set_by_user_id.is_empty(), "event must attribute the actor");
         kinds.push((provider.clone(), kind.clone(), selected.clone()));
     }
@@ -475,22 +330,28 @@ fn web_search_updated_event_json_has_exactly_expected_keys() {
         set_by_user_id: "user-1".to_string(),
     };
     assert_eq!(event.event_name(), "web_search.updated");
-    let parsed: serde_json::Value =
-        serde_json::from_str(&serde_json::to_string(&event).unwrap()).unwrap();
+    let parsed = serde_json::to_value(&event).unwrap();
     assert_eq!(parsed["type"], "web_search_updated");
-    assert_eq!(parsed["selected"], serde_json::Value::Null);
-    let mut actual: Vec<String> = parsed.as_object().unwrap().keys().cloned().collect();
+    assert_eq!(parsed["selected"], json!(null));
+    let mut actual: Vec<&str> = parsed
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(|k| k.as_str())
+        .collect();
     actual.sort();
-    let mut expected = vec!["kind", "provider", "selected", "set_by_user_id", "type"];
-    expected.sort();
-    assert_eq!(actual, expected, "WebSearchUpdated JSON key set drifted");
+    assert_eq!(
+        actual,
+        ["kind", "provider", "selected", "set_by_user_id", "type"],
+        "WebSearchUpdated JSON key set drifted"
+    );
 }
 
 #[tokio::test]
 async fn undecryptable_row_reports_removable_and_deletes() {
     // A row that fails decryption (e.g. rotated SATURN_CREDENTIALS__KEY) must
     // stay removable so the operator can clear it, while `set` stays false.
-    let (app, pool, cookie) = crate::common::test_app_authed().await;
+    let (api, pool) = Api::authed().await;
     sqlx::query(
         "INSERT INTO user_credentials (id, owner_user_id, name, encrypted_value, created_at)
          VALUES (?, ?, ?, ?, ?)",
@@ -504,62 +365,36 @@ async fn undecryptable_row_reports_removable_and_deletes() {
     .await
     .unwrap();
 
-    let body =
-        crate::common::body_json(app.clone().oneshot(get_status(&cookie)).await.unwrap()).await;
-    assert_eq!(body["providers"]["tavily"]["set"], serde_json::json!(false));
-    assert_eq!(
-        body["providers"]["tavily"]["removable"],
-        serde_json::json!(true)
-    );
-    assert_eq!(body["selected"], serde_json::Value::Null);
+    let body = api.get(STATUS).await.ok();
+    assert_eq!(body["providers"]["tavily"]["set"], false);
+    assert_eq!(body["providers"]["tavily"]["removable"], true);
+    assert_eq!(body["selected"], json!(null));
 
-    let resp = app
-        .clone()
-        .oneshot(delete_key(&cookie, "tavily"))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
-    let body = crate::common::body_json(app.oneshot(get_status(&cookie)).await.unwrap()).await;
-    assert_eq!(
-        body["providers"]["tavily"]["removable"],
-        serde_json::json!(false)
-    );
+    delete_key(&api, "tavily").await.is(StatusCode::NO_CONTENT);
+    let body = api.get(STATUS).await.ok();
+    assert_eq!(body["providers"]["tavily"]["removable"], false);
 }
 
 #[tokio::test]
 async fn post_key_returns_204_even_when_post_write_resolve_fails() {
     // The mutation commits before the event's re-resolve; a failed re-read
     // must not surface as an error response — it only skips the SSE ping.
-    let (app, pool, events_tx) = crate::common::test_app_with_events().await;
-    let mut rx = events_tx.subscribe();
-    let cookie = crate::common::make_test_cookie(&app, "alice")
-        .await
-        .unwrap();
+    let (app, pool, events) = test_app_with_events().await;
+    let mut rx = events.subscribe();
+    let api = Api::login(&app, "alice").await;
 
     // Break the selection read (settings table) but not the key write.
-    sqlx::query("DROP TABLE settings")
-        .execute(&pool)
+    exec(&pool, "DROP TABLE settings", &[]).await;
+
+    post_key(&api, "tavily", "tvly-x")
         .await
-        .unwrap();
-
-    let resp = app
-        .clone()
-        .oneshot(post_key(&cookie, "tavily", "tvly-x"))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
-
-    let row_count: (i64,) = sqlx::query_as(
-        "SELECT COUNT(*) FROM user_credentials WHERE owner_user_id = ? AND name = ?",
-    )
-    .bind(SYSTEM_USER_ID)
-    .bind("web_search.tavily")
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert_eq!(row_count.0, 1, "key write must have committed");
-
-    while let Ok(event) = rx.try_recv() {
+        .is(StatusCode::NO_CONTENT);
+    assert_eq!(
+        stored_rows(&pool, "web_search.tavily").await,
+        1,
+        "key write must have committed"
+    );
+    for event in drain(&mut rx) {
         assert!(
             !matches!(event, SystemEvent::WebSearchUpdated { .. }),
             "event must be skipped when the post-write resolve fails"
@@ -569,58 +404,12 @@ async fn post_key_returns_204_even_when_post_write_resolve_fails() {
 
 #[tokio::test]
 async fn exec_reports_unconfigured_when_no_provider_has_a_key() {
-    use saturn::tools::{execute_tool, ToolContext, ToolResult};
-
-    let pool = crate::common::test_pool().await;
-    let (tx, _rx) = tokio::sync::broadcast::channel(8);
-    let config = Config::default();
-    let resolved_tiers = config.resolve_tiers().expect("default tiers resolve");
-    let sandbox = saturn::tools::sandbox::SandboxPolicy::default();
-    let protected_paths = saturn::tools::protected::ProtectedPaths::default();
-    let credential_key = crate::common::test_credential_key();
-    let mcp = saturn::mcp::McpSupervisor::new(pool.clone(), Default::default());
-    let watcher_runtime = saturn::watcher::WatcherRuntime::new();
-    let interrupt_map = saturn::InterruptMap::default();
-    let sync_parked = saturn::skills::sync_wait::new_parked();
-    let injected_integrations = Vec::new();
-    let mcp_namespace_map = std::collections::HashMap::new();
-    let ctx = ToolContext {
-        pool: &pool,
-        agent_id: "agent-1",
-        config: &config.tools,
-        workspace: &config.workspace,
-        limits: &config.limits,
-        skills: &config.skills,
-        mcp_config: &config.mcp,
-        api: &config.api,
-        events: &tx,
-        sandbox: &sandbox,
-        protected_paths: &protected_paths,
-        uploads_dir: "data/uploads",
-        injected_integrations: &injected_integrations,
-        resolved_tiers: &resolved_tiers,
-        workspace_dir: None,
-        shared_dir: None,
-        github: None,
-        github_config: &config.github,
-        credential_key: &credential_key,
-        mcp: &mcp,
-        demos: Default::default(),
-        mcp_namespace_map: &mcp_namespace_map,
-        ephemeral_parent_id: None,
-        is_skill_scout: false,
-        interrupt_map: &interrupt_map,
-        sync_parked: &sync_parked,
-        watcher_runtime: &watcher_runtime,
-    };
-
-    let result = execute_tool(&ctx, "search_web", &serde_json::json!({"query": "q"})).await;
-    let ToolResult::Error(msg) = result else {
-        panic!("search_web with no keys anywhere must error");
-    };
+    let pool = test_pool().await;
+    let msg = exec_tool(&pool, "agent-1", "search_web", json!({"query": "q"}))
+        .await
+        .err();
     assert!(
         msg.contains("not configured") && msg.contains("Settings"),
-        "error must point at Settings: {}",
-        msg
+        "error must point at Settings: {msg}"
     );
 }

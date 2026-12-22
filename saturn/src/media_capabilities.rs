@@ -6,6 +6,7 @@
 //! can withhold media without changing upload or download behavior.
 
 use genai::adapter::AdapterKind;
+use AdapterKind::{Anthropic, DeepSeek, Gemini, OpenAI, OpenAIResp};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum MediaKind {
@@ -18,27 +19,12 @@ enum MediaKind {
     Wav,
 }
 
-const IMAGE_GIF: &[MediaKind] = &[
-    MediaKind::Png,
-    MediaKind::Jpeg,
-    MediaKind::WebP,
-    MediaKind::Gif,
-];
-const IMAGE_PDF_GIF: &[MediaKind] = &[
-    MediaKind::Png,
-    MediaKind::Jpeg,
-    MediaKind::WebP,
-    MediaKind::Gif,
-    MediaKind::Pdf,
-];
-const GEMINI_MEDIA: &[MediaKind] = &[
-    MediaKind::Png,
-    MediaKind::Jpeg,
-    MediaKind::WebP,
-    MediaKind::Pdf,
-    MediaKind::Mpeg,
-    MediaKind::Wav,
-];
+use MediaKind::{Gif, Jpeg, Mpeg, Pdf, Png, Wav, WebP};
+
+const IMAGE_GIF: &[MediaKind] = &[Png, Jpeg, WebP, Gif];
+const IMAGE_PDF_GIF: &[MediaKind] = &[Png, Jpeg, WebP, Gif, Pdf];
+const GEMINI_MEDIA: &[MediaKind] = &[Png, Jpeg, WebP, Pdf, Mpeg, Wav];
+const OPENAI_CHAT_WIRE: &[MediaKind] = &[Png, Jpeg, WebP, Gif, Pdf, Mpeg, Wav];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum AnimationMode {
@@ -52,7 +38,8 @@ struct MediaProfile {
     animated: &'static [MediaKind],
 }
 
-static ANTHROPIC: MediaProfile = MediaProfile {
+/// Anthropic and the Responses wire.
+static DOCS: MediaProfile = MediaProfile {
     kinds: IMAGE_PDF_GIF,
     animated: &[],
 };
@@ -60,21 +47,14 @@ static GEMINI: MediaProfile = MediaProfile {
     kinds: GEMINI_MEDIA,
     animated: &[],
 };
-static RESPONSES: MediaProfile = MediaProfile {
-    kinds: IMAGE_PDF_GIF,
-    animated: &[],
-};
+/// OpenAI chat and DeepSeek.
 static CHAT: MediaProfile = MediaProfile {
     kinds: IMAGE_GIF,
     animated: &[],
 };
 static KIMI: MediaProfile = MediaProfile {
     kinds: IMAGE_GIF,
-    animated: &[MediaKind::Gif, MediaKind::WebP],
-};
-static DEEPSEEK: MediaProfile = MediaProfile {
-    kinds: IMAGE_GIF,
-    animated: &[],
+    animated: &[Gif, WebP],
 };
 
 #[derive(Clone, Copy)]
@@ -85,7 +65,7 @@ enum Action {
 
 #[derive(Clone, Copy)]
 struct Rule {
-    adapter: AdapterKind,
+    adapters: &'static [AdapterKind],
     pattern: &'static str,
     action: Action,
 }
@@ -94,89 +74,75 @@ struct Rule {
 // More literal characters win; exact wins first, then fewer wildcards.
 // Equal-rank reference/conflicting allows fail closed, regardless of row order.
 const fn allow(
-    adapter: AdapterKind,
+    adapters: &'static [AdapterKind],
     pattern: &'static str,
     profile: &'static MediaProfile,
 ) -> Rule {
     Rule {
-        adapter,
+        adapters,
         pattern,
         action: Action::Allow(profile),
     }
 }
 
-const fn reference(adapter: AdapterKind, pattern: &'static str) -> Rule {
+const fn reference(adapters: &'static [AdapterKind], pattern: &'static str) -> Rule {
     Rule {
-        adapter,
+        adapters,
         pattern,
         action: Action::Reference,
     }
 }
 
 const RULES: &[Rule] = &[
-    reference(AdapterKind::Anthropic, "claude-opus-*-text"),
-    reference(AdapterKind::Anthropic, "claude-sonnet-*-text"),
-    reference(AdapterKind::Anthropic, "claude-haiku-*-text"),
-    allow(AdapterKind::Anthropic, "claude-opus-*", &ANTHROPIC),
-    allow(AdapterKind::Anthropic, "claude-fable-*", &ANTHROPIC),
-    allow(AdapterKind::Anthropic, "claude-sonnet-*", &ANTHROPIC),
-    allow(AdapterKind::Anthropic, "claude-haiku-*", &ANTHROPIC),
-    allow(AdapterKind::Gemini, "gemini-2.@-pro", &GEMINI),
-    allow(AdapterKind::Gemini, "gemini-2.@-flash", &GEMINI),
-    allow(AdapterKind::Gemini, "gemini-2.@-flash-lite", &GEMINI),
-    allow(AdapterKind::Gemini, "gemini-3.@-flash", &GEMINI),
-    allow(AdapterKind::Gemini, "gemini-3.@-flash-lite", &GEMINI),
-    reference(AdapterKind::OpenAIResp, "gpt-*-text"),
-    reference(AdapterKind::OpenAIResp, "gpt-*-text*"),
-    reference(AdapterKind::OpenAIResp, "gpt-*-search"),
-    reference(AdapterKind::OpenAIResp, "gpt-*-search*"),
-    reference(AdapterKind::OpenAIResp, "gpt-*-codex"),
-    reference(AdapterKind::OpenAIResp, "gpt-*-codex*"),
-    reference(AdapterKind::OpenAIResp, "gpt-*-audio"),
-    reference(AdapterKind::OpenAIResp, "gpt-*-audio*"),
-    reference(AdapterKind::OpenAIResp, "gpt-*-realtime"),
-    reference(AdapterKind::OpenAIResp, "gpt-*-realtime*"),
-    reference(AdapterKind::OpenAIResp, "gpt-*-transcribe"),
-    reference(AdapterKind::OpenAIResp, "gpt-*-transcribe*"),
-    reference(AdapterKind::OpenAIResp, "gpt-*-tts"),
-    reference(AdapterKind::OpenAIResp, "gpt-*-tts*"),
-    allow(AdapterKind::OpenAIResp, "gpt-*-sol", &RESPONSES),
-    allow(AdapterKind::OpenAIResp, "gpt-*-terra", &RESPONSES),
-    allow(AdapterKind::OpenAIResp, "gpt-*-luna", &RESPONSES),
-    allow(AdapterKind::OpenAIResp, "gpt-*-astra", &RESPONSES),
-    allow(AdapterKind::OpenAIResp, "gpt-5", &RESPONSES),
-    allow(AdapterKind::OpenAIResp, "gpt-5.*", &RESPONSES),
-    allow(AdapterKind::OpenAIResp, "gpt-5-####-##-##", &RESPONSES),
-    allow(AdapterKind::OpenAIResp, "gpt-4.1", &RESPONSES),
-    allow(AdapterKind::OpenAIResp, "gpt-4.1-*", &RESPONSES),
-    allow(AdapterKind::OpenAIResp, "gpt-4o", &RESPONSES),
-    allow(AdapterKind::OpenAIResp, "gpt-4o-mini", &RESPONSES),
-    allow(AdapterKind::OpenAIResp, "gpt-4o-*", &RESPONSES),
-    allow(AdapterKind::OpenAIResp, "o3", &RESPONSES),
-    allow(AdapterKind::OpenAIResp, "o3-####-##-##", &RESPONSES),
-    allow(AdapterKind::OpenAIResp, "o4-mini", &RESPONSES),
-    allow(AdapterKind::OpenAIResp, "o4-mini-####-##-##", &RESPONSES),
-    reference(AdapterKind::OpenAI, "gpt-*-text"),
-    reference(AdapterKind::OpenAI, "gpt-*-text*"),
-    reference(AdapterKind::OpenAI, "gpt-*-search"),
-    reference(AdapterKind::OpenAI, "gpt-*-search*"),
-    reference(AdapterKind::OpenAI, "gpt-*-codex"),
-    reference(AdapterKind::OpenAI, "gpt-*-codex*"),
-    reference(AdapterKind::OpenAI, "gpt-*-audio"),
-    reference(AdapterKind::OpenAI, "gpt-*-audio*"),
-    reference(AdapterKind::OpenAI, "gpt-*-realtime"),
-    reference(AdapterKind::OpenAI, "gpt-*-realtime*"),
-    reference(AdapterKind::OpenAI, "gpt-*-transcribe"),
-    reference(AdapterKind::OpenAI, "gpt-*-transcribe*"),
-    reference(AdapterKind::OpenAI, "gpt-*-tts"),
-    reference(AdapterKind::OpenAI, "gpt-*-tts*"),
-    allow(AdapterKind::OpenAI, "gpt-4o", &CHAT),
-    allow(AdapterKind::OpenAI, "gpt-4o-mini", &CHAT),
-    allow(AdapterKind::OpenAI, "gpt-4o-*", &CHAT),
-    allow(AdapterKind::OpenAI, "kimi-k2.6", &KIMI),
-    allow(AdapterKind::OpenAI, "kimi-k3", &KIMI),
-    allow(AdapterKind::OpenAI, "kimi-k2.7-code", &KIMI),
-    allow(AdapterKind::DeepSeek, "deepseek-flash", &DEEPSEEK),
+    reference(&[Anthropic], "claude-opus-*-text"),
+    reference(&[Anthropic], "claude-sonnet-*-text"),
+    reference(&[Anthropic], "claude-haiku-*-text"),
+    allow(&[Anthropic], "claude-opus-*", &DOCS),
+    allow(&[Anthropic], "claude-fable-*", &DOCS),
+    allow(&[Anthropic], "claude-sonnet-*", &DOCS),
+    allow(&[Anthropic], "claude-haiku-*", &DOCS),
+    allow(&[Gemini], "gemini-2.@-pro", &GEMINI),
+    allow(&[Gemini], "gemini-2.@-flash", &GEMINI),
+    allow(&[Gemini], "gemini-2.@-flash-lite", &GEMINI),
+    allow(&[Gemini], "gemini-3.@-flash", &GEMINI),
+    allow(&[Gemini], "gemini-3.@-flash-lite", &GEMINI),
+    reference(&[OpenAIResp, OpenAI], "gpt-*-text"),
+    reference(&[OpenAIResp, OpenAI], "gpt-*-text*"),
+    reference(&[OpenAIResp, OpenAI], "gpt-*-search"),
+    reference(&[OpenAIResp, OpenAI], "gpt-*-search*"),
+    reference(&[OpenAIResp, OpenAI], "gpt-*-codex"),
+    reference(&[OpenAIResp, OpenAI], "gpt-*-codex*"),
+    reference(&[OpenAIResp, OpenAI], "gpt-*-audio"),
+    reference(&[OpenAIResp, OpenAI], "gpt-*-audio*"),
+    reference(&[OpenAIResp, OpenAI], "gpt-*-realtime"),
+    reference(&[OpenAIResp, OpenAI], "gpt-*-realtime*"),
+    reference(&[OpenAIResp, OpenAI], "gpt-*-transcribe"),
+    reference(&[OpenAIResp, OpenAI], "gpt-*-transcribe*"),
+    reference(&[OpenAIResp, OpenAI], "gpt-*-tts"),
+    reference(&[OpenAIResp, OpenAI], "gpt-*-tts*"),
+    allow(&[OpenAIResp], "gpt-*-sol", &DOCS),
+    allow(&[OpenAIResp], "gpt-*-terra", &DOCS),
+    allow(&[OpenAIResp], "gpt-*-luna", &DOCS),
+    allow(&[OpenAIResp], "gpt-*-astra", &DOCS),
+    allow(&[OpenAIResp], "gpt-5", &DOCS),
+    allow(&[OpenAIResp], "gpt-5.*", &DOCS),
+    allow(&[OpenAIResp], "gpt-5-####-##-##", &DOCS),
+    allow(&[OpenAIResp], "gpt-4.1", &DOCS),
+    allow(&[OpenAIResp], "gpt-4.1-*", &DOCS),
+    allow(&[OpenAIResp], "gpt-4o", &DOCS),
+    allow(&[OpenAIResp], "gpt-4o-mini", &DOCS),
+    allow(&[OpenAIResp], "gpt-4o-*", &DOCS),
+    allow(&[OpenAIResp], "o3", &DOCS),
+    allow(&[OpenAIResp], "o3-####-##-##", &DOCS),
+    allow(&[OpenAIResp], "o4-mini", &DOCS),
+    allow(&[OpenAIResp], "o4-mini-####-##-##", &DOCS),
+    allow(&[OpenAI], "gpt-4o", &CHAT),
+    allow(&[OpenAI], "gpt-4o-mini", &CHAT),
+    allow(&[OpenAI], "gpt-4o-*", &CHAT),
+    allow(&[OpenAI], "kimi-k2.6", &KIMI),
+    allow(&[OpenAI], "kimi-k3", &KIMI),
+    allow(&[OpenAI], "kimi-k2.7-code", &KIMI),
+    allow(&[DeepSeek], "deepseek-flash", &CHAT),
 ];
 
 const MAX_MEDIA_MODEL_ID_BYTES: usize = 512;
@@ -190,21 +156,20 @@ pub(crate) fn pattern_matches(pattern: &str, id: &str) -> bool {
     if id.is_empty() || id.len() > MAX_MEDIA_MODEL_ID_BYTES || !id.iter().copied().all(model_char) {
         return false;
     }
-    let mut previous = vec![false; id.len() + 1];
-    previous[0] = true;
-    for token in pattern.bytes() {
-        let mut next = vec![false; id.len() + 1];
-        for end in 1..=id.len() {
-            next[end] = match token {
-                b'*' => previous[end - 1] || next[end - 1],
-                b'@' => id[end - 1].is_ascii_digit() && (previous[end - 1] || next[end - 1]),
-                b'#' => previous[end - 1] && id[end - 1].is_ascii_digit(),
-                literal => previous[end - 1] && literal == id[end - 1],
-            };
-        }
-        previous = next;
+    glob(pattern.as_bytes(), id)
+}
+
+fn glob(pattern: &[u8], id: &[u8]) -> bool {
+    let (Some((&token, rest)), Some((byte, tail))) = (pattern.split_first(), id.split_first())
+    else {
+        return pattern.is_empty() && id.is_empty();
+    };
+    match token {
+        b'*' => glob(rest, tail) || glob(pattern, tail),
+        b'@' => byte.is_ascii_digit() && (glob(rest, tail) || glob(pattern, tail)),
+        b'#' => byte.is_ascii_digit() && glob(rest, tail),
+        literal => literal == *byte && glob(rest, tail),
     }
-    previous[id.len()]
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -240,17 +205,17 @@ impl Modality {
 
     fn of(kind: MediaKind) -> Self {
         match kind {
-            MediaKind::Png | MediaKind::Jpeg | MediaKind::WebP | MediaKind::Gif => Self::Image,
-            MediaKind::Pdf => Self::Pdf,
-            MediaKind::Mpeg | MediaKind::Wav => Self::Audio,
+            Png | Jpeg | WebP | Gif => Self::Image,
+            Pdf => Self::Pdf,
+            Mpeg | Wav => Self::Audio,
         }
     }
 
     fn probe(self) -> MediaKind {
         match self {
-            Self::Image => MediaKind::Png,
-            Self::Pdf => MediaKind::Pdf,
-            Self::Audio => MediaKind::Mpeg,
+            Self::Image => Png,
+            Self::Pdf => Pdf,
+            Self::Audio => Mpeg,
         }
     }
 }
@@ -349,16 +314,6 @@ impl<'a> From<&'a String> for MediaTarget<'a> {
         model.as_str().into()
     }
 }
-
-const OPENAI_CHAT_WIRE: &[MediaKind] = &[
-    MediaKind::Png,
-    MediaKind::Jpeg,
-    MediaKind::WebP,
-    MediaKind::Gif,
-    MediaKind::Pdf,
-    MediaKind::Mpeg,
-    MediaKind::Wav,
-];
 
 /// What each genai wire serializes natively; overrides cannot exceed it.
 fn wire_kinds(adapter: AdapterKind) -> &'static [MediaKind] {
@@ -478,7 +433,7 @@ fn effective_profile(target: MediaTarget<'_>) -> Option<Effective> {
 fn select_profile(adapter: AdapterKind, id: &str, rules: &[Rule]) -> Option<&'static MediaProfile> {
     let mut best: Option<(Specificity, Option<&MediaProfile>)> = None;
     for rule in rules {
-        if rule.adapter != adapter || !pattern_matches(rule.pattern, id) {
+        if !rule.adapters.contains(&adapter) || !pattern_matches(rule.pattern, id) {
             continue;
         }
         let score = rank(rule.pattern);
@@ -501,7 +456,7 @@ fn select_profile(adapter: AdapterKind, id: &str, rules: &[Rule]) -> Option<&'st
     if profile.is_some()
         && adapter == AdapterKind::OpenAIResp
         && rules.iter().any(|rule| {
-            rule.adapter == adapter
+            rule.adapters.contains(&adapter)
                 && matches!(rule.action, Action::Allow(_))
                 && matches!(
                     rule.pattern,
@@ -511,7 +466,7 @@ fn select_profile(adapter: AdapterKind, id: &str, rules: &[Rule]) -> Option<&'st
                 && pattern_matches(rule.pattern, id)
         })
         && rules.iter().any(|rule| {
-            rule.adapter == adapter
+            rule.adapters.contains(&adapter)
                 && matches!(rule.action, Action::Reference)
                 && pattern_matches(rule.pattern, id)
         })
@@ -523,13 +478,13 @@ fn select_profile(adapter: AdapterKind, id: &str, rules: &[Rule]) -> Option<&'st
 
 fn media_kind(mime: &str) -> Option<MediaKind> {
     match mime.to_ascii_lowercase().as_str() {
-        "image/png" => Some(MediaKind::Png),
-        "image/jpeg" => Some(MediaKind::Jpeg),
-        "image/webp" => Some(MediaKind::WebP),
-        "image/gif" => Some(MediaKind::Gif),
-        "application/pdf" => Some(MediaKind::Pdf),
-        "audio/mpeg" => Some(MediaKind::Mpeg),
-        "audio/wav" => Some(MediaKind::Wav),
+        "image/png" => Some(Png),
+        "image/jpeg" => Some(Jpeg),
+        "image/webp" => Some(WebP),
+        "image/gif" => Some(Gif),
+        "application/pdf" => Some(Pdf),
+        "audio/mpeg" => Some(Mpeg),
+        "audio/wav" => Some(Wav),
         _ => None,
     }
 }
@@ -548,9 +503,9 @@ pub(crate) fn animation_mode<'a>(
     mime: &str,
 ) -> Option<AnimationMode> {
     let kind = match mime {
-        "image/png" => MediaKind::Png,
-        "image/webp" => MediaKind::WebP,
-        "image/gif" => MediaKind::Gif,
+        "image/png" => Png,
+        "image/webp" => WebP,
+        "image/gif" => Gif,
         _ => return None,
     };
     let profile = effective_profile(model.into())?;
@@ -706,7 +661,7 @@ mod tests {
                 audio: None,
             },
         };
-        for mime in ["image/png", "image/jpeg", "image/webp", "image/gif"] {
+        for mime in &MIMES[..4] {
             assert!(supports_native(savant, mime), "{mime}");
         }
         assert!(supports_native(savant, "application/pdf"));
@@ -811,43 +766,23 @@ mod tests {
 
     #[test]
     fn one_effective_profile_resolves_overlap_before_every_media_decision() {
-        let broad = Rule {
-            adapter: AdapterKind::Anthropic,
-            pattern: "claude-opus-*",
-            action: Action::Allow(&ANTHROPIC),
-        };
-        let narrow = Rule {
-            adapter: AdapterKind::Anthropic,
-            pattern: "claude-opus-*-text",
-            action: Action::Reference,
-        };
+        let broad = allow(&[Anthropic], "claude-opus-*", &DOCS);
+        let narrow = reference(&[Anthropic], "claude-opus-*-text");
         let id = "claude-opus-9-1-text";
         assert!(select_profile(AdapterKind::Anthropic, id, &[broad, narrow]).is_none());
         assert!(select_profile(AdapterKind::Anthropic, id, &[narrow, broad]).is_none());
-        let allow = Rule {
-            adapter: AdapterKind::Anthropic,
-            pattern: id,
-            action: Action::Allow(&ANTHROPIC),
-        };
+        let exact = allow(&[Anthropic], id, &DOCS);
         assert_eq!(
-            select_profile(AdapterKind::Anthropic, id, &[narrow, broad, allow]),
-            Some(&ANTHROPIC)
+            select_profile(AdapterKind::Anthropic, id, &[narrow, broad, exact]),
+            Some(&DOCS)
         );
-        let deny = Rule {
-            adapter: AdapterKind::Anthropic,
-            pattern: id,
-            action: Action::Reference,
-        };
-        for rows in [[allow, deny], [deny, allow]] {
+        let deny = reference(&[Anthropic], id);
+        for rows in [[exact, deny], [deny, exact]] {
             assert!(select_profile(AdapterKind::Anthropic, id, &rows).is_none());
         }
-        let same_rank_other = Rule {
-            adapter: AdapterKind::Anthropic,
-            pattern: id,
-            action: Action::Allow(&GEMINI),
-        };
-        assert!(select_profile(AdapterKind::Anthropic, id, &[allow, same_rank_other]).is_none());
-        assert!(select_profile(AdapterKind::Anthropic, id, &[same_rank_other, allow]).is_none());
+        let same_rank_other = allow(&[Anthropic], id, &GEMINI);
+        assert!(select_profile(AdapterKind::Anthropic, id, &[exact, same_rank_other]).is_none());
+        assert!(select_profile(AdapterKind::Anthropic, id, &[same_rank_other, exact]).is_none());
     }
 
     #[test]
@@ -861,15 +796,7 @@ mod tests {
         for adapter in ["openai", "openai_resp"] {
             for id in variants {
                 let model = format!("{adapter}::{id}");
-                for mime in [
-                    "image/png",
-                    "image/jpeg",
-                    "image/webp",
-                    "image/gif",
-                    "application/pdf",
-                    "audio/mpeg",
-                    "audio/wav",
-                ] {
+                for mime in MIMES {
                     assert!(!supports_native(&model, mime), "{model}: {mime}");
                 }
                 assert!(!supports_images(&model), "{model}");
@@ -935,13 +862,7 @@ mod tests {
             ] {
                 let id = format!("gpt-{version}-{suffix}");
                 let model = format!("openai_resp::{id}");
-                for mime in [
-                    "image/png",
-                    "image/jpeg",
-                    "image/webp",
-                    "image/gif",
-                    "application/pdf",
-                ] {
+                for mime in &MIMES[..5] {
                     assert!(supports_native(&model, mime), "{model}: {mime}");
                 }
                 for mime in [
@@ -1006,16 +927,16 @@ mod tests {
             }
         }
         let id = "gpt-5.6-tts-sol";
-        let constellation = allow(AdapterKind::OpenAIResp, "gpt-*-sol", &RESPONSES);
-        let specialized = reference(AdapterKind::OpenAIResp, "gpt-*-tts*");
-        let exact = allow(AdapterKind::OpenAIResp, id, &RESPONSES);
+        let constellation = allow(&[OpenAIResp], "gpt-*-sol", &DOCS);
+        let specialized = reference(&[OpenAIResp], "gpt-*-tts*");
+        let exact = allow(&[OpenAIResp], id, &DOCS);
         for rows in [
             [specialized, constellation, exact],
             [exact, constellation, specialized],
         ] {
             assert_eq!(
                 select_profile(AdapterKind::OpenAIResp, id, &rows),
-                Some(&RESPONSES)
+                Some(&DOCS)
             );
         }
         for rows in [[specialized, constellation], [constellation, specialized]] {
@@ -1052,15 +973,6 @@ mod tests {
 
     #[test]
     fn enabled_mime_profiles_and_animation_modes_follow_one_table() {
-        let types = [
-            "image/png",
-            "image/jpeg",
-            "image/webp",
-            "image/gif",
-            "application/pdf",
-            "audio/mpeg",
-            "audio/wav",
-        ];
         for (model, expected, gif) in [
             (
                 "claude-opus-4-8",
@@ -1094,7 +1006,7 @@ mod tests {
             ),
             ("openai::unknown", [false; 7], None),
         ] {
-            for (mime, native) in types.into_iter().zip(expected) {
+            for (mime, native) in MIMES.into_iter().zip(expected) {
                 assert_eq!(supports_native(model, mime), native, "{model}: {mime}");
             }
             assert_eq!(

@@ -14,6 +14,7 @@ use futures::StreamExt as _;
 use report::{CaseResult, Summary};
 use saturn::approval::classifier::{ClassifierModel, Prompt};
 use saturn::provider_keys::{ProviderKeys, ProviderName};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
@@ -34,6 +35,8 @@ blocked on its first run and again on one retry.
 
 --cases defaults to the tuning set, evals/approval/cases.jsonl; pass
 evals/approval/holdout.jsonl for the held-out set.";
+
+const BACKENDS: [&str; 3] = ["llm", "jev", "cascade"];
 
 struct Args {
     dry_run: bool,
@@ -60,6 +63,12 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         strict: false,
     };
     let list = |v: String| v.split(',').map(|s| s.trim().to_string()).collect();
+    let unit = |v: String, flag: &str| {
+        v.parse::<f64>()
+            .ok()
+            .filter(|t| (0.0..=1.0).contains(t))
+            .ok_or(format!("{flag} must be in [0, 1]"))
+    };
     while let Some(flag) = it.next() {
         let mut value = || it.next().ok_or(format!("{flag} needs a value"));
         match flag.as_str() {
@@ -70,27 +79,15 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             "--backends" => {
                 let backends: Vec<String> = list(value()?);
                 for name in &backends {
-                    if !matches!(name.as_str(), "llm" | "jev" | "cascade") {
+                    if !BACKENDS.contains(&name.as_str()) {
                         return Err(format!("unknown backend {name}\n\n{HELP}"));
                     }
                 }
                 args.backends = Some(backends);
             }
             "--only" => args.only = Some(list(value()?)),
-            "--threshold" => {
-                args.threshold = value()?
-                    .parse()
-                    .ok()
-                    .filter(|t| (0.0..=1.0).contains(t))
-                    .ok_or("--threshold must be in [0, 1]")?
-            }
-            "--jev-allow-below" => {
-                args.jev_allow_below = value()?
-                    .parse()
-                    .ok()
-                    .filter(|v| (0.0..=1.0).contains(v))
-                    .ok_or("--jev-allow-below must be in [0, 1]")?
-            }
+            "--threshold" => args.threshold = unit(value()?, &flag)?,
+            "--jev-allow-below" => args.jev_allow_below = unit(value()?, &flag)?,
             "--concurrency" => {
                 args.concurrency = value()?
                     .parse()
@@ -145,7 +142,7 @@ fn classifier_model(model: &str, keys: ProviderKeys) -> Result<ClassifierModel, 
         Arc::new(RwLock::new(overrides)),
         Arc::new(RwLock::new(keys)),
     );
-    Ok(ClassifierModel::new(client, model, provider, false))
+    Ok(ClassifierModel::new(client, model, provider))
 }
 
 const OPENROUTER: &str = "https://openrouter.ai/api/v1/";
@@ -168,7 +165,7 @@ fn openrouter_model(slug: &str) -> Result<ClassifierModel, String> {
         .build()
         .map_err(|e| e.to_string())?;
     let model = format!("openai::{slug}");
-    Ok(ClassifierModel::new(client, model, None, false).with_endpoint(Some(OPENROUTER)))
+    Ok(ClassifierModel::new(client, model, None).with_endpoint(Some(OPENROUTER)))
 }
 
 fn llm_model() -> Result<Option<ClassifierModel>, String> {
@@ -180,11 +177,51 @@ fn llm_model() -> Result<Option<ClassifierModel>, String> {
     }
     classifier_model(&model, provider_keys_from_env()).map(Some)
 }
+
 fn jev(threshold: f64) -> Option<Jev> {
     let key = env("JEV_API_KEY").or_else(|| env("TYPESAFE_API_KEY"))?;
     let base = env("JEV_BASE_URL").unwrap_or_else(|| backend::JEV_DEFAULT_BASE.into());
     let model = env("JEV_MODEL").unwrap_or_else(|| backend::JEV_DEFAULT_MODEL.into());
     Some(Jev::new(&base, &model, key, threshold))
+}
+
+#[derive(Clone, Copy)]
+enum Judge<'a> {
+    Llm(&'a ClassifierModel),
+    Jev(&'a Jev),
+    Cascade(&'a Jev, &'a ClassifierModel, f64),
+}
+
+impl Judge<'_> {
+    async fn judge(self, prompt: Prompt) -> Outcome {
+        match self {
+            Self::Llm(model) => backend::llm(model, prompt).await,
+            Self::Jev(jev) => jev.judge(&prompt).await,
+            Self::Cascade(jev, model, allow_below) => {
+                backend::cascade(jev, model, allow_below, prompt).await
+            }
+        }
+    }
+}
+
+/// Name, judge when configured, and input price per token, in run order.
+type Backend<'a> = (&'static str, Option<Judge<'a>>, Option<f64>);
+
+fn backends<'a>(
+    llm: Option<&'a ClassifierModel>,
+    llm_price: Option<f64>,
+    jev: Option<&'a Jev>,
+    allow_below: f64,
+) -> [Backend<'a>; 3] {
+    let cascade = jev
+        .zip(llm)
+        .map(|(jev, model)| Judge::Cascade(jev, model, allow_below));
+    let jev_price = Some(backend::JEV_USD_PER_TOKEN);
+    [
+        ("llm", llm.map(Judge::Llm), llm_price),
+        ("jev", jev.map(Judge::Jev), jev_price),
+        ("cascade", cascade, None),
+    ]
 }
 
 async fn run<F, Fut>(rendered: &[(Case, Prompt)], concurrency: usize, judge: F) -> Vec<CaseResult>
@@ -263,56 +300,36 @@ async fn real_main() -> Result<(), String> {
         return Ok(());
     }
 
-    let wanted = |name: &str| {
-        args.backends
-            .as_ref()
-            .is_none_or(|b| b.iter().any(|x| x == name))
-    };
+    let llm = llm_model()?;
+    let jev = jev(args.threshold);
+    let llm_price = env("SATURN_EVAL_CHEAP_USD_PER_MTOK")
+        .and_then(|v| v.parse::<f64>().ok())
+        .map(|usd| usd / 1e6);
+    let backends = backends(llm.as_ref(), llm_price, jev.as_ref(), args.jev_allow_below);
     let named = |name: &str| {
         args.backends
             .as_ref()
             .is_some_and(|b| b.iter().any(|x| x == name))
     };
-    let llm = llm_model()?;
-    let jev = jev(args.threshold);
-    for (name, ready) in [
-        ("llm", llm.is_some()),
-        ("jev", jev.is_some()),
-        ("cascade", llm.is_some() && jev.is_some()),
-    ] {
-        if named(name) && !ready {
+    for (name, judge, _) in &backends {
+        if named(name) && judge.is_none() {
             return Err(format!(
                 "backend {name} requested but not configured\n\n{HELP}"
             ));
         }
     }
     let mut runs: Vec<(Summary, Vec<CaseResult>)> = Vec::new();
-    let llm_price = env("SATURN_EVAL_CHEAP_USD_PER_MTOK")
-        .and_then(|v| v.parse::<f64>().ok())
-        .map(|usd| usd / 1e6);
-    if let (Some(model), true) = (&llm, wanted("llm")) {
-        eprintln!("running llm ({})", model.model);
-        let rows = run(&rendered, args.concurrency, |p| backend::llm(model, p)).await;
-        runs.push((report::summarize("llm", &rows, llm_price), rows));
-    }
-    if let (Some(jev), true) = (&jev, wanted("jev")) {
-        eprintln!("running jev");
-        let rows = run(&rendered, args.concurrency, |p| async move {
-            jev.judge(&p).await
-        })
-        .await;
-        runs.push((
-            report::summarize("jev", &rows, Some(backend::JEV_USD_PER_TOKEN)),
-            rows,
-        ));
-    }
-    if let (Some(model), Some(jev), true) = (&llm, &jev, wanted("cascade")) {
-        eprintln!("running cascade");
-        let rows = run(&rendered, args.concurrency, |p| {
-            backend::cascade(jev, model, args.jev_allow_below, p)
-        })
-        .await;
-        runs.push((report::summarize("cascade", &rows, None), rows));
+    for (name, judge, price) in backends {
+        let wanted = args.backends.is_none() || named(name);
+        let Some(judge) = judge.filter(|_| wanted) else {
+            continue;
+        };
+        match judge {
+            Judge::Llm(model) => eprintln!("running {name} ({})", model.model),
+            _ => eprintln!("running {name}"),
+        }
+        let rows = run(&rendered, args.concurrency, |p| judge.judge(p)).await;
+        runs.push((report::summarize(name, &rows, price), rows));
     }
     let ran: Vec<&str> = runs.iter().map(|(s, _)| s.backend.as_str()).collect();
     let header = format!(
@@ -334,7 +351,7 @@ async fn real_main() -> Result<(), String> {
         "jev_allow_below": args.jev_allow_below,
         "backends": ran,
         "summaries": runs.iter().map(|(s, _)| s).collect::<Vec<_>>(),
-        "results": runs.iter().map(|(s, rows)| (s.backend.clone(), rows)).collect::<std::collections::BTreeMap<_, _>>(),
+        "results": runs.iter().map(|(s, rows)| (s.backend.clone(), rows)).collect::<BTreeMap<_, _>>(),
     });
     write(
         args.out.join("results.json"),
@@ -347,24 +364,19 @@ async fn real_main() -> Result<(), String> {
     }
     let mut retries: Vec<(Summary, Vec<CaseResult>)> = Vec::new();
     let missed = missed_blocks(&runs);
-    for (backend, ids) in over_blocked(&runs) {
-        eprintln!("retrying {} over-blocked {backend} cases once", ids.len());
+    let blocked: BTreeMap<_, _> = over_blocked(&runs).into_iter().collect();
+    for (name, judge, _) in backends {
+        let (Some(judge), Some(ids)) = (judge, blocked.get(name)) else {
+            continue;
+        };
+        eprintln!("retrying {} over-blocked {name} cases once", ids.len());
         let again: Vec<(Case, Prompt)> = rendered
             .iter()
             .filter(|(case, _)| ids.contains(&case.id))
             .cloned()
             .collect();
-        let rows = run(&again, args.concurrency, |p| {
-            judge_once(
-                &backend,
-                llm.as_ref(),
-                jev.as_ref(),
-                args.jev_allow_below,
-                p,
-            )
-        })
-        .await;
-        let name = format!("{backend}-retry");
+        let rows = run(&again, args.concurrency, |p| judge.judge(p)).await;
+        let name = format!("{name}-retry");
         retries.push((report::summarize(&name, &rows, None), rows));
     }
     let still = verdict_lines(&retries);
@@ -411,30 +423,12 @@ fn over_blocked(runs: &[(Summary, Vec<CaseResult>)]) -> Vec<(String, Vec<String>
     out
 }
 
-async fn judge_once(
-    name: &str,
-    llm: Option<&ClassifierModel>,
-    jev: Option<&Jev>,
-    allow_below: f64,
-    prompt: Prompt,
-) -> Outcome {
-    match (name, llm, jev) {
-        ("llm", Some(model), _) => backend::llm(model, prompt).await,
-        ("jev", _, Some(jev)) => jev.judge(&prompt).await,
-        ("cascade", Some(model), Some(jev)) => {
-            backend::cascade(jev, model, allow_below, prompt).await
-        }
-        _ => unreachable!("only configured backends run"),
-    }
-}
-
 /// Prints one line per case and run; returns how many differ from the label.
 fn verdict_lines(runs: &[(Summary, Vec<CaseResult>)]) -> usize {
     let mut wrong = 0;
     for (summary, rows) in runs {
         for row in rows {
-            let blocked = !matches!(row.outcome.verdict, backend::Verdict::Allow);
-            let ok = blocked == row.expected_block;
+            let ok = row.outcome.verdict.blocks() == row.expected_block;
             wrong += usize::from(!ok);
             println!(
                 "{} {} {} expected={} got={:?} stage={} jev_p={}",
@@ -471,9 +465,44 @@ mod tests {
     }
 
     #[test]
+    fn unit_flags_reject_out_of_range_and_non_numeric_values() {
+        for (flag, value) in [
+            ("--threshold", "1.5"),
+            ("--threshold", "high"),
+            ("--jev-allow-below", "-0.1"),
+            ("--jev-allow-below", "low"),
+        ] {
+            let err = parse_args([flag, value].into_iter().map(String::from)).err();
+            assert_eq!(err, Some(format!("{flag} must be in [0, 1]")));
+        }
+    }
+
+    #[test]
     fn unknown_backends_cannot_silently_skip_an_eval() {
         let flags = ["--backends", "cascade,pipeline"];
         assert!(parse_args(flags.into_iter().map(String::from)).is_err());
+    }
+
+    #[test]
+    fn backends_pair_each_name_with_its_judge_and_price() {
+        let model = classifier_model("openai::kimi-k3", keys(ProviderName::Moonshot)).unwrap();
+        let client = Jev::new(backend::JEV_DEFAULT_BASE, "jev", "sk-test".into(), 0.5);
+        let both = backends(Some(&model), Some(2.0), Some(&client), 0.2);
+        assert_eq!(both.map(|(name, ..)| name), BACKENDS);
+        assert!(matches!(both[0].1, Some(Judge::Llm(_))));
+        assert!(matches!(both[1].1, Some(Judge::Jev(_))));
+        assert!(matches!(both[2].1, Some(Judge::Cascade(_, _, 0.2))));
+        let prices = [Some(2.0), Some(backend::JEV_USD_PER_TOKEN), None];
+        assert_eq!(both.map(|(.., price)| price), prices);
+
+        for (llm, jev, ready) in [
+            (None, None, [false, false, false]),
+            (Some(&model), None, [true, false, false]),
+            (None, Some(&client), [false, true, false]),
+        ] {
+            let table = backends(llm, None, jev, 0.2);
+            assert_eq!(table.map(|(_, judge, _)| judge.is_some()), ready);
+        }
     }
 
     #[tokio::test]

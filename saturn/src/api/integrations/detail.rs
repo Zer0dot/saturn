@@ -1,21 +1,16 @@
 //! Curated read-only detail; config and credential-purpose values never serialize.
 mod sanitize;
-use super::{derive_status, inventory::diagnostics};
-use crate::{
-    api::{db_error, error_response, AppState},
-    db,
-};
+use super::{derive_status, helpers::find, inventory::diagnostics};
+use crate::api::{ApiError, AppState};
 use axum::{
     extract::{Path, State},
-    http::StatusCode,
-    response::{IntoResponse, Response},
     Json,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
 
 #[derive(Serialize)]
-struct Detail {
+pub(super) struct Detail {
     id: String,
     kind: String,
     status: String,
@@ -23,14 +18,11 @@ struct Detail {
     content_withheld: bool,
 }
 
-pub(super) async fn get_detail(State(state): State<AppState>, Path(id): Path<String>) -> Response {
-    let row = match db::get_integration(&state.pool, &id).await {
-        Ok(Some(row)) => row,
-        Ok(None) => {
-            return error_response(StatusCode::NOT_FOUND, "not_found", "Integration not found")
-        }
-        Err(error) => return db_error(error),
-    };
+pub(super) async fn get_detail(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Detail>, ApiError> {
+    let row = find(&state, &id).await?;
     let secrets = sanitize::referenced_secrets(&state, &row).await;
     let mut fields = diagnostics(&row)
         .into_iter()
@@ -106,12 +98,11 @@ pub(super) async fn get_detail(State(state): State<AppState>, Path(id): Path<Str
             }
         }
     }
-    Json(Detail {
+    Ok(Json(Detail {
         id: row.id,
         kind: row.kind.clone(),
         status: derive_status(&row.kind, config),
         fields,
         content_withheld: secrets.is_err(),
-    })
-    .into_response()
+    }))
 }

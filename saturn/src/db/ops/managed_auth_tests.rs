@@ -1,46 +1,27 @@
 use super::*;
 use crate::credentials::CredentialKey;
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+use crate::test_support::pool;
+use sqlx::sqlite::SqlitePoolOptions;
 use sqlx::SqlitePool;
 
 fn key() -> CredentialKey {
     CredentialKey::from_secret("managed-provider-test-key")
 }
 
-async fn pool() -> SqlitePool {
-    let pool = SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(
-            SqliteConnectOptions::new()
-                .filename(":memory:")
-                .foreign_keys(true),
-        )
-        .await
-        .unwrap();
-    crate::db::run_migrations(&pool).await.unwrap();
-    pool
-}
-
 async fn login(pool: &SqlitePool) -> String {
-    let owner = "codex";
-    let endpoint = "https://chatgpt.com/backend-api/codex/";
-    let wire = "openai_resp";
-    let model = "gpt-test";
-    let access = "codex-access";
-    let refresh = "codex-refresh";
     save_managed_provider_login(
         pool,
         &key(),
-        owner,
-        owner,
-        endpoint,
-        wire,
-        access,
-        Some(&[model.to_string()]),
+        "codex",
+        "codex",
+        "https://chatgpt.com/backend-api/codex/",
+        "openai_resp",
+        "codex-access",
+        Some(&["gpt-test".to_string()]),
         true,
         CodexRefresh {
-            token: refresh,
-            account_id: Some(owner),
+            token: "codex-refresh",
+            account_id: Some("codex"),
             plan: Some("subscription"),
             expires_at: 100,
             expect_generation: None,
@@ -48,6 +29,19 @@ async fn login(pool: &SqlitePool) -> String {
     )
     .await
     .unwrap()
+    .unwrap()
+}
+
+async fn provider(pool: &SqlitePool, name: &str, wire: &str, api_key: &str) -> String {
+    insert_custom_provider(
+        pool,
+        &key(),
+        name,
+        "https://example.com/",
+        wire,
+        Some(api_key),
+    )
+    .await
     .unwrap()
 }
 
@@ -84,16 +78,7 @@ async fn managed_deletions_clear_credential_and_model_pins() {
 async fn managed_model_filters_withhold_codex_without_byok_fallback() {
     let pool = pool().await;
     login(&pool).await;
-    let byok = insert_custom_provider(
-        &pool,
-        &key(),
-        "BYOK",
-        "https://example.com/",
-        "openai",
-        Some("byok-key"),
-    )
-    .await
-    .unwrap();
+    let byok = provider(&pool, "BYOK", "openai", "byok-key").await;
     insert_custom_model(&pool, &byok, "byok-test", "BYOK", None)
         .await
         .unwrap();
@@ -154,16 +139,7 @@ async fn unsupported_managed_owners_cannot_select_auth_tables_or_dispatch() {
     .await
     .is_err());
     assert!(delete_codex_login(&pool, unknown).await.is_err());
-    let id = insert_custom_provider(
-        &pool,
-        &key(),
-        "Unknown",
-        "https://example.com/",
-        "anthropic",
-        Some("unknown-access"),
-    )
-    .await
-    .unwrap();
+    let id = provider(&pool, "Unknown", "anthropic", "unknown-access").await;
     insert_custom_model(&pool, &id, "unknown-model", "Unknown", None)
         .await
         .unwrap();
@@ -253,16 +229,7 @@ async fn retired_login_preserves_pins_without_letting_new_providers_inherit_them
         Some("anthropic::model-a")
     );
     let config = crate::config::Config::default();
-    let custom = insert_custom_provider(
-        &pool,
-        &key(),
-        "Claude",
-        "https://example.com/",
-        "anthropic",
-        Some("byok"),
-    )
-    .await
-    .unwrap();
+    let custom = provider(&pool, "Claude", "anthropic", "byok").await;
     assert!(matches!(
         insert_custom_model_checked(&pool, &config, &custom, "model-a", "A", None).await,
         Err(CustomModelMutationError::NameTaken)
@@ -270,16 +237,7 @@ async fn retired_login_preserves_pins_without_letting_new_providers_inherit_them
     insert_custom_model_checked(&pool, &config, &custom, "model-b", "B", None)
         .await
         .unwrap();
-    let other = insert_custom_provider(
-        &pool,
-        &key(),
-        "Other",
-        "https://example.com/",
-        "openai",
-        Some("byok"),
-    )
-    .await
-    .unwrap();
+    let other = provider(&pool, "Other", "openai", "byok").await;
     insert_custom_model_checked(&pool, &config, &other, "model-a", "A", None)
         .await
         .unwrap();

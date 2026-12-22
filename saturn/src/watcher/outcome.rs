@@ -2,34 +2,26 @@
 //! auto-disable), and the next-fire-at policy helpers.
 
 use super::diag;
-use super::state_write::{apply_poll_outcome, vec_to_json_array};
+use super::poll::Poll;
 use crate::api::integrations::WatcherConfig;
-use crate::config::Config;
 use crate::db::{self, Integration, MessageSender, MessageType, SqlitePool};
 use crate::events::{self, SystemEvent};
 use chrono::TimeZone;
-use std::sync::Arc;
+use serde_json::json;
 use std::time::Duration;
-use tokio::sync::broadcast;
 use tracing::{info, warn};
 
-/// 4KB head taken from stdout on fire; full payload also written to
-/// `/workspace/agents/<agent>/.watcher/<id>.last_output` for `read_file`.
-/// Stays well under the executor's 30K tool-response cap.
+/// Stdout head inlined on fire; the full payload goes to the overflow file.
+/// Must stay well under the executor's 30K tool-response cap.
 pub(super) const STDOUT_INLINE_CAP: usize = 4096;
 
-/// Per-stderr-entry cap (4KB).
 const STDERR_ENTRY_CAP: usize = 4096;
 
-/// Ring-buffer cap on `last_errors` (FIFO, oldest dropped). Survives
-/// success resets — unlike `consecutive_errors`, `last_errors` persists
-/// across streaks for post-recovery diagnostics.
+/// `last_errors` ring size; unlike `consecutive_errors` it survives success.
 const LAST_ERRORS_RING_CAP: usize = 5;
 
-/// `last_errors` entries written before this boundary were raw and may contain
-/// arbitrary historic secrets. They cannot be safely redacted after the fact,
-/// so ordinary rewrites purge them instead of carrying them forward.
-pub(super) const SCRUBBED_LAST_ERRORS_VERSION: u8 = 1;
+/// Older `last_errors` were stored raw and may hold secrets: purge, never carry.
+const SCRUBBED_LAST_ERRORS_VERSION: u8 = 1;
 
 pub(super) fn preserved_last_errors(cfg: &WatcherConfig) -> Vec<String> {
     if cfg.last_errors_version >= SCRUBBED_LAST_ERRORS_VERSION {
@@ -39,22 +31,18 @@ pub(super) fn preserved_last_errors(cfg: &WatcherConfig) -> Vec<String> {
     }
 }
 
-/// After this many consecutive errors, the watcher is disabled
-/// (`enabled=false`) and a `[watcher-auto-disabled:...]` message lands
-/// in the owner's inbox — distinct prefix so the prompt's trigger rule skips it.
+/// Consecutive errors before `enabled=false` and a `[watcher-auto-disabled:...]`
+/// notice, whose prefix the prompt's trigger rule skips.
 const AUTO_DISABLE_THRESHOLD: u32 = 20;
 
-/// If continuous mode (`interval_seconds=0`) and the run finished under
-/// this floor, sleep before reissuing — stops a misconfigured poll_command
-/// (fails fast without reaching the network) from hammering at 100s of Hz.
+/// Continuous mode (`interval_seconds=0`) waits this long after a faster run,
+/// so a poll that fails fast cannot reissue hundreds of times a second.
 const TIGHT_LOOP_FLOOR: Duration = Duration::from_millis(100);
 
-/// Max backoff on consecutive errors (`base * 2^N` climbs fast — N=10,
-/// base=1 already wants 1024s). Agents shouldn't be locked out longer.
+/// Error backoff ceiling, so an agent is never locked out longer than this.
 const ERROR_BACKOFF_CAP_SECS: u32 = 300;
 
-/// Caps N before `2^N`; `2^16=65536` already saturates past the backoff
-/// cap, and bounding N keeps `2^N` itself from overflowing u32.
+/// Caps N before `2^N` so the shift cannot overflow u32.
 const BACKOFF_N_CAP: u32 = 16;
 
 pub(super) enum Delivery<'a> {
@@ -62,111 +50,112 @@ pub(super) enum Delivery<'a> {
     Chat { previous: &'a str, next: &'a str },
 }
 
-#[allow(clippy::too_many_arguments)]
+/// A failed poll step, recorded by `handle_error`.
+#[derive(Debug, PartialEq)]
+pub(super) struct Failure {
+    summary: String,
+    outcome: &'static str,
+    output: Option<String>,
+    duration_ms: Option<i64>,
+}
+
+impl Failure {
+    pub(super) fn new(
+        summary: impl Into<String>,
+        outcome: &'static str,
+        elapsed: Option<Duration>,
+    ) -> Self {
+        Self {
+            summary: summary.into(),
+            outcome,
+            output: None,
+            duration_ms: elapsed.map(|elapsed| elapsed.as_millis() as i64),
+        }
+    }
+
+    pub(super) fn error(summary: impl Into<String>, elapsed: Duration) -> Self {
+        Self::new(summary, "error", Some(elapsed))
+    }
+
+    /// `output` must already be scrubbed.
+    pub(super) fn with_output(mut self, output: String) -> Self {
+        self.output = Some(output);
+        self
+    }
+}
+
 pub(super) async fn handle_fire(
-    pool: &SqlitePool,
-    events: &broadcast::Sender<SystemEvent>,
-    config: &Arc<Config>,
-    interrupt_map: &crate::InterruptMap,
-    watcher: &Integration,
-    target: &db::Agent,
-    cfg: &WatcherConfig,
-    workspace_dir: Option<&std::path::Path>,
+    p: &Poll<'_>,
     stdout: Vec<u8>,
-    now_secs: i64,
-    duration_ms: i64,
+    elapsed: Duration,
     credentials: &[(String, String)],
     delivery: Option<Delivery<'_>>,
 ) -> bool {
-    let stdout_str = String::from_utf8_lossy(&stdout).to_string();
-    // Scrub applies only to the diag-only path; the agent-facing trigger
-    // prompt and overflow file stay unscrubbed (agent's own data, unlike
-    // the canvas-wide `list_watchers` surface exposing `last_poll_output`).
+    let (pool, watcher, target, cfg) = (&p.ctx.pool, p.watcher, p.target, p.cfg);
+    let now_secs = p.now_secs;
+    // Only diagnostics and public payloads are scrubbed; the agent-facing
+    // trigger and overflow file carry the agent's own data verbatim.
     let truncated_for_diag = diag::truncate_for_diag(&stdout, credentials);
 
-    // Writes full stdout to the overflow file for read_file. Best-effort:
-    // write failure logs but doesn't suppress the fire (fire-and-warn beats
-    // losing the message entirely).
-    let overflow_path: Option<String> = match workspace_dir {
-        Some(ws) => {
-            let _guard = crate::workspace::lock_agent_workspace(&target.id).await;
-            let live = matches!(db::get_agent(pool, &target.id).await,
-                Ok(Some(agent)) if agent.status != db::AgentStatus::Terminated);
-            if !live {
-                None
-            } else {
-                let watcher_dir = ws.join(".watcher");
-                let path = watcher_dir.join(format!("{}.last_output", watcher.id));
-                let write_path = path.clone();
-                let full_stdout = stdout.clone();
-                match crate::tools::agent_fs::with_agent_fs_config(&config.tools.bash, move || {
+    // Best-effort: a failed overflow write logs but still fires.
+    let mut overflow_path = None;
+    if let Some(ws) = p.workspace {
+        let _guard = crate::workspace::lock_agent_workspace(&target.id).await;
+        let live = matches!(db::get_agent(pool, &target.id).await,
+            Ok(Some(agent)) if agent.status != db::AgentStatus::Terminated);
+        if live {
+            let watcher_dir = ws.join(".watcher");
+            let path = watcher_dir.join(format!("{}.last_output", watcher.id));
+            let write_path = path.clone();
+            let full_stdout = stdout.clone();
+            let written =
+                crate::tools::agent_fs::with_agent_fs_config(&p.ctx.config.tools.bash, move || {
                     std::fs::create_dir_all(&watcher_dir)?;
                     std::fs::write(write_path, full_stdout)
                 })
-                .await
-                {
-                    Ok(Ok(())) => {
-                        let (owner, key) = (&watcher.created_by_id, &cfg.poll_command);
-                        crate::approval::note_watcher_output(pool, owner, key, &path, &stdout)
-                            .await;
-                        Some(path.to_string_lossy().to_string())
-                    }
-                    Ok(Err(error)) => {
-                        warn!(integration_id = %watcher.id, %error, "watcher overflow file write failed");
-                        None
-                    }
-                    Err(error) => {
-                        warn!(integration_id = %watcher.id, %error, "watcher overflow isolation failed");
-                        None
-                    }
+                .await;
+            match written {
+                Ok(Ok(())) => {
+                    let (owner, key) = (&watcher.created_by_id, &cfg.poll_command);
+                    crate::approval::note_watcher_output(pool, owner, key, &path, &stdout).await;
+                    overflow_path = Some(path.to_string_lossy().into_owned());
+                }
+                Ok(Err(error)) => {
+                    warn!(integration_id = %watcher.id, %error, "watcher overflow file write failed")
+                }
+                Err(error) => {
+                    warn!(integration_id = %watcher.id, %error, "watcher overflow isolation failed")
                 }
             }
         }
-        None => None, // legacy non-isolated workspace — no overflow file
-    };
+    }
 
-    let inline = truncate_fire_inline(stdout_str, overflow_path.as_deref());
-    let public_stdout = diag::scrub_credentials_str(&String::from_utf8_lossy(&stdout), credentials);
-    let public_inline = truncate_fire_inline(public_stdout, overflow_path.as_deref());
-
-    // Substitute the on_fire_message placeholders, then prepend
-    // `[trigger:watcher:<id>]` so the trigger rule sees it even if the template omits it.
     let timestamp = chrono::Utc
         .timestamp_opt(now_secs, 0)
         .single()
         .map(|dt| dt.to_rfc3339())
         .unwrap_or_else(|| now_secs.to_string());
-    let body = render_on_fire_template(
-        &cfg.on_fire_message,
-        &inline,
-        &timestamp,
-        &watcher.title,
-        &watcher.id,
-        overflow_path.as_deref(),
-    );
-    // Prefix built via events::build_trigger_prefix, shared with scheduler
-    // and webhook paths for one trigger-rule detection surface.
-    let payload = {
-        let mut p = events::build_trigger_prefix(&watcher.kind, &watcher.id);
-        p.push_str(&body);
-        p
-    };
-    let public_body = diag::scrub_credentials_str(
-        &render_on_fire_template(
+    let overflow = overflow_path.as_deref();
+    let render = |stdout: String| {
+        render_on_fire_template(
             &cfg.on_fire_message,
-            &public_inline,
+            &truncate_fire_inline(stdout, overflow),
             &timestamp,
             &watcher.title,
             &watcher.id,
-            overflow_path.as_deref(),
-        ),
+            overflow,
+        )
+    };
+    let stdout = String::from_utf8_lossy(&stdout).into_owned();
+    let public_body = diag::scrub_credentials_str(
+        &render(diag::scrub_credentials_str(&stdout, credentials)),
         credentials,
     );
-    let public_payload = {
-        let mut payload = events::build_trigger_prefix(&watcher.kind, &watcher.id);
-        payload.push_str(&public_body);
-        payload
-    };
+    let body = render(stdout);
+    // The prefix lets the trigger rule see the fire even if the template omits it.
+    let prefix = events::build_trigger_prefix(&watcher.kind, &watcher.id);
+    let payload = format!("{prefix}{body}");
+    let public_payload = format!("{prefix}{public_body}");
     let preview = crate::util::truncate(&public_payload, 80);
 
     // Delivery edits apply to the next fire, even if its long poll was already
@@ -184,8 +173,7 @@ pub(super) async fn handle_fire(
                 }
             }
         }
-        Ok(None) => return false, // deleted while the poll was running
-        Ok(Some(_)) => return false,
+        Ok(_) => return false,
         Err(error) => {
             warn!(integration_id = %watcher.id, %error, "watcher: delivery configuration unavailable");
             return false;
@@ -194,85 +182,67 @@ pub(super) async fn handle_fire(
     if matches!(delivery, Some(Delivery::Chat { .. })) && persistent != cfg.persistent {
         return false; // reconnect with a consistent cursor commit policy
     }
-    // Persistent: System message into the target's inbox (permanent history).
-    // Default: ephemeral fork, same spawn-callback ask shape as schedule fires.
     let mut delivered = false;
     if persistent {
-        let sender = MessageSender::System;
         let urgency = if priority {
             db::Urgency::Priority
         } else {
             db::Urgency::Normal
         };
-        // Match priority send_message: signal BEFORE enqueue, so the dispatcher
-        // cannot install a fresh turn channel and then accidentally interrupt it.
+        // Signal BEFORE enqueue so the dispatcher cannot install a fresh turn
+        // channel and then interrupt it.
         if priority {
             crate::interrupt::signal(
-                interrupt_map,
+                &p.ctx.interrupt_map,
                 &target.id,
                 crate::interrupt::InterruptCause::PriorityMessage,
             );
         }
-        let enqueued = if let Some(Delivery::Reply(delivery)) = delivery {
-            db::enqueue_communication_reply_message(
-                pool,
-                &watcher.id,
-                &target.id,
-                urgency,
-                &payload,
-                delivery,
-            )
-            .await
-        } else if let Some(Delivery::Chat { previous, next }) = delivery {
-            db::enqueue_chat_message(
-                pool,
-                &watcher.id,
-                &target.id,
-                urgency,
-                &payload,
-                previous,
-                next,
-            )
-            .await
-        } else {
-            db::create_message(
+        let enqueued = match delivery {
+            Some(Delivery::Reply(delivery)) => {
+                db::enqueue_communication_reply_message(
+                    pool,
+                    &watcher.id,
+                    &target.id,
+                    urgency,
+                    &payload,
+                    delivery,
+                )
+                .await
+            }
+            Some(Delivery::Chat { previous, next }) => {
+                db::enqueue_chat_message(
+                    pool,
+                    &watcher.id,
+                    &target.id,
+                    urgency,
+                    &payload,
+                    previous,
+                    next,
+                )
+                .await
+            }
+            None => db::create_message(
                 pool,
                 db::NewMessage {
                     msg_type: MessageType::System,
                     urgency,
-                    ..db::NewMessage::new(&sender, &target.id, &payload)
+                    ..db::NewMessage::new(&MessageSender::System, &target.id, &payload)
                 },
             )
             .await
-            .map(Some)
+            .map(Some),
         };
         match enqueued {
             Ok(Some(msg)) => {
                 delivered = true;
-                events::emit_message_sent_with_payload(events, &msg, public_payload.clone());
-                events::emit(
-                    events,
-                    SystemEvent::TriggerFired {
-                        integration_id: watcher.id.clone(),
-                        agent_id: target.id.clone(),
-                        kind: watcher.kind.clone(),
-                        at: now_secs,
-                        message_preview: preview,
-                    },
-                );
-                info!(
-                    integration_id = %watcher.id,
-                    agent_id = %target.id,
-                    "watcher: fired"
-                );
+                events::emit_message_sent_with_payload(&p.ctx.events, &msg, public_payload);
+                emit_fired(p, &target.id, preview);
+                info!(integration_id = %watcher.id, agent_id = %target.id, "watcher: fired");
             }
             Ok(None) => {}
-            Err(e) => warn!(
-                integration_id = %watcher.id,
-                target_id = %target.id,
-                error = %e,
-                "watcher: failed to enqueue trigger message"
-            ),
+            Err(error) => warn!(integration_id = %watcher.id, target_id = %target.id, %error,
+                "watcher: failed to enqueue trigger message"),
         }
     } else {
         if let Some(Delivery::Reply(delivery)) = delivery {
@@ -292,153 +262,108 @@ pub(super) async fn handle_fire(
                 }
             }
         }
-        // Long polls widen the fire window: recheck so a target terminated
-        // mid-poll doesn't get a live fork turn. State still advances below.
+        // Long polls widen the fire window: a target terminated mid-poll gets
+        // no fork turn, but state still advances.
         match db::get_agent(pool, &target.id).await {
-            Ok(Some(a)) if !matches!(a.status, db::AgentStatus::Terminated) => {}
-            Ok(_) => {
-                info!(
-                    integration_id = %watcher.id,
-                    target_id = %target.id,
-                    "watcher: target terminated or deleted mid-poll; skipping ephemeral fire"
-                );
-                advance_after_fire(
-                    pool,
-                    watcher,
-                    cfg,
-                    now_secs,
-                    duration_ms,
-                    &truncated_for_diag,
-                )
-                .await;
-                return false;
-            }
-            Err(e) => {
-                warn!(
-                    integration_id = %watcher.id,
-                    target_id = %target.id,
-                    error = %e,
-                    "watcher: target recheck failed; skipping ephemeral fire"
-                );
-                advance_after_fire(
-                    pool,
-                    watcher,
-                    cfg,
-                    now_secs,
-                    duration_ms,
-                    &truncated_for_diag,
-                )
-                .await;
+            Ok(Some(agent)) if agent.status != db::AgentStatus::Terminated => {}
+            other => {
+                if let Err(error) = other {
+                    warn!(integration_id = %watcher.id, target_id = %target.id, %error,
+                        "watcher: target recheck failed; skipping ephemeral fire");
+                } else {
+                    info!(integration_id = %watcher.id, target_id = %target.id,
+                        "watcher: target terminated or deleted mid-poll; skipping ephemeral fire");
+                }
+                record_ok(p, true, &truncated_for_diag, elapsed).await;
                 return false;
             }
         }
-        match crate::trigger_fork::spawn_trigger_fork(
+        let fork = crate::trigger_fork::spawn_trigger_fork(
             crate::trigger_fork::TriggerForkContext {
                 pool,
-                events,
-                interrupt_map,
-                workspace: &config.workspace,
+                events: &p.ctx.events,
+                interrupt_map: &p.ctx.interrupt_map,
+                workspace: &p.ctx.config.workspace,
             },
             watcher,
             &body,
             &public_body,
             target,
         )
-        .await
-        {
+        .await;
+        match fork {
             Ok(fork_id) => {
                 delivered = true;
                 // Mirrors the scheduler's ephemeral path: agent_id names the fork.
-                events::emit(
-                    events,
-                    SystemEvent::TriggerFired {
-                        integration_id: watcher.id.clone(),
-                        agent_id: fork_id.clone(),
-                        kind: watcher.kind.clone(),
-                        at: now_secs,
-                        message_preview: preview,
-                    },
-                );
-                info!(
-                    integration_id = %watcher.id,
-                    agent_id = %target.id,
-                    fork_id = %fork_id,
-                    "watcher: fired (ephemeral fork)"
-                );
+                emit_fired(p, &fork_id, preview);
+                info!(integration_id = %watcher.id, agent_id = %target.id, %fork_id,
+                    "watcher: fired (ephemeral fork)");
             }
-            Err(e) => warn!(
-                integration_id = %watcher.id,
-                target_id = %target.id,
-                error = %e,
-                "watcher: failed to spawn ephemeral fork for fire"
-            ),
+            Err(error) => warn!(integration_id = %watcher.id, target_id = %target.id, %error,
+                "watcher: failed to spawn ephemeral fork for fire"),
         }
     }
-
-    advance_after_fire(
-        pool,
-        watcher,
-        cfg,
-        now_secs,
-        duration_ms,
-        &truncated_for_diag,
-    )
-    .await;
+    record_ok(p, true, &truncated_for_diag, elapsed).await;
     delivered
 }
 
-/// Post-fire state write shared by every fire exit (delivered or skipped):
-/// advances next_fire_at + last_fire_at, resets consecutive_errors (last_errors
-/// persists across streaks). If this DB write fails, next_fire_at won't advance
-/// and the tick re-fires (duplicate alert) — logged loudly, not retried
-/// (duplicate fire is the cheaper failure mode vs a retry-cascade).
-async fn advance_after_fire(
-    pool: &SqlitePool,
-    watcher: &Integration,
-    cfg: &WatcherConfig,
-    now_secs: i64,
-    duration_ms: i64,
-    truncated_for_diag: &str,
-) {
-    let next_fire_at = compute_next_no_fire(cfg, now_secs);
-    let preserved_last_errors = vec_to_json_array(&preserved_last_errors(cfg));
-    apply_poll_outcome(
-        pool,
-        &watcher.id,
-        next_fire_at,
-        Some(now_secs),
-        now_secs,
+fn emit_fired(p: &Poll<'_>, agent_id: &str, message_preview: String) {
+    events::emit(
+        &p.ctx.events,
+        SystemEvent::TriggerFired {
+            integration_id: p.watcher.id.clone(),
+            agent_id: agent_id.to_owned(),
+            kind: p.watcher.kind.clone(),
+            at: p.now_secs,
+            message_preview,
+        },
+    );
+}
+
+/// Records a successful poll: errors reset, `last_errors` kept across streaks.
+/// A failed post-fire write lets the next tick re-fire; a duplicate alert is
+/// the cheaper failure than a retry cascade.
+pub(super) async fn record_ok(p: &Poll<'_>, fired: bool, output: &str, elapsed: Duration) {
+    let result = db::update_watcher_after_poll(
+        &p.ctx.pool,
+        &p.watcher.id,
+        compute_next_no_fire(p.cfg, p.now_secs),
+        fired.then_some(p.now_secs),
+        p.now_secs,
         0,
-        &preserved_last_errors,
+        &json!(preserved_last_errors(p.cfg)),
         None,
         &db::WatcherPollDiag {
-            outcome: "fired",
-            output: Some(truncated_for_diag),
-            duration_ms: Some(duration_ms),
+            outcome: if fired { "fired" } else { "no_fire" },
+            output: Some(output),
+            duration_ms: Some(elapsed.as_millis() as i64),
         },
-        "watcher: post-fire DB UPDATE failed; next tick may re-fire (duplicate alert)",
     )
     .await;
+    if let Err(error) = result {
+        let message = if fired {
+            "watcher: post-fire DB UPDATE failed; next tick may re-fire (duplicate alert)"
+        } else {
+            "watcher: failed to record poll outcome"
+        };
+        warn!(integration_id = %p.watcher.id, %error, "{message}");
+    }
 }
 
 fn truncate_fire_inline(stdout: String, overflow_path: Option<&str>) -> String {
     if stdout.len() <= STDOUT_INLINE_CAP {
         return stdout;
     }
-    let boundary = stdout
-        .char_indices()
-        .nth(STDOUT_INLINE_CAP)
-        .map(|(index, _)| index)
-        .unwrap_or(stdout.len());
-    let head = &stdout[..boundary];
+    // `truncate` ends the head with `…`.
+    let head = crate::util::truncate(&stdout, STDOUT_INLINE_CAP);
     match overflow_path {
         Some(path) => format!(
-            "{}…\n[stdout truncated to {}B inline. Full payload at {} — call \
+            "{}\n[stdout truncated to {}B inline. Full payload at {} — call \
              `read_file` if you need the rest.]",
             head, STDOUT_INLINE_CAP, path
         ),
         None => format!(
-            "{}…\n[stdout truncated to {}B inline; overflow file unavailable \
+            "{}\n[stdout truncated to {}B inline; overflow file unavailable \
              (no per-agent workspace).]",
             head, STDOUT_INLINE_CAP
         ),
@@ -476,75 +401,82 @@ fn render_on_fire_template(
     rendered
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_error(
     pool: &SqlitePool,
     integration_id: &str,
     cfg: &WatcherConfig,
     now_secs: i64,
-    stderr_summary: String,
-    diag_outcome: &str,
-    diag_output: Option<&str>,
-    diag_duration_ms: Option<i64>,
+    failure: Failure,
     credentials: &[(String, String)],
 ) {
-    let new_err_count = cfg_consecutive_after_error(cfg.consecutive_errors);
-    // Scrub BEFORE truncation+ring-push so secrets never reach last_errors.
-    // diag_output is already scrubbed via combine_stdio_for_diag; this covers
-    // the stderr_summary path that bypassed truncate_for_diag.
-    let scrubbed_summary = diag::scrub_credentials_str(&stderr_summary, credentials);
-    let truncated = truncate_stderr_entry(&scrubbed_summary);
-
-    // FIFO ring, oldest dropped when over cap. Not reset on success elsewhere —
-    // last_errors is a sliding window across streaks, unlike consecutive_errors.
-    let mut new_last_errors = preserved_last_errors(cfg);
-    new_last_errors.push(truncated.clone());
-    while new_last_errors.len() > LAST_ERRORS_RING_CAP {
-        new_last_errors.remove(0);
-    }
-    let last_errors_json = vec_to_json_array(&new_last_errors);
-
-    let next_fire_at = compute_next_on_error(cfg, new_err_count, now_secs);
-    let should_auto_disable = new_err_count >= AUTO_DISABLE_THRESHOLD && cfg.enabled;
-
-    apply_poll_outcome(
+    // Scrub before the cut so secrets never reach last_errors.
+    let entry = crate::util::truncate(
+        &diag::scrub_credentials_str(&failure.summary, credentials),
+        STDERR_ENTRY_CAP,
+    );
+    let diag = db::WatcherPollDiag {
+        outcome: failure.outcome,
+        output: failure.output.as_deref(),
+        duration_ms: failure.duration_ms,
+    };
+    let disabled = record_error(
         pool,
         integration_id,
-        next_fire_at,
-        None,
+        cfg,
         now_secs,
-        new_err_count,
-        &last_errors_json,
-        if should_auto_disable {
-            Some(false)
-        } else {
-            None
-        },
-        &db::WatcherPollDiag {
-            outcome: diag_outcome,
-            output: diag_output,
-            duration_ms: diag_duration_ms,
-        },
-        "watcher: failed to record error state",
+        entry.clone(),
+        &diag,
+        false,
     )
     .await;
-
-    // Notify the owning agent so they can debug + re-enable; distinct
-    // prefix from [trigger:watcher:...] so the prompt's trigger rule skips it.
-    if should_auto_disable {
-        if let Err(e) = post_auto_disable_notification(pool, integration_id, &truncated).await {
-            warn!(
-                integration_id = %integration_id,
-                error = %e,
-                "watcher: failed to post auto-disable notification"
-            );
-        }
+    if disabled {
+        notify_owner(pool, integration_id, |id, name| {
+            format!(
+                "[watcher-auto-disabled:{id}] Watcher '{name}' was auto-disabled after {n} \
+                 consecutive failures. Last error: {err} \
+                 \n\nDiagnose, fix the upstream issue, and call \
+                 `update_watcher(integration_id=\"{id}\", enabled=true)` once ready. The next \
+                 attempt will run on the dispatcher's next tick after re-enable.",
+                n = AUTO_DISABLE_THRESHOLD,
+                err = entry
+            )
+        })
+        .await;
     }
 }
 
-/// Truncates a stderr summary to `STDERR_ENTRY_CAP` chars at a UTF-8 boundary.
-fn truncate_stderr_entry(s: &str) -> String {
-    crate::util::truncate(s, STDERR_ENTRY_CAP)
+/// Records one more consecutive error; returns whether it disabled the watcher.
+async fn record_error(
+    pool: &SqlitePool,
+    integration_id: &str,
+    cfg: &WatcherConfig,
+    now_secs: i64,
+    entry: String,
+    diag: &db::WatcherPollDiag<'_>,
+    force_disable: bool,
+) -> bool {
+    let errors = cfg.consecutive_errors.saturating_add(1);
+    let disable = force_disable || (errors >= AUTO_DISABLE_THRESHOLD && cfg.enabled);
+    let mut last_errors = preserved_last_errors(cfg);
+    last_errors.push(entry);
+    let excess = last_errors.len().saturating_sub(LAST_ERRORS_RING_CAP);
+    last_errors.drain(..excess);
+    let result = db::update_watcher_after_poll(
+        pool,
+        integration_id,
+        compute_next_on_error(cfg, errors, now_secs),
+        None,
+        now_secs,
+        errors,
+        &json!(last_errors),
+        disable.then_some(false),
+        diag,
+    )
+    .await;
+    if let Err(error) = result {
+        warn!(%integration_id, %error, "watcher: failed to record error state");
+    }
+    disable
 }
 
 /// Disables a watcher whose launcher code changed since auto mode approved it
@@ -557,114 +489,71 @@ pub(super) async fn disable_for_script_drift(
     reason: &str,
 ) {
     let summary = format!("auto mode refused this poll: {reason}");
-    let mut last_errors = preserved_last_errors(cfg);
-    last_errors.push(truncate_stderr_entry(&summary));
-    while last_errors.len() > LAST_ERRORS_RING_CAP {
-        last_errors.remove(0);
-    }
-    let errors = cfg_consecutive_after_error(cfg.consecutive_errors);
-    apply_poll_outcome(
-        pool,
-        integration_id,
-        compute_next_on_error(cfg, errors, now_secs),
-        None,
-        now_secs,
-        errors,
-        &vec_to_json_array(&last_errors),
-        Some(false),
-        &db::WatcherPollDiag {
-            outcome: "error",
-            output: None,
-            duration_ms: None,
-        },
-        "watcher: failed to record script drift",
-    )
-    .await;
-    let notice = |id: &str, name: &str| {
+    let diag = db::WatcherPollDiag {
+        outcome: "error",
+        output: None,
+        duration_ms: None,
+    };
+    let entry = crate::util::truncate(&summary, STDERR_ENTRY_CAP);
+    record_error(pool, integration_id, cfg, now_secs, entry, &diag, true).await;
+    notify_owner(pool, integration_id, |id, name| {
         format!(
             "[watcher-auto-disabled:{id}] Watcher '{name}' was disabled because {reason}. \
              Review the change, then call `update_watcher(integration_id=\"{id}\", \
              poll_command=<the same command>, enabled=true)` to have it re-approved."
         )
-    };
-    if let Err(e) = notify_owner(pool, integration_id, notice).await {
-        warn!(integration_id = %integration_id, error = %e, "watcher: drift notice not posted");
-    }
-}
-
-/// Posts a `[watcher-auto-disabled:<id>]` message to the owner; best-effort, no retry.
-async fn post_auto_disable_notification(
-    pool: &SqlitePool,
-    integration_id: &str,
-    last_error: &str,
-) -> Result<(), sqlx::Error> {
-    notify_owner(pool, integration_id, |id, name| {
-        format!(
-            "[watcher-auto-disabled:{id}] Watcher '{name}' was auto-disabled after {n} \
-             consecutive failures. Last error: {err} \
-             \n\nDiagnose, fix the upstream issue, and call \
-             `update_watcher(integration_id=\"{id}\", enabled=true)` once ready. The next \
-             attempt will run on the dispatcher's next tick after re-enable.",
-            n = AUTO_DISABLE_THRESHOLD,
-            err = last_error
-        )
     })
-    .await
+    .await;
 }
 
+/// Best-effort notice to the owning agent: the creator if an agent made it,
+/// else the first live attachment.
 async fn notify_owner(
     pool: &SqlitePool,
     integration_id: &str,
     payload: impl FnOnce(&str, &str) -> String,
-) -> Result<(), sqlx::Error> {
-    let Some(integration) = db::get_integration(pool, integration_id).await? else {
-        return Ok(()); // already deleted between the UPDATE and now; nothing to notify
-    };
-    // Owning agent: creator if kind=agent, else fall back to first attached.
-    let target_id: Option<String> = if integration.created_by_kind == "agent" {
-        Some(integration.created_by_id.clone())
-    } else {
-        db::get_agents_for_integration(pool, integration_id)
-            .await?
-            .into_iter()
-            .find(|a| !matches!(a.status, db::AgentStatus::Terminated))
-            .map(|a| a.id)
-    };
-    let Some(target_id) = target_id else {
-        return Ok(()); // orphan; nothing to notify
-    };
-
-    let payload = payload(integration_id, &integration.title);
-
-    db::create_message(
-        pool,
-        db::NewMessage {
-            msg_type: MessageType::System,
-            ..db::NewMessage::new(&MessageSender::System, &target_id, &payload)
-        },
-    )
-    .await?;
-    Ok(())
-}
-
-/// Saturating-adds the error counter (feeds backoff + auto-disable) without wrapping.
-pub(super) fn cfg_consecutive_after_error(prev: u32) -> u32 {
-    prev.saturating_add(1)
-}
-
-/// next_fire_at after a non-error poll: continuous mode reissues now,
-/// interval mode adds interval_seconds. Tight-loop wait happens elsewhere.
-pub(super) fn compute_next_no_fire(cfg: &WatcherConfig, now_secs: i64) -> i64 {
-    if cfg.interval_seconds == 0 {
-        now_secs
-    } else {
-        now_secs + cfg.interval_seconds as i64
+) {
+    let result = async {
+        let Some(integration) = db::get_integration(pool, integration_id).await? else {
+            return Ok(());
+        };
+        let target_id = if integration.created_by_kind == "agent" {
+            Some(integration.created_by_id.clone())
+        } else {
+            db::get_agents_for_integration(pool, integration_id)
+                .await?
+                .into_iter()
+                .find(|a| !matches!(a.status, db::AgentStatus::Terminated))
+                .map(|a| a.id)
+        };
+        let Some(target_id) = target_id else {
+            return Ok(());
+        };
+        let payload = payload(integration_id, &integration.title);
+        db::create_message(
+            pool,
+            db::NewMessage {
+                msg_type: MessageType::System,
+                ..db::NewMessage::new(&MessageSender::System, &target_id, &payload)
+            },
+        )
+        .await
+        .map(drop)
+    }
+    .await;
+    if let Err(error) = result {
+        warn!(%integration_id, %error, "watcher: owner notice not posted");
     }
 }
 
+/// next_fire_at after a non-error poll: continuous mode reissues now,
+/// interval mode adds interval_seconds.
+fn compute_next_no_fire(cfg: &WatcherConfig, now_secs: i64) -> i64 {
+    now_secs + i64::from(cfg.interval_seconds)
+}
+
 /// next_fire_at after an error: `max(interval_seconds,1) * 2^N` capped at
-/// 300s, N = post-increment consecutive_errors. saturating_mul + N-cap
-/// prevent overflow on long failure streaks.
+/// 300s, N = post-increment consecutive_errors.
 fn compute_next_on_error(cfg: &WatcherConfig, new_err_count: u32, now_secs: i64) -> i64 {
     let base = cfg.interval_seconds.max(1);
     let n = new_err_count.min(BACKOFF_N_CAP);
@@ -673,16 +562,13 @@ fn compute_next_on_error(cfg: &WatcherConfig, new_err_count: u32, now_secs: i64)
     now_secs + backoff as i64
 }
 
-/// Sleeps TIGHT_LOOP_FLOOR if continuous-mode and the run finished
-/// suspiciously fast, capping a misconfigured poll_command's rate.
 pub(super) async fn apply_tight_loop_floor(cfg: &WatcherConfig, elapsed: Duration) {
     if cfg.interval_seconds == 0 && elapsed < TIGHT_LOOP_FLOOR {
         tokio::time::sleep(TIGHT_LOOP_FLOOR).await;
     }
 }
 
-/// Truncates stderr to a single-line summary with exit code, for
-/// meaningful `last_errors` entries without a full dump.
+/// One-line `last_errors` entry: exit code plus the scrubbed stderr head.
 pub(super) fn summarize_stderr(
     stderr: &[u8],
     exit_code: i32,
@@ -699,23 +585,21 @@ pub(super) fn summarize_stderr(
     }
 }
 
-/// Advances next_fire_at without polling when no live target exists (no
-/// attached/live agent, or workspace unprovisioned). Error counter untouched.
+/// Defers the next check without polling when no live target or workspace
+/// exists; the error counter is untouched.
 pub(super) async fn advance_no_target(
     pool: &SqlitePool,
-    watcher: &db::Integration,
+    watcher: &Integration,
     cfg: &WatcherConfig,
     outcome: &'static str,
 ) {
     let now_secs = chrono::Utc::now().timestamp();
-    // Continuous watchers normally reissue immediately. Without a ready target
-    // that would repeat only DB bookkeeping on every dispatcher tick.
+    // A continuous watcher would otherwise redo this bookkeeping every tick.
     let retry_seconds = i64::from(cfg.interval_seconds).max(30);
     if let Err(error) =
         db::defer_watcher_without_poll(pool, &watcher.id, now_secs + retry_seconds, outcome).await
     {
-        tracing::warn!(integration_id = %watcher.id, error = %error,
-            "watcher: failed to defer readiness check");
+        warn!(integration_id = %watcher.id, %error, "watcher: failed to defer readiness check");
     } else if cfg.last_poll_outcome.as_deref() != Some(outcome) {
         tracing::debug!(integration_id = %watcher.id, watcher_name = %watcher.title,
             reason = outcome, retry_seconds,
@@ -726,100 +610,62 @@ pub(super) async fn advance_no_target(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::watcher::fixtures;
     use std::time::Instant;
 
     fn cfg_with(interval_seconds: u32) -> WatcherConfig {
-        WatcherConfig {
-            poll_command: "echo".into(),
-            interval_seconds,
-            on_fire_message: "fired".into(),
-            timeout_seconds: 5,
-            description: None,
-            persistent: false,
-            priority: false,
-            enabled: true,
-            last_polled_at: None,
-            consecutive_errors: 0,
-            last_errors: vec![],
-            last_errors_version: 1,
-            credential_refs: vec![],
-            last_poll_outcome: None,
-            last_poll_output: None,
-            last_poll_duration_ms: None,
-            http_poll: None,
+        serde_json::from_value(json!({
+            "poll_command": "echo",
+            "interval_seconds": interval_seconds,
+            "on_fire_message": "fired",
+            "last_errors_version": 1,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn next_fire_and_error_backoff() {
+        assert_eq!(compute_next_no_fire(&cfg_with(0), 1_000), 1_000);
+        assert_eq!(compute_next_no_fire(&cfg_with(30), 1_000), 1_030);
+        // `max(interval, 1) * 2^N` capped at 300s, without overflow at huge N.
+        for (interval, n, expected) in [
+            (0, 1, 1_002),
+            (0, 4, 1_016),
+            (0, 10, 1_300),
+            (30, 1, 1_060),
+            (30, 4, 1_300),
+            (30, 20, 1_300),
+            (60, 100, 1_300),
+            (60, u32::MAX, 1_300),
+            (300, 1, 1_300),
+            (300, 5, 1_300),
+        ] {
+            assert_eq!(
+                compute_next_on_error(&cfg_with(interval), n, 1_000),
+                expected,
+                "interval={interval} n={n}"
+            );
         }
     }
 
     #[test]
-    fn next_fire_continuous_is_now() {
-        let cfg = cfg_with(0);
-        assert_eq!(compute_next_no_fire(&cfg, 1_000), 1_000);
-    }
+    fn summarize_stderr_scrubs_and_caps() {
+        assert_eq!(summarize_stderr(b"", 1, &[]), "exit 1 (no stderr)");
+        assert_eq!(
+            summarize_stderr(b"connection refused\n", 7, &[]),
+            "exit 7: connection refused"
+        );
+        let long = summarize_stderr("x".repeat(1_000).as_bytes(), 2, &[]);
+        assert_eq!(long, format!("exit 2: {}", "x".repeat(200)));
 
-    #[test]
-    fn next_fire_interval_advances_by_seconds() {
-        let cfg = cfg_with(30);
-        assert_eq!(compute_next_no_fire(&cfg, 1_000), 1_030);
-    }
+        let creds = [("BOT_TOKEN".to_string(), "12345:secret-token".to_string())];
+        let leaked = b"curl failed: Bearer 12345:secret-token rejected by upstream";
+        let summary = summarize_stderr(leaked, 22, &creds);
+        assert!(summary.contains("[REDACTED:BOT_TOKEN]"));
+        assert!(!summary.contains("12345:secret-token"));
 
-    #[test]
-    fn error_backoff_continuous_mode_grows_exponentially_from_1s_base() {
-        // interval=0 → base=1. N=1 → 2s; N=4 → 16s; N=10 → cap at 300.
-        let cfg = cfg_with(0);
-        assert_eq!(compute_next_on_error(&cfg, 1, 1_000), 1_002);
-        assert_eq!(compute_next_on_error(&cfg, 4, 1_000), 1_016);
-        assert_eq!(compute_next_on_error(&cfg, 10, 1_000), 1_300);
-    }
-
-    #[test]
-    fn error_backoff_interval_mode_caps_at_300s() {
-        // base=30. N=1 → 60; N=4 → 480 capped to 300; N=20 → still 300.
-        let cfg = cfg_with(30);
-        assert_eq!(compute_next_on_error(&cfg, 1, 1_000), 1_060);
-        assert_eq!(compute_next_on_error(&cfg, 4, 1_000), 1_300);
-        assert_eq!(compute_next_on_error(&cfg, 20, 1_000), 1_300);
-    }
-
-    #[test]
-    fn error_backoff_overflows_safely_at_huge_n() {
-        // Defensive: N > BACKOFF_N_CAP (16) doesn't overflow; cap holds.
-        let cfg = cfg_with(60);
-        assert_eq!(compute_next_on_error(&cfg, 100, 1_000), 1_300);
-        assert_eq!(compute_next_on_error(&cfg, u32::MAX, 1_000), 1_300);
-    }
-
-    #[test]
-    fn error_backoff_starts_at_base_when_interval_already_at_cap() {
-        // base=300 (already at the cap). N=any → 300 (cap holds).
-        let cfg = cfg_with(300);
-        assert_eq!(compute_next_on_error(&cfg, 1, 1_000), 1_300);
-        assert_eq!(compute_next_on_error(&cfg, 5, 1_000), 1_300);
-    }
-
-    #[test]
-    fn consecutive_errors_saturate_not_wrap() {
-        assert_eq!(cfg_consecutive_after_error(u32::MAX), u32::MAX);
-        assert_eq!(cfg_consecutive_after_error(0), 1);
-        assert_eq!(cfg_consecutive_after_error(19), 20);
-    }
-
-    #[test]
-    fn summarize_stderr_includes_exit_code() {
-        let s = summarize_stderr(b"connection refused\n", 7, &[]);
-        assert!(s.contains("exit 7"));
-        assert!(s.contains("connection refused"));
-    }
-
-    #[test]
-    fn summarize_stderr_handles_empty_output() {
-        let s = summarize_stderr(b"", 1, &[]);
-        assert_eq!(s, "exit 1 (no stderr)");
-    }
-
-    #[test]
-    fn summarize_stderr_scrubs_secret_straddling_200_char_boundary() {
-        let prefix = "distinct-prefix";
-        let suffix = "distinct-suffix";
+        // Scrubbing precedes the 200-char cut, so a straddling secret leaves no part.
+        let (prefix, suffix) = ("distinct-prefix", "distinct-suffix");
         let secret = format!("{prefix}{}{suffix}", "s".repeat(80));
         let raw = format!("{}{}tail", "x".repeat(190), secret);
         let summary = summarize_stderr(raw.as_bytes(), 7, &[("GH_TOKEN".to_string(), secret)]);
@@ -828,113 +674,152 @@ mod tests {
         assert!(!summary.contains(suffix));
     }
 
+    #[tokio::test]
+    async fn tight_loop_floor_sleeps_only_after_fast_continuous_runs() {
+        for (interval, run_ms, sleeps) in [(0, 5, true), (30, 5, false), (0, 150, false)] {
+            let start = Instant::now();
+            apply_tight_loop_floor(&cfg_with(interval), Duration::from_millis(run_ms)).await;
+            let waited = start.elapsed();
+            if sleeps {
+                assert!(waited >= Duration::from_millis(95), "interval={interval}");
+            } else {
+                assert!(
+                    waited < Duration::from_millis(50),
+                    "interval={interval} run={run_ms}"
+                );
+            }
+        }
+    }
+
     #[test]
-    fn summarize_stderr_truncates_long_output() {
-        let big = "x".repeat(1_000);
-        let s = summarize_stderr(big.as_bytes(), 2, &[]);
-        // Truncated to 200 chars + the "exit 2: " prefix.
-        assert!(s.starts_with("exit 2:"));
-        assert!(
-            s.len() < 250,
-            "long stderr should be truncated: len={}",
-            s.len()
-        );
+    fn render_on_fire_template_cases() {
+        let file = "/workspace/agents/a1/.watcher/abc-123.last_output";
+        for (template, stdout, overflow, expected) in [
+            (
+                "[{watcher_name}@{timestamp}] id={watcher_id} stdout={stdout} file={overflow_path}",
+                "raw-stdout-here",
+                Some(file),
+                format!(
+                    "[telegram-watcher@2026-05-03T12:00:00Z] id=abc-123 \
+                     stdout=raw-stdout-here file={file}"
+                ),
+            ),
+            (
+                "Full at: {overflow_path}",
+                "x",
+                None,
+                "Full at: <no overflow file>".to_string(),
+            ),
+            // Substituted stdout is never re-interpreted as a template.
+            (
+                "time={timestamp} {stdout}",
+                "incoming {timestamp} {overflow_path}",
+                Some(file),
+                "time=2026-05-03T12:00:00Z incoming {timestamp} {overflow_path}".to_string(),
+            ),
+            (
+                "watcher={watcher_id} unknown={foo}",
+                "_",
+                None,
+                "watcher=abc-123 unknown={foo}".to_string(),
+            ),
+        ] {
+            let out = render_on_fire_template(
+                template,
+                stdout,
+                "2026-05-03T12:00:00Z",
+                "telegram-watcher",
+                "abc-123",
+                overflow,
+            );
+            assert_eq!(out, expected, "{template}");
+        }
+    }
+
+    #[test]
+    fn oversized_stdout_is_cut_by_chars_with_a_pointer_to_the_rest() {
+        let with_file = "\n[stdout truncated to 4096B inline. Full payload at /ws/out — call \
+                         `read_file` if you need the rest.]";
+        let without_file = "\n[stdout truncated to 4096B inline; overflow file unavailable \
+                            (no per-agent workspace).]";
+        let at_cap = "x".repeat(4096);
+        let over = "x".repeat(5000);
+        let multibyte = "é".repeat(2049);
+        for (stdout, path, expected) in [
+            (&at_cap, None, at_cap.clone()),
+            (&over, Some("/ws/out"), format!("{at_cap}…{with_file}")),
+            (&over, None, format!("{at_cap}…{without_file}")),
+            (&multibyte, None, format!("{multibyte}…{without_file}")),
+        ] {
+            assert_eq!(truncate_fire_inline(stdout.clone(), path), expected);
+        }
+    }
+
+    async fn notices(pool: &SqlitePool, owner: &db::Agent, watcher: &Integration) -> Vec<String> {
+        let prefix = format!("[watcher-auto-disabled:{}]", watcher.id);
+        let inbox = db::get_agent_inbox(pool, &owner.id, true).await.unwrap();
+        let payloads = inbox.into_iter().map(|message| message.payload);
+        payloads.filter(|text| text.starts_with(&prefix)).collect()
     }
 
     #[tokio::test]
-    async fn tight_loop_floor_sleeps_for_fast_continuous_runs() {
-        let cfg = cfg_with(0);
-        let start = Instant::now();
-        apply_tight_loop_floor(&cfg, Duration::from_millis(5)).await;
-        assert!(start.elapsed() >= Duration::from_millis(95));
+    async fn error_accounting_scrubs_saturates_and_auto_disables() {
+        let pool = crate::test_support::pool().await;
+        let owner = crate::test_support::agent(&pool, "owner").await;
+        let creds = [("BOT_TOKEN".to_string(), "12345:secret-token".to_string())];
+        for (before, after, disabled) in [
+            (0, 1, false),
+            (18, 19, false),
+            (19, 20, true),
+            (u32::MAX, u32::MAX, true),
+        ] {
+            let mut cfg = cfg_with(30);
+            cfg.consecutive_errors = before;
+            let row = fixtures::watcher(&pool, &owner.id, &json!(cfg)).await;
+            let failure = Failure::new("Bearer 12345:secret-token rejected", "error", None);
+            handle_error(&pool, &row.id, &cfg, 1_000, failure, &creds).await;
+            let stored = db::get_integration(&pool, &row.id).await.unwrap().unwrap();
+            let stored: WatcherConfig = serde_json::from_value(stored.config).unwrap();
+            assert_eq!(stored.consecutive_errors, after, "before={before}");
+            assert_eq!(stored.enabled, !disabled, "before={before}");
+            assert_eq!(
+                stored.last_errors,
+                vec!["Bearer [REDACTED:BOT_TOKEN] rejected".to_string()]
+            );
+            let expected = disabled.then(|| {
+                format!(
+                    "[watcher-auto-disabled:{id}] Watcher 'test-watcher' was auto-disabled after \
+                     20 consecutive failures. Last error: Bearer [REDACTED:BOT_TOKEN] rejected \
+                     \n\nDiagnose, fix the upstream issue, and call \
+                     `update_watcher(integration_id=\"{id}\", enabled=true)` once ready. The next \
+                     attempt will run on the dispatcher's next tick after re-enable.",
+                    id = row.id
+                )
+            });
+            assert_eq!(notices(&pool, &owner, &row).await, Vec::from_iter(expected));
+        }
     }
 
     #[tokio::test]
-    async fn tight_loop_floor_skipped_for_interval_mode() {
+    async fn script_drift_disables_and_tells_the_owner_how_to_reapprove() {
+        let pool = crate::test_support::pool().await;
+        let owner = crate::test_support::agent(&pool, "owner").await;
         let cfg = cfg_with(30);
-        let start = Instant::now();
-        apply_tight_loop_floor(&cfg, Duration::from_millis(5)).await;
-        // No sleep — should return immediately.
-        assert!(start.elapsed() < Duration::from_millis(50));
-    }
-
-    #[tokio::test]
-    async fn tight_loop_floor_skipped_when_run_was_slow_enough() {
-        let cfg = cfg_with(0);
-        let start = Instant::now();
-        apply_tight_loop_floor(&cfg, Duration::from_millis(150)).await;
-        assert!(start.elapsed() < Duration::from_millis(50));
-    }
-
-    #[test]
-    fn render_on_fire_template_substitutes_all_five_placeholders() {
-        let out = render_on_fire_template(
-            "[{watcher_name}@{timestamp}] id={watcher_id} stdout={stdout} file={overflow_path}",
-            "raw-stdout-here",
-            "2026-05-03T12:00:00Z",
-            "telegram-watcher",
-            "abc-123",
-            Some("/workspace/agents/a1/.watcher/abc-123.last_output"),
-        );
+        let row = fixtures::watcher(&pool, &owner.id, &json!(cfg)).await;
+        disable_for_script_drift(&pool, &cfg, &row.id, 1_000, "poll.sh changed").await;
+        let stored = db::get_integration(&pool, &row.id).await.unwrap().unwrap();
+        let stored: WatcherConfig = serde_json::from_value(stored.config).unwrap();
+        assert!(!stored.enabled);
         assert_eq!(
-            out,
-            "[telegram-watcher@2026-05-03T12:00:00Z] id=abc-123 stdout=raw-stdout-here \
-             file=/workspace/agents/a1/.watcher/abc-123.last_output"
+            stored.last_errors,
+            ["auto mode refused this poll: poll.sh changed"]
         );
-    }
-
-    #[test]
-    fn render_on_fire_template_handles_no_overflow_path() {
-        let out = render_on_fire_template(
-            "Full at: {overflow_path}",
-            "x",
-            "t",
-            "n",
-            "i",
-            None, // legacy non-isolated mode
+        let expected = format!(
+            "[watcher-auto-disabled:{id}] Watcher 'test-watcher' was disabled because poll.sh \
+             changed. Review the change, then call `update_watcher(integration_id=\"{id}\", \
+             poll_command=<the same command>, enabled=true)` to have it re-approved.",
+            id = row.id
         );
-        assert!(out.contains("<no overflow file>"));
-    }
-
-    #[test]
-    fn render_on_fire_template_does_not_reinterpret_trigger_payload() {
-        let out = render_on_fire_template(
-            "time={timestamp} {stdout}",
-            "incoming {timestamp} {overflow_path}",
-            "now",
-            "watcher",
-            "id",
-            Some("file"),
-        );
-        assert_eq!(out, "time=now incoming {timestamp} {overflow_path}");
-    }
-
-    #[test]
-    fn render_on_fire_template_passes_unknown_placeholders_through() {
-        // Unrecognized placeholders (e.g. {foo}) must pass through literally,
-        // not get emptied.
-        let out = render_on_fire_template(
-            "watcher={watcher_id} unknown={foo}",
-            "_",
-            "_",
-            "_",
-            "id-here",
-            None,
-        );
-        assert_eq!(out, "watcher=id-here unknown={foo}");
-    }
-
-    /// Regression: credentials leaked to stderr (e.g. `curl -v` echoing
-    /// Authorization) must be scrubbed before `truncate_stderr_entry` persists
-    /// the entry into `last_errors`.
-    #[test]
-    fn stderr_summary_to_last_errors_ring_is_scrubbed() {
-        let creds = vec![("BOT_TOKEN".to_string(), "12345:secret-token".to_string())];
-        let raw_stderr = b"curl failed: Bearer 12345:secret-token rejected by upstream";
-        let summary = summarize_stderr(raw_stderr, 22, &creds);
-        let ring_entry = truncate_stderr_entry(&summary);
-
-        assert!(ring_entry.contains("[REDACTED:BOT_TOKEN]"));
-        assert!(!ring_entry.contains("12345:secret-token"));
+        assert_eq!(notices(&pool, &owner, &row).await, [expected]);
     }
 }

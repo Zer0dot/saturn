@@ -9,33 +9,12 @@ async fn http_integration_calls_are_judged_with_their_target() {
         "url": "https://hooks.example.com/v1/{{channel}}?token=x",
         "method": "POST",
     });
-    let integration = crate::db::create_integration(
-        &env.pool,
-        "http",
-        "http",
-        "status",
-        &config.to_string(),
-        true,
-        "self_only",
-        "agent",
-        &id,
-    )
-    .await
-    .unwrap();
-    crate::db::create_agent_integration(&env.pool, &id, &integration.id)
-        .await
-        .unwrap();
-    save_settings(
-        &env.pool,
-        Mode::Auto,
-        &Rules {
-            allow_tools: vec!["post_status".into()],
-            ..Rules::default()
-        },
-        None,
-    )
-    .await
-    .unwrap();
+    attached(&env.pool, &id, "http", "status", &config).await;
+    let rules = Rules {
+        allow_tools: vec!["post_status".into()],
+        ..Rules::default()
+    };
+    save(&env, Mode::Auto, &rules).await;
     let mut ctx = ctx(&env, true);
     ctx.agent_id = &id;
     assert_eq!(
@@ -45,13 +24,8 @@ async fn http_integration_calls_are_judged_with_their_target() {
             .as_deref(),
         Some("POST https://hooks.example.com/v1/{{channel}}")
     );
-    assert!(matches!(
-        decide(&ctx, "post_status", &json!({"channel":"c"})).await,
-        Decision::Block {
-            source: DecisionSource::FailClosed,
-            ..
-        }
-    ));
+    let decision = decide(&ctx, "post_status", &json!({"channel":"c"})).await;
+    assert_eq!(blocked_by(&decision), Some(DecisionSource::FailClosed));
     assert_eq!(http_target(&ctx, "mcp_github_list").await, None);
 }
 
@@ -68,22 +42,7 @@ async fn communication_reply_scope_is_direct_only_and_preserves_operator_denials
         "auth_kind": "url_inline",
         "credential_lookup_name": "watcher:paired:TELEGRAM_BOT_TOKEN"
     });
-    let row = crate::db::create_integration(
-        &env.pool,
-        "http",
-        "http",
-        "reply",
-        &config.to_string(),
-        true,
-        "self_only",
-        "agent",
-        &id,
-    )
-    .await
-    .unwrap();
-    crate::db::create_agent_integration(&env.pool, &id, &row.id)
-        .await
-        .unwrap();
+    attached(&env.pool, &id, "http", "reply", &config).await;
     let mut ctx = ctx(&env, true);
     ctx.agent_id = &id;
     let event = crate::db::CommunicationReplyEvent {
@@ -113,27 +72,12 @@ async fn communication_reply_scope_is_direct_only_and_preserves_operator_denials
 
     super::answers::restrict(&env, &id, true).await;
     let (decision, _) = decide_scoped(&ctx, tool, &args, Some(&event)).await;
-    assert!(matches!(
-        decision,
-        Decision::Block {
-            source: DecisionSource::FailClosed,
-            ..
-        }
-    ));
-
+    assert_eq!(blocked_by(&decision), Some(DecisionSource::FailClosed));
     let mut rules = Rules::default();
     rules.deny.push(tool.into());
-    save_settings(&env.pool, Mode::Auto, &rules, None)
-        .await
-        .unwrap();
+    save(&env, Mode::Auto, &rules).await;
     let (decision, _) = decide_scoped(&ctx, tool, &args, Some(&event)).await;
-    assert!(matches!(
-        decision,
-        Decision::Block {
-            source: DecisionSource::Rule,
-            ..
-        }
-    ));
+    assert_eq!(blocked_by(&decision), Some(DecisionSource::Rule));
 }
 
 #[tokio::test]
@@ -167,13 +111,7 @@ async fn communication_connector_grant_splits_destination_from_content_without_a
             decide_brokered(&env.pool, tool, &ack),
         )
         .await;
-        assert!(matches!(
-            brokered,
-            Decision::Block {
-                source: DecisionSource::FailClosed,
-                ..
-            }
-        ));
+        assert_eq!(blocked_by(&brokered), Some(DecisionSource::FailClosed));
         let records_before = recent_decisions(&env.pool, 10).await.unwrap().len();
         for (caller, parent) in [(&agent_id, None), (&fork, Some(agent_id.as_str()))] {
             ctx.agent_id = caller;
@@ -194,7 +132,7 @@ async fn communication_connector_grant_splits_destination_from_content_without_a
         ] {
             let args = message(body);
             let (decision, scope) = decide_scoped(&ctx, tool, &args, None).await;
-            assert!(matches!(decision, Decision::Block { source: DecisionSource::Rule, .. }));
+            assert_eq!(blocked_by(&decision), Some(DecisionSource::Rule));
             assert!(scope.http.is_none());
         }
         let records = recent_decisions(&env.pool, 10).await.unwrap();
@@ -286,38 +224,16 @@ async fn installed_mcp_tools_reach_the_judge_as_user_approved() {
 async fn mcp_calls_are_judged_against_the_turns_dispatch_map() {
     let env = env().await;
     let id = agent(&env.pool, "caller").await;
-    let mut rows = Vec::new();
-    for (title, config) in [
-        (
-            "lin",
-            json!({"server_kind": "http", "server_target": "https://mcp.linear.app:8443/mcp?k=v", "auth": "oauth"}),
-        ),
-        (
-            "lin_x",
-            json!({"server_kind": "stdio", "server_target": "npx"}),
-        ),
-    ] {
-        rows.push(
-            crate::db::create_integration(
-                &env.pool,
-                "mcp",
-                "mcp",
-                title,
-                &config.to_string(),
-                true,
-                "self_only",
-                "agent",
-                &id,
-            )
-            .await
-            .unwrap(),
-        );
-    }
-    for row in &rows {
-        crate::db::create_agent_integration(&env.pool, &id, &row.id)
-            .await
-            .unwrap();
-    }
+    let lin = json!({
+        "server_kind": "http",
+        "server_target": "https://mcp.linear.app:8443/mcp?k=v",
+        "auth": "oauth",
+    });
+    let lin_x = json!({"server_kind": "stdio", "server_target": "npx"});
+    let rows = [
+        attached(&env.pool, &id, "mcp", "lin", &lin).await,
+        attached(&env.pool, &id, "mcp", "lin_x", &lin_x).await,
+    ];
     save_auto_defaults(&env).await;
     let entry = |row: &crate::db::Integration| (row.id.clone(), "issues".to_string());
     let turn: std::collections::HashMap<String, (String, String)> = [

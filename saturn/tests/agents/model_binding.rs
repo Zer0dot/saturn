@@ -1,42 +1,38 @@
-use crate::common::*;
-use axum::http::{Method, StatusCode};
+use crate::common::{
+    agent_row, create_test_agent, make_test_cookie, test_app_with_config_and_state, test_config,
+    Api, TEST_OPERATOR_TOKEN,
+};
+use axum::http::StatusCode;
+use saturn::config::{ModelConfig, WorkspaceConfig};
 use serde_json::json;
-use tower::ServiceExt;
+
+fn anthropic(model_name: &str) -> ModelConfig {
+    ModelConfig {
+        adapter: "anthropic".into(),
+        model_name: model_name.into(),
+        endpoint: None,
+        api_key_env: None,
+        byok_provider: None,
+    }
+}
 
 #[tokio::test]
 async fn loadout_model_binding_saves_and_reloads_tiers_and_direct_models() {
-    let (app, pool, cookie) = test_app_authed().await;
+    let (api, pool) = Api::authed().await;
     let agent = create_test_agent(&pool, "Loadout model binding", None).await;
     let path = format!("/api/v1/agents/{}", agent.id);
     for binding in ["claude-sonnet-4-6", "cheap", "normal", "powerful"] {
         let tier = matches!(binding, "cheap" | "normal" | "powerful");
-        let payload = if tier {
-            json!({"model":null,"model_tier":binding})
+        let (payload, field) = if tier {
+            (json!({"model":null,"model_tier":binding}), "model_tier")
         } else {
-            json!({"model":binding,"model_tier":null})
+            (json!({"model":binding,"model_tier":null}), "model")
         };
-        let response = app
-            .clone()
-            .oneshot(json_req(Method::PUT, &path, &cookie, &payload))
-            .await
-            .unwrap();
-        let status = response.status();
-        let body = body_json(response).await;
-        assert_eq!(status, StatusCode::OK, "save {binding}: {body}");
-        assert_eq!(body[if tier { "model_tier" } else { "model" }], binding);
-        let fresh = app.clone().oneshot(get_req(&path, &cookie)).await.unwrap();
-        assert_eq!(fresh.status(), StatusCode::OK);
+        let saved = api.put(&path, payload).await.ok();
+        assert_eq!(saved[field], binding, "save {binding}");
+        assert_eq!(api.get(&path).await.ok()[field], binding);
         assert_eq!(
-            body_json(fresh).await[if tier { "model_tier" } else { "model" }],
-            binding
-        );
-        assert_eq!(
-            saturn::db::get_agent(&pool, &agent.id)
-                .await
-                .unwrap()
-                .unwrap()
-                .model_tier
-                .as_deref(),
+            agent_row(&pool, &agent.id).await.model_tier.as_deref(),
             tier.then_some(binding)
         );
     }
@@ -44,55 +40,23 @@ async fn loadout_model_binding_saves_and_reloads_tiers_and_direct_models() {
 
 #[tokio::test]
 async fn create_preserves_tier_binding_and_update_still_rejects_typos() {
-    let (app, pool, cookie) = test_app_authed().await;
+    let (api, pool) = Api::authed().await;
     for binding in ["cheap", "normal", "powerful"] {
-        let response = app
-            .clone()
-            .oneshot(json_req(
-                Method::POST,
-                "/api/v1/agents",
-                &cookie,
-                &json!({"title":format!("Tier {binding}"), "model_tier":binding}),
-            ))
+        let body = json!({"title":format!("Tier {binding}"), "model_tier":binding});
+        let agent = api
+            .post("/api/v1/agents", body)
             .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::CREATED);
-        let agent = body_json(response).await;
+            .is(StatusCode::CREATED);
         assert_eq!(agent["model_tier"], binding);
         let id = agent["id"].as_str().unwrap();
         let path = format!("/api/v1/agents/{id}");
-        let invalid = app
-            .clone()
-            .oneshot(json_req(
-                Method::PUT,
-                &path,
-                &cookie,
-                &json!({"model":"cheep"}),
-            ))
-            .await
-            .unwrap();
-        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+        let invalid = api.put(&path, json!({"model":"cheep"})).await;
+        invalid.is(StatusCode::BAD_REQUEST);
         assert_eq!(
-            saturn::db::get_agent(&pool, id)
-                .await
-                .unwrap()
-                .unwrap()
-                .model_tier
-                .as_deref(),
+            agent_row(&pool, id).await.model_tier.as_deref(),
             Some(binding)
         );
-        let cleared = app
-            .clone()
-            .oneshot(json_req(
-                Method::PUT,
-                &path,
-                &cookie,
-                &json!({"model":null}),
-            ))
-            .await
-            .unwrap();
-        assert_eq!(cleared.status(), StatusCode::OK);
-        let cleared = body_json(cleared).await;
+        let cleared = api.put(&path, json!({"model":null})).await.ok();
         assert!(cleared["model"].is_null());
         assert!(cleared["model_tier"].is_null());
     }
@@ -101,33 +65,21 @@ async fn create_preserves_tier_binding_and_update_still_rejects_typos() {
 #[tokio::test]
 async fn explicit_tiers_and_legacy_operator_aliases_coexist_without_reinterpretation() {
     let mut config = test_config();
-    let original = saturn::config::ModelConfig {
-        adapter: "anthropic".into(),
-        model_name: "claude-sonnet-4-6".into(),
-        endpoint: None,
-        api_key_env: None,
-        byok_provider: None,
-    };
     for alias in ["cheap", "normal", "powerful"] {
-        config.models.insert(alias.into(), original.clone());
+        config
+            .models
+            .insert(alias.into(), anthropic("claude-sonnet-4-6"));
     }
     let (app, state) = test_app_with_config_and_state(config).await;
-    let cookie = make_test_cookie(&app, "tier_collision").await.unwrap();
+    let api = Api::login(&app, "tier_collision").await;
     let agent = create_test_agent(&state.pool, "Collision binding", None).await;
     let path = format!("/api/v1/agents/{}", agent.id);
     for alias in ["cheap", "normal", "powerful"] {
         for payload in [json!({"model_tier":alias}), json!({"model":alias})] {
-            let response = app
-                .clone()
-                .oneshot(json_req(Method::PUT, &path, &cookie, &payload))
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::OK);
-            let saved = saturn::db::get_agent(&state.pool, &agent.id)
-                .await
-                .unwrap()
-                .unwrap();
-            if payload.get("model_tier").is_some() {
+            let tier = payload.get("model_tier").is_some();
+            api.put(&path, payload).await.ok();
+            let saved = agent_row(&state.pool, &agent.id).await;
+            if tier {
                 assert_eq!(saved.model_tier.as_deref(), Some(alias));
                 assert!(saved.model.is_none());
             } else {
@@ -150,38 +102,16 @@ async fn explicit_tiers_and_legacy_operator_aliases_coexist_without_reinterpreta
         json!({"model_tier":"cheep"}),
         json!({"model":"cheap","model_tier":"normal"}),
     ] {
-        let response = app
-            .clone()
-            .oneshot(json_req(Method::PUT, &path, &cookie, &invalid))
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        api.put(&path, invalid).await.is(StatusCode::BAD_REQUEST);
     }
-    let response = app
-        .clone()
-        .oneshot(json_req(
-            Method::PUT,
-            &path,
-            &cookie,
-            &json!({"system_prompt":"omit preserves binding"}),
-        ))
+    let current = api
+        .put(&path, json!({"system_prompt":"omit preserves binding"}))
         .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let current = body_json(response).await;
+        .ok();
     assert_eq!(current["model"], "powerful");
     assert!(current["model_tier"].is_null());
-    let response = app
-        .oneshot(json_req(
-            Method::PUT,
-            &path,
-            &cookie,
-            &json!({"model_tier":null}),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(body_json(response).await["model"], "powerful");
+    let current = api.put(&path, json!({"model_tier":null})).await.ok();
+    assert_eq!(current["model"], "powerful");
 }
 
 #[tokio::test]
@@ -212,7 +142,7 @@ async fn explicit_tier_survives_duplicate_ask_skill_and_continuation() {
     )
     .await
     .unwrap();
-    let workspace = saturn::config::WorkspaceConfig {
+    let workspace = WorkspaceConfig {
         enabled: false,
         ..Default::default()
     };
@@ -266,7 +196,7 @@ async fn explicit_tier_survives_duplicate_ask_skill_and_continuation() {
     .map_err(|e| e.message().to_owned())
     .unwrap();
     for agent in [duplicate, side_ask.fork, fork, continued, skill] {
-        let saved = db::get_agent(pool, &agent.id).await.unwrap().unwrap();
+        let saved = agent_row(pool, &agent.id).await;
         assert_eq!(agent.model_tier.as_deref(), Some("powerful"));
         assert_eq!(saved.model_tier, agent.model_tier);
         assert!(saved.model.is_none());
@@ -277,7 +207,7 @@ async fn explicit_tier_survives_duplicate_ask_skill_and_continuation() {
 async fn tier_changes_clear_stale_errors_and_reject_old_terminal_outcomes() {
     use saturn::db;
     let (app, state) = test_app_with_config_and_state(test_config()).await;
-    let cookie = make_test_cookie(&app, "tier_stale").await.unwrap();
+    let api = Api::login(&app, "tier_stale").await;
     let agent = db::create_agent(
         &state.pool,
         db::NewAgent {
@@ -290,19 +220,10 @@ async fn tier_changes_clear_stale_errors_and_reject_old_terminal_outcomes() {
     db::set_agent_errored(&state.pool, &agent.id, "no provider key set")
         .await
         .unwrap();
-    let response = app
-        .oneshot(json_req(
-            Method::PUT,
-            &format!("/api/v1/agents/{}", agent.id),
-            &cookie,
-            &json!({"model_tier":"powerful"}),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let saved = body_json(response).await;
+    let path = format!("/api/v1/agents/{}", agent.id);
+    let saved = api.put(&path, json!({"model_tier":"powerful"})).await.ok();
     assert_eq!(saved["status"], "idle");
-    let workspace = saturn::config::WorkspaceConfig {
+    let workspace = WorkspaceConfig {
         enabled: false,
         ..Default::default()
     };
@@ -326,11 +247,7 @@ async fn tier_changes_clear_stale_errors_and_reject_old_terminal_outcomes() {
         "tier identity matters even with equal concrete models"
     );
     assert_eq!(
-        db::get_agent(&state.pool, &agent.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .status,
+        agent_row(&state.pool, &agent.id).await.status,
         db::AgentStatus::Idle
     );
 }
@@ -348,13 +265,7 @@ async fn production_ui_tier_bindings() {
     assert!(assets.join("index.html").is_file());
     let mut config = test_config();
     config.workspace.enabled = false;
-    let legacy_pin = saturn::config::ModelConfig {
-        adapter: "anthropic".into(),
-        model_name: "claude-opus-4-8".into(),
-        endpoint: None,
-        api_key_env: None,
-        byok_provider: None,
-    };
+    let legacy_pin = anthropic("claude-opus-4-8");
     config
         .models
         .insert("@tier:cheap".into(), legacy_pin.clone());
@@ -434,7 +345,7 @@ async fn production_ui_tier_bindings() {
 
 #[tokio::test]
 async fn scout_overrides_patch_independently_and_reject_invalid_batches() {
-    let (app, pool, cookie) = test_app_authed().await;
+    let (api, pool) = Api::authed().await;
     let agent = create_test_agent(&pool, "Scout overrides", None).await;
     let path = format!("/api/v1/agents/{}", agent.id);
     let mut expected = json!({});
@@ -446,13 +357,7 @@ async fn scout_overrides_patch_independently_and_reject_invalid_batches() {
         json!({"skill_scout_model":"cheap", "tool_scout_model":null, "approval_scout_reasoning_effort":null}),
         json!({"approval_scout_model":null, "tool_scout_reasoning_effort":null}),
     ] {
-        let response = app
-            .clone()
-            .oneshot(json_req(Method::PUT, &path, &cookie, &patch))
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = body_json(response).await;
+        let body = api.put(&path, patch.clone()).await.ok();
         expected
             .as_object_mut()
             .unwrap()
@@ -468,13 +373,9 @@ async fn scout_overrides_patch_independently_and_reject_invalid_batches() {
         "approval_scout_reasoning_effort",
     ] {
         let patch = json!({"skill_scout_model":null, (field):"invalid"});
-        let response = app
-            .clone()
-            .oneshot(json_req(Method::PUT, &path, &cookie, &patch))
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{field}");
+        let status = api.put(&path, patch).await.status;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{field}");
     }
-    let fresh = body_json(app.oneshot(get_req(&path, &cookie)).await.unwrap()).await;
+    let fresh = api.get(&path).await.ok();
     assert_eq!(fresh["skill_scout_model"], "cheap");
 }

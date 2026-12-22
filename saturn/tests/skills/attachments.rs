@@ -1,93 +1,118 @@
-//! Per-agent skill attachments (the loadout): DB semantics + REST surface.
-//!
-//! Tool-side attach/detach shares these DB ops.
+//! Per-agent skill attachments (the loadout): DB semantics, user-pin vs
+//! agent-detach races, and the REST surface.
 
-use axum::http::{Method, StatusCode};
-use saturn::config::Config;
+use crate::common::{create_test_agent, scalar, test_pool};
+use crate::support::{rest, row};
+use axum::http::StatusCode;
 use saturn::db::{self, AttachedBy};
-use tempfile::TempDir;
-use tower::ServiceExt;
+use serde_json::json;
+use sqlx::SqlitePool;
 
-use crate::common::{body_json, json_req, make_test_cookie, test_app_with_config, test_pool};
-
-fn skill(name: &str, desc: &str) -> db::Skill {
-    db::Skill {
-        name: name.into(),
-        description: desc.into(),
-        when_to_use: Some("When testing.".into()),
-        argument_hint: None,
-        allowed_tools_json: None,
-        source_dir: name.into(),
-        disable_model_invocation: false,
-        user_invocable: true,
-        model: None,
-        effort: None,
-        created_by_agent_id: None,
-        created_at: 1,
-        updated_at: 1,
-        last_used_at: None,
-    }
+/// Pool with skill `s` indexed and one agent; returns the agent id.
+async fn fixture() -> (SqlitePool, String) {
+    let pool = test_pool().await;
+    db::upsert_skill(&pool, &row("s", "d")).await.unwrap();
+    let agent = create_test_agent(&pool, "a", None).await;
+    (pool, agent.id)
 }
 
-async fn seed_agent(pool: &db::SqlitePool, title: &str) -> db::Agent {
-    db::create_agent(pool, db::NewAgent::new(title))
+/// `(attached_by, attached_at, use_count, last_used_at)` of `agent`'s `s`.
+async fn meta(pool: &SqlitePool, agent: &str) -> Option<(String, i64, i64, Option<i64>)> {
+    let meta = db::get_skill_attachment(pool, agent, "s").await.unwrap();
+    meta.map(|m| (m.attached_by, m.attached_at, m.use_count, m.last_used_at))
+}
+
+async fn last_used(pool: &SqlitePool) -> Option<i64> {
+    db::get_skill(pool, "s")
         .await
         .unwrap()
+        .unwrap()
+        .last_used_at
 }
 
 #[tokio::test]
-async fn attach_is_idempotent_and_preserves_the_original_row() {
-    let pool = test_pool().await;
-    db::upsert_skill(&pool, &skill("s", "d")).await.unwrap();
-    let a = seed_agent(&pool, "a").await;
+async fn user_promotion_pins_without_resetting_usage_and_blocks_agent_detach() {
+    for (origin, label) in [
+        (AttachedBy::Scout, "scout"),
+        (AttachedBy::SelfAttached, "self"),
+    ] {
+        let (pool, a) = fixture().await;
+        assert!(db::attach_skill(&pool, &a, "s", origin, 10).await.unwrap());
+        db::bump_skill_usage(&pool, &a, "s", 20).await.unwrap();
+        assert_eq!(meta(&pool, &a).await.unwrap().0, label);
 
-    assert!(db::attach_skill(&pool, &a.id, "s", AttachedBy::Scout, 100)
-        .await
-        .unwrap());
-    db::bump_skill_usage(&pool, &a.id, "s", 150).await.unwrap();
+        let pinned = Some(("user".to_string(), 30, 1, Some(20)));
+        let promoted = db::attach_skill(&pool, &a, "s", AttachedBy::User, 30).await;
+        assert!(promoted.unwrap(), "{label}");
+        let deleted = db::detach_skill_unless_user(&pool, &a, "s").await;
+        assert!(!deleted.unwrap(), "{label}: agent detach must spare a pin");
+        assert_eq!(meta(&pool, &a).await, pinned, "{label}");
+        for by in [
+            AttachedBy::User,
+            AttachedBy::Scout,
+            AttachedBy::SelfAttached,
+        ] {
+            let reattached = db::attach_skill(&pool, &a, "s", by, 40).await;
+            assert!(!reattached.unwrap(), "{label}: re-attach is a no-op");
+        }
+        assert_eq!(meta(&pool, &a).await, pinned, "{label}");
 
-    // Explicit user promotion pins without resetting usage.
-    assert!(db::attach_skill(&pool, &a.id, "s", AttachedBy::User, 200)
+        assert!(db::detach_skill(&pool, &a, "s").await.unwrap());
+        assert!(!db::detach_skill(&pool, &a, "s").await.unwrap());
+        assert_eq!(meta(&pool, &a).await, None, "{label}");
+    }
+}
+
+#[tokio::test]
+async fn agent_delete_before_user_attach_recreates_a_user_pin() {
+    let (pool, a) = fixture().await;
+    db::attach_skill(&pool, &a, "s", AttachedBy::Scout, 10)
         .await
-        .unwrap());
-    let meta = db::get_skill_attachment(&pool, &a.id, "s")
-        .await
-        .unwrap()
         .unwrap();
-    assert_eq!(meta.attached_by, "user");
-    assert_eq!(meta.attached_at, 200);
-    assert_eq!(meta.use_count, 1);
-    assert_eq!(meta.last_used_at, Some(150));
-
-    assert!(db::detach_skill(&pool, &a.id, "s").await.unwrap());
-    assert!(!db::detach_skill(&pool, &a.id, "s").await.unwrap());
-    assert!(db::get_skill_attachment(&pool, &a.id, "s")
+    assert!(db::detach_skill_unless_user(&pool, &a, "s").await.unwrap());
+    assert!(db::attach_skill(&pool, &a, "s", AttachedBy::User, 30)
         .await
-        .unwrap()
-        .is_none());
+        .unwrap());
+    assert_eq!(meta(&pool, &a).await, Some(("user".into(), 30, 0, None)));
+    assert!(!db::detach_skill_unless_user(&pool, &a, "s").await.unwrap());
+}
+
+#[tokio::test]
+async fn competing_user_promotion_and_agent_delete_always_leave_a_user_pin() {
+    let (pool, a) = fixture().await;
+    db::attach_skill(&pool, &a, "s", AttachedBy::SelfAttached, 10)
+        .await
+        .unwrap();
+    let (promoted, deleted) = tokio::join!(
+        db::attach_skill(&pool, &a, "s", AttachedBy::User, 30),
+        db::detach_skill_unless_user(&pool, &a, "s"),
+    );
+    assert!(promoted.unwrap());
+    deleted.unwrap();
+    let pinned = meta(&pool, &a).await.unwrap();
+    assert_eq!((pinned.0.as_str(), pinned.1), ("user", 30));
 }
 
 #[tokio::test]
 async fn list_attached_skills_is_per_agent_and_joined() {
     let pool = test_pool().await;
-    db::upsert_skill(&pool, &skill("beta", "second"))
+    db::upsert_skill(&pool, &row("beta", "second"))
         .await
         .unwrap();
-    db::upsert_skill(&pool, &skill("alpha", "first"))
+    db::upsert_skill(&pool, &row("alpha", "first"))
         .await
         .unwrap();
-    let a = seed_agent(&pool, "a").await;
-    let b = seed_agent(&pool, "b").await;
-
-    db::attach_skill(&pool, &a.id, "beta", AttachedBy::SelfAttached, 10)
-        .await
-        .unwrap();
-    db::attach_skill(&pool, &a.id, "alpha", AttachedBy::User, 20)
-        .await
-        .unwrap();
-    db::attach_skill(&pool, &b.id, "beta", AttachedBy::Scout, 30)
-        .await
-        .unwrap();
+    let a = create_test_agent(&pool, "a", None).await;
+    let b = create_test_agent(&pool, "b", None).await;
+    for (agent, skill, by, at) in [
+        (&a, "beta", AttachedBy::SelfAttached, 10),
+        (&a, "alpha", AttachedBy::User, 20),
+        (&b, "beta", AttachedBy::Scout, 30),
+    ] {
+        db::attach_skill(&pool, &agent.id, skill, by, at)
+            .await
+            .unwrap();
+    }
 
     let list = db::list_attached_skills(&pool, &a.id).await.unwrap();
     assert_eq!(
@@ -107,379 +132,180 @@ async fn list_attached_skills_is_per_agent_and_joined() {
 
 #[tokio::test]
 async fn bump_hits_attachment_when_attached_and_global_always() {
-    let pool = test_pool().await;
-    db::upsert_skill(&pool, &skill("s", "d")).await.unwrap();
-    let attached = seed_agent(&pool, "attached").await;
-    let stranger = seed_agent(&pool, "stranger").await;
-    db::attach_skill(&pool, &attached.id, "s", AttachedBy::SelfAttached, 1)
+    let (pool, attached) = fixture().await;
+    let stranger = create_test_agent(&pool, "stranger", None).await.id;
+    db::attach_skill(&pool, &attached, "s", AttachedBy::SelfAttached, 1)
         .await
         .unwrap();
 
-    // Unattached caller: global signal only, no attachment row appears.
-    db::bump_skill_usage(&pool, &stranger.id, "s", 500)
+    db::bump_skill_usage(&pool, &stranger, "s", 500)
         .await
         .unwrap();
-    assert_eq!(
-        db::get_skill(&pool, "s")
-            .await
-            .unwrap()
-            .unwrap()
-            .last_used_at,
-        Some(500)
-    );
-    assert!(db::get_skill_attachment(&pool, &stranger.id, "s")
-        .await
-        .unwrap()
-        .is_none());
+    assert_eq!(last_used(&pool).await, Some(500));
+    assert_eq!(meta(&pool, &stranger).await, None, "no row for a stranger");
 
-    // Attached caller: both signals move.
-    db::bump_skill_usage(&pool, &attached.id, "s", 600)
+    db::bump_skill_usage(&pool, &attached, "s", 600)
         .await
         .unwrap();
-    let meta = db::get_skill_attachment(&pool, &attached.id, "s")
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(meta.use_count, 1);
-    assert_eq!(meta.last_used_at, Some(600));
-    assert_eq!(
-        db::get_skill(&pool, "s")
-            .await
-            .unwrap()
-            .unwrap()
-            .last_used_at,
-        Some(600)
-    );
+    let usage = meta(&pool, &attached).await.unwrap();
+    assert_eq!((usage.2, usage.3), (1, Some(600)));
+    assert_eq!(last_used(&pool).await, Some(600));
 }
 
 #[tokio::test]
 async fn skill_delete_cascades_attachments_and_upsert_preserves_usage() {
-    let pool = test_pool().await;
-    db::upsert_skill(&pool, &skill("s", "d")).await.unwrap();
-    let a = seed_agent(&pool, "a").await;
-    db::attach_skill(&pool, &a.id, "s", AttachedBy::Scout, 1)
+    let (pool, a) = fixture().await;
+    db::attach_skill(&pool, &a, "s", AttachedBy::Scout, 1)
         .await
         .unwrap();
-    db::bump_skill_usage(&pool, &a.id, "s", 50).await.unwrap();
+    db::bump_skill_usage(&pool, &a, "s", 50).await.unwrap();
 
     // Reindex-style upsert must not clobber the canvas-wide usage signal.
-    db::upsert_skill(&pool, &skill("s", "d2")).await.unwrap();
-    assert_eq!(
-        db::get_skill(&pool, "s")
-            .await
-            .unwrap()
-            .unwrap()
-            .last_used_at,
-        Some(50)
-    );
+    db::upsert_skill(&pool, &row("s", "d2")).await.unwrap();
+    assert_eq!(last_used(&pool).await, Some(50));
 
     db::delete_skill(&pool, "s").await.unwrap();
-    assert!(
-        db::get_skill_attachment(&pool, &a.id, "s")
-            .await
-            .unwrap()
-            .is_none(),
+    assert_eq!(
+        meta(&pool, &a).await,
+        None,
         "deleting the skill row must cascade its attachments"
     );
 }
 
-fn config_with_skills(dir: &std::path::Path) -> Config {
-    let mut cfg = Config::default();
-    cfg.session.secret =
-        Some("test_secret_test_secret_test_secret_test_secret_test_secret_0000".into());
-    cfg.credentials.key =
-        Some("test_cred_key_test_cred_key_test_cred_key_test_cred_key_00000000".into());
-    cfg.skills.enabled = true;
-    cfg.skills.dir = dir.display().to_string();
-    cfg
-}
+#[tokio::test]
+async fn rest_attach_list_detach_flow_with_notices() {
+    let (_dir, api, pool) = rest(|_| {}).await;
+    db::upsert_skill(&pool, &row("release-notes", "Notes."))
+        .await
+        .unwrap();
+    let a = create_test_agent(&pool, "worker", None).await;
+    let uri = format!("/api/v1/agents/{}/skills/release-notes", a.id);
 
-async fn history_texts(pool: &db::SqlitePool, agent_id: &str) -> Vec<String> {
-    db::get_history_entries(pool, agent_id, 100, 0, db::HistoryOrder::Asc)
+    api.post(&uri, json!({})).await.is(StatusCode::CREATED);
+    let attached = db::get_skill_attachment(&pool, &a.id, "release-notes").await;
+    assert_eq!(attached.unwrap().unwrap().attached_by, "user");
+    let again = api.post(&uri, json!({})).await.ok();
+    assert_eq!(again["status"], "already_attached");
+
+    let list = api.get(&format!("/api/v1/agents/{}/skills", a.id)).await;
+    let first = &list.ok()["skills"][0];
+    assert_eq!(first["name"], "release-notes");
+    assert_eq!(first["attached_by"], "user");
+    assert_eq!(first["use_count"], 0);
+
+    api.delete(&uri).await.ok();
+    api.delete(&uri).await.is(StatusCode::NOT_FOUND);
+
+    let texts: Vec<String> = db::get_history_entries(&pool, &a.id, 100, 0, db::HistoryOrder::Asc)
         .await
         .unwrap()
         .into_iter()
         .map(|e| e.to_string())
-        .collect()
-}
-
-#[tokio::test]
-async fn rest_attach_list_detach_flow_with_notices() {
-    let tmp = TempDir::new().unwrap();
-    let (app, pool) = test_app_with_config(config_with_skills(tmp.path())).await;
-    let cookie = make_test_cookie(&app, "u").await.unwrap();
-    db::upsert_skill(&pool, &skill("release-notes", "Notes."))
-        .await
-        .unwrap();
-    let a = seed_agent(&pool, "worker").await;
-
-    // Attach → 201, row is user-owned.
-    let resp = app
-        .clone()
-        .oneshot(json_req(
-            Method::POST,
-            &format!("/api/v1/agents/{}/skills/release-notes", a.id),
-            &cookie,
-            &serde_json::json!({}),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::CREATED);
-    let meta = db::get_skill_attachment(&pool, &a.id, "release-notes")
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(meta.attached_by, "user");
-
-    // Re-attach → 200 already_attached.
-    let resp = app
-        .clone()
-        .oneshot(json_req(
-            Method::POST,
-            &format!("/api/v1/agents/{}/skills/release-notes", a.id),
-            &cookie,
-            &serde_json::json!({}),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    assert_eq!(body_json(resp).await["status"], "already_attached");
-
-    // List reflects it with attachment metadata.
-    let resp = app
-        .clone()
-        .oneshot(json_req(
-            Method::GET,
-            &format!("/api/v1/agents/{}/skills", a.id),
-            &cookie,
-            &serde_json::json!({}),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = body_json(resp).await;
-    assert_eq!(body["skills"][0]["name"], "release-notes");
-    assert_eq!(body["skills"][0]["attached_by"], "user");
-    assert_eq!(body["skills"][0]["use_count"], 0);
-
-    // Detach → 200; second detach → 404.
-    let resp = app
-        .clone()
-        .oneshot(json_req(
-            Method::DELETE,
-            &format!("/api/v1/agents/{}/skills/release-notes", a.id),
-            &cookie,
-            &serde_json::json!({}),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let resp = app
-        .clone()
-        .oneshot(json_req(
-            Method::DELETE,
-            &format!("/api/v1/agents/{}/skills/release-notes", a.id),
-            &cookie,
-            &serde_json::json!({}),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
-
-    // Both operations informed the agent via system-notice history rows.
-    let texts = history_texts(&pool, &a.id).await;
-    assert!(
-        texts.iter().any(|t| t.contains("attached the skill")),
-        "attach must append a notice; got {texts:?}"
-    );
-    assert!(
-        texts.iter().any(|t| t.contains("removed the skill")),
-        "detach must append a notice; got {texts:?}"
-    );
+        .collect();
+    for notice in ["attached the skill", "removed the skill"] {
+        assert!(
+            texts.iter().any(|t| t.contains(notice)),
+            "missing notice {notice:?}; got {texts:?}"
+        );
+    }
 }
 
 #[tokio::test]
 async fn rest_attach_rejects_missing_skill_and_missing_agent() {
-    let tmp = TempDir::new().unwrap();
-    let (app, pool) = test_app_with_config(config_with_skills(tmp.path())).await;
-    let cookie = make_test_cookie(&app, "u").await.unwrap();
-    let a = seed_agent(&pool, "worker").await;
+    let (_dir, api, pool) = rest(|_| {}).await;
+    let a = create_test_agent(&pool, "worker", None).await;
+    let ghost = format!("/api/v1/agents/{}/skills/ghost", a.id);
+    api.post(&ghost, json!({})).await.is(StatusCode::NOT_FOUND);
 
-    let resp = app
-        .clone()
-        .oneshot(json_req(
-            Method::POST,
-            &format!("/api/v1/agents/{}/skills/ghost", a.id),
-            &cookie,
-            &serde_json::json!({}),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
-
-    db::upsert_skill(&pool, &skill("s", "d")).await.unwrap();
-    let resp = app
-        .clone()
-        .oneshot(json_req(
-            Method::POST,
-            "/api/v1/agents/nope/skills/s",
-            &cookie,
-            &serde_json::json!({}),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    db::upsert_skill(&pool, &row("s", "d")).await.unwrap();
+    let uri = "/api/v1/agents/nope/skills/s";
+    api.post(uri, json!({})).await.is(StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
-async fn put_agent_skill_scout_model_tiers_ids_and_clearing() {
-    let tmp = TempDir::new().unwrap();
-    let (app, pool) = test_app_with_config(config_with_skills(tmp.path())).await;
-    let cookie = make_test_cookie(&app, "u").await.unwrap();
-    let a = seed_agent(&pool, "worker").await;
-
-    // Tier keyword: valid here (scout resolver maps it), unlike agents.model.
-    let resp = app
-        .clone()
-        .oneshot(json_req(
-            Method::PUT,
-            &format!("/api/v1/agents/{}", a.id),
-            &cookie,
-            &serde_json::json!({"skill_scout_model": "powerful"}),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    assert_eq!(body_json(resp).await["skill_scout_model"], "powerful");
-
-    // Concrete registry id passes model validation.
-    let resp = app
-        .clone()
-        .oneshot(json_req(
-            Method::PUT,
-            &format!("/api/v1/agents/{}", a.id),
-            &cookie,
-            &serde_json::json!({"skill_scout_model": "claude-haiku-4-5"}),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-
-    // Typos reject without clobbering the stored value.
-    let resp = app
-        .clone()
-        .oneshot(json_req(
-            Method::PUT,
-            &format!("/api/v1/agents/{}", a.id),
-            &cookie,
-            &serde_json::json!({"skill_scout_model": "totally-bogus"}),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(
-        db::get_agent(&pool, &a.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .skill_scout_model
-            .as_deref(),
-        Some("claude-haiku-4-5")
-    );
-
-    // Explicit null clears back to the canvas default; omission is unchanged.
-    let resp = app
-        .clone()
-        .oneshot(json_req(
-            Method::PUT,
-            &format!("/api/v1/agents/{}", a.id),
-            &cookie,
-            &serde_json::json!({"skill_scout_model": null}),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    assert!(body_json(resp).await["skill_scout_model"].is_null());
-    let resp = app
-        .clone()
-        .oneshot(json_req(
-            Method::PUT,
-            &format!("/api/v1/agents/{}", a.id),
-            &cookie,
-            &serde_json::json!({"title": "worker2"}),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    assert!(
-        body_json(resp).await["skill_scout_model"].is_null(),
-        "omitting the field must leave it unchanged"
-    );
-}
-
-#[tokio::test]
-async fn put_agent_skill_scout_reasoning_effort_set_reject_clear() {
-    let tmp = TempDir::new().unwrap();
-    let (app, pool) = test_app_with_config(config_with_skills(tmp.path())).await;
-    let cookie = make_test_cookie(&app, "u").await.unwrap();
-    let a = seed_agent(&pool, "worker").await;
-
-    let resp = app
-        .clone()
-        .oneshot(json_req(
-            Method::PUT,
-            &format!("/api/v1/agents/{}", a.id),
-            &cookie,
-            &serde_json::json!({"skill_scout_reasoning_effort": "low"}),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    assert_eq!(body_json(resp).await["skill_scout_reasoning_effort"], "low");
-
-    // Invalid effort rejects without clobbering the stored value.
-    let resp = app
-        .clone()
-        .oneshot(json_req(
-            Method::PUT,
-            &format!("/api/v1/agents/{}", a.id),
-            &cookie,
-            &serde_json::json!({"skill_scout_reasoning_effort": "turbo"}),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-    // A PUT can carry both effort fields — the 400 must name the right one.
-    let err = body_json(resp).await;
-    assert_eq!(err["code"], "invalid_reasoning_effort");
-    assert!(
-        err["error"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("skill_scout_reasoning_effort"),
-        "rejection must name the offending field: {err}"
-    );
-    assert_eq!(
-        db::get_agent(&pool, &a.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .skill_scout_reasoning_effort
-            .as_deref(),
-        Some("low")
-    );
-
-    // Explicit null clears back to inheriting the agent's effort.
-    let resp = app
-        .clone()
-        .oneshot(json_req(
-            Method::PUT,
-            &format!("/api/v1/agents/{}", a.id),
-            &cookie,
-            &serde_json::json!({"skill_scout_reasoning_effort": null}),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    assert!(body_json(resp).await["skill_scout_reasoning_effort"].is_null());
+async fn put_agent_skill_scout_model_and_effort_set_reject_and_clear() {
+    let (_dir, api, pool) = rest(|_| {}).await;
+    let a = create_test_agent(&pool, "worker", None).await;
+    let uri = format!("/api/v1/agents/{}", a.id);
+    for (field, body, status, code, stored, why) in [
+        (
+            "skill_scout_model",
+            json!({"skill_scout_model": "powerful"}),
+            StatusCode::OK,
+            None,
+            Some("powerful"),
+            "a tier keyword is valid here, unlike agents.model",
+        ),
+        (
+            "skill_scout_model",
+            json!({"skill_scout_model": "claude-haiku-4-5"}),
+            StatusCode::OK,
+            None,
+            Some("claude-haiku-4-5"),
+            "a concrete registry id passes model validation",
+        ),
+        (
+            "skill_scout_model",
+            json!({"skill_scout_model": "totally-bogus"}),
+            StatusCode::BAD_REQUEST,
+            None,
+            Some("claude-haiku-4-5"),
+            "a typo rejects without clobbering the stored value",
+        ),
+        (
+            "skill_scout_model",
+            json!({"skill_scout_model": null}),
+            StatusCode::OK,
+            None,
+            None,
+            "explicit null clears back to the canvas default",
+        ),
+        (
+            "skill_scout_model",
+            json!({"title": "worker2"}),
+            StatusCode::OK,
+            None,
+            None,
+            "omitting the field must leave it unchanged",
+        ),
+        (
+            "skill_scout_reasoning_effort",
+            json!({"skill_scout_reasoning_effort": "low"}),
+            StatusCode::OK,
+            None,
+            Some("low"),
+            "a valid effort is stored",
+        ),
+        (
+            "skill_scout_reasoning_effort",
+            json!({"skill_scout_reasoning_effort": "turbo"}),
+            StatusCode::BAD_REQUEST,
+            Some("invalid_reasoning_effort"),
+            Some("low"),
+            "an invalid effort rejects without clobbering the stored value",
+        ),
+        (
+            "skill_scout_reasoning_effort",
+            json!({"skill_scout_reasoning_effort": null}),
+            StatusCode::OK,
+            None,
+            None,
+            "explicit null clears back to inheriting the agent's effort",
+        ),
+    ] {
+        let reply = api.put(&uri, body).await;
+        assert_eq!(reply.status, status, "{why}: {}", reply.text);
+        if status == StatusCode::OK {
+            assert_eq!(reply.body[field], json!(stored), "{why}");
+        }
+        if let Some(code) = code {
+            // A PUT can carry both effort fields; the 400 must name this one.
+            let error = reply.body["error"].as_str().unwrap_or_default();
+            assert_eq!(reply.body["code"], code, "{why}");
+            assert!(error.contains(field), "{why}: {}", reply.body);
+        }
+        let sql = format!("SELECT {field} FROM agents WHERE id = ?");
+        let saved: Option<String> = scalar(&pool, &sql, &[&a.id]).await;
+        assert_eq!(saved.as_deref(), stored, "{why}");
+    }
 }

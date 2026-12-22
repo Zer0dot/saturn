@@ -1,6 +1,6 @@
 //! Private human-authenticated app previews, with no public sharing toggle.
 //! Supervised publication never accepts a destination URL or port.
-use super::{ToolContext, ToolResult};
+use super::{ToolContext, ToolOut};
 use genai::chat::Tool;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -28,22 +28,14 @@ struct Input {
     working_dir: Option<String>,
 }
 
-pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
-    let input: Input = match serde_json::from_value(args.clone()) {
-        Ok(input) => input,
-        Err(_) => {
-            return ToolResult::Error(
-                "publish_app accepts only command and optional working_dir".into(),
-            )
-        }
-    };
+pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolOut {
+    let input: Input = serde_json::from_value(args.clone())
+        .map_err(|_| "publish_app accepts only command and optional working_dir")?;
     if input.command.trim().is_empty() || input.command.len() > 16 * 1024 {
-        return ToolResult::Error("App command must be nonempty and at most 16 KiB".into());
+        return Err("App command must be nonempty and at most 16 KiB".into());
     }
     let epoch = ctx.demos.publication_epoch(ctx.agent_id);
-    if let Err(error) = require_live_agent(ctx.pool, ctx.agent_id).await {
-        return ToolResult::Error(error);
-    }
+    require_live_agent(ctx.pool, ctx.agent_id).await?;
     let working_dir: Option<PathBuf> = input
         .working_dir
         .as_deref()
@@ -57,13 +49,9 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         .or_else(|| ctx.workspace_dir.map(std::path::Path::to_path_buf))
         .or_else(|| ctx.config.bash.working_dir.as_ref().map(PathBuf::from));
     if let Some(path) = &working_dir {
-        if let Err(error) =
-            super::protected::validate_agent_tool_path(ctx, path, "used as app directory").await
-        {
-            return ToolResult::Error(error);
-        }
+        super::protected::validate_agent_tool_path(ctx, path, "used as app directory").await?;
     }
-    match ctx
+    let id = ctx
         .demos
         .publish(
             ctx.agent_id,
@@ -73,22 +61,14 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
             ctx.sandbox,
         )
         .await
-    {
-        Ok(id) => {
-            if let Err(error) =
-                finish_publication(ctx.pool, &ctx.demos, ctx.agent_id, &id, epoch).await
-            {
-                return ToolResult::Error(error);
-            }
-            ToolResult::Success(json!({
-                "id": id,
-                "viewer_path": format!("{}/demos/{id}/view", ctx.api.api_base()),
-                "markdown": format!("[Open app preview]({}/demos/{id}/view)", ctx.api.api_base()),
-                "limitations": limitations(ctx.demos.private_origins()),
-            }))
-        }
-        Err(error) => ToolResult::Error(format!("App publication failed: {error}")),
-    }
+        .map_err(|error| format!("App publication failed: {error}"))?;
+    finish_publication(ctx.pool, &ctx.demos, ctx.agent_id, &id, epoch).await?;
+    Ok(json!({
+        "id": id,
+        "viewer_path": format!("{}/demos/{id}/view", ctx.api.api_base()),
+        "markdown": format!("[Open app preview]({}/demos/{id}/view)", ctx.api.api_base()),
+        "limitations": limitations(ctx.demos.private_origins()),
+    }))
 }
 
 fn limitations(private_origin: bool) -> &'static str {

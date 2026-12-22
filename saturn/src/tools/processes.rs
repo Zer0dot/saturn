@@ -1,6 +1,6 @@
 //! processes tool: list, stop, keep or unkeep the caller's own leftover
 //! background processes. Never resolves another agent's process.
-use super::{ToolContext, ToolResult};
+use super::{Args, ToolContext, ToolOut};
 use crate::agent_processes::{self, Scope};
 use genai::chat::Tool;
 use serde_json::{json, Value};
@@ -37,23 +37,20 @@ fn pids(args: &Value) -> Result<Vec<u32>, String> {
         .collect()
 }
 
-pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
-    let action = args.get("action").and_then(Value::as_str).unwrap_or("");
+pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolOut {
+    let action = args.opt_str("action").unwrap_or("");
     if action == "list" {
         let processes = agent_processes::list(ctx.pool, ctx.agent_id).await;
-        return ToolResult::Success(json!({
+        return Ok(json!({
             "processes": processes,
             "idle_stop_after_secs": ctx.config.bash.idle_process_reap_secs,
             "supported": agent_processes::supported(),
         }));
     }
     if !matches!(action, "stop" | "keep" | "unkeep") {
-        return ToolResult::Error("action must be list, stop, keep or unkeep".into());
+        return Err("action must be list, stop, keep or unkeep".into());
     }
-    let pids = match pids(args) {
-        Ok(pids) => pids,
-        Err(error) => return ToolResult::Error(error),
-    };
+    let pids = pids(args)?;
     let owned: Vec<u32> = agent_processes::list(ctx.pool, ctx.agent_id)
         .await
         .iter()
@@ -65,26 +62,20 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         .filter(|pid| !owned.contains(pid))
         .collect();
     if !unknown.is_empty() {
-        return ToolResult::Error(format!(
-            "not your live background processes: {unknown:?}; call list first"
-        ));
+        return Err(
+            format!("not your live background processes: {unknown:?}; call list first").into(),
+        );
     }
-    match action {
-        "stop" => {
-            let stopped = agent_processes::reap(ctx.pool, ctx.agent_id, Scope::Trees(pids)).await;
-            ToolResult::Success(json!({"stopped": stopped}))
-        }
-        _ => {
-            let keep = action == "keep";
-            match agent_processes::set_kept(ctx.pool, ctx.agent_id, &pids, keep).await {
-                Ok(unknown) if unknown.is_empty() => {
-                    ToolResult::Success(json!({"pids": pids, "kept": keep}))
-                }
-                Ok(unknown) => {
-                    ToolResult::Error(format!("processes exited meanwhile: {unknown:?}"))
-                }
-                Err(error) => ToolResult::Error(format!("could not save kept flags: {error}")),
-            }
-        }
+    if action == "stop" {
+        let stopped = agent_processes::reap(ctx.pool, ctx.agent_id, Scope::Trees(pids)).await;
+        return Ok(json!({"stopped": stopped}));
     }
+    let keep = action == "keep";
+    let exited = agent_processes::set_kept(ctx.pool, ctx.agent_id, &pids, keep)
+        .await
+        .map_err(|error| format!("could not save kept flags: {error}"))?;
+    if !exited.is_empty() {
+        return Err(format!("processes exited meanwhile: {exited:?}").into());
+    }
+    Ok(json!({"pids": pids, "kept": keep}))
 }

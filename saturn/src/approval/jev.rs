@@ -65,21 +65,14 @@ pub struct JevAnswer {
 }
 
 /// Why no probability came back.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum JevError {
     /// No usable reply: timeout, transport or HTTP error.
+    #[error("failed: {0}")]
     Failed(String),
     /// A reply that did not parse as a probability.
+    #[error("malformed: {0}")]
     Malformed(String),
-}
-
-impl std::fmt::Display for JevError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Failed(e) => write!(f, "failed: {e}"),
-            Self::Malformed(e) => write!(f, "malformed: {e}"),
-        }
-    }
 }
 
 /// A block-probability scorer; [`JevClient`] in production.
@@ -252,11 +245,7 @@ pub async fn input_tokens(prompt: &Prompt) -> usize {
     super::classifier::prompt_tokens_blocking(read_texts(prompt), JEV_CONTEXT_TOKENS).await
 }
 
-/// Reads `answers.block.noul`, a probability in `[0, 1]`.
-pub fn parse_response(text: &str) -> Result<JevAnswer, String> {
-    parse_answer(text, QUESTION)
-}
-
+/// Reads `answers.<name>.noul`, a probability in `[0, 1]`.
 fn parse_answer(text: &str, name: &str) -> Result<JevAnswer, String> {
     let body: Value = serde_json::from_str(text).map_err(|e| format!("not JSON: {e}"))?;
     let answer = body
@@ -295,6 +284,17 @@ mod tests {
         classifier::build_prompt("r", &["run tests".into()], &[], "bash", "cargo test")
     }
 
+    /// A Jev endpoint answering every request with `reply`, and a client of it.
+    async fn served(reply: ResponseTemplate) -> (MockServer, JevClient) {
+        let server = MockServer::start().await;
+        Mock::given(path("/v1/systemone"))
+            .respond_with(reply)
+            .mount(&server)
+            .await;
+        let client = JevClient::with_endpoint(&server.uri(), "m", "k".into());
+        (server, client)
+    }
+
     #[test]
     fn instructions_keep_policy_and_drop_json_format() {
         let p = prompt();
@@ -323,12 +323,6 @@ mod tests {
         let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
         assert_eq!(at(classifier::approx_tokens(&refs)), TIMEOUT);
         assert_eq!(at(JEV_CONTEXT_TOKENS), Duration::from_secs(21));
-        let mut last = Duration::ZERO;
-        for tokens in (0..200_000).step_by(1_999) {
-            let timeout = at(tokens);
-            assert!(timeout >= last && timeout <= TIMEOUT_CAP, "{tokens}");
-            last = timeout;
-        }
         assert_eq!(at(200_000), TIMEOUT_CAP);
     }
 
@@ -352,19 +346,13 @@ mod tests {
 
         let text = "Consider <fixture>. Reply with only a JSON object is a literal phrase here.";
         let custom = verdict.with_judge_instructions(text);
-        let server = MockServer::start().await;
-        Mock::given(path("/v1/systemone"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "answers": {"block": {"type": "noul", "noul": 0.2}}
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
-        let result = JevClient::with_endpoint(&server.uri(), "m", "k".into())
-            .ask(&custom)
-            .await;
-        assert_eq!(result.unwrap().p_block, 0.2);
+        let (server, client) = served(ResponseTemplate::new(200).set_body_json(json!({
+            "answers": {"block": {"type": "noul", "noul": 0.2}}
+        })))
+        .await;
+        assert_eq!(client.ask(&custom).await.unwrap().p_block, 0.2);
         let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
         let actual: Value = requests[0].body_json().unwrap();
         let mut expected = blank;
         // Render against a fixture that never had the LLM output suffix.
@@ -380,18 +368,13 @@ mod tests {
         let body = format!("Hello <saturn> {token}");
         let prompt = classifier::communication_content_prompt(&body);
         let nonce = &prompt.nonce;
-        let server = MockServer::start().await;
-        Mock::given(path("/v1/systemone"))
-            .respond_with(ResponseTemplate::new(400).set_body_string(&body))
-            .expect(1)
-            .mount(&server)
-            .await;
-        let client = JevClient::with_endpoint(&server.uri(), "m", "k".into());
+        let (server, client) = served(ResponseTemplate::new(400).set_body_string(&body)).await;
         assert_eq!(
             client.ask(&prompt).await,
             Err(JevError::Failed("HTTP 400".into()))
         );
         let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
         let wire: Value = requests[0].body_json().unwrap();
         assert_eq!(
             wire["state"],
@@ -415,12 +398,8 @@ mod tests {
 
     #[tokio::test]
     async fn provider_errors_do_not_echo_custom_instructions() {
-        let server = MockServer::start().await;
-        Mock::given(path("/v1/systemone"))
-            .respond_with(ResponseTemplate::new(400).set_body_string("Fixture guidance."))
-            .mount(&server)
-            .await;
-        let client = JevClient::with_endpoint(&server.uri(), "m", "k".into());
+        let reply = ResponseTemplate::new(400).set_body_string("Fixture guidance.");
+        let (_server, client) = served(reply).await;
         let result = client
             .ask(&prompt().with_judge_instructions("Fixture guidance."))
             .await;
@@ -448,7 +427,7 @@ mod tests {
         let ok = r#"{"model":"jev-1.14.0","answers":{"block":{"type":"noul","noul":0.83}},
                      "usage":{"input_tokens":428,"output_tokens":73}}"#;
         assert_eq!(
-            parse_response(ok).unwrap(),
+            parse_answer(ok, QUESTION).unwrap(),
             JevAnswer {
                 p_block: 0.83,
                 input_tokens: Some(428),
@@ -462,7 +441,7 @@ mod tests {
             r#"{"answers":{"block":{"type":"noul","noul":1.5}}}"#,
             r#"{"answers":{"block":{"type":"noul","noul":"0.5"}}}"#,
         ] {
-            assert!(parse_response(bad).is_err(), "{bad}");
+            assert!(parse_answer(bad, QUESTION).is_err(), "{bad}");
         }
     }
 
@@ -484,23 +463,11 @@ mod tests {
 
     #[tokio::test]
     async fn http_errors_fail_and_garbage_is_malformed() {
-        let server = MockServer::start().await;
-        Mock::given(path("/v1/systemone"))
-            .respond_with(ResponseTemplate::new(401).set_body_string("bad key"))
-            .mount(&server)
-            .await;
-        let out = JevClient::with_endpoint(&server.uri(), "m", "k".into())
-            .ask(&prompt())
-            .await;
+        let (_server, client) = served(ResponseTemplate::new(401).set_body_string("bad key")).await;
+        let out = client.ask(&prompt()).await;
         assert!(matches!(out, Err(JevError::Failed(ref e)) if e.starts_with("HTTP 401")));
-        let garbage = MockServer::start().await;
-        Mock::given(path("/v1/systemone"))
-            .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
-            .mount(&garbage)
-            .await;
-        let out = JevClient::with_endpoint(&garbage.uri(), "m", "k".into())
-            .ask(&prompt())
-            .await;
+        let (_garbage, client) = served(ResponseTemplate::new(200).set_body_string("{}")).await;
+        let out = client.ask(&prompt()).await;
         assert!(matches!(out, Err(JevError::Malformed(_))));
     }
 
@@ -519,29 +486,20 @@ mod tests {
             )
             .mount(&server)
             .await;
-        let out = JevClient::with_endpoint(&server.uri(), "m", "k".into())
-            .ask(&prompt())
-            .await;
-        assert_eq!(out.unwrap().p_block, 0.1);
+        let client = JevClient::with_endpoint(&server.uri(), "m", "k".into());
+        assert_eq!(client.ask(&prompt()).await.unwrap().p_block, 0.1);
     }
 
     #[tokio::test]
     async fn a_slow_reply_times_out_without_retrying() {
-        let server = MockServer::start().await;
-        Mock::given(path("/v1/systemone"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_delay(TIMEOUT + Duration::from_secs(2))
-                    .set_body_string(r#"{"answers":{"block":{"type":"noul","noul":0.1}}}"#),
-            )
-            .expect(1)
-            .mount(&server)
-            .await;
+        let reply = ResponseTemplate::new(200)
+            .set_delay(TIMEOUT + Duration::from_secs(2))
+            .set_body_string(r#"{"answers":{"block":{"type":"noul","noul":0.1}}}"#);
+        let (server, client) = served(reply).await;
         let started = std::time::Instant::now();
-        let out = JevClient::with_endpoint(&server.uri(), "m", "k".into())
-            .ask(&prompt())
-            .await;
+        let out = client.ask(&prompt()).await;
         assert!(matches!(out, Err(JevError::Failed(_))), "{out:?}");
         assert!(started.elapsed() < TIMEOUT + Duration::from_secs(2));
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 }

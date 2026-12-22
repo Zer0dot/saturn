@@ -1,9 +1,9 @@
 //! Read an uploaded file by filename.
 
-use super::{ToolContext, ToolResult};
-use genai::chat::Tool;
+use super::{Args, ToolContext, ToolResult};
+use genai::chat::{ContentPart, Tool};
 use serde_json::{json, Value};
-use std::path::Path;
+use std::path::PathBuf;
 
 pub fn tool() -> Tool {
     Tool::new("read_upload")
@@ -23,115 +23,61 @@ pub fn tool() -> Tool {
 }
 
 pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
-    let Some(filename) = args.get("filename").and_then(|v| v.as_str()) else {
+    let Some(filename) = args.opt_str("filename") else {
         return ToolResult::Error("Missing 'filename'".into());
     };
-
-    // Reject path separators to prevent traversal
     if filename.contains('/') || filename.contains('\\') {
         return ToolResult::Error("Filename must not contain path separators".into());
     }
-
-    let root = Path::new(ctx.uploads_dir).to_path_buf();
+    let root = PathBuf::from(ctx.uploads_dir);
     let path = root.join(filename);
-
-    let fs_user = ctx.config.bash.user.clone();
-    let read_path = path.clone();
     let protected = ctx.protected_paths.clone();
-    let parts_res = match super::agent_fs::with_agent_fs(fs_user.as_deref(), move || {
-        super::agent_fs::read_upload_protected(&root, &read_path, &protected)
-            .map(|bytes| super::read_file::explicit_parts_from_bytes(&read_path, bytes))
-    })
-    .await
-    {
-        Ok(r) => r,
-        Err(e) => return ToolResult::Error(format!("Failed to read upload: {}", e)),
+    let read = super::agent_fs::with_agent_fs(ctx.config.bash.user.as_deref(), move || {
+        super::agent_fs::read_upload_protected(&root, &path, &protected)
+            .map(|bytes| super::read_file::explicit_parts_from_bytes(&path, bytes))
+    });
+    let parts = match read.await {
+        Ok(Ok(parts)) => parts,
+        Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            return ToolResult::Error(format!("Upload not found: {filename}"))
+        }
+        Ok(Err(e)) => return ToolResult::Error(format!("Failed to read upload: {e}")),
+        Err(e) => return ToolResult::Error(format!("Failed to read upload: {e}")),
     };
-
-    match parts_res {
-        Ok(parts) => {
-            let has_binary = parts
-                .iter()
-                .any(|p| matches!(p, genai::chat::ContentPart::Binary(_)));
-            if has_binary {
-                ToolResult::SuccessWithBinary(
-                    json!({
-                        "type": "binary",
-                        "filename": filename,
-                    }),
-                    parts,
-                )
-            } else {
-                let text = parts
-                    .into_iter()
-                    .find_map(|p| match p {
-                        genai::chat::ContentPart::Text(t) => Some(t),
-                        _ => None,
-                    })
-                    .unwrap_or_default();
-                ToolResult::Success(json!({
-                    "type": "text",
-                    "filename": filename,
-                    "content": text,
-                }))
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            ToolResult::Error(format!("Upload not found: {}", filename))
-        }
-        Err(e) => ToolResult::Error(format!("Failed to read upload: {}", e)),
+    match parts.as_slice() {
+        [ContentPart::Text(text)] => ToolResult::Success(json!({
+            "type": "text",
+            "filename": filename,
+            "content": text,
+        })),
+        _ => ToolResult::SuccessWithBinary(
+            json!({
+                "type": "binary",
+                "filename": filename,
+            }),
+            parts,
+        ),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tools::test_rig::{err, ok, Rig};
     use base64::Engine as _;
     use genai::chat::BinarySource;
+    use std::path::Path;
 
     async fn read(root: &Path, filename: &str) -> ToolResult {
-        read_with(root, filename, &Default::default()).await
+        read_with(root, filename, &[]).await
     }
 
-    async fn read_with(
-        root: &Path,
-        filename: &str,
-        protected: &crate::tools::protected::ProtectedPaths,
-    ) -> ToolResult {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .connect_lazy("sqlite::memory:")
-            .unwrap();
-        let config = crate::config::Config::default();
+    async fn read_with(root: &Path, filename: &str, protected: &[&Path]) -> ToolResult {
+        let pool = crate::test_support::pool().await;
+        let rig = Rig::new(&pool).protecting(protected);
         let ctx = ToolContext {
-            pool: &pool,
-            agent_id: "upload-reader",
-            config: &config.tools,
-            workspace: &config.workspace,
-            limits: &config.limits,
-            skills: &config.skills,
-            mcp_config: &config.mcp,
-            api: &config.api,
-            events: &tokio::sync::broadcast::channel(16).0,
-            sandbox: &Default::default(),
-            protected_paths: protected,
             uploads_dir: root.to_str().unwrap(),
-            injected_integrations: &[],
-            resolved_tiers: &config.resolve_tiers().unwrap(),
-            workspace_dir: None,
-            shared_dir: None,
-            github: None,
-            github_config: &config.github,
-            credential_key: &crate::credentials::CredentialKey::from_secret(
-                "synthetic upload test key",
-            ),
-            mcp: &crate::mcp::McpSupervisor::new(pool.clone(), Default::default()),
-            demos: Default::default(),
-            mcp_namespace_map: &std::collections::HashMap::new(),
-            ephemeral_parent_id: None,
-            is_skill_scout: false,
-            interrupt_map: &crate::InterruptMap::default(),
-            sync_parked: &crate::skills::sync_wait::new_parked(),
-            watcher_runtime: &crate::watcher::WatcherRuntime::new(),
+            ..rig.ctx("upload-reader")
         };
         exec(&ctx, &json!({"filename": filename})).await
     }
@@ -140,17 +86,13 @@ mod tests {
     async fn contained_text_and_image_keep_explicit_read_payloads() {
         let root = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join("notes.txt"), b"ordinary text").unwrap();
-        match read(root.path(), "notes.txt").await {
-            ToolResult::Success(value) => {
-                assert_eq!(value["type"], "text");
-                assert_eq!(value["filename"], "notes.txt");
-                assert_eq!(
-                    value["content"],
-                    "\n--- File: notes.txt ---\nordinary text\n--- End file ---"
-                );
-            }
-            _ => panic!("contained text upload was not returned as text"),
-        }
+        let value = ok(read(root.path(), "notes.txt").await);
+        assert_eq!(value["type"], "text");
+        assert_eq!(value["filename"], "notes.txt");
+        assert_eq!(
+            value["content"],
+            "\n--- File: notes.txt ---\nordinary text\n--- End file ---"
+        );
         let image = include_bytes!("../../tests/fixtures/deepseek_image/one_pixel.png");
         std::fs::write(root.path().join("pixel.png"), image).unwrap();
         match read(root.path(), "pixel.png").await {
@@ -173,10 +115,10 @@ mod tests {
             }
             _ => panic!("contained image upload was not returned as binary"),
         }
-        assert!(matches!(
-            read(root.path(), "missing.txt").await,
-            ToolResult::Error(error) if error == "Upload not found: missing.txt"
-        ));
+        assert_eq!(
+            err(read(root.path(), "missing.txt").await),
+            "Upload not found: missing.txt"
+        );
         for filename in [
             "../notes.txt",
             "nested/notes.txt",
@@ -226,17 +168,11 @@ mod tests {
         std::fs::create_dir(&state).unwrap();
         std::fs::write(state.join("saturn.db"), b"PROTECTED STATE").unwrap();
         std::fs::hard_link(state.join("saturn.db"), root.join("peek.txt")).unwrap();
-        let protected =
-            crate::tools::protected::ProtectedPaths::from_config(&[state.display().to_string()]);
-        match read_with(&root, "peek.txt", &protected).await {
-            ToolResult::Error(error) => assert!(error.contains("protected"), "{error}"),
-            _ => panic!("a hard link in uploads exposed a protected inode"),
-        }
+        let protected: &[&Path] = &[&state];
+        let error = err(read_with(&root, "peek.txt", protected).await);
+        assert!(error.contains("protected"), "{error}");
         std::fs::write(root.join("plain.txt"), b"ordinary").unwrap();
-        assert!(matches!(
-            read_with(&root, "plain.txt", &protected).await,
-            ToolResult::Success(_)
-        ));
+        ok(read_with(&root, "plain.txt", protected).await);
     }
 
     #[cfg(unix)]

@@ -67,14 +67,14 @@ pub(super) async fn enqueue(
 pub(super) fn notify(b: &Binding<'_>, message: db::Message) {
     if message.urgency == db::Urgency::Priority {
         crate::interrupt::signal(
-            b.ctx.interrupt_map,
+            &b.ctx.interrupt_map,
             &b.target.id,
             crate::interrupt::InterruptCause::PriorityMessage,
         );
     }
-    crate::events::emit_message_sent(b.ctx.events, &message);
+    crate::events::emit_message_sent(&b.ctx.events, &message);
     crate::events::emit(
-        b.ctx.events,
+        &b.ctx.events,
         crate::events::SystemEvent::TriggerFired {
             integration_id: b.watcher.id.clone(),
             agent_id: b.target.id.clone(),

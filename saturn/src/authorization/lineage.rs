@@ -374,8 +374,7 @@ async fn drain(
         let conversation = &first.conversation;
         if !first.auto.unwrap_or(native) {
             store::off(&mut tx, user, conversation).await?;
-            settle(&mut tx, &rows, "off").await?;
-            tx.commit().await.map_err(db_error)?;
+            settle(tx, &rows, "off").await?;
             continue;
         };
         let scope = store::current(&mut tx, user, conversation).await?;
@@ -393,8 +392,7 @@ async fn drain(
                 // A late answer cannot grant here, but may withdraw standing consent.
                 let batch = inputs(&mut tx, &rows).await.unwrap_or_default();
                 store::apply(&mut tx, &scope, &batch, Err("expired question".into())).await?;
-                settle(&mut tx, &rows, "retired").await?;
-                tx.commit().await.map_err(db_error)?;
+                settle(tx, &rows, "retired").await?;
                 continue;
             }
         }
@@ -411,8 +409,7 @@ async fn drain(
                     }),
                 )
                 .await?;
-                settle(&mut tx, &rows, "retired").await?;
-                tx.commit().await.map_err(db_error)?;
+                settle(tx, &rows, "retired").await?;
                 continue;
             }
         }
@@ -460,32 +457,36 @@ async fn drain(
             continue;
         }
         let now = store::current(&mut tx, user, conversation).await?;
-        if now != scope || store::snapshot(&mut tx, &now).await != before {
+        let task = if now != scope || store::snapshot(&mut tx, &now).await != before {
             store::apply(&mut tx, &now, &[], Err("concurrent edit".into())).await?;
-            settle(&mut tx, &rows, "retired").await?;
+            "retired".to_owned()
         } else {
-            let applied =
-                store::apply(&mut tx, &scope, &batch.unwrap_or_default(), changes).await?;
-            settle(&mut tx, &rows, &applied.task).await?;
-        }
-        tx.commit().await.map_err(db_error)?;
+            let batch = batch.unwrap_or_default();
+            store::apply(&mut tx, &scope, &batch, changes).await?.task
+        };
+        settle(tx, &rows, &task).await?;
     }
 }
 
-async fn settle(conn: &mut SqliteConnection, rows: &[Pending], task: &str) -> Result<(), String> {
+/// Assigns `rows` to `task` and commits.
+async fn settle(
+    mut tx: sqlx::Transaction<'_, sqlx::Sqlite>,
+    rows: &[Pending],
+    task: &str,
+) -> Result<(), String> {
     for row in rows {
         let changed =
             sqlx::query("UPDATE authorization_inputs SET task=? WHERE message=? AND task IS NULL")
                 .bind(task)
                 .bind(&row.message)
-                .execute(&mut *conn)
+                .execute(&mut *tx)
                 .await
                 .map_err(db_error)?;
         if changed.rows_affected() != 1 {
             return Err("authorization input changed".into());
         }
     }
-    Ok(())
+    tx.commit().await.map_err(db_error)
 }
 
 pub(crate) async fn snapshot(pool: &SqlitePool, agent: &str) -> Option<Snapshot> {
@@ -514,19 +515,85 @@ pub(crate) async fn snapshot(pool: &SqlitePool, agent: &str) -> Option<Snapshot>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::approval::classifier::{CallError, Completer, Prompt};
+    use crate::authorization::{Context, Edit};
     use crate::db::{MessageSender, MessageType, Urgency};
+    use futures::future::BoxFuture;
+
+    /// Scout reply that grants the input, once `during` has run.
+    struct Grant<F>(F);
+    impl<F: Fn() -> BoxFuture<'static, ()> + Send + Sync> Completer for Grant<F> {
+        fn model(&self) -> &str {
+            "test"
+        }
+        fn context_tokens(&self) -> usize {
+            32000
+        }
+        fn complete(&self, _: Prompt) -> BoxFuture<'_, Result<String, CallError>> {
+            Box::pin(async {
+                (self.0)().await;
+                Ok(r#"[{"source":0,"task":"same","add":"grant","revoke_active":[],"revoke_global":[]}]"#.into())
+            })
+        }
+    }
+    fn granting(
+        during: impl Fn() -> BoxFuture<'static, ()> + Send + Sync + 'static,
+    ) -> scout::Factory {
+        let model = Arc::new(Grant(during));
+        Arc::new(move |_| scout::Source {
+            model: Some(model.clone()),
+            jev: None,
+        })
+    }
 
     async fn setup() -> (SqlitePool, String, String) {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
+        let pool = crate::test_support::pool().await;
+        let root = crate::test_support::agent(&pool, "root").await.id;
+        let child = crate::test_support::agent(&pool, "helper").await.id;
+        (pool, root, child)
+    }
+    /// User `u` answers callback `cb`, delivered to `root`'s inbox.
+    async fn answer_as_u(pool: &SqlitePool, cb: &str, root: &str, text: &str) {
+        let delivery = db::CallbackInboxDelivery {
+            sender: &MessageSender::User("u".into()),
+            recipient: root,
+            payload: "frame",
+            workstream: None,
+            attachments: None,
+        };
+        let interrupts = Default::default();
+        db::publish_callback_answer(pool, cb, text, Some(delivery), &interrupts, None)
             .await
             .unwrap();
-        db::run_migrations(&pool).await.unwrap();
-        let agent = |name| db::create_agent(&pool, db::NewAgent::new(name));
-        let root = agent("root").await.unwrap().id;
-        let child = agent("helper").await.unwrap().id;
-        (pool, root, child)
+    }
+    async fn ask(pool: &SqlitePool, agent: &str, question: &str) -> String {
+        let asker = MessageSender::Agent(agent.into());
+        let cb = db::NewCallback {
+            question: Some(question),
+            ..db::NewCallback::new(&asker, None, 60)
+        };
+        db::create_callback(pool, cb).await.unwrap().id
+    }
+    /// User `u` saves settings from an up-to-date view.
+    async fn edit_as_u(
+        pool: &SqlitePool,
+        conversation: Option<&str>,
+        global: Option<Context>,
+        active: Option<Context>,
+        interrupts: &crate::InterruptMap,
+    ) {
+        let view = store::view(pool, "u", conversation).await.unwrap();
+        let edit = Edit {
+            owner: "u".into(),
+            conversation: conversation.map(Into::into),
+            revision: view.revision,
+            global,
+            active,
+            prefilter: None,
+        };
+        store::edit_settings(pool, "u", edit, interrupts)
+            .await
+            .unwrap();
     }
     async fn send(pool: &SqlitePool, from: MessageSender, to: &str) -> String {
         db::create_message(pool, db::NewMessage::new(&from, to, "request"))
@@ -550,8 +617,7 @@ mod tests {
         )
         .await
         .unwrap();
-        settle(&mut tx, &rows, &next.task).await.unwrap();
-        tx.commit().await.unwrap();
+        settle(tx, &rows, &next.task).await.unwrap();
         next
     }
 
@@ -587,13 +653,11 @@ mod tests {
 
     #[tokio::test]
     async fn pending_turn_uses_standing_grants_and_limits_but_not_previous_task_grants() {
-        use crate::authorization::{Context, Edit};
         let (pool, root, child) = setup().await;
         let human = MessageSender::User("u".into());
         let first = send(&pool, human.clone(), &root).await;
         bind(&pool, &root, &[&first]).await.unwrap();
         accept(&pool, &root, false).await;
-        let prior = store::view(&pool, "u", Some(&root)).await.unwrap();
         let global = Context {
             grants: vec!["inspect".into()],
             ..Default::default()
@@ -602,20 +666,15 @@ mod tests {
             grants: vec!["publish".into()],
             restrictions: vec!["no deletes".into()],
         };
-        store::edit(
+        let (new_global, new_active) = (Some(global.clone()), Some(active.clone()));
+        edit_as_u(
             &pool,
-            "u",
-            Edit {
-                owner: "u".into(),
-                conversation: Some(root.clone()),
-                revision: prior.revision,
-                global: Some(global.clone()),
-                active: Some(active.clone()),
-                prefilter: None,
-            },
+            Some(&root),
+            new_global,
+            new_active,
+            &Default::default(),
         )
-        .await
-        .unwrap();
+        .await;
         let job = send(&pool, MessageSender::Agent(root.clone()), &child).await;
         bind(&pool, &child, &[&job]).await.unwrap();
         let next = send(&pool, human, &root).await;
@@ -680,23 +739,7 @@ mod tests {
             )
             .await
             .unwrap();
-            let delivery = db::CallbackInboxDelivery {
-                sender: &MessageSender::User("u".into()),
-                recipient: &root,
-                payload: "agent frame",
-                workstream: None,
-                attachments: None,
-            };
-            db::publish_callback_answer(
-                &pool,
-                &cb.id,
-                "Allow",
-                Some(delivery),
-                &Default::default(),
-                None,
-            )
-            .await
-            .unwrap();
+            answer_as_u(&pool, &cb.id, &root, "Allow").await;
         }
         let mut conn = pool.acquire().await.unwrap();
         let rows = pending(&mut conn, "u", i64::MAX).await.unwrap();
@@ -715,64 +758,18 @@ mod tests {
 
     #[tokio::test]
     async fn standalone_answer_starts_a_fresh_task_that_stop_also_retires() {
-        use crate::approval::classifier::{CallError, Completer, Prompt};
-        struct Grant;
-        impl Completer for Grant {
-            fn model(&self) -> &str {
-                "test"
-            }
-            fn context_tokens(&self) -> usize {
-                32000
-            }
-            fn complete(
-                &self,
-                _: Prompt,
-            ) -> futures::future::BoxFuture<'_, Result<String, CallError>> {
-                Box::pin(async {
-                    Ok(r#"[{"source":0,"task":"same","add":"grant","revoke_active":[],"revoke_global":[]}]"#.into())
-                })
-            }
-        }
         let (pool, root, child) = setup().await;
-        let human = MessageSender::User("u".into());
-        send(&pool, human.clone(), &root).await;
+        send(&pool, MessageSender::User("u".into()), &root).await;
         let previous = accept(&pool, &root, false).await;
-        let cb = db::create_callback(
-            &pool,
-            db::NewCallback {
-                question: Some("Publish report?"),
-                ..db::NewCallback::new(&MessageSender::Agent(root.clone()), None, 60)
-            },
-        )
-        .await
-        .unwrap();
-        let delivery = db::CallbackInboxDelivery {
-            sender: &human,
-            recipient: &root,
-            payload: "frame",
-            workstream: None,
-            attachments: None,
-        };
-        db::publish_callback_answer(
-            &pool,
-            &cb.id,
-            "Publish the weekly report",
-            Some(delivery),
-            &Default::default(),
-            None,
-        )
-        .await
-        .unwrap();
+        let cb = ask(&pool, &root, "Publish report?").await;
+        answer_as_u(&pool, &cb, &root, "Publish the weekly report").await;
         let msg = pending(&mut pool.acquire().await.unwrap(), "u", i64::MAX)
             .await
             .unwrap()
             .pop()
             .unwrap();
         bind(&pool, &root, &[&msg.message]).await.unwrap();
-        let factory: scout::Factory = Arc::new(|_| scout::Source {
-            model: Some(Arc::new(Grant)),
-            jev: None,
-        });
+        let factory = granting(|| Box::pin(async {}));
         drain(&pool, "u", i64::MAX, true, &factory).await.unwrap();
         let delegated = send(&pool, MessageSender::Agent(root.clone()), &child).await;
         bind(&pool, &child, &[&delegated]).await.unwrap();
@@ -787,6 +784,54 @@ mod tests {
             .await
             .unwrap();
         assert!(snapshot(&pool, &child).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_change_while_the_scout_thinks_withholds_its_grant() {
+        for (change, denied_as) in [
+            ("none", None),
+            ("settings edit in another chat", Some("retired")),
+            ("stop", Some("stopped")),
+        ] {
+            let (pool, root, child) = setup().await;
+            let request = send(&pool, MessageSender::User("u".into()), &root).await;
+            bind(&pool, &root, &[&request]).await.unwrap();
+            let job = send(&pool, MessageSender::Agent(root.clone()), &child).await;
+            bind(&pool, &child, &[&job]).await.unwrap();
+            let during = (pool.clone(), root.clone());
+            let factory = granting(move || {
+                let (pool, root) = during.clone();
+                Box::pin(async move {
+                    let map = Default::default();
+                    if change == "stop" {
+                        store::retire_conversation(&pool, &root, &map)
+                            .await
+                            .unwrap();
+                    } else if change != "none" {
+                        let empty = || Some(Context::default());
+                        edit_as_u(&pool, Some("other"), empty(), empty(), &map).await;
+                    }
+                })
+            });
+            drain(&pool, "u", i64::MAX, true, &factory).await.unwrap();
+            let task: String = sqlx::query_scalar("SELECT task FROM authorization_inputs")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            let view = store::view(&pool, "u", Some(&root)).await.unwrap();
+            let delegate = snapshot(&pool, &child).await;
+            if let Some(denied_as) = denied_as {
+                assert_eq!(task, denied_as, "{change}");
+                assert!(
+                    view.blocked && view.active.grants.is_empty() && delegate.is_none(),
+                    "{change}: {view:?} {delegate:?}"
+                );
+            } else {
+                assert!(!view.blocked);
+                assert_eq!(view.active.grants, ["request"]);
+                assert_eq!(delegate.unwrap().active, view.active);
+            }
+        }
     }
 
     #[tokio::test]
@@ -839,53 +884,16 @@ mod tests {
         let request = send(&pool, human.clone(), &root).await;
         bind(&pool, &root, &[&request]).await.unwrap();
         accept(&pool, &root, false).await;
-        let cb = db::create_callback(
-            &pool,
-            db::NewCallback {
-                question: Some("Publish?"),
-                ..db::NewCallback::new(&MessageSender::Agent(root.clone()), None, 60)
-            },
-        )
-        .await
-        .unwrap();
-        let next = send(&pool, human.clone(), &root).await;
+        let cb = ask(&pool, &root, "Publish?").await;
+        let next = send(&pool, human, &root).await;
         bind(&pool, &root, &[&next]).await.unwrap();
         accept(&pool, &root, true).await;
-        let before = store::view(&pool, "u", None).await.unwrap();
-        store::edit(
-            &pool,
-            "u",
-            crate::authorization::Edit {
-                owner: "u".into(),
-                conversation: None,
-                revision: before.revision,
-                active: None,
-                prefilter: None,
-                global: Some(crate::authorization::Context {
-                    grants: vec!["Publish reports".into()],
-                    restrictions: vec![],
-                }),
-            },
-        )
-        .await
-        .unwrap();
-        let delivery = db::CallbackInboxDelivery {
-            sender: &human,
-            recipient: &root,
-            payload: "frame",
-            workstream: None,
-            attachments: None,
+        let standing = Context {
+            grants: vec!["Publish reports".into()],
+            ..Default::default()
         };
-        db::publish_callback_answer(
-            &pool,
-            &cb.id,
-            "Never publish reports again",
-            Some(delivery),
-            &Default::default(),
-            None,
-        )
-        .await
-        .unwrap();
+        edit_as_u(&pool, None, Some(standing), None, &Default::default()).await;
+        answer_as_u(&pool, &cb, &root, "Never publish reports again").await;
         drain(
             &pool,
             "u",
@@ -1009,7 +1017,6 @@ mod tests {
 
     #[tokio::test]
     async fn only_manual_revocation_interrupts_the_affected_turns() {
-        use crate::authorization::{Context, Edit};
         let (pool, root, helper) = setup().await;
         let human = MessageSender::User("u".into());
         let request = send(&pool, human.clone(), &root).await;
@@ -1026,26 +1033,12 @@ mod tests {
         };
         let (root_rx, other_rx) = (listen(&root), listen(&helper));
         for grants in [vec!["Publish the report".into()], vec![]] {
-            let revision = store::view(&pool, "u", Some(&root)).await.unwrap().revision;
             assert!(root_rx.borrow().is_none());
-            store::edit_settings(
-                &pool,
-                "u",
-                Edit {
-                    owner: "u".into(),
-                    conversation: Some(root.clone()),
-                    revision,
-                    global: None,
-                    active: Some(Context {
-                        grants,
-                        ..Default::default()
-                    }),
-                    prefilter: None,
-                },
-                &interrupts,
-            )
-            .await
-            .unwrap();
+            let active = Context {
+                grants,
+                ..Default::default()
+            };
+            edit_as_u(&pool, Some(&root), None, Some(active), &interrupts).await;
         }
         assert_eq!(
             *root_rx.borrow(),
@@ -1057,10 +1050,12 @@ mod tests {
     #[tokio::test]
     async fn restart_forgets_turns_and_never_scouts_queued_off_messages() {
         let (pool, root, _) = setup().await;
+        // The per-user lock is process-wide; other tests hold the one for `u`.
+        let user = "restarted";
         db::set_setting(&pool, crate::approval::MODE_KEY, "off")
             .await
             .unwrap();
-        let message = send(&pool, MessageSender::User("u".into()), &root).await;
+        let message = send(&pool, MessageSender::User(user.into()), &root).await;
         bind(&pool, &root, &[&message]).await.unwrap();
         db::reset_stuck_executing_agents(&pool).await.unwrap();
         assert_eq!(snapshot(&pool, &root).await, None);
@@ -1078,7 +1073,7 @@ mod tests {
         .await;
         bind(&pool, &root, &[&message]).await.unwrap();
         assert!(snapshot(&pool, &root).await.is_none());
-        let view = store::view(&pool, "u", Some(&root)).await.unwrap();
+        let view = store::view(&pool, user, Some(&root)).await.unwrap();
         assert!(!view.pending && !view.blocked);
         assert!(view.active.grants.is_empty());
     }

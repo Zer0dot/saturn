@@ -71,24 +71,15 @@ pub(crate) async fn run(bash: crate::config::BashConfig) {
         .await
         .unwrap();
     crate::mcp::assert_managed_environment_is_inner();
-    let pool = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect("sqlite::memory:")
-        .await
-        .unwrap();
-    db::run_migrations(&pool).await.unwrap();
+    let pool = crate::test_support::pool().await;
     let mut executor = ExecutorContext {
         workspace_dir: Some("/data/workspace".into()),
         shared_dir: Some("/data/workspace/shared".into()),
         ..ExecutorContext::for_tests(pool.clone(), config.clone())
     };
     executor.tools_config.read_file.max_binary_read_bytes = 4;
-    let sender = db::create_agent(&pool, db::NewAgent::new("queued-probe-sender"))
-        .await
-        .unwrap();
-    let recipient = db::create_agent(&pool, db::NewAgent::new("queued-probe-recipient"))
-        .await
-        .unwrap();
+    let sender = crate::test_support::agent(&pool, "queued-probe-sender").await;
+    let recipient = crate::test_support::agent(&pool, "queued-probe-recipient").await;
     // Exercises the dispatched binary read_file, not a helper length check;
     // the oversized fixture is a 1 MiB sparse inode.
     let bounded = format!("/data/workspace/read-limit-{}.png", uuid::Uuid::new_v4());

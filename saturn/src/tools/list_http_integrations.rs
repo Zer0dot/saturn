@@ -3,8 +3,7 @@
 //! Lists HTTP integrations visible to the caller (created or attached);
 //! read-only, used to find the right `integration_id` for updates/deletes.
 
-use super::{ToolContext, ToolResult};
-use crate::db;
+use super::{integration_auth::visible_integrations, Args, ToolContext, ToolOut};
 use genai::chat::Tool;
 use serde_json::{json, Value};
 
@@ -28,84 +27,26 @@ pub fn tool() -> Tool {
         }))
 }
 
-pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
-    let creator_only = args
-        .get("creator_only")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-
-    let integrations = match db::list_integrations_of_kind_visible_to_agent(
-        ctx.pool,
-        "http",
-        ctx.agent_id,
-    )
-    .await
-    {
-        Ok(s) => s,
-        Err(e) => return ToolResult::Error(format!("DB error: {}", e)),
-    };
-
-    let ids: Vec<String> = integrations.iter().map(|i| i.id.clone()).collect();
-    let mut agents_by_integration = db::list_agents_for_integrations(ctx.pool, &ids)
+pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolOut {
+    let integrations = visible_integrations(ctx, "http", args).await?;
+    let ids: Vec<String> = integrations.iter().map(|(i, _)| i.id.clone()).collect();
+    let mut agents_by_integration = crate::db::list_agents_for_integrations(ctx.pool, &ids)
         .await
         .unwrap_or_default();
 
     let mut out = Vec::with_capacity(integrations.len());
-    for i in &integrations {
-        let is_creator = i.created_by_kind == "agent" && i.created_by_id == ctx.agent_id;
-        if creator_only && !is_creator {
-            continue;
-        }
-
-        let target_agent_ids = agents_by_integration.remove(&i.id).unwrap_or_default();
-
-        let url = i
-            .config
-            .get("url")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let method = i
-            .config
-            .get("method")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let tool_name = i
-            .config
-            .get("tool_name")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let tool_description = i
-            .config
-            .get("tool_description")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let auth_kind = i
-            .config
-            .get("auth_kind")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let credential_status = i
-            .config
-            .get("credential_status")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-
+    for (i, is_creator) in &integrations {
+        let text = |key| i.config.opt_str(key).unwrap_or_default();
         out.push(json!({
             "integration_id": i.id,
             "name": i.title,
-            "url": url,
-            "method": method,
-            "tool_name": tool_name,
-            "tool_description": tool_description,
-            "auth_kind": auth_kind,
-            "credential_status": credential_status,
-            "target_agent_ids": target_agent_ids,
+            "url": text("url"),
+            "method": text("method"),
+            "tool_name": text("tool_name"),
+            "tool_description": text("tool_description"),
+            "auth_kind": text("auth_kind"),
+            "credential_status": text("credential_status"),
+            "target_agent_ids": agents_by_integration.remove(&i.id).unwrap_or_default(),
             "is_creator": is_creator,
             "response_mode": i.config.get("response_mode").cloned().unwrap_or(json!("inline")),
             "max_response_bytes": i.config.get("max_response_bytes").cloned().unwrap_or(json!(2097152)),
@@ -113,7 +54,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         }));
     }
 
-    ToolResult::Success(json!({
+    Ok(json!({
         "integrations": out,
         "count": out.len(),
     }))

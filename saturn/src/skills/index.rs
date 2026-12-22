@@ -5,6 +5,7 @@ use super::models::{Frontmatter, SaturnSidecar};
 use super::parser;
 use super::storage;
 use crate::db::{self, Skill, SqlitePool};
+use std::collections::HashSet;
 use std::path::Path;
 use tracing::{info, warn};
 
@@ -62,7 +63,7 @@ pub async fn reindex_skills(
     storage::ensure_root(root)
         .map_err(|e| sqlx::Error::Protocol(format!("ensure_root failed: {}", e)))?;
 
-    let mut fs_skills: Vec<String> = Vec::new();
+    let mut fs_skills = HashSet::new();
     let entries = match std::fs::read_dir(root) {
         Ok(e) => e,
         Err(e) => {
@@ -72,34 +73,30 @@ pub async fn reindex_skills(
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if !path.is_dir() {
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
             continue;
-        }
-        let name = match entry.file_name().to_str().map(|s| s.to_string()) {
-            Some(n) => n,
-            None => continue,
         };
         // Neither archived nor not-yet-published files count as live skills.
-        if name == "_archived" || storage::is_create_stage(&name) {
-            continue;
+        if path.is_dir()
+            && name != "_archived"
+            && !storage::is_create_stage(&name)
+            && path.join("SKILL.md").exists()
+        {
+            fs_skills.insert(name);
         }
-        if !path.join("SKILL.md").exists() {
-            continue;
-        }
-        fs_skills.push(name);
     }
 
     let now = chrono::Utc::now().timestamp();
     for name in &fs_skills {
         let md = match storage::read_skill_md(root, name) {
-            Ok(s) => s,
+            Ok(md) => md,
             Err(e) => {
                 warn!(skill = %name, error = %e, "reindex: read_skill_md failed");
                 continue;
             }
         };
         let parsed = match parser::parse_skill_md(&md) {
-            Ok(p) => p,
+            Ok(parsed) => parsed,
             Err(e) => {
                 warn!(skill = %name, error = %e, "reindex: parse failed");
                 continue;

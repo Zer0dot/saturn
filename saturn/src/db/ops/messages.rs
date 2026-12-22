@@ -102,6 +102,21 @@ pub(super) async fn insert_message<'e, E>(
 where
     E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
 {
+    let (message, _) = insert_row(executor, id, message, false).await?;
+    Ok(message)
+}
+
+/// `only_if_active` inserts only while the recipient exists and is not
+/// terminated, in the same statement; the flag tells whether it was inserted.
+async fn insert_row<'e, E>(
+    executor: E,
+    id: String,
+    message: NewMessage<'_>,
+    only_if_active: bool,
+) -> Result<(Message, bool), sqlx::Error>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
     let NewMessage {
         sender,
         to_agent,
@@ -114,26 +129,32 @@ where
     } = message;
     let ts = now();
     let attachments_json = attachments.map(|a| serde_json::to_string(a).unwrap());
-
-    sqlx::query(
+    let guard = if only_if_active {
+        " WHERE EXISTS (SELECT 1 FROM agents WHERE id = ? AND status != 'terminated')"
+    } else {
+        ""
+    };
+    let sql = format!(
         "INSERT INTO messages (id, to_agent, msg_type, urgency, workstream, payload, callback_id, processed, created_at, attachments, sender_kind, sender_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)",
-    )
-    .bind(&id)
-    .bind(to_agent)
-    .bind(msg_type.as_str())
-    .bind(urgency.as_str())
-    .bind(workstream)
-    .bind(payload)
-    .bind(callback_id)
-    .bind(ts)
-    .bind(&attachments_json)
-    .bind(sender.kind_str())
-    .bind(sender.id())
-    .execute(executor)
-    .await?;
-
-    Ok(Message {
+         SELECT ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?{guard}"
+    );
+    let mut query = sqlx::query(&sql)
+        .bind(&id)
+        .bind(to_agent)
+        .bind(msg_type.as_str())
+        .bind(urgency.as_str())
+        .bind(workstream)
+        .bind(payload)
+        .bind(callback_id)
+        .bind(ts)
+        .bind(&attachments_json)
+        .bind(sender.kind_str())
+        .bind(sender.id());
+    if only_if_active {
+        query = query.bind(to_agent);
+    }
+    let inserted = query.execute(executor).await?.rows_affected() == 1;
+    let message = Message {
         id,
         sender: sender.clone(),
         to_agent: to_agent.to_string(),
@@ -145,7 +166,8 @@ where
         processed: false,
         created_at: ts,
         attachments: attachments.map(|a| a.to_vec()),
-    })
+    };
+    Ok((message, inserted))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -243,47 +265,16 @@ pub async fn create_message_if_recipient_active(
     callback_id: Option<&str>,
     attachments: Option<&[String]>,
 ) -> Result<Option<Message>, sqlx::Error> {
-    let id = new_id();
-    let ts = now();
-    let attachments_json = attachments.map(|a| serde_json::to_string(a).unwrap());
-
-    let result = sqlx::query(
-        "INSERT INTO messages (id, to_agent, msg_type, urgency, workstream, payload, callback_id, processed, created_at, attachments, sender_kind, sender_id)
-         SELECT ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?
-         WHERE EXISTS (SELECT 1 FROM agents WHERE id = ? AND status != 'terminated')",
-    )
-    .bind(&id)
-    .bind(to_agent)
-    .bind(msg_type.as_str())
-    .bind(urgency.as_str())
-    .bind(workstream)
-    .bind(payload)
-    .bind(callback_id)
-    .bind(ts)
-    .bind(&attachments_json)
-    .bind(sender.kind_str())
-    .bind(sender.id())
-    .bind(to_agent)
-    .execute(pool)
-    .await?;
-
-    if result.rows_affected() == 0 {
-        return Ok(None);
-    }
-
-    Ok(Some(Message {
-        id,
-        sender: sender.clone(),
-        to_agent: to_agent.to_string(),
+    let message = NewMessage {
         msg_type,
         urgency,
-        workstream: workstream.map(String::from),
-        payload: payload.to_string(),
-        callback_id: callback_id.map(String::from),
-        processed: false,
-        created_at: ts,
-        attachments: attachments.map(|a| a.to_vec()),
-    }))
+        workstream,
+        callback_id,
+        attachments,
+        ..NewMessage::new(sender, to_agent, payload)
+    };
+    let (message, inserted) = insert_row(pool, new_id(), message, true).await?;
+    Ok(inserted.then_some(message))
 }
 
 /// Class rank shared by dequeue and any ordering asserts: within an urgency
@@ -318,34 +309,20 @@ async fn get_next_message_with_executor<'e, E>(
 where
     E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
 {
-    let row = match workstream {
-        Some(ws) => {
-            sqlx::query_as::<_, MessageRow>(&format!(
-                "SELECT {MESSAGE_COLUMNS} FROM messages
-                 WHERE to_agent = ? AND processed = 0
-                   AND (urgency = 'priority'
-                        OR msg_type IN ('callback_response', 'callback_failed', 'callback_request', 'system')
-                        OR workstream = ?)
-                 ORDER BY (urgency = 'priority') DESC, {CLASS_RANK_SQL} ASC, created_at ASC
-                 LIMIT 1"
-            ))
-            .bind(agent_id)
-            .bind(ws)
-            .fetch_optional(executor)
-            .await?
-        }
-        None => {
-            sqlx::query_as::<_, MessageRow>(&format!(
-                "SELECT {MESSAGE_COLUMNS} FROM messages
-                 WHERE to_agent = ? AND processed = 0
-                 ORDER BY (urgency = 'priority') DESC, {CLASS_RANK_SQL} ASC, created_at ASC
-                 LIMIT 1"
-            ))
-            .bind(agent_id)
-            .fetch_optional(executor)
-            .await?
-        }
-    };
+    let row: Option<MessageRow> = sqlx::query_as(&format!(
+        "SELECT {MESSAGE_COLUMNS} FROM messages
+         WHERE to_agent = ? AND processed = 0
+           AND (? IS NULL OR urgency = 'priority'
+                OR msg_type IN ('callback_response', 'callback_failed', 'callback_request', 'system')
+                OR workstream = ?)
+         ORDER BY (urgency = 'priority') DESC, {CLASS_RANK_SQL} ASC, created_at ASC
+         LIMIT 1"
+    ))
+    .bind(agent_id)
+    .bind(workstream)
+    .bind(workstream)
+    .fetch_optional(executor)
+    .await?;
     Ok(row.map(row_to_message))
 }
 
@@ -376,78 +353,42 @@ pub(super) async fn get_next_message_batch_with_connection(
     // Batch only standard-class runs: any-user for user heads (normal and
     // urgent alike), same-sender-only for urgent agent heads (agent standard
     // traffic must not fold into another sender's turn). Callback/system/
-    // invite classes and normal agent messages turn solo.
-    enum BatchArm<'a> {
-        UserNormal,
-        UserUrgent,
-        AgentUrgent(&'a str),
-    }
-    let arm = match (&head.sender, &head.msg_type, head.urgency) {
-        (MessageSender::User(_), MessageType::Standard, Urgency::Normal) => BatchArm::UserNormal,
-        (MessageSender::User(_), MessageType::Standard, Urgency::Priority) => BatchArm::UserUrgent,
-        (MessageSender::Agent(id), MessageType::Standard, Urgency::Priority) => {
-            BatchArm::AgentUrgent(id)
-        }
-        _ => return Ok(vec![head]),
-    };
+    // invite classes and normal agent messages turn solo. Urgent arms bypass
+    // the workstream filter, like the dequeue.
+    let (urgency, sender_kind, sender_id, workstream) =
+        match (&head.sender, &head.msg_type, head.urgency) {
+            (MessageSender::User(_), MessageType::Standard, Urgency::Normal) => {
+                ("normal", "user", None, workstream)
+            }
+            (MessageSender::User(_), MessageType::Standard, Urgency::Priority) => {
+                ("priority", "user", None, None)
+            }
+            (MessageSender::Agent(id), MessageType::Standard, Urgency::Priority) => {
+                ("priority", "agent", Some(id.as_str()), None)
+            }
+            _ => return Ok(vec![head]),
+        };
 
     // Same-class pending messages, FIFO order; `id != ?` excludes the head
     // (re-prepended below) so it leads even on created_at ties.
-    let rest: Vec<MessageRow> = match (arm, workstream) {
-        (BatchArm::UserNormal, Some(ws)) => {
-            sqlx::query_as::<_, MessageRow>(&format!(
-                "SELECT {MESSAGE_COLUMNS} FROM messages
-                 WHERE to_agent = ? AND processed = 0 AND msg_type = 'standard'
-                   AND urgency = 'normal' AND sender_kind = 'user'
-                   AND workstream = ? AND id != ?
-                 ORDER BY created_at ASC, id ASC"
-            ))
-            .bind(agent_id)
-            .bind(ws)
-            .bind(&head.id)
-            .fetch_all(&mut *connection)
-            .await?
-        }
-        (BatchArm::UserNormal, None) => {
-            sqlx::query_as::<_, MessageRow>(&format!(
-                "SELECT {MESSAGE_COLUMNS} FROM messages
-                 WHERE to_agent = ? AND processed = 0 AND msg_type = 'standard'
-                   AND urgency = 'normal' AND sender_kind = 'user' AND id != ?
-                 ORDER BY created_at ASC, id ASC"
-            ))
-            .bind(agent_id)
-            .bind(&head.id)
-            .fetch_all(&mut *connection)
-            .await?
-        }
-        // Urgent arms bypass the workstream filter, like the dequeue.
-        (BatchArm::UserUrgent, _) => {
-            sqlx::query_as::<_, MessageRow>(&format!(
-                "SELECT {MESSAGE_COLUMNS} FROM messages
-                 WHERE to_agent = ? AND processed = 0 AND msg_type = 'standard'
-                   AND urgency = 'priority' AND sender_kind = 'user' AND id != ?
-                 ORDER BY created_at ASC, id ASC"
-            ))
-            .bind(agent_id)
-            .bind(&head.id)
-            .fetch_all(&mut *connection)
-            .await?
-        }
-        (BatchArm::AgentUrgent(sender_id), _) => {
-            sqlx::query_as::<_, MessageRow>(&format!(
-                "SELECT {MESSAGE_COLUMNS} FROM messages
-                 WHERE to_agent = ? AND processed = 0 AND msg_type = 'standard'
-                   AND urgency = 'priority' AND sender_kind = 'agent'
-                   AND sender_id = ? AND id != ?
-                 ORDER BY created_at ASC, id ASC"
-            ))
-            .bind(agent_id)
-            .bind(sender_id)
-            .bind(&head.id)
-            .fetch_all(&mut *connection)
-            .await?
-        }
-    };
+    let rest: Vec<MessageRow> = sqlx::query_as(&format!(
+        "SELECT {MESSAGE_COLUMNS} FROM messages
+         WHERE to_agent = ? AND processed = 0 AND msg_type = 'standard'
+           AND urgency = ? AND sender_kind = ?
+           AND (? IS NULL OR sender_id = ?) AND (? IS NULL OR workstream = ?)
+           AND id != ?
+         ORDER BY created_at ASC, id ASC"
+    ))
+    .bind(agent_id)
+    .bind(urgency)
+    .bind(sender_kind)
+    .bind(sender_id)
+    .bind(sender_id)
+    .bind(workstream)
+    .bind(workstream)
+    .bind(&head.id)
+    .fetch_all(&mut *connection)
+    .await?;
 
     let mut out = Vec::with_capacity(rest.len() + 1);
     out.push(head);
@@ -487,25 +428,20 @@ pub async fn get_agent_inbox(
     agent_id: &str,
     include_processed: bool,
 ) -> Result<Vec<Message>, sqlx::Error> {
-    if include_processed {
-        sqlx::query_as::<_, MessageRow>(&format!(
-            "SELECT {MESSAGE_COLUMNS}
-             FROM messages WHERE to_agent = ? ORDER BY created_at ASC"
-        ))
-        .bind(agent_id)
-        .fetch_all(pool)
-        .await
-        .map(|rows| rows.into_iter().map(row_to_message).collect())
+    // Not a bound flag: only the literal lets SQLite seek on `processed`.
+    let pending = if include_processed {
+        ""
     } else {
-        sqlx::query_as::<_, MessageRow>(&format!(
-            "SELECT {MESSAGE_COLUMNS}
-             FROM messages WHERE to_agent = ? AND processed = 0 ORDER BY created_at ASC"
-        ))
-        .bind(agent_id)
-        .fetch_all(pool)
-        .await
-        .map(|rows| rows.into_iter().map(row_to_message).collect())
-    }
+        " AND processed = 0"
+    };
+    sqlx::query_as::<_, MessageRow>(&format!(
+        "SELECT {MESSAGE_COLUMNS}
+         FROM messages WHERE to_agent = ?{pending} ORDER BY created_at ASC"
+    ))
+    .bind(agent_id)
+    .fetch_all(pool)
+    .await
+    .map(|rows| rows.into_iter().map(row_to_message).collect())
 }
 
 /// Get messages sent by an agent (outbox).

@@ -1,9 +1,8 @@
-//! Protected paths — deny-list for agent file tools (read/write/edit + bash
-//! working_dir), enforced even when the process sandbox is disabled. Both
-//! sides canonicalize (`safe_canonicalize`) so symlink/`..` traversal can't
-//! bypass it. bash itself isn't checked here — `[tools.bash] user` perms
-//! cover that. Two layers by design: SandboxPolicy is the OS-level primary
-//! defense, this is the in-process overlay; neither trusts the other.
+//! Protected paths: the deny-list for agent file tools and bash working_dir,
+//! enforced even with the process sandbox disabled. Both sides canonicalize
+//! so symlink/`..` traversal can't bypass it. Bash itself relies on the
+//! `[tools.bash] user` perms. SandboxPolicy is the OS-level layer; neither
+//! layer trusts the other.
 
 use crate::tools::sandbox::safe_canonicalize;
 use crate::tools::sandbox::SandboxPolicy;
@@ -118,19 +117,11 @@ pub(crate) fn validate_tool_path(
     path: &Path,
     verb: &str,
 ) -> Result<(), String> {
-    if let Err(e) = sandbox.validate_path(path) {
-        return Err(format!("Sandbox: {}", e));
-    }
-    let canonical = match safe_canonicalize(path) {
-        Ok(p) => p,
-        Err(e) => {
-            return Err(format!(
-                "Cannot resolve path '{}': {}",
-                path.to_string_lossy(),
-                e
-            ))
-        }
-    };
+    sandbox
+        .validate_path(path)
+        .map_err(|e| format!("Sandbox: {e}"))?;
+    let canonical = safe_canonicalize(path)
+        .map_err(|e| format!("Cannot resolve path '{}': {e}", path.to_string_lossy()))?;
     if protected.is_protected_canonical(&canonical) {
         return Err(format!(
             "Path is protected and cannot be {} by agents: {}",
@@ -160,82 +151,70 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builtin_deny_catches_proc_paths() {
-        assert!(is_builtin_denied(Path::new("/proc")));
-        assert!(is_builtin_denied(Path::new("/proc/self/environ")));
-        assert!(is_builtin_denied(Path::new("/proc/1/environ")));
-        assert!(is_builtin_denied(Path::new("/proc/cpuinfo")));
-        assert!(is_builtin_denied(Path::new("/proc/sys/kernel/hostname")));
+    fn builtin_deny_matches_whole_components() {
+        for (path, denied) in [
+            ("/proc", true),
+            ("/proc/self/environ", true),
+            ("/proc/1/environ", true),
+            ("/proc/cpuinfo", true),
+            ("/proc/sys/kernel/hostname", true),
+            ("/sys", true),
+            ("/sys/kernel/hostname", true),
+            ("/dev", true),
+            ("/dev/null", true),
+            ("/dev/sda", true),
+            ("/dev/urandom", true),
+            ("/etc/passwd", false),
+            ("/home/user/file.txt", false),
+            ("/tmp/foo", false),
+            ("/var/log/syslog", false),
+            ("/processes/foo", false),
+            ("/system/lib", false),
+            ("/devel/notes", false),
+        ] {
+            assert_eq!(is_builtin_denied(Path::new(path)), denied, "{path}");
+        }
+        let empty = ProtectedPaths::from_config(&[]);
+        for (path, denied) in [
+            ("/proc/self/environ", true),
+            ("/sys/kernel/hostname", true),
+            ("/dev/null", true),
+            ("/etc", false),
+            ("/tmp", false),
+        ] {
+            assert_eq!(empty.is_protected(Path::new(path)), denied, "{path}");
+        }
     }
 
-    #[test]
-    fn builtin_deny_catches_sys_and_dev() {
-        assert!(is_builtin_denied(Path::new("/sys")));
-        assert!(is_builtin_denied(Path::new("/sys/kernel/hostname")));
-        assert!(is_builtin_denied(Path::new("/dev")));
-        assert!(is_builtin_denied(Path::new("/dev/null")));
-        assert!(is_builtin_denied(Path::new("/dev/sda")));
-        assert!(is_builtin_denied(Path::new("/dev/urandom")));
-    }
-
-    #[test]
-    fn builtin_deny_allows_other_paths() {
-        assert!(!is_builtin_denied(Path::new("/etc/passwd")));
-        assert!(!is_builtin_denied(Path::new("/home/user/file.txt")));
-        assert!(!is_builtin_denied(Path::new("/tmp/foo")));
-        assert!(!is_builtin_denied(Path::new("/var/log/syslog")));
-        // Substring of "/proc" but not the same component:
-        assert!(!is_builtin_denied(Path::new("/processes/foo")));
-        assert!(!is_builtin_denied(Path::new("/system/lib")));
-        assert!(!is_builtin_denied(Path::new("/devel/notes")));
-    }
-
-    #[test]
-    fn empty_protected_still_blocks_builtin_deny() {
-        // Empty protected_paths must still refuse /proc/self/environ.
-        let protected = ProtectedPaths::from_config(&[]);
-        assert!(protected.is_protected(Path::new("/proc/self/environ")));
-        assert!(protected.is_protected(Path::new("/sys/kernel/hostname")));
-        assert!(protected.is_protected(Path::new("/dev/null")));
-    }
-
-    #[test]
-    fn empty_protected_allows_non_builtin_paths() {
-        let protected = ProtectedPaths::from_config(&[]);
-        // Existing paths canonicalize fine; only builtin-deny is in play here.
-        assert!(!protected.is_protected(Path::new("/etc")));
-        assert!(!protected.is_protected(Path::new("/tmp")));
-    }
-
-    /// All three file-tool verbs must deny /proc/self/environ even with an
-    /// empty operator config, and the error must not leak file contents.
-    #[test]
-    fn validate_tool_path_blocks_proc_self_environ_for_all_verbs() {
-        let sandbox = SandboxPolicy::default();
-        let protected = ProtectedPaths::from_config(&[]);
-        let proc_path = Path::new("/proc/self/environ");
-
-        for verb in ["accessed", "edited", "written"] {
-            let result = validate_tool_path(&sandbox, &protected, proc_path, verb);
-            let err = result.expect_err("validate_tool_path must deny /proc/self/environ");
-            assert!(
-                err.contains("protected"),
-                "error should mention 'protected': {}",
-                err
-            );
-            assert!(
-                err.contains(verb),
-                "error should contain verb '{}': {}",
-                verb,
-                err
-            );
-            // Path in the error is fine; env-var bodies are what the deny keeps out.
-            assert!(
-                !err.contains("HOME=")
-                    && !err.contains("PATH=")
-                    && !err.contains("SATURN_CREDENTIALS"),
-                "error appears to contain env-var content (leak): {}",
-                err
+    /// Every file tool denies /proc/self/environ with an empty config, and
+    /// the error never carries the file's contents.
+    #[tokio::test]
+    async fn file_tools_deny_proc_self_environ_without_leaking_it() {
+        let pool = crate::test_support::pool().await;
+        let rig = crate::tools::test_rig::Rig::new(&pool);
+        let environ = "/proc/self/environ";
+        for (tool, verb, args) in [
+            (
+                "read_file",
+                "accessed",
+                serde_json::json!({"path": environ}),
+            ),
+            (
+                "write_file",
+                "written",
+                serde_json::json!({"path": environ, "content": "x"}),
+            ),
+            (
+                "edit_file",
+                "edited",
+                serde_json::json!({"path": environ, "expected_hash": "h", "old_string": "a", "new_string": "b"}),
+            ),
+        ] {
+            let result = crate::tools::execute_tool(&rig.ctx("agent"), tool, &args).await;
+            let error = crate::tools::test_rig::err(result);
+            assert_eq!(
+                error,
+                format!("Path is protected and cannot be {verb} by agents: {environ}")
             );
         }
     }
@@ -254,70 +233,28 @@ mod tests {
         assert!(protected.holds_inode(meta.dev(), u64::MAX));
     }
 
-    /// Regression: a write into not-yet-existing nested dirs under a clean
-    /// root must pass, not deny with a bogus "protected" error.
     #[test]
-    fn missing_nested_dirs_under_clean_root_allowed() {
+    fn missing_suffixes_resolve_against_the_nearest_existing_ancestor() {
         let dir = tempfile::tempdir().unwrap();
-        let protected = ProtectedPaths::from_config(&[]);
         let sandbox = SandboxPolicy::default();
-
+        let clean = ProtectedPaths::default();
         let nested = dir.path().join("windtunnel").join("index.html");
-        assert!(!protected.is_protected(&nested));
-        assert!(validate_tool_path(&sandbox, &protected, &nested, "written").is_ok());
-    }
-
-    #[test]
-    fn missing_nested_dirs_under_protected_root_denied() {
-        let dir = tempfile::tempdir().unwrap();
-        let protected = ProtectedPaths::from_config(&[dir.path().to_string_lossy().to_string()]);
-        let sandbox = SandboxPolicy::default();
-
-        let nested = dir.path().join("new").join("deep").join("file.txt");
-        assert!(protected.is_protected(&nested));
-        let err = validate_tool_path(&sandbox, &protected, &nested, "written").unwrap_err();
-        assert!(err.contains("protected"), "expected protected error: {err}");
-    }
-
-    #[test]
-    fn parent_dir_in_missing_suffix_reports_unresolvable_not_protected() {
-        let dir = tempfile::tempdir().unwrap();
-        let protected = ProtectedPaths::from_config(&[]);
-        let sandbox = SandboxPolicy::default();
+        assert!(!clean.is_protected(&nested));
+        assert!(validate_tool_path(&sandbox, &clean, &nested, "written").is_ok());
 
         let escape = dir.path().join("missing").join("..").join("evil.txt");
-        let err = validate_tool_path(&sandbox, &protected, &escape, "written").unwrap_err();
+        let err = validate_tool_path(&sandbox, &clean, &escape, "written").unwrap_err();
+        assert!(err.contains("Cannot resolve path"), "{err}");
+        assert!(!err.contains("protected"), "{err}");
         assert!(
-            err.contains("Cannot resolve path"),
-            "expected resolve error, got: {err}"
+            clean.is_protected(&escape),
+            "un-resolvable paths fail closed"
         );
-        assert!(
-            !err.contains("protected"),
-            "must not claim protected: {err}"
-        );
-        // The bool surface stays fail-closed for un-resolvable paths.
-        assert!(protected.is_protected(&escape));
-    }
 
-    /// Source-level lock: read_file/edit_file/write_file must each call
-    /// `validate_tool_path` — dropping it reopens the /proc/self/environ exfil.
-    #[test]
-    fn file_tools_invoke_validate_tool_path() {
-        let read_src = include_str!("read_file.rs");
-        let edit_src = include_str!("edit_file.rs");
-        let write_src = include_str!("write_file.rs");
-        for (tool, src) in [
-            ("read_file", read_src),
-            ("edit_file", edit_src),
-            ("write_file", write_src),
-        ] {
-            assert!(
-                src.contains("validate_agent_tool_path"),
-                "{} no longer calls validate_tool_path — \
-                 BUILTIN_DENY would be bypassed; restore the call before merging",
-                tool
-            );
-        }
-        assert!(read_src.contains("read_bound_text") && read_src.contains("write_bound"));
+        let guarded = ProtectedPaths::from_config(&[dir.path().display().to_string()]);
+        let deep = dir.path().join("new").join("deep").join("file.txt");
+        assert!(guarded.is_protected(&deep));
+        let err = validate_tool_path(&sandbox, &guarded, &deep, "written").unwrap_err();
+        assert!(err.contains("protected"), "{err}");
     }
 }

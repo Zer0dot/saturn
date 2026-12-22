@@ -1,4 +1,5 @@
-use super::{mcp_catalog::discord, ToolContext, ToolResult};
+use super::mcp_catalog::{discord, discord_destination::slack_id, Chat};
+use super::{ToolContext, ToolResult};
 use crate::db::{self, Integration, MessageSender};
 use crate::events::{self, IntegrationActor, SystemEvent};
 use serde_json::{json, Value};
@@ -8,12 +9,9 @@ pub(crate) const PURPOSE: &str = "discord_access";
 pub(crate) const SLACK_PURPOSE: &str = "slack_access";
 const STALE: &str = "Access unchanged: installation changed. Request approval again.";
 
-fn valid_id(id: &str, prefixes: &str) -> bool {
-    (2..=32).contains(&id.len())
-        && id.starts_with(|c: char| prefixes.contains(c))
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+fn bot_token_key(install: &Value) -> &'static str {
+    let slug = install["slug"].as_str().unwrap_or_default();
+    Chat::for_slug(slug).unwrap_or(Chat::Discord).bot_env()
 }
 
 fn token_id<'a>(watcher: &str, config: &'a Value, key: &str) -> Option<&'a str> {
@@ -36,11 +34,11 @@ struct SlackBinding {
 impl SlackBinding {
     fn read(watcher: &str, config: &Value) -> Option<Self> {
         let routes = &config["slack_routes"];
-        let owner = routes["owner"].as_str().filter(|id| valid_id(id, "UW"))?;
-        let team = routes["team"].as_str().filter(|id| valid_id(id, "T"))?;
+        let owner = routes["owner"].as_str().filter(|id| slack_id(id, b"UW"))?;
+        let team = routes["team"].as_str().filter(|id| slack_id(id, b"T"))?;
         let dm = routes["dm"][owner]
             .as_str()
-            .filter(|id| valid_id(id, "D"))?;
+            .filter(|id| slack_id(id, b"D"))?;
         let app = token_id(watcher, config, "SLACK_APP_TOKEN")?;
         Some(Self {
             owner: owner.into(),
@@ -75,7 +73,7 @@ pub(super) fn slack_patch(watcher: &Integration, args: &Value) -> Result<(Value,
     if ids.len() > 8
         || ids
             .iter()
-            .any(|id| !valid_id(id, "UW") || *id == binding.owner)
+            .any(|id| !slack_id(id, b"UW") || *id == binding.owner)
     {
         return Err(
             "Supply up to eight additional Slack member IDs (U… or W…), excluding the owner."
@@ -124,11 +122,7 @@ impl Change {
         agent: &str,
     ) -> Result<Option<(String, Option<SlackBinding>)>, sqlx::Error> {
         let slack = self.prior["slug"] == "slack";
-        let key = if slack {
-            "SLACK_BOT_TOKEN"
-        } else {
-            "DISCORD_BOT_TOKEN"
-        };
+        let key = bot_token_key(&self.prior);
         let name = format!("watcher:{}:{key}", self.watcher);
         let row: Option<(String, Json<Value>, Json<Value>)> = sqlx::query_as(
             "SELECT c.owner_user_id, w.config, s.config
@@ -200,7 +194,7 @@ impl Change {
                     && permitted(&self.proposed)
                     && channel
                         .as_str()
-                        .is_some_and(|v| valid_id(v, "D") && v != binding.dm))
+                        .is_some_and(|v| slack_id(v, b"D") && v != binding.dm))
         });
         let mut cursors = json!({});
         for channel in dm.values().filter_map(Value::as_str) {
@@ -304,11 +298,7 @@ pub(crate) async fn request(
     proposed: Value,
     summary: String,
 ) -> ToolResult {
-    let key = if proposed["slug"] == "slack" {
-        "SLACK_BOT_TOKEN"
-    } else {
-        "DISCORD_BOT_TOKEN"
-    };
+    let key = bot_token_key(&proposed);
     let Some(credential) = token_id(&watcher.id, &watcher.config, key) else {
         return ToolResult::Error("Finish bot token setup first.".into());
     };
@@ -332,26 +322,10 @@ pub(crate) async fn request(
         Ok(Some(agent)) => agent.title,
         _ => ctx.agent_id.to_string(),
     };
+    events::emit(ctx.events, SystemEvent::callback_created(&callback));
     events::emit(
         ctx.events,
-        SystemEvent::CallbackCreated {
-            id: callback.id.clone(),
-            from: ctx.agent_id.to_string(),
-            to: "user".into(),
-        },
-    );
-    events::emit(
-        ctx.events,
-        SystemEvent::AgentAskUser {
-            agent_id: ctx.agent_id.to_string(),
-            agent_title,
-            callback_id: callback.id.clone(),
-            question: callback.question.unwrap_or(summary),
-            options: callback.options.unwrap_or_default(),
-            sub_questions: Vec::new(),
-            target_user: callback.target_user_id,
-            purpose: callback.purpose,
-        },
+        SystemEvent::ask_user(ctx.agent_id, agent_title, &callback),
     );
     ToolResult::Success(
         json!({"status":"approval_requested", "slug":change.prior["slug"], "callback_id":callback.id, "note":"No changes yet. Wait for the bot token owner's CallbackResponse."}),
@@ -421,16 +395,9 @@ pub(crate) async fn answer(
     if let (Some(change), MessageSender::Agent(agent)) = (applied, &callback.asker) {
         state.watcher.cancel(&change.watcher);
         for (id, kind) in [(change.watcher, "watcher"), (change.sender, "http")] {
-            events::emit(
-                &state.events,
-                SystemEvent::IntegrationUpdated {
-                    id,
-                    agent_id: agent.clone(),
-                    kind: kind.into(),
-                    fields_changed: vec!["common_install".into()],
-                    by: IntegrationActor::User(user.to_string()),
-                },
-            );
+            let by = IntegrationActor::User(user.to_string());
+            let event = SystemEvent::integration_updated(id, agent, kind, ["common_install"], by);
+            events::emit(&state.events, event);
         }
     }
     Ok(Some(answer))

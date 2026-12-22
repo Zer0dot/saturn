@@ -1,32 +1,16 @@
 use super::*;
-use crate::api::demos::{routes, DemoState, Endpoint, Target};
+use crate::api::demos::{routes, DemoState};
 use axum::extract::ws::{Message as WsMessage, WebSocketUpgrade};
 use axum::response::sse::{Event, Sse};
 use axum::routing::get;
 use axum::Router;
 use futures::{SinkExt, StreamExt};
-use std::sync::Arc;
-use tokio::sync::watch;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 fn headers(host: &str) -> HeaderMap {
     let mut headers = HeaderMap::new();
     headers.insert(header::HOST, host.parse().unwrap());
     headers
-}
-
-fn target(registry: &DemoRegistry, port: u16) -> String {
-    let id = uuid::Uuid::new_v4().to_string();
-    registry.0.lock().unwrap().targets.insert(
-        id.clone(),
-        Arc::new(Target {
-            agent_id: "fixture-agent".into(),
-            port,
-            endpoint: Endpoint::Native,
-            stop: watch::channel(false).0,
-        }),
-    );
-    id
 }
 
 #[test]
@@ -99,8 +83,8 @@ fn app_origin_is_derived_only_from_loopback_saturn_hosts() {
 #[test]
 fn tickets_are_single_use_bound_to_one_running_app_and_expire() {
     let registry = DemoRegistry::default();
-    let app = target(&registry, 1);
-    let other = target(&registry, 2);
+    let app = registry.insert_test_target("fixture-agent", 1);
+    let other = registry.insert_test_target("fixture-agent", 2);
     assert!(registry.mint_ticket("not-running").is_none());
 
     let ticket = registry.mint_ticket(&app).unwrap();
@@ -125,7 +109,7 @@ fn tickets_are_single_use_bound_to_one_running_app_and_expire() {
 #[test]
 fn pending_tickets_are_bounded() {
     let registry = DemoRegistry::default();
-    let app = target(&registry, 1);
+    let app = registry.insert_test_target("fixture-agent", 1);
     for _ in 0..MAX_TICKETS * 2 {
         assert!(registry.mint_ticket(&app).is_some());
     }
@@ -360,8 +344,8 @@ async fn enter(port: u16, registry: &DemoRegistry, id: &str) -> Session {
 async fn app_origin_requires_a_ticketed_cookie_and_proxies_with_the_origin_policy() {
     let registry = DemoRegistry::default();
     let app_port = fixture_app().await;
-    let id = target(&registry, app_port);
-    let other = target(&registry, app_port);
+    let id = registry.insert_test_target("fixture-agent", app_port);
+    let other = registry.insert_test_target("fixture-agent", app_port);
     let session_key = Key::generate();
     let port = saturn(registry.clone(), session_key.clone()).await;
     let session = enter(port, &registry, &id).await;
@@ -453,7 +437,7 @@ async fn app_origin_requires_a_ticketed_cookie_and_proxies_with_the_origin_polic
 #[tokio::test]
 async fn app_origin_streams_sse_and_bridges_websocket_upgrades() {
     let registry = DemoRegistry::default();
-    let id = target(&registry, fixture_app().await);
+    let id = registry.insert_test_target("fixture-agent", fixture_app().await);
     let port = saturn(registry.clone(), Key::generate()).await;
     let session = enter(port, &registry, &id).await;
 
@@ -500,7 +484,7 @@ async fn app_origin_streams_sse_and_bridges_websocket_upgrades() {
 #[tokio::test]
 async fn disabled_or_remote_previews_keep_the_opaque_viewer() {
     let registry = DemoRegistry::default();
-    let id = target(&registry, 1);
+    let id = registry.insert_test_target("fixture-agent", 1);
     let viewer = |app_origin: Option<Key>, host: &'static str| {
         let registry = registry.clone();
         let id = id.clone();
@@ -538,7 +522,7 @@ async fn disabled_or_remote_previews_keep_the_opaque_viewer() {
 #[tokio::test]
 async fn app_hosts_without_the_feature_are_refused() {
     let registry = DemoRegistry::default();
-    let id = target(&registry, 1);
+    let id = registry.insert_test_target("fixture-agent", 1);
     let response = serve(
         &registry,
         None,

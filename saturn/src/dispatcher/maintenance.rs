@@ -169,34 +169,32 @@ pub(super) fn spawn_idle_expiry_worker(
     idle_timeout_secs: u64,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        match db::list_agents_for_termination(&pool, idle_timeout_secs).await {
-            Ok(agents) if !agents.is_empty() => {
-                for agent in agents {
-                    info!(
-                        "Auto-terminating idle agent: {} ({})",
-                        agent.title, agent.id
-                    );
-                    match crate::lifecycle::terminate_if_expired(
-                        &pool,
-                        &events,
-                        &workspace,
-                        &interrupt_map,
-                        &agent.id,
-                        idle_timeout_secs,
-                    )
-                    .await
-                    {
-                        Ok(outcome) if outcome.transitioned => {}
-                        Ok(_) => debug!(
-                            "Agent {} no longer idle at auto-termination time, skipping",
-                            agent.id
-                        ),
-                        Err(e) => warn!("Failed to terminate {}: {}", agent.id, e),
-                    }
-                }
+        let agents = match db::list_agents_for_termination(&pool, idle_timeout_secs).await {
+            Ok(agents) => agents,
+            Err(e) => return warn!("Error finding agents for termination: {}", e),
+        };
+        for agent in agents {
+            info!(
+                "Auto-terminating idle agent: {} ({})",
+                agent.title, agent.id
+            );
+            match crate::lifecycle::terminate_if_expired(
+                &pool,
+                &events,
+                &workspace,
+                &interrupt_map,
+                &agent.id,
+                idle_timeout_secs,
+            )
+            .await
+            {
+                Ok(outcome) if outcome.transitioned => {}
+                Ok(_) => debug!(
+                    "Agent {} no longer idle at auto-termination time, skipping",
+                    agent.id
+                ),
+                Err(e) => warn!("Failed to terminate {}: {}", agent.id, e),
             }
-            Err(e) => warn!("Error finding agents for termination: {}", e),
-            _ => {}
         }
     })
 }
@@ -204,33 +202,23 @@ pub(super) fn spawn_idle_expiry_worker(
 async fn ping_callbacks(deps: &TurnDeps) {
     let (pool, events) = (&deps.pool, &deps.events);
     let ping_interval = deps.config.tools.callback_ping_interval_secs;
-    match db::list_agents_needing_callback_ping(pool, ping_interval).await {
-        Ok(agents) if !agents.is_empty() => {
-            for agent in agents {
-                debug!(
-                    "Pinging agent with pending callbacks: {} ({})",
-                    agent.title, agent.id
-                );
-                // The candidate list is only a prefilter. This rechecks callback,
-                // idle, and inbox state before committing the reminder.
-                match db::enqueue_callback_ping(
-                    pool,
-                    &agent.id,
-                    ping_interval,
-                    ping::build_ping_payload,
-                )
-                .await
-                {
-                    Ok(Some(msg)) => {
-                        events::emit_message_sent(events, &msg);
-                    }
-                    Ok(None) => {}
-                    Err(e) => warn!("Failed to ping agent {}: {}", agent.id, e),
-                }
-            }
+    let agents = match db::list_agents_needing_callback_ping(pool, ping_interval).await {
+        Ok(agents) => agents,
+        Err(e) => return warn!("Error finding agents needing ping: {}", e),
+    };
+    for agent in agents {
+        debug!(
+            "Pinging agent with pending callbacks: {} ({})",
+            agent.title, agent.id
+        );
+        // The list is a prefilter; the enqueue rechecks callback, idle and inbox.
+        match db::enqueue_callback_ping(pool, &agent.id, ping_interval, ping::build_ping_payload)
+            .await
+        {
+            Ok(Some(msg)) => events::emit_message_sent(events, &msg),
+            Ok(None) => {}
+            Err(e) => warn!("Failed to ping agent {}: {}", agent.id, e),
         }
-        Err(e) => warn!("Error finding agents needing ping: {}", e),
-        _ => {}
     }
 }
 

@@ -3,7 +3,8 @@
 //! runs are a no-op. This only renders production candidate briefs and never
 //! reads a rubric or calls a model.
 
-use saturn::db::{AttachedBy, AttachedSkill, Skill};
+use crate::support::row;
+use saturn::db::{AttachedBy, AttachedSkill};
 use serde_json::{json, Value};
 use std::path::Path;
 
@@ -20,80 +21,50 @@ fn age_seconds(value: &str) -> i64 {
     }
 }
 
-fn skill(name: &str, description: &str) -> Skill {
-    Skill {
-        name: name.into(),
-        description: description.into(),
-        when_to_use: None,
-        argument_hint: None,
-        allowed_tools_json: None,
-        source_dir: name.into(),
-        disable_model_invocation: false,
-        user_invocable: true,
-        model: None,
-        effort: None,
-        created_by_agent_id: None,
-        created_at: 1,
-        updated_at: 1,
-        last_used_at: None,
-    }
+fn str_of<'a>(row: &'a Value, key: &str) -> &'a str {
+    row[key].as_str().unwrap()
+}
+
+fn rows<'a>(case: &'a Value, key: &str) -> &'a Vec<Value> {
+    case[key].as_array().unwrap()
 }
 
 fn attached(rows: &[Value]) -> Vec<AttachedSkill> {
     rows.iter()
-        .map(|row| AttachedSkill {
-            skill: skill(
-                row["name"].as_str().unwrap(),
-                row["description"].as_str().unwrap(),
-            ),
-            attached_at: NOW - age_seconds(row["attached_age"].as_str().unwrap()),
-            attached_by: match row["attached_by"].as_str().unwrap() {
+        .map(|r| AttachedSkill {
+            skill: row(str_of(r, "name"), str_of(r, "description")),
+            attached_at: NOW - age_seconds(str_of(r, "attached_age")),
+            attached_by: match str_of(r, "attached_by") {
                 "user" => AttachedBy::User,
                 "self" => AttachedBy::SelfAttached,
                 "scout" => AttachedBy::Scout,
                 other => panic!("unsupported attached_by: {other}"),
             },
-            attachment_last_used_at: row["last_used_age"]
+            attachment_last_used_at: r["last_used_age"]
                 .as_str()
                 .map(|age| NOW - age_seconds(age)),
-            use_count: row["use_count"].as_i64().unwrap(),
+            use_count: r["use_count"].as_i64().unwrap(),
         })
         .collect()
 }
 
-fn export_case(
-    id: &str,
-    parent: &Value,
-    history: &Value,
-    attached_rows: &[Value],
-    catalog_rows: &[Value],
-    recent_rows: &[Value],
-    suffix: &str,
-) -> Value {
-    let attached = attached(attached_rows);
-    let catalog: Vec<(String, String)> = catalog_rows
+/// One exported case: `case` is a scenario, or one phase of it.
+fn export_case(id: &str, parent: &Value, case: &Value, suffix: &str) -> Value {
+    let catalog: Vec<(String, String)> = rows(case, "catalog")
         .iter()
-        .map(|row| {
-            (
-                row["name"].as_str().unwrap().to_string(),
-                row["description"].as_str().unwrap().to_string(),
-            )
-        })
+        .map(|r| (str_of(r, "name").into(), str_of(r, "description").into()))
         .collect();
-    let recent: Vec<(String, String, i64)> = recent_rows
+    let recent: Vec<(String, String, i64)> = rows(case, "recent_scout_history")
         .iter()
-        .filter(|row| row["action"] == "detach")
-        .map(|row| {
-            (
-                row["skill"].as_str().unwrap().to_string(),
-                row["rationale"].as_str().unwrap().to_string(),
-                NOW - age_seconds(row["age"].as_str().unwrap()),
-            )
+        .filter(|r| r["action"] == "detach")
+        .map(|r| {
+            let at = NOW - age_seconds(str_of(r, "age"));
+            (str_of(r, "skill").into(), str_of(r, "rationale").into(), at)
         })
         .collect();
     let brief = saturn::skills::scout::render_scout_brief_for_evaluation(
-        parent["title"].as_str().unwrap(),
-        &attached,
+        str_of(parent, "title"),
+        &attached(rows(case, "attached")),
         &catalog,
         &recent,
         NOW,
@@ -101,7 +72,7 @@ fn export_case(
     json!({
         "id": id,
         "parent": parent,
-        "inherited_history": history,
+        "inherited_history": case["inherited_history"],
         "candidate_brief": brief,
         "read_only_suffix": suffix,
     })
@@ -119,31 +90,17 @@ fn export_independent_scout_eval_inputs_when_requested() {
         .as_str()
         .unwrap();
     let mut cases = Vec::new();
-    for scenario in suite["scenarios"].as_array().unwrap() {
-        let id = scenario["id"].as_str().unwrap();
+    for scenario in rows(&suite, "scenarios") {
+        let id = str_of(scenario, "id");
         let parent = &scenario["parent"];
-        if let Some(phases) = scenario["phases"].as_array() {
-            for phase in phases {
-                cases.push(export_case(
-                    &format!("{id}:{}", phase["phase"].as_str().unwrap()),
-                    parent,
-                    &phase["inherited_history"],
-                    phase["attached"].as_array().unwrap(),
-                    phase["catalog"].as_array().unwrap(),
-                    phase["recent_scout_history"].as_array().unwrap(),
-                    suffix,
-                ));
+        match scenario["phases"].as_array() {
+            Some(phases) => {
+                for phase in phases {
+                    let phase_id = format!("{id}:{}", str_of(phase, "phase"));
+                    cases.push(export_case(&phase_id, parent, phase, suffix));
+                }
             }
-        } else {
-            cases.push(export_case(
-                id,
-                parent,
-                &scenario["inherited_history"],
-                scenario["attached"].as_array().unwrap(),
-                scenario["catalog"].as_array().unwrap(),
-                scenario["recent_scout_history"].as_array().unwrap(),
-                suffix,
-            ));
+            None => cases.push(export_case(id, parent, scenario, suffix)),
         }
     }
     let detach_tool = saturn::tools::get_tool_definitions()

@@ -28,6 +28,7 @@ use subtle::ConstantTimeEq;
 use super::net::{self, Reach};
 use crate::credentials::{self, CredentialKey};
 use crate::db;
+use crate::tools::Args as _;
 
 /// How long an authorization link stays redeemable.
 pub const STATE_TTL_SECS: i64 = 600;
@@ -988,8 +989,7 @@ async fn server_url_from_db(pool: &SqlitePool, integration_id: &str) -> Result<u
     }
     let raw = row
         .config
-        .get("server_target")
-        .and_then(|v| v.as_str())
+        .opt_str("server_target")
         .ok_or_else(|| "integration has no server URL".to_string())?;
     url::Url::parse(raw).map_err(|e| e.to_string())
 }
@@ -1259,6 +1259,30 @@ async fn revoke(record: &OAuthRecord) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    fn record() -> OAuthRecord {
+        OAuthRecord {
+            attempt: String::new(),
+            metadata: Default::default(),
+            issuer: "https://as.example".into(),
+            server: "https://mcp.example/mcp".into(),
+            client_id: "client".into(),
+            client_secret: None,
+            redirect_uri: "http://localhost/cb".into(),
+            scopes: vec![],
+            credentials: None,
+        }
+    }
+
+    fn tokens(token: serde_json::Value) -> Option<StoredCredentials> {
+        let token = serde_json::from_value(token).unwrap();
+        Some(StoredCredentials::new(
+            "client".into(),
+            Some(token),
+            vec![],
+            None,
+        ))
+    }
+
     #[tokio::test]
     async fn grant_commit_refuses_a_canvas_retired_after_context_validation() {
         let dir = tempfile::tempdir().unwrap();
@@ -1286,17 +1310,7 @@ mod tests {
         .await
         .unwrap();
         let key = CredentialKey::from_secret("disposable-fixture-key");
-        let mut record = OAuthRecord {
-            attempt: String::new(),
-            metadata: Default::default(),
-            issuer: "https://as.example".into(),
-            server: server.into(),
-            client_id: "client".into(),
-            client_secret: None,
-            redirect_uri: "http://localhost/cb".into(),
-            scopes: vec![],
-            credentials: None,
-        };
+        let mut record = record();
         assert!(save(&pool, &key, &row.id, &record, None).await.unwrap());
         let original = db::get_mcp_oauth_record(&pool, &row.id)
             .await
@@ -1316,17 +1330,8 @@ mod tests {
         assert!(db::retire_canvas(&pool, &inline.canvas_id, &inline.user_id)
             .await
             .unwrap());
-        record.credentials = Some(StoredCredentials::new(
-            "client".into(),
-            Some(
-                serde_json::from_value(
-                    serde_json::json!({"token_type":"bearer", "access_token":"fixture"}),
-                )
-                .unwrap(),
-            ),
-            vec![],
-            None,
-        ));
+        record.credentials =
+            tokens(serde_json::json!({"token_type": "bearer", "access_token": "fixture"}));
         let result =
             store_completed_grant(&pool, &key, &row.id, &record, original.1, Some(&inline)).await;
         assert!(matches!(result, Err(CallbackError::InlineContextChanged)));
@@ -1339,6 +1344,65 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(waiters, 0);
+    }
+
+    #[tokio::test]
+    async fn only_a_401_on_the_refreshed_token_flags_the_grant() {
+        use wiremock::{matchers, Mock, MockServer, ResponseTemplate};
+        let issuer = MockServer::start().await;
+        let fresh = serde_json::json!({
+            "access_token": "fresh", "token_type": "Bearer", "expires_in": 3600
+        });
+        Mock::given(matchers::path("/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(fresh))
+            .mount(&issuer)
+            .await;
+        let pool = crate::test_support::pool().await;
+        let key = CredentialKey::from_secret("disposable-fixture-key");
+        let token = serde_json::json!({
+            "token_type": "bearer", "access_token": "stale", "refresh_token": "r"
+        });
+        let mut record = OAuthRecord {
+            issuer: issuer.uri(),
+            server: format!("{}/mcp", issuer.uri()),
+            credentials: tokens(token),
+            ..record()
+        };
+        record.metadata.authorization_endpoint = format!("{}/authorize", issuer.uri());
+        record.metadata.token_endpoint = format!("{}/token", issuer.uri());
+        record.metadata.code_challenge_methods_supported = Some(vec!["S256".into()]);
+        assert!(save(&pool, &key, "i", &record, None).await.unwrap());
+        let grant = Grant::load(&pool, &key, "i", &record.server).await;
+        let client = super::super::RemoteClient {
+            http: reqwest::Client::new(),
+            stream_http: reqwest::Client::new(),
+            auth: Arc::new(super::super::Auth::Grant(grant.unwrap().unwrap())),
+            needs_auth: Default::default(),
+            url_secrets: Default::default(),
+        };
+        let flagged = || client.needs_auth.load(std::sync::atomic::Ordering::SeqCst);
+        let seen = std::sync::Mutex::new(Vec::new());
+        let attempt = |accepted: Option<&'static str>| {
+            let seen = &seen;
+            move |token: Option<String>| {
+                let ok = token.as_deref() == accepted;
+                seen.lock().unwrap().push(token.unwrap());
+                async move {
+                    match ok {
+                        true => Ok(()),
+                        false => Err(super::super::server_error("HTTP 401 Unauthorized")),
+                    }
+                }
+            }
+        };
+        assert!(client.with_auth(attempt(Some("fresh"))).await.is_ok());
+        assert_eq!(*seen.lock().unwrap(), ["stale", "fresh"]);
+        assert!(!flagged());
+        seen.lock().unwrap().clear();
+        let denied = client.with_auth(attempt(None)).await;
+        assert!(matches!(&denied, Err(e) if super::super::unauthorized(e)));
+        assert_eq!(*seen.lock().unwrap(), ["fresh", "fresh"]);
+        assert!(flagged());
     }
 
     #[test]
@@ -1371,25 +1435,11 @@ mod tests {
 
     #[test]
     fn record_debug_never_prints_tokens() {
-        let token: OAuthTokenResponse = serde_json::from_value(serde_json::json!({
-            "access_token": "secret-access", "token_type": "bearer"
-        }))
-        .unwrap();
+        let token = serde_json::json!({"token_type": "bearer", "access_token": "secret-access"});
         let record = OAuthRecord {
-            attempt: String::new(),
-            metadata: Default::default(),
-            issuer: "https://as.example".into(),
-            server: "https://mcp.example/mcp".into(),
-            client_id: "c".into(),
             client_secret: Some("secret-client".into()),
-            redirect_uri: "http://localhost/cb".into(),
-            scopes: vec![],
-            credentials: Some(StoredCredentials::new(
-                "c".into(),
-                Some(token),
-                vec![],
-                None,
-            )),
+            credentials: tokens(token),
+            ..record()
         };
         let shown = format!("{record:?}");
         assert!(!shown.contains("secret-access") && !shown.contains("secret-client"));
@@ -1420,17 +1470,7 @@ mod tests {
 
     #[test]
     fn callback_iss_is_checked_against_the_bound_issuer() {
-        let mut record = OAuthRecord {
-            attempt: String::new(),
-            metadata: Default::default(),
-            issuer: "https://as.example".into(),
-            server: "https://mcp.example/mcp".into(),
-            client_id: "c".into(),
-            client_secret: None,
-            redirect_uri: "http://localhost/cb".into(),
-            scopes: vec![],
-            credentials: None,
-        };
+        let mut record = record();
         assert!(check_issuer(&record, None).is_ok());
         assert!(check_issuer(&record, Some("https://as.example/")).is_ok());
         assert!(check_issuer(&record, Some("https://evil.example")).is_err());

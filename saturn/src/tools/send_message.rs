@@ -1,12 +1,12 @@
 //! send_message tool - queue messages to other agents.
 
 use super::target_ref::{self, Resolved};
-use super::{ToolContext, ToolResult};
+use super::{Args, ToolContext, ToolError, ToolOut};
 use crate::db::{self, AgentStatus, MessageType};
 use crate::events::{self, SystemEvent};
 use genai::chat::Tool;
 use serde_json::{json, Value};
-use tracing::{debug, info};
+use tracing::info;
 
 pub fn tool() -> Tool {
     Tool::new("send_message")
@@ -64,26 +64,16 @@ pub fn tool() -> Tool {
         }))
 }
 
-pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
-    let to_agent = args.get("to_agent").and_then(|v| v.as_str());
-    let Some(payload) = args.get("payload").and_then(|v| v.as_str()) else {
-        return ToolResult::Error("Missing 'payload'".into());
-    };
-    let explicit_workstream = args.get("workstream").and_then(|v| v.as_str());
-    let request_callback = args
-        .get("request_callback")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let callback_id = args.get("callback_id").and_then(|v| v.as_str());
-    let priority = args
-        .get("priority")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolOut {
+    let payload = args.req_str("payload")?;
+    let request_callback = args.bool_or("request_callback", false);
+    let callback_id = args.opt_str("callback_id");
+    let priority = args.bool_or("priority", false);
 
     // Redundant on answers: callback responses already outrank standard
     // messages and always signal the asker's interrupt.
     if priority && callback_id.is_some() {
-        return ToolResult::Error(
+        return Err(
             "'priority' cannot be combined with 'callback_id' — callback responses \
              always get urgent treatment"
                 .into(),
@@ -91,132 +81,71 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     }
 
     let attachments: Vec<String> = match args.get("attachments") {
-        Some(Value::Array(arr)) => {
-            let mut out = Vec::with_capacity(arr.len());
-            for v in arr {
-                match v.as_str() {
-                    Some(s) => out.push(s.to_string()),
-                    None => return ToolResult::Error("attachments entries must be strings".into()),
-                }
-            }
-            out
-        }
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|item| {
+                item.as_str()
+                    .map(String::from)
+                    .ok_or_else(|| ToolError::from("attachments entries must be strings"))
+            })
+            .collect::<Result<_, _>>()?,
         Some(Value::Null) | None => Vec::new(),
-        Some(_) => {
-            return ToolResult::Error("attachments must be an array of file-path strings".into())
-        }
+        Some(_) => return Err("attachments must be an array of file-path strings".into()),
     };
     if !attachments.is_empty() {
         let paths = attachments.clone();
         let uploads = ctx.uploads_dir.to_string();
-        match super::agent_fs::with_agent_fs(ctx.config.bash.user.as_deref(), move || {
+        super::agent_fs::with_agent_fs(ctx.config.bash.user.as_deref(), move || {
             crate::api::validate_attachments_in_uploads_dir(&paths, &uploads)
         })
-        .await
-        {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) | Err(e) => return ToolResult::Error(e),
-        }
+        .await??;
     }
 
-    let sender_workstream = match db::get_agent(ctx.pool, ctx.agent_id).await {
-        Ok(Some(agent)) => agent.workstream,
-        Ok(None) => None,
-        Err(e) => return ToolResult::Error(format!("DB error: {}", e)),
-    };
-
-    debug!(
-        sender_id = %ctx.agent_id,
-        sender_workstream = ?sender_workstream,
-        explicit_workstream = ?explicit_workstream,
-        "send_message: workstream resolution"
-    );
-
+    let sender = db::get_agent(ctx.pool, ctx.agent_id).await?;
     // Explicit workstream overrides the sender's auto-tag.
-    let workstream = explicit_workstream.map(String::from).or(sender_workstream);
+    let workstream = match args.opt_str("workstream") {
+        Some(explicit) => Some(explicit.to_string()),
+        None => sender.as_ref().and_then(|agent| agent.workstream.clone()),
+    };
 
     // An answer always goes to the recorded asker, irrespective of `to_agent`.
     if let Some(cb_id) = callback_id {
-        let cb_id = match target_ref::resolve_callback_id(ctx.pool, ctx.agent_id, cb_id).await {
-            Ok(id) => id,
-            Err(err) => return ToolResult::Error(err),
-        };
-        let spawn_callback = match db::get_agent(ctx.pool, ctx.agent_id).await {
-            Ok(Some(a)) => a.spawn_callback_id,
-            Ok(None) => None,
-            Err(e) => return ToolResult::Error(format!("DB error: {}", e)),
-        };
-        if let Some(rejection) =
-            reject_fork_answer(ctx.ephemeral_parent_id, spawn_callback.as_deref(), &cb_id)
-        {
-            return rejection;
-        }
+        let cb_id = target_ref::resolve_callback_id(ctx.pool, ctx.agent_id, cb_id).await?;
+        let spawn_callback = sender.and_then(|agent| agent.spawn_callback_id);
+        reject_fork_answer(ctx.ephemeral_parent_id, spawn_callback.as_deref(), &cb_id)?;
         return answer_ask(ctx, &cb_id, payload, &attachments, workstream.as_deref()).await;
     }
 
-    let (to_id, msg_type, urgency, expected_wait) = {
-        // Non-callback message — to_agent is required.
-        let Some(to_agent) = to_agent else {
-            return ToolResult::Error(
-                "Missing 'to_agent'. Only callback responses can omit it.".into(),
-            );
-        };
-
-        let resolved = match resolve_recipient(ctx.pool, to_agent).await {
-            Ok(Resolved::Found(agent)) => agent,
-            Ok(Resolved::NotFound) => {
-                return ToolResult::Error(format!(
-                    "No active agent matches '{}' (full ID, unique 4+ char ID prefix, or exact title).{} \
-                     Use `search_agents` to find IDs.",
-                    to_agent,
-                    target_ref::not_found_hint(to_agent)
-                ));
-            }
-            Ok(Resolved::Ambiguous(msg)) => return ToolResult::Error(msg),
-            Err(e) => return ToolResult::Error(format!("DB error: {}", e)),
-        };
-
-        if resolved.status == AgentStatus::Terminated {
-            return ToolResult::Error(format!("Agent '{}' is terminated", to_agent));
+    let to_agent = args
+        .opt_str("to_agent")
+        .ok_or("Missing 'to_agent'. Only callback responses can omit it.")?;
+    let to_id = match resolve_recipient(ctx.pool, to_agent).await? {
+        Resolved::Found(agent) if agent.status == AgentStatus::Terminated => {
+            return Err(format!("Agent '{to_agent}' is terminated").into());
         }
-
-        let to = resolved.id;
-
-        if priority && to == ctx.agent_id {
-            return ToolResult::Error(
-                "Cannot send a priority message to yourself — it would interrupt this \
-                 very turn. Use a standard send_message to queue work for your next turn."
-                    .into(),
-            );
-        }
-
-        let urgency = if priority {
-            db::Urgency::Priority
-        } else {
-            db::Urgency::Normal
-        };
-
-        let expected_wait = if request_callback {
-            let ping_interval = ctx.config.callback_ping_interval_secs;
-            Some(
-                args.get("expected_wait_secs")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(ping_interval)
-                    .max(ping_interval),
+        Resolved::Found(agent) => agent.id,
+        Resolved::NotFound => {
+            return Err(format!(
+                "No active agent matches '{}' (full ID, unique 4+ char ID prefix, or exact title).{} \
+                 Use `search_agents` to find IDs.",
+                to_agent,
+                target_ref::not_found_hint(to_agent)
             )
-        } else {
-            None
-        };
-        (
-            to,
-            if request_callback {
-                MessageType::CallbackRequest
-            } else {
-                MessageType::Standard
-            },
-            urgency,
-            expected_wait,
-        )
+            .into());
+        }
+        Resolved::Ambiguous(msg) => return Err(msg.into()),
+    };
+    if priority && to_id == ctx.agent_id {
+        return Err(
+            "Cannot send a priority message to yourself — it would interrupt this \
+             very turn. Use a standard send_message to queue work for your next turn."
+                .into(),
+        );
+    }
+    let urgency = if priority {
+        db::Urgency::Priority
+    } else {
+        db::Urgency::Normal
     };
 
     info!(
@@ -225,23 +154,23 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         final_workstream = ?workstream,
         "send_message: sending"
     );
-
     let sender = db::MessageSender::Agent(ctx.agent_id.to_string());
-    let attachments_opt: Option<Vec<String>> = if attachments.is_empty() {
-        None
-    } else {
-        Some(attachments.clone())
-    };
+    let attachments = (!attachments.is_empty()).then_some(attachments.as_slice());
     // Signal BEFORE creating the message — create-first lets the dispatcher
     // install the turn's channel before the signal fires, aborting that turn.
-    if urgency.is_priority() {
+    if priority {
         crate::interrupt::signal(
             ctx.interrupt_map,
             &to_id,
             crate::interrupt::InterruptCause::PriorityMessage,
         );
     }
-    let created = if let Some(expected_wait) = expected_wait {
+    let created = if request_callback {
+        let ping_interval = ctx.config.callback_ping_interval_secs;
+        let expected_wait = args
+            .opt_u64("expected_wait_secs")
+            .unwrap_or(ping_interval)
+            .max(ping_interval);
         db::create_callback_request_message(
             ctx.pool,
             &sender,
@@ -250,7 +179,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
             workstream.as_deref(),
             urgency,
             payload,
-            attachments_opt.as_deref(),
+            attachments,
         )
         .await
         .map(|(callback, message)| (Some(callback), message))
@@ -259,43 +188,37 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
             ctx.pool,
             &sender,
             &to_id,
-            msg_type.clone(),
+            MessageType::Standard,
             urgency,
             workstream.as_deref(),
             payload,
             None,
-            attachments_opt.as_deref(),
+            attachments,
         )
         .await
         .and_then(|message| message.ok_or(sqlx::Error::RowNotFound))
         .map(|message| (None, message))
     };
-
-    match created {
-        Ok((callback, msg)) => {
-            if let Some(callback) = callback {
-                events::emit(
-                    ctx.events,
-                    SystemEvent::CallbackCreated {
-                        id: callback.id,
-                        from: ctx.agent_id.to_string(),
-                        to: to_id.clone(),
-                    },
-                );
-            }
-            events::emit_message_sent(ctx.events, &msg);
-            let mut response = json!({"status": "sent", "message_id": msg.id});
-            if let Some(callback_id) = msg.callback_id.as_ref() {
-                response["callback_id"] = json!(callback_id);
-                response["note"] = json!("Recipient must respond with this callback_id");
-            }
-            ToolResult::Success(response)
+    let (callback, msg) = match created {
+        Ok(created) => created,
+        Err(sqlx::Error::RowNotFound) => {
+            return Err(
+                "Sender or recipient is no longer active; no message or callback was queued."
+                    .into(),
+            )
         }
-        Err(sqlx::Error::RowNotFound) => ToolResult::Error(
-            "Sender or recipient is no longer active; no message or callback was queued.".into(),
-        ),
-        Err(e) => ToolResult::Error(format!("DB error: {}", e)),
+        Err(e) => return Err(e.into()),
+    };
+    if let Some(callback) = callback {
+        events::emit(ctx.events, SystemEvent::callback_created(&callback));
     }
+    events::emit_message_sent(ctx.events, &msg);
+    let mut response = json!({"status": "sent", "message_id": msg.id});
+    if let Some(callback_id) = msg.callback_id.as_ref() {
+        response["callback_id"] = json!(callback_id);
+        response["note"] = json!("Recipient must respond with this callback_id");
+    }
+    Ok(response)
 }
 
 /// Shared ID/prefix/title resolution; forks are never message recipients.
@@ -316,15 +239,15 @@ fn reject_fork_answer(
     ephemeral_parent_id: Option<&str>,
     spawn_callback_id: Option<&str>,
     callback_id: &str,
-) -> Option<ToolResult> {
+) -> Result<(), ToolError> {
     if ephemeral_parent_id.is_none() || spawn_callback_id != Some(callback_id) {
-        return None;
+        return Ok(());
     }
-    Some(ToolResult::Error(
+    Err(
         "That is the ask you were forked to answer, and your reply text answers it. \
          Write the answer as your response and end your turn."
             .into(),
-    ))
+    )
 }
 
 /// Answer an ask this agent owes, via the shared delivery path.
@@ -334,7 +257,7 @@ async fn answer_ask(
     payload: &str,
     attachments: &[String],
     workstream: Option<&str>,
-) -> ToolResult {
+) -> ToolOut {
     use crate::callback_answer::{answer_callback, AnswerCtx, Delivered};
 
     let actx = AnswerCtx {
@@ -345,32 +268,30 @@ async fn answer_ask(
         sync_parked: ctx.sync_parked,
     };
     let attachments = (!attachments.is_empty()).then_some(attachments);
-    match answer_callback(&actx, ctx.agent_id, cb_id, payload, attachments, workstream).await {
-        Ok(Delivered::Inbox { message_id }) => ToolResult::Success(
-            json!({"status": "responded", "callback_id": cb_id, "message_id": message_id}),
-        ),
-        Ok(Delivered::User) => ToolResult::Success(json!({
-            "status": "responded",
-            "callback_id": cb_id,
-            "note": "Response delivered to the asking user via SSE; no inbox message (users don't have one)."
-        })),
-        Ok(Delivered::System) => ToolResult::Success(json!({
-            "status": "responded",
-            "callback_id": cb_id,
-            "note": "System callback resolved; no inbox delivery (system asker)."
-        })),
-        Ok(Delivered::SyncSkill) => ToolResult::Success(json!({
-            "status": "responded",
-            "callback_id": cb_id,
-            "note": "Result delivered synchronously to the waiting caller; no inbox message."
-        })),
-        Ok(Delivered::RecipientGone { asker_title }) => ToolResult::Error(format!(
-            "Agent '{}' was terminated; response recorded on the callback but not delivered",
-            asker_title
-        )),
-        Err(e) => ToolResult::Error(e.to_string()),
-    }
+    let note = match answer_callback(&actx, ctx.agent_id, cb_id, payload, attachments, workstream)
+        .await
+    {
+        Ok(Delivered::Inbox { message_id }) => {
+            return Ok(
+                json!({"status": "responded", "callback_id": cb_id, "message_id": message_id}),
+            )
+        }
+        Ok(Delivered::User) => "Response delivered to the asking user via SSE; no inbox message (users don't have one).",
+        Ok(Delivered::System) => "System callback resolved; no inbox delivery (system asker).",
+        Ok(Delivered::SyncSkill) => {
+            "Result delivered synchronously to the waiting caller; no inbox message."
+        }
+        Ok(Delivered::RecipientGone { asker_title }) => {
+            return Err(format!(
+                "Agent '{asker_title}' was terminated; response recorded on the callback but not delivered"
+            )
+            .into())
+        }
+        Err(e) => return Err(e.to_string().into()),
+    };
+    Ok(json!({"status": "responded", "callback_id": cb_id, "note": note}))
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -379,75 +300,113 @@ mod tests {
     #[test]
     fn description_leads_with_cost_and_redirects_to_ask_agent() {
         let desc = tool().description.unwrap_or_default();
-        assert!(
-            desc.contains("one-per-turn"),
-            "send_message description must surface the inbox serialization cost"
-        );
-        assert!(
-            desc.contains("serialize"),
-            "send_message description must name the parallel-send_message serialization"
-        );
-        assert!(
-            desc.contains("ask_agent"),
-            "send_message description must redirect to ask_agent for read-only queries"
-        );
-        assert!(
-            desc.contains("permanent history"),
-            "send_message description must surface the target-history cost"
-        );
-        assert!(
-            desc.contains("priority=true") && desc.contains("interrupts"),
-            "send_message description must explain the priority flag's interrupt semantics"
-        );
-        assert!(
-            desc.contains("urgent ask"),
-            "send_message description must surface the priority+request_callback combo"
-        );
-        assert!(
-            desc.contains("IDs match first"),
-            "send_message description must state ID-first recipient resolution"
-        );
+        for needle in [
+            "one-per-turn",
+            "serialize",
+            "ask_agent",
+            "permanent history",
+            "priority=true",
+            "interrupts",
+            "urgent ask",
+            "IDs match first",
+        ] {
+            assert!(desc.contains(needle), "description lost {needle:?}");
+        }
     }
 
     #[tokio::test]
     async fn recipient_resolution_accepts_exact_ids_and_unique_titles() {
-        use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
-
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(
-                SqliteConnectOptions::new()
-                    .filename(":memory:")
-                    .create_if_missing(true)
-                    .foreign_keys(true),
-            )
-            .await
-            .expect("in-memory database");
-        db::run_migrations(&pool).await.expect("migrations");
-        let recipient = db::create_agent(&pool, db::NewAgent::new("recipient"))
-            .await
-            .expect("recipient");
-
+        let pool = crate::test_support::pool().await;
+        let recipient = crate::test_support::agent(&pool, "recipient").await;
         let duplicate = db::create_agent(&pool, db::NewAgent::new("recipient"))
             .await
             .expect_err("active persistent titles must remain unique");
+        let duplicate = duplicate.to_string().to_lowercase();
         assert!(
-            format!("{duplicate}").to_lowercase().contains("unique")
-                || format!("{duplicate}").to_lowercase().contains("constraint"),
+            duplicate.contains("unique") || duplicate.contains("constraint"),
             "title uniqueness makes title resolution deterministic"
         );
-
         for recipient_ref in [recipient.title.as_str(), recipient.id.as_str()] {
-            let resolved = resolve_recipient(&pool, recipient_ref)
-                .await
-                .expect("recipient lookup");
-            let Resolved::Found(agent) = resolved else {
+            let Resolved::Found(agent) = resolve_recipient(&pool, recipient_ref).await.unwrap()
+            else {
                 panic!("recipient must resolve");
             };
-            assert_eq!(
-                agent.id, recipient.id,
-                "exact title and UUID must resolve the recipient"
-            );
+            assert_eq!(agent.id, recipient.id, "{recipient_ref}");
+        }
+    }
+
+    #[tokio::test]
+    async fn request_callback_announces_the_ask_and_clamps_its_expected_wait() {
+        let pool = crate::test_support::pool().await;
+        let sender = crate::test_support::agent(&pool, "asker").await;
+        let recipient = crate::test_support::agent(&pool, "answerer").await;
+        let rig = crate::tools::test_rig::Rig::new(&pool);
+        let mut events = rig.events.subscribe();
+        let args = json!({"to_agent": recipient.id, "payload": "hi", "request_callback": true});
+        let out = exec(&rig.ctx(&sender.id), &args).await.unwrap();
+        assert_eq!(
+            serde_json::to_value(events.try_recv().unwrap()).unwrap(),
+            json!({
+                "type": "callback_created",
+                "id": out["callback_id"],
+                "from": sender.id,
+                "to": recipient.id
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(events.try_recv().unwrap()).unwrap()["type"],
+            "message_sent"
+        );
+
+        let ping = rig.config.tools.callback_ping_interval_secs;
+        for (requested, stored) in [
+            (None, ping),
+            (Some(ping - 1), ping),
+            (Some(ping + 1), ping + 1),
+        ] {
+            let mut args = args.clone();
+            args["expected_wait_secs"] = json!(requested);
+            let out = exec(&rig.ctx(&sender.id), &args).await.unwrap();
+            let id = out["callback_id"].as_str().unwrap();
+            let callback = db::get_callback(&pool, id).await.unwrap().unwrap();
+            assert_eq!(callback.expected_wait_secs, stored as i64, "{requested:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_explicit_workstream_overrides_the_senders_tag() {
+        let pool = crate::test_support::pool().await;
+        let sender = crate::test_support::agent(&pool, "sender").await;
+        db::set_agent_workstream(&pool, &sender.id, Some("own"))
+            .await
+            .unwrap();
+        let recipient = crate::test_support::agent(&pool, "recipient").await;
+        let rig = crate::tools::test_rig::Rig::new(&pool);
+        for (workstream, stored) in [(None, "own"), (Some("other"), "other")] {
+            let args = json!({"to_agent": recipient.id, "payload": "hi", "workstream": workstream});
+            let out = exec(&rig.ctx(&sender.id), &args).await.unwrap();
+            let id = out["message_id"].as_str().unwrap();
+            let message = db::get_message(&pool, id).await.unwrap().unwrap();
+            assert_eq!(message.workstream.as_deref(), Some(stored));
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_attachments_are_refused() {
+        let pool = crate::test_support::pool().await;
+        let rig = crate::tools::test_rig::Rig::new(&pool);
+        for (attachments, expected) in [
+            (json!([1]), "attachments entries must be strings"),
+            (
+                json!("x"),
+                "attachments must be an array of file-path strings",
+            ),
+        ] {
+            let args = json!({"to_agent": "a", "payload": "hi", "attachments": attachments});
+            let Err(ToolError(error)) = exec(&rig.ctx("sender"), &args).await else {
+                panic!("{attachments} must be refused");
+            };
+            assert_eq!(error, expected);
         }
     }
 
@@ -455,19 +414,17 @@ mod tests {
     /// executor delivers its turn output too. The refusal states the rule.
     #[test]
     fn a_fork_is_refused_only_for_the_ask_it_was_forked_to_answer() {
-        match reject_fork_answer(Some("parent"), Some("cb-spawn"), "cb-spawn") {
-            Some(ToolResult::Error(msg)) => assert!(
-                msg.contains("your reply text answers it"),
-                "the refusal must teach the replacement, got: {msg}"
-            ),
-            _ => panic!("a fork must not resolve its own spawn callback by tool"),
-        }
+        let Err(ToolError(msg)) = reject_fork_answer(Some("parent"), Some("cb-spawn"), "cb-spawn")
+        else {
+            panic!("a fork must not resolve its own spawn callback by tool");
+        };
+        assert!(msg.contains("your reply text answers it"), "{msg}");
         assert!(
-            reject_fork_answer(Some("parent"), Some("cb-spawn"), "cb-from-my-child").is_none(),
+            reject_fork_answer(Some("parent"), Some("cb-spawn"), "cb-from-my-child").is_ok(),
             "a fork still owes callbacks it took on from its own children"
         );
         assert!(
-            reject_fork_answer(None, None, "cb-any").is_none(),
+            reject_fork_answer(None, None, "cb-any").is_ok(),
             "persistent agents keep answering their asks via send_message"
         );
     }

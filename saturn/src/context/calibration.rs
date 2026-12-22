@@ -1,15 +1,7 @@
-//! Real provider prompt tokens per token Saturn counts (cl100k).
-//!
-//! Windows, thresholds and tails are provider tokens, but no Claude tokenizer
-//! is available, so Saturn counts cl100k and scales by the ratio the provider
-//! reported for the last request it sent for the same agent and model
-//! (`usage.prompt_tokens` ÷ Saturn's count of that request), on every adapter
-//! whose usage covers the whole prompt ([`calibrates_from_usage`]). Before any
-//! reading, Claude models assume a conservative ratio on any adapter; every
-//! other model keeps the plain cl100k count. Readings persist per agent in `settings`
-//! (`token_ratio:<agent id>`), so a restart doesn't fall back to the default.
-//! Ephemeral forks share their parent's history, so they start from the
-//! parent's reading and never store their own.
+//! Provider prompt tokens per cl100k token Saturn counts, read from the last
+//! request's `usage.prompt_tokens` for the same agent and model. Readings
+//! persist per agent in `settings` (`token_ratio:<agent id>`); forks start
+//! from their parent's reading and never store their own.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -18,17 +10,13 @@ use std::sync::{Arc, LazyLock, Mutex};
 /// Ratio assumed for Claude models before the provider reports usage.
 pub const CLAUDE_DEFAULT_RATIO: f64 = 2.0;
 
-/// Readings below this are treated as misreported (e.g. a gateway omitting
-/// cached tokens) and ignored rather than shrinking the counted budget.
+/// Lower readings are misreports (e.g. a gateway omitting cached tokens).
 const MIN_PLAUSIBLE_RATIO: f64 = 0.5;
-
-/// Upper bound for a reading.
 const MAX_RATIO: f64 = 3.0;
-
 /// Readings that move less than this aren't rewritten to the database.
 const PERSIST_DELTA: f64 = 0.01;
 
-/// Last reading per agent: (model, ratio). Outlives the per-turn context.
+/// Last reading per agent: (model, ratio).
 static READINGS: LazyLock<Mutex<HashMap<String, (String, f64)>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -37,8 +25,7 @@ pub fn reading_agent(agent: &crate::db::Agent) -> &str {
     agent.ephemeral_parent_id.as_deref().unwrap_or(&agent.id)
 }
 
-/// The ratio `model` starts from before its first reading: Claude's tokenizer
-/// yields up to ~2x cl100k whichever adapter or vendor spelling reaches it.
+/// Before a reading: Claude's tokenizer yields up to ~2x cl100k on any adapter.
 pub fn default_ratio(model: &str) -> f64 {
     if crate::config::is_claude_model(model) {
         CLAUDE_DEFAULT_RATIO
@@ -47,30 +34,9 @@ pub fn default_ratio(model: &str) -> f64 {
     }
 }
 
-/// Whether `model`'s adapter reports the whole prompt, cached tokens
-/// included, as genai's streamed `usage.prompt_tokens`, so its readings can
-/// calibrate. Capturing usage adds `stream_options.include_usage` to
-/// OpenAI-protocol requests; the other adapters report it unasked.
-///
-/// - Anthropic and MiniMax (Anthropic protocol), and Vertex's Anthropic
-///   publisher: `input_tokens + cache_creation_input_tokens +
-///   cache_read_input_tokens`.
-/// - Gemini and Vertex's Google publisher: `promptTokenCount` (includes
-///   `cachedContentTokenCount`) + `toolUsePromptTokenCount`; Gemini
-///   Interactions: `total_input_tokens` + tool-use tokens.
-/// - OpenAI Responses (incl. Codex login): `input_tokens` (includes cached).
-/// - OpenAI chat protocol (OpenAI, OpenRouter, Groq via `x_groq.usage`,
-///   DeepSeek, xAI, Mistral, Together, Fireworks, Kimi/Moonshot, Z.ai/BigModel,
-///   GitHub Copilot and the other OpenAI-compatible gateways, incl. custom
-///   `openai::` providers): `prompt_tokens` (includes `cached_tokens`).
-/// - Cohere: `tokens.input_tokens`.
-///
-/// Excluded (no readings; the model keeps its default ratio):
-/// - Bedrock: genai maps `prompt_tokens` to `inputTokens`, which omits
-///   `cacheReadInputTokens`/`cacheWriteInputTokens`.
-/// - Ollama and Ollama Cloud: `prompt_eval_count` depends on the server
-///   version and KV-cache reuse, so a cached prefix can go uncounted.
-/// - Any adapter not listed.
+/// Whether `model`'s adapter reports the whole prompt, cached tokens included,
+/// as `usage.prompt_tokens`. Bedrock omits cache reads/writes and Ollama's
+/// count depends on KV-cache reuse, so they keep the default ratio.
 pub fn calibrates_from_usage(model: &str) -> bool {
     use genai::adapter::AdapterKind as Kind;
     matches!(
@@ -110,8 +76,7 @@ pub fn calibrates_from_usage(model: &str) -> bool {
     )
 }
 
-/// A turn's ratio, shared by its budget checks and updated after every
-/// response that reports usage.
+/// A turn's ratio, updated after every response that reports usage.
 #[derive(Clone, Debug)]
 pub struct TokenRatio(Arc<AtomicU64>);
 
@@ -132,8 +97,7 @@ impl TokenRatio {
         Self::new(reading(agent_id, model).unwrap_or_else(|| default_ratio(model)))
     }
 
-    /// Adopt the agent's persisted reading for `model` when this process has
-    /// none yet (first turn after a restart).
+    /// Adopts the persisted reading when this process has none (after a restart).
     pub async fn restore(&self, pool: &sqlx::SqlitePool, agent_id: &str, model: &str) {
         if reading(agent_id, model).is_some() {
             return;
@@ -170,10 +134,9 @@ impl TokenRatio {
         (counted as f64 * self.get()).ceil() as usize
     }
 
-    /// Record the provider's prompt size for a request Saturn counted at
-    /// `counted`. Stored and persisted under `agent_id` when it moved; `None`
-    /// (an ephemeral fork) only updates this turn. Returns the ratio now in
-    /// effect, or `None` when the reading was ignored as implausible.
+    /// Records `real` provider tokens for a request counted at `counted`;
+    /// persists under `agent_id` when it moved (`None`, a fork: this turn only).
+    /// Returns the ratio now in effect, or `None` when ignored as implausible.
     pub async fn record(
         &self,
         pool: &sqlx::SqlitePool,
@@ -234,15 +197,7 @@ mod tests {
 
     #[tokio::test]
     async fn readings_scale_budgets_and_persist_per_agent_and_model() {
-        let options = sqlx::sqlite::SqliteConnectOptions::new()
-            .filename(":memory:")
-            .create_if_missing(true);
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(options)
-            .await
-            .unwrap();
-        crate::db::run_migrations(&pool).await.unwrap();
+        let pool = crate::test_support::pool().await;
         let agent = "calibration-unit-agent";
         let opus = "anthropic::claude-opus-5-5";
         let ratio = TokenRatio::for_agent(agent, opus);

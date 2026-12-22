@@ -154,7 +154,7 @@ pub(super) async fn resolve_user(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+    use crate::test_support::pool;
 
     proptest::proptest! {
         #[test]
@@ -169,21 +169,6 @@ mod tests {
         }
     }
 
-    async fn pool() -> SqlitePool {
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(
-                SqliteConnectOptions::new()
-                    .filename(":memory:")
-                    .create_if_missing(true)
-                    .foreign_keys(true),
-            )
-            .await
-            .expect("in-memory database");
-        db::run_migrations(&pool).await.expect("migrations");
-        pool
-    }
-
     async fn insert_agent(pool: &SqlitePool, id: &str, title: &str) {
         let a = db::create_agent(pool, db::NewAgent::new(title))
             .await
@@ -196,12 +181,22 @@ mod tests {
             .expect("re-id agent");
     }
 
-    async fn agent_id(pool: &SqlitePool, reference: &str) -> Result<String, String> {
-        match resolve_agent(pool, reference).await.expect("lookup") {
-            Resolved::Found(a) => Ok(a.id),
+    fn found<T>(resolved: Resolved<T>, id: impl Fn(T) -> String) -> Result<String, String> {
+        match resolved {
+            Resolved::Found(row) => Ok(id(row)),
             Resolved::NotFound => Err("not found".into()),
             Resolved::Ambiguous(msg) => Err(msg),
         }
+    }
+
+    async fn agent_id(pool: &SqlitePool, reference: &str) -> Result<String, String> {
+        let resolved = resolve_agent(pool, reference).await.expect("lookup");
+        found(resolved, |a| a.id)
+    }
+
+    async fn user_id(pool: &SqlitePool, reference: &str) -> Result<String, String> {
+        let resolved = resolve_user(pool, reference).await.expect("lookup");
+        found(resolved, |u| u.id)
     }
 
     #[tokio::test]
@@ -283,31 +278,12 @@ mod tests {
     #[tokio::test]
     async fn users_resolve_by_id_prefix_and_name() {
         let pool = pool().await;
-        db::ensure_system_user(&pool).await.unwrap();
         let alice = db::create_user(&pool, "Alice").await.unwrap();
         let bob = db::create_user(&pool, "Bob").await.unwrap();
-        let user_id = |r: Resolved<User>| match r {
-            Resolved::Found(u) => Ok(u.id),
-            Resolved::NotFound => Err("not found".to_string()),
-            Resolved::Ambiguous(m) => Err(m),
-        };
-        let resolve = |s: String| {
-            let pool = pool.clone();
-            async move { resolve_user(&pool, &s).await.unwrap() }
-        };
-        assert_eq!(user_id(resolve(alice.id.clone()).await).unwrap(), alice.id);
-        assert_eq!(
-            user_id(resolve(alice.id[..8].into()).await).unwrap(),
-            alice.id
-        );
-        assert_eq!(user_id(resolve("Bob".into()).await).unwrap(), bob.id);
-        assert_eq!(
-            user_id(resolve("system".into()).await).unwrap_err(),
-            "not found"
-        );
-        assert_eq!(
-            user_id(resolve("Carol".into()).await).unwrap_err(),
-            "not found"
-        );
+        assert_eq!(user_id(&pool, &alice.id).await.unwrap(), alice.id);
+        assert_eq!(user_id(&pool, &alice.id[..8]).await.unwrap(), alice.id);
+        assert_eq!(user_id(&pool, "Bob").await.unwrap(), bob.id);
+        assert_eq!(user_id(&pool, "system").await.unwrap_err(), "not found");
+        assert_eq!(user_id(&pool, "Carol").await.unwrap_err(), "not found");
     }
 }

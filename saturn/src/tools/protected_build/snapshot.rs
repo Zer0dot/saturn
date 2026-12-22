@@ -418,6 +418,11 @@ mod tests {
         tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap()
     }
 
+    /// Stages `project` under `ws` with no protected paths.
+    fn staged(ws: &Path, project: &str, kind: Kind) -> Result<Inputs, &'static str> {
+        stage(ws, Path::new(project), &ProtectedPaths::default(), kind)
+    }
+
     #[test]
     fn intermediate_links_and_moved_pins_are_not_accepted() {
         let ws = workspace();
@@ -426,13 +431,7 @@ mod tests {
         let test = dir.join("test.py");
         fs::write(&test, "pass").unwrap();
         symlink(&dir, ws.path().join("alias")).unwrap();
-        assert!(stage(
-            ws.path(),
-            Path::new("alias"),
-            &ProtectedPaths::default(),
-            Kind::Python
-        )
-        .is_err());
+        assert!(staged(ws.path(), "alias", Kind::Python).is_err());
         let root = platform::root(ws.path()).unwrap();
         let pin = platform::pin(&root, Path::new("nested/test.py")).unwrap();
         assert!(platform::matches_path(&pin, &test));
@@ -450,8 +449,7 @@ mod tests {
             fs::create_dir(root.join(cache)).unwrap();
             fs::write(root.join(cache).join("output"), "cache").unwrap();
         }
-        let protected = ProtectedPaths::default();
-        let snapshot = stage(root, Path::new(""), &protected, Kind::Python).unwrap();
+        let snapshot = staged(root, "", Kind::Python).unwrap();
         fs::write(root.join("test_me.py"), "changed").unwrap();
         assert!(snapshot.has_file("test_me.py"));
         assert!(!snapshot.has_file("./test_me.py"));
@@ -470,14 +468,7 @@ mod tests {
     fn archive_preserves_empty_dirs_and_rejects_ambiguous_or_overlong_paths() {
         let ws = workspace();
         fs::create_dir(ws.path().join("empty")).unwrap();
-        let snapshot = || {
-            stage(
-                ws.path(),
-                Path::new(""),
-                &ProtectedPaths::default(),
-                Kind::Python,
-            )
-        };
+        let snapshot = || staged(ws.path(), "", Kind::Python);
         let inputs = snapshot().unwrap();
         assert!(!inputs.has_file("empty"));
         let mut archive = tar::Archive::new(inputs.archive.as_slice());
@@ -534,14 +525,7 @@ mod tests {
         fs::create_dir_all(project.join("tests")).unwrap();
         fs::write(project.join("Cargo.toml"), PACKAGE).unwrap();
         fs::write(project.join("tests/pass.rs"), "#[test] fn passes() {}").unwrap();
-        let snapshot = || {
-            stage(
-                ws.path(),
-                Path::new("one"),
-                &ProtectedPaths::default(),
-                Kind::Cargo,
-            )
-        };
+        let snapshot = || staged(ws.path(), "one", Kind::Cargo);
         assert!(snapshot().is_ok());
         for name in [
             "one/tests/config.rs",
@@ -582,13 +566,7 @@ mod tests {
         for file in ["src/lib.rs", "build.rs", "Cargo.lock"] {
             fs::write(project.join(file), "").unwrap();
         }
-        let snapshot = stage(
-            ws.path(),
-            Path::new("one"),
-            &ProtectedPaths::default(),
-            Kind::Cargo,
-        )
-        .unwrap();
+        let snapshot = staged(ws.path(), "one", Kind::Cargo).unwrap();
         assert!(snapshot.has_file("Cargo.lock"));
         assert!(!snapshot.has_file("lib.rs"));
         assert!(!snapshot.has_file("src/lib.rs"));
@@ -616,16 +594,7 @@ mod tests {
             "[dependencies]\na='1'",
         ] {
             fs::write(project.join("Cargo.toml"), format!("{PACKAGE}{extra}")).unwrap();
-            assert_eq!(
-                stage(
-                    ws.path(),
-                    Path::new("one"),
-                    &ProtectedPaths::default(),
-                    Kind::Cargo
-                )
-                .unwrap_err(),
-                MANIFEST
-            );
+            assert_eq!(staged(ws.path(), "one", Kind::Cargo).unwrap_err(), MANIFEST);
         }
     }
 
@@ -637,14 +606,7 @@ mod tests {
         let file = src.join("test.py");
         let outside = ws.path().join("outside");
         fs::write(&outside, "pass").unwrap();
-        let stage_src = || {
-            stage(
-                ws.path(),
-                Path::new("src"),
-                &ProtectedPaths::default(),
-                Kind::Python,
-            )
-        };
+        let stage_src = || staged(ws.path(), "src", Kind::Python);
         symlink(&outside, &file).unwrap();
         assert!(stage_src().is_err());
         fs::remove_file(&file).unwrap();
@@ -667,7 +629,7 @@ mod tests {
             fs::create_dir(ws.path().join(&name)).unwrap();
             fs::create_dir(ws.path().join(format!(".{name}"))).unwrap();
             for project in [format!("{name}/.."), format!(".{name}"), ws.path().join(&name).display().to_string()] {
-                proptest::prop_assert!(stage(ws.path(),Path::new(&project),&ProtectedPaths::default(),Kind::Python).is_err());
+                proptest::prop_assert!(staged(ws.path(), &project, Kind::Python).is_err());
             }
         }
     }

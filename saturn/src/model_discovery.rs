@@ -139,13 +139,9 @@ pub fn id_matches_model(id: &str, name: &str) -> bool {
         .is_some_and(|d| d.len() == 8 && d.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// `find_discovered` extended to dated snapshots: exact id wins, else the
-/// newest `<name>-YYYYMMDD` entry (date order, independent of API order).
-///
-/// Takes a *resolved* model string, which `[models.*]` entries and operator
-/// pins spell `adapter::model_name`. Discovered ids are bare for Anthropic but
-/// namespaced for Gemini/OpenAI/DeepSeek, so the full name is tried before
-/// the stripped one — stripping first would make every namespaced id look undiscovered.
+/// `find_discovered` extended to dated snapshots (exact id wins, else the
+/// newest `<name>-YYYYMMDD`). Discovered ids are bare for Anthropic but
+/// namespaced elsewhere, so the full resolved name is tried before the bare one.
 pub fn find_discovered_for_model<'a>(
     models: &'a [DiscoveredModel],
     name: &str,
@@ -194,212 +190,6 @@ pub fn seeded_max_output_tokens(
         .and_then(|m| m.max_output_tokens)
         .and_then(cap)
         .or_else(|| crate::config::builtin_max_output_tokens(resolved_model))
-}
-
-#[cfg(test)]
-mod meta_tests {
-    use super::DiscoveryMeta;
-
-    fn ids(values: &[&str]) -> Vec<String> {
-        values.iter().map(|v| v.to_string()).collect()
-    }
-
-    #[test]
-    fn first_run_marks_nothing_new_then_changes_mark_only_additions() {
-        let first = DiscoveryMeta::advance(None, &[], &ids(&["a", "b"]), 10, |_| true);
-        assert!(first.new_models.is_empty());
-        assert_eq!(first.seen, ids(&["a", "b"]));
-        assert_eq!(first.discovered_at, 10);
-
-        let second = DiscoveryMeta::advance(
-            Some(&first),
-            &ids(&["a", "b"]),
-            &ids(&["c", "a"]),
-            20,
-            |_| true,
-        );
-        assert_eq!(second.new_models, ids(&["c"]));
-        assert_eq!(second.seen, ids(&["a", "b", "c"]));
-        assert_eq!(second.retired(&ids(&["c", "a"])), ids(&["b"]));
-
-        let unchanged = DiscoveryMeta::advance(
-            Some(&second),
-            &ids(&["c", "a"]),
-            &ids(&["a", "c"]),
-            30,
-            |_| true,
-        );
-        assert_eq!(
-            unchanged.new_models,
-            ids(&["c"]),
-            "an unchanged rerun keeps marks"
-        );
-        assert_eq!(unchanged.discovered_at, 30);
-    }
-
-    #[test]
-    fn legacy_slice_without_meta_counts_as_seen() {
-        let meta = DiscoveryMeta::advance(None, &ids(&["old"]), &ids(&["new"]), 5, |_| true);
-        assert_eq!(meta.new_models, ids(&["new"]));
-        assert_eq!(meta.retired(&ids(&["new"])), ids(&["old"]));
-    }
-
-    #[test]
-    fn seen_drops_unlisted_ids_the_caller_no_longer_keeps() {
-        let first =
-            DiscoveryMeta::advance(None, &[], &ids(&["kept", "gone", "stay"]), 1, |_| false);
-        let next = DiscoveryMeta::advance(
-            Some(&first),
-            &ids(&["kept", "gone", "stay"]),
-            &ids(&["stay"]),
-            2,
-            |id| id == "kept",
-        );
-        assert_eq!(next.seen, ids(&["kept", "stay"]));
-        assert_eq!(next.retired(&ids(&["stay"])), ids(&["kept"]));
-    }
-}
-
-#[cfg(test)]
-mod namespace_tests {
-    use super::*;
-
-    fn discovered(id: &str, provider: ProviderName) -> DiscoveredModel {
-        DiscoveredModel {
-            id: id.to_string(),
-            display_name: id.to_string(),
-            provider,
-            max_input_tokens: Some(1_000_000),
-            max_output_tokens: Some(64_000),
-            supports_thinking: None,
-        }
-    }
-
-    #[test]
-    fn lookup_resolves_bare_and_namespaced_discovered_ids() {
-        // Anthropic discovers bare ids while pins spell `adapter::name`, and
-        // Gemini discovers namespaced ones. Matching only one spelling leaves
-        // the other looking undiscovered — no window, no output cap.
-        let models = vec![
-            discovered("claude-opus-4-8", ProviderName::Anthropic),
-            discovered("gemini::gemini-3.7-flash", ProviderName::Gemini),
-        ];
-        for name in [
-            "claude-opus-4-8",
-            "anthropic::claude-opus-4-8",
-            "gemini::gemini-3.7-flash",
-        ] {
-            assert!(
-                find_discovered_for_model(&models, name).is_some(),
-                "{name} must resolve"
-            );
-        }
-        assert!(find_discovered_for_model(&models, "anthropic::other").is_none());
-    }
-}
-
-#[cfg(test)]
-mod reported_modality_tests {
-    use super::*;
-    use crate::media_capabilities::Modalities;
-
-    fn flags(image: Option<bool>, pdf: Option<bool>, audio: Option<bool>) -> Modalities {
-        Modalities { image, pdf, audio }
-    }
-
-    #[test]
-    fn each_documented_listing_shape_parses() {
-        let cases = [
-            (
-                serde_json::json!({"id": "anthropic/claude-sonnet-4.5",
-                    "architecture": {"input_modalities": ["text", "image", "file"]}}),
-                Some(flags(Some(true), Some(true), Some(false))),
-            ),
-            (
-                serde_json::json!({"id": "deepseek-v4-pro",
-                    "input_modalities": ["text", "image"], "output_modalities": ["text"]}),
-                Some(flags(Some(true), Some(false), Some(false))),
-            ),
-            (
-                serde_json::json!({"id": "grok-x", "input_modalities": ["text", "Audio"]}),
-                Some(flags(Some(false), Some(false), Some(true))),
-            ),
-            (
-                serde_json::json!({"id": "claude-opus-4-8", "capabilities": {
-                    "image_input": {"supported": true}, "pdf_input": {"supported": false}}}),
-                Some(flags(Some(true), Some(false), None)),
-            ),
-            (
-                serde_json::json!({"id": "voxtral-small",
-                    "capabilities": {"vision": false, "audio": true, "ocr": false}}),
-                Some(flags(Some(false), None, None)),
-            ),
-            (
-                serde_json::json!({"id": "kimi-k3", "supports_image_in": true,
-                    "supports_video_in": false}),
-                Some(flags(Some(true), None, None)),
-            ),
-            (
-                serde_json::json!({"id": "subq-savant-1.4", "name": "SubQ Savant 1.4",
-                    "object": "model", "created": 0, "owned_by": "subquadratic"}),
-                None,
-            ),
-            (
-                serde_json::json!({"id": "claude-quiet-1", "capabilities": null}),
-                None,
-            ),
-        ];
-        for (model, expected) in cases {
-            assert_eq!(reported_modalities(&model), expected, "{model}");
-        }
-    }
-}
-
-#[cfg(test)]
-mod deepseek_tests {
-    use super::*;
-
-    #[test]
-    fn parses_openai_shaped_page_into_namespaced_models() {
-        let body = r#"{
-            "object": "list",
-            "data": [
-                {"id": "deepseek-chat", "object": "model", "created": 1700000000, "owned_by": "deepseek"},
-                {"id": "deepseek-reasoner", "object": "model", "created": 1700000001, "owned_by": "deepseek"}
-            ]
-        }"#;
-        let page: DeepSeekPage = serde_json::from_str(body).unwrap();
-        let models: Vec<DiscoveredModel> =
-            page.data.into_iter().map(|m| m.into_discovered()).collect();
-
-        assert_eq!(models.len(), 2);
-        // Namespaced so the id is the dispatchable genai name, like Gemini.
-        assert_eq!(models[0].id, "deepseek::deepseek-chat");
-        assert_eq!(models[0].display_name, "deepseek-chat");
-        assert_eq!(models[0].provider, ProviderName::DeepSeek);
-        // The wire shape carries no token limits; they stay unset.
-        assert_eq!(models[0].max_input_tokens, None);
-        assert_eq!(models[0].max_output_tokens, None);
-        assert_eq!(models[1].id, "deepseek::deepseek-reasoner");
-    }
-
-    #[test]
-    fn deepseek_page_without_data_parses_as_empty() {
-        // A 200 whose body omits `data` must not error; the refresh layer
-        // treats an empty fetch as "keep the previous set".
-        let page: DeepSeekPage = serde_json::from_str(r#"{"object":"list"}"#).unwrap();
-        assert!(page.data.is_empty());
-    }
-
-    #[test]
-    fn supports_discovery_and_url_cover_deepseek() {
-        assert!(supports_discovery(ProviderName::DeepSeek));
-        let config = crate::config::Config::default();
-        assert_eq!(
-            discovery_url(&config, ProviderName::DeepSeek),
-            Some("https://api.deepseek.com/v1/models")
-        );
-    }
 }
 
 #[derive(Deserialize)]
@@ -497,32 +287,29 @@ impl GeminiPageModel {
     }
 }
 
-/// DeepSeek's Models API is OpenAI-shaped: `{"object":"list","data":[…]}`,
-/// unpaginated, with no display-name or token-limit fields.
+/// OpenAI and DeepSeek listings: `{"object":"list","data":[…]}`, unpaginated,
+/// with no display-name or token-limit fields.
 #[derive(Deserialize)]
-struct DeepSeekPage {
+struct OpenAiShapedPage {
     #[serde(default)]
-    data: Vec<DeepSeekPageModel>,
+    data: Vec<ListedModel>,
 }
 
 #[derive(Deserialize)]
-struct DeepSeekPageModel {
+struct ListedModel {
     id: String,
     #[serde(flatten)]
     rest: serde_json::Value,
 }
 
-impl DeepSeekPageModel {
-    fn into_discovered(self) -> DiscoveredModel {
+impl ListedModel {
+    fn into_deepseek(self) -> DiscoveredModel {
         let bare = self.id;
         DiscoveredModel {
             // Namespaced so the id doubles as the dispatchable genai name.
             id: format!("deepseek::{bare}"),
-            // The wire shape has no display name; the bare id is the label.
             display_name: bare,
             provider: ProviderName::DeepSeek,
-            // No context-window/output fields in the response; the effective
-            // context config falls back to the global `[context]` section.
             max_input_tokens: None,
             max_output_tokens: None,
             supports_thinking: None,
@@ -644,9 +431,8 @@ pub(crate) fn reported_modalities(
     (!report.is_unset()).then_some(report)
 }
 
-/// Fetch the full model list from `base_url`, following `after_id`/`has_more`
-/// pagination to exhaustion. Any failed page fails the whole fetch, so a
-/// partial or malformed response can never replace the persisted set.
+/// Anthropic models from `base_url`, following `after_id`/`has_more`. Every
+/// fetcher is all-or-nothing: one bad page can never replace the persisted set.
 pub async fn fetch_anthropic_models(
     base_url: &str,
     api_key: &str,
@@ -695,9 +481,7 @@ pub async fn fetch_anthropic_listing(base_url: &str, api_key: &str) -> Result<Fe
     Err(format!("models API pagination exceeded {MAX_PAGES} pages"))
 }
 
-/// Fetch the Gemini model list from `base_url`, following `nextPageToken` to
-/// exhaustion and keeping only agent-capable models. Same all-or-nothing
-/// contract as the Anthropic fetch: one bad page fails the whole refresh.
+/// Agent-capable Gemini models from `base_url`, following `nextPageToken`.
 pub async fn fetch_gemini_models(
     base_url: &str,
     api_key: &str,
@@ -738,10 +522,7 @@ pub async fn fetch_gemini_models(
     Err(format!("models API pagination exceeded {MAX_PAGES} pages"))
 }
 
-/// Fetch the DeepSeek model list from `base_url`. The endpoint is
-/// OpenAI-shaped and unpaginated, so one request is the whole list; the key
-/// rides `Authorization: Bearer`, never the query string. Same all-or-nothing
-/// contract as the other fetchers: any failure keeps the persisted set.
+/// DeepSeek models from `base_url` (one unpaginated request).
 pub async fn fetch_deepseek_models(
     base_url: &str,
     api_key: &str,
@@ -754,11 +535,11 @@ pub async fn fetch_deepseek_models(
 /// [`fetch_deepseek_models`] plus each id's reported `input_modalities`.
 pub async fn fetch_deepseek_listing(base_url: &str, api_key: &str) -> Result<Fetched, String> {
     let req = discovery_client()?.get(base_url).bearer_auth(api_key);
-    let page: DeepSeekPage = fetch_page(req).await?;
+    let page: OpenAiShapedPage = fetch_page(req).await?;
     let mut out = Fetched::default();
     for m in page.data {
         let report = reported_modalities(&m.rest);
-        let model = m.into_discovered();
+        let model = m.into_deepseek();
         if find_discovered(&out.models, &model.id).is_none() {
             if let Some(report) = report {
                 out.reports.insert(model.id.clone(), report);
@@ -767,17 +548,6 @@ pub async fn fetch_deepseek_listing(base_url: &str, api_key: &str) -> Result<Fet
         }
     }
     Ok(out)
-}
-
-#[derive(Deserialize)]
-struct OpenAiPage {
-    #[serde(default)]
-    data: Vec<OpenAiPageModel>,
-}
-
-#[derive(Deserialize)]
-struct OpenAiPageModel {
-    id: String,
 }
 
 /// Whether an OpenAI-listed model can back an agent over Chat Completions.
@@ -869,17 +639,15 @@ fn push_openai_model(out: &mut DiscoveredModels, wire: &str, bare: &str) {
     }
 }
 
-/// Fetch the OpenAI model list from `base_url` (single unpaginated response).
-/// Existing Chat-compatible rows remain available; documented eligible
-/// models also get a Responses row. The list exposes ids, not capabilities,
-/// so eligibility is a conservative positive family list.
+/// OpenAI models from `base_url` (one unpaginated request): Chat-capable ids
+/// get an `openai::` row, documented Responses-capable ids an `openai_resp::` row.
 pub async fn fetch_openai_models(
     base_url: &str,
     api_key: &str,
 ) -> Result<DiscoveredModels, String> {
     // Key rides the header, never the URL: logged URLs would leak it.
     let req = discovery_client()?.get(base_url).bearer_auth(api_key);
-    let page: OpenAiPage = fetch_page(req).await?;
+    let page: OpenAiShapedPage = fetch_page(req).await?;
 
     let mut out: DiscoveredModels = Vec::new();
     for m in page.data {
@@ -930,17 +698,10 @@ static COMMIT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// Held across a provider's fetch so a stale result can't land after a
 /// fresher one; per-provider so one slow fetch can't stall a sibling.
 fn refresh_lock(provider: ProviderName) -> Option<&'static tokio::sync::Mutex<()>> {
-    static ANTHROPIC: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    static GEMINI: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    static OPENAI: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    static DEEPSEEK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    match provider {
-        ProviderName::Anthropic => Some(&ANTHROPIC),
-        ProviderName::Gemini => Some(&GEMINI),
-        ProviderName::OpenAI => Some(&OPENAI),
-        ProviderName::DeepSeek => Some(&DEEPSEEK),
-        _ => None,
-    }
+    static LOCKS: [tokio::sync::Mutex<()>; DISCOVERY_PROVIDERS.len()] =
+        [const { tokio::sync::Mutex::const_new(()) }; DISCOVERY_PROVIDERS.len()];
+    let index = DISCOVERY_PROVIDERS.iter().position(|p| *p == provider)?;
+    Some(&LOCKS[index])
 }
 
 /// Fetch + persist + swap `provider`'s slice, emitting `models.updated` when
@@ -976,7 +737,10 @@ pub async fn refresh_provider_models(
             return Err(format!("{} has no discovery fetcher", other.as_str()));
         }
     };
-    let fetched = match fetch {
+    let Fetched {
+        models: fetched,
+        reports,
+    } = match fetch {
         Ok(listing) => listing,
         Err(e) => {
             tracing::warn!(
@@ -987,13 +751,7 @@ pub async fn refresh_provider_models(
             return Err(e);
         }
     };
-    let Fetched {
-        models: fetched,
-        reports,
-    } = fetched;
-
-    // Always taken after the provider lock — the fixed order is what keeps
-    // the two from deadlocking.
+    // Always after the provider lock: the fixed order prevents deadlock.
     let _commit = COMMIT_LOCK.lock().await;
 
     // A 200 whose body omits the models array parses as an empty success,
@@ -1033,33 +791,25 @@ pub async fn refresh_provider_models(
             (previous, Some(merged))
         }
     };
-    let Some(merged) = merged else {
-        if record_discovery(pool, provider, base_url, &previous, &fetched_ids, reports).await {
-            events::emit(
-                events,
-                SystemEvent::ModelsUpdated {
-                    provider: provider.as_str().to_string(),
-                },
-            );
+    let changed = merged.is_some();
+    if let Some(merged) = merged {
+        if let Err(e) = crate::db::set_discovered_models(pool, &merged).await {
+            tracing::warn!(error = %e, "Failed to persist discovered models; keeping previous set");
+            return Err(format!("failed to persist discovered models: {e}"));
         }
-        return Ok(false);
-    };
-    if let Err(e) = crate::db::set_discovered_models(pool, &merged).await {
-        tracing::warn!(error = %e, "Failed to persist discovered models; keeping previous set");
-        return Err(format!("failed to persist discovered models: {e}"));
+        *store.write().unwrap_or_else(|p| p.into_inner()) = merged;
     }
-    match store.write() {
-        Ok(mut guard) => *guard = merged,
-        Err(poisoned) => *poisoned.into_inner() = merged,
+    let reports_changed =
+        record_discovery(pool, provider, base_url, &previous, &fetched_ids, reports).await;
+    if changed || reports_changed {
+        events::emit(
+            events,
+            SystemEvent::ModelsUpdated {
+                provider: provider.as_str().to_string(),
+            },
+        );
     }
-    record_discovery(pool, provider, base_url, &previous, &fetched_ids, reports).await;
-    events::emit(
-        events,
-        SystemEvent::ModelsUpdated {
-            provider: provider.as_str().to_string(),
-        },
-    );
-    Ok(true)
+    Ok(changed)
 }
 
 /// Persist `provider`'s bookkeeping after a successful run; callers hold
@@ -1107,10 +857,8 @@ async fn record_discovery(
     changed
 }
 
-/// Startup wiring: seed the shared store from the persisted blob, then spawn
-/// a background refresh for every discovery-capable provider that has a key.
-/// Never blocks the caller; on refresh failure the persisted set stays
-/// authoritative.
+/// Seed the shared store from the persisted blob, then spawn a background
+/// refresh for every discovery-capable provider that has a key.
 pub async fn init_discovered_models(
     pool: &SqlitePool,
     config: &crate::config::Config,
@@ -1137,4 +885,208 @@ pub async fn init_discovered_models(
         });
     }
     Ok(store)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::media_capabilities::Modalities;
+
+    fn ids(values: &[&str]) -> Vec<String> {
+        values.iter().map(|v| v.to_string()).collect()
+    }
+
+    #[test]
+    fn every_discovery_provider_refreshes_under_its_own_lock() {
+        let locks: std::collections::HashSet<_> = DISCOVERY_PROVIDERS
+            .iter()
+            .map(|p| refresh_lock(*p).unwrap() as *const _)
+            .collect();
+        assert_eq!(locks.len(), DISCOVERY_PROVIDERS.len());
+        assert!(refresh_lock(ProviderName::Moonshot).is_none());
+    }
+
+    #[test]
+    fn first_run_marks_nothing_new_then_changes_mark_only_additions() {
+        let first = DiscoveryMeta::advance(None, &[], &ids(&["a", "b"]), 10, |_| true);
+        assert!(first.new_models.is_empty());
+        assert_eq!(first.seen, ids(&["a", "b"]));
+        assert_eq!(first.discovered_at, 10);
+
+        let second = DiscoveryMeta::advance(
+            Some(&first),
+            &ids(&["a", "b"]),
+            &ids(&["c", "a"]),
+            20,
+            |_| true,
+        );
+        assert_eq!(second.new_models, ids(&["c"]));
+        assert_eq!(second.seen, ids(&["a", "b", "c"]));
+        assert_eq!(second.retired(&ids(&["c", "a"])), ids(&["b"]));
+
+        let unchanged = DiscoveryMeta::advance(
+            Some(&second),
+            &ids(&["c", "a"]),
+            &ids(&["a", "c"]),
+            30,
+            |_| true,
+        );
+        assert_eq!(
+            unchanged.new_models,
+            ids(&["c"]),
+            "an unchanged rerun keeps marks"
+        );
+        assert_eq!(unchanged.discovered_at, 30);
+    }
+
+    #[test]
+    fn legacy_slice_without_meta_counts_as_seen() {
+        let meta = DiscoveryMeta::advance(None, &ids(&["old"]), &ids(&["new"]), 5, |_| true);
+        assert_eq!(meta.new_models, ids(&["new"]));
+        assert_eq!(meta.retired(&ids(&["new"])), ids(&["old"]));
+    }
+
+    #[test]
+    fn seen_drops_unlisted_ids_the_caller_no_longer_keeps() {
+        let first =
+            DiscoveryMeta::advance(None, &[], &ids(&["kept", "gone", "stay"]), 1, |_| false);
+        let next = DiscoveryMeta::advance(
+            Some(&first),
+            &ids(&["kept", "gone", "stay"]),
+            &ids(&["stay"]),
+            2,
+            |id| id == "kept",
+        );
+        assert_eq!(next.seen, ids(&["kept", "stay"]));
+        assert_eq!(next.retired(&ids(&["stay"])), ids(&["kept"]));
+    }
+
+    fn discovered(id: &str, provider: ProviderName) -> DiscoveredModel {
+        DiscoveredModel {
+            id: id.to_string(),
+            display_name: id.to_string(),
+            provider,
+            max_input_tokens: Some(1_000_000),
+            max_output_tokens: Some(64_000),
+            supports_thinking: None,
+        }
+    }
+
+    #[test]
+    fn lookup_resolves_bare_and_namespaced_discovered_ids() {
+        // Anthropic discovers bare ids while pins spell `adapter::name`, and
+        // Gemini discovers namespaced ones. Matching only one spelling leaves
+        // the other looking undiscovered — no window, no output cap.
+        let models = vec![
+            discovered("claude-opus-4-8", ProviderName::Anthropic),
+            discovered("gemini::gemini-3.7-flash", ProviderName::Gemini),
+        ];
+        for name in [
+            "claude-opus-4-8",
+            "anthropic::claude-opus-4-8",
+            "gemini::gemini-3.7-flash",
+        ] {
+            assert!(
+                find_discovered_for_model(&models, name).is_some(),
+                "{name} must resolve"
+            );
+        }
+        assert!(find_discovered_for_model(&models, "anthropic::other").is_none());
+    }
+
+    fn flags(image: Option<bool>, pdf: Option<bool>, audio: Option<bool>) -> Modalities {
+        Modalities { image, pdf, audio }
+    }
+
+    #[test]
+    fn each_documented_listing_shape_parses() {
+        let cases = [
+            (
+                serde_json::json!({"id": "anthropic/claude-sonnet-4.5",
+                    "architecture": {"input_modalities": ["text", "image", "file"]}}),
+                Some(flags(Some(true), Some(true), Some(false))),
+            ),
+            (
+                serde_json::json!({"id": "deepseek-v4-pro",
+                    "input_modalities": ["text", "image"], "output_modalities": ["text"]}),
+                Some(flags(Some(true), Some(false), Some(false))),
+            ),
+            (
+                serde_json::json!({"id": "grok-x", "input_modalities": ["text", "Audio"]}),
+                Some(flags(Some(false), Some(false), Some(true))),
+            ),
+            (
+                serde_json::json!({"id": "claude-opus-4-8", "capabilities": {
+                    "image_input": {"supported": true}, "pdf_input": {"supported": false}}}),
+                Some(flags(Some(true), Some(false), None)),
+            ),
+            (
+                serde_json::json!({"id": "voxtral-small",
+                    "capabilities": {"vision": false, "audio": true, "ocr": false}}),
+                Some(flags(Some(false), None, None)),
+            ),
+            (
+                serde_json::json!({"id": "kimi-k3", "supports_image_in": true,
+                    "supports_video_in": false}),
+                Some(flags(Some(true), None, None)),
+            ),
+            (
+                serde_json::json!({"id": "subq-savant-1.4", "name": "SubQ Savant 1.4",
+                    "object": "model", "created": 0, "owned_by": "subquadratic"}),
+                None,
+            ),
+            (
+                serde_json::json!({"id": "claude-quiet-1", "capabilities": null}),
+                None,
+            ),
+        ];
+        for (model, expected) in cases {
+            assert_eq!(reported_modalities(&model), expected, "{model}");
+        }
+    }
+
+    #[test]
+    fn parses_openai_shaped_page_into_namespaced_models() {
+        let body = r#"{
+            "object": "list",
+            "data": [
+                {"id": "deepseek-chat", "object": "model", "created": 1700000000, "owned_by": "deepseek"},
+                {"id": "deepseek-reasoner", "object": "model", "created": 1700000001, "owned_by": "deepseek"}
+            ]
+        }"#;
+        let page: OpenAiShapedPage = serde_json::from_str(body).unwrap();
+        let models: Vec<DiscoveredModel> = page
+            .data
+            .into_iter()
+            .map(ListedModel::into_deepseek)
+            .collect();
+
+        assert_eq!(models.len(), 2);
+        // Namespaced so the id is the dispatchable genai name, like Gemini.
+        assert_eq!(models[0].id, "deepseek::deepseek-chat");
+        assert_eq!(models[0].display_name, "deepseek-chat");
+        assert_eq!(models[0].provider, ProviderName::DeepSeek);
+        // The wire shape carries no token limits; they stay unset.
+        assert_eq!(models[0].max_input_tokens, None);
+        assert_eq!(models[0].max_output_tokens, None);
+        assert_eq!(models[1].id, "deepseek::deepseek-reasoner");
+    }
+
+    #[test]
+    fn deepseek_page_without_data_parses_as_empty() {
+        // A 200 whose body omits `data` must not error; the refresh layer
+        // treats an empty fetch as "keep the previous set".
+        let page: OpenAiShapedPage = serde_json::from_str(r#"{"object":"list"}"#).unwrap();
+        assert!(page.data.is_empty());
+    }
+
+    #[test]
+    fn supports_discovery_and_url_cover_deepseek() {
+        assert!(supports_discovery(ProviderName::DeepSeek));
+        let config = crate::config::Config::default();
+        assert_eq!(
+            discovery_url(&config, ProviderName::DeepSeek),
+            Some("https://api.deepseek.com/v1/models")
+        );
+    }
 }

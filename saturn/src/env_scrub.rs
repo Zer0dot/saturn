@@ -2,23 +2,20 @@
 //!
 //! `std::env::remove_var` clears libc's `environ` only; the kernel's
 //! `/proc/<pid>/environ` (execve's stack env block) still leaks removed
-//! vars to any reader (e.g. root via a package-manager hook). Linux-only —
-//! call before any thread spawns, since concurrent `getenv` during the write is UB.
+//! vars to any reader (e.g. root via a package-manager hook). Linux-only;
+//! a concurrent `getenv` on another thread during the write is UB.
 
 /// Zero any NUL-separated `KEY=VALUE` entry whose key starts with a prefix
 /// (entries without `=` match by full entry); returns count scrubbed.
-/// pub(crate): unit-tested directly; prod uses [`scrub_env_block_by_prefix`].
 pub(crate) fn scrub_entries_in_block(block: &mut [u8], prefixes: &[&str]) -> usize {
     let mut scrubbed = 0;
     let mut cursor = 0;
     while cursor < block.len() {
-        // Find this entry's NUL terminator (or the end of the block).
         let entry_end = block[cursor..]
             .iter()
             .position(|&b| b == 0)
             .map(|p| cursor + p)
             .unwrap_or(block.len());
-        // Key is everything up to '=' (or the whole entry if no '=').
         let key_end = block[cursor..entry_end]
             .iter()
             .position(|&b| b == b'=')
@@ -27,9 +24,7 @@ pub(crate) fn scrub_entries_in_block(block: &mut [u8], prefixes: &[&str]) -> usi
         // Byte-wise: a non-UTF-8 key must not dodge the scrub.
         let key = &block[cursor..key_end];
         if prefixes.iter().any(|p| key.starts_with(p.as_bytes())) {
-            for b in &mut block[cursor..entry_end] {
-                *b = 0;
-            }
+            block[cursor..entry_end].fill(0);
             scrubbed += 1;
         }
         cursor = entry_end + 1;
@@ -59,8 +54,8 @@ mod linux {
 
 /// Scrub `KEY=VALUE` entries in `/proc/self/environ` matching `prefixes`;
 /// returns entries scrubbed or an error if `/proc/self/stat` didn't parse.
-/// No-op `Ok(0)` off Linux. **Call before any thread spawns** — mutates
-/// memory shared with libc's `environ`; concurrent `getenv` is UB.
+/// No-op `Ok(0)` off Linux. No other thread may read the environment
+/// meanwhile: this mutates memory shared with libc's `environ`.
 pub fn scrub_env_block_by_prefix(prefixes: &[&str]) -> Result<usize, String> {
     #[cfg(target_os = "linux")]
     {
@@ -68,7 +63,7 @@ pub fn scrub_env_block_by_prefix(prefixes: &[&str]) -> Result<usize, String> {
             .ok_or_else(|| "could not parse env range from /proc/self/stat".to_string())?;
         // SAFETY: env_start..env_end is this process's writable stack region
         // set by execve; used only to zero bytes in-process. Aliasing risk is
-        // the libc/environ race, avoided by the single-threaded-caller contract.
+        // the libc/environ race, avoided by the no-concurrent-reader contract.
         let block = unsafe { std::slice::from_raw_parts_mut(start as *mut u8, end - start) };
         Ok(scrub_entries_in_block(block, prefixes))
     }
@@ -107,76 +102,8 @@ mod tests {
         assert!(!s.contains("another-secret-value"));
         assert!(!s.contains("SATURN_CREDENTIALS__KEY"));
         assert!(!s.contains("SATURN_SESSION__SECRET"));
-        // Non-SATURN_ entries untouched.
         assert!(s.contains("PATH=/usr/bin:/bin"));
         assert!(s.contains("HOME=/workspace"));
-    }
-
-    #[test]
-    fn empty_prefix_list_scrubs_nothing() {
-        let mut block = make_block(&["SATURN_CREDENTIALS__KEY=secret", "PATH=/bin"]);
-        let scrubbed = scrub_entries_in_block(&mut block, &[]);
-        assert_eq!(scrubbed, 0);
-        let s = String::from_utf8_lossy(&block);
-        assert!(s.contains("SATURN_CREDENTIALS__KEY=secret"));
-    }
-
-    #[test]
-    fn multiple_prefixes_all_match() {
-        let mut block = make_block(&[
-            "SATURN_FOO=a",
-            "ANTHROPIC_API_KEY=b",
-            "PATH=c",
-            "SATURN_BAR=d",
-        ]);
-        let scrubbed = scrub_entries_in_block(&mut block, &["SATURN_", "ANTHROPIC_"]);
-        assert_eq!(scrubbed, 3);
-        let s = String::from_utf8_lossy(&block);
-        assert!(!s.contains("SATURN_FOO"));
-        assert!(!s.contains("ANTHROPIC_API_KEY"));
-        assert!(!s.contains("SATURN_BAR"));
-        assert!(s.contains("PATH=c"));
-    }
-
-    #[test]
-    fn handles_entry_without_equals_sign() {
-        // Malformed but legal byte sequence — full entry treated as key.
-        let mut block = make_block(&["SATURN_MALFORMED", "PATH=/bin"]);
-        let scrubbed = scrub_entries_in_block(&mut block, &["SATURN_"]);
-        assert_eq!(scrubbed, 1);
-        let s = String::from_utf8_lossy(&block);
-        assert!(!s.contains("SATURN_MALFORMED"));
-        assert!(s.contains("PATH=/bin"));
-    }
-
-    #[test]
-    fn handles_empty_block() {
-        let mut block: Vec<u8> = Vec::new();
-        let scrubbed = scrub_entries_in_block(&mut block, &["SATURN_"]);
-        assert_eq!(scrubbed, 0);
-    }
-
-    #[test]
-    fn prefix_match_does_not_match_substring() {
-        let mut block = make_block(&[
-            "MY_SATURN_KEY=should-stay", // contains SATURN_ but doesn't START with it
-            "SATURN_KEY=should-go",
-        ]);
-        let scrubbed = scrub_entries_in_block(&mut block, &["SATURN_"]);
-        assert_eq!(scrubbed, 1);
-        let s = String::from_utf8_lossy(&block);
-        assert!(s.contains("MY_SATURN_KEY=should-stay"));
-        assert!(!s.contains("SATURN_KEY=should-go"));
-    }
-
-    #[test]
-    fn scrubbed_entry_is_fully_zeroed_including_key() {
-        let mut block = make_block(&["SATURN_SECRET=value"]);
-        scrub_entries_in_block(&mut block, &["SATURN_"]);
-        // Key + '=' + value all zeroed, separator NUL preserved.
-        for &b in &block[..block.len() - 1] {
-            assert_eq!(b, 0, "scrubbed entry should be all-zero bytes");
-        }
     }
 
     mod props {
@@ -256,8 +183,6 @@ mod tests {
         }
     }
 
-    /// Smoke test: scrub against the real process env succeeds, no panic/UB.
-    /// Can't assert specific keys gone (env is operator-controlled) — round-trip only.
     #[cfg(target_os = "linux")]
     #[test]
     fn scrub_against_real_proc_self_stat_succeeds() {

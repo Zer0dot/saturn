@@ -1,8 +1,5 @@
-//! Per-agent interrupt signaling. Every emitter that wakes an executing agent
-//! goes through here: priority sends (user POST or agent `send_message`),
-//! schedule fires, callback answers/failures delivered to a waiting asker,
-//! model changes during reconnect, and operator stop/terminate. The carried
-//! `InterruptCause` picks the history framing on fire.
+//! Per-agent turn controls: every emitter that wakes an executing agent
+//! signals here, and the carried `InterruptCause` picks the history framing.
 
 use crate::InterruptMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -136,30 +133,20 @@ pub fn is_compacting(map: &InterruptMap, agent_id: &str) -> bool {
         .is_some_and(|entry| entry.compactions.load(Ordering::Acquire) > 0)
 }
 
-/// Why an agent's turn was interrupted. Priority/model-change/operator causes
-/// let the agent resume; `Terminated` is teardown. Only `PriorityMessage` is a
-/// silent merge (no framing, no badge); `OperatorStop` writes one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InterruptCause {
-    /// A Priority message (user POST, agent priority send, or schedule fire)
-    /// ends the turn silently: partial output is saved as a normal turn (no
-    /// framing/badge), and the new message merges into the next turn rather
-    /// than interrupting.
+    /// Ends the turn silently; the new message merges into the next turn.
     PriorityMessage,
-    /// Changing the selected model restarts the current batch so the next
-    /// attempt rebuilds its executor context with the new provider/model.
+    /// Restarts the batch so the next attempt uses the new model.
     ModelChanged,
-    /// Operator Stop (`/agents/{id}/stop` or `/stop-all`): turn ends, agent
-    /// stays alive and resumes on next dispatch if work is queued.
+    /// Ends the turn; the agent stays alive.
     OperatorStop,
-    /// Agent teardown (operator terminate, idle-timeout, ephemeral
-    /// completion, or setup-failure rollback). No history framing — the
-    /// agent won't read it and a clean exit shouldn't look "interrupted".
+    /// Teardown; no history framing.
     Terminated,
 }
 
 impl InterruptCause {
-    /// Snake-case wire form for the `AgentInterrupted.cause` SSE field.
+    /// Wire form of `AgentInterrupted.cause`.
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::PriorityMessage => "priority_message",
@@ -169,9 +156,6 @@ impl InterruptCause {
         }
     }
 
-    /// History framing string for this cause, if any. Only `OperatorStop`
-    /// returns `Some` — surfaced as an INTERRUPTED badge on the next turn.
-    /// The other two are silent (see [`is_silent_merge`](Self::is_silent_merge)).
     pub fn history_framing(&self) -> Option<&'static str> {
         match self {
             Self::OperatorStop => {
@@ -181,33 +165,27 @@ impl InterruptCause {
         }
     }
 
-    /// True when the turn ends silently (no framing, no badge) because new
-    /// work merges into the next turn. Only `PriorityMessage` qualifies.
     pub fn is_silent_merge(&self) -> bool {
         matches!(self, Self::PriorityMessage)
     }
 
-    /// True when this interrupt abandons the current attempt and re-dispatches
-    /// its original inbox batch instead of consuming it.
+    /// Re-dispatches the original inbox batch instead of consuming it.
     pub fn retries_batch(&self) -> bool {
         matches!(self, Self::ModelChanged)
     }
 
-    /// True when an interrupted fork remains able to answer on a later turn.
+    /// An interrupted fork can still answer on a later turn.
     pub fn is_resumable(&self) -> bool {
         self.is_silent_merge() || self.retries_batch()
     }
 
-    /// True for causes that must halt regardless of a later signal; `signal`
-    /// uses this so a terminal cause is never downgraded to a resumable one.
     fn is_terminal(&self) -> bool {
         matches!(self, Self::OperatorStop | Self::Terminated)
     }
 }
 
-/// Signals the interrupt channel (no-op if idle/terminated, fire-and-forget).
-/// Terminal causes always beat `PriorityMessage`: the watch channel keeps
-/// only the latest value, so a race must not let a stop/terminate be lost.
+/// Signals the turn channel, if any. The watch keeps only the latest value,
+/// so a terminal cause must never be overwritten by a resumable one.
 pub fn signal(map: &InterruptMap, agent_id: &str, cause: InterruptCause) {
     let map = map.lock().unwrap();
     if let Some(entry) = map.get(agent_id) {
@@ -225,7 +203,6 @@ fn signal_entry(agent_id: &str, entry: &InterruptEntry, cause: InterruptCause) {
         if *current == Some(InterruptCause::ModelChanged) && cause.is_silent_merge() {
             return false;
         }
-        // No-op if unchanged; watch::send only notifies on actual modification.
         if *current == Some(cause) {
             return false;
         }
@@ -242,19 +219,16 @@ mod tests {
     use tokio::sync::watch;
 
     #[test]
-    fn priority_is_silent_merge_others_are_not() {
-        assert!(PriorityMessage.is_silent_merge());
-        assert!(!ModelChanged.is_silent_merge());
-        assert!(!OperatorStop.is_silent_merge());
-        assert!(!Terminated.is_silent_merge());
-    }
-
-    #[test]
-    fn only_operator_stop_writes_framing() {
-        assert_eq!(PriorityMessage.history_framing(), None);
-        assert_eq!(ModelChanged.history_framing(), None);
-        assert_eq!(Terminated.history_framing(), None);
-        assert!(OperatorStop.history_framing().is_some());
+    fn only_priority_merges_silently_and_only_operator_stop_is_framed() {
+        for (cause, silent, framed) in [
+            (PriorityMessage, true, false),
+            (ModelChanged, false, false),
+            (OperatorStop, false, true),
+            (Terminated, false, false),
+        ] {
+            assert_eq!(cause.is_silent_merge(), silent, "{cause:?}");
+            assert_eq!(cause.history_framing().is_some(), framed, "{cause:?}");
+        }
     }
 
     #[test]
@@ -296,15 +270,5 @@ mod tests {
         assert!(is_compacting(&map, "agent"));
         drop(guard);
         assert!(!is_compacting(&map, "agent"));
-    }
-
-    #[test]
-    fn silent_merge_implies_no_framing() {
-        // The two must agree: a silent-merge cause never carries a framing row.
-        for cause in [PriorityMessage, ModelChanged, OperatorStop, Terminated] {
-            if cause.is_silent_merge() {
-                assert_eq!(cause.history_framing(), None, "{cause:?}");
-            }
-        }
     }
 }

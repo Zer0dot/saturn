@@ -1,24 +1,25 @@
 use crate::common::*;
 use axum::body::Body;
-use axum::http::{Method, Request, StatusCode};
+use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
+use saturn::db::{self, MessageSender};
+use saturn::events::{emit, SystemEvent};
+use serde_json::{json, Value};
+use tokio::sync::broadcast::Receiver;
 use tower::ServiceExt;
 
-/// Helper: start an SSE connection, returning the response.
-async fn connect_sse(app: axum::Router, cookie: &str) -> axum::response::Response {
-    app.oneshot(
-        Request::builder()
-            .uri("/api/v1/events")
-            .header("Cookie", cookie)
-            .body(Body::empty())
-            .unwrap(),
-    )
-    .await
-    .unwrap()
+/// Opens `GET /events`; the body is an endless stream, so it is not collected.
+async fn connect_sse(app: &axum::Router, cookie: &str) -> axum::response::Response {
+    let request = Request::builder()
+        .uri("/api/v1/events")
+        .header("Cookie", cookie)
+        .body(Body::empty())
+        .unwrap();
+    app.clone().oneshot(request).await.unwrap()
 }
 
 /// Parse SSE lines from raw bytes into (event_name, data) pairs.
-fn parse_sse_events(bytes: &[u8]) -> Vec<(String, serde_json::Value)> {
+fn parse_sse_events(bytes: &[u8]) -> Vec<(String, Value)> {
     let text = String::from_utf8_lossy(bytes);
     let mut events = Vec::new();
     let mut current_event = String::new();
@@ -37,7 +38,6 @@ fn parse_sse_events(bytes: &[u8]) -> Vec<(String, serde_json::Value)> {
             current_data.clear();
         }
     }
-    // Handle final event without trailing blank line
     if !current_event.is_empty() && !current_data.is_empty() {
         if let Ok(value) = serde_json::from_str(&current_data) {
             events.push((current_event.clone(), value));
@@ -47,550 +47,246 @@ fn parse_sse_events(bytes: &[u8]) -> Vec<(String, serde_json::Value)> {
     events
 }
 
+/// Every event already emitted, as `(event_name, wire JSON)`; handlers emit
+/// before they respond, so no wait is needed.
+fn emitted(rx: &mut Receiver<SystemEvent>) -> Vec<(&'static str, Value)> {
+    drain(rx)
+        .into_iter()
+        .map(|ev| (ev.event_name(), serde_json::to_value(&ev).unwrap()))
+        .collect()
+}
+
 #[tokio::test]
-async fn sse_keepalive_and_content_type() {
+async fn sse_content_type() {
     let (app, _pool, _events) = test_app_with_events().await;
-    let cookie = make_test_cookie(&app, "test_user").await.unwrap();
-    let resp = connect_sse(app, &cookie).await;
+    let api = Api::login(&app, "test_user").await;
+    let resp = connect_sse(&app, &api.cookie).await;
 
     assert_eq!(resp.status(), StatusCode::OK);
-    let ct = resp
-        .headers()
-        .get("content-type")
-        .unwrap()
-        .to_str()
-        .unwrap();
+    let ct = resp.headers()["content-type"].to_str().unwrap();
     assert!(
         ct.contains("text/event-stream"),
-        "content-type should be text/event-stream, got {}",
-        ct
+        "content-type should be text/event-stream, got {ct}"
     );
 }
 
 #[tokio::test]
-async fn sse_receives_message_sent() {
+async fn inbox_and_priority_posts_emit_message_sent() {
     let (app, pool, events_tx) = test_app_with_events().await;
-    let cookie = make_test_cookie(&app, "test_user").await.unwrap();
+    let api = Api::login(&app, "test_user").await;
     let agent = create_test_agent(&pool, "SSE Agent", None).await;
 
-    let app_post = app;
+    for (route, urgency) in [("inbox", "normal"), ("priority", "priority")] {
+        let mut rx = events_tx.subscribe();
+        let uri = format!("/api/v1/agents/{}/{route}", agent.id);
+        api.post(&uri, json!({"payload": "hello sse"}))
+            .await
+            .is(StatusCode::CREATED);
 
-    let mut rx = events_tx.subscribe();
-
-    let resp = app_post
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri(format!("/api/v1/agents/{}/inbox", agent.id))
-                .header("content-type", "application/json")
-                .header("Cookie", &cookie)
-                .body(Body::from(r#"{"payload":"hello sse"}"#))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), StatusCode::CREATED);
-
-    let event = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
-        .await
-        .expect("timeout waiting for event")
-        .expect("channel error");
-
-    assert_eq!(event.event_name(), "message.sent");
-    let json = serde_json::to_value(&event).unwrap();
-    assert_eq!(json["type"], "message_sent");
-    assert_eq!(json["to"], agent.id);
-    assert_eq!(json["msg_type"], "standard");
+        let (name, json) = emitted(&mut rx)
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| panic!("{route}: no event emitted before the response"));
+        assert_eq!(name, "message.sent", "{route}");
+        assert_eq!(json["type"], "message_sent", "{route}");
+        assert_eq!(json["to"], agent.id, "{route}");
+        assert_eq!(json["msg_type"], "standard", "{route}");
+        assert_eq!(json["urgency"], urgency, "{route}");
+    }
 }
 
 #[tokio::test]
 async fn sse_receives_agent_terminated() {
     let (app, pool, events_tx) = test_app_with_events().await;
-    let cookie = make_test_cookie(&app, "test_user").await.unwrap();
+    let api = Api::login(&app, "test_user").await;
     let agent = create_test_agent(&pool, "Doomed SSE Agent", None).await;
-
     let mut rx = events_tx.subscribe();
 
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri(format!("/api/v1/agents/{}/terminate", agent.id))
-                .header("Cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let uri = format!("/api/v1/agents/{}/terminate", agent.id);
+    api.call(axum::http::Method::POST, &uri, None).await.ok();
 
-    assert_eq!(resp.status(), StatusCode::OK);
-
+    let mut events = emitted(&mut rx).into_iter();
     // terminate emits status_changed("terminated") before agent.terminated.
-    let first = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
-        .await
-        .expect("timeout")
-        .expect("channel error");
-    assert_eq!(first.event_name(), "agent.status_changed");
-    let first_json = serde_json::to_value(&first).unwrap();
+    let (first, first_json) = events.next().expect("no agent.status_changed emitted");
+    assert_eq!(first, "agent.status_changed");
     assert_eq!(first_json["id"], agent.id);
     assert_eq!(first_json["status"], "terminated");
-
-    let second = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
-        .await
-        .expect("timeout")
-        .expect("channel error");
-    assert_eq!(second.event_name(), "agent.terminated");
-    let second_json = serde_json::to_value(&second).unwrap();
+    let (second, second_json) = events.next().expect("no agent.terminated emitted");
+    assert_eq!(second, "agent.terminated");
     assert_eq!(second_json["type"], "agent_terminated");
     assert_eq!(second_json["id"], agent.id);
     assert_eq!(second_json["reason"], "forced");
 }
 
-/// Round-trips `agent.ask_user`'s `purpose` field through the real broadcast
-/// channel — catches an emit-time field-stripping bug the JSON-shape unit
-/// tests (in `src/events.rs`) can't, since those never read the channel back.
+/// `emit` keeps `agent.ask_user`'s `purpose` on the broadcast channel.
 #[tokio::test]
 async fn agent_ask_user_purpose_round_trips_through_broadcast_channel() {
     let (_app, _pool, events_tx) = test_app_with_events().await;
     let mut rx = events_tx.subscribe();
+    let purpose = db::CredentialPurpose::Integration.as_str().to_string();
+    let event = SystemEvent::AgentAskUser {
+        agent_id: "agt-1".to_string(),
+        agent_title: "Test".to_string(),
+        callback_id: "cb-1".to_string(),
+        question: "Provide the credential".to_string(),
+        options: vec![],
+        sub_questions: vec![],
+        target_user: None,
+        purpose: Some(purpose),
+    };
+    emit(&events_tx, event);
 
-    saturn::events::emit(
-        &events_tx,
-        saturn::events::SystemEvent::AgentAskUser {
-            agent_id: "agt-1".to_string(),
-            agent_title: "Test".to_string(),
-            callback_id: "cb-1".to_string(),
-            question: "Provide the credential".to_string(),
-            options: vec![],
-            sub_questions: vec![],
-            target_user: None,
-            purpose: Some(
-                saturn::db::CredentialPurpose::Integration
-                    .as_str()
-                    .to_string(),
-            ),
-        },
-    );
-
-    let event = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
-        .await
-        .expect("timeout")
-        .expect("channel error");
-
-    match event {
-        saturn::events::SystemEvent::AgentAskUser { purpose, .. } => {
+    match drain(&mut rx).remove(0) {
+        SystemEvent::AgentAskUser { purpose, .. } => {
             assert_eq!(purpose.as_deref(), Some("integration_credential"));
         }
         other => panic!("expected AgentAskUser, got {:?}", other.event_name()),
     }
 }
 
-/// Locks `CallbackFulfilled`'s wire shape: must carry `response` + the
-/// original `options` so the visualizer's Asked tab can render the answer,
-/// not just timing.
+/// `CallbackFulfilled` carries `response` + the original `options` so the
+/// visualizer's Asked tab can render the answer, not just timing.
 #[tokio::test]
 async fn callback_fulfilled_carries_response_and_options() {
     let (app, pool, events_tx) = test_app_with_events().await;
     let mut rx = events_tx.subscribe();
+    let api = Api::login(&app, "asker_user").await;
+    let agent = create_test_agent(&pool, "Asker", None).await;
+    let options = ["alpha".to_string(), "bravo".to_string()];
+    let asker = MessageSender::Agent(agent.id.clone());
+    let cb = db::NewCallback {
+        question: Some("pick one"),
+        options: Some(&options),
+        ..db::NewCallback::new(&asker, None, 3600)
+    };
+    let cb = db::create_callback(&pool, cb).await.unwrap();
 
-    // Manual login: need both events_tx and an authed cookie in one test.
-    let login = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .header("content-type", "application/json")
-                .uri("/api/v1/login")
-                .body(Body::from(r#"{"display_name":"asker_user"}"#))
-                .unwrap(),
-        )
+    let uri = format!("/api/v1/agents/{}/inbox", agent.id);
+    api.post(&uri, json!({ "payload": "alpha", "callback_id": cb.id }))
         .await
-        .unwrap();
-    let cookie = login
-        .headers()
-        .get("set-cookie")
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .split(';')
-        .next()
-        .unwrap()
-        .to_string();
-    // This callback comes from a trusted human browser, not name-login alone.
-    let cookie = format!("{cookie}; {}", mint_operator_cookie());
+        .is(StatusCode::CREATED);
 
-    let agent = saturn::db::create_agent(&pool, saturn::db::NewAgent::new("Asker"))
-        .await
-        .unwrap();
-
-    // to_agent=None + options: ask_user-shaped callback for the round-trip check.
-    let cb = saturn::db::create_callback(
-        &pool,
-        saturn::db::NewCallback {
-            question: Some("pick one"),
-            options: Some(&["alpha".to_string(), "bravo".to_string()]),
-            ..saturn::db::NewCallback::new(
-                &saturn::db::MessageSender::Agent(agent.id.clone()),
-                None,
-                3600,
-            )
-        },
-    )
-    .await
-    .unwrap();
-
-    let body = serde_json::json!({ "payload": "alpha", "callback_id": cb.id });
-    let resp = app
-        .oneshot(json_req(
-            Method::POST,
-            &format!("/api/v1/agents/{}/inbox", agent.id),
-            &cookie,
-            &body,
-        ))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::CREATED);
-
-    // Drain until CallbackFulfilled for our callback; assert response + options.
-    let mut saw = false;
-    while let Ok(ev) = tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv()).await
-    {
-        if let Ok(saturn::events::SystemEvent::CallbackFulfilled {
+    let fulfilled = drain(&mut rx).into_iter().find_map(|ev| match ev {
+        SystemEvent::CallbackFulfilled {
             id,
             response,
             options,
-        }) = ev
-        {
-            if id == cb.id {
-                assert_eq!(response, "alpha", "response field must carry the answer");
-                assert_eq!(options, vec!["alpha".to_string(), "bravo".to_string()]);
-                saw = true;
-                break;
-            }
-        }
-    }
-    assert!(
-        saw,
-        "CallbackFulfilled must fire for the fulfilled callback"
-    );
+        } if id == cb.id => Some((response, options)),
+        _ => None,
+    });
+    let (response, options) =
+        fulfilled.expect("CallbackFulfilled must fire for the fulfilled callback");
+    assert_eq!(response, "alpha", "response field must carry the answer");
+    assert_eq!(options, vec!["alpha".to_string(), "bravo".to_string()]);
 
-    // Persistence side-effect: the column is populated for backfill.
-    let reread = saturn::db::get_callback(&pool, &cb.id)
-        .await
-        .unwrap()
-        .unwrap();
     assert_eq!(
-        reread.response_payload.as_deref(),
+        callback_row(&pool, &cb.id)
+            .await
+            .response_payload
+            .as_deref(),
         Some("alpha"),
         "response_payload column must be populated regardless of asker kind"
     );
 }
 
+/// One emit reaches both an open SSE stream and another subscriber.
 #[tokio::test]
-async fn sse_multiple_clients() {
-    let (_app, _pool, events_tx) = test_app_with_events().await;
-
-    let mut rx1 = events_tx.subscribe();
-    let mut rx2 = events_tx.subscribe();
-
-    saturn::events::emit(
-        &events_tx,
-        saturn::events::SystemEvent::AgentSpawned {
-            id: "test-123".to_string(),
-            parent_id: None,
-            title: "Test Agent".to_string(),
-            role: None,
-            ephemeral_parent_id: None,
-            avatar_path: None,
-        },
-    );
-
-    let event1 = tokio::time::timeout(std::time::Duration::from_secs(1), rx1.recv())
-        .await
-        .expect("timeout rx1")
-        .expect("channel error rx1");
-
-    let event2 = tokio::time::timeout(std::time::Duration::from_secs(1), rx2.recv())
-        .await
-        .expect("timeout rx2")
-        .expect("channel error rx2");
-
-    assert_eq!(event1.event_name(), "agent.spawned");
-    assert_eq!(event2.event_name(), "agent.spawned");
-}
-
-#[tokio::test]
-async fn sse_stream_delivers_events() {
+async fn sse_stream_delivers_events_to_every_client() {
     let (app, pool, events_tx) = test_app_with_events().await;
-    let cookie = make_test_cookie(&app, "test_user").await.unwrap();
+    let api = Api::login(&app, "test_user").await;
     let agent = create_test_agent(&pool, "Stream Agent", None).await;
-
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/api/v1/events")
-                .header("Cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let resp = connect_sse(&app, &api.cookie).await;
     assert_eq!(resp.status(), StatusCode::OK);
+    let mut other = events_tx.subscribe();
 
-    saturn::events::emit(
-        &events_tx,
-        saturn::events::SystemEvent::AgentSpawned {
-            id: agent.id.clone(),
-            parent_id: None,
-            title: agent.title.clone(),
-            role: agent.role.clone(),
-            ephemeral_parent_id: None,
-            avatar_path: None,
-        },
-    );
+    let spawned = SystemEvent::AgentSpawned {
+        id: agent.id.clone(),
+        parent_id: None,
+        title: agent.title.clone(),
+        role: agent.role.clone(),
+        ephemeral_parent_id: None,
+        avatar_path: None,
+    };
+    emit(&events_tx, spawned);
 
     let mut body = resp.into_body();
-    let frame = tokio::time::timeout(std::time::Duration::from_secs(2), body.frame()).await;
-
-    assert!(frame.is_ok(), "Should receive SSE frame within timeout");
-    let frame = frame.unwrap();
-    assert!(frame.is_some(), "Frame should not be None");
-    let frame = frame.unwrap().unwrap();
-    let data = frame.into_data().unwrap();
-    let events = parse_sse_events(&data);
+    let frame = tokio::time::timeout(std::time::Duration::from_secs(2), body.frame())
+        .await
+        .expect("Should receive SSE frame within timeout")
+        .expect("Frame should not be None")
+        .unwrap();
+    let events = parse_sse_events(&frame.into_data().unwrap());
     assert!(!events.is_empty(), "Should have at least one SSE event");
     assert_eq!(events[0].0, "agent.spawned");
     assert_eq!(events[0].1["id"], agent.id);
+    assert_eq!(emitted(&mut other)[0].0, "agent.spawned");
 }
 
+/// Terminating an agent fires `callback.failed` per obligation it owes
+/// (`responder_terminated`) and per ask_user it is waiting on
+/// (`asker_terminated`), so the visualizer sees the flip live.
 #[tokio::test]
-async fn sse_priority_message_event() {
+async fn terminate_emits_callback_failed_sse() {
     let (app, pool, events_tx) = test_app_with_events().await;
-    let cookie = make_test_cookie(&app, "test_user").await.unwrap();
-    let agent = create_test_agent(&pool, "Priority SSE Agent", None).await;
-
-    let mut rx = events_tx.subscribe();
-
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri(format!("/api/v1/agents/{}/priority", agent.id))
-                .header("content-type", "application/json")
-                .header("Cookie", &cookie)
-                .body(Body::from(r#"{"payload":"urgent sse!"}"#))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), StatusCode::CREATED);
-
-    let event = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
-        .await
-        .expect("timeout")
-        .expect("channel error");
-
-    assert_eq!(event.event_name(), "message.sent");
-    let json = serde_json::to_value(&event).unwrap();
-    assert_eq!(json["msg_type"], "standard");
-    assert_eq!(json["urgency"], "priority");
-}
-
-/// Terminating an agent with obligations fires `callback.failed` SSE per
-/// obligation, so the visualizer sees the flip live, not just via the message.
-#[tokio::test]
-async fn terminate_emits_callback_failed_sse_for_obligations() {
-    let (app, pool, events_tx) = test_app_with_events().await;
-    let cookie = make_test_cookie(&app, "test_user").await.unwrap();
-
+    let api = Api::login(&app, "test_user").await;
     let asker = create_test_agent(&pool, "Asker", None).await;
     let responder = create_test_agent(&pool, "Responder", None).await;
+    let obligation = create_test_callback(&pool, &asker.id, Some(&responder.id), 60).await;
+    let user_facing = MessageSender::Agent(asker.id.clone());
+    let user_facing = ask_callback(&pool, &user_facing, None, 60, "?").await;
 
-    // Asker is waiting on Responder.
-    let cb = create_test_callback(&pool, &asker.id, Some(&responder.id), 60).await;
+    for (terminated, cb, reason) in [
+        (&responder, obligation, "responder_terminated"),
+        (&asker, user_facing, "asker_terminated"),
+    ] {
+        let mut rx = events_tx.subscribe();
+        let uri = format!("/api/v1/agents/{}/terminate", terminated.id);
+        api.call(axum::http::Method::POST, &uri, None).await.ok();
 
-    let mut rx = events_tx.subscribe();
-
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri(format!("/api/v1/agents/{}/terminate", responder.id))
-                .header("Cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-
-    // Drain until callback.failed for our callback, or time out.
-    let mut saw_failed = false;
-    for _ in 0..8 {
-        match tokio::time::timeout(std::time::Duration::from_millis(500), rx.recv()).await {
-            Ok(Ok(ev)) => {
-                if ev.event_name() == "callback.failed" {
-                    let json = serde_json::to_value(&ev).unwrap();
-                    if json["id"] == cb.id {
-                        assert_eq!(json["reason"], "responder_terminated");
-                        saw_failed = true;
-                        break;
-                    }
-                }
-            }
-            _ => break,
-        }
+        let failed = emitted(&mut rx)
+            .into_iter()
+            .find(|(name, json)| *name == "callback.failed" && json["id"] == cb.id);
+        let (_, json) = failed.unwrap_or_else(|| panic!("no callback.failed for {reason}"));
+        assert_eq!(json["reason"], reason);
     }
-    assert!(
-        saw_failed,
-        "expected a callback.failed SSE event for the pending obligation"
-    );
 }
 
-/// Terminating an agent with outstanding ask_user callbacks emits
-/// `callback.failed` (reason `asker_terminated`) so waiting users see it die.
-#[tokio::test]
-async fn terminate_emits_callback_failed_sse_for_user_callbacks() {
-    let (app, pool, events_tx) = test_app_with_events().await;
-    let cookie = make_test_cookie(&app, "test_user").await.unwrap();
-
-    let asker = create_test_agent(&pool, "Asker", None).await;
-    let cb = saturn::db::create_callback(
-        &pool,
-        saturn::db::NewCallback {
-            question: Some("?"),
-            ..saturn::db::NewCallback::new(
-                &saturn::db::MessageSender::Agent(asker.id.clone()),
-                None,
-                60,
-            )
-        },
-    )
-    .await
-    .unwrap();
-
-    let mut rx = events_tx.subscribe();
-
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri(format!("/api/v1/agents/{}/terminate", asker.id))
-                .header("Cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-
-    let mut saw_failed = false;
-    for _ in 0..8 {
-        match tokio::time::timeout(std::time::Duration::from_millis(500), rx.recv()).await {
-            Ok(Ok(ev)) => {
-                if ev.event_name() == "callback.failed" {
-                    let json = serde_json::to_value(&ev).unwrap();
-                    if json["id"] == cb.id {
-                        assert_eq!(json["reason"], "asker_terminated");
-                        saw_failed = true;
-                        break;
-                    }
-                }
-            }
-            _ => break,
-        }
-    }
-    assert!(
-        saw_failed,
-        "expected a callback.failed SSE event for the user-facing callback"
-    );
-}
-
-/// `DELETE /inbox/{msg_id}` emits `message.deleted{reason:"user_deleted"}` —
-/// the shape the visualizer needs to drop the bubble without polling.
-#[tokio::test]
-async fn message_deleted_event_fires_on_single_delete_with_user_deleted_reason() {
-    let (app, pool, events_tx) = test_app_with_events().await;
-    let cookie = make_test_cookie(&app, "test_user").await.unwrap();
-    let agent = create_test_agent(&pool, "victim", None).await;
-    let msg = create_test_message(&pool, &agent.id, "doomed").await;
-    let mut rx = events_tx.subscribe();
-
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::DELETE)
-                .uri(format!("/api/v1/agents/{}/inbox/{}", agent.id, msg.id))
-                .header("Cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-
-    let mut saw = false;
-    while let Ok(Ok(ev)) =
-        tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv()).await
-    {
-        let json = serde_json::to_value(&ev).unwrap();
-        if json["type"] == "message_deleted" {
-            assert_eq!(json["id"], msg.id);
-            assert_eq!(json["agent_id"], agent.id);
-            assert_eq!(json["reason"], "user_deleted");
-            saw = true;
-            break;
-        }
-    }
-    assert!(
-        saw,
-        "DELETE /inbox/<id> must emit message.deleted{{reason: user_deleted}}"
-    );
-}
-
+/// `DELETE /inbox/{id}` emits `message.deleted{reason:"user_deleted"}`;
 /// `POST /inbox/clear` emits one `message.deleted{reason:"cleared"}` per
-/// drained row — no aggregate event; the response body carries the count.
+/// drained row and no aggregate event.
 #[tokio::test]
-async fn message_deleted_event_fires_per_row_on_bulk_clear_with_cleared_reason() {
+async fn message_deleted_event_per_row_with_reason() {
     let (app, pool, events_tx) = test_app_with_events().await;
-    let cookie = make_test_cookie(&app, "test_user").await.unwrap();
+    let api = Api::login(&app, "test_user").await;
     let agent = create_test_agent(&pool, "victim", None).await;
-    let m1 = create_test_message(&pool, &agent.id, "a").await;
-    let m2 = create_test_message(&pool, &agent.id, "b").await;
-    let m3 = create_test_message(&pool, &agent.id, "c").await;
+    let doomed = create_test_message(&pool, &agent.id, "doomed").await;
+    let inbox = format!("/api/v1/agents/{}/inbox", agent.id);
+
     let mut rx = events_tx.subscribe();
-
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri(format!("/api/v1/agents/{}/inbox/clear", agent.id))
-                .header("Cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-
-    let expected: std::collections::HashSet<String> = [m1.id.clone(), m2.id.clone(), m3.id.clone()]
+    api.delete(&format!("{inbox}/{}", doomed.id)).await.ok();
+    let deleted: Vec<Value> = emitted(&mut rx)
         .into_iter()
+        .filter(|(_, json)| json["type"] == "message_deleted")
+        .map(|(_, json)| json)
         .collect();
-    let mut got: std::collections::HashSet<String> = std::collections::HashSet::new();
-    while let Ok(Ok(ev)) =
-        tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv()).await
-    {
-        let json = serde_json::to_value(&ev).unwrap();
+    assert_eq!(deleted.len(), 1, "one message.deleted for a single delete");
+    assert_eq!(deleted[0]["id"], doomed.id);
+    assert_eq!(deleted[0]["agent_id"], agent.id);
+    assert_eq!(deleted[0]["reason"], "user_deleted");
+
+    let mut expected = std::collections::HashSet::new();
+    for payload in ["a", "b", "c"] {
+        expected.insert(create_test_message(&pool, &agent.id, payload).await.id);
+    }
+    let mut rx = events_tx.subscribe();
+    let clear = format!("{inbox}/clear");
+    api.call(axum::http::Method::POST, &clear, None).await.ok();
+    let mut got = std::collections::HashSet::new();
+    for (_, json) in emitted(&mut rx) {
         if json["type"] == "message_deleted" {
             assert_eq!(json["agent_id"], agent.id);
             assert_eq!(json["reason"], "cleared");
-            got.insert(json["id"].as_str().unwrap().to_string());
-            if got == expected {
-                break;
-            }
+            assert!(got.insert(json["id"].as_str().unwrap().to_string()));
         }
     }
     assert_eq!(got, expected, "one message.deleted event per drained row");

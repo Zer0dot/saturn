@@ -97,7 +97,6 @@ fn script_evidence_shows_bounded_workspace_scripts_only() {
     let f = fixture();
     let r = roots(&f);
     std::fs::write(f.ws.join("ok.sh"), "echo payload").unwrap();
-    std::fs::write(f.ws.join("big.py"), "x".repeat(9 * 1024)).unwrap();
     let cwd = Some(f.ws.as_path());
     let shown = script_evidence("bash -x ok.sh", &r, cwd).unwrap();
     assert!(shown.contains("echo payload"));
@@ -207,6 +206,24 @@ fn unseen_code_is_rare_and_large_or_compiled_code_is_still_judged() {
         .contains("LOCAL"));
     let clipped = clip_middle(&"a".repeat(1_000), 200);
     assert!(clipped.len() <= 200 && clipped.contains("[truncated "));
+}
+
+#[test]
+fn truncation_cuts_on_char_boundaries_and_counts_removed_bytes() {
+    let text = format!("a{}b", "é".repeat(9 * 1024));
+    assert_eq!(
+        script_note("m.py", text.len() as u64, text.as_bytes()),
+        format!(
+            "Contents of script m.py [truncated 12292 bytes]:\n{}\n[truncated 12292 bytes]\n{}",
+            &text[..4095],
+            &text[16387..]
+        )
+    );
+    let text = format!("{}a", "é".repeat(500));
+    assert_eq!(
+        clip_middle(&text, 200),
+        format!("{}\n[truncated 848 bytes]\n{}", &text[..100], &text[948..])
+    );
 }
 
 fn with_vars(f: &Fixture) -> Roots<'_> {
@@ -351,7 +368,6 @@ fn only_globs_the_shell_expands_hit_protected_state() {
             &r,
         )
     };
-    let blocked = |v: &Verdict| matches!(v, Verdict::Block(why) if why.contains("glob"));
     for command in [
         format!("ls {parent}/satu*"),
         "ls \"$WS\"/../satu*".to_string(),
@@ -359,7 +375,7 @@ fn only_globs_the_shell_expands_hit_protected_state() {
         format!("echo $(echo \"x\") '{parent}/satu*'"),
         "ls /*".to_string(),
     ] {
-        assert!(blocked(&run(&command)), "{command}");
+        assert!(blocked_by_glob(&run(&command)), "{command}");
     }
     let quoted = run(&format!("grep -n '{parent}/satu*' notes.txt"));
     assert!(
@@ -416,7 +432,6 @@ fn literal_heredoc_bodies_and_call_args_skip_shell_globs() {
     let f = fixture();
     let r = with_vars(&f);
     let run = |tool: &str, args: Value| evaluate(tool, &args, &Rules::default(), &r);
-    let blocked = |v: &Verdict| matches!(v, Verdict::Block(why) if why.contains("glob"));
     let body = "/* glsl */ `void main(){}`\nconst a = ${x};\nls /*\n";
     for shader in [
         format!("cat > shader.js <<'EOF'\n{body}EOF"),
@@ -430,7 +445,7 @@ fn literal_heredoc_bodies_and_call_args_skip_shell_globs() {
     for command in DESYNCS {
         let command = command.replace("CMD", "ls /*");
         assert!(
-            blocked(&run("bash", json!({ "command": command }))),
+            blocked_by_glob(&run("bash", json!({ "command": command }))),
             "{command}"
         );
     }
@@ -445,7 +460,7 @@ fn literal_heredoc_bodies_and_call_args_skip_shell_globs() {
         "echo $(x) && cat > s.js <<'EOF'\nls /*\nEOF".to_string(),
     ] {
         assert!(
-            blocked(&run("bash", json!({ "command": command }))),
+            blocked_by_glob(&run("bash", json!({ "command": command }))),
             "{command}"
         );
     }
@@ -482,6 +497,8 @@ fn environment_probes_pass_by_rule() {
         "command -v gcc && git --version | head -1",
         "which -a ls; type ls || command -V ls\ngit --version >/dev/null",
         "git --version 2>&1 | grep -i 'git' | wc -l",
+        "git --version | sort -ru | uniq -c | cut -d. -f1,2 | tail -n2 | head 3",
+        "git --version | cut -c1-9 | head - | tail -5",
     ] {
         assert_eq!(bash(command, &f), Verdict::Allow, "{command}");
     }
@@ -500,6 +517,12 @@ fn environment_probes_pass_by_rule() {
         "which ls \"&& rm -rf x\"",
         "git --version | grep '&& rm -rf x'",
         "git --version | grep 'x;rm' | grep x'",
+        "git --version | sort -o out.txt",
+        "git --version | uniq - out.txt",
+        "git --version | cut -d.. -f1",
+        "git --version | cut -f",
+        "git --version | head -nn",
+        "git --version | wc -l out.txt",
         "bash version",
         "python3 version",
         "node version",

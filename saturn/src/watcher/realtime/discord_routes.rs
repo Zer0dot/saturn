@@ -16,10 +16,7 @@ pub(super) struct Routes {
 }
 
 fn id(raw: &str) -> Result<u64, String> {
-    raw.parse::<u64>()
-        .ok()
-        .filter(|&n| n != 0 && n.to_string() == raw)
-        .ok_or_else(|| INVALID.into())
+    crate::tools::mcp_catalog::discord::snowflake(raw).map_err(|_| INVALID.into())
 }
 
 impl Routes {
@@ -160,7 +157,7 @@ impl Routes {
         text: &Text,
     ) -> Result<(), String> {
         let message = self
-            .commit(b.ctx.pool, b.watcher, updated, Some((&b.target.id, text)))
+            .commit(&b.ctx.pool, b.watcher, updated, Some((&b.target.id, text)))
             .await?
             .ok_or(CHANGED)?;
         super::incoming::notify(b, message);
@@ -175,27 +172,10 @@ mod tests {
     use serde_json::json;
 
     async fn fixture() -> (db::SqlitePool, db::Integration) {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        crate::run_migrations(&pool).await.unwrap();
+        let pool = crate::test_support::pool().await;
         let config = json!({"common_install":{"slug":"discord","revision":1},
             "enabled":true,"persistent":true,"http_poll":{"cursor":"100"}});
-        let watcher = db::create_integration(
-            &pool,
-            "watcher",
-            "watcher",
-            "Discord",
-            &config.to_string(),
-            false,
-            "self_only",
-            "agent",
-            "fixture",
-        )
-        .await
-        .unwrap();
+        let watcher = crate::watcher::fixtures::watcher(&pool, "fixture", &config).await;
         (pool, watcher)
     }
 

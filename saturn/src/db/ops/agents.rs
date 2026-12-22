@@ -1,6 +1,8 @@
 use crate::db::models::*;
+use crate::db::returning_row;
 use genai::chat::{ChatMessage, ChatRole, MessageContent};
-use sqlx::SqlitePool;
+use sqlx::sqlite::SqliteRow;
+use sqlx::{FromRow, SqlitePool};
 use std::str::FromStr;
 use tracing::warn;
 
@@ -47,6 +49,12 @@ pub(super) fn row_to_agent(r: AgentRow) -> Agent {
     }
 }
 
+impl<'r> FromRow<'r, SqliteRow> for Agent {
+    fn from_row(row: &'r SqliteRow) -> Result<Self, sqlx::Error> {
+        AgentRow::from_row(row).map(row_to_agent)
+    }
+}
+
 pub(super) const AGENT_COLUMNS: &str = "id, title, role, workstream, status, last_activity, parent_id, idle_timeout_secs, system_prompt, model, model_tier, reasoning_effort, created_at, auto_terminate_after_callback, spawn_callback_id, ephemeral_parent_id, ephemeral_history_snapshot_rowid, error_message, is_skill_scout, skill_scout_model, skill_scout_reasoning_effort, tool_scout_model, tool_scout_reasoning_effort, approval_scout_model, approval_scout_reasoning_effort, avatar_path, avatar_source_path, avatar_transform";
 
 pub(super) const AGENT_COLUMNS_A: &str = "a.id, a.title, a.role, a.workstream, a.status, a.last_activity, a.parent_id, a.idle_timeout_secs, a.system_prompt, a.model, a.model_tier, a.reasoning_effort, a.created_at, a.auto_terminate_after_callback, a.spawn_callback_id, a.ephemeral_parent_id, a.ephemeral_history_snapshot_rowid, a.error_message, a.is_skill_scout, a.skill_scout_model, a.skill_scout_reasoning_effort, a.tool_scout_model, a.tool_scout_reasoning_effort, a.approval_scout_model, a.approval_scout_reasoning_effort, a.avatar_path, a.avatar_source_path, a.avatar_transform";
@@ -56,16 +64,8 @@ pub const MAX_AGENT_TITLE_LEN: usize = 64;
 
 /// Append a suffix within the title limit without slicing a UTF-8 codepoint.
 pub fn suffixed_agent_title(base: &str, suffix: &str) -> String {
-    let budget = MAX_AGENT_TITLE_LEN.saturating_sub(suffix.len());
-    let mut b = base;
-    if b.len() > budget {
-        let mut end = budget;
-        while end > 0 && !b.is_char_boundary(end) {
-            end -= 1;
-        }
-        b = &b[..end];
-    }
-    format!("{}{}", b.trim_end(), suffix)
+    let end = base.floor_char_boundary(MAX_AGENT_TITLE_LEN.saturating_sub(suffix.len()));
+    format!("{}{}", base[..end].trim_end(), suffix)
 }
 
 /// Reject empty, oversized or control-bearing titles; uniqueness is separate.
@@ -93,20 +93,17 @@ pub fn validate_agent_title(title: &str) -> Result<(), String> {
 }
 
 /// True iff an active non-fork agent holds this title (ASCII case-insensitive).
-/// The partial unique index is the race-safe backstop.
 pub(super) async fn active_agent_title_taken(
     pool: &SqlitePool,
     name: &str,
 ) -> Result<bool, sqlx::Error> {
-    let existing: Option<(String,)> = sqlx::query_as(
-        "SELECT id FROM agents
-         WHERE title = ? COLLATE NOCASE AND status != 'terminated' AND ephemeral_parent_id IS NULL
-         LIMIT 1",
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM agents
+         WHERE title = ? COLLATE NOCASE AND status != 'terminated' AND ephemeral_parent_id IS NULL)",
     )
     .bind(name)
-    .fetch_optional(pool)
-    .await?;
-    Ok(existing.is_some())
+    .fetch_one(pool)
+    .await
 }
 
 enum NameConflict {
@@ -146,9 +143,8 @@ async fn agent_name_conflict_on(
     })
 }
 
-/// Check the agent-name namespace for a collision (active non-fork agents +
-/// users), giving a descriptive error before the SQL constraint fires. Not
-/// itself race-safe — the DB's unique index/constraint is the backstop.
+/// Descriptive pre-check of the shared agent/user namespace; writers recheck
+/// under their own transaction.
 pub async fn check_agent_name_available(pool: &SqlitePool, name: &str) -> Result<(), String> {
     check_agent_name_available_except(pool, name, None).await
 }
@@ -177,8 +173,7 @@ pub async fn check_agent_name_available_except(
     }
 }
 
-/// Bool-returning counterpart to `check_agent_name_available`, for retry
-/// loops that must distinguish "name taken" from "DB error".
+/// Like `check_agent_name_available`, keeping "taken" apart from DB errors.
 pub async fn is_agent_name_available(pool: &SqlitePool, name: &str) -> Result<bool, sqlx::Error> {
     let mut conn = pool.acquire().await?;
     agent_name_available_on(&mut conn, name, None).await
@@ -242,14 +237,12 @@ pub async fn create_agent(pool: &SqlitePool, agent: NewAgent<'_>) -> Result<Agen
     if !agent_name_available_on(&mut tx, title, None).await? {
         return Err(name_collision());
     }
-    let id = new_id();
     let ts = now();
-
-    sqlx::query(
+    let agent = sqlx::query_as(&format!(
         "INSERT INTO agents (id, title, role, workstream, status, last_activity, parent_id, idle_timeout_secs, system_prompt, model, model_tier, reasoning_effort, created_at, auto_terminate_after_callback)
-         VALUES (?, ?, ?, NULL, 'idle', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-    )
-    .bind(&id)
+         VALUES (?, ?, ?, NULL, 'idle', ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING {AGENT_COLUMNS}"
+    ))
+    .bind(new_id())
     .bind(title)
     .bind(role)
     .bind(ts)
@@ -261,55 +254,24 @@ pub async fn create_agent(pool: &SqlitePool, agent: NewAgent<'_>) -> Result<Agen
     .bind(reasoning_effort)
     .bind(ts)
     .bind(auto_terminate_after_callback as i64)
-    .execute(&mut *tx)
+    .fetch_one(&mut *tx)
     .await?;
-
     tx.commit().await?;
-    Ok(Agent {
-        id,
-        title: title.to_string(),
-        role: role.map(String::from),
-        workstream: None,
-        status: AgentStatus::Idle,
-        last_activity: ts,
-        parent_id: parent_id.map(String::from),
-        idle_timeout_secs,
-        system_prompt: system_prompt.map(String::from),
-        model: model.map(String::from),
-        model_tier: model_tier.map(String::from),
-        reasoning_effort: reasoning_effort.map(String::from),
-        created_at: ts,
-        auto_terminate_after_callback,
-        spawn_callback_id: None,
-        ephemeral_parent_id: None,
-        ephemeral_history_snapshot_rowid: None,
-        error_message: None,
-        is_skill_scout: false,
-        skill_scout_model: None,
-        skill_scout_reasoning_effort: None,
-        tool_scout_model: None,
-        tool_scout_reasoning_effort: None,
-        approval_scout_model: None,
-        approval_scout_reasoning_effort: None,
-        avatar_path: None,
-        avatar_source_path: None,
-        avatar_transform: None,
-    })
+    Ok(agent)
 }
 
-/// Count live (non-terminated) persistent (non-ephemeral) agents — what the
-/// cap enforces against. Ephemeral forks are excluded so they can't churn it.
+/// Live persistent agents: what the cap counts (forks never do).
+pub(super) const COUNT_PERSISTENT_AGENTS: &str =
+    "SELECT COUNT(*) FROM agents WHERE ephemeral_parent_id IS NULL AND status != 'terminated'";
+
 pub async fn count_persistent_agents(pool: &SqlitePool) -> Result<i64, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT COUNT(*) FROM agents WHERE ephemeral_parent_id IS NULL AND status != 'terminated'",
-    )
-    .fetch_one(pool)
-    .await
+    sqlx::query_scalar(COUNT_PERSISTENT_AGENTS)
+        .fetch_one(pool)
+        .await
 }
 
-/// Check whether one more persistent agent fits under the configured cap.
-/// Soft rail, not transactional: a concurrent insert can race between this
-/// check and `create_agent`.
+/// Whether one more persistent agent fits under the cap. Soft rail: not
+/// transactional with `create_agent`.
 pub async fn check_persistent_agent_cap(
     pool: &SqlitePool,
     max: usize,
@@ -329,9 +291,8 @@ pub enum AgentCapError {
     Reached { current: usize, max: usize },
 }
 
-/// Create an ephemeral fork: inherits the parent's history virtually via
-/// `ephemeral_history_snapshot_rowid`, auto-terminates when its spawn
-/// callback resolves; caller sets `spawn_callback_id` after creating it.
+/// Create an ephemeral fork that sees the parent's history up to the snapshot
+/// rowid and auto-terminates on its spawn callback, which the caller pins.
 pub async fn create_ephemeral_agent<'e, E>(
     pool: E,
     title: &str,
@@ -379,59 +340,28 @@ pub async fn create_ephemeral_agent_with_model_tier<'e, E>(
 where
     E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
 {
-    let id = new_id();
     let ts = now();
-
-    sqlx::query(
+    let sql = format!(
         "INSERT INTO agents (id, title, role, workstream, status, last_activity, parent_id, idle_timeout_secs, system_prompt, model, model_tier, reasoning_effort, created_at, auto_terminate_after_callback, ephemeral_parent_id, ephemeral_history_snapshot_rowid)
-         VALUES (?, ?, ?, ?, 'idle', ?, ?, 0, ?, ?, ?, ?, ?, 1, ?, ?)",
-    )
-    .bind(&id)
-    .bind(title)
-    .bind(role)
-    .bind(workstream)
-    .bind(ts)
-    .bind(parent_id)
-    .bind(system_prompt)
-    .bind(model)
-    .bind(model_tier)
-    .bind(reasoning_effort)
-    .bind(ts)
-    .bind(ephemeral_parent_id)
-    .bind(ephemeral_history_snapshot_rowid)
-    .execute(pool)
-    .await?;
-
-    Ok(Agent {
-        id,
-        title: title.to_string(),
-        role: role.map(String::from),
-        workstream: workstream.map(String::from),
-        status: AgentStatus::Idle,
-        last_activity: ts,
-        parent_id: parent_id.map(String::from),
-        idle_timeout_secs: Some(0),
-        system_prompt: system_prompt.map(String::from),
-        model: model.map(String::from),
-        model_tier: model_tier.map(String::from),
-        reasoning_effort: reasoning_effort.map(String::from),
-        created_at: ts,
-        auto_terminate_after_callback: true,
-        spawn_callback_id: None,
-        ephemeral_parent_id: Some(ephemeral_parent_id.to_string()),
-        ephemeral_history_snapshot_rowid,
-        error_message: None,
-        is_skill_scout: false,
-        skill_scout_model: None,
-        skill_scout_reasoning_effort: None,
-        tool_scout_model: None,
-        tool_scout_reasoning_effort: None,
-        approval_scout_model: None,
-        approval_scout_reasoning_effort: None,
-        avatar_path: None,
-        avatar_source_path: None,
-        avatar_transform: None,
-    })
+         VALUES (?, ?, ?, ?, 'idle', ?, ?, 0, ?, ?, ?, ?, ?, 1, ?, ?) RETURNING {AGENT_COLUMNS}"
+    );
+    let insert = sqlx::query_as(&sql)
+        .bind(new_id())
+        .bind(title)
+        .bind(role)
+        .bind(workstream)
+        .bind(ts)
+        .bind(parent_id)
+        .bind(system_prompt)
+        .bind(model)
+        .bind(model_tier)
+        .bind(reasoning_effort)
+        .bind(ts)
+        .bind(ephemeral_parent_id)
+        .bind(ephemeral_history_snapshot_rowid);
+    returning_row(insert, pool)
+        .await?
+        .ok_or(sqlx::Error::RowNotFound)
 }
 
 /// Whether a history row is the fork's own ephemeral notice. Matched by
@@ -494,10 +424,8 @@ fn strip_one_turn_sentence(message_json: &str, runtime_seed: bool) -> Option<Str
     serde_json::to_string(&msg).ok()
 }
 
-/// Materialize an ephemeral fork into a persistent agent: copies its
-/// effective conversation into fresh settled rows, retaining queued-message
-/// linkage as attachment provenance even after source history is compacted.
-/// Caller pre-checks revivable shape + name availability.
+/// Materialize an ephemeral fork into a persistent agent with its effective
+/// conversation copied into owned rows. Caller pre-checks shape and name.
 pub async fn materialize_persistent_fork(
     pool: &SqlitePool,
     fork: &Agent,
@@ -715,13 +643,9 @@ pub(super) async fn materialize_fork_on(
         .ok_or(sqlx::Error::RowNotFound)
 }
 
-/// Duplicate a live persistent agent: config + avatar copied, settled
-/// history copied into `message_id = NULL` rows (trailing non-self dangling
-/// prompt trimmed — its message isn't copied) plus a duplicate notice, and
-/// integration/skill attachments cloned so the copy keeps its toolset.
-/// `up_to_seq` bounds the copy to rows with `seq <= up_to_seq` (the trim
-/// still applies at the cutoff); `None` copies everything.
-/// Caller pre-checks live-persistent shape + name availability.
+/// Duplicate a live persistent agent: config, settled history up to
+/// `up_to_seq` (all when `None`), a duplicate notice and tool attachments.
+/// Caller pre-checks shape and name.
 pub async fn duplicate_persistent_agent(
     pool: &SqlitePool,
     source: &Agent,
@@ -796,14 +720,13 @@ pub async fn mark_skill_scout(pool: &SqlitePool, agent_id: &str) -> Result<(), s
 /// True if a live skill-scout fork exists for this parent — the overlap-skip
 /// gate that prevents concurrent scouts; self-releases on scout termination.
 pub async fn has_live_skill_scout(pool: &SqlitePool, parent_id: &str) -> Result<bool, sqlx::Error> {
-    let row: Option<(i64,)> = sqlx::query_as(
-        "SELECT 1 FROM agents WHERE ephemeral_parent_id = ? AND is_skill_scout = 1 \
-         AND status != 'terminated' LIMIT 1",
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM agents WHERE ephemeral_parent_id = ? AND is_skill_scout = 1 \
+         AND status != 'terminated')",
     )
     .bind(parent_id)
-    .fetch_optional(pool)
-    .await?;
-    Ok(row.is_some())
+    .fetch_one(pool)
+    .await
 }
 
 /// The runtime-created spawn callback, not the title or inherited prompt, identifies
@@ -835,10 +758,7 @@ pub async fn has_live_tool_scout(pool: &SqlitePool, parent_id: &str) -> Result<b
 /// are, and a missing agent returns `Ok(false)`.
 pub async fn is_revivable(pool: &SqlitePool, agent_id: &str) -> Result<bool, sqlx::Error> {
     let agent = get_agent(pool, agent_id).await?;
-    match agent {
-        Some(a) => Ok(a.ephemeral_parent_id.is_none()),
-        None => Ok(false),
-    }
+    Ok(agent.is_some_and(|a| a.ephemeral_parent_id.is_none()))
 }
 
 /// Pin the spawn callback that triggers auto-termination when it resolves.
@@ -865,13 +785,12 @@ pub async fn get_agent_by_title(
 ) -> Result<Option<Agent>, sqlx::Error> {
     // At most one row: a partial unique index enforces title uniqueness across
     // active persistent agents; forks share the title but are excluded here.
-    sqlx::query_as::<_, AgentRow>(&format!(
+    sqlx::query_as(&format!(
         "SELECT {AGENT_COLUMNS} FROM agents WHERE title = ? AND status != 'terminated' AND ephemeral_parent_id IS NULL LIMIT 1"
     ))
     .bind(title)
     .fetch_optional(pool)
     .await
-    .map(|opt| opt.map(row_to_agent))
 }
 
 /// Active persistent agents whose ID starts with `prefix` (lowercase), up to `limit`.
@@ -880,14 +799,13 @@ pub async fn find_active_agents_by_id_prefix(
     prefix: &str,
     limit: i64,
 ) -> Result<Vec<Agent>, sqlx::Error> {
-    sqlx::query_as::<_, AgentRow>(&format!(
+    sqlx::query_as(&format!(
         "SELECT {AGENT_COLUMNS} FROM agents WHERE substr(id, 1, length(?1)) = ?1 AND status != 'terminated' AND ephemeral_parent_id IS NULL ORDER BY id LIMIT ?2"
     ))
     .bind(prefix)
     .bind(limit)
     .fetch_all(pool)
     .await
-    .map(|rows| rows.into_iter().map(row_to_agent).collect())
 }
 
 /// Existence only, including terminated agents and ephemeral forks.
@@ -902,11 +820,10 @@ pub async fn get_agent<'e, E>(pool: E, id: &str) -> Result<Option<Agent>, sqlx::
 where
     E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
 {
-    sqlx::query_as::<_, AgentRow>(&format!("SELECT {AGENT_COLUMNS} FROM agents WHERE id = ?"))
+    sqlx::query_as(&format!("SELECT {AGENT_COLUMNS} FROM agents WHERE id = ?"))
         .bind(id)
         .fetch_optional(pool)
         .await
-        .map(|opt| opt.map(row_to_agent))
 }
 
 /// Status column only; avoids a full-agent load on polling paths.
@@ -972,10 +889,8 @@ pub async fn force_terminate_agent(pool: &SqlitePool, id: &str) -> Result<bool, 
     Ok(result.rows_affected() > 0)
 }
 
-/// Revive a terminated agent: `terminated` → `idle`, clear stale error, bump
-/// `last_activity`, and clear the idle timeout (`idle_timeout_secs = 0`) so a
-/// manual restore sticks — an agent the user resurrected is never auto-reaped
-/// again. Collisions receive a free numbered title without changing identity.
+/// Revive a terminated agent as idle and immortal (`idle_timeout_secs = 0`);
+/// a taken title gets the first free numbered suffix.
 pub async fn restore_agent(pool: &SqlitePool, id: &str) -> Result<bool, sqlx::Error> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let original: Option<String> = sqlx::query_scalar(
@@ -991,13 +906,7 @@ pub async fn restore_agent(pool: &SqlitePool, id: &str) -> Result<bool, sqlx::Er
     let mut suffix = 0u64;
     while !agent_name_available_on(&mut tx, &title, Some(id)).await? {
         suffix += 1;
-        let ending = format!(" ({suffix})");
-        let budget = MAX_AGENT_TITLE_LEN.saturating_sub(ending.len());
-        let mut end = original.len().min(budget);
-        while !original.is_char_boundary(end) {
-            end -= 1;
-        }
-        title = format!("{}{}", original[..end].trim_end(), ending);
+        title = suffixed_agent_title(&original, &format!(" ({suffix})"));
     }
     let result = sqlx::query(
         "UPDATE agents SET title = ?, status = 'idle', error_message = NULL, last_activity = ?,
@@ -1061,11 +970,9 @@ pub async fn set_agent_workstream(
 /// Count agents currently mid-turn (`executing` or `reconnecting`); a
 /// reconnecting agent still occupies its dispatch-concurrency slot.
 pub async fn count_executing_agents(pool: &SqlitePool) -> Result<i64, sqlx::Error> {
-    let row: (i64,) =
-        sqlx::query_as("SELECT COUNT(*) FROM agents WHERE status IN ('executing', 'reconnecting')")
-            .fetch_one(pool)
-            .await?;
-    Ok(row.0)
+    sqlx::query_scalar("SELECT COUNT(*) FROM agents WHERE status IN ('executing', 'reconnecting')")
+        .fetch_one(pool)
+        .await
 }
 
 /// Reset agents stuck mid-turn ('executing'/'reconnecting') to 'idle' on
@@ -1104,7 +1011,7 @@ pub async fn transition_turn_end_to_idle(pool: &SqlitePool, id: &str) -> Result<
 /// in-memory `use_skill` waiter died) that boot reap fails cleanly. Matched
 /// structurally (fork + spawn_callback_id + `skill:` marker), not question text.
 pub async fn pending_skill_fork_ids(pool: &SqlitePool) -> Result<Vec<String>, sqlx::Error> {
-    let rows: Vec<(String,)> = sqlx::query_as(
+    sqlx::query_scalar(
         "SELECT DISTINCT c.to_agent \
          FROM callbacks c \
          JOIN agents a ON a.id = c.to_agent \
@@ -1114,17 +1021,14 @@ pub async fn pending_skill_fork_ids(pool: &SqlitePool) -> Result<Vec<String>, sq
            AND a.ephemeral_parent_id IS NOT NULL",
     )
     .fetch_all(pool)
-    .await?;
-    Ok(rows.into_iter().map(|(id,)| id).collect())
+    .await
 }
 
-/// Ephemeral forks whose spawn-callback auto-termination can never fire:
-/// errored (forks are never redispatched or retried), spawn callback never
-/// pinned, spawn callback already resolved, or idle with nothing left to
-/// dispatch — a fork only answers by taking a turn, and nothing pings one.
+/// Ephemeral forks whose auto-termination can never fire: errored, spawn
+/// callback unpinned or resolved, or idle with nothing to dispatch.
 /// Boot-only: assumes stuck-executing reset ran and no fork setup is in flight.
 pub async fn list_orphaned_forks(pool: &SqlitePool) -> Result<Vec<Agent>, sqlx::Error> {
-    sqlx::query_as::<_, AgentRow>(&format!(
+    sqlx::query_as(&format!(
         "SELECT {AGENT_COLUMNS_A}
          FROM agents a
          WHERE a.ephemeral_parent_id IS NOT NULL
@@ -1145,22 +1049,10 @@ pub async fn list_orphaned_forks(pool: &SqlitePool) -> Result<Vec<Agent>, sqlx::
     ))
     .fetch_all(pool)
     .await
-    .map(|rows| rows.into_iter().map(row_to_agent).collect())
 }
 
-fn row_to_ready_agent(r: ReadyAgentRow) -> ReadyAgent {
-    ReadyAgent {
-        agent: row_to_agent(r.agent),
-        user_priority: r.user_priority != 0,
-    }
-}
-
-/// Find idle agents with a qualifying unprocessed message. Urgent/callback/
-/// system messages bypass the workstream filter; otherwise workstream-tagged
-/// agents only take messages matching their workstream. Must mirror
-/// `get_next_message`'s eligibility, else ready agents dispatch to no-ops.
-/// Ordered for slot contention: user-priority first (cap bypass), then any
-/// urgent, then oldest-waiting message; flags aggregate eligible rows only.
+/// Idle agents with an eligible unprocessed message; must mirror
+/// `get_next_message`. Ordered user-priority, then urgent, then oldest.
 fn ready_agent_query(columns: &str) -> String {
     format!(
         "SELECT {columns},
@@ -1196,41 +1088,34 @@ pub async fn list_ready_agent_candidates(
 }
 
 pub async fn list_ready_agents(pool: &SqlitePool) -> Result<Vec<ReadyAgent>, sqlx::Error> {
-    sqlx::query_as::<_, ReadyAgentRow>(&ready_agent_query(AGENT_COLUMNS_A))
+    sqlx::query_as(&ready_agent_query(AGENT_COLUMNS_A))
         .fetch_all(pool)
         .await
-        .map(|rows| rows.into_iter().map(row_to_ready_agent).collect())
 }
 
-/// Find agents eligible for auto-termination: idle past the timeout, no
-/// workstream, no pending callbacks either direction, empty inbox.
+/// Idle past the timeout (`?1` = global default; NULL = default, 0 = immortal),
+/// no workstream, empty inbox, no pending callbacks either direction. `?2` = now.
+/// Pending callbacks block expiry: a processed request may be unanswered.
+const IDLE_EXPIRY: &str = "a.status = 'idle'
+    AND a.workstream IS NULL
+    AND COALESCE(a.idle_timeout_secs, ?1) > 0
+    AND a.last_activity < (?2 - COALESCE(a.idle_timeout_secs, ?1))
+    AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.to_agent = a.id AND m.processed = 0)
+    AND NOT EXISTS (SELECT 1 FROM callbacks c WHERE c.sender_kind = 'agent' AND c.sender_id = a.id AND c.status = 'pending')
+    AND NOT EXISTS (SELECT 1 FROM callbacks c WHERE c.to_agent = a.id AND c.status = 'pending')";
+
+/// Find agents eligible for auto-termination under [`IDLE_EXPIRY`].
 pub async fn list_agents_for_termination(
     pool: &SqlitePool,
     idle_timeout_secs: u64,
 ) -> Result<Vec<Agent>, sqlx::Error> {
-    let ts = now();
-    let global_timeout = idle_timeout_secs as i64;
-
-    // idle_timeout_secs: NULL = global default (COALESCE), 0 = immortal.
-    // Callbacks are sacred: pending obligations block termination, closing the
-    // processed-CallbackRequest-but-not-yet-responded race.
-    sqlx::query_as::<_, AgentRow>(&format!(
-        "SELECT {AGENT_COLUMNS_A}
-         FROM agents a
-         WHERE a.status = 'idle'
-           AND a.workstream IS NULL
-           AND COALESCE(a.idle_timeout_secs, ?) > 0
-           AND a.last_activity < (? - COALESCE(a.idle_timeout_secs, ?))
-           AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.to_agent = a.id AND m.processed = 0)
-           AND NOT EXISTS (SELECT 1 FROM callbacks c WHERE c.sender_kind = 'agent' AND c.sender_id = a.id AND c.status = 'pending')
-           AND NOT EXISTS (SELECT 1 FROM callbacks c WHERE c.to_agent = a.id AND c.status = 'pending')"
+    sqlx::query_as(&format!(
+        "SELECT {AGENT_COLUMNS_A} FROM agents a WHERE {IDLE_EXPIRY}"
     ))
-    .bind(global_timeout)
-    .bind(ts)
-    .bind(global_timeout)
+    .bind(idle_timeout_secs as i64)
+    .bind(now())
     .fetch_all(pool)
     .await
-    .map(|rows| rows.into_iter().map(row_to_agent).collect())
 }
 
 /// Recheck the complete idle-expiry predicate while holding SQLite's writer
@@ -1240,18 +1125,15 @@ pub async fn claim_idle_agent_expiry(
     id: &str,
     idle_timeout_secs: u64,
 ) -> Result<bool, sqlx::Error> {
-    let ts = now();
-    let global_timeout = idle_timeout_secs as i64;
-    let result = sqlx::query(
-        "UPDATE agents SET status = 'terminated', last_activity = ?
-         WHERE id = ? AND status = 'idle'
-           AND workstream IS NULL
-           AND COALESCE(idle_timeout_secs, ?) > 0
-           AND last_activity < (? - COALESCE(idle_timeout_secs, ?))
-           AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.to_agent = agents.id AND m.processed = 0)
-           AND NOT EXISTS (SELECT 1 FROM callbacks c WHERE c.sender_kind = 'agent' AND c.sender_id = agents.id AND c.status = 'pending')
-           AND NOT EXISTS (SELECT 1 FROM callbacks c WHERE c.to_agent = agents.id AND c.status = 'pending')"
-    ).bind(ts).bind(id).bind(global_timeout).bind(ts).bind(global_timeout).execute(pool).await?;
+    let result = sqlx::query(&format!(
+        "UPDATE agents AS a SET status = 'terminated', last_activity = ?2
+         WHERE a.id = ?3 AND {IDLE_EXPIRY}"
+    ))
+    .bind(idle_timeout_secs as i64)
+    .bind(now())
+    .bind(id)
+    .execute(pool)
+    .await?;
     Ok(result.rows_affected() != 0)
 }
 
@@ -1280,7 +1162,7 @@ pub async fn search_agents(
     }
     sql.push_str(" ORDER BY created_at DESC LIMIT ?");
 
-    let mut query = sqlx::query_as::<_, AgentRow>(&sql);
+    let mut query = sqlx::query_as(&sql);
     if let Some(id) = exclude_id {
         query = query.bind(id);
     }
@@ -1292,10 +1174,7 @@ pub async fn search_agents(
     }
     query = query.bind(limit);
 
-    query
-        .fetch_all(pool)
-        .await
-        .map(|rows| rows.into_iter().map(row_to_agent).collect())
+    query.fetch_all(pool).await
 }
 
 /// List agents by optional status filter; `None` = all non-terminated
@@ -1305,27 +1184,17 @@ pub async fn list_agents(
     status_filter: Option<AgentStatus>,
     include_terminated: bool,
 ) -> Result<Vec<Agent>, sqlx::Error> {
-    match status_filter {
-        Some(status) => sqlx::query_as::<_, AgentRow>(&format!(
-            "SELECT {AGENT_COLUMNS} FROM agents WHERE status = ? ORDER BY created_at DESC"
-        ))
-        .bind(status.as_str())
-        .fetch_all(pool)
-        .await
-        .map(|rows| rows.into_iter().map(row_to_agent).collect()),
-        None if include_terminated => sqlx::query_as::<_, AgentRow>(&format!(
-            "SELECT {AGENT_COLUMNS} FROM agents ORDER BY created_at DESC"
-        ))
-        .fetch_all(pool)
-        .await
-        .map(|rows| rows.into_iter().map(row_to_agent).collect()),
-        None => sqlx::query_as::<_, AgentRow>(&format!(
-            "SELECT {AGENT_COLUMNS} FROM agents WHERE status != 'terminated' ORDER BY created_at DESC"
-        ))
-        .fetch_all(pool)
-        .await
-        .map(|rows| rows.into_iter().map(row_to_agent).collect()),
+    let filter = match status_filter {
+        Some(_) => "WHERE status = ?",
+        None if include_terminated => "",
+        None => "WHERE status != 'terminated'",
+    };
+    let sql = format!("SELECT {AGENT_COLUMNS} FROM agents {filter} ORDER BY created_at DESC");
+    let mut query = sqlx::query_as(&sql);
+    if let Some(status) = status_filter {
+        query = query.bind(status.as_str());
     }
+    query.fetch_all(pool).await
 }
 
 /// Every agent row, terminated included — zero means an empty canvas, not a
@@ -1377,63 +1246,47 @@ pub async fn update_agent_with_model_tier(
     fields: &UpdateAgentFields,
     model_tier: Option<Option<String>>,
 ) -> Result<Option<Agent>, sqlx::Error> {
+    fn nullable(value: &Option<Option<String>>) -> Option<Option<&str>> {
+        value.as_ref().map(Option::as_deref)
+    }
     // A legacy explicit model write replaces any new tier binding atomically.
     let model_tier = model_tier.or_else(|| fields.model.as_ref().map(|_| None));
-    let mut sets = Vec::new();
-    if fields.title.is_some() {
-        sets.push("title = ?");
-    }
-    if fields.role.is_some() {
-        sets.push("role = ?");
-    }
-    if fields.idle_timeout_secs.is_some() {
-        sets.push("idle_timeout_secs = ?");
-    }
-    if fields.system_prompt.is_some() {
-        sets.push("system_prompt = ?");
-    }
-    if fields.model.is_some() {
-        sets.push("model = ?");
-    }
-    if model_tier.is_some() {
-        sets.push("model_tier = ?");
-    }
-    if fields.reasoning_effort.is_some() {
-        sets.push("reasoning_effort = ?");
-    }
-    let scout_fields = [
-        ("skill_scout_model = ?", &fields.skill_scout_model),
+    // Inner None binds SQL NULL; serialization of {x,y,zoom} cannot fail.
+    let avatar_transform = fields.avatar_transform.as_ref().map(|transform| {
+        transform
+            .as_ref()
+            .map(|t| serde_json::to_string(t).unwrap_or_default())
+    });
+    let columns = [
+        ("title", fields.title.as_deref().map(Some)),
+        ("role", fields.role.as_deref().map(Some)),
+        ("system_prompt", fields.system_prompt.as_deref().map(Some)),
+        ("model", nullable(&fields.model)),
+        ("model_tier", nullable(&model_tier)),
+        ("reasoning_effort", nullable(&fields.reasoning_effort)),
+        ("skill_scout_model", nullable(&fields.skill_scout_model)),
         (
-            "skill_scout_reasoning_effort = ?",
-            &fields.skill_scout_reasoning_effort,
+            "skill_scout_reasoning_effort",
+            nullable(&fields.skill_scout_reasoning_effort),
         ),
-        ("tool_scout_model = ?", &fields.tool_scout_model),
+        ("tool_scout_model", nullable(&fields.tool_scout_model)),
         (
-            "tool_scout_reasoning_effort = ?",
-            &fields.tool_scout_reasoning_effort,
+            "tool_scout_reasoning_effort",
+            nullable(&fields.tool_scout_reasoning_effort),
         ),
-        ("approval_scout_model = ?", &fields.approval_scout_model),
         (
-            "approval_scout_reasoning_effort = ?",
-            &fields.approval_scout_reasoning_effort,
+            "approval_scout_model",
+            nullable(&fields.approval_scout_model),
         ),
+        (
+            "approval_scout_reasoning_effort",
+            nullable(&fields.approval_scout_reasoning_effort),
+        ),
+        ("avatar_path", nullable(&fields.avatar_path)),
+        ("avatar_source_path", nullable(&fields.avatar_source_path)),
+        ("avatar_transform", nullable(&avatar_transform)),
     ];
-    for (set, value) in scout_fields {
-        if value.is_some() {
-            sets.push(set);
-        }
-    }
-    if fields.avatar_path.is_some() {
-        sets.push("avatar_path = ?");
-    }
-    if fields.avatar_source_path.is_some() {
-        sets.push("avatar_source_path = ?");
-    }
-    if fields.avatar_transform.is_some() {
-        sets.push("avatar_transform = ?");
-    }
-
-    if sets.is_empty() {
+    if fields.idle_timeout_secs.is_none() && columns.iter().all(|(_, value)| value.is_none()) {
         return get_agent(pool, id).await;
     }
 
@@ -1446,54 +1299,66 @@ pub async fn update_agent_with_model_tier(
             return Err(name_collision());
         }
     }
-    let sql = format!("UPDATE agents SET {} WHERE id = ?", sets.join(", "));
-    let mut query = sqlx::query(&sql);
-    if let Some(t) = &fields.title {
-        query = query.bind(t);
+    let mut query = sqlx::QueryBuilder::new("UPDATE agents SET ");
+    let mut sets = query.separated(", ");
+    if let Some(secs) = fields.idle_timeout_secs {
+        sets.push("idle_timeout_secs = ")
+            .push_bind_unseparated(secs);
     }
-    if let Some(r) = &fields.role {
-        query = query.bind(r);
-    }
-    if let Some(t) = &fields.idle_timeout_secs {
-        query = query.bind(t);
-    }
-    if let Some(s) = &fields.system_prompt {
-        query = query.bind(s);
-    }
-    if let Some(inner) = &fields.model {
-        query = query.bind(inner.clone());
-    }
-    if let Some(inner) = &model_tier {
-        query = query.bind(inner.clone());
-    }
-    if let Some(inner) = &fields.reasoning_effort {
-        query = query.bind(inner.clone());
-    }
-    for (_, value) in scout_fields {
-        if let Some(inner) = value {
-            query = query.bind(inner);
+    for (column, value) in columns {
+        if let Some(value) = value {
+            sets.push(format_args!("{column} = "))
+                .push_bind_unseparated(value);
         }
     }
-    if let Some(inner) = &fields.avatar_path {
-        query = query.bind(inner.clone());
-    }
-    if let Some(inner) = &fields.avatar_source_path {
-        query = query.bind(inner.clone());
-    }
-    if let Some(inner) = &fields.avatar_transform {
-        // Inner None binds SQL NULL; serialization of {x,y,zoom} cannot fail.
-        query = query.bind(
-            inner
-                .as_ref()
-                .map(|t| serde_json::to_string(t).unwrap_or_default()),
-        );
-    }
-    query = query.bind(id);
+    query.push(" WHERE id = ").push_bind(id);
 
-    let result = query.execute(&mut *tx).await?;
+    let result = query.build().execute(&mut *tx).await?;
     tx.commit().await?;
     if result.rows_affected() == 0 {
         return Ok(None);
     }
     get_agent(pool, id).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn idle_since_epoch(pool: &SqlitePool, title: &str, timeout: Option<i64>) -> String {
+        let agent = crate::test_support::agent(pool, title).await;
+        sqlx::query("UPDATE agents SET last_activity = 0, idle_timeout_secs = ? WHERE id = ?")
+            .bind(timeout)
+            .bind(&agent.id)
+            .execute(pool)
+            .await
+            .unwrap();
+        agent.id
+    }
+
+    async fn status(pool: &SqlitePool, id: &str) -> AgentStatus {
+        get_agent(pool, id).await.unwrap().unwrap().status
+    }
+
+    #[tokio::test]
+    async fn idle_expiry_claims_only_the_target_and_honours_the_global_default() {
+        let pool = crate::test_support::pool().await;
+        let target = idle_since_epoch(&pool, "target", Some(1)).await;
+        let bystander = idle_since_epoch(&pool, "bystander", Some(1)).await;
+        let defaulted = idle_since_epoch(&pool, "defaulted", None).await;
+
+        let listed = |agents: Vec<Agent>| agents.into_iter().any(|a| a.id == defaulted);
+        let immortal = list_agents_for_termination(&pool, 0).await.unwrap();
+        assert!(!listed(immortal), "global 0 makes NULL immortal");
+        assert!(!claim_idle_agent_expiry(&pool, &defaulted, 0).await.unwrap());
+        assert_eq!(status(&pool, &defaulted).await, AgentStatus::Idle);
+        let expiring = list_agents_for_termination(&pool, 1).await.unwrap();
+        assert!(listed(expiring), "NULL takes the global default");
+        assert!(claim_idle_agent_expiry(&pool, &defaulted, 1).await.unwrap());
+        assert_eq!(status(&pool, &defaulted).await, AgentStatus::Terminated);
+
+        assert!(claim_idle_agent_expiry(&pool, &target, 1).await.unwrap());
+        assert_eq!(status(&pool, &target).await, AgentStatus::Terminated);
+        assert_eq!(status(&pool, &bystander).await, AgentStatus::Idle);
+    }
 }

@@ -5,9 +5,11 @@ pub mod resolve;
 pub mod tavily;
 pub mod types;
 
-use super::{ToolContext, ToolResult};
+use super::{Args, ToolContext, ToolOut};
 use genai::chat::Tool;
+use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
+use std::time::Duration;
 use tracing::debug;
 use types::SearchRequest;
 
@@ -36,60 +38,69 @@ pub fn tool() -> Tool {
         }))
 }
 
-pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
-    let Some(query) = args.get("query").and_then(|v| v.as_str()) else {
-        return ToolResult::Error("Missing 'query'".into());
-    };
-
+pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolOut {
+    let query = args.req_str("query")?;
     let max_results = args
-        .get("max_results")
-        .and_then(|v| v.as_u64())
+        .opt_u64("max_results")
         .map(|v| v as usize)
         .unwrap_or(ctx.config.web_search.max_results)
         .min(20);
 
-    let ws = match resolve::resolve(ctx.pool, ctx.credential_key, &ctx.config.web_search).await {
-        Ok(ws) => ws,
-        Err(e) => return ToolResult::Error(format!("Failed to load web-search settings: {}", e)),
-    };
-    let Some((provider, api_key)) = ws.active() else {
-        return ToolResult::Error(
-            "Web search is not configured. Add a Tavily or Exa API key in Settings → Web Search \
-             (or set SATURN_TOOLS__WEB_SEARCH__KEYS__<PROVIDER>)."
-                .into(),
-        );
-    };
-    let api_key = api_key.to_string();
-
+    let ws = resolve::resolve(ctx.pool, ctx.credential_key, &ctx.config.web_search)
+        .await
+        .map_err(|e| format!("Failed to load web-search settings: {}", e))?;
+    let (provider, api_key) = ws.active().ok_or(
+        "Web search is not configured. Add a Tavily or Exa API key in Settings → Web Search \
+         (or set SATURN_TOOLS__WEB_SEARCH__KEYS__<PROVIDER>).",
+    )?;
     let request = SearchRequest {
         query: query.to_string(),
         max_results,
     };
-
     debug!(
         agent_id = %ctx.agent_id,
-        query = %query,
-        max_results = %max_results,
-        provider = %provider.as_str(),
+        query,
+        max_results,
+        provider = provider.as_str(),
         "web_search: searching"
     );
+    let resp = provider
+        .search(api_key, &request, &ctx.config.web_search)
+        .await?;
+    debug!(
+        agent_id = %ctx.agent_id,
+        query,
+        result_count = resp.results.len(),
+        "web_search: complete"
+    );
+    Ok(serde_json::to_value(resp)
+        .unwrap_or_else(|e| json!({ "error": format!("Failed to serialize response: {}", e) })))
+}
 
-    let response = provider
-        .search(&api_key, &request, &ctx.config.web_search)
-        .await;
-
-    match response {
-        Ok(resp) => {
-            debug!(
-                agent_id = %ctx.agent_id,
-                query = %query,
-                result_count = %resp.results.len(),
-                "web_search: complete"
-            );
-            ToolResult::Success(serde_json::to_value(resp).unwrap_or_else(
-                |e| json!({ "error": format!("Failed to serialize response: {}", e) }),
-            ))
-        }
-        Err(e) => ToolResult::Error(e),
+/// Sends a provider request and decodes its JSON response.
+async fn fetch_json<R: DeserializeOwned>(
+    request: reqwest::RequestBuilder,
+    timeout_ms: u64,
+    provider: &str,
+) -> Result<R, String> {
+    let response = request
+        .timeout(Duration::from_millis(timeout_ms))
+        .send()
+        .await
+        .map_err(|e| format!("Search failed: HTTP request failed: {}", e))?;
+    let status = response.status();
+    if !status.is_success() {
+        let body_text = response
+            .text()
+            .await
+            .unwrap_or_else(|_| "<unreadable>".into());
+        return Err(format!(
+            "Search failed: {provider} API error ({}): {}",
+            status, body_text
+        ));
     }
+    response
+        .json()
+        .await
+        .map_err(|e| format!("Search failed: Failed to parse response: {}", e))
 }

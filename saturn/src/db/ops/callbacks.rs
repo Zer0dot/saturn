@@ -1,9 +1,11 @@
 use crate::db::models::*;
-use sqlx::{SqliteConnection, SqlitePool};
+use crate::db::returning_row;
+use sqlx::sqlite::SqliteRow;
+use sqlx::{FromRow, Row as _, SqliteConnection, SqlitePool};
 use std::str::FromStr;
 use tracing::warn;
 
-use super::agents::{row_to_agent, AGENT_COLUMNS_A};
+use super::agents::AGENT_COLUMNS_A;
 use super::messages::{self, ReservedMessageError};
 use super::{new_id, now};
 
@@ -26,7 +28,12 @@ fn classify_callback_kind(
     }
 }
 
-pub(super) fn row_to_callback(r: CallbackRow) -> Callback {
+/// Unreadable JSON reads as NULL.
+fn parse_json<T: serde::de::DeserializeOwned>(json: Option<String>) -> Option<T> {
+    serde_json::from_str(&json?).ok()
+}
+
+fn row_to_callback(r: CallbackRow) -> Callback {
     let status = CallbackStatus::from_str(&r.status).unwrap_or_else(|_| {
         warn!(id = %r.id, status = %r.status, "Invalid callback status, defaulting to Pending");
         CallbackStatus::Pending
@@ -40,10 +47,7 @@ pub(super) fn row_to_callback(r: CallbackRow) -> Callback {
             MessageSender::System
         }
     };
-    let sub_questions: Option<Vec<SubQuestion>> = r
-        .sub_questions
-        .as_deref()
-        .and_then(|s| serde_json::from_str(s).ok());
+    let sub_questions: Option<Vec<SubQuestion>> = parse_json(r.sub_questions);
     let kind = classify_callback_kind(
         &asker,
         r.purpose.as_deref(),
@@ -61,10 +65,7 @@ pub(super) fn row_to_callback(r: CallbackRow) -> Callback {
         target_user_id: r.target_user_id,
         skill_name: r.skill_name,
         question: r.question,
-        options: r
-            .options
-            .as_deref()
-            .and_then(|s| serde_json::from_str(s).ok()),
+        options: parse_json(r.options),
         sub_questions,
         purpose: r.purpose,
         purpose_ref: r.purpose_ref,
@@ -75,6 +76,15 @@ pub(super) fn row_to_callback(r: CallbackRow) -> Callback {
         kind,
     }
 }
+
+impl<'r> FromRow<'r, SqliteRow> for Callback {
+    fn from_row(row: &'r SqliteRow) -> Result<Self, sqlx::Error> {
+        CallbackRow::from_row(row).map(row_to_callback)
+    }
+}
+
+/// A due-reply reminder's message row, as [`is_callback_reminder`] matches it.
+const REMINDER: &str = "sender_kind = 'system' AND msg_type = 'system' AND urgency = 'normal' AND callback_id IS NOT NULL";
 
 const CALLBACK_COLUMNS: &str = "id, sender_kind, sender_id, to_agent, status, created_at, expected_wait_secs, last_pinged_at, target_user_id, skill_name, question, options, sub_questions, purpose, purpose_ref, response_payload, resolved_at, fail_reason";
 
@@ -138,8 +148,8 @@ pub async fn list_agents_needing_callback_ping(
     ping_interval_secs: u64,
 ) -> Result<Vec<Agent>, sqlx::Error> {
     let ts = now();
-    sqlx::query_as::<_, AgentRow>(&format!(
-        "SELECT DISTINCT {AGENT_COLUMNS_A}
+    let agents: Vec<Agent> = sqlx::query_as(&format!(
+        "SELECT {AGENT_COLUMNS_A}
          FROM agents a
          WHERE a.status = 'idle'
            AND a.ephemeral_parent_id IS NULL
@@ -163,13 +173,11 @@ pub async fn list_agents_needing_callback_ping(
     .bind(ping_interval_secs as i64)
     .bind(ts)
     .fetch_all(pool)
-    .await
-    .map(|rows| {
-        rows.into_iter()
-            .map(row_to_agent)
-            .filter(|agent| !crate::callback_delivery::user_answer_in_flight(&agent.id))
-            .collect()
-    })
+    .await?;
+    Ok(agents
+        .into_iter()
+        .filter(|agent| !crate::callback_delivery::user_answer_in_flight(&agent.id))
+        .collect())
 }
 
 /// Atomically evaluate and enqueue a callback reminder for one agent.
@@ -314,11 +322,10 @@ pub async fn defer_callback_reminders(
         return Err(CallbackDeferralError::NotOwnedPending);
     }
     if deadline.is_some() {
-        sqlx::query(
-            "DELETE FROM messages WHERE callback_id = ? AND to_agent = ?
-             AND processed = 0 AND sender_kind = 'system' AND msg_type = 'system'
-             AND urgency = 'normal'",
-        )
+        sqlx::query(&format!(
+            "DELETE FROM messages
+             WHERE callback_id = ? AND to_agent = ? AND processed = 0 AND {REMINDER}"
+        ))
         .bind(callback_id)
         .bind(agent_id)
         .execute(&mut *tx)
@@ -370,13 +377,16 @@ where
     };
 
     if crate::callback_delivery::user_answer_in_flight(agent_id) {
-        sqlx::query("DELETE FROM messages WHERE to_agent = ? AND processed = 0 AND sender_kind = 'system' AND msg_type = 'system' AND urgency = 'normal' AND callback_id IS NOT NULL")
-            .bind(agent_id).execute(&mut *tx).await?;
+        sqlx::query(&format!(
+            "DELETE FROM messages WHERE to_agent = ? AND processed = 0 AND {REMINDER}"
+        ))
+        .bind(agent_id)
+        .execute(&mut *tx)
+        .await?;
     }
-    sqlx::query(
+    sqlx::query(&format!(
         "DELETE FROM messages
-         WHERE to_agent = ? AND processed = 0 AND sender_kind = 'system'
-           AND msg_type = 'system' AND urgency = 'normal' AND callback_id IS NOT NULL
+         WHERE to_agent = ? AND processed = 0 AND {REMINDER}
            AND (
              NOT EXISTS (SELECT 1 FROM callbacks c
                          WHERE c.id = messages.callback_id AND c.to_agent = ? AND c.status = 'pending'
@@ -384,12 +394,16 @@ where
              OR EXISTS (SELECT 1 FROM callbacks outbound
                         WHERE outbound.sender_kind = 'agent' AND outbound.sender_id = ? AND outbound.status = 'pending')
              OR EXISTS (SELECT 1 FROM messages traffic WHERE traffic.to_agent = ? AND traffic.processed = 0
-                        AND NOT (traffic.sender_kind = 'system' AND traffic.msg_type = 'system'
-                                 AND traffic.urgency = 'normal' AND traffic.callback_id IS NOT NULL))
-           )",
-    )
-    .bind(agent_id).bind(agent_id).bind(now()).bind(agent_id).bind(agent_id)
-    .execute(&mut *tx).await?;
+                        AND NOT ({REMINDER}))
+           )"
+    ))
+    .bind(agent_id)
+    .bind(agent_id)
+    .bind(now())
+    .bind(agent_id)
+    .bind(agent_id)
+    .execute(&mut *tx)
+    .await?;
 
     let mut messages = super::messages::get_next_message_batch_with_connection(
         &mut tx,
@@ -439,6 +453,7 @@ pub struct NewCallback<'a> {
     pub sub_questions: Option<&'a [SubQuestion]>,
     pub purpose: Option<&'a str>,
     pub purpose_ref: Option<&'a str>,
+    pub skill_name: Option<&'a str>,
 }
 
 impl<'a> NewCallback<'a> {
@@ -457,6 +472,7 @@ impl<'a> NewCallback<'a> {
             sub_questions: None,
             purpose: None,
             purpose_ref: None,
+            skill_name: None,
         }
     }
 }
@@ -469,65 +485,32 @@ pub async fn create_callback<'e, E>(
 where
     E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
 {
-    let NewCallback {
-        asker,
-        to_agent,
-        expected_wait_secs,
-        target_user,
-        question,
-        options,
-        sub_questions,
-        purpose,
-        purpose_ref,
-    } = callback;
-    let id = new_id();
-    let ts = now();
-    let options_json = options.map(|o| serde_json::to_string(o).unwrap());
-    let sub_questions_json = sub_questions.map(|s| serde_json::to_string(s).unwrap());
-    let sender_kind = asker.kind_str();
-    let sender_id = asker.id();
-
-    sqlx::query(
-        "INSERT INTO callbacks (id, sender_kind, sender_id, to_agent, status, created_at, expected_wait_secs, target_user_id, question, options, sub_questions, purpose, purpose_ref)
-         VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?)",
-    )
-    .bind(&id)
-    .bind(sender_kind)
-    .bind(sender_id)
-    .bind(to_agent)
-    .bind(ts)
-    .bind(expected_wait_secs as i64)
-    .bind(target_user)
-    .bind(question)
-    .bind(&options_json)
-    .bind(&sub_questions_json)
-    .bind(purpose)
-    .bind(purpose_ref)
-    .execute(executor)
-    .await?;
-
-    Ok(Callback {
-        id,
-        asker: asker.clone(),
-        to_agent: to_agent.map(String::from),
-        status: CallbackStatus::Pending,
-        created_at: ts,
-        expected_wait_secs: expected_wait_secs as i64,
-        last_pinged_at: None,
-        target_user_id: target_user.map(String::from),
-        skill_name: None,
-        question: question.map(String::from),
-        options: options.map(|o| o.to_vec()),
-        sub_questions: sub_questions.map(|s| s.to_vec()),
-        purpose: purpose.map(String::from),
-        purpose_ref: purpose_ref.map(String::from),
-        response_payload: None,
-        resolved_at: None,
-        fail_reason: None,
-        // Freshly created; the persistent target is re-derived on read surfaces.
-        target_id: None,
-        kind: classify_callback_kind(asker, purpose, question, sub_questions.is_some()),
-    })
+    // target_id stays NULL here; read surfaces derive it.
+    let sql = format!(
+        "INSERT INTO callbacks (id, sender_kind, sender_id, to_agent, status, created_at, expected_wait_secs, target_user_id, question, options, sub_questions, purpose, purpose_ref, skill_name)
+         VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING {CALLBACK_COLUMNS}"
+    );
+    let insert = sqlx::query_as(&sql)
+        .bind(new_id())
+        .bind(callback.asker.kind_str())
+        .bind(callback.asker.id())
+        .bind(callback.to_agent)
+        .bind(now())
+        .bind(callback.expected_wait_secs as i64)
+        .bind(callback.target_user)
+        .bind(callback.question)
+        .bind(callback.options.map(|o| serde_json::to_string(o).unwrap()))
+        .bind(
+            callback
+                .sub_questions
+                .map(|s| serde_json::to_string(s).unwrap()),
+        )
+        .bind(callback.purpose)
+        .bind(callback.purpose_ref)
+        .bind(callback.skill_name);
+    returning_row(insert, executor)
+        .await?
+        .ok_or(sqlx::Error::RowNotFound)
 }
 
 pub async fn create_skill_callback(
@@ -537,23 +520,15 @@ pub async fn create_skill_callback(
     ping_interval: u64,
     skill_name: &str,
 ) -> Result<Callback, sqlx::Error> {
-    let mut tx = pool.begin().await?;
-    let mut callback = create_callback(
-        &mut *tx,
+    create_callback(
+        pool,
         NewCallback {
             question: Some(&format!("skill:{skill_name}")),
+            skill_name: Some(skill_name),
             ..NewCallback::new(asker, Some(fork_id), ping_interval)
         },
     )
-    .await?;
-    sqlx::query("UPDATE callbacks SET skill_name = ? WHERE id = ?")
-        .bind(skill_name)
-        .bind(&callback.id)
-        .execute(&mut *tx)
-        .await?;
-    tx.commit().await?;
-    callback.skill_name = Some(skill_name.into());
-    Ok(callback)
+    .await
 }
 
 /// Publish an agent callback request and its inbox message in one commit.
@@ -634,7 +609,7 @@ pub async fn get_user_asked_callbacks(
     pool: &SqlitePool,
     user_id: &str,
 ) -> Result<Vec<Callback>, sqlx::Error> {
-    sqlx::query_as::<_, CallbackRow>(&format!(
+    sqlx::query_as(&format!(
         "SELECT {CALLBACK_COLUMNS}
          FROM callbacks
          WHERE sender_kind = 'user' AND sender_id = ?
@@ -643,7 +618,6 @@ pub async fn get_user_asked_callbacks(
     .bind(user_id)
     .fetch_all(pool)
     .await
-    .map(|rows| rows.into_iter().map(row_to_callback).collect())
 }
 
 /// CAS-claim a callback as fulfilled (`status='pending'` guard); `true` =
@@ -894,14 +868,13 @@ pub async fn get_pending_obligations(
     pool: &SqlitePool,
     agent_id: &str,
 ) -> Result<Vec<Callback>, sqlx::Error> {
-    sqlx::query_as::<_, CallbackRow>(&format!(
+    sqlx::query_as(&format!(
         "SELECT {CALLBACK_COLUMNS}
          FROM callbacks WHERE to_agent = ? AND status = 'pending'"
     ))
     .bind(agent_id)
     .fetch_all(pool)
     .await
-    .map(|rows| rows.into_iter().map(row_to_callback).collect())
 }
 
 pub(crate) async fn note_skill_block(pool: &SqlitePool, fork: &str) -> Result<(), sqlx::Error> {
@@ -932,14 +905,13 @@ pub async fn get_callback<'e, E>(pool: E, id: &str) -> Result<Option<Callback>, 
 where
     E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
 {
-    sqlx::query_as::<_, CallbackRow>(&format!(
+    sqlx::query_as(&format!(
         "SELECT {CALLBACK_COLUMNS}
          FROM callbacks WHERE id = ?"
     ))
     .bind(id)
     .fetch_optional(pool)
     .await
-    .map(|opt| opt.map(row_to_callback))
 }
 
 pub(crate) async fn get_reservable_callback<'e, E>(
@@ -951,7 +923,7 @@ pub(crate) async fn get_reservable_callback<'e, E>(
 where
     E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
 {
-    sqlx::query_as::<_, CallbackRow>(&format!(
+    sqlx::query_as(&format!(
         "SELECT {CALLBACK_COLUMNS} FROM callbacks WHERE id = ?
          AND status = 'pending' AND purpose IS NULL AND to_agent IS NULL
          AND sender_kind = 'agent' AND sender_id = ?
@@ -962,10 +934,7 @@ where
     .bind(user)
     .fetch_optional(executor)
     .await
-    .map(|row| {
-        row.map(row_to_callback)
-            .filter(|cb| cb.kind == CallbackKind::Ask)
-    })
+    .map(|row| row.filter(|cb: &Callback| cb.kind == CallbackKind::Ask))
 }
 
 /// Callbacks this agent awaits; blocks termination while pending.
@@ -973,20 +942,19 @@ pub async fn get_awaiting_callbacks(
     pool: &SqlitePool,
     agent_id: &str,
 ) -> Result<Vec<Callback>, sqlx::Error> {
-    sqlx::query_as::<_, CallbackRow>(&format!(
+    sqlx::query_as(&format!(
         "SELECT {CALLBACK_COLUMNS}
          FROM callbacks WHERE sender_kind = 'agent' AND sender_id = ? AND status = 'pending'"
     ))
     .bind(agent_id)
     .fetch_all(pool)
     .await
-    .map(|rows| rows.into_iter().map(row_to_callback).collect())
 }
 
 /// Outbound pending callback with target title/status joined for display.
 /// `response_queued` = fulfilled but still unprocessed in the inbox — without
 /// it, callers would respawn agents already answering.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, FromRow)]
 pub struct OutboundPendingCallback {
     pub id: String,
     pub to_agent_id: Option<String>,
@@ -997,6 +965,7 @@ pub struct OutboundPendingCallback {
     pub last_pinged_at: Option<i64>,
     pub question: Option<String>,
     /// Per-question list for batched asks (scalar `question` NULL then).
+    #[sqlx(skip)]
     pub sub_questions: Option<Vec<SubQuestion>>,
     pub response_queued: bool,
 }
@@ -1009,7 +978,7 @@ pub async fn has_pending_outbound_ask(
     pool: &SqlitePool,
     from_agent: &str,
 ) -> Result<bool, sqlx::Error> {
-    let row: (i64,) = sqlx::query_as(
+    sqlx::query_scalar(
         "SELECT EXISTS (
            SELECT 1 FROM callbacks
            WHERE sender_kind = 'agent' AND sender_id = ? AND status = 'pending'
@@ -1017,8 +986,7 @@ pub async fn has_pending_outbound_ask(
     )
     .bind(from_agent)
     .fetch_one(pool)
-    .await?;
-    Ok(row.0 != 0)
+    .await
 }
 
 pub async fn list_outbound_pending_callbacks(
@@ -1035,16 +1003,24 @@ async fn list_outbound_pending_callbacks_with_executor<'e, E>(
 where
     E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
 {
+    #[derive(FromRow)]
+    struct Row {
+        #[sqlx(flatten)]
+        callback: OutboundPendingCallback,
+        sub_questions: Option<String>,
+    }
     // Union: pending rows + fulfilled rows whose response message is still
     // unprocessed in the caller's inbox — both are open to the caller.
-    let rows: Vec<(String, Option<String>, Option<String>, Option<String>, i64, i64, Option<i64>, Option<String>, Option<String>, i64)> = sqlx::query_as(
+    let rows: Vec<Row> = sqlx::query_as(
         "SELECT * FROM (
-           SELECT c.id, c.to_agent, a.title, a.status, c.created_at, c.expected_wait_secs, c.last_pinged_at, c.question, c.sub_questions, 0 as response_queued
+           SELECT c.id, c.to_agent AS to_agent_id, a.title AS to_agent_title, a.status AS to_agent_status,
+                  c.created_at, c.expected_wait_secs, c.last_pinged_at, c.question, c.sub_questions, 0 AS response_queued
            FROM callbacks c
            LEFT JOIN agents a ON a.id = c.to_agent
            WHERE c.sender_kind = 'agent' AND c.sender_id = ? AND c.status = 'pending'
            UNION ALL
-           SELECT c.id, c.to_agent, a.title, a.status, c.created_at, c.expected_wait_secs, c.last_pinged_at, c.question, c.sub_questions, 1 as response_queued
+           SELECT c.id, c.to_agent, a.title, a.status,
+                  c.created_at, c.expected_wait_secs, c.last_pinged_at, c.question, c.sub_questions, 1
            FROM callbacks c
            LEFT JOIN agents a ON a.id = c.to_agent
            WHERE c.sender_kind = 'agent' AND c.sender_id = ? AND c.status = 'fulfilled'
@@ -1063,40 +1039,15 @@ where
     .await?;
     Ok(rows
         .into_iter()
-        .map(
-            |(
-                id,
-                to_agent_id,
-                to_agent_title,
-                to_agent_status,
-                created_at,
-                expected_wait_secs,
-                last_pinged_at,
-                question,
-                sub_questions,
-                response_queued,
-            ): (_, _, _, _, _, _, _, _, Option<String>, i64)| {
-                OutboundPendingCallback {
-                    id,
-                    to_agent_id,
-                    to_agent_title,
-                    to_agent_status,
-                    created_at,
-                    expected_wait_secs,
-                    last_pinged_at,
-                    question,
-                    sub_questions: sub_questions
-                        .as_deref()
-                        .and_then(|s| serde_json::from_str(s).ok()),
-                    response_queued: response_queued != 0,
-                }
-            },
-        )
+        .map(|row| OutboundPendingCallback {
+            sub_questions: parse_json(row.sub_questions),
+            ..row.callback
+        })
         .collect())
 }
 
 /// Callback this agent owes a response on, with requester title for display.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, FromRow)]
 pub struct InboundPendingObligation {
     pub id: String,
     pub from_agent_id: Option<String>,
@@ -1128,19 +1079,10 @@ pub async fn list_inbound_pending_obligations(
     to_agent: &str,
 ) -> Result<Vec<InboundPendingObligation>, sqlx::Error> {
     // LEFT JOIN matches agent askers only; user/system askers join NULL.
-    let rows: Vec<(
-        String,
-        Option<String>,
-        Option<String>,
-        i64,
-        i64,
-        Option<i64>,
-        Option<i64>,
-        Option<String>,
-    )> = sqlx::query_as(
+    sqlx::query_as(
         "SELECT c.id,
-                CASE WHEN c.sender_kind = 'agent' THEN c.sender_id ELSE NULL END,
-                a.title,
+                CASE WHEN c.sender_kind = 'agent' THEN c.sender_id ELSE NULL END AS from_agent_id,
+                a.title AS from_agent_title,
                 c.created_at, c.expected_wait_secs, c.last_pinged_at, c.reminder_deferred_until, c.question
          FROM callbacks c
          LEFT JOIN agents a ON c.sender_kind = 'agent' AND a.id = c.sender_id
@@ -1149,33 +1091,31 @@ pub async fn list_inbound_pending_obligations(
     )
     .bind(to_agent)
     .fetch_all(pool)
+    .await
+}
+
+/// Fails the pending callbacks matching `filter` (one `?` bound to `id`).
+/// The caller's IMMEDIATE transaction is held before the select.
+async fn fail_pending_where(
+    conn: &mut SqliteConnection,
+    filter: &str,
+    id: &str,
+    reason: &str,
+) -> Result<Vec<Callback>, sqlx::Error> {
+    #[cfg(test)]
+    test_hooks::pause_failure_writer().await;
+    let failed: Vec<Callback> = sqlx::query_as(&format!(
+        "SELECT {CALLBACK_COLUMNS} FROM callbacks WHERE {filter} AND status = 'pending'"
+    ))
+    .bind(id)
+    .fetch_all(&mut *conn)
     .await?;
-    Ok(rows
-        .into_iter()
-        .map(
-            |(
-                id,
-                from_agent_id,
-                from_agent_title,
-                created_at,
-                expected_wait_secs,
-                last_pinged_at,
-                reminder_deferred_until,
-                question,
-            )| {
-                InboundPendingObligation {
-                    id,
-                    from_agent_id,
-                    from_agent_title,
-                    created_at,
-                    expected_wait_secs,
-                    last_pinged_at,
-                    reminder_deferred_until,
-                    question,
-                }
-            },
-        )
-        .collect())
+    #[cfg(test)]
+    test_hooks::pause_failure_writer().await;
+    for callback in &failed {
+        mark_callback_failed(conn, &callback.id, reason).await?;
+    }
+    Ok(failed)
 }
 
 /// On forced termination: fail pending obligations + send CallbackFailed
@@ -1187,64 +1127,32 @@ pub async fn fail_pending_obligations(
     interrupt_map: &crate::InterruptMap,
 ) -> Result<Vec<Callback>, sqlx::Error> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    #[cfg(test)]
-    test_hooks::pause_failure_writer().await;
-
-    // Read obligations inside the transaction to avoid races.
-    let obligations: Vec<Callback> = sqlx::query_as::<_, CallbackRow>(&format!(
-        "SELECT {CALLBACK_COLUMNS}
-         FROM callbacks WHERE to_agent = ? AND to_agent IS NOT NULL AND status = 'pending'"
-    ))
-    .bind(dead_agent_id)
-    .fetch_all(&mut *tx)
-    .await?
-    .into_iter()
-    .map(row_to_callback)
-    .collect();
-
-    #[cfg(test)]
-    test_hooks::pause_failure_writer().await;
-
-    if obligations.is_empty() {
-        tx.commit().await?;
-        return Ok(obligations);
-    }
-
+    let obligations =
+        fail_pending_where(&mut tx, "to_agent = ?", dead_agent_id, reason.as_str()).await?;
+    let dead = MessageSender::Agent(dead_agent_id.to_string());
     for callback in &obligations {
-        mark_callback_failed(&mut tx, &callback.id, reason.as_str()).await?;
-
-        // Inbox notify agent askers only; user/system askers have no inbox
-        // (user askers get `UserCallbackFailed` SSE from the lifecycle layer).
+        // Only agent askers have an inbox; user askers get SSE from lifecycle.
         if let MessageSender::Agent(asker_agent) = &callback.asker {
-            // Failure notices wake a mid-turn asker like priority messages.
-            // Signal pre-commit: the row is invisible until COMMIT, so the
-            // dispatcher can't start a turn for it before the signal lands.
+            // Signal before COMMIT: the notice stays invisible until then,
+            // so no turn starts unsignalled.
             crate::interrupt::signal(
                 interrupt_map,
                 asker_agent,
                 crate::interrupt::InterruptCause::PriorityMessage,
             );
-            let msg_id = new_id();
-            let ts = now();
-            // Raw insert (create_message can't run mid-transaction). Explicit
-            // (sender_kind, sender_id) — defaults would misattribute to a user.
-            sqlx::query(
-                "INSERT INTO messages (id, to_agent, msg_type, workstream, payload, callback_id, processed, created_at, attachments, sender_kind, sender_id)
-                 VALUES (?, ?, 'callback_failed', NULL, ?, ?, 0, ?, NULL, 'agent', ?)",
+            let payload = reason.cascade_inbox_payload();
+            messages::create_message(
+                &mut *tx,
+                messages::NewMessage {
+                    msg_type: MessageType::CallbackFailed,
+                    callback_id: Some(&callback.id),
+                    ..messages::NewMessage::new(&dead, asker_agent, payload)
+                },
             )
-            .bind(&msg_id)
-            .bind(asker_agent)
-            .bind(reason.cascade_inbox_payload())
-            .bind(&callback.id)
-            .bind(ts)
-            .bind(dead_agent_id)
-            .execute(&mut *tx)
             .await?;
         }
     }
-
     tx.commit().await?;
-
     Ok(obligations)
 }
 
@@ -1256,51 +1164,29 @@ pub async fn fail_outgoing_asks(
     dead_agent_id: &str,
 ) -> Result<Vec<Callback>, sqlx::Error> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    #[cfg(test)]
-    test_hooks::pause_failure_writer().await;
-
-    let asks: Vec<Callback> = sqlx::query_as::<_, CallbackRow>(&format!(
-        "SELECT {CALLBACK_COLUMNS}
-         FROM callbacks WHERE sender_kind = 'agent' AND sender_id = ? AND to_agent IS NOT NULL AND status = 'pending'"
-    ))
-    .bind(dead_agent_id)
-    .fetch_all(&mut *tx)
-    .await?
-    .into_iter()
-    .map(row_to_callback)
-    .collect();
-
-    #[cfg(test)]
-    test_hooks::pause_failure_writer().await;
-
-    if asks.is_empty() {
-        tx.commit().await?;
-        return Ok(asks);
-    }
-
+    let asks = fail_pending_where(
+        &mut tx,
+        "sender_kind = 'agent' AND sender_id = ? AND to_agent IS NOT NULL",
+        dead_agent_id,
+        ASKER_TERMINATED_REASON,
+    )
+    .await?;
+    let dead = MessageSender::Agent(dead_agent_id.to_string());
     for callback in &asks {
-        mark_callback_failed(&mut tx, &callback.id, ASKER_TERMINATED_REASON).await?;
-
         if let Some(to) = &callback.to_agent {
-            let msg_id = new_id();
-            let ts = now();
-            sqlx::query(
-                "INSERT INTO messages (id, to_agent, msg_type, workstream, payload, callback_id, processed, created_at, attachments, sender_kind, sender_id)
-                 VALUES (?, ?, 'callback_failed', NULL, ?, ?, 0, ?, NULL, 'agent', ?)",
+            let payload = "Asker terminated before receiving response";
+            messages::create_message(
+                &mut *tx,
+                messages::NewMessage {
+                    msg_type: MessageType::CallbackFailed,
+                    callback_id: Some(&callback.id),
+                    ..messages::NewMessage::new(&dead, to, payload)
+                },
             )
-            .bind(&msg_id)
-            .bind(to)
-            .bind("Asker terminated before receiving response")
-            .bind(&callback.id)
-            .bind(ts)
-            .bind(dead_agent_id)
-            .execute(&mut *tx)
             .await?;
         }
     }
-
     tx.commit().await?;
-
     Ok(asks)
 }
 
@@ -1311,25 +1197,15 @@ pub async fn fail_awaiting_user_callbacks(
     agent_id: &str,
 ) -> Result<Vec<String>, sqlx::Error> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    #[cfg(test)]
-    test_hooks::pause_failure_writer().await;
-
-    let ids: Vec<(String,)> = sqlx::query_as(
-        "SELECT id FROM callbacks
-         WHERE sender_kind = 'agent' AND sender_id = ? AND to_agent IS NULL AND status = 'pending'",
+    let failed = fail_pending_where(
+        &mut tx,
+        "sender_kind = 'agent' AND sender_id = ? AND to_agent IS NULL",
+        agent_id,
+        ASKER_TERMINATED_REASON,
     )
-    .bind(agent_id)
-    .fetch_all(&mut *tx)
     .await?;
-
-    #[cfg(test)]
-    test_hooks::pause_failure_writer().await;
-
-    for (id,) in &ids {
-        mark_callback_failed(&mut tx, id, ASKER_TERMINATED_REASON).await?;
-    }
     tx.commit().await?;
-    Ok(ids.into_iter().map(|(id,)| id).collect())
+    Ok(failed.into_iter().map(|callback| callback.id).collect())
 }
 
 /// Pending user-facing callbacks this user can answer: untargeted plus
@@ -1338,7 +1214,7 @@ pub async fn get_pending_user_callbacks(
     pool: &SqlitePool,
     user_id: &str,
 ) -> Result<Vec<Callback>, sqlx::Error> {
-    sqlx::query_as::<_, CallbackRow>(&format!(
+    sqlx::query_as(&format!(
         "SELECT {CALLBACK_COLUMNS}
          FROM callbacks
          WHERE to_agent IS NULL AND status = 'pending'
@@ -1348,7 +1224,6 @@ pub async fn get_pending_user_callbacks(
     .bind(user_id)
     .fetch_all(pool)
     .await
-    .map(|rows| rows.into_iter().map(row_to_callback).collect())
 }
 
 /// Questions asked OF an agent (responder is one of its ephemeral forks),
@@ -1359,7 +1234,7 @@ pub async fn get_asked_questions_for_agent(
     limit: i64,
     offset: i64,
 ) -> Result<Vec<Callback>, sqlx::Error> {
-    sqlx::query_as::<_, CallbackRow>(&format!(
+    sqlx::query_as(&format!(
         "{CALLBACK_SELECT_WITH_TARGET}
          WHERE a.ephemeral_parent_id = ?
            AND NOT (c.sender_kind = 'system' AND c.purpose IS 'tool_scout')
@@ -1371,7 +1246,6 @@ pub async fn get_asked_questions_for_agent(
     .bind(offset)
     .fetch_all(pool)
     .await
-    .map(|rows| rows.into_iter().map(row_to_callback).collect())
 }
 
 /// One callback visible to `user_id`: agent/system asks are canvas-shared;
@@ -1382,7 +1256,7 @@ pub async fn get_callback_visible_to_user(
     id: &str,
     user_id: &str,
 ) -> Result<Option<Callback>, sqlx::Error> {
-    sqlx::query_as::<_, CallbackRow>(&format!(
+    sqlx::query_as(&format!(
         "{CALLBACK_SELECT_WITH_TARGET}
          WHERE c.id = ?
            AND (c.sender_kind != 'user' OR c.sender_id = ? OR c.target_user_id = ?)"
@@ -1392,7 +1266,6 @@ pub async fn get_callback_visible_to_user(
     .bind(user_id)
     .fetch_optional(pool)
     .await
-    .map(|opt| opt.map(row_to_callback))
 }
 
 /// User-scoped callback list. `role`: asked (this user's asks) or pending
@@ -1426,18 +1299,14 @@ pub async fn list_callbacks_for_user(
         "{CALLBACK_SELECT_WITH_TARGET} WHERE {} ORDER BY c.created_at DESC LIMIT ? OFFSET ?",
         clauses.join(" AND ")
     );
-    let mut q = sqlx::query_as::<_, CallbackRow>(&sql).bind(user_id);
+    let mut q = sqlx::query_as(&sql).bind(user_id);
     if let Some(a) = agent {
         q = q.bind(a);
     }
     if let Some(s) = status {
         q = q.bind(s);
     }
-    q.bind(limit)
-        .bind(offset)
-        .fetch_all(pool)
-        .await
-        .map(|rows| rows.into_iter().map(row_to_callback).collect())
+    q.bind(limit).bind(offset).fetch_all(pool).await
 }
 
 /// A pending agent→agent callback with both endpoints attributed to their
@@ -1462,7 +1331,7 @@ pub struct AgentWaitEndpoint {
 /// Every open agent→agent wait, oldest first. Drops self-edges (an agent
 /// awaiting its own fork) and edges touching a terminated agent.
 pub async fn list_open_agent_waits(pool: &SqlitePool) -> Result<Vec<AgentWaitEdge>, sqlx::Error> {
-    let rows: Vec<(String, String, String, String, String, String, String, i64)> = sqlx::query_as(
+    sqlx::query(
         "SELECT c.id, fa.id, fa.title, fa.status, ta.id, ta.title, ta.status, c.created_at
              FROM callbacks c
              JOIN agents s ON s.id = c.sender_id
@@ -1474,27 +1343,23 @@ pub async fn list_open_agent_waits(pool: &SqlitePool) -> Result<Vec<AgentWaitEdg
                AND fa.id != ta.id
              ORDER BY c.created_at, c.id",
     )
+    .try_map(|row: SqliteRow| {
+        let endpoint = |first: usize| {
+            Ok::<_, sqlx::Error>(AgentWaitEndpoint {
+                id: row.try_get(first)?,
+                title: row.try_get(first + 1)?,
+                status: row.try_get(first + 2)?,
+            })
+        };
+        Ok(AgentWaitEdge {
+            callback_id: row.try_get(0)?,
+            from: endpoint(1)?,
+            to: endpoint(4)?,
+            created_at: row.try_get(7)?,
+        })
+    })
     .fetch_all(pool)
-    .await?;
-    Ok(rows
-        .into_iter()
-        .map(
-            |(id, fid, ftitle, fstatus, tid, ttitle, tstatus, created_at)| AgentWaitEdge {
-                callback_id: id,
-                from: AgentWaitEndpoint {
-                    id: fid,
-                    title: ftitle,
-                    status: fstatus,
-                },
-                to: AgentWaitEndpoint {
-                    id: tid,
-                    title: ttitle,
-                    status: tstatus,
-                },
-                created_at,
-            },
-        )
-        .collect())
+    .await
 }
 
 #[cfg(test)]
@@ -1507,9 +1372,7 @@ mod tests {
         let path = dir.path().join("ping.db");
         let pool = wal_pool(&path, std::time::Duration::ZERO).await;
         crate::db::run_migrations(&pool).await.unwrap();
-        let agent = crate::db::create_agent(&pool, crate::db::NewAgent::new("responder"))
-            .await
-            .unwrap();
+        let agent = crate::test_support::agent(&pool, "responder").await;
         let callback = create_callback(
             &pool,
             NewCallback::new(&MessageSender::System, Some(&agent.id), 0),
@@ -1547,18 +1410,53 @@ mod tests {
         assert_eq!(saved.last_pinged_at, Some(sampled));
     }
 
-    async fn wal_pool(path: &std::path::Path, busy_timeout: std::time::Duration) -> SqlitePool {
-        use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+    #[tokio::test]
+    async fn failure_notices_carry_their_exact_text() {
+        let interrupts = std::sync::Arc::default();
+        for (reason, text) in [
+            (
+                Some(ObligationFailReason::Terminated),
+                "Agent terminated without fulfilling callback obligation",
+            ),
+            (
+                Some(ObligationFailReason::Stopped),
+                "Agent stopped by operator without fulfilling callback obligation",
+            ),
+            (None, "Asker terminated before receiving response"),
+        ] {
+            let pool = crate::test_support::pool().await;
+            let asker = crate::test_support::agent(&pool, "asker").await.id;
+            let responder = crate::test_support::agent(&pool, "responder").await.id;
+            let sender = MessageSender::Agent(asker.clone());
+            create_callback(&pool, NewCallback::new(&sender, Some(&responder), 0))
+                .await
+                .unwrap();
+            let (dead, notified) = match reason {
+                Some(reason) => {
+                    fail_pending_obligations(&pool, &responder, reason, &interrupts)
+                        .await
+                        .unwrap();
+                    (responder, asker)
+                }
+                None => {
+                    fail_outgoing_asks(&pool, &asker).await.unwrap();
+                    (asker, responder)
+                }
+            };
+            let notices: Vec<(String, String, String)> =
+                sqlx::query_as("SELECT sender_id, to_agent, payload FROM messages")
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(notices, [(dead, notified, text.to_string())]);
+        }
+    }
 
-        SqlitePoolOptions::new()
+    async fn wal_pool(path: &std::path::Path, busy_timeout: std::time::Duration) -> SqlitePool {
+        let options = crate::db::connect_options(path.to_str().unwrap(), busy_timeout);
+        sqlx::sqlite::SqlitePoolOptions::new()
             .max_connections(1)
-            .connect_with(
-                SqliteConnectOptions::new()
-                    .filename(path)
-                    .create_if_missing(true)
-                    .foreign_keys(true)
-                    .busy_timeout(busy_timeout),
-            )
+            .connect_with(options)
             .await
             .unwrap()
     }
@@ -1571,18 +1469,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("callbacks.db");
         let writer = wal_pool(&path, std::time::Duration::from_secs(5)).await;
-        sqlx::query("PRAGMA journal_mode = WAL")
-            .execute(&writer)
-            .await
-            .unwrap();
         crate::db::run_migrations(&writer).await.unwrap();
         let observer = wal_pool(&path, std::time::Duration::ZERO).await;
-        let asker = crate::db::create_agent(&writer, crate::db::NewAgent::new("asker"))
-            .await
-            .unwrap();
-        let responder = crate::db::create_agent(&writer, crate::db::NewAgent::new("responder"))
-            .await
-            .unwrap();
+        let asker = crate::test_support::agent(&writer, "asker").await;
+        let responder = crate::test_support::agent(&writer, "responder").await;
         create_callback(
             &writer,
             NewCallback::new(
@@ -1662,21 +1552,11 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("publication.db");
             let writer = wal_pool(&path, std::time::Duration::from_secs(5)).await;
-            sqlx::query("PRAGMA journal_mode = WAL")
-                .execute(&writer)
-                .await
-                .unwrap();
             crate::db::run_migrations(&writer).await.unwrap();
             let observer = wal_pool(&path, std::time::Duration::ZERO).await;
-            let parent = crate::db::create_agent(&writer, crate::db::NewAgent::new("parent"))
-                .await
-                .unwrap();
-            let recipient = crate::db::create_agent(&writer, crate::db::NewAgent::new("recipient"))
-                .await
-                .unwrap();
-            let helper = crate::db::create_agent(&writer, crate::db::NewAgent::new("helper"))
-                .await
-                .unwrap();
+            let parent = crate::test_support::agent(&writer, "parent").await;
+            let recipient = crate::test_support::agent(&writer, "recipient").await;
+            let helper = crate::test_support::agent(&writer, "helper").await;
             create_callback(
                 &writer,
                 NewCallback::new(&MessageSender::Agent(parent.id), Some(&recipient.id), 0),
@@ -1851,15 +1731,9 @@ mod tests {
             )
             .await;
             crate::db::run_migrations(&pool).await.unwrap();
-            let parent = crate::db::create_agent(&pool, crate::db::NewAgent::new("parent"))
-                .await
-                .unwrap();
-            let asker = crate::db::create_agent(&pool, crate::db::NewAgent::new("asker"))
-                .await
-                .unwrap();
-            let responder = crate::db::create_agent(&pool, crate::db::NewAgent::new("responder"))
-                .await
-                .unwrap();
+            let parent = crate::test_support::agent(&pool, "parent").await;
+            let asker = crate::test_support::agent(&pool, "asker").await;
+            let responder = crate::test_support::agent(&pool, "responder").await;
             create_callback(
                 &pool,
                 NewCallback::new(&MessageSender::Agent(parent.id), Some(&asker.id), 0),

@@ -1,15 +1,9 @@
-//! `/agents/{id}/integrations` REST surface.
-//!
-//! HTTP integrations are fully wired; MCP/Schedule/Webhook payload shapes are
-//! defined for the visualizer but POST returns `422 kind_not_yet_implemented`.
-//! Slack pairing also requires ownership of both credentials.
+//! `/agents/{id}/integrations` REST surface. Only HTTP integrations are
+//! created over REST; other kinds answer `422 use_agent_tool`.
 
 pub use crate::tools::http_integration::private_artifact::HttpResponseMode;
 
 mod crud;
-
-#[cfg(test)]
-pub(crate) use crud::delete_integration as test_delete_integration;
 mod detail;
 mod helpers;
 mod inventory;
@@ -18,15 +12,16 @@ mod read;
 mod slack_pair;
 mod test_runner;
 
+pub(super) use helpers::{find, not_found};
+
 use super::AppState;
 use axum::routing::{get, post};
 use crud::{create_integration, delete_integration, update_integration};
 use read::{get_integration, list_integrations};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::HashMap;
 use test_runner::test_integration;
-
-// integrations.config JSON (de)serializes via IntegrationConfig here.
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserRef {
@@ -34,10 +29,10 @@ pub struct UserRef {
     pub display_name: String,
 }
 
-/// What the API returns. `created_by`/`created_by_agent` are mutually
-/// exclusive, derived from `created_by_kind` + `created_by_id`.
+/// Fields shared by every row projection. Exactly one of `created_by` and
+/// `created_by_agent` is set.
 #[derive(Debug, Serialize)]
-pub struct IntegrationEnvelope {
+pub struct IntegrationHeader {
     pub id: String,
     pub agent_id: String,
     pub kind: String,
@@ -46,25 +41,21 @@ pub struct IntegrationEnvelope {
     pub created_by: Option<UserRef>,
     pub created_by_agent: Option<String>,
     pub created_at: i64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct IntegrationEnvelope {
+    #[serde(flatten)]
+    pub header: IntegrationHeader,
     pub config: IntegrationConfig,
 }
 
-/// Summary form for the list endpoint — envelope without the full config.
 #[derive(Debug, Serialize)]
 pub struct IntegrationSummary {
-    pub id: String,
-    pub agent_id: String,
-    pub kind: String,
-    pub name: String,
-    pub scope: String,
-    pub created_by: Option<UserRef>,
-    pub created_by_agent: Option<String>,
-    pub created_at: i64,
-    /// Kind-specific summary: HTTP=`credential_status`, MCP=`status`,
-    /// schedule=enabled/disabled, webhook=active/awaiting_first,
-    /// watcher=enabled/idle/errors/disabled.
+    #[serde(flatten)]
+    pub header: IntegrationHeader,
+    /// One word per kind, from [`derive_status`].
     pub status: String,
-    /// Present only for `kind = "schedule"`.
     #[serde(flatten, skip_serializing_if = "Option::is_none")]
     pub schedule: Option<ScheduleSummary>,
 }
@@ -95,7 +86,6 @@ impl ScheduleSummary {
     }
 }
 
-/// Tagged enum matching the five integration variants.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum IntegrationConfig {
@@ -136,9 +126,7 @@ pub struct HttpIntegrationConfig {
     pub max_response_bytes: u64,
     #[serde(default)]
     pub artifact_owner_id: Option<String>,
-    /// When set, resolves the credential by name instead of the `credential_id`
-    /// FK — used when this integration reuses a credential collected by a
-    /// sibling. If both are set, lookup-by-name wins.
+    /// Credential name to resolve instead of the `credential_id` FK; wins if both.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_lookup_name: Option<String>,
 }
@@ -152,13 +140,11 @@ fn default_response_limit() -> u64 {
 pub enum HttpAuthKind {
     None,
     Bearer,
-    /// `Authorization: Bot <token>` (Discord and similar bot-style APIs).
-    /// Same `apply_auth` path as Bearer, only the prefix differs.
+    /// `Authorization: Bot <token>`.
     Bot,
     ApiKey,
     Basic,
-    /// Credential substituted into the URL via `{{$credential}}` instead of
-    /// a header (e.g. Telegram's `.../bot{{$credential}}/sendMessage`).
+    /// Credential substituted into the URL via `{{$credential}}`.
     UrlInline,
 }
 
@@ -208,9 +194,7 @@ pub enum McpStatus {
     Connected,
     Disconnected,
     Error,
-    /// Awaiting `env_credentials` ask_user answers before the supervisor can
-    /// spawn the child. `replay_existing_integrations` skips these on startup.
-    #[serde(rename = "pending_credentials")]
+    /// Awaiting `env_credentials` answers; startup replay skips these.
     PendingCredentials,
     /// A remote server awaits the user's OAuth grant (`POST …/mcp/authorize`).
     NeedsAuthorization,
@@ -230,94 +214,64 @@ pub struct ScheduleConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WebhookConfig {
-    /// Prepended to the inbound payload for framing (e.g. "User said:").
     #[serde(default)]
     pub context_prefix: Option<String>,
-    /// Path-form URL `/webhooks/<token>` — the token is a URL-as-capability
-    /// secret. Visualizer prefixes `window.location.origin` for the full URL.
+    /// `/webhooks/<token>`; the token is a capability secret.
     pub url: String,
-    /// Most-recent inbound POST timestamp; null if never received.
     #[serde(default)]
     pub last_received_at: Option<i64>,
 }
 
-/// Watcher: agent-defined polling primitive. Runs `poll_command` every
-/// `interval_seconds` (0 = continuous long-poll); non-empty stdout fires the
-/// agent, empty stdout costs no LLM call. Timing lives on the shared
-/// `integrations` row; everything else is this JSON config.
+/// Watcher config JSON; timing lives on the `integrations` row.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WatcherConfig {
-    /// Shell command run via the `oneshot` sandbox. Exit 0 + non-empty stdout
-    /// fires; empty = no-op; non-zero exit = error path (see `consecutive_errors`).
+    /// Run in the `oneshot` sandbox; exit 0 with non-empty stdout fires.
     pub poll_command: String,
-    /// 0 = reissue immediately after exit (long-poll mode); else seconds
-    /// between exits and the next start.
+    /// 0 = long-poll: reissue as soon as the previous run exits.
     pub interval_seconds: u32,
-    /// Prompt-body template fired on non-empty stdout. Supports `{stdout}`,
-    /// `{timestamp}`, `{watcher_name}`, `{watcher_id}`, `{overflow_path}`.
     pub on_fire_message: String,
-    /// Per-run hard cap (default 60s); long-poll watchers typically set
-    /// 30s+ to fit e.g. Telegram's 25s `getUpdates` timeout.
     #[serde(default = "default_watcher_timeout")]
     pub timeout_seconds: u32,
-    /// Optional human-readable description for `list_watchers` display.
     #[serde(default)]
     pub description: Option<String>,
-    /// When true, fires enqueue a System message into the target's inbox
-    /// (permanent history). Default false: fires spawn an ephemeral fork.
+    /// Fires enqueue an inbox message; false spawns an ephemeral fork.
     #[serde(default)]
     pub persistent: bool,
-    /// Interrupt the persistent recipient and dequeue ahead of ordinary messages.
-    /// Requires `persistent: true`; false preserves ordinary delivery.
+    /// Interrupt and jump the queue; only honoured with `persistent`.
     #[serde(default)]
     pub priority: bool,
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// Epoch seconds of most recent poll completion (fired or not);
-    /// distinct from row-level `last_fire_at`, which updates only on fire.
     #[serde(default)]
     pub last_polled_at: Option<i64>,
     #[serde(default)]
     pub consecutive_errors: u32,
-    /// Ring buffer of last 5 stderr-truncated entries (4KB cap each).
     #[serde(default)]
     pub last_errors: Vec<String>,
-    /// Schema version of `last_errors`. Missing/0 means entries predate the
-    /// scrub-before-persist boundary and are never exposed or preserved.
+    /// 0 marks pre-scrub `last_errors`, which are never exposed or preserved.
     #[serde(default)]
     pub last_errors_version: u8,
-    /// Credentials referenced by `poll_command`: maps env var name to a lookup
-    /// key in `credentials` (`mcp:<id>:<var>` or `watcher:<id>:<var>`).
-    /// Decrypted + injected via `OneshotOpts.extra_env` — agent never sees plaintext.
+    /// Decrypted into the poll env only; the agent never sees plaintext.
     #[serde(default)]
     pub credential_refs: Vec<CredentialRef>,
-    /// Diagnostic fields written every poll (unlike error-only `last_errors`)
-    /// so `list_watchers` can surface silent-no-fire cases without log access.
     #[serde(default)]
     pub last_poll_outcome: Option<String>,
     #[serde(default)]
     pub last_poll_output: Option<String>,
     #[serde(default)]
     pub last_poll_duration_ms: Option<i64>,
-    /// When set, runs http_poll mode: the credentialed request happens
-    /// in-process (never touches subprocess argv/environ), piped to the
-    /// non-credentialed `post_process` shell. None = legacy subprocess mode.
-    /// Boxed so this rarely-set config doesn't bloat every `WatcherConfig`.
+    /// Credentialed request in-process; the shell never sees the credential.
     #[serde(default)]
     pub http_poll: Option<Box<HttpPollConfig>>,
 }
 
-/// One env var the watcher's `poll_command` sees, sourced from the
-/// `credentials` table.
+/// One env var the watcher's `poll_command` sees, sourced from `credentials`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CredentialRef {
-    /// Env var name the spawned `poll_command` sees (e.g., `TG_TOKEN`).
     pub name: String,
-    /// Stable credential row id — preferred lookup (survives renames).
-    /// `None` on legacy rows; startup reconcile backfills, name is fallback.
+    /// Preferred lookup; an absent or stale id falls back to the name.
     #[serde(default)]
     pub source_credential_id: Option<String>,
-    /// Fallback lookup key when the id is absent or stale:
     /// `mcp:<integration_id>:<env_var>` or `watcher:<integration_id>:<env_var>`.
     pub source_credential_name: String,
 }
@@ -334,31 +288,20 @@ fn default_http_method() -> String {
     "GET".to_string()
 }
 
-/// Configuration for an http_poll watcher (see [`WatcherConfig::http_poll`]).
-/// Credentialed I/O happens in-process; the `post_process` shell gets the
-/// response on stdin and NO credential — closes the token-in-`ps`/environ leak.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HttpPollConfig {
-    /// The credentialed request Saturn performs in-process each poll.
     pub request: WatcherRequest,
-    /// Non-credentialed shell fed the response on stdin. Emits one JSON
-    /// object: `{ "fire": "<payload or empty>", "cursor"?: "<next>", "ack"?: [ {..} ] }`
-    /// — non-empty `fire` fires; `cursor` becomes the next `{{cursor}}`;
-    /// each `ack` item triggers `ack_request`.
+    /// Shell fed the response on stdin; prints `{"fire", "cursor"?, "ack"?}`.
     pub post_process: String,
-    /// Optional credentialed follow-up issued once per `ack` item. Ack string
-    /// fields template into it as `{{key}}`, alongside `{{$credential}}`.
+    /// Issued once per `ack` item, whose string fields template as `{{key}}`.
     #[serde(default)]
     pub ack_request: Option<WatcherRequest>,
-    /// Saturn-owned opaque cursor substituted as `{{cursor}}`; seeded from
-    /// `post_process` output. A pagination token, never a credential.
+    /// Opaque pagination token substituted as `{{cursor}}`; never a credential.
     #[serde(default)]
     pub cursor: Option<String>,
 }
 
-/// One in-process HTTP request for an http_poll watcher. `{{$credential}}`
-/// and `{{cursor}}` are substituted just before firing; the substituted URL
-/// is never persisted or logged — the stored config keeps the template.
+/// Substituted URLs are never persisted or logged; the config keeps the template.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WatcherRequest {
     pub url: String,
@@ -370,9 +313,7 @@ pub struct WatcherRequest {
     pub body: Option<String>,
 }
 
-/// Wraps a plaintext credential for transport. `Debug` prints `[REDACTED]` so
-/// it can't leak via tracing/panic/`dbg!`. Handlers only presence-check it
-/// today; the field must exist so deserialization doesn't silently drop it.
+/// A plaintext credential whose `Debug` is redacted; handlers presence-check it.
 #[derive(Deserialize)]
 pub struct PlaintextSecret(#[allow(dead_code)] String);
 
@@ -382,7 +323,7 @@ impl std::fmt::Debug for PlaintextSecret {
     }
 }
 
-// MCP/Schedule/Webhook variant fields aren't read yet (handlers return 422).
+// Non-HTTP variants only validate the payload shape before the 422.
 #[allow(dead_code)]
 #[derive(Debug, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -395,8 +336,6 @@ pub enum CreateIntegrationRequest {
         headers: HashMap<String, String>,
         body_schema: serde_json::Value,
         auth_kind: HttpAuthKind,
-        /// Plaintext credential, create-only; encrypted server-side
-        /// immediately. Omit if `auth_kind = none`.
         #[serde(default)]
         credential_token: Option<PlaintextSecret>,
         tool_name: String,
@@ -441,16 +380,12 @@ pub enum CreateIntegrationRequest {
 pub struct UpdateIntegrationRequest {
     #[serde(default)]
     pub name: Option<String>,
-    /// Kind-discriminated partial update validated against the existing kind.
-    /// Server-derived fields (auth_kind, credential_status, credential_token)
-    /// aren't mutable here.
     #[serde(default)]
     pub config_patch: Option<UpdateIntegrationConfig>,
 }
 
-/// Per-kind whitelist of mutable config fields; `None` = leave alone.
-/// `deny_unknown_fields` makes smuggled fields hard-fail.
-// Short-lived request-deserialization value; variant size is irrelevant.
+/// Mutable config fields per kind; `None` leaves a field alone and any
+/// other field fails to deserialize.
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -473,7 +408,6 @@ pub enum UpdateIntegrationConfig {
         #[serde(default)]
         max_response_bytes: Option<u64>,
     },
-    // Undefined patch shapes: deserializer accepts, kind-mismatch check rejects.
     Mcp {},
     Schedule {},
     Webhook {},
@@ -494,8 +428,7 @@ pub struct TestResponse {
     pub body_preview: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-    /// Coarse failure category; mirrors the SSE-broadcast `reason` so the
-    /// initiator can correlate its 502 with the broadcast event.
+    /// Same coarse category the SSE event carries as `reason`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub failure_category: Option<String>,
 }
@@ -539,81 +472,70 @@ pub fn routes() -> axum::Router<AppState> {
         )
 }
 
-/// Derive a one-word status string for the summary list. Best-effort; falls
-/// back to "unknown" if config doesn't deserialize.
-pub(crate) fn derive_status(kind: &str, config: &serde_json::Value) -> String {
-    match kind {
-        "http" => match serde_json::from_value::<HttpIntegrationConfig>(config.clone()) {
-            Ok(c) => match c.credential_status {
-                CredentialStatus::Set => "set".into(),
-                CredentialStatus::Missing => "missing".into(),
-                CredentialStatus::NotApplicable => "n_a".into(),
-            },
-            Err(_) => "unknown".into(),
-        },
-        "mcp" => match serde_json::from_value::<McpIntegrationConfig>(config.clone()) {
-            Ok(c) => serde_json::to_value(c.status)
-                .ok()
-                .and_then(|v| v.as_str().map(str::to_string))
-                .unwrap_or_else(|| "unknown".into()),
-            Err(_) => "unknown".into(),
-        },
-        "schedule" => match serde_json::from_value::<ScheduleConfig>(config.clone()) {
-            Ok(c) => {
-                if c.enabled {
-                    "enabled".into()
-                } else {
-                    "disabled".into()
-                }
-            }
-            Err(_) => "unknown".into(),
-        },
-        "webhook" => match serde_json::from_value::<WebhookConfig>(config.clone()) {
-            Ok(c) => {
-                if c.last_received_at.is_some() {
-                    "active".into()
-                } else {
-                    "awaiting_first".into()
-                }
-            }
-            Err(_) => "unknown".into(),
-        },
-        "watcher" => match serde_json::from_value::<WatcherConfig>(config.clone()) {
-            // Order matters: `disabled` (terminal) wins over `errors`
-            // (transient); `idle` = never polled yet, distinct from `enabled`.
-            Ok(c) => {
-                if !c.enabled {
-                    "disabled".into()
-                } else if c.consecutive_errors > 0 {
-                    "errors".into()
-                } else if c.last_polled_at.is_none() {
-                    "idle".into()
-                } else {
-                    "enabled".into()
-                }
-            }
-            Err(_) => "unknown".into(),
-        },
-        _ => "unknown".into(),
-    }
+#[cfg(test)]
+pub(crate) async fn test_delete_integration(
+    state: axum::extract::State<AppState>,
+    path: axum::extract::Path<(String, String)>,
+    user: crate::api::auth::CurrentUser,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    delete_integration(state, path, user).await.into_response()
 }
 
-/// Parse the stored JSON config into a typed `IntegrationConfig`. On failure,
-/// warns and returns an obviously-broken `Http` placeholder so the UI can
-/// still render the envelope.
-fn parse_config(id: &str, kind: &str, value: &serde_json::Value) -> IntegrationConfig {
-    let parsed: Result<IntegrationConfig, _> = match kind {
-        "http" => serde_json::from_value::<HttpIntegrationConfig>(value.clone())
-            .map(IntegrationConfig::Http),
-        "mcp" => serde_json::from_value::<McpIntegrationConfig>(value.clone())
-            .map(IntegrationConfig::Mcp),
-        "schedule" => {
-            serde_json::from_value::<ScheduleConfig>(value.clone()).map(IntegrationConfig::Schedule)
+/// One word per kind; "unknown" when the config does not parse.
+pub(crate) fn derive_status(kind: &str, config: &Value) -> String {
+    let status = match kind {
+        "http" => {
+            parse::<HttpIntegrationConfig>(config).and_then(|c| wire_name(c.credential_status))
         }
-        "webhook" => {
-            serde_json::from_value::<WebhookConfig>(value.clone()).map(IntegrationConfig::Webhook)
-        }
-        "watcher" => serde_json::from_value::<WatcherConfig>(value.clone()).map(|mut config| {
+        "mcp" => parse::<McpIntegrationConfig>(config).and_then(|c| wire_name(c.status)),
+        "schedule" => parse::<ScheduleConfig>(config)
+            .map(|c| if c.enabled { "enabled" } else { "disabled" }.into()),
+        "webhook" => parse::<WebhookConfig>(config).map(|c| {
+            match c.last_received_at {
+                Some(_) => "active",
+                None => "awaiting_first",
+            }
+            .into()
+        }),
+        // Terminal `disabled` wins over transient `errors`; `idle` = never polled.
+        "watcher" => parse::<WatcherConfig>(config).map(|c| {
+            if !c.enabled {
+                "disabled"
+            } else if c.consecutive_errors > 0 {
+                "errors"
+            } else if c.last_polled_at.is_none() {
+                "idle"
+            } else {
+                "enabled"
+            }
+            .into()
+        }),
+        _ => None,
+    };
+    status.unwrap_or_else(|| "unknown".into())
+}
+
+fn parse<'a, T: Deserialize<'a>>(config: &'a Value) -> Option<T> {
+    T::deserialize(config).ok()
+}
+
+fn wire_name(value: impl Serialize) -> Option<String> {
+    serde_json::to_value(value)
+        .ok()?
+        .as_str()
+        .map(str::to_owned)
+}
+
+/// Typed config for the envelope; one that does not parse becomes a visibly
+/// broken HTTP placeholder so the UI can still render the row.
+fn parse_config(id: &str, kind: &str, value: &Value) -> IntegrationConfig {
+    let parsed = match kind {
+        "http" => HttpIntegrationConfig::deserialize(value).map(IntegrationConfig::Http),
+        "mcp" => McpIntegrationConfig::deserialize(value).map(IntegrationConfig::Mcp),
+        "schedule" => ScheduleConfig::deserialize(value).map(IntegrationConfig::Schedule),
+        "webhook" => WebhookConfig::deserialize(value).map(IntegrationConfig::Webhook),
+        "watcher" => WatcherConfig::deserialize(value).map(|mut config| {
             if config.last_errors_version == 0 {
                 config.last_errors.clear();
             }
@@ -626,93 +548,43 @@ fn parse_config(id: &str, kind: &str, value: &serde_json::Value) -> IntegrationC
         }),
         _ => Err(serde::de::Error::custom("unknown kind")),
     };
-    match parsed {
-        Ok(cfg) => cfg,
-        Err(e) => {
-            tracing::warn!(
-                integration_id = %id,
-                kind = %kind,
-                error = %e,
-                "Integration config failed to parse into typed shape; returning placeholder"
-            );
-            IntegrationConfig::Http(HttpIntegrationConfig {
-                url: String::new(),
-                method: String::new(),
-                headers: HashMap::new(),
-                body_schema: serde_json::json!({}),
-                auth_kind: HttpAuthKind::None,
-                credential_status: CredentialStatus::NotApplicable,
-                tool_name: String::new(),
-                tool_description: format!("(corrupt config for kind={})", kind),
-                credential_lookup_name: None,
-                response_mode: HttpResponseMode::Inline,
-                max_response_bytes: default_response_limit(),
-                artifact_owner_id: None,
-            })
-        }
-    }
+    parsed.unwrap_or_else(|e| {
+        tracing::warn!(
+            integration_id = %id,
+            kind = %kind,
+            error = %e,
+            "Integration config failed to parse into typed shape; returning placeholder"
+        );
+        IntegrationConfig::Http(HttpIntegrationConfig {
+            url: String::new(),
+            method: String::new(),
+            headers: HashMap::new(),
+            body_schema: serde_json::json!({}),
+            auth_kind: HttpAuthKind::None,
+            credential_status: CredentialStatus::NotApplicable,
+            tool_name: String::new(),
+            tool_description: format!("(corrupt config for kind={})", kind),
+            credential_lookup_name: None,
+            response_mode: HttpResponseMode::Inline,
+            max_response_bytes: default_response_limit(),
+            artifact_owner_id: None,
+        })
+    })
 }
 
 #[cfg(test)]
 mod watcher_config_tests {
     use super::*;
-
-    fn base_watcher() -> WatcherConfig {
-        WatcherConfig {
-            poll_command: "echo hi".into(),
-            interval_seconds: 0,
-            on_fire_message: "fired: {stdout}".into(),
-            timeout_seconds: 60,
-            description: Some("telegram".into()),
-            persistent: false,
-            priority: false,
-            enabled: true,
-            last_polled_at: None,
-            consecutive_errors: 0,
-            last_errors: vec![],
-            last_errors_version: 1,
-            credential_refs: vec![],
-            last_poll_outcome: None,
-            last_poll_output: None,
-            last_poll_duration_ms: None,
-            http_poll: None,
-        }
-    }
-
-    #[test]
-    fn watcher_config_round_trips_inner_payload() {
-        let cfg = base_watcher();
-        let value = serde_json::to_value(&cfg).expect("serialize");
-        let parsed: WatcherConfig =
-            serde_json::from_value(value).expect("inner payload round-trips");
-        assert_eq!(parsed.interval_seconds, 0);
-        assert_eq!(parsed.timeout_seconds, 60);
-        assert_eq!(parsed.description.as_deref(), Some("telegram"));
-        assert!(parsed.enabled);
-    }
-
-    #[test]
-    fn watcher_config_round_trips_through_tagged_wrapper() {
-        let tagged = serde_json::json!({
-            "kind": "watcher",
-            "poll_command": "echo hi",
-            "interval_seconds": 0,
-            "on_fire_message": "fired: {stdout}",
-            "timeout_seconds": 60,
-        });
-        let wrapped: IntegrationConfig =
-            serde_json::from_value(tagged).expect("wrapper round-trips");
-        assert!(matches!(wrapped, IntegrationConfig::Watcher(_)));
-    }
+    use serde_json::json;
 
     #[test]
     fn watcher_config_defaults_apply_when_optional_fields_omitted() {
-        let bare = serde_json::json!({
+        let bare = json!({
             "poll_command": "echo hi",
             "interval_seconds": 30,
             "on_fire_message": "fired",
         });
-        let parsed: WatcherConfig = serde_json::from_value(bare).expect("defaults fill in");
+        let parsed: WatcherConfig = serde_json::from_value(bare.clone()).expect("defaults fill in");
         assert_eq!(parsed.timeout_seconds, 60);
         assert!(parsed.enabled);
         assert!(
@@ -721,40 +593,122 @@ mod watcher_config_tests {
         );
         assert!(parsed.last_errors.is_empty());
         assert_eq!(parsed.consecutive_errors, 0);
+        let mut tagged = bare;
+        tagged["kind"] = json!("watcher");
+        let wrapped: IntegrationConfig = serde_json::from_value(tagged).expect("tagged wrapper");
+        assert!(matches!(wrapped, IntegrationConfig::Watcher(_)));
     }
 
     #[test]
-    fn derive_status_idle_before_first_poll() {
-        let cfg = serde_json::to_value(base_watcher()).expect("serialize");
-        let status = derive_status("watcher", &cfg);
-        assert_eq!(status, "idle");
+    fn derive_status_per_kind() {
+        let with = |base: &Value, patch: Value| {
+            let mut config = base.clone();
+            for (key, value) in patch.as_object().unwrap() {
+                config[key] = value.clone();
+            }
+            config
+        };
+        let http = json!({
+            "url": "https://example.test/hook",
+            "method": "POST",
+            "body_schema": {},
+            "auth_kind": "bearer",
+            "tool_name": "hook",
+            "tool_description": "d",
+        });
+        let mcp = json!({
+            "server_target": "srv",
+            "server_kind": "stdio",
+            "credential_status": "n_a",
+        });
+        let schedule = json!({"cron": "0 * * * *", "message": "tick"});
+        let webhook = json!({"url": "/webhooks/token"});
+        let watcher = json!({
+            "poll_command": "echo hi",
+            "interval_seconds": 0,
+            "on_fire_message": "fired: {stdout}",
+            "last_errors_version": 1,
+        });
+        for (kind, config, expected) in [
+            (
+                "http",
+                with(&http, json!({"credential_status": "set"})),
+                "set",
+            ),
+            (
+                "http",
+                with(&http, json!({"credential_status": "missing"})),
+                "missing",
+            ),
+            (
+                "http",
+                with(&http, json!({"credential_status": "n_a"})),
+                "n_a",
+            ),
+            (
+                "mcp",
+                with(&mcp, json!({"status": "connected"})),
+                "connected",
+            ),
+            (
+                "mcp",
+                with(&mcp, json!({"status": "pending_credentials"})),
+                "pending_credentials",
+            ),
+            ("schedule", schedule.clone(), "enabled"),
+            (
+                "schedule",
+                with(&schedule, json!({"enabled": false})),
+                "disabled",
+            ),
+            ("webhook", webhook.clone(), "awaiting_first"),
+            (
+                "webhook",
+                with(&webhook, json!({"last_received_at": 1})),
+                "active",
+            ),
+            ("watcher", watcher.clone(), "idle"),
+            (
+                "watcher",
+                with(&watcher, json!({"last_polled_at": 1_700_000_000})),
+                "enabled",
+            ),
+            (
+                "watcher",
+                with(
+                    &watcher,
+                    json!({"last_polled_at": 1_700_000_000, "consecutive_errors": 3}),
+                ),
+                "errors",
+            ),
+            // Auto-disable must win, or the watcher shows "errors" forever.
+            (
+                "watcher",
+                with(
+                    &watcher,
+                    json!({"enabled": false, "consecutive_errors": 20}),
+                ),
+                "disabled",
+            ),
+            ("http", json!({}), "unknown"),
+            (
+                "bogus",
+                with(&http, json!({"credential_status": "set"})),
+                "unknown",
+            ),
+        ] {
+            assert_eq!(derive_status(kind, &config), expected, "{kind} {config}");
+        }
     }
 
     #[test]
-    fn derive_status_enabled_after_successful_poll() {
-        let mut w = base_watcher();
-        w.last_polled_at = Some(1_700_000_000);
-        let cfg = serde_json::to_value(&w).expect("serialize");
-        assert_eq!(derive_status("watcher", &cfg), "enabled");
-    }
-
-    #[test]
-    fn derive_status_errors_when_consecutive_failures_recorded() {
-        let mut w = base_watcher();
-        w.last_polled_at = Some(1_700_000_000);
-        w.consecutive_errors = 3;
-        let cfg = serde_json::to_value(&w).expect("serialize");
-        assert_eq!(derive_status("watcher", &cfg), "errors");
-    }
-
-    #[test]
-    fn derive_status_disabled_wins_over_errors() {
-        // Auto-disable flips `enabled=false`; the terminal `disabled` state
-        // must win or the watcher misleadingly shows "errors" forever.
-        let mut w = base_watcher();
-        w.enabled = false;
-        w.consecutive_errors = 20;
-        let cfg = serde_json::to_value(&w).expect("serialize");
-        assert_eq!(derive_status("watcher", &cfg), "disabled");
+    fn parse_config_turns_corrupt_rows_into_labelled_placeholder() {
+        for kind in ["http", "watcher", "bogus"] {
+            let IntegrationConfig::Http(placeholder) = parse_config("id", kind, &json!({})) else {
+                panic!("{kind}: expected the HTTP placeholder");
+            };
+            let expected = format!("(corrupt config for kind={kind})");
+            assert_eq!(placeholder.tool_description, expected);
+        }
     }
 }

@@ -1,187 +1,94 @@
 //! Two canvas runtimes over one host-level user store.
 
-use axum::http::{Method, StatusCode};
+use crate::common::{exec, scalar, Api, Reply};
+use crate::support::Store;
+use axum::http::StatusCode;
 use axum::Router;
 use saturn::api::AppState;
 use saturn::provider_keys::ProviderName;
 use serde_json::json;
-use tower::ServiceExt;
 
-struct Host {
-    _dir: tempfile::TempDir,
-    skills: std::path::PathBuf,
-    a: (Router, AppState),
-    b: (Router, AppState),
-}
+const KEYS: &str = "/api/v1/provider-keys";
+const CANVASES: &str = "/api/v1/canvases";
 
-async fn host() -> Host {
-    let dir = tempfile::tempdir().unwrap();
-    let skills = dir.path().join("skills");
-    let store = dir.path().join("user.db");
-    let mut config = crate::common::test_config();
-    config.skills.dir = skills.display().to_string();
-    let a = crate::common::test_app_on_user_store(config.clone(), dir.path(), &store, "a").await;
-    let b = crate::common::test_app_on_user_store(config, dir.path(), &store, "b").await;
-    Host {
-        _dir: dir,
-        skills,
-        a,
-        b,
-    }
+async fn two_canvases() -> (Store, (Router, AppState), (Router, AppState)) {
+    let store = Store::new();
+    let a = store.runtime("a").await;
+    let b = store.runtime("b").await;
+    (store, a, b)
 }
 
 #[tokio::test]
 async fn login_on_one_canvas_is_valid_on_another() {
-    let host = host().await;
-    let cookie = crate::common::make_test_cookie(&host.a.0, "ada")
-        .await
-        .unwrap();
-    let mut ids = Vec::new();
-    for app in [&host.a.0, &host.b.0] {
-        let response = app
-            .clone()
-            .oneshot(crate::common::get_req("/api/v1/me", &cookie))
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        ids.push(crate::common::body_json(response).await["id"].clone());
-    }
-    assert_eq!(ids[0], ids[1]);
+    let (_store, a, b) = two_canvases().await;
+    let on_a = Api::login(&a.0, "ada").await;
+    let on_b = Api::new(&b.0, &on_a.cookie);
+    let me_a = on_a.get("/api/v1/me").await.ok();
+    let me_b = on_b.get("/api/v1/me").await.ok();
+    assert_eq!(me_a["id"], me_b["id"]);
 }
 
 #[tokio::test]
 async fn provider_key_set_on_one_canvas_serves_the_other_at_once() {
-    let host = host().await;
-    let cookie = crate::common::make_test_cookie(&host.a.0, "ada")
-        .await
-        .unwrap();
-    let summary = |app: Router, cookie: String| async move {
-        let response = app
-            .oneshot(crate::common::get_req("/api/v1/provider-keys", &cookie))
-            .await
-            .unwrap();
-        crate::common::body_json(response).await
-    };
+    let (_store, a, b) = two_canvases().await;
+    let on_a = Api::login(&a.0, "ada").await;
+    let on_b = Api::new(&b.0, &on_a.cookie);
     // B has answered once, so a boot-only load would now be stale.
-    assert_eq!(
-        summary(host.b.0.clone(), cookie.clone()).await["groq"],
-        false
-    );
+    assert_eq!(on_b.get(KEYS).await.ok()["groq"], false);
 
-    let response = host
-        .a
-        .0
-        .clone()
-        .oneshot(crate::common::json_req(
-            Method::POST,
-            "/api/v1/provider-keys",
-            &cookie,
-            &json!({"provider": "groq", "value": "gsk-shared"}),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::NO_CONTENT);
-
-    assert_eq!(
-        summary(host.b.0.clone(), cookie.clone()).await["groq"],
-        true
-    );
+    let body = json!({"provider": "groq", "value": "gsk-shared"});
+    on_a.post(KEYS, body).await.is(StatusCode::NO_CONTENT);
+    assert_eq!(on_b.get(KEYS).await.ok()["groq"], true);
     // The dispatcher resolves from the same in-memory keys, refreshed the
     // same way before each tick.
-    host.b.1.user_store.refresh().await;
-    assert_eq!(
-        host.b
-            .1
-            .provider_keys
-            .read()
-            .unwrap()
-            .get(ProviderName::Groq),
-        Some("gsk-shared")
-    );
+    b.1.user_store.refresh().await;
+    let keys = &b.1.provider_keys;
+    let groq = keys
+        .read()
+        .unwrap()
+        .get(ProviderName::Groq)
+        .map(str::to_owned);
+    assert_eq!(groq.as_deref(), Some("gsk-shared"));
 
-    let response = host
-        .a
-        .0
-        .clone()
-        .oneshot(crate::common::req(
-            Method::DELETE,
-            "/api/v1/provider-keys/groq",
-            &cookie,
-        ))
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::NO_CONTENT);
-    assert_eq!(summary(host.b.0.clone(), cookie).await["groq"], false);
+    let reply = on_a.delete("/api/v1/provider-keys/groq").await;
+    reply.is(StatusCode::NO_CONTENT);
+    assert_eq!(on_b.get(KEYS).await.ok()["groq"], false);
 }
 
 #[tokio::test]
 async fn skill_name_taken_on_another_canvas_is_a_conflict_and_writes_nothing() {
-    let host = host().await;
-    let cookie = crate::common::make_test_cookie(&host.a.0, "ada")
-        .await
-        .unwrap();
-    let create = |app: Router, body: &'static str| {
-        let cookie = cookie.clone();
-        async move {
-            app.oneshot(crate::common::json_req(
-                Method::POST,
-                "/api/v1/skills",
-                &cookie,
-                &json!({"name": "deploy", "description": "Ship it", "body": body}),
-            ))
-            .await
-            .unwrap()
-        }
-    };
-    let created = create(host.a.0.clone(), "from canvas a").await;
-    assert_eq!(created.status(), StatusCode::CREATED);
-    let file = host.skills.join("deploy").join("SKILL.md");
+    let (store, a, b) = two_canvases().await;
+    let on_a = Api::login(&a.0, "ada").await;
+    let on_b = Api::new(&b.0, &on_a.cookie);
+    let skill = |body: &str| json!({"name": "deploy", "description": "Ship it", "body": body});
+
+    let reply = on_a.post("/api/v1/skills", skill("from canvas a")).await;
+    reply.is(StatusCode::CREATED);
+    let file = store.dir.path().join("skills/deploy/SKILL.md");
     let before = std::fs::read_to_string(&file).unwrap();
     assert!(before.contains("from canvas a"));
 
-    let refused = create(host.b.0.clone(), "from canvas b").await;
-    assert_eq!(refused.status(), StatusCode::CONFLICT);
-    let body = crate::common::body_json(refused).await.to_string();
+    let refused = on_b.post("/api/v1/skills", skill("from canvas b")).await;
+    let body = refused.is(StatusCode::CONFLICT).to_string();
     assert!(body.contains("skill name already exists"), "{body}");
     assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
 
-    let owner: Option<String> =
-        sqlx::query_scalar("SELECT created_by_canvas FROM skills WHERE name = 'deploy'")
-            .fetch_one(&host.b.1.pool)
-            .await
-            .unwrap();
+    let sql = "SELECT created_by_canvas FROM skills WHERE name = 'deploy'";
+    let owner: Option<String> = scalar(&b.1.pool, sql, &[]).await;
     assert_eq!(owner.as_deref(), Some("a"));
+}
+
+async fn create(api: &Api, name: &str) -> Reply {
+    api.post(CANVASES, json!({ "name": name })).await
 }
 
 #[tokio::test]
 async fn canvases_are_created_and_listed_through_any_runtime() {
-    let host = host().await;
-    let ada = crate::common::make_test_cookie(&host.a.0, "ada")
-        .await
-        .unwrap();
-    let bob = crate::common::make_test_cookie(&host.b.0, "bob")
-        .await
-        .unwrap();
-    let create = |app: &Router, cookie: &str, name: &str| {
-        app.clone().oneshot(crate::common::json_req(
-            Method::POST,
-            "/api/v1/canvases",
-            cookie,
-            &json!({ "name": name }),
-        ))
-    };
-    let list = |app: Router, cookie: String| async move {
-        let response = app
-            .oneshot(crate::common::get_req("/api/v1/canvases", &cookie))
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        crate::common::body_json(response).await
-    };
+    let (_store, a, b) = two_canvases().await;
+    let ada = Api::login(&a.0, "ada").await;
+    let bob = Api::login(&b.0, "bob").await;
 
-    let response = create(&host.a.0, &ada, "  Research ").await.unwrap();
-    assert_eq!(response.status(), StatusCode::CREATED);
-    let created = crate::common::body_json(response).await;
+    let created = create(&ada, "  Research ").await.is(StatusCode::CREATED);
     let id = created["id"].as_str().unwrap().to_string();
     assert_eq!(
         created,
@@ -189,61 +96,38 @@ async fn canvases_are_created_and_listed_through_any_runtime() {
     );
 
     // The other runtime serves the same registry, filtered per caller.
-    let seen = list(host.b.0.clone(), ada.clone()).await;
+    let seen = Api::new(&b.0, &ada.cookie).get(CANVASES).await.ok();
     assert_eq!(seen.as_array().unwrap().len(), 2);
     assert_eq!(seen[0]["id"], "default");
     assert_eq!(seen[0]["path"], "");
-    assert_eq!(seen[0]["role"], serde_json::Value::Null);
+    assert_eq!(seen[0]["role"], json!(null));
     assert_eq!(seen[1]["id"], id.as_str());
     assert_eq!(seen[1]["path"], format!("/c/{id}"));
     assert_eq!(seen[1]["role"], "owner");
     assert!(seen[1]["created_at"].is_i64());
-    let seen = list(host.a.0.clone(), bob.clone()).await;
+    let seen = Api::new(&a.0, &bob.cookie).get(CANVASES).await.ok();
     assert_eq!(seen.as_array().unwrap().len(), 1);
     assert_eq!(seen[0]["id"], "default");
 
     for name in ["", "   ", &"x".repeat(65)] {
-        let response = create(&host.a.0, &ada, name).await.unwrap();
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        create(&ada, name).await.is(StatusCode::BAD_REQUEST);
     }
 
     // Creating needs a canvas the caller may enter. Bob has the open
     // default canvas; with that closed he has none, while Ada still owns one.
-    for (access, expected) in [
-        ("members", StatusCode::FORBIDDEN),
-        ("open", StatusCode::CREATED),
-    ] {
-        sqlx::query("UPDATE us.canvases SET access = ? WHERE id = 'default'")
-            .bind(access)
-            .execute(&host.b.1.pool)
-            .await
-            .unwrap();
-        let response = create(&host.b.0, &bob, "Mine").await.unwrap();
-        assert_eq!(response.status(), expected);
-        if expected == StatusCode::FORBIDDEN {
-            assert_eq!(
-                crate::common::body_json(response).await["code"],
-                "not_canvas_member"
-            );
-        }
-    }
+    let sql = "UPDATE us.canvases SET access = ? WHERE id = 'default'";
+    exec(&b.1.pool, sql, &["members"]).await;
+    let reply = create(&bob, "Mine").await;
+    reply.code(StatusCode::FORBIDDEN, "not_canvas_member");
+    exec(&b.1.pool, sql, &["open"]).await;
+    create(&bob, "Mine").await.is(StatusCode::CREATED);
 
     // Fill the host: the next create is refused and registers nothing.
-    let count = || async {
-        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM us.canvases")
-            .fetch_one(&host.a.1.pool)
-            .await
-            .unwrap()
-    };
+    let count = || scalar::<i64>(&a.1.pool, "SELECT COUNT(*) FROM us.canvases", &[]);
     while count().await < saturn::db::MAX_CANVASES {
-        let response = create(&host.a.0, &ada, "Filler").await.unwrap();
-        assert_eq!(response.status(), StatusCode::CREATED);
+        create(&ada, "Filler").await.is(StatusCode::CREATED);
     }
-    let response = create(&host.a.0, &ada, "One too many").await.unwrap();
-    assert_eq!(response.status(), StatusCode::CONFLICT);
-    assert_eq!(
-        crate::common::body_json(response).await["code"],
-        "canvas_limit"
-    );
+    let reply = create(&ada, "One too many").await;
+    reply.code(StatusCode::CONFLICT, "canvas_limit");
     assert_eq!(count().await, saturn::db::MAX_CANVASES);
 }

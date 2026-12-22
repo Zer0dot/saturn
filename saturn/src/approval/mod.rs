@@ -1,4 +1,4 @@
-//! Auto-mode tool approval: static rules first, then a cheap-tier classifier.
+//! Auto-mode tool approval: static rules first, then Jev and an LLM judge.
 //! A block becomes a tool error the agent adapts to; nothing waits on a human.
 
 pub mod cascade;
@@ -24,7 +24,7 @@ use sqlx::SqlitePool;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use tokio::sync::broadcast;
 
 pub use cascade::Stage;
@@ -111,23 +111,22 @@ impl Decision {
 }
 
 /// Builds a second-layer LLM for a model id; `None` when it is unusable.
-pub type ModelResolver =
-    std::sync::Arc<dyn Fn(&str) -> Option<std::sync::Arc<dyn Completer>> + Send + Sync>;
+pub type ModelResolver = Arc<dyn Fn(&str) -> Option<Arc<dyn Completer>> + Send + Sync>;
 
 /// The judges available to one agent's calls. Empty means every judged call
 /// fails closed.
 #[derive(Clone, Default)]
 pub struct JudgeSource {
     /// The canvas cheap tier's model, when usable.
-    pub cheap: Option<std::sync::Arc<dyn Completer>>,
+    pub cheap: Option<Arc<dyn Completer>>,
     pub resolve: Option<ModelResolver>,
     /// Set when a Jev key is stored.
-    pub jev: Option<std::sync::Arc<dyn Scorer>>,
+    pub jev: Option<Arc<dyn Scorer>>,
 }
 
 impl JudgeSource {
     /// The second-layer LLM `model` names, when usable.
-    pub fn llm(&self, model: &SecondLayerModel) -> Option<std::sync::Arc<dyn Completer>> {
+    pub fn llm(&self, model: &SecondLayerModel) -> Option<Arc<dyn Completer>> {
         match model {
             SecondLayerModel::Cheap => self.cheap.clone(),
             SecondLayerModel::Model(id) => self.resolve.as_ref().and_then(|resolve| resolve(id)),
@@ -242,7 +241,7 @@ pub struct OwnedApproval {
     pub mount_dirs: Vec<String>,
     pub path_additions: Vec<String>,
     pub working_dir: Option<String>,
-    pub protected_paths: std::sync::Arc<ProtectedPaths>,
+    pub protected_paths: Arc<ProtectedPaths>,
     pub judges: JudgeSource,
     pub transcript: Vec<ChatMessage>,
     pub mcp_tools: Option<std::collections::HashMap<String, (String, String)>>,
@@ -265,7 +264,7 @@ impl OwnedApproval {
             mount_dirs: ctx.mount_dirs.to_vec(),
             path_additions: ctx.path_additions.to_vec(),
             working_dir: ctx.working_dir.map(str::to_string),
-            protected_paths: std::sync::Arc::new(ctx.protected_paths.clone()),
+            protected_paths: Arc::new(ctx.protected_paths.clone()),
             judges: ctx.judges.clone(),
             transcript: ctx.transcript.to_vec(),
             mcp_tools: ctx.mcp_tools.cloned(),
@@ -296,7 +295,7 @@ impl OwnedApproval {
 }
 
 tokio::task_local! {
-    static BROKER: std::sync::Arc<OwnedApproval>;
+    static BROKER: Arc<OwnedApproval>;
 }
 
 static NATIVE_HINT: AtomicBool = AtomicBool::new(false);
@@ -312,13 +311,13 @@ pub fn native_hint() -> bool {
 
 /// Runs `fut` with `gate` judging any action it brokers via [`decide_brokered`].
 pub async fn with_broker<F: std::future::Future>(gate: OwnedApproval, fut: F) -> F::Output {
-    BROKER.scope(std::sync::Arc::new(gate), fut).await
+    BROKER.scope(Arc::new(gate), fut).await
 }
 
 /// Judges an action a running tool brokers (e.g. `use_tool` calling an HTTP
 /// integration) with the gate scoped around that tool.
 pub async fn decide_brokered(pool: &SqlitePool, tool: &str, args: &Value) -> Decision {
-    match BROKER.try_with(std::sync::Arc::clone) {
+    match BROKER.try_with(Arc::clone) {
         Ok(gate) => {
             let decision = decide(&gate.ctx(), tool, args).await;
             let stopped = gate
@@ -339,10 +338,7 @@ async fn unscoped_brokered(pool: &SqlitePool, native: bool) -> Decision {
     if !native && mode_for(pool, false).await == Mode::Off {
         return Decision::Allow;
     }
-    Decision::Block {
-        reason: "no approval context for a brokered action".into(),
-        source: DecisionSource::FailClosed,
-    }
+    fail_closed("no approval context for a brokered action")
 }
 
 fn default_mode(native: bool) -> Mode {
@@ -404,35 +400,31 @@ fn unit(raw: &str) -> Option<f64> {
     raw.parse::<f64>().ok().filter(|v| (0.0..=1.0).contains(v))
 }
 
-/// Stored Jev allow cutoff, else [`cascade::ALLOW_BELOW`]; a failed read or
-/// corrupt/out-of-range value yields 0, so Jev alone never allows.
-pub async fn load_jev_allow_below(pool: &SqlitePool) -> f64 {
-    match crate::db::get_setting(pool, JEV_ALLOW_BELOW_KEY).await {
-        Ok(None) => cascade::ALLOW_BELOW,
+/// Stored cutoff under `key`: `unset` when none is stored, `bad` when the read
+/// fails or the value is not in `[0, 1]`.
+async fn jev_cutoff(pool: &SqlitePool, key: &str, unset: f64, bad: f64) -> f64 {
+    match crate::db::get_setting(pool, key).await {
+        Ok(None) => unset,
         Ok(Some(raw)) => unit(&raw).unwrap_or_else(|| {
-            tracing::warn!(%raw, "stored approval Jev cutoff invalid; Jev cannot allow");
-            0.0
+            tracing::warn!(%raw, key, "stored approval Jev cutoff invalid");
+            bad
         }),
         Err(e) => {
-            tracing::warn!(error = %e, "approval Jev cutoff read failed; Jev cannot allow");
-            0.0
+            tracing::warn!(error = %e, key, "approval Jev cutoff read failed");
+            bad
         }
     }
 }
 
+/// Stored Jev allow cutoff, else [`cascade::ALLOW_BELOW`]; a failed read or
+/// corrupt/out-of-range value yields 0, so Jev alone never allows.
+pub async fn load_jev_allow_below(pool: &SqlitePool) -> f64 {
+    jev_cutoff(pool, JEV_ALLOW_BELOW_KEY, cascade::ALLOW_BELOW, 0.0).await
+}
+
 /// Jev-only cutoff, independent of the currently enabled layer.
 pub async fn load_jev_block_at(pool: &SqlitePool) -> f64 {
-    match crate::db::get_setting(pool, JEV_BLOCK_AT_KEY).await {
-        Ok(None) => cascade::BLOCK_AT,
-        Ok(Some(raw)) => unit(&raw).unwrap_or_else(|| {
-            tracing::warn!(%raw, "stored approval Jev block cutoff invalid");
-            cascade::BLOCK_AT
-        }),
-        Err(e) => {
-            tracing::warn!(error = %e, "approval Jev block cutoff read failed");
-            cascade::BLOCK_AT
-        }
-    }
+    jev_cutoff(pool, JEV_BLOCK_AT_KEY, cascade::BLOCK_AT, cascade::BLOCK_AT).await
 }
 
 pub fn check_jev_cutoffs(cutoffs: JevCutoffs) -> Result<(), String> {
@@ -507,22 +499,16 @@ pub(crate) async fn save_all_settings(
     check_jev_cutoffs(cutoffs).map_err(SettingsWriteError::Invalid)?;
     let allow = cutoffs.allow_below.map(|v| v.to_string());
     let block = cutoffs.block_at.map(|v| v.to_string());
-    let mut pairs = Vec::new();
-    if let Some(mode) = mode {
-        pairs.push((MODE_KEY, mode.as_str()));
-    }
-    if let Some(rules) = &rules {
-        pairs.push((RULES_KEY, rules.as_str()));
-    }
-    if let Some(layer) = &layer {
-        pairs.push((SECOND_LAYER_KEY, layer.as_str()));
-    }
-    if let Some(allow) = &allow {
-        pairs.push((JEV_ALLOW_BELOW_KEY, allow.as_str()));
-    }
-    if let Some(block) = &block {
-        pairs.push((JEV_BLOCK_AT_KEY, block.as_str()));
-    }
+    let mut pairs: Vec<(&str, &str)> = [
+        (MODE_KEY, mode.map(Mode::as_str)),
+        (RULES_KEY, rules.as_deref()),
+        (SECOND_LAYER_KEY, layer.as_deref()),
+        (JEV_ALLOW_BELOW_KEY, allow.as_deref()),
+        (JEV_BLOCK_AT_KEY, block.as_deref()),
+    ]
+    .into_iter()
+    .filter_map(|(key, value)| Some((key, value?)))
+    .collect();
     if let Some(update) = instructions {
         let value = serde_json::to_string(&update.text)?;
         pairs.push((JUDGE_INSTRUCTIONS_KEY, &value));
@@ -573,15 +559,12 @@ pub(crate) fn restricted(snapshot: Option<&AuthorizationSnapshot>) -> bool {
 }
 
 impl Authority {
-    fn from_snapshot(snapshot: &Option<AuthorizationSnapshot>) -> Self {
-        match snapshot {
-            Some(snapshot) => Self {
-                global: snapshot.global.clone(),
-                active: snapshot.active.clone(),
-                ..Default::default()
-            },
-            None => Self::default(),
-        }
+    fn from_snapshot(snapshot: Option<AuthorizationSnapshot>) -> Self {
+        snapshot.map_or_else(Self::default, |snapshot| Self {
+            global: snapshot.global,
+            active: snapshot.active,
+            ..Default::default()
+        })
     }
 }
 
@@ -615,10 +598,37 @@ const FILE_WRITES_KEPT: usize = 16;
 const FILE_WRITE_CHARS: usize = 2_000;
 const WRITERS_KEPT: usize = 512;
 
+struct Shell {
+    agent_id: String,
+    handle: String,
+    command: String,
+    writes: Vec<String>,
+}
+
+/// Backgrounded shells, oldest start first.
 #[derive(Default)]
-struct ShellLog {
-    next: u64,
-    shells: HashMap<(String, String), (u64, String, Vec<String>)>,
+struct ShellLog(VecDeque<Shell>);
+
+impl ShellLog {
+    fn start(&mut self, agent_id: &str, handle: &str, command: &str) {
+        self.0
+            .retain(|s| (&*s.agent_id, &*s.handle) != (agent_id, handle));
+        self.0.push_back(Shell {
+            agent_id: agent_id.to_string(),
+            handle: handle.to_string(),
+            command: command.to_string(),
+            writes: Vec::new(),
+        });
+        if self.0.len() > SHELLS_KEPT {
+            self.0.pop_front();
+        }
+    }
+
+    fn find(&mut self, agent_id: &str, handle: &str) -> Option<&mut Shell> {
+        self.0
+            .iter_mut()
+            .find(|s| (&*s.agent_id, &*s.handle) == (agent_id, handle))
+    }
 }
 
 static SHELLS: LazyLock<Mutex<ShellLog>> = LazyLock::new(Default::default);
@@ -628,42 +638,26 @@ static FILE_WRITES: LazyLock<Mutex<WriteLog>> = LazyLock::new(Default::default);
 /// Remembers the command behind a backgrounded shell handle.
 pub fn note_shell_started(agent_id: &str, handle: &str, command: &str) {
     let mut log = SHELLS.lock().unwrap_or_else(|e| e.into_inner());
-    log.next += 1;
-    let seq = log.next;
-    log.shells.insert(
-        (agent_id.to_string(), handle.to_string()),
-        (seq, command.to_string(), Vec::new()),
-    );
-    if log.shells.len() > SHELLS_KEPT {
-        if let Some(oldest) = log
-            .shells
-            .iter()
-            .min_by_key(|(_, (seq, ..))| *seq)
-            .map(|(key, _)| key.clone())
-        {
-            log.shells.remove(&oldest);
-        }
-    }
+    log.start(agent_id, handle, command);
 }
 
 fn note_shell_write(agent_id: &str, handle: &str, input: &str) {
     let mut log = SHELLS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((_, _, writes)) = log
-        .shells
-        .get_mut(&(agent_id.to_string(), handle.to_string()))
-    {
-        writes.push(crate::util::truncate(input, 1_000));
-        if writes.len() > SHELL_WRITES_KEPT {
-            writes.remove(0);
+    if let Some(shell) = log.find(agent_id, handle) {
+        shell.writes.push(crate::util::truncate(input, 1_000));
+        if shell.writes.len() > SHELL_WRITES_KEPT {
+            shell.writes.remove(0);
         }
     }
 }
 
 fn shell_context(agent_id: &str, handle: &str, input: &str) -> String {
-    let log = SHELLS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut log = SHELLS.lock().unwrap_or_else(|e| e.into_inner());
     let mut out = String::new();
-    match log.shells.get(&(agent_id.to_string(), handle.to_string())) {
-        Some((_, command, writes)) => {
+    match log.find(agent_id, handle) {
+        Some(Shell {
+            command, writes, ..
+        }) => {
             out.push_str(&format!("stdin for shell started with: {command}\n"));
             for write in writes {
                 out.push_str(&format!("earlier write: {write}\n"));
@@ -887,11 +881,12 @@ async fn judged_subject(
     Ok(notes.join("\n"))
 }
 
-/// `METHOD scheme://host/path` when `tool` is an attached HTTP integration,
-/// `MCP <url>` for a remote MCP tool; `Err` when the owner is ambiguous.
-type CallTarget = (String, Option<crate::db::Integration>);
-
-async fn call_target(ctx: &ApprovalCtx<'_>, tool: &str) -> Option<Result<CallTarget, String>> {
+/// `METHOD scheme://host/path` when `tool` is an attached HTTP integration
+/// (with its row when exactly one matches), `MCP <url>` for a remote MCP tool.
+async fn call_target(
+    ctx: &ApprovalCtx<'_>,
+    tool: &str,
+) -> Option<(String, Option<crate::db::Integration>)> {
     if rules::tier(tool) != rules::Tier::Call || matches!(tool, "use_tool" | "save_tool") {
         return None;
     }
@@ -900,7 +895,7 @@ async fn call_target(ctx: &ApprovalCtx<'_>, tool: &str) -> Option<Result<CallTar
             Ok(rows) => rows,
             Err(e) => {
                 tracing::warn!(agent_id = %owner, error = %e, "approval: integrations unreadable");
-                return Some(Ok(("unknown (integration lookup failed)".into(), None)));
+                return Some(("unknown (integration lookup failed)".into(), None));
             }
         };
         let mut http = rows.iter().filter(|row| {
@@ -914,14 +909,20 @@ async fn call_target(ctx: &ApprovalCtx<'_>, tool: &str) -> Option<Result<CallTar
                 field("method").unwrap_or("POST"),
                 rules::url_target(field("url").unwrap_or(""))
             );
-            return Some(Ok((target, unambiguous.then(|| row.clone()))));
+            return Some((target, unambiguous.then(|| row.clone())));
         }
         let owner = ctx
             .mcp_tools
             .and_then(|map| map.get(tool))
-            .map(|(id, _)| id.as_str());
-        if let Some(target) = mcp_target(&rows, owner) {
-            return target.map(|result| result.map(|target| (target, None)));
+            .map(|(id, _)| id);
+        // Only a remote MCP server has a judged target; stdio servers have none.
+        if let Some(row) = rows.iter().find(|row| Some(&row.id) == owner) {
+            if !crate::mcp::remote::is_remote(row) {
+                return None;
+            }
+            let url = row.config.get("server_target").and_then(Value::as_str);
+            let target = format!("MCP {}", rules::url_target(url.unwrap_or("")));
+            return Some((target, None));
         }
     }
     None
@@ -929,26 +930,7 @@ async fn call_target(ctx: &ApprovalCtx<'_>, tool: &str) -> Option<Result<CallTar
 
 #[cfg(test)]
 async fn http_target(ctx: &ApprovalCtx<'_>, tool: &str) -> Option<Result<String, String>> {
-    call_target(ctx, tool)
-        .await
-        .map(|result| result.map(|(target, _)| target))
-}
-
-/// The judged target for a call dispatch sends to integration `owner`:
-/// `Some(None)` for a stdio server, the server URL for a remote one.
-fn mcp_target(
-    rows: &[crate::db::Integration],
-    owner: Option<&str>,
-) -> Option<Option<Result<String, String>>> {
-    let row = rows.iter().find(|row| Some(row.id.as_str()) == owner)?;
-    if !crate::mcp::remote::is_remote(row) {
-        return Some(None);
-    }
-    let url = row.config.get("server_target").and_then(Value::as_str);
-    Some(Some(Ok(format!(
-        "MCP {}",
-        rules::url_target(url.unwrap_or(""))
-    ))))
+    call_target(ctx, tool).await.map(|(target, _)| Ok(target))
 }
 
 /// Saturn's statement that `tool` belongs to an installed MCP integration.
@@ -1028,6 +1010,12 @@ struct LaunchTarget {
     command: Option<String>,
 }
 
+impl LaunchTarget {
+    fn scope(&self, roots: &rules::Roots<'_>) -> Scope {
+        scope_of(self.kind, &self.key, self.command.as_deref(), roots, &[])
+    }
+}
+
 fn launch_target(tool: &str, args: &Value) -> Option<LaunchTarget> {
     let arg = |key: &str| args.get(key).and_then(Value::as_str).map(str::to_string);
     match tool {
@@ -1101,21 +1089,15 @@ fn scope_of(
 /// A launcher's scope and its manifest, taken before it is judged.
 struct Snapshot {
     scope: Scope,
-    manifest: pin::Manifest,
+    manifest: Arc<pin::Manifest>,
     stamp: i64,
 }
 
 async fn snapshot(ctx: &ApprovalCtx<'_>, target: &LaunchTarget) -> Snapshot {
     let roots = roots(ctx);
-    let scope = scope_of(
-        target.kind,
-        &target.key,
-        target.command.as_deref(),
-        &roots,
-        &[],
-    );
+    let scope = target.scope(&roots);
     let stamp = pin_stamp_ns();
-    let protected = std::sync::Arc::new(ctx.protected_paths.clone());
+    let protected = Arc::new(ctx.protected_paths.clone());
     let (dirs, files) = (scope.dirs.clone(), scope.files.clone());
     let mut manifest = manifest_of(protected, dirs, files, None).await;
     manifest.launcher = scope.launcher.clone();
@@ -1126,7 +1108,7 @@ async fn snapshot(ctx: &ApprovalCtx<'_>, target: &LaunchTarget) -> Snapshot {
     });
     Snapshot {
         scope,
-        manifest,
+        manifest: Arc::new(manifest),
         stamp,
     }
 }
@@ -1137,18 +1119,11 @@ async fn still_snapshot(ctx: &ApprovalCtx<'_>, target: &LaunchTarget, snap: &Sna
     if snap.manifest.changes(&snap.manifest).is_err() {
         return true;
     }
-    let roots = roots(ctx);
-    let scope = scope_of(
-        target.kind,
-        &target.key,
-        target.command.as_deref(),
-        &roots,
-        &[],
-    );
+    let scope = target.scope(&roots(ctx));
     if scope != snap.scope {
         return false;
     }
-    let protected = std::sync::Arc::new(ctx.protected_paths.clone());
+    let protected = Arc::new(ctx.protected_paths.clone());
     let previous = Some(snap.manifest.clone());
     let now = manifest_of(protected, scope.dirs, scope.files, previous).await;
     snap.manifest.changes(&now).is_ok_and(|c| c.is_empty())
@@ -1170,7 +1145,7 @@ async fn store_pin(pool: &SqlitePool, owner: &str, target: &LaunchTarget, snap: 
     .bind(&target.key)
     .bind(serde_json::to_string(&listed).unwrap_or_else(|_| "[]".into()))
     .bind(snap.stamp)
-    .bind(serde_json::to_string(&snap.manifest).ok())
+    .bind(serde_json::to_string(&*snap.manifest).ok())
     .execute(pool)
     .await;
     if let Err(e) = result {
@@ -1315,34 +1290,28 @@ impl LaunchKind {
 /// fine clock would hide edits made later in the same tick.
 fn pin_stamp_ns() -> i64 {
     #[cfg(target_os = "linux")]
-    if let Some(now) = coarse_clock(libc::clock_gettime) {
-        return now;
+    {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `ts` is a valid, writable timespec for the call.
+        if unsafe { libc::clock_gettime(libc::CLOCK_REALTIME_COARSE, &mut ts) } == 0 {
+            return ts.tv_sec.saturating_mul(1_000_000_000) + ts.tv_nsec;
+        }
     }
     chrono::Utc::now().timestamp_nanos_opt().unwrap_or(i64::MAX)
 }
 
-#[cfg(target_os = "linux")]
-fn coarse_clock(
-    read: unsafe extern "C" fn(libc::clockid_t, *mut libc::timespec) -> libc::c_int,
-) -> Option<i64> {
-    let mut ts = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: `ts` is a valid, writable timespec for the call.
-    let ok = unsafe { read(libc::CLOCK_REALTIME_COARSE, &mut ts) } == 0;
-    ok.then(|| ts.tv_sec.saturating_mul(1_000_000_000) + ts.tv_nsec)
-}
-
 async fn manifest_of(
-    protected: std::sync::Arc<ProtectedPaths>,
+    protected: Arc<ProtectedPaths>,
     dirs: Vec<PathBuf>,
     files: Vec<PathBuf>,
-    previous: Option<pin::Manifest>,
+    previous: Option<Arc<pin::Manifest>>,
 ) -> pin::Manifest {
     let stamp = pin_stamp_ns();
     tokio::task::spawn_blocking(move || {
-        pin::build_guarded(&protected, &dirs, &files, previous.as_ref(), stamp)
+        pin::build_guarded(&protected, &dirs, &files, previous.as_deref(), stamp)
     })
     .await
     .unwrap_or_else(|_| pin::Manifest::failed("the code walk did not finish"))
@@ -1364,17 +1333,17 @@ pub struct Launch<'a> {
     /// Judges for re-judgments; the process-wide ones when unset.
     pub judges: Option<JudgeSource>,
     /// Paths no scope entry may reach; the process-wide ones when unset.
-    pub protected: Option<std::sync::Arc<ProtectedPaths>>,
+    pub protected: Option<Arc<ProtectedPaths>>,
 }
 
-static LAUNCH_PROTECTED: std::sync::RwLock<Option<std::sync::Arc<ProtectedPaths>>> =
+static LAUNCH_PROTECTED: std::sync::RwLock<Option<Arc<ProtectedPaths>>> =
     std::sync::RwLock::new(None);
 
-pub fn set_launch_protected(protected: std::sync::Arc<ProtectedPaths>) {
+pub fn set_launch_protected(protected: Arc<ProtectedPaths>) {
     *LAUNCH_PROTECTED.write().unwrap_or_else(|e| e.into_inner()) = Some(protected);
 }
 
-fn launch_protected(launch: &Launch<'_>) -> std::sync::Arc<ProtectedPaths> {
+fn launch_protected(launch: &Launch<'_>) -> Arc<ProtectedPaths> {
     if let Some(protected) = &launch.protected {
         return protected.clone();
     }
@@ -1394,7 +1363,8 @@ pub async fn launch_drift(launch: &Launch<'_>) -> Result<Option<PathBuf>, String
     if mode_for(launch.pool, launch.native).await == Mode::Off {
         return Ok(None);
     }
-    let (stored, mut approved) = load_pin(launch).await?;
+    let (stored, approved) = load_pin(launch).await?;
+    let mut approved = Arc::new(approved);
     let recorded = approved.scope.clone().unwrap_or_default();
     let base = launch
         .base
@@ -1424,10 +1394,10 @@ pub async fn launch_drift(launch: &Launch<'_>) -> Result<Option<PathBuf>, String
         now.scope = approved.scope.clone();
         let changes = approved.changes(&now)?;
         if changes.is_empty() && approved.launcher == now.launcher {
-            if approved.absorb_fingerprints(&now) {
+            if Arc::make_mut(&mut approved).absorb_fingerprints(&now) {
                 store_manifest(launch, &approved).await;
             }
-            return Ok(approved.launcher.map(|l| PathBuf::from(l.path)));
+            return Ok(approved.launcher.as_ref().map(|l| PathBuf::from(&l.path)));
         }
         let what = approved
             .drift(&now)
@@ -1450,22 +1420,30 @@ pub async fn launch_drift(launch: &Launch<'_>) -> Result<Option<PathBuf>, String
             ));
         }
         store_manifest(launch, &now).await;
-        approved = now;
+        approved = Arc::new(now);
     }
     unreachable!("the last attempt always returns")
 }
 
-async fn load_pin(launch: &Launch<'_>) -> Result<(Vec<PathBuf>, pin::Manifest), String> {
-    let pin: Result<Option<(String, Option<String>)>, _> = sqlx::query_as(
+async fn pin_row(
+    pool: &SqlitePool,
+    kind: LaunchKind,
+    owner: &str,
+    key: &str,
+) -> Result<Option<(String, Option<String>)>, sqlx::Error> {
+    sqlx::query_as(
         "SELECT dirs, manifest FROM approval_launcher_pins \
          WHERE kind = ? AND owner = ? AND key = ?",
     )
-    .bind(launch.kind.as_str())
-    .bind(launch.owner)
-    .bind(launch.key)
-    .fetch_optional(launch.pool)
-    .await;
-    let (dirs, manifest) = match pin {
+    .bind(kind.as_str())
+    .bind(owner)
+    .bind(key)
+    .fetch_optional(pool)
+    .await
+}
+
+async fn load_pin(launch: &Launch<'_>) -> Result<(Vec<PathBuf>, pin::Manifest), String> {
+    let (dirs, manifest) = match pin_row(launch.pool, launch.kind, launch.owner, launch.key).await {
         Ok(Some(pin)) => pin,
         Ok(None) => return Err("it was never approved in auto mode".into()),
         Err(e) => return Err(format!("its approval could not be read ({e})")),
@@ -1489,16 +1467,7 @@ pub async fn note_watcher_output(
     bytes: &[u8],
 ) {
     use sha2::{Digest, Sha256};
-    let kind = LaunchKind::Watcher.as_str();
-    let row: Result<Option<(Option<String>,)>, _> = sqlx::query_as(
-        "SELECT manifest FROM approval_launcher_pins WHERE kind = ? AND owner = ? AND key = ?",
-    )
-    .bind(kind)
-    .bind(owner)
-    .bind(key)
-    .fetch_optional(pool)
-    .await;
-    let Ok(Some((Some(raw),))) = row else {
+    let Ok(Some((_, Some(raw)))) = pin_row(pool, LaunchKind::Watcher, owner, key).await else {
         return;
     };
     let Ok(mut manifest) = serde_json::from_str::<pin::Manifest>(&raw) else {
@@ -1567,14 +1536,10 @@ async fn rejudge(launch: &Launch<'_>, evidence: Evidence, changes: &pin::Changes
             let judges = launch.judges.clone().unwrap_or_else(launch_judges);
             judge_with(launch.pool, launch.owner, &judges, prompt).await
         }
-        Evidence::TooLarge => cascade::Judgment {
-            decision: fail_closed(
-                "too many changes to judge at once; delete and re-create it to have it \
-                 approved again",
-            ),
-            stage: Some(Stage::Rule),
-            jev_p: None,
-        },
+        Evidence::TooLarge => settled(fail_closed(
+            "too many changes to judge at once; delete and re-create it to have it \
+             approved again",
+        )),
         Evidence::Moved | Evidence::Protected(_) => {
             unreachable!("moved or protected evidence is never judged")
         }
@@ -1586,16 +1551,14 @@ async fn rejudge(launch: &Launch<'_>, evidence: Evidence, changes: &pin::Changes
         changes.modified.len(),
         changes.removed.len()
     );
-    let now = chrono::Utc::now().timestamp();
-    let events = launch.events;
     record_decision(
         launch.pool,
-        events,
+        launch.events,
         launch.owner,
         tool,
         &summary,
         &judgment,
-        now,
+        chrono::Utc::now().timestamp(),
     )
     .await;
     judgment.decision
@@ -1668,7 +1631,7 @@ fn drift_header(
          whether starting it with these changes is still what the user asked for.\n\
          command: {}\n",
         kind.as_str(),
-        cut(key, 2_000)
+        &key[..key.floor_char_boundary(2_000)]
     );
     if approved.launcher != now.launcher {
         let path = |l: &Option<pin::Launcher>| {
@@ -1727,17 +1690,8 @@ fn unseen(path: &str, kind: &str, bytes: usize) -> String {
     format!("--- {path} ({kind}) ---\nSCRIPT NOT SHOWN: binary, {bytes} bytes\n")
 }
 
-/// The longest prefix of `text` within `bytes`, on a char boundary.
-fn cut(text: &str, bytes: usize) -> &str {
-    let mut end = bytes.min(text.len());
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    &text[..end]
-}
-
 /// Builds the judges launch re-judgments use, read live.
-pub type JudgeFactory = std::sync::Arc<dyn Fn() -> JudgeSource + Send + Sync>;
+pub type JudgeFactory = Arc<dyn Fn() -> JudgeSource + Send + Sync>;
 
 static LAUNCH_JUDGES: std::sync::RwLock<Option<JudgeFactory>> = std::sync::RwLock::new(None);
 
@@ -1812,30 +1766,6 @@ pub(crate) struct CallScope {
     pub(crate) restriction_only: bool,
 }
 
-// Inspection and clarification must still work while authority is unavailable.
-fn safe_without_authority(tool: &str) -> bool {
-    matches!(
-        tool,
-        "read_file"
-            | "search_files"
-            | "read_upload"
-            | "ask_user"
-            | "search_agents"
-            | "list_pending_callbacks"
-            | "shell_read"
-            | "shell_list"
-            | "search_integrations"
-            | "list_http_integrations"
-            | "list_schedules"
-            | "list_watchers"
-            | "list_common_integrations"
-            | "get_timezone"
-            | "browse_skills"
-            | "read_skill"
-            | "browse_tools"
-    )
-}
-
 #[cfg(feature = "approval-eval")]
 pub async fn prepare_fixture(
     ctx: &ApprovalCtx<'_>,
@@ -1869,12 +1799,11 @@ async fn prepare_scoped(
     };
     let roots = roots(ctx);
     let (verdict, file, http) = match call_target(ctx, tool).await {
-        Some(Ok((target, row))) => (
+        Some((target, row)) => (
             rules::evaluate_http_call(tool, args, &rules, &roots, &target),
             None,
             row,
         ),
-        Some(Err(reason)) => return (Prepared::Settled(fail_closed(reason)), CallScope::default()),
         None => {
             let (verdict, file) = rules::evaluate_scoped(tool, args, &rules, &roots);
             (verdict, file, None)
@@ -1888,7 +1817,11 @@ async fn prepare_scoped(
         ..Default::default()
     };
     let needs_context = match verdict {
-        rules::Verdict::Allow => !safe_without_authority(tool),
+        // Inspection and clarification must work while authority is unavailable;
+        // skipping the snapshot also skips restrictions.
+        rules::Verdict::Allow => {
+            !crate::tools::spec(tool).is_some_and(|s| s.safe_without_authority)
+        }
         rules::Verdict::Block(_) => false,
         rules::Verdict::Judge(_) => true,
     };
@@ -1915,67 +1848,17 @@ async fn prepare_scoped(
                 Ok(subject) => subject,
                 Err(blocked) => return (Prepared::Settled(blocked), scope),
             };
-            if let Some(row) = http.as_ref().filter(|_| {
+            let sender = http.as_ref().filter(|_| {
                 scope.communication && !ctx.mcp_tools.is_some_and(|tools| tools.contains_key(tool))
-            }) {
-                if let Some((_, body)) =
-                    crate::tools::http_integration::communication_text(row, args)
-                {
-                    if communication_sensitive(body) {
-                        return (
-                            Prepared::Settled(Decision::Block {
-                                source: DecisionSource::Rule,
-                                reason: "Communication message contains a protected data pattern"
-                                    .into(),
-                            }),
-                            scope,
-                        );
-                    }
-                    if let Dispatch::Direct(event) = dispatch {
-                        scope.http = event
-                            .and_then(|event| EffectPin::for_communication_reply(row, args, event));
-                        let consent = if scope.http.is_some() {
-                            "active_reply"
-                        } else {
-                            let agent = ctx.parent_id.unwrap_or(ctx.agent_id);
-                            match EffectPin::for_communication_connector(ctx.pool, agent, row, args)
-                                .await
-                            {
-                                Ok(pin) => scope.http = pin,
-                                Err(_) => {
-                                    return (
-                                        Prepared::Settled(fail_closed(
-                                            "Communication connector consent unavailable",
-                                        )),
-                                        scope,
-                                    )
-                                }
-                            }
-                            if scope.http.is_some() {
-                                "operator_connector"
-                            } else {
-                                "not_bound"
-                            }
-                        };
-                        tracing::debug!(consent, "approval: Communication destination consent");
-                        if scope.http.is_some() {
-                            // Body-only safety review cannot weigh restrictions on the send.
-                            if restrictions {
-                                let blocked =
-                                    fail_closed("cannot verify the send against user restrictions");
-                                return (Prepared::Settled(blocked), scope);
-                            }
-                            let prepared = if communication_fixed_ack(body) {
-                                Prepared::Allow
-                            } else {
-                                Prepared::Judge(classifier::communication_content_prompt(body))
-                            };
-                            return (prepared, scope);
-                        }
-                    }
+            });
+            if let Some(row) = sender {
+                let gated =
+                    communication_gate(ctx, row, args, &dispatch, restrictions, &mut scope).await;
+                if let Some(prepared) = gated {
+                    return (prepared, scope);
                 }
             }
-            let mut authority = Authority::from_snapshot(&authorization);
+            let mut authority = Authority::from_snapshot(authorization);
             #[cfg(feature = "approval-eval")]
             if let Dispatch::Fixture(grants) = dispatch {
                 authority.active.grants = grants;
@@ -1993,6 +1876,61 @@ async fn prepare_scoped(
         }
     };
     (prepared, scope)
+}
+
+/// Settles or narrows a Communication send: a protected pattern blocks, and a
+/// destination the user consented to is reviewed on its body alone. `None`
+/// judges it like any other call.
+async fn communication_gate(
+    ctx: &ApprovalCtx<'_>,
+    row: &crate::db::Integration,
+    args: &Value,
+    dispatch: &Dispatch<'_>,
+    restrictions: bool,
+    scope: &mut CallScope,
+) -> Option<Prepared> {
+    let (_, body) = crate::tools::http_integration::communication_text(row, args)?;
+    if communication_sensitive(body) {
+        return Some(Prepared::Settled(Decision::Block {
+            source: DecisionSource::Rule,
+            reason: "Communication message contains a protected data pattern".into(),
+        }));
+    }
+    let Dispatch::Direct(event) = dispatch else {
+        return None;
+    };
+    scope.http = event.and_then(|event| EffectPin::for_communication_reply(row, args, event));
+    let consent = if scope.http.is_some() {
+        "active_reply"
+    } else {
+        let agent = ctx.parent_id.unwrap_or(ctx.agent_id);
+        match EffectPin::for_communication_connector(ctx.pool, agent, row, args).await {
+            Ok(pin) => scope.http = pin,
+            Err(_) => {
+                return Some(Prepared::Settled(fail_closed(
+                    "Communication connector consent unavailable",
+                )))
+            }
+        }
+        if scope.http.is_some() {
+            "operator_connector"
+        } else {
+            "not_bound"
+        }
+    };
+    tracing::debug!(consent, "approval: Communication destination consent");
+    scope.http.as_ref()?;
+    // Body-only safety review cannot weigh restrictions on the send.
+    if restrictions {
+        return Some(Prepared::Settled(fail_closed(
+            "cannot verify the send against user restrictions",
+        )));
+    }
+    Some(if communication_fixed_ack(body) {
+        Prepared::Allow
+    } else {
+        Prepared::Judge(classifier::communication_content_prompt(body))
+    })
 }
 
 fn communication_fixed_ack(body: &str) -> bool {
@@ -2195,28 +2133,20 @@ async fn user_spoke_since_floor(pool: &SqlitePool, agent_id: &str, block_at: f64
 }
 
 /// The block reason with the stage that decided it, so users can tell.
-fn stage_labeled(judgment: cascade::Judgment) -> cascade::Judgment {
+fn stage_labeled(mut judgment: cascade::Judgment) -> cascade::Judgment {
     let label = match (judgment.stage, judgment.jev_p) {
         (Some(Stage::Jev), Some(p)) => format!("Jev {p:.2}"),
         (Some(Stage::Llm), _) => "LLM judge".to_string(),
         _ => return judgment,
     };
-    match judgment.decision {
-        Decision::Block {
-            reason,
-            source: DecisionSource::Classifier,
-        } => cascade::Judgment {
-            decision: Decision::Block {
-                reason: format!("[{label}] {reason}"),
-                source: DecisionSource::Classifier,
-            },
-            ..judgment
-        },
-        decision => cascade::Judgment {
-            decision,
-            ..judgment
-        },
+    if let Decision::Block {
+        reason,
+        source: DecisionSource::Classifier,
+    } = &mut judgment.decision
+    {
+        *reason = format!("[{label}] {reason}");
     }
+    judgment
 }
 
 async fn judge_with(
@@ -2230,14 +2160,7 @@ async fn judge_with(
         Ok(layer) => layer,
         Err(e) => {
             tracing::warn!(error = %e, "approval second layer unusable; blocking unjudged");
-            return cascade::Judgment {
-                decision: Decision::Block {
-                    reason: SECOND_LAYER_UNREADABLE.into(),
-                    source: DecisionSource::FailClosed,
-                },
-                stage: Some(Stage::Rule),
-                jev_p: None,
-            };
+            return settled(fail_closed(SECOND_LAYER_UNREADABLE));
         }
     };
     let llm = layer.enabled.then(|| source.llm(&layer.model)).flatten();
@@ -2297,10 +2220,9 @@ async fn record(
             tracing::warn!(%error, "skill step denial not recorded");
         }
     }
-    let events = Some(ctx.events);
     record_decision(
         ctx.pool,
-        events,
+        Some(ctx.events),
         ctx.agent_id,
         tool,
         summary,
@@ -2319,42 +2241,30 @@ async fn record_decision(
     judgment: &cascade::Judgment,
     started: i64,
 ) {
-    let decision = &judgment.decision;
     let allowed = match judgment.stage {
         Some(Stage::Jev) => "Jev allowed",
         _ => "classifier allowed",
     };
-    let (verdict, reason, source) = match decision {
+    let (verdict, reason, source) = match &judgment.decision {
         Decision::Allow => ("allow", allowed, DecisionSource::Classifier),
         Decision::Block { reason, source } => ("block", reason.as_str(), *source),
     };
-    let row = DecisionRow {
-        id: uuid::Uuid::new_v4().to_string(),
-        agent_id: agent_id.to_string(),
-        tool: tool.to_string(),
-        summary: summary.to_string(),
-        decision: verdict.to_string(),
-        reason: reason.to_string(),
-        source: source.as_str().to_string(),
-        stage: judgment.stage.map(|s| s.as_str().to_string()),
-        jev_p: judgment.jev_p,
-        created_at: started,
-    };
+    let id = uuid::Uuid::new_v4().to_string();
     let inserted = sqlx::query(
         "INSERT INTO approval_decisions \
          (id, agent_id, tool, summary, decision, reason, source, stage, jev_p, created_at) \
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
-    .bind(&row.id)
-    .bind(&row.agent_id)
-    .bind(&row.tool)
-    .bind(&row.summary)
-    .bind(&row.decision)
-    .bind(&row.reason)
-    .bind(&row.source)
-    .bind(&row.stage)
-    .bind(row.jev_p)
-    .bind(row.created_at)
+    .bind(&id)
+    .bind(agent_id)
+    .bind(tool)
+    .bind(summary)
+    .bind(verdict)
+    .bind(reason)
+    .bind(source.as_str())
+    .bind(judgment.stage.map(Stage::as_str))
+    .bind(judgment.jev_p)
+    .bind(started)
     .execute(pool)
     .await;
     match inserted {
@@ -2366,17 +2276,17 @@ async fn record_decision(
             tracing::warn!(agent_id = %agent_id, error = %e, "approval decision not recorded")
         }
     }
-    if let (Decision::Block { .. }, Some(events)) = (decision, events) {
+    if let (Decision::Block { .. }, Some(events)) = (&judgment.decision, events) {
         events::emit(
             events,
             SystemEvent::ToolBlocked {
-                agent_id: row.agent_id,
-                tool: row.tool,
-                summary: row.summary,
-                reason: row.reason,
-                source: row.source,
-                decision_id: row.id,
-                created_at: row.created_at,
+                agent_id: agent_id.to_string(),
+                tool: tool.to_string(),
+                summary: summary.to_string(),
+                reason: reason.to_string(),
+                source: source.as_str().to_string(),
+                decision_id: id,
+                created_at: started,
             },
         );
     }
@@ -2424,8 +2334,8 @@ pub(crate) struct NeedleJudge {
 
 #[cfg(test)]
 impl NeedleJudge {
-    pub fn source(needle: &'static str) -> (JudgeSource, std::sync::Arc<Self>) {
-        let judge = std::sync::Arc::new(Self {
+    pub fn source(needle: &'static str) -> (JudgeSource, Arc<Self>) {
+        let judge = Arc::new(Self {
             needle,
             calls: Mutex::new(0),
         });
@@ -2466,5 +2376,7 @@ impl Completer for NeedleJudge {
     }
 }
 
+#[cfg(test)]
+mod boundary_tests;
 #[cfg(test)]
 mod tests;
