@@ -233,6 +233,8 @@ pub enum ExecutorError {
     Database(#[from] sqlx::Error),
     #[error("LLM error: {}", llm_retry::error_detail(.0))]
     Llm(#[from] genai::Error),
+    #[error("Anthropic rejected thinking recovery. Check the model and endpoint or start a new conversation.")]
+    ThinkingRecovery,
     #[error("Turn interrupted: {cause:?}")]
     Interrupted {
         cause: crate::interrupt::InterruptCause,

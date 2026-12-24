@@ -1,3 +1,5 @@
+mod binding;
+
 use crate::ask_snapshot::Publisher;
 use crate::context::{self, Transcript};
 use crate::db::{self, Agent, Integration};
@@ -5,6 +7,7 @@ use crate::events::{self, SystemEvent};
 use crate::github_app::GithubAuth;
 use crate::interrupt::InterruptCause;
 use crate::tools::{self, ToolContext, ToolResult};
+use binding::Binding;
 use futures::StreamExt;
 use genai::adapter::AdapterKind;
 use genai::chat::{
@@ -65,7 +68,7 @@ struct ProviderRequest<'a> {
     agent: &'a Agent,
     publisher: Option<&'a Publisher>,
     chat: &'a ChatRequest,
-    options: &'a ChatOptions,
+    options: ChatOptions,
     tool_round: u32,
     counted_tokens: usize,
 }
@@ -74,6 +77,7 @@ enum ProviderAttempt {
     Complete(StreamEnd, AdapterKind),
     Interrupted(InterruptCause),
     Failed(ExecutorError),
+    BindingMismatch,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -240,26 +244,51 @@ impl ExecutorContext {
 
     async fn stream_provider_round(
         &self,
-        request: &ProviderRequest<'_>,
-        transcript: &Transcript,
+        mut request: ProviderRequest<'_>,
+        transcript: &mut Transcript,
         retry: &mut RetryState,
         interrupt_rx: &mut watch::Receiver<Option<InterruptCause>>,
     ) -> Result<ControlFlow<InterruptCause, (StreamEnd, AdapterKind)>, ExecutorError> {
         let agent = request.agent;
         let tool_round = request.tool_round;
+        let mut binding = if binding::eligible(&self.model, &self.overrides()) {
+            Binding::strict(&mut request.options)
+        } else {
+            Binding::Off
+        };
         loop {
             if let Some(cause) = latched_interrupt(interrupt_rx) {
                 self.emit_interrupt_notice(&agent.id, cause).await?;
                 return Ok(ControlFlow::Break(cause));
             }
+            if !matches!(binding, Binding::Off) {
+                if let Some(error) = self.check_provider_key_or_error(agent) {
+                    return Err(error);
+                }
+                if !binding::eligible(&self.model, &self.overrides()) {
+                    return Err(ExecutorError::ThinkingRecovery);
+                }
+            }
             if let Some(view) = request.publisher {
                 view.publish(transcript.shared());
             }
-            let failure = match self
-                .stream_provider_attempt(request, retry, interrupt_rx)
-                .await?
-            {
+            binding.begin_attempt();
+            let attempt = self
+                .stream_provider_attempt(&request, &binding, retry, interrupt_rx)
+                .await?;
+            let failure = match attempt {
+                ProviderAttempt::BindingMismatch => {
+                    if !matches!(binding, Binding::Strict) {
+                        return Err(ExecutorError::ThinkingRecovery);
+                    }
+                    warn!(agent_id=%agent.id, "Anthropic prefix binding mismatch; retrying with drop_block");
+                    binding = Binding::recover(&mut request.options);
+                    continue;
+                }
                 ProviderAttempt::Complete(end, adapter) => {
+                    binding
+                        .commit(&self.pool, &agent.id, request.chat, transcript)
+                        .await;
                     return Ok(ControlFlow::Continue((end, adapter)));
                 }
                 ProviderAttempt::Interrupted(cause) => return Ok(ControlFlow::Break(cause)),
@@ -301,6 +330,7 @@ impl ExecutorContext {
     async fn stream_provider_attempt(
         &self,
         request: &ProviderRequest<'_>,
+        binding: &Binding,
         retry: &mut RetryState,
         interrupt_rx: &mut watch::Receiver<Option<InterruptCause>>,
     ) -> Result<ProviderAttempt, ExecutorError> {
@@ -315,7 +345,7 @@ impl ExecutorContext {
         // `biased;` lets a same-tick stream result win over the interrupt.
         let stream_result = tokio::select! {
             biased;
-            result = self.client.exec_chat_stream(self.model.as_str(), request.chat.clone(), Some(request.options)) => result,
+            result = self.client.exec_chat_stream(self.model.as_str(), request.chat.clone(), Some(&request.options)) => result,
             _ = interrupt_rx.changed() => {
                 let cause = signalled(interrupt_rx);
                 info!(agent_id = %agent.id, tool_round, cause = ?cause, "LLM stream connection interrupted");
@@ -325,6 +355,9 @@ impl ExecutorContext {
         };
         let stream_response = match stream_result {
             Ok(r) => r,
+            Err(error) if !matches!(binding, Binding::Off) && binding::mismatch(&error) => {
+                return Ok(ProviderAttempt::BindingMismatch)
+            }
             Err(error) => return Ok(ProviderAttempt::Failed(error.into())),
         };
 
@@ -334,6 +367,7 @@ impl ExecutorContext {
         let mut chunk_count: u32 = 0;
         let mut reasoning_buffer = String::new();
         let mut reasoning_count: u32 = 0;
+        let mut pre_output = true;
         // The buffers drain per SSE flush; these keep the attempt's whole
         // output so a silent priority interrupt can persist the partial answer.
         let mut full_response_text = String::new();
@@ -370,6 +404,7 @@ impl ExecutorContext {
             };
 
             if let Some(Ok(event)) = &next {
+                pre_output &= matches!(event, ChatStreamEvent::Start | ChatStreamEvent::Heartbeat);
                 retry
                     .observe_stream(&self.pool, &self.events, &agent.id, event)
                     .await;
@@ -429,6 +464,8 @@ impl ExecutorContext {
                         .captured_usage
                         .as_ref()
                         .and_then(|usage| usage.prompt_tokens)
+                        // Recovery usage reflects a different input than the one sent.
+                        .filter(|_| !matches!(binding, Binding::Recovery(_)))
                     {
                         let counted = request.counted_tokens;
                         let real = usize::try_from(real).unwrap_or(0);
@@ -468,8 +505,11 @@ impl ExecutorContext {
                     return Ok(ProviderAttempt::Complete(end, source_adapter));
                 }
                 Some(Ok(_)) => {}
-                // A mid-stream cut, or a clean FIN without an End event:
-                // discard this attempt's partial output and retry within budget.
+                Some(Err(e))
+                    if !matches!(binding, Binding::Off) && pre_output && binding::mismatch(&e) =>
+                {
+                    return Ok(ProviderAttempt::BindingMismatch)
+                }
                 Some(Err(e)) => {
                     self.flush_and_end_stream(&agent.id, &mut chunk_buffer, &mut reasoning_buffer);
                     return Ok(ProviderAttempt::Failed(e.into()));
@@ -697,12 +737,12 @@ impl ExecutorContext {
                 agent,
                 publisher,
                 chat: &chat_req,
-                options: &options,
+                options,
                 tool_round,
                 counted_tokens: accounting.total_tokens(),
             };
             let (stream_end, source_adapter) = match self
-                .stream_provider_round(&request, messages, retry, interrupt_rx)
+                .stream_provider_round(request, messages, retry, interrupt_rx)
                 .await?
             {
                 ControlFlow::Continue(completion) => completion,

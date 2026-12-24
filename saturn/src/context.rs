@@ -11,6 +11,7 @@ use crate::db;
 use crate::events::{self, EventBus, SystemEvent};
 use crate::executor::llm_retry::{retry_operation, RetryError, RetryScope};
 use crate::interrupt::InterruptCause;
+use crate::reasoning::{exclude_thinking, native_thinking_digests};
 use crate::util::truncate;
 use genai::chat::{ChatMessage, ChatRequest, ChatRole};
 use genai::Client;
@@ -297,6 +298,19 @@ CONVERSATION HISTORY TO SUMMARIZE:
     )
 }
 
+fn project_signed_rows(history: &mut [ChatMessage]) -> Vec<usize> {
+    // Size the possible tail as it will replay after the prefix rewrite.
+    let mut signed_rows = Vec::new();
+    for (index, row) in history.iter_mut().enumerate() {
+        let planned = native_thinking_digests(row);
+        if !planned.is_empty() {
+            signed_rows.push(index);
+            exclude_thinking(std::slice::from_mut(row), &planned);
+        }
+    }
+    signed_rows
+}
+
 /// Compact an authoritative history snapshot and commit only if its revision
 /// is still current; forks with inherited rows always whole-replace.
 /// `chat_options` must be the turn's own (refusal fallback, output
@@ -340,6 +354,7 @@ pub(crate) async fn compact_history_with_reconciliation(
         scope,
     )
     .await?;
+    let signed_rows = project_signed_rows(&mut bounded_history);
     let aggregate_projected =
         ingress::bound_messages(&mut bounded_history, ingress_budget, archive)?;
     let history = bounded_history.as_slice();
@@ -367,12 +382,30 @@ pub(crate) async fn compact_history_with_reconciliation(
         .transpose()?;
     // Projected row indices do not map onto DB seqs, so an aggregate
     // projection keeps no tail and replaces the whole history.
-    let working = working_history::prepare(
+    let mut working = working_history::prepare(
         history,
         if aggregate_projected { 0 } else { tail_tokens },
         is_fork,
     );
     let split = working.split;
+    let tail_preview = working
+        .messages
+        .get(split)
+        .map(|m| truncate(&message_to_text(m), 200));
+
+    if !aggregate_projected && !signed_rows.is_empty() {
+        let exclusions =
+            retry_operation(pool, events, agent_id, retry, interrupt_rx, scope, || {
+                db::thinking_exclusions(pool, agent_id)
+            })
+            .await?;
+        working.restore_signed_rows(&snapshot.messages, signed_rows, &exclusions);
+        ingress::check_request_bytes(
+            &working.summary,
+            &ingress::RequestTools::NONE,
+            ingress_budget,
+        )?;
+    }
     let pretail = working.summary.as_slice();
     let pretail_tokens = count_history_tokens(pretail);
     info!(
@@ -400,11 +433,6 @@ pub(crate) async fn compact_history_with_reconciliation(
         };
         history_text.push_str(&format!("[{}]\n{}\n\n", role, message_to_text(msg)));
     }
-
-    let tail_preview = working
-        .messages
-        .get(split)
-        .map(|m| truncate(&message_to_text(m), 200));
 
     let system_prompt = "You are a context compaction system. Your job is to summarize an earlier portion of a conversation while bounded recent history remains visible to the agent.";
     let full_prompt = format_compaction_prompt(&history_text, tail_preview.as_deref());
@@ -542,6 +570,11 @@ pub(crate) async fn compact_history_with_reconciliation(
         scope,
     )
     .await?;
+    let exclusions = retry_operation(pool, events, agent_id, retry, interrupt_rx, scope, || {
+        db::thinking_exclusions(pool, agent_id)
+    })
+    .await?;
+    exclude_thinking(&mut new_history, &exclusions);
     ingress::bound_messages(&mut new_history, ingress_budget, archive)?;
     info!(
         agent_id = %agent_id,
@@ -660,29 +693,35 @@ pub async fn force_truncate_to_budget(
     budget: usize,
     events: &EventBus,
 ) -> Result<usize, sqlx::Error> {
-    let history = db::get_history_messages(pool, agent_id).await?;
-    let counts: Vec<usize> = history
+    let mut history = db::get_history_messages(pool, agent_id).await?;
+    let exclusions = db::thinking_exclusions(pool, agent_id).await?;
+    exclude_thinking(&mut history, &exclusions);
+    let total = history
         .iter()
-        .map(|m| count_tokens(&message_to_text(m)))
-        .collect();
-    let total: usize = counts.iter().sum();
+        .map(|message| {
+            if native_thinking_digests(message).is_empty() {
+                count_tokens(&message_to_text(message))
+            } else {
+                message_tokens(message)
+            }
+        })
+        .sum();
     if total <= budget {
         return Ok(0);
     }
-    let room = budget.saturating_sub(TRUNCATION_MARKER_TOKENS);
 
-    // A single row over the budget goes too, or the prompt stays unservable;
-    // the marker then stands alone.
-    let mut dropped = 0usize;
-    let mut remaining = total;
-    while dropped < history.len() && remaining > room {
-        remaining -= counts[dropped];
-        dropped += 1;
-    }
-
-    // A "0 dropped" marker would grow the history this exists to shrink.
-    if dropped == 0 {
-        return Ok(0);
+    // Only a real cut invalidates the surviving tail's signed blocks.
+    let mut room = budget.saturating_sub(TRUNCATION_MARKER_TOKENS);
+    let mut dropped = history.len();
+    for message in history.iter_mut().skip(1).rev() {
+        let planned = native_thinking_digests(message);
+        exclude_thinking(std::slice::from_mut(message), &planned);
+        let cost = count_tokens(&message_to_text(message));
+        if cost > room {
+            break;
+        }
+        room -= cost;
+        dropped -= 1;
     }
 
     let own_rowids = db::get_own_history_rowids(pool, agent_id).await?;
@@ -777,6 +816,104 @@ impl<E: Into<CompactionError>> From<crate::executor::llm_retry::RetryError<E>> f
 mod tests {
     use super::*;
     use genai::chat::{ContentPart, MessageContent};
+
+    fn signed_answer(signature: &str) -> ChatMessage {
+        crate::reasoning::captured_message(
+            genai::chat::StreamEnd {
+                captured_content: Some(MessageContent::from_parts(vec![
+                    ContentPart::ReasoningContent("thinking ".repeat(500)),
+                    ContentPart::ThoughtSignature(signature.into()),
+                    ContentPart::Text("answer".into()),
+                ])),
+                ..Default::default()
+            },
+            Some(crate::provider_keys::ProviderName::Anthropic),
+            genai::adapter::AdapterKind::Anthropic,
+        )
+    }
+
+    #[test]
+    fn summarized_prefix_keeps_only_still_valid_reasoning() {
+        let source = [signed_answer("confirmed"), signed_answer("fresh")];
+        let exclusions = native_thinking_digests(&source[0]);
+        let mut projected = source.clone();
+        let signed_rows = project_signed_rows(&mut projected);
+        let mut working = working_history::prepare(&projected, 0, false);
+        working.restore_signed_rows(&source, signed_rows, &exclusions);
+        assert_eq!(message_to_text(&working.summary[0]), "answer");
+        assert_eq!(
+            message_to_text(&working.summary[1]),
+            message_to_text(&source[1])
+        );
+    }
+
+    #[tokio::test]
+    async fn compaction_keeps_signed_answer_but_budgets_and_returns_only_its_text() {
+        let pool = crate::test_support::pool().await;
+        let agent = crate::test_support::agent(&pool, "recent").await;
+        let (events, _) = EventBus::channel(8);
+        let row = signed_answer("signature");
+        db::append_history_message(&pool, &agent.id, &row, None, None)
+            .await
+            .unwrap();
+        let client = Client::builder()
+            .with_service_target_resolver(genai::resolver::ServiceTargetResolver::from_resolver_fn(
+                |_| panic!("a fitting projection needs no summarizer"),
+            ))
+            .build()
+            .unwrap();
+        let history = compact_history(
+            &pool,
+            &agent.id,
+            "anthropic::claude-opus-4-8",
+            &client,
+            &events,
+            count_tokens("answer"),
+            &Default::default(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[1].content.first_text(), Some("answer"));
+        assert_eq!(count_history_tokens(&history[1..]), count_tokens("answer"));
+        let stored = db::get_history_messages(&pool, &agent.id).await.unwrap();
+        assert_eq!(
+            serde_json::to_value(&stored[1]).unwrap(),
+            serde_json::to_value(row).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn truncation_does_not_drop_a_tail_for_thinking_invalidated_by_the_cut() {
+        let pool = crate::test_support::pool().await;
+        let agent = crate::test_support::agent(&pool, "truncate").await;
+        let (events, _) = EventBus::channel(8);
+        for row in [
+            ChatMessage::user("earlier ".repeat(100)),
+            signed_answer("signature"),
+        ] {
+            db::append_history_message(&pool, &agent.id, &row, None, None)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            force_truncate_to_budget(&pool, &agent.id, 50, &events)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            force_truncate_to_budget(&pool, &agent.id, 50, &events)
+                .await
+                .unwrap(),
+            0
+        );
+        let stored = db::get_history_messages(&pool, &agent.id).await.unwrap();
+        assert_eq!(stored[1].content.first_text(), Some("answer"));
+        assert!(stored[1].content.contains_reasoning_content());
+    }
 
     #[tokio::test]
     async fn anthropic_summary_caches_system_and_history() {

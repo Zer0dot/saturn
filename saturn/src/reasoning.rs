@@ -1,3 +1,6 @@
+mod thinking;
+pub(crate) use thinking::{confirmed_drops, exclude_thinking, native_thinking_digests};
+
 use crate::provider_keys::ProviderName;
 use genai::adapter::AdapterKind;
 use genai::chat::{ChatMessage, ContentPart, MessageContent, StreamEnd};
@@ -13,6 +16,13 @@ fn is_provenance(part: &ContentPart) -> bool {
     matches!(part, ContentPart::Custom(custom) if custom.typ() == Some(PROVENANCE))
 }
 
+fn has_protocol(message: &ChatMessage, expected: Value) -> bool {
+    message.content.parts().iter().any(|part| {
+        matches!(part, ContentPart::Custom(custom)
+            if custom.typ() == Some(PROVENANCE) && custom.data["protocol"] == expected)
+    })
+}
+
 pub(crate) fn is_private_part(part: &ContentPart) -> bool {
     matches!(
         part,
@@ -25,6 +35,12 @@ pub(crate) fn has_private_state(message: &ChatMessage) -> bool {
         is_private_part(part)
             || matches!(part, ContentPart::ToolCall(call) if call.thought_signatures.is_some())
     })
+}
+
+fn needs_provenance(part: &ContentPart) -> bool {
+    (is_private_part(part) && !is_provenance(part))
+        || matches!(part, ContentPart::ReasoningContent(_))
+        || matches!(part, ContentPart::ToolCall(call) if call.thought_signatures.is_some())
 }
 
 pub(crate) fn captured_message(
@@ -51,11 +67,7 @@ pub(crate) fn captured_message(
             content.push(ContentPart::ReasoningContent(reasoning));
         }
     }
-    if content.parts().iter().any(|part| {
-        is_private_part(part)
-            || matches!(part, ContentPart::ReasoningContent(_))
-            || matches!(part, ContentPart::ToolCall(call) if call.thought_signatures.is_some())
-    }) {
+    if content.parts().iter().any(needs_provenance) {
         content.push(ContentPart::from_custom(
             json!({"type": PROVENANCE, "protocol": {"provider": provider, "adapter": adapter}}),
             None,
@@ -71,10 +83,7 @@ pub(crate) fn prepare_replay(
 ) -> ChatMessage {
     let expected = protocol(provider, model);
     let has_provenance = message.content.parts().iter().any(is_provenance);
-    let trusted = message.content.parts().iter().any(|part| {
-        matches!(part, ContentPart::Custom(custom)
-            if custom.typ() == Some(PROVENANCE) && custom.data["protocol"] == expected)
-    });
+    let trusted = has_protocol(&message, expected);
     let parts: Vec<_> = message
         .content
         .into_parts()

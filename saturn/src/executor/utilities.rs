@@ -481,6 +481,14 @@ impl ExecutorContext {
             super::llm_retry::RetryScope::Turn,
         )
         .await?;
+        if history.iter().any(crate::reasoning::has_private_state) {
+            let exclusions = self
+                .retry_read(agent_id, retry, interrupt_rx, || {
+                    crate::db::thinking_exclusions(&self.pool, agent_id)
+                })
+                .await?;
+            crate::reasoning::exclude_thinking(&mut history, &exclusions);
+        }
         Self::normalize_history_for_provider(
             agent_id,
             &mut history,

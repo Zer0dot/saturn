@@ -15,6 +15,31 @@ pub(super) struct WorkingHistory {
     pub boundary_tokens: usize,
 }
 
+impl WorkingHistory {
+    /// Restore signed rows after sizing and previewing the projected tail.
+    pub(super) fn restore_signed_rows(
+        &mut self,
+        source: &[ChatMessage],
+        signed_rows: Vec<usize>,
+        exclusions: &std::collections::BTreeSet<String>,
+    ) {
+        for index in signed_rows {
+            // Tools become user records. A boundary row is summarized in full
+            // but only its projected excerpt survives in the tail.
+            if self.messages[index].role != ChatRole::Assistant {
+                continue;
+            }
+            let original = &source[index];
+            if let Some(summary) = self.summary.get_mut(index) {
+                *summary = original.clone();
+                crate::reasoning::exclude_thinking(std::slice::from_mut(summary), exclusions);
+            } else {
+                self.messages[index] = original.clone();
+            }
+        }
+    }
+}
+
 pub(super) fn prepare(history: &[ChatMessage], budget: usize, is_fork: bool) -> WorkingHistory {
     let messages = compact_tools(history);
     let mut working = WorkingHistory {

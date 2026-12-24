@@ -7,7 +7,7 @@ use super::{new_id, now};
 
 use crate::history_projection::HistoryOrigin;
 use genai::chat::ChatMessage;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 /// Identity of an inserted history row; `seq` is the rowid clients order by.
 /// SSE emits reuse these so events match a later REST fetch.
@@ -771,6 +771,14 @@ async fn revert_history_from_anchor(
         .execute(&mut *tx)
         .await?
         .rows_affected();
+    sqlx::query(
+        "DELETE FROM thinking_exclusions WHERE agent_id = ?1
+         AND NOT EXISTS (SELECT 1 FROM agent_history WHERE agent_id = ?1)
+         AND NOT EXISTS (SELECT 1 FROM agents WHERE id = ?1 AND ephemeral_history_snapshot_rowid IS NOT NULL)",
+    )
+    .bind(agent_id)
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
     Ok(Some((deleted, seq)))
 }
@@ -807,7 +815,14 @@ async fn rewrite_history(
         Some(HistoryOrigin::Compaction.as_str()),
     )
     .await?;
+    if clear_own_bound && tail.is_empty() {
+        sqlx::query("DELETE FROM thinking_exclusions WHERE agent_id = ?")
+            .bind(agent_id)
+            .execute(&mut *conn)
+            .await?;
+    }
     let mut seq_map = Vec::with_capacity(tail.len());
+    let mut exclusions = BTreeSet::new();
     for row in tail {
         let new_seq = insert_row(
             &mut *conn,
@@ -820,24 +835,40 @@ async fn rewrite_history(
             row.origin.as_deref(),
         )
         .await?;
-        seq_map.push((row.seq, new_seq));
+        // A new summary changes the prefix of every retained signed block.
+        let digests = serde_json::from_str(&row.message_json)
+            .map(|message| crate::reasoning::native_thinking_digests(&message))
+            .unwrap_or_default();
+        exclusions.extend(digests.iter().cloned());
+        seq_map.push((row.seq, new_seq, digests));
     }
+    super::thinking_exclusions::record(&mut *conn, agent_id, &exclusions).await?;
 
     // An unremapped fork would inherit an empty view: every new seq sits above
     // any pre-compaction bound.
-    let forks: Vec<(String, i64)> = sqlx::query_as(
-        "SELECT id, ephemeral_history_snapshot_rowid FROM agents
+    let forks: Vec<(String, i64, bool)> = sqlx::query_as(
+        "SELECT id, ephemeral_history_snapshot_rowid, status != 'terminated' FROM agents
          WHERE ephemeral_parent_id = ? AND ephemeral_history_snapshot_rowid IS NOT NULL",
     )
     .bind(agent_id)
     .fetch_all(&mut *conn)
     .await?;
-    for (fork_id, bound) in forks {
-        let new_bound = seq_map
-            .iter()
-            .take_while(|(old, _)| *old <= bound)
-            .last()
-            .map_or(summary_seq, |(_, new)| *new);
+    for (fork_id, bound, active) in forks {
+        let mut new_bound = summary_seq;
+        exclusions.clear();
+        for (old, new, digests) in &seq_map {
+            if *old > bound {
+                break;
+            }
+            new_bound = *new;
+            exclusions.extend(digests.iter().cloned());
+        }
+        if active {
+            exclusions.extend(
+                super::thinking_exclusions::before_summary(conn, &fork_id, summary_seq).await?,
+            );
+        }
+        super::thinking_exclusions::record(&mut *conn, &fork_id, &exclusions).await?;
         if new_bound != bound {
             sqlx::query("UPDATE agents SET ephemeral_history_snapshot_rowid = ? WHERE id = ?")
                 .bind(new_bound)

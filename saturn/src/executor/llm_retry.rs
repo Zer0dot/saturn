@@ -81,7 +81,7 @@ fn transient_text(text: &str) -> bool {
 }
 
 /// Streamed HTTP failures arrive wrapped; the inner error has the status.
-fn unwrap_stream(error: &genai::Error) -> &genai::Error {
+pub(super) fn unwrap_stream(error: &genai::Error) -> &genai::Error {
     match error {
         genai::Error::WebStream { error: inner, .. } => {
             inner.downcast_ref::<genai::Error>().unwrap_or(error)

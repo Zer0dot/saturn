@@ -55,7 +55,8 @@ pub fn halt_message_for_error(err: &ExecutorError) -> Option<String> {
         ExecutorError::MissingProviderKey { adapter } => Some(format!(
             "no provider key set for '{adapter}' — visit /settings/provider-keys"
         )),
-        err @ (ExecutorError::RetiredProvider
+        err @ (ExecutorError::ThinkingRecovery
+        | ExecutorError::RetiredProvider
         | ExecutorError::Refusal { .. }
         | ExecutorError::StreamTruncated { .. }
         | ExecutorError::Attachment(_)) => Some(err.to_string()),

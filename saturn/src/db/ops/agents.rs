@@ -307,7 +307,7 @@ pub async fn create_ephemeral_agent<'e, E>(
     ephemeral_history_snapshot_rowid: Option<i64>,
 ) -> Result<Agent, sqlx::Error>
 where
-    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+    E: sqlx::Acquire<'e, Database = sqlx::Sqlite>,
 {
     create_ephemeral_agent_with_model_tier(
         pool,
@@ -339,7 +339,7 @@ pub async fn create_ephemeral_agent_with_model_tier<'e, E>(
     ephemeral_history_snapshot_rowid: Option<i64>,
 ) -> Result<Agent, sqlx::Error>
 where
-    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+    E: sqlx::Acquire<'e, Database = sqlx::Sqlite>,
 {
     let ts = now();
     let sql = format!(
@@ -360,9 +360,16 @@ where
         .bind(ts)
         .bind(ephemeral_parent_id)
         .bind(ephemeral_history_snapshot_rowid);
-    returning_row(insert, pool)
+    let mut tx = pool.begin().await?;
+    let fork: Agent = returning_row(insert, &mut *tx)
         .await?
-        .ok_or(sqlx::Error::RowNotFound)
+        .ok_or(sqlx::Error::RowNotFound)?;
+    // Isolated runs and public Ask projections inherit no private replay.
+    if ephemeral_history_snapshot_rowid.is_some() {
+        super::thinking_exclusions::inherit(&mut tx, ephemeral_parent_id, &fork.id).await?;
+    }
+    tx.commit().await?;
+    Ok(fork)
 }
 
 /// Whether a history row is the fork's own ephemeral notice. Matched by
@@ -607,7 +614,21 @@ pub(super) async fn materialize_fork_on(
     .await?;
 
     let mut rows = match (source_id, fork.ephemeral_history_snapshot_rowid) {
-        (Some(src), Some(snap)) => settled_history_rows(&mut *conn, src, Some(snap)).await?,
+        (Some(src), Some(snap)) => {
+            // Parent compaction defers scanning terminated forks until promotion.
+            if fork.status == AgentStatus::Terminated {
+                let summary_seq: Option<i64> = sqlx::query_scalar(
+                    "SELECT MAX(seq) FROM agent_history WHERE agent_id = ? AND seq <= ? AND origin = 'compaction'",
+                ).bind(src).bind(snap).fetch_one(&mut *conn).await?;
+                if let Some(seq) = summary_seq {
+                    let excluded =
+                        super::thinking_exclusions::before_summary(conn, &fork.id, seq).await?;
+                    super::thinking_exclusions::record(&mut *conn, &new_agent_id, &excluded)
+                        .await?;
+                }
+            }
+            settled_history_rows(&mut *conn, src, Some(snap)).await?
+        }
         _ => Vec::new(),
     };
 
@@ -633,6 +654,9 @@ pub(super) async fn materialize_fork_on(
     );
     let notice =
         crate::fork_guidance::continuation_notice(source.as_ref().map(|s| s.title.as_str()));
+    if !rows.is_empty() {
+        super::thinking_exclusions::inherit(conn, &fork.id, &new_agent_id).await?;
+    }
     copy_history_rows(&mut *conn, &new_agent_id, rows, notice, ts).await?;
 
     if same_level {
@@ -698,6 +722,9 @@ pub async fn duplicate_persistent_agent(
 
     let rows = settled_history_rows(&mut tx, &source.id, up_to_seq).await?;
     let notice = crate::fork_guidance::duplicate_notice(&source.title);
+    if !rows.is_empty() {
+        super::thinking_exclusions::inherit(&mut tx, &source.id, &new_agent_id).await?;
+    }
     copy_history_rows(&mut tx, &new_agent_id, rows, notice, ts).await?;
     copy_tool_attachments(&mut tx, &source.id, &new_agent_id, ts).await?;
 
