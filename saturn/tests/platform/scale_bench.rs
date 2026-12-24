@@ -4,13 +4,12 @@
 //! Timings compare only within one host and build profile.
 
 use std::future::Future;
-use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use genai::chat::{ChatMessage, ChatRole};
 use saturn::db::{self, MessageSender};
-use saturn::events::EventBus;
+use saturn::events::{EventBus, SystemEvent};
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
 use wiremock::matchers::method;
@@ -21,6 +20,7 @@ use crate::common::{
     openai_chat_sse, openai_tool_call, say, test_app_with_config_and_state, test_config,
     test_credential_key, test_executor, InOrder,
 };
+use crate::turn_burst::{disk_dir, file_pool, Crowd};
 
 /// Tokens per preloaded history row.
 const ROW_TOKENS: usize = 500;
@@ -69,22 +69,6 @@ where
         samples.push(started.elapsed());
     }
     samples
-}
-
-/// A real disk directory: `/tmp` is often memory-backed.
-fn disk_dir() -> tempfile::TempDir {
-    tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap()
-}
-
-async fn file_pool(dir: &Path) -> SqlitePool {
-    let config = saturn::config::DatabaseConfig {
-        path: dir.join("canvas.db").display().to_string(),
-        max_connections: 10,
-        ..Default::default()
-    };
-    let pool = db::create_pool(&config).await.unwrap();
-    db::run_migrations(&pool).await.unwrap();
-    pool
 }
 
 /// Scripted provider that notes when each request had fully arrived, and what
@@ -159,6 +143,53 @@ async fn round_assembly(history_tokens: usize, rounds: usize) -> Value {
     })
 }
 
+/// Processor time used so far by every thread of this process.
+fn cpu_time() -> Duration {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `time` is a valid timespec for the call to fill.
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut time) };
+    assert_eq!(rc, 0);
+    Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
+}
+
+/// `agents` messages landing together, each on `history_tokens` of history,
+/// twice: the first turns of a process, then the next ones. The provider
+/// answers none until every agent has asked it; `cpu_s` covers the whole turns.
+async fn turn_starts(agents: usize, history_tokens: usize) -> Value {
+    let text = words(ROW_TOKENS);
+    let crowd = Crowd::new(agents, history_tokens / ROW_TOKENS, &text).await;
+    let mut run = json!({ "agents": agents, "history_tokens": history_tokens });
+    for turn in ["first_turns", "next_turns"] {
+        let mut events = crowd.state.events.subscribe();
+        let dispatched = tokio::spawn(async move {
+            let mut dispatched = Vec::new();
+            while dispatched.len() < agents {
+                let event = events.recv().await.unwrap();
+                if matches!(event, SystemEvent::AgentStatusChanged { status, .. } if status == "executing")
+                {
+                    dispatched.push(Instant::now());
+                }
+            }
+            dispatched
+        });
+        let cpu = cpu_time();
+        let burst = crowd.burst().await;
+        let cpu = cpu_time() - cpu;
+        let dispatched = dispatched.await.unwrap().into_iter();
+        run[turn] = json!({
+            "dispatch_ms": summary(dispatched.map(|at| at - burst.started).collect()),
+            "first_request_ms": summary(burst.requests),
+            "timer_ms": summary(burst.timers),
+            "health_ms": summary(burst.health),
+            "cpu_s": cpu.as_secs_f64(),
+        });
+    }
+    run
+}
+
 /// `writers` agents appending history rows at once, as concurrent turns do,
 /// beside one reader sharing their pool.
 async fn commit_throughput(writers: usize, commits: usize) -> Value {
@@ -171,6 +202,7 @@ async fn commit_throughput(writers: usize, commits: usize) -> Value {
     let watched = agents[0].id.clone();
     let row = ChatMessage::assistant(words(100));
     let each = commits / writers;
+    tokio::spawn(db::run_checkpointer(pool.clone()));
 
     let started = Instant::now();
     let mut tasks = tokio::task::JoinSet::new();
@@ -340,6 +372,8 @@ async fn every_benchmark_runs_at_a_tiny_size() {
     );
     let rounds = round_assembly(1_000, 2).await;
     assert_eq!(rounds["round_ms"]["n"], 2, "{rounds}");
+    let starts = turn_starts(2, 1_000).await;
+    assert_eq!(starts["next_turns"]["dispatch_ms"]["n"], 2, "{starts}");
     let commits = commit_throughput(2, 10).await;
     assert_eq!(commits["commit_ms"]["n"], 10, "{commits}");
     let tick = idle_tick(3, 10, 40).await;
@@ -366,6 +400,19 @@ async fn round_assembly_by_transcript_size() {
         runs.push(round_assembly(history_tokens, 20).await);
     }
     report("round_assembly", runs);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn turn_starts_by_agent_count() {
+    if !enabled() {
+        return;
+    }
+    round_assembly(ROW_TOKENS, 1).await;
+    let mut runs = Vec::new();
+    for agents in [1, 50, 300] {
+        runs.push(turn_starts(agents, 80_000).await);
+    }
+    report("turn_starts", runs);
 }
 
 #[tokio::test(flavor = "multi_thread")]

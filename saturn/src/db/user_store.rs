@@ -532,10 +532,16 @@ async fn attach(conn: &mut SqliteConnection, store: &str) -> Result<(), sqlx::Er
         .bind(store)
         .execute(&mut *conn)
         .await?;
-    // ATTACH starts the schema at FULL; the store is WAL like the canvas.
-    sqlx::query("PRAGMA us.synchronous = NORMAL")
-        .execute(conn)
-        .await?;
+    // ATTACH starts the schema at SQLite's defaults, not `connect_options`.
+    let limit = super::checkpoint::LOG_BYTES;
+    for pragma in [
+        "synchronous = NORMAL".into(),
+        format!("journal_size_limit = {limit}"),
+    ] {
+        sqlx::query(&format!("PRAGMA us.{pragma}"))
+            .execute(&mut *conn)
+            .await?;
+    }
     Ok(())
 }
 

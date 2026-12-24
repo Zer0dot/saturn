@@ -420,6 +420,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         saturn::api::DispatcherControl::default(),
     ));
 
+    tokio::spawn(db::run_checkpointer(pool.clone()));
     boot_reap(&pool, &events_tx, &config, &interrupt_map).await;
     tokio::spawn(saturn::executor::recover_authorization(
         pool.clone(),

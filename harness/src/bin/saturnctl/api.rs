@@ -11,8 +11,10 @@ pub(super) struct Api {
 
 impl Api {
     pub(super) fn new(base: String, cookie: String) -> Self {
+        // hyper may reuse a pooled connection still busy with an SSE stream.
+        let http = reqwest::Client::builder().pool_max_idle_per_host(0);
         Self {
-            http: reqwest::Client::new(),
+            http: http.build().expect("the HTTP client builds"),
             base,
             cookie,
         }
@@ -180,5 +182,31 @@ impl Api {
         .await
         .unwrap_or(Ok(false));
         Ok((quiet?, last_agents))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::serve::ListenerExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn every_request_opens_its_own_connection() {
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let counter = accepted.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let listener = listener.tap_io(move |_| {
+            counter.fetch_add(1, Ordering::SeqCst);
+        });
+        let app = axum::Router::new().fallback(|| async { "{}" });
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let api = Api::new(base, String::new());
+        for _ in 0..3 {
+            api.get("/health").await.unwrap();
+        }
+        assert_eq!(accepted.load(Ordering::SeqCst), 3);
     }
 }

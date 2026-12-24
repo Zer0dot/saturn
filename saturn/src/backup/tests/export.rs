@@ -83,6 +83,47 @@ async fn export_scrubs_plaintext_secrets_and_keeps_data() {
 }
 
 #[tokio::test]
+async fn export_carries_rows_that_only_the_logs_hold() {
+    const LEN: usize = 5 << 20;
+    let tmp = tempfile::TempDir::new().unwrap();
+    let files = ["saturn.db", "user.db"].map(|name| tmp.path().join(name));
+    let [db, store] = files.each_ref().map(|file| file.to_str().unwrap());
+    let pool = crate::db::user_store::open(&db_config(db), Some(store), "default")
+        .await
+        .unwrap();
+    for insert in [
+        "INSERT INTO settings (key, value) VALUES ('log', ?)",
+        "INSERT INTO skills (name, description, source_dir, created_at, updated_at) \
+         VALUES ('log', ?, '', 0, 0)",
+    ] {
+        let row = "x".repeat(LEN);
+        sqlx::query(insert).bind(row).execute(&pool).await.unwrap();
+    }
+    for file in &files {
+        assert!(std::fs::metadata(file).unwrap().len() < LEN as u64);
+    }
+
+    let bytes = export_bundle_bytes(&pool, db, None, "default")
+        .await
+        .unwrap();
+    let out = tempfile::TempDir::new().unwrap();
+    let members = import_archive::unpack(bytes.as_slice(), out.path(), 64 << 20).unwrap();
+    for (member, length) in [
+        (
+            members.runtime,
+            "SELECT length(value) FROM settings WHERE key = 'log'",
+        ),
+        (
+            members.user,
+            "SELECT length(description) FROM skills WHERE name = 'log'",
+        ),
+    ] {
+        let snapshot = open_readonly(&member.unwrap()).await;
+        assert_eq!(count(&snapshot, length).await, LEN as i64);
+    }
+}
+
+#[tokio::test]
 async fn vacuum_snapshot_preserves_history_seqs() {
     // `seq` is the public ordering/dedup identity: VACUUM renumbering an
     // implicit rowid would shift every seq and orphan

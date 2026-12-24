@@ -14,8 +14,13 @@ use crate::interrupt::InterruptCause;
 use crate::util::truncate;
 use genai::chat::{ChatMessage, ChatRequest, ChatRole};
 use genai::Client;
+use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
-use tokio::sync::watch;
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+use std::time::Duration;
+use tokio::sync::{watch, Semaphore};
 use tracing::{debug, info, warn};
 
 /// Whether the summarizer must stream: the ChatGPT subscription backend
@@ -51,18 +56,59 @@ pub(crate) async fn stream_summary(
 }
 
 // cl100k_base encoding; counts are approximate but consistent for thresholds.
-static TOKENIZER: std::sync::LazyLock<tiktoken_rs::CoreBPE> = std::sync::LazyLock::new(|| {
-    tiktoken_rs::cl100k_base().expect("Failed to load cl100k_base tokenizer")
-});
+static TOKENIZER: LazyLock<tiktoken_rs::CoreBPE> =
+    LazyLock::new(|| tiktoken_rs::cl100k_base().expect("Failed to load cl100k_base tokenizer"));
 
 pub fn count_tokens(text: &str) -> usize {
     TOKENIZER.encode_with_special_tokens(text).len()
 }
 
+/// [`count_tokens`] by text digest, for texts that turns keep repeating.
+struct TokenMemo {
+    counted: Mutex<HashMap<[u8; 32], usize>>,
+    capacity: usize,
+}
+
+static MESSAGES: LazyLock<TokenMemo> = LazyLock::new(|| TokenMemo::new(1 << 17));
+/// Kept apart from history, which would evict it: async workers count tools.
+static TOOLS: LazyLock<TokenMemo> = LazyLock::new(|| TokenMemo::new(1 << 10));
+
+impl TokenMemo {
+    fn new(capacity: usize) -> Self {
+        Self {
+            counted: Default::default(),
+            capacity,
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HashMap<[u8; 32], usize>> {
+        self.counted.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn knows(&self, text: &str) -> bool {
+        let digest: [u8; 32] = Sha256::digest(text).into();
+        self.lock().contains_key(&digest)
+    }
+
+    fn count(&self, text: &str) -> usize {
+        let digest = Sha256::digest(text).into();
+        if let Some(tokens) = self.lock().get(&digest) {
+            return *tokens;
+        }
+        // Encoded outside the lock: other turns are counting too.
+        let tokens = count_tokens(text);
+        let mut counted = self.lock();
+        if counted.len() >= self.capacity {
+            counted.clear();
+        }
+        counted.insert(digest, tokens);
+        tokens
+    }
+}
+
 /// Text of a message for token counting.
 fn message_to_text(msg: &ChatMessage) -> String {
     use genai::chat::ContentPart;
-    use std::borrow::Cow;
     let mut text = String::new();
     for (index, part) in msg
         .content
@@ -96,18 +142,21 @@ fn message_to_text(msg: &ChatMessage) -> String {
     text
 }
 
-/// Opaque protocol state counts toward context but never enters summary text.
-fn opaque_tokens(msg: &ChatMessage, measure: fn(&str) -> usize) -> usize {
+/// The texts a message is counted by: its own, then any opaque protocol state,
+/// which weighs on the context but never enters summary text.
+fn counted_texts(msg: &ChatMessage) -> impl Iterator<Item = Cow<'_, str>> {
     use genai::chat::ContentPart;
+    let opaque = msg.content.parts().iter().filter_map(|part| match part {
+        ContentPart::ThoughtSignature(sig) => Some(Cow::Borrowed(sig.as_str())),
+        ContentPart::Custom(custom) => Some(Cow::Owned(custom.data.to_string())),
+        _ => None,
+    });
+    std::iter::once(Cow::Owned(message_to_text(msg))).chain(opaque)
+}
 
-    msg.content
-        .parts()
-        .iter()
-        .filter_map(|part| match part {
-            ContentPart::ThoughtSignature(sig) => Some(measure(sig)),
-            ContentPart::Custom(custom) => Some(measure(&custom.data.to_string())),
-            _ => None,
-        })
+fn message_tokens(message: &ChatMessage) -> usize {
+    counted_texts(message)
+        .map(|text| MESSAGES.count(&text))
         .sum()
 }
 
@@ -115,26 +164,57 @@ pub fn count_history_tokens(messages: &[ChatMessage]) -> usize {
     messages.iter().map(message_tokens).sum()
 }
 
-/// [`count_history_tokens`] off the async workers, or `None` when it cannot
-/// reach `floor`: no token encodes less than one byte.
+/// [`count_history_tokens`] off the async workers, or `None` below `floor`.
 pub(crate) async fn count_history_tokens_reaching(
     messages: Vec<ChatMessage>,
     floor: usize,
 ) -> (Vec<ChatMessage>, Option<usize>) {
-    tokio::task::spawn_blocking(move || {
-        let bytes: usize = messages
-            .iter()
-            .map(|message| message_to_text(message).len() + opaque_tokens(message, str::len))
-            .sum();
-        let tokens = (bytes >= floor).then(|| count_history_tokens(&messages));
-        (messages, tokens.filter(|tokens| *tokens >= floor))
-    })
-    .await
-    .expect("token count panicked")
+    let messages = Arc::new(messages);
+    let tokens = measured(&messages, count_history_tokens).await;
+    let reached = (tokens >= floor).then_some(tokens);
+    (Arc::unwrap_or_clone(messages), reached)
 }
 
-fn message_tokens(message: &ChatMessage) -> usize {
-    count_tokens(&message_to_text(message)) + opaque_tokens(message, count_tokens)
+static SLOTS: LazyLock<Semaphore> = LazyLock::new(|| {
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    Semaphore::new(cores.div_ceil(2))
+});
+
+/// Uncounted text, in bytes, that never waits: about 1 ms of tokenizing.
+const BRIEF: usize = 16 * 1024;
+/// How long one slow text may hold up the counts queued behind it.
+const LEASE: Duration = Duration::from_millis(500);
+
+/// Runs `measure`, which tokenizes `messages`, off the async workers. Past
+/// [`BRIEF`] it needs a slot, one per two cores: a burst of turns must leave
+/// the rest free.
+async fn measured<T: Send + 'static>(
+    messages: &Arc<Vec<ChatMessage>>,
+    measure: impl FnOnce(&[ChatMessage]) -> T + Send + 'static,
+) -> T {
+    let uncounted = |messages: &[ChatMessage]| -> usize {
+        let texts = messages.iter().flat_map(counted_texts);
+        let uncounted = texts.filter(|text| !MESSAGES.knows(text));
+        uncounted.map(|text| text.len()).sum()
+    };
+    let mut measuring = std::pin::pin!(off_workers(messages, measure));
+    if off_workers(messages, uncounted).await > BRIEF {
+        let _slot = SLOTS.acquire().await.expect("never closed");
+        if let Ok(done) = tokio::time::timeout(LEASE, measuring.as_mut()).await {
+            return done;
+        }
+    }
+    measuring.await
+}
+
+async fn off_workers<T: Send + 'static>(
+    messages: &Arc<Vec<ChatMessage>>,
+    work: impl FnOnce(&[ChatMessage]) -> T + Send + 'static,
+) -> T {
+    let messages = messages.clone();
+    tokio::task::spawn_blocking(move || work(&messages))
+        .await
+        .expect("message measurement panicked")
 }
 
 /// One pass over the immutable final provider request. Native tool messages
@@ -156,22 +236,9 @@ impl RequestAccounting {
 
 /// Tokens contributed by tool definitions (name+description+JSON schema).
 pub fn count_tools_def_tokens(tools: &[genai::chat::Tool]) -> usize {
-    // Definitions repeat across turns and agents: count each distinct one once.
-    static COUNTED: std::sync::LazyLock<
-        std::sync::Mutex<std::collections::HashMap<String, usize>>,
-    > = std::sync::LazyLock::new(Default::default);
-    let mut counted = COUNTED.lock().unwrap_or_else(|error| error.into_inner());
     tools
         .iter()
-        .map(|t| {
-            let json_str = serde_json::to_string(t).unwrap_or_default();
-            if counted.len() >= 1024 && !counted.contains_key(&json_str) {
-                counted.clear();
-            }
-            *counted
-                .entry(json_str)
-                .or_insert_with_key(|json_str| count_tokens(json_str))
-        })
+        .map(|t| TOOLS.count(&serde_json::to_string(t).unwrap_or_default()))
         .sum()
 }
 
@@ -836,6 +903,126 @@ mod tests {
             accounting.total_tokens(),
             count_history_tokens(&messages) + count_tools_def_tokens(&tools)
         );
+    }
+
+    #[test]
+    fn memoized_token_counts_equal_recounts_past_capacity() {
+        let texts = [
+            "",
+            " ",
+            "world",
+            "hello world",
+            "hello  world\n",
+            "世界 é",
+            "<|endoftext|> <|fim_prefix|>",
+        ];
+        let memo = TokenMemo::new(3);
+        // Each stride revisits texts while others evict them.
+        for stride in 1..texts.len() {
+            for step in 0..3 * texts.len() {
+                let text = texts[step * stride % texts.len()];
+                for lookup in ["miss or hit", "hit"] {
+                    assert_eq!(memo.count(text), count_tokens(text), "{text:?} {lookup}");
+                }
+                assert!(memo.lock().len() <= 3);
+            }
+        }
+        memo.count("world");
+        memo.lock().values_mut().for_each(|tokens| *tokens = 1_000);
+        assert_eq!(memo.count("world"), 1_000, "a kept count is reused");
+    }
+
+    #[test]
+    fn message_token_counts_equal_raw_recounts_of_their_texts() {
+        use genai::chat::ToolCall;
+        let long = "words of \"雪\"\n".repeat(5_000);
+        let custom = serde_json::json!({"type":"opaque", "data":"secret"});
+        let call = ToolCall {
+            call_id: "call".into(),
+            fn_name: "recount".into(),
+            fn_arguments: serde_json::json!({"q":"é"}),
+            thought_signatures: None,
+        };
+        let parts = vec![
+            ContentPart::ReasoningContent("because".into()),
+            ContentPart::Text("answer".into()),
+            ContentPart::ThoughtSignature("opaque-signature".into()),
+            ContentPart::from_custom(custom.clone(), None),
+        ];
+        for (message, texts) in [
+            (ChatMessage::user(long.as_str()), vec![long]),
+            (
+                ChatMessage::from(vec![call]),
+                vec!["tool_call: recount {\"q\":\"é\"}".into()],
+            ),
+            (
+                ChatMessage::assistant(MessageContent::from_parts(parts)),
+                vec![
+                    "because\nanswer".into(),
+                    "opaque-signature".into(),
+                    custom.to_string(),
+                ],
+            ),
+        ] {
+            let recount: usize = texts.iter().map(|text| count_tokens(text)).sum();
+            for lookup in ["miss", "hit"] {
+                let tokens = count_history_tokens(std::slice::from_ref(&message));
+                assert_eq!(tokens, recount, "{lookup}: {:.40}", texts[0]);
+            }
+        }
+    }
+
+    /// The clock stands still, so no lease ends before the test says so.
+    #[tokio::test(start_paused = true)]
+    async fn only_long_uncounted_histories_wait_for_a_slot() {
+        type Turn = [tokio::task::JoinHandle<()>; 2];
+        let turn = |history: Vec<ChatMessage>| -> Turn {
+            let again = history.clone();
+            [
+                tokio::spawn(async { drop(count_history_tokens_reaching(history, 0).await) }),
+                tokio::spawn(async { drop(Transcript::new(again).await) }),
+            ]
+        };
+        /// How many measurements of `turn` finish within some real time.
+        async fn finished(turn: &Turn, within: Duration) -> usize {
+            let done = || turn.iter().filter(|task| task.is_finished()).count();
+            let started = std::time::Instant::now();
+            while started.elapsed() < within && done() < turn.len() {
+                std::thread::sleep(Duration::from_millis(1));
+                tokio::task::yield_now().await;
+            }
+            done()
+        }
+        let long = |name: &str| vec![ChatMessage::user(format!("{name} ").repeat(BRIEF / 4))];
+        let ages = Duration::from_secs(30);
+
+        let gate = Arc::new(tokio::sync::RwLock::new(()));
+        let shut = gate.write().await;
+        let (holding, mut held) = tokio::sync::mpsc::unbounded_channel();
+        let cores = std::thread::available_parallelism().unwrap().get();
+        for n in 0..cores.div_ceil(2) {
+            let history = Arc::new(long(&format!("holder-{n}")));
+            let (gate, holding) = (gate.clone(), holding.clone());
+            tokio::spawn(async move {
+                let hold = move |_: &[ChatMessage]| {
+                    holding.send(()).unwrap();
+                    drop(gate.blocking_read());
+                };
+                measured(&history, hold).await
+            });
+            held.recv().await.unwrap();
+        }
+
+        let counted = long("counted");
+        count_history_tokens(&counted);
+        assert_eq!(finished(&turn(counted), ages).await, 2);
+        let brief = vec![ChatMessage::user("brief")];
+        assert_eq!(finished(&turn(brief), ages).await, 2);
+        let late = turn(long("late"));
+        assert_eq!(finished(&late, Duration::from_millis(200)).await, 0);
+        tokio::time::advance(LEASE).await;
+        assert_eq!(finished(&late, ages).await, 2);
+        drop(shut);
     }
 
     /// `message_to_text` also renders the summarizer prompt.

@@ -1,3 +1,4 @@
+mod checkpoint;
 pub mod models;
 pub mod ops;
 mod retire_claude;
@@ -19,6 +20,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
+pub use checkpoint::run_checkpointer;
 pub use models::*;
 pub use ops::*;
 pub use sqlx::SqlitePool;
@@ -33,6 +35,9 @@ pub(crate) fn connect_options(path: &str, busy_timeout: Duration) -> SqliteConne
         .synchronous(SqliteSynchronous::Normal)
         .foreign_keys(true)
         .busy_timeout(busy_timeout)
+        // [`run_checkpointer`] keeps the log far below this.
+        .pragma("wal_autocheckpoint", checkpoint::BACKSTOP_PAGES.to_string())
+        .pragma("journal_size_limit", checkpoint::LOG_BYTES.to_string())
         .statement_cache_capacity(512)
 }
 
@@ -551,7 +556,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn every_runtime_connection_is_wal_with_normal_sync() {
+    async fn every_runtime_connection_shares_the_log_settings() {
         let dir = tempfile::tempdir().unwrap();
         let database = DatabaseConfig {
             path: dir.path().join("canvas.db").to_string_lossy().into_owned(),
@@ -571,6 +576,11 @@ mod tests {
         let direct = connect_options(&store, Duration::from_secs(1));
         held.push((direct.connect().await.unwrap(), &["main"][..]));
         for (conn, schemas) in &mut held {
+            let backstop: i64 = sqlx::query_scalar("PRAGMA wal_autocheckpoint")
+                .fetch_one(&mut *conn)
+                .await
+                .unwrap();
+            assert_eq!(backstop, i64::from(checkpoint::BACKSTOP_PAGES));
             for schema in schemas.iter() {
                 let pragma = |name: &str| format!("PRAGMA {schema}.{name}");
                 let mode: String = sqlx::query_scalar(&pragma("journal_mode"))
@@ -581,7 +591,12 @@ mod tests {
                     .fetch_one(&mut *conn)
                     .await
                     .unwrap();
-                assert_eq!((mode.as_str(), sync), ("wal", 1), "{schema}");
+                let limit: i64 = sqlx::query_scalar(&pragma("journal_size_limit"))
+                    .fetch_one(&mut *conn)
+                    .await
+                    .unwrap();
+                let expected = ("wal", 1, checkpoint::LOG_BYTES as i64);
+                assert_eq!((mode.as_str(), sync, limit), expected, "{schema}");
             }
         }
     }

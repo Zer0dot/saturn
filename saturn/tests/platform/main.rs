@@ -36,4 +36,5 @@ mod timezone;
 mod tool_approval;
 mod tool_argument_stream;
 mod tool_schemas;
+mod turn_burst;
 mod web_search_providers;

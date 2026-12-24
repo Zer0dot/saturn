@@ -126,10 +126,8 @@ impl Transcript {
     /// async workers.
     pub(crate) async fn edit<R>(&mut self, edit: impl FnOnce(&mut Vec<ChatMessage>) -> R) -> R {
         let result = edit(Arc::make_mut(&mut self.messages));
-        let messages = self.messages.clone();
-        self.costs = tokio::task::spawn_blocking(move || messages.iter().map(Cost::of).collect())
-            .await
-            .expect("transcript measurement panicked");
+        let costs = |messages: &[ChatMessage]| messages.iter().map(Cost::of).collect();
+        self.costs = super::measured(&self.messages, costs).await;
         self.replayed = vec![None; self.costs.len()];
         result
     }

@@ -461,9 +461,9 @@ pub async fn serve(state: AppState, host: &str, port: u16) {
         .await
         .expect("Failed to bind HTTP server");
     tracing::info!("HTTP API listening on http://{}", addr);
-    axum::serve(undelayed(listener), router(state))
-        .await
-        .unwrap();
+    // A bare `Router` rebuilds its whole route table for every connection.
+    let app = router(state).into_make_service();
+    axum::serve(undelayed(listener), app).await.unwrap();
 }
 
 /// Without this a small SSE frame waits for the previous one's acknowledgement.
