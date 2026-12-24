@@ -332,6 +332,18 @@ pub async fn fetch_terminated_agents() -> Result<Vec<TerminatedAgent>, String> {
         .await
 }
 
+/// The signed-in user's agents by last send, newest first.
+pub async fn fetch_recent_sends(limit: u32) -> Result<Vec<String>, String> {
+    #[derive(Deserialize)]
+    struct Row {
+        agent_id: String,
+    }
+    let rows: Result<Vec<Row>, String> = get(format!("me/recent?limit={limit}"))
+        .json("fetch_recent_sends")
+        .await;
+    Ok(rows?.into_iter().map(|row| row.agent_id).collect())
+}
+
 /// Bring a terminated persistent agent back to idle. Verbose so a 409
 /// `name_collision` (name reclaimed by a live agent) reaches the caller.
 pub async fn restore_agent(agent_id: &str) -> Result<(), String> {

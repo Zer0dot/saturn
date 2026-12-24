@@ -6,11 +6,10 @@
 //! in its inbox; User gets `response_payload` + a `UserCallbackFulfilled` SSE.
 
 use crate::db::{self, Agent, Callback, MessageSender, MessageType, SqlitePool};
-use crate::events::{self, SystemEvent};
+use crate::events::{self, EventBus, SystemEvent};
 use crate::skills::invoke;
 use genai::chat::{ChatMessage, ChatRole, MessageContent};
 use std::path::Path;
-use tokio::sync::broadcast;
 
 /// Everything `spawn_skill_fork` needs (borrowed to avoid pass-through allocs).
 pub struct SkillForkParams<'a> {
@@ -58,7 +57,7 @@ impl SkillForkError {
 /// MessageSent/SkillInvoked. Returns the fork + spawn callback; the result arrives via it.
 pub async fn spawn_skill_fork(
     pool: &SqlitePool,
-    events: &broadcast::Sender<SystemEvent>,
+    events: &EventBus,
     p: SkillForkParams<'_>,
 ) -> Result<(Agent, Callback), SkillForkError> {
     // Fork title = skill name (prompt-cache friendly); no persona addendum — runs clean.
@@ -229,7 +228,7 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        let (events, mut rx) = broadcast::channel(16);
+        let (events, mut rx) = EventBus::channel(16);
         for (asker, label) in [
             (MessageSender::Agent(host.id.clone()), host.id.clone()),
             (MessageSender::User("u1".into()), "user:u1".to_string()),

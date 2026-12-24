@@ -1,4 +1,5 @@
 use super::*;
+use crate::events::{EventBus, SystemEvent};
 #[cfg(unix)]
 #[allow(dead_code)]
 #[path = "../../../../crates/saturn-selfhost/src/tailnet.rs"]
@@ -327,7 +328,7 @@ pub(in crate::api) async fn app_state() -> AppState {
     ));
     let tiers = config.resolve_tiers().unwrap();
     let pool = crate::test_support::pool().await;
-    let (events, _) = tokio::sync::broadcast::channel(1024);
+    let (events, _) = EventBus::channel(1024);
     AppState {
         pool: pool.clone(),
         config: Arc::new(config),
@@ -619,46 +620,64 @@ async fn fixture_agent(pool: &sqlx::SqlitePool, title: &str) -> String {
 
 #[tokio::test]
 async fn lifecycle_events_revoke_only_the_stopped_or_terminated_agent() {
-    use crate::events::SystemEvent;
     let state = app_state().await;
     let first_agent = fixture_agent(&state.pool, "first-publisher").await;
     let second_agent = fixture_agent(&state.pool, "second-publisher").await;
     let first = state.demos.insert_test_target(&first_agent, 42500);
     let second = state.demos.insert_test_target(&second_agent, 42501);
     let epoch = state.demos.publication_epoch(&first_agent);
-    let (sender, receiver) = tokio::sync::broadcast::channel(8);
+    let (sender, receiver) = EventBus::channel(8);
     let hook = state.demos.bind_lifecycle(state.pool.clone(), receiver);
-    sender
-        .send(SystemEvent::AgentStopped {
-            id: first_agent.clone(),
-            was_executing: true,
-        })
-        .unwrap();
+    sender.emit(SystemEvent::AgentStopped {
+        id: first_agent.clone(),
+        was_executing: true,
+    });
     disappears(&state.demos, &first).await;
     assert!(state.demos.target(&second).is_some());
     assert!(state.demos.publication_epoch(&first_agent) != epoch);
-    sender
-        .send(SystemEvent::AgentTerminated {
-            id: second_agent,
-            reason: "fixture".into(),
-        })
-        .unwrap();
+    sender.emit(SystemEvent::AgentTerminated {
+        id: second_agent,
+        reason: "fixture".into(),
+    });
     disappears(&state.demos, &second).await;
     drop(sender);
     hook.await.unwrap();
 }
 
 #[tokio::test]
+async fn a_token_flood_leaves_published_apps_running() {
+    let state = app_state().await;
+    let agent = fixture_agent(&state.pool, "publisher").await;
+    let other = fixture_agent(&state.pool, "other").await;
+    let id = state.demos.insert_test_target(&agent, 42520);
+    let stopped = state.demos.insert_test_target(&other, 42521);
+    let (sender, receiver) = EventBus::channel(1);
+    for _ in 0..10_000 {
+        sender.emit(SystemEvent::AgentStreamChunk {
+            agent_id: agent.clone(),
+            content: "token".into(),
+        });
+    }
+    sender.emit(SystemEvent::AgentStopped {
+        id: other,
+        was_executing: true,
+    });
+    let hook = state.demos.bind_lifecycle(state.pool.clone(), receiver);
+    disappears(&state.demos, &stopped).await;
+    assert!(state.demos.target(&id).is_some());
+    hook.abort();
+}
+
+#[tokio::test]
 async fn lag_closure_and_hook_cancellation_fail_closed() {
-    use crate::events::SystemEvent;
     let state = app_state().await;
     let agent = fixture_agent(&state.pool, "lag-publisher").await;
     let id = state.demos.insert_test_target(&agent, 42502);
     let epoch = state.demos.publication_epoch(&agent);
-    let (sender, receiver) = tokio::sync::broadcast::channel(1);
+    let (sender, receiver) = EventBus::channel(1);
     // Overflow before the hook starts with NON-revoking events: only Lagged can revoke this entry.
     for _ in 0..4 {
-        sender.send(SystemEvent::DispatcherResumed {}).unwrap();
+        sender.emit(SystemEvent::DispatcherResumed {});
     }
     let hook = state.demos.bind_lifecycle(state.pool.clone(), receiver);
     disappears(&state.demos, &id).await;
@@ -667,7 +686,7 @@ async fn lag_closure_and_hook_cancellation_fail_closed() {
     drop(sender);
     hook.await.unwrap();
     assert!(state.demos.target(&id).is_none());
-    let (_sender, receiver) = tokio::sync::broadcast::channel(8);
+    let (_sender, receiver) = EventBus::channel(8);
     let hook = state.demos.bind_lifecycle(state.pool.clone(), receiver);
     let id = state.demos.insert_test_target(&agent, 42504);
     hook.abort();
@@ -680,7 +699,7 @@ async fn periodic_db_check_covers_a_missing_termination_event() {
     let state = app_state().await;
     let agent = fixture_agent(&state.pool, "silent-termination").await;
     let id = state.demos.insert_test_target(&agent, 42505);
-    let (sender, receiver) = tokio::sync::broadcast::channel(8);
+    let (sender, receiver) = EventBus::channel(8);
     let hook = state.demos.bind_lifecycle(state.pool.clone(), receiver);
     crate::db::force_terminate_agent(&state.pool, &agent)
         .await
@@ -769,7 +788,7 @@ async fn db_failure_revokes_existing_app_and_rejects_postpublication_race() {
     .is_err());
     assert!(state.demos.target(&id).is_none());
     let id = state.demos.insert_test_target(&agent, 42511);
-    let (sender, receiver) = tokio::sync::broadcast::channel(8);
+    let (sender, receiver) = EventBus::channel(8);
     let hook = state.demos.bind_lifecycle(state.pool.clone(), receiver);
     disappears(&state.demos, &id).await;
     drop(sender);

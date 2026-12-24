@@ -8,7 +8,7 @@ use futures::StreamExt;
 use saturn::api::AppState;
 use saturn::config::ModelConfig;
 use saturn::db::{self, Agent, AgentStatus};
-use saturn::events::SystemEvent;
+use saturn::events::{EventBus, SystemEvent};
 use saturn::executor::llm_retry::{
     enter_reconnecting, exit_reconnecting, llm_failure_backoff, RetryState, MAX_AUTOMATIC_RETRIES,
 };
@@ -21,13 +21,13 @@ use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::{broadcast, watch};
+use tokio::sync::watch;
 use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
 
 use crate::common::{
     agent_row, create_test_agent, create_test_message, drain, exec, llm_client, openai_chat_sse,
     openai_tool_call, scalar, test_app_with_config_and_state, test_config, test_executor,
-    test_pool, wait_until, Api, Reply, WAIT_DEADLINE,
+    test_pool, wait_until, Api, Reply, Tap, WAIT_DEADLINE,
 };
 use crate::support::{app_as, set_executing};
 
@@ -111,7 +111,7 @@ async fn executing_agent(pool: &SqlitePool, title: &str) -> Agent {
 
 async fn reconnecting_agent(pool: &SqlitePool, title: &str) -> Agent {
     let agent = executing_agent(pool, title).await;
-    enter_reconnecting(pool, &broadcast::channel(16).0, &agent.id).await;
+    enter_reconnecting(pool, &EventBus::channel(16).0, &agent.id).await;
     agent
 }
 
@@ -122,7 +122,7 @@ async fn backoff(
     error: genai::Error,
     state: &mut RetryState,
 ) -> Result<Option<InterruptCause>, ExecutorError> {
-    let events = broadcast::channel(64).0;
+    let events = EventBus::channel(64).0;
     let (_interrupt, mut interrupts) = watch::channel(None);
     llm_failure_backoff(pool, &events, &agent.id, error, state, &mut interrupts).await
 }
@@ -264,7 +264,7 @@ fn requested_model(body: &[u8]) -> String {
 async fn transport_failure_enters_reconnecting_and_retries() {
     let pool = test_pool().await;
     let agent = executing_agent(&pool, "worker").await;
-    let (tx, mut rx) = broadcast::channel::<SystemEvent>(64);
+    let (tx, mut rx) = EventBus::channel(64);
     let (_itx, mut irx) = watch::channel(None);
     let mut state = RetryState::default();
 
@@ -344,7 +344,7 @@ async fn authentication_errors_halt_without_reconnecting() {
 async fn latched_interrupt_short_circuits_backoff_wait() {
     let pool = test_pool().await;
     let agent = executing_agent(&pool, "worker").await;
-    let (tx, _rx) = broadcast::channel::<SystemEvent>(64);
+    let (tx, _rx) = EventBus::channel(64);
     let (itx, mut irx) = watch::channel(None);
     itx.send(Some(InterruptCause::OperatorStop)).unwrap();
     // Consume the change notification: the latched-value check must catch it.
@@ -380,7 +380,7 @@ async fn live_interrupt_during_backoff_sleep_wakes_immediately() {
     let pool = test_pool().await;
     let agent = executing_agent(&pool, "worker").await;
     let err = transport_error().await;
-    let (tx, _rx) = broadcast::channel::<SystemEvent>(64);
+    let (tx, _rx) = EventBus::channel(64);
     let (itx, mut irx) = watch::channel(None);
 
     let handle = tokio::spawn(async move {
@@ -405,7 +405,7 @@ async fn live_interrupt_during_backoff_sleep_wakes_immediately() {
 async fn exit_reconnecting_restores_executing_and_emits() {
     let pool = test_pool().await;
     let agent = executing_agent(&pool, "worker").await;
-    let (tx, mut rx) = broadcast::channel::<SystemEvent>(64);
+    let (tx, mut rx) = EventBus::channel(64);
     enter_reconnecting(&pool, &tx, &agent.id).await;
     exit_reconnecting(&pool, &tx, &agent.id).await;
 
@@ -429,7 +429,7 @@ async fn exit_reconnecting_restores_executing_and_emits() {
 async fn reconnecting_agent_can_be_halted_into_errored() {
     let pool = test_pool().await;
     let agent = reconnecting_agent(&pool, "worker").await;
-    let (tx, _rx) = broadcast::channel::<SystemEvent>(16);
+    let (tx, _rx) = EventBus::channel(16);
     let ok = saturn::dispatcher::halt_agent_on_llm_error(&pool, &tx, &agent.id, "boom").await;
     assert!(ok);
     assert_eq!(
@@ -752,7 +752,7 @@ async fn terminal_stop_beats_model_put_and_old_fatal_boundary() {
     let (api, state, agent) = two_model_app(endpoint, "terminal-racer").await;
     let message = create_test_message(&state.pool, &agent.id, "stop this batch").await;
     set_executing(&state.pool, &agent.id).await;
-    let (events, _events_rx) = broadcast::channel(32);
+    let (events, _events_rx) = EventBus::channel(32);
     enter_reconnecting(&state.pool, &events, &agent.id).await;
     let mut interrupts = register_interrupt(&state, &agent);
     saturn::interrupt::signal(
@@ -1203,7 +1203,7 @@ async fn interrupted_retry_persists_only_the_current_attempts_partial_reply() {
     let agent = executing_agent(&state.pool, "partial-retry").await;
     let message = create_test_message(&state.pool, &agent.id, "answer once").await;
     let ctx = retry_executor(&state, "gpt-4o", &endpoint);
-    let mut events = state.events.subscribe();
+    let mut tap = Tap::new(&state.events, &[&agent.id]);
     let (interrupt_tx, interrupt_rx) = watch::channel(None);
     let running_agent = agent.clone();
     let execution = tokio::spawn(async move { ctx.execute(running_agent, interrupt_rx).await });
@@ -1216,48 +1216,36 @@ async fn interrupted_retry_persists_only_the_current_attempts_partial_reply() {
         RetryNotice(String),
     }
     let mut timeline = Vec::new();
-    let mut observe = |event: SystemEvent| {
-        let current_reasoning_arrived = matches!(
-            &event,
-            SystemEvent::AgentReasoningChunk { agent_id, content }
-                if agent_id == &agent.id && content == &current_reasoning
-        );
-        let observed = match event {
-            SystemEvent::AgentStreamChunk { agent_id, content } if agent_id == agent.id => {
-                Some(ProviderEvent::Text(content))
-            }
-            SystemEvent::AgentReasoningChunk { agent_id, content } if agent_id == agent.id => {
-                Some(ProviderEvent::Reasoning(content))
-            }
+    let mut observe = |event: Value| {
+        let id = event.get("agent_id").or_else(|| event.get("id"));
+        if id.and_then(Value::as_str) != Some(agent.id.as_str()) {
+            return false;
+        }
+        let text = |field: &str| event[field].as_str().unwrap().to_string();
+        let observed = match event["type"].as_str().unwrap() {
+            "agent_stream_chunk" => Some(ProviderEvent::Text(text("content"))),
+            "agent_reasoning_chunk" => Some(ProviderEvent::Reasoning(text("content"))),
             // Only provider lifecycle states, not unrelated executor cleanup.
-            SystemEvent::AgentStatusChanged { id, status }
-                if id == agent.id && matches!(status.as_str(), "reconnecting" | "executing") =>
+            "agent_status_changed"
+                if matches!(text("status").as_str(), "reconnecting" | "executing") =>
             {
-                Some(ProviderEvent::Status(status))
+                Some(ProviderEvent::Status(text("status")))
             }
-            SystemEvent::AgentStreamEnd { agent_id } if agent_id == agent.id => {
-                Some(ProviderEvent::End)
-            }
-            SystemEvent::AgentProviderError {
-                id,
-                detail,
-                retrying,
-            } if id == agent.id => {
-                assert!(retrying, "unexpected terminal provider error: {detail}");
-                Some(ProviderEvent::RetryNotice(detail))
+            "agent_stream_end" => Some(ProviderEvent::End),
+            "agent_provider_error" => {
+                assert_eq!(event["retrying"], true, "terminal provider error: {event}");
+                Some(ProviderEvent::RetryNotice(text("detail")))
             }
             _ => None,
         };
+        let current_reasoning_arrived =
+            observed == Some(ProviderEvent::Reasoning(current_reasoning.clone()));
         timeline.extend(observed);
         current_reasoning_arrived
     };
     tokio::time::timeout(WAIT_DEADLINE, async {
         loop {
-            let event = match events.recv().await {
-                Ok(event) => event,
-                Err(e) => panic!("provider event receiver failed before interrupt: {e}"),
-            };
-            if observe(event) {
+            if observe(tap.next().await) {
                 interrupt_tx
                     .send(Some(InterruptCause::PriorityMessage))
                     .unwrap();
@@ -1268,7 +1256,7 @@ async fn interrupted_retry_persists_only_the_current_attempts_partial_reply() {
     })
     .await
     .expect("the retry must stream real progress and respond to the priority interrupt");
-    for event in drain(&mut events) {
+    for event in tap.drain() {
         observe(event);
     }
     assert_eq!(

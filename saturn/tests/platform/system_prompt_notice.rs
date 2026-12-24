@@ -6,14 +6,12 @@
 //! changed `system_prompt` notices only that agent; else nothing.
 
 use crate::common::{
-    create_test_agent, drain, exec, say, test_app_authed, test_app_with_events, Api,
+    create_test_agent, exec, say, test_app_authed, test_app_with_events, Api, Tap,
 };
 use genai::chat::ChatRole;
 use saturn::db::{self, HistoryOrder, MessageType};
-use saturn::events::SystemEvent;
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
-use tokio::sync::broadcast;
 
 const SYSTEM_PROMPT_URI: &str = "/api/v1/settings/system-prompt";
 
@@ -125,7 +123,6 @@ async fn changed_global_addendum_skips_terminated_agents_and_forks() {
 #[tokio::test]
 async fn notices_emit_history_updated_sse_with_row_identity() {
     let (app, pool, events_tx) = test_app_with_events().await;
-    let mut rx = events_tx.subscribe();
     let api = Api::login(&app, "sse-tester").await;
 
     for (index, (global, body)) in [
@@ -140,6 +137,7 @@ async fn notices_emit_history_updated_sse_with_row_identity() {
     .enumerate()
     {
         let agent = create_test_agent(&pool, &format!("agent-{index}"), None).await;
+        let mut tap = Tap::new(&events_tx, &[&agent.id]);
         let uri = if global {
             SYSTEM_PROMPT_URI.to_string()
         } else {
@@ -155,7 +153,7 @@ async fn notices_emit_history_updated_sse_with_row_identity() {
         .fetch_one(&pool)
         .await
         .unwrap();
-        for entry in history_entries(&mut rx, &agent.id, &body) {
+        for entry in history_entries(&mut tap, &agent.id, &body) {
             assert_eq!(entry["from"], "system", "{body}");
             assert_eq!(
                 entry["seq"].as_i64(),
@@ -173,20 +171,15 @@ async fn notices_emit_history_updated_sse_with_row_identity() {
 
 /// Every `agent.history_updated` entry queued for `agent_id` (at least one);
 /// panics on a `message.sent` to it.
-fn history_entries(
-    rx: &mut broadcast::Receiver<SystemEvent>,
-    agent_id: &str,
-    why: &Value,
-) -> Vec<Value> {
+fn history_entries(tap: &mut Tap, agent_id: &str, why: &Value) -> Vec<Value> {
     let mut entries = Vec::new();
-    for event in drain(rx) {
-        match event {
-            SystemEvent::AgentHistoryUpdated { agent_id: a, entry } if a == agent_id => {
-                entries.push(entry);
+    for mut event in tap.drain() {
+        match event["type"].as_str().unwrap() {
+            "agent_history_updated" => {
+                assert_eq!(event["agent_id"], agent_id, "{why}");
+                entries.push(event["entry"].take());
             }
-            SystemEvent::MessageSent { to, .. } if to == agent_id => {
-                panic!("notice must not emit message.sent: {why}");
-            }
+            "message_sent" => panic!("notice must not emit message.sent: {why}"),
             _ => {}
         }
     }

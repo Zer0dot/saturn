@@ -4,7 +4,6 @@ use axum::http::{HeaderMap, Method, Request, StatusCode};
 use http_body_util::BodyExt;
 use saturn::config::Config;
 use saturn::db::{self, MessageSender, NewCallback, NewMessage};
-use saturn::events::SystemEvent;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
@@ -499,9 +498,9 @@ async fn graph_edges_count_unprocessed_and_pending_agent_callbacks() {
 }
 
 /// Graph nodes carry the per-agent model (`null` = default tier, read by the
-/// composer's image warning) and the avatar path.
+/// composer's image warning), the avatar path and an errored agent's text.
 #[tokio::test]
-async fn graph_nodes_carry_model_override_and_avatar_path() {
+async fn graph_nodes_carry_model_override_avatar_path_and_error() {
     let (api, pool) = Api::authed().await;
     let pinned = db::NewAgent {
         model: Some("deepseek::deepseek-v4-flash"),
@@ -509,6 +508,8 @@ async fn graph_nodes_carry_model_override_and_avatar_path() {
     };
     let pinned = db::create_agent(&pool, pinned).await.unwrap();
     let bare = create_test_agent(&pool, "Inherits", None).await;
+    let halt = "UPDATE agents SET status = 'errored', error_message = 'rate limited' WHERE id = ?";
+    exec(&pool, halt, &[&pinned.id]).await;
     let avatar = json!({
         "avatar_path": "data/uploads/abc123.png",
         "avatar_source_path": "data/uploads/def456.jpg",
@@ -525,6 +526,9 @@ async fn graph_nodes_carry_model_override_and_avatar_path() {
     assert_eq!(node(&bare.id)["model"], Value::Null);
     assert_eq!(node(&bare.id)["title"], "Inherits");
     assert!(node(&bare.id)["avatar_path"].is_null());
+    assert_eq!(node(&pinned.id)["status"], "errored");
+    assert_eq!(node(&pinned.id)["error_message"], "rate limited");
+    assert!(node(&bare.id)["error_message"].is_null());
 }
 
 #[tokio::test]
@@ -1115,9 +1119,9 @@ async fn list_users_returns_all_users() {
 #[tokio::test]
 async fn rename_notice_sse_carries_persisted_row_identity() {
     let (app, pool, events_tx) = test_app_with_events().await;
-    let mut rx = events_tx.subscribe();
     let api = Api::login(&app, "renamer").await;
     let agent = create_test_agent(&pool, "Before", None).await;
+    let mut tap = Tap::new(&events_tx, &[&agent.id]);
 
     let uri = format!("/api/v1/agents/{}", agent.id);
     api.put(&uri, json!({"title": "After"})).await.ok();
@@ -1128,35 +1132,25 @@ async fn rename_notice_sse_carries_persisted_row_identity() {
             .await
             .unwrap();
 
-    let mut saw_history = false;
-    for event in drain(&mut rx) {
-        if let SystemEvent::AgentHistoryUpdated { agent_id, entry } = event {
-            if agent_id == agent.id {
-                assert_eq!(
-                    entry.get("seq").and_then(|s| s.as_i64()),
-                    Some(row_seq),
-                    "SSE seq must be the persisted rowid"
-                );
-                assert_eq!(
-                    entry.get("created_at").and_then(|c| c.as_i64()),
-                    Some(row_created_at),
-                    "SSE created_at must equal the persisted row's timestamp"
-                );
-                assert_eq!(entry.get("from").and_then(|f| f.as_str()), Some("system"));
-                saw_history = true;
-            }
-        }
+    let entries = tap.drain_history();
+    assert!(
+        !entries.is_empty(),
+        "rename must emit agent.history_updated"
+    );
+    for entry in entries {
+        assert_eq!(entry["seq"], row_seq, "the persisted rowid");
+        assert_eq!(entry["created_at"], row_created_at, "the row's timestamp");
+        assert_eq!(entry["from"], "system");
     }
-    assert!(saw_history, "rename must emit agent.history_updated");
 }
 
 /// When persisting the rename notice fails, no `agent.history_updated` is emitted (a backing-less SSE entry would carry a seq no REST fetch returns, desyncing deduping clients); the rename itself still succeeds.
 #[tokio::test]
 async fn rename_notice_append_failure_suppresses_sse_but_rename_succeeds() {
     let (app, pool, events_tx) = test_app_with_events().await;
-    let mut rx = events_tx.subscribe();
     let api = Api::login(&app, "renamer").await;
     let agent = create_test_agent(&pool, "Before", None).await;
+    let mut tap = Tap::new(&events_tx, &[&agent.id]);
     // Break the notice append (and only it): the update path itself never
     // touches agent_history.
     exec(
@@ -1169,14 +1163,18 @@ async fn rename_notice_append_failure_suppresses_sse_but_rename_succeeds() {
     let uri = format!("/api/v1/agents/{}", agent.id);
     let updated = api.put(&uri, json!({"title": "After"})).await.ok();
     assert_eq!(updated["title"], "After");
-    for event in drain(&mut rx) {
-        if let SystemEvent::AgentHistoryUpdated { agent_id, .. } = event {
-            assert_ne!(
-                agent_id, agent.id,
-                "no history_updated may be emitted when the row was never persisted"
-            );
-        }
-    }
+    assert!(
+        tap.drain_history().is_empty(),
+        "no history_updated may be emitted when the row was never persisted"
+    );
+    exec(
+        &pool,
+        "ALTER TABLE agent_history_broken RENAME TO agent_history",
+        &[],
+    )
+    .await;
+    api.put(&uri, json!({"title": "Again"})).await.ok();
+    assert_eq!(tap.drain_history().len(), 1, "the tap observes rows");
 }
 
 #[tokio::test]

@@ -91,14 +91,14 @@ pub fn render_default_system_prompt(workspace_mode: bool, uploads_dir: &str) -> 
 use crate::config::{ContextConfig, ResolvedTiers, ToolsConfig};
 use crate::context;
 use crate::db::{self, Agent};
-use crate::events::SystemEvent;
+use crate::events::EventBus;
 use crate::tools::protected::ProtectedPaths;
 use crate::tools::sandbox::SandboxPolicy;
 use genai::Client;
 use sqlx::SqlitePool;
 use std::sync::Arc;
 use thiserror::Error;
-use tokio::sync::{broadcast, watch};
+use tokio::sync::watch;
 use tracing::info;
 
 /// Dependencies for one agent turn.
@@ -118,7 +118,7 @@ pub struct ExecutorContext {
     /// User's per-model output limit; wins over `max_output_tokens`.
     pub max_output_override: Option<u32>,
     pub uploads_dir: String,
-    pub events: broadcast::Sender<SystemEvent>,
+    pub events: EventBus,
     pub sandbox: Arc<SandboxPolicy>,
     pub protected_paths: Arc<ProtectedPaths>,
     pub client: Client,
@@ -168,7 +168,7 @@ impl ExecutorContext {
             max_output_tokens: None,
             max_output_override: None,
             uploads_dir: config.uploads.dir.clone(),
-            events: broadcast::channel(64).0,
+            events: EventBus::channel(64).0,
             sandbox: Default::default(),
             protected_paths: Default::default(),
             client: Client::new().expect("genai client builds"),

@@ -9,7 +9,7 @@ use axum::http::{Method, StatusCode};
 use base64::Engine as _;
 use saturn::api::AppState;
 use saturn::db;
-use saturn::events::SystemEvent;
+use saturn::events::{EventBus, SystemEvent};
 use saturn::mcp::remote::{oauth::Grant, waiters};
 use saturn::mcp::remote::{RemoteAuthMode, RemoteSpec};
 use saturn::mcp::{McpError, McpSupervisor, McpTiming};
@@ -343,7 +343,7 @@ async fn oauth_flow_discovers_registers_exchanges_refreshes_and_revokes() {
     let (agent, row) = remote_row(&pool, &mocks.mcp_url).await;
     let detail = format!("/api/v1/integrations/{}", row.id);
 
-    let (events, mut rx) = tokio::sync::broadcast::channel(32);
+    let (events, mut rx) = EventBus::channel(32);
     let announcing = McpSupervisor::with_events(pool.clone(), Default::default(), events);
     let parked = announcing
         .register_remote(spec(&row.id, &mocks.mcp_url))

@@ -1,10 +1,10 @@
 use axum::http::{Method, StatusCode};
 use saturn::db::{self, AgentStatus};
+use saturn::events::EventBus;
 use serde_json::{json, Value};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use sqlx::SqlitePool;
 use std::collections::BTreeSet;
-use tokio::sync::broadcast;
 
 use crate::common::{
     agent_row, create_test_agent, exec, exec_tool, terminate, test_app_with_config, test_config,
@@ -162,7 +162,7 @@ async fn termination_committed_while_search_waits_is_seen_by_its_query() {
     let mut pending = Box::pin(search(&reader, &caller.id, &args));
     assert!(futures::poll!(&mut pending).is_pending());
 
-    let (events, _) = broadcast::channel(64);
+    let (events, _) = EventBus::channel(64);
     let outcome = terminate(&writer, &events, &target.id, "test").await;
     assert!(outcome.transitioned);
     drop(held);

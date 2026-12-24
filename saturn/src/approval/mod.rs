@@ -13,7 +13,7 @@ pub mod rules;
 pub mod targets;
 
 use crate::authorization::{lineage, Context, Snapshot as AuthorizationSnapshot};
-use crate::events::{self, SystemEvent};
+use crate::events::{self, EventBus, SystemEvent};
 use crate::tools::agent_fs::ApprovedTarget;
 use crate::tools::http_integration::EffectPin;
 use crate::tools::protected::ProtectedPaths;
@@ -25,7 +25,6 @@ use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
-use tokio::sync::broadcast;
 
 pub use cascade::Stage;
 pub use classifier::{ClassifierModel, Completer};
@@ -203,7 +202,7 @@ impl Default for SecondLayer {
 /// Everything one judgment needs; built per call by the executor.
 pub struct ApprovalCtx<'a> {
     pub pool: &'a SqlitePool,
-    pub events: &'a broadcast::Sender<SystemEvent>,
+    pub events: &'a EventBus,
     pub agent_id: &'a str,
     /// Set for forks; authority then comes from the fork's asker, not the target.
     pub parent_id: Option<&'a str>,
@@ -230,7 +229,7 @@ pub struct ApprovalCtx<'a> {
 /// Owned copy of an [`ApprovalCtx`] for calls brokered from inside a tool.
 pub struct OwnedApproval {
     pub pool: SqlitePool,
-    pub events: broadcast::Sender<SystemEvent>,
+    pub events: EventBus,
     pub agent_id: String,
     pub parent_id: Option<String>,
     pub role: String,
@@ -1321,7 +1320,7 @@ async fn manifest_of(
 pub struct Launch<'a> {
     pub pool: &'a SqlitePool,
     /// Where a blocked re-judgment is announced, when there is a bus.
-    pub events: Option<&'a broadcast::Sender<SystemEvent>>,
+    pub events: Option<&'a EventBus>,
     pub native: bool,
     pub kind: LaunchKind,
     /// The agent that approved the launcher.
@@ -2234,7 +2233,7 @@ async fn record(
 
 async fn record_decision(
     pool: &SqlitePool,
-    events: Option<&broadcast::Sender<SystemEvent>>,
+    events: Option<&EventBus>,
     agent_id: &str,
     tool: &str,
     summary: &str,

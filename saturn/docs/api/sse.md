@@ -8,10 +8,25 @@ Types and enums: [models.md](models.md). Routes: [http.md](http.md).
 - Browser: `new EventSource('/api/v1/events', {withCredentials: true})`.
 - Frame: `event: <name>\ndata: <json>\n\n`; periodic keepalive comments.
 - `data.type` = event name with `.` → `_`, except `agent.compaction_started|completed|failed` → `compaction_started|completed|failed` and `agent.history_reverted` → `history_reverted`.
-- One 4,096-event buffer shared by all subscribers. A subscriber that lags is disconnected: reconnect and refetch state (`GET /graph`, open panels).
-- Every event goes to every member, except tool-approval asks and their resolution, which go only to the targeted user (session and membership rechecked per event).
+- Global events go to every member, except tool-approval asks and their resolution, which go only to the targeted user (session and membership rechecked per event).
+- Detail events (`agent.stream_chunk`, `agent.reasoning_chunk`, `agent.stream_end`, `agent.history_updated`) go only to connections subscribed to their agent.
+- One queue per connection: global and detail events keep their emission order.
 - Events are not replayed. REST rebuilds state: `/graph`, `/callbacks/pending`, `/callbacks/asked`, `/agents/{id}/history`.
 - Open string enums (`reason`, `cause`, `purpose`): treat unknown values as hints.
+
+| Event | Payload | When · notes |
+|---|---|---|
+| `stream.reset` | `connection_id, reason` | `connected`: first frame of every response. `lagged`: the queue overflowed (4,096 events or 16 MiB) and was dropped; the response stays open with the same `connection_id`. Either way the subscriptions are empty and known state may be stale: refetch it and subscribe again |
+| `agent.stream_snapshot` | `agent_id, content, reasoning` | One per agent a subscription adds: replaces its live text. Later chunks continue exactly where it ends; both strings are empty when nothing is streaming |
+
+### Subscriptions
+
+- `PUT /api/v1/events/subscriptions` with `{connection_id, revision, agent_ids}` replaces the connection's agent set (≤16 agents); errors in [http.md](http.md#events).
+- `revision` starts at 1 and strictly increases per connection, also across a `lagged` reset; a late older request is refused.
+- Any agent of the canvas may be named, in any status; the 200 lists the accepted ids and omits unknown ones.
+- Snapshots can overflow the queue: a `lagged` reset then follows in-band and overrides the 200, so ignore replies to requests sent before a reset.
+- An agent already in the set is unaffected. Queued frames of a removed agent may still arrive: drop them.
+- History gap: a `history/sync` started after the 200 returns every row the stream skipped. A row may arrive both ways; dedupe on `seq`.
 
 ## Agents
 
@@ -60,10 +75,10 @@ Types and enums: [models.md](models.md). Routes: [http.md](http.md).
 | `message.sent` | `id, sender, to, msg_type, urgency, payload, created_at, workstream, attachments` | Any message created. `attachments` is `[]` when none |
 | `message.processed` | `id, agent_id` | Executor finished the message |
 | `message.deleted` | `id, agent_id, reason` | Unprocessed row removed: `user_deleted` (DELETE), `cleared` (inbox clear, restore, clear-all, revert) |
-| `agent.history_updated` | `agent_id, entry` (`HistoryEntry`) | Authoritative row; same `seq`/`created_at` as REST. Binary content as `[File: …]` placeholders |
-| `agent.stream_chunk` | `agent_id, content` | Live text preview, every 4 provider chunks or 80 bytes |
-| `agent.reasoning_chunk` | `agent_id, content` | Live reasoning preview, same batching; final reasoning arrives in history |
-| `agent.stream_end` | `agent_id` | Stream done; the full `history_updated` follows |
+| `agent.history_updated` | `agent_id, entry` (`HistoryEntry`) | Detail. Authoritative row; same `seq`/`created_at` as REST. Binary content as `[File: …]` placeholders |
+| `agent.stream_chunk` | `agent_id, content` | Detail. Live text preview, every 4 provider chunks or 80 bytes |
+| `agent.reasoning_chunk` | `agent_id, content` | Detail. Live reasoning preview, same batching; final reasoning arrives in history |
+| `agent.stream_end` | `agent_id` | Detail. Stream done; the full `history_updated` follows |
 | `agent.compaction_started` | `agent_id, token_count` | |
 | `agent.compaction_completed` | `agent_id, summary_len` | `0` = no change. Drop cached history and refetch |
 | `agent.compaction_failed` | `agent_id, reason` | History kept; an over-window pre-turn failure also emits `agent.errored` |
@@ -157,6 +172,7 @@ Types and enums: [models.md](models.md). Routes: [http.md](http.md).
 ## Sequences
 
 - Turn: `message.sent` → `status_changed{executing}` → (`stream_chunk`… → `stream_end` → `history_updated`…) per round → `status_changed{idle}` → `message.processed`.
+- Opening an agent mid-stream: `PUT /events/subscriptions` → `agent.stream_snapshot` (text so far) → `stream_chunk`… → `stream_end` → `history_updated`.
 - Priority interrupt: `stream_end` → `agent.interrupted` → `status_changed{idle}` → `message.processed{A}` → next turn on `B`.
 - Termination: `status_changed{terminated}` → `agent.terminated`.
 - Restore: `message.deleted{cleared}`… → `agent.restored` → `status_changed{idle}`.

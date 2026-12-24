@@ -9,6 +9,7 @@ use std::sync::Arc;
 use genai::chat::{ChatMessage, ChatRole};
 use saturn::config::{Config, ResolvedTiers};
 use saturn::db;
+use saturn::events::EventBus;
 use saturn::executor::ExecutorContext;
 use saturn::tools::protected::ProtectedPaths;
 use saturn::tools::sandbox::SandboxPolicy;
@@ -54,7 +55,7 @@ pub(super) fn executor_for(pool: SqlitePool, endpoint: String, model: &str) -> E
         max_output_tokens: None,
         max_output_override: None,
         uploads_dir: config.uploads.dir.clone(),
-        events: tokio::sync::broadcast::channel(64).0,
+        events: EventBus::channel(64).0,
         sandbox: Arc::new(sandbox()),
         protected_paths: Arc::new(ProtectedPaths::from_config(&[])),
         client: llm_client(&endpoint),

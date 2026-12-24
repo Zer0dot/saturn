@@ -125,9 +125,9 @@ impl Repair {
                 .reset(history_now_ms(), next.is_some() && visible());
             active.set(next);
         });
-        let decode = use_memo(move || stream.read().decode_revision);
+        let check = use_memo(move || stream.read().check_revision);
         use_effect(move || {
-            if decode() != 0 {
+            if check() != 0 {
                 self.trigger();
             }
         });

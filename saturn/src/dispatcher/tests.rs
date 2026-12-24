@@ -1,4 +1,5 @@
 use super::*;
+use crate::events::EventBus;
 
 #[test]
 fn attachment_errors_halt_with_the_actionable_local_message() {
@@ -115,7 +116,7 @@ async fn held_expiry_cleanup_does_not_block_unrelated_ready_admission() {
         ..Default::default()
     };
     let interrupts = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
-    let (events, _) = broadcast::channel(16);
+    let (events, _) = EventBus::channel(16);
     let held_cleanup = crate::workspace::lock_agent_workspace(&victim.id).await;
     let worker = maintenance::spawn_idle_expiry_worker(
         pool.clone(),
@@ -185,7 +186,7 @@ async fn turn_rig(pool: SqlitePool) -> (TurnDeps, ResolvedTiers, Arc<SandboxPoli
     let models_overrides = Arc::new(std::sync::RwLock::new(
         crate::config::ModelOverridesMap::new(),
     ));
-    let (events, _) = broadcast::channel::<SystemEvent>(16);
+    let (events, _) = EventBus::channel(16);
     let deps = TurnDeps {
         pool: pool.clone(),
         config,
@@ -207,6 +208,7 @@ async fn turn_rig(pool: SqlitePool) -> (TurnDeps, ResolvedTiers, Arc<SandboxPoli
         skills_prompt_cache: crate::skills::prompt_cache::new_cache(),
         sync_parked: crate::skills::sync_wait::new_parked(),
         github_token_cache: crate::github_app::GithubTokenCache::new(),
+        work: Default::default(),
     };
     let sandbox = Arc::new(SandboxPolicy {
         enabled: false,
@@ -229,6 +231,57 @@ async fn turn_fixture(model: &str) -> (TurnDeps, Agent, ResolvedTiers, Arc<Sandb
     .expect("create agent");
     let (deps, tiers, sandbox) = turn_rig(pool).await;
     (deps, agent, tiers, sandbox)
+}
+
+/// Only a fork whose asker just died waits for its termination.
+#[tokio::test]
+async fn orphaned_forks_rest_briefly() {
+    let (deps, asker, ..) = turn_fixture("kimi-k2.6").await;
+    let pool = &deps.pool;
+    let sender = db::MessageSender::Agent(asker.id);
+    for (auto_terminate, reason, age, orphaned) in [
+        (true, Some("asker_terminated"), 0, true),
+        (true, Some("asker_terminated"), ORPHAN_REST_SECS, false),
+        (true, Some("stopped"), 0, false),
+        (true, None, 0, false),
+        (false, Some("asker_terminated"), 0, false),
+    ] {
+        let case = format!("{auto_terminate} {reason:?} {age}");
+        let fork = db::NewAgent {
+            auto_terminate_after_callback: auto_terminate,
+            ..db::NewAgent::new(&case)
+        };
+        let mut fork = db::create_agent(pool, fork).await.unwrap();
+        let ask = db::NewCallback::new(&sender, Some(&fork.id), 60);
+        let ask = db::create_callback(pool, ask).await.unwrap().id;
+        if let Some(reason) = reason {
+            db::fail_callback(pool, &ask, reason).await.unwrap();
+        }
+        sqlx::query("UPDATE callbacks SET resolved_at = resolved_at - ? WHERE id = ?")
+            .bind(age)
+            .bind(&ask)
+            .execute(pool)
+            .await
+            .unwrap();
+        fork.spawn_callback_id = Some(ask);
+        assert_eq!(is_orphaned(pool, &fork).await, orphaned, "{case}");
+    }
+}
+
+/// `create_schedule` stores any future second an agent names.
+#[tokio::test]
+async fn a_schedule_at_the_end_of_time_leaves_the_maintenance_cadence_alone() {
+    let (deps, agent, _, sandbox) = turn_fixture("kimi-k2.6").await;
+    let never = db::NewAttachedIntegration {
+        next_fire_at: Some(i64::MAX),
+        ..db::NewAttachedIntegration::by_agent("schedule", "never", "{}", &agent.id)
+    };
+    db::create_attached_integration(&deps.pool, &never)
+        .await
+        .unwrap();
+    let next = maintenance::Maintenance::new().tick(&deps, &sandbox).await;
+    let poll = Duration::from_millis(deps.config.dispatcher.poll_interval_ms);
+    assert_eq!(next, poll);
 }
 
 /// A settings write through the shared `model_context` Arc must land in

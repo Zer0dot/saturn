@@ -5,6 +5,7 @@ mod http;
 mod llm;
 mod rig;
 mod seed;
+mod sse;
 
 pub use http::{Api, Reply};
 pub use llm::{
@@ -19,6 +20,7 @@ pub use seed::{
     agent_row, ask_callback, callback_row, drain, exec, fork, history_len, insert_user, say,
     scalar, terminate,
 };
+pub use sse::{put_subscriptions, SseClient, Tap};
 
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
@@ -29,12 +31,11 @@ use saturn::api::{router, AppState};
 use saturn::config::Config;
 use saturn::credentials::CredentialKey;
 use saturn::db::{self, Callback};
-use saturn::events::SystemEvent;
+use saturn::events::EventBus;
 use saturn::mcp::McpSupervisor;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::SqlitePool;
 use std::sync::Arc;
-use tokio::sync::broadcast;
 use tower::ServiceExt;
 
 /// `kill -0 <pid>` probes liveness (0 = alive) without a `libc` dev-dependency.
@@ -137,7 +138,7 @@ async fn build_app(
 ) -> (
     Router,
     SqlitePool,
-    broadcast::Sender<SystemEvent>,
+    EventBus,
     saturn::watcher::WatcherRuntime,
     AppState,
 ) {
@@ -155,7 +156,7 @@ async fn build_app(
         Some(pool) => pool,
         None => test_pool().await,
     };
-    let (events_tx, _) = broadcast::channel::<SystemEvent>(1024);
+    let (events_tx, _) = EventBus::channel(1024);
     let cfg = Arc::new(cfg);
     let tiers = saturn::db::get_tier_settings(&pool, &cfg, &Vec::new(), &Default::default())
         .await
@@ -236,8 +237,8 @@ pub async fn test_app() -> (Router, SqlitePool) {
     (router, pool)
 }
 
-/// Build the API router + broadcast sender for SSE testing.
-pub async fn test_app_with_events() -> (Router, SqlitePool, broadcast::Sender<SystemEvent>) {
+/// Build the API router + event bus for SSE testing.
+pub async fn test_app_with_events() -> (Router, SqlitePool, EventBus) {
     let (router, pool, events, _, _) = build_app(None, None).await;
     (router, pool, events)
 }
@@ -254,10 +255,8 @@ pub async fn test_app_with_config(config: Config) -> (Router, SqlitePool) {
     (router, pool)
 }
 
-/// Build the API router with a custom config + events broadcaster for SSE.
-pub async fn test_app_with_config_and_events(
-    config: Config,
-) -> (Router, SqlitePool, broadcast::Sender<SystemEvent>) {
+/// Build the API router with a custom config + event bus for SSE.
+pub async fn test_app_with_config_and_events(config: Config) -> (Router, SqlitePool, EventBus) {
     let (router, pool, events, _, _) = build_app(Some(config), None).await;
     (router, pool, events)
 }

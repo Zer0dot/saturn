@@ -1,11 +1,11 @@
 //! Volatile, one-shot transport for a blocked call's redacted human question.
 
 use crate::db::{self, Agent, Callback, CallbackKind, CallbackStatus, MessageSender};
-use crate::events::{emit, SystemEvent};
+use crate::events::{emit, EventBus, SystemEvent};
 use sqlx::SqlitePool;
 use std::collections::{hash_map::Entry, HashMap};
 use std::sync::{LazyLock, Mutex};
-use tokio::sync::{broadcast, oneshot};
+use tokio::sync::oneshot;
 use tokio::time::{sleep_until, Instant};
 
 pub(crate) const PURPOSE: &str = "tool_approval";
@@ -34,7 +34,7 @@ pub(crate) enum DecisionError {
 
 struct Pending {
     pool: SqlitePool,
-    events: broadcast::Sender<SystemEvent>,
+    events: EventBus,
     agent_id: String,
     user_id: String,
     preview: String,
@@ -45,12 +45,7 @@ struct Pending {
 }
 
 impl Pending {
-    fn belongs_to(
-        &self,
-        pool: &SqlitePool,
-        events: &broadcast::Sender<SystemEvent>,
-        user_id: &str,
-    ) -> bool {
+    fn belongs_to(&self, pool: &SqlitePool, events: &EventBus, user_id: &str) -> bool {
         // Pool options live in the shared PoolInner, not in its cloned handle.
         std::ptr::eq(self.pool.options(), pool.options())
             && self.events.same_channel(events)
@@ -82,7 +77,7 @@ impl Pending {
     }
 }
 
-fn emit_to(events: &broadcast::Sender<SystemEvent>, viewer_id: String, event: SystemEvent) {
+fn emit_to(events: &EventBus, viewer_id: String, event: SystemEvent) {
     emit(
         events,
         SystemEvent::ForViewer {
@@ -141,7 +136,7 @@ pub async fn recipient_is_current(
 /// The caller supplies a redacted preview; invocation data cannot enter the broker.
 pub async fn request(
     pool: &SqlitePool,
-    events: &broadcast::Sender<SystemEvent>,
+    events: &EventBus,
     agent: &Agent,
     user_id: &str,
     preview: String,
@@ -211,11 +206,7 @@ pub async fn request(
     }
 }
 
-pub(crate) fn pending_for(
-    pool: &SqlitePool,
-    events: &broadcast::Sender<SystemEvent>,
-    user_id: &str,
-) -> Vec<Callback> {
+pub(crate) fn pending_for(pool: &SqlitePool, events: &EventBus, user_id: &str) -> Vec<Callback> {
     let requests = PENDING.lock().unwrap();
     let now = Instant::now();
     requests
@@ -229,7 +220,7 @@ pub(crate) fn pending_for(
 
 pub(crate) fn decide(
     pool: &SqlitePool,
-    events: &broadcast::Sender<SystemEvent>,
+    events: &EventBus,
     agent_id: &str,
     user_id: &str,
     id: &str,

@@ -42,6 +42,18 @@ impl ChatRequest {
             .unwrap_or_default()
     }
 
+    /// Assistant turns since the last user message: the tool rounds this
+    /// conversation has finished in its current loop.
+    pub fn finished_rounds(&self) -> usize {
+        self.messages
+            .iter()
+            .rev()
+            .map(role_of)
+            .take_while(|role| role != "user")
+            .filter(|role| role == "assistant")
+            .count()
+    }
+
     pub fn tool_names(&self) -> Vec<String> {
         self.tools
             .iter()
@@ -135,8 +147,24 @@ pub fn completion(model: &str, id: &str, reply: &Reply) -> Value {
     })
 }
 
-/// SSE frames for a streamed completion, terminator included.
-pub fn stream_frames(model: &str, id: &str, reply: &Reply, include_usage: bool) -> Vec<String> {
+/// `text` cut after every `per_delta`th word; whole when `None`.
+fn text_deltas(text: &str, per_delta: Option<usize>) -> Vec<String> {
+    let Some(per_delta) = per_delta else {
+        return vec![text.to_string()];
+    };
+    let words: Vec<&str> = text.split_inclusive(' ').collect();
+    words.chunks(per_delta.max(1)).map(|w| w.concat()).collect()
+}
+
+/// SSE frames for a streamed completion, terminator included. `delta_tokens`
+/// splits the text over several chunks.
+pub fn stream_frames(
+    model: &str,
+    id: &str,
+    reply: &Reply,
+    include_usage: bool,
+    delta_tokens: Option<usize>,
+) -> Vec<String> {
     let chunk = |delta: Value, finish: Option<&str>| {
         json!({
             "id": id,
@@ -150,7 +178,8 @@ pub fn stream_frames(model: &str, id: &str, reply: &Reply, include_usage: bool) 
     let mut frames = vec![chunk(json!({ "role": "assistant" }), None)];
     if let Some(text) = &reply.text {
         if !text.is_empty() {
-            frames.push(chunk(json!({ "content": text }), None));
+            let deltas = text_deltas(text, delta_tokens).into_iter();
+            frames.extend(deltas.map(|text| chunk(json!({ "content": text }), None)));
         }
     }
     // One call per chunk: genai keeps only `delta_tool_calls.first()` on a
@@ -228,12 +257,33 @@ mod tests {
     }
 
     #[test]
+    fn finished_rounds_counts_the_current_tool_loop_only() {
+        let mut messages = vec![
+            json!({ "role": "user", "content": "first" }),
+            json!({ "role": "assistant", "content": "reply" }),
+            json!({ "role": "user", "content": "second" }),
+        ];
+        for finished in 0..3 {
+            assert_eq!(req(json!(messages)).finished_rounds(), finished);
+            messages.push(json!({ "role": "assistant", "tool_calls": [] }));
+            messages.push(json!({ "role": "tool", "content": "out" }));
+        }
+    }
+
+    #[test]
+    fn text_deltas_split_by_word_and_lose_nothing() {
+        assert_eq!(text_deltas("a b c", Some(2)), ["a b ", "c"]);
+        assert_eq!(text_deltas("a b c", Some(1)), ["a ", "b ", "c"]);
+        assert_eq!(text_deltas("a b c", None), ["a b c"]);
+    }
+
+    #[test]
     fn text_stream_ends_with_stop_then_done() {
         let reply = Reply {
             text: Some("hi".into()),
             tool_calls: vec![],
         };
-        let frames = stream_frames("mock", "id", &reply, false);
+        let frames = stream_frames("mock", "id", &reply, false, None);
         assert_eq!(frames.last().unwrap(), "data: [DONE]\n\n");
         assert!(frames.iter().any(|f| f.contains(r#""content":"hi""#)));
         assert!(frames
@@ -259,7 +309,7 @@ mod tests {
                 },
             ],
         };
-        let frames = stream_frames("mock", "id", &reply, false);
+        let frames = stream_frames("mock", "id", &reply, false, None);
         // Match on the delta, not the raw text: the finish chunk's
         // `"finish_reason":"tool_calls"` carries the same substring.
         let deltas: Vec<Value> = frames
@@ -294,7 +344,7 @@ mod tests {
             text: Some("hi".into()),
             tool_calls: vec![],
         };
-        let frames = stream_frames("mock", "id", &reply, true);
+        let frames = stream_frames("mock", "id", &reply, true, None);
         let usage_idx = frames.iter().position(|f| f.contains("usage")).unwrap();
         assert_eq!(usage_idx, frames.len() - 2, "usage sits just before [DONE]");
         assert!(frames[usage_idx].contains(r#""choices":[]"#));

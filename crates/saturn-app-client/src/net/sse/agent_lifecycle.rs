@@ -371,11 +371,7 @@ pub(super) fn handle_agent_terminated(ctx: SseSignals, id: String, reason: Optio
 
     // Drop in-flight streaming preview: no `stream_end` follows termination,
     // so a mid-stream terminate would leave a stale pulsing bubble in chat.
-    {
-        let mut st = streaming.write();
-        st.streams.remove(&id);
-        st.reasoning.remove(&id);
-    }
+    streaming.write().clear(&id);
 
     let removal = removal_policy(reason.as_deref());
     // (is_ephemeral, position) — position only feeds the traces; a missing
@@ -479,22 +475,6 @@ pub(super) fn handle_agent_updated(ctx: SseSignals, id: String, title: String) {
     *revision = revision.wrapping_add(1);
 }
 
-fn apply_status(node: &mut AgentNode, new_status: AgentStatus) {
-    // Keep `interrupted` through the post-interrupt idle tick; clear on resume.
-    if new_status == AgentStatus::Executing {
-        node.interrupted = false;
-    }
-    // Mirror Saturn's atomic clear: leaving errored drops the banner too.
-    if new_status != AgentStatus::Errored {
-        node.error_message = None;
-    }
-    // A terminated turn never sends its compaction terminal event.
-    if new_status == AgentStatus::Terminated {
-        node.clear_compaction();
-    }
-    node.status = new_status;
-}
-
 pub(super) fn handle_status_changed(ctx: SseSignals, id: String, status: String) {
     let SseSignals {
         mut graph,
@@ -508,7 +488,7 @@ pub(super) fn handle_status_changed(ctx: SseSignals, id: String, status: String)
     let mut g = graph.write();
     if let Some(node) = g.nodes.get_mut(&id) {
         let prev = node.status.label();
-        apply_status(node, new_status.clone());
+        node.set_status(new_status.clone());
         crate::trace!(
             "[status] status_changed id={} {} -> {}",
             id,
@@ -525,9 +505,7 @@ pub(super) fn handle_status_changed(ctx: SseSignals, id: String, status: String)
     drop(g);
 
     if leaves_executing {
-        let mut st = streaming.write();
-        st.streams.remove(&id);
-        st.reasoning.remove(&id);
+        streaming.write().clear(&id);
     }
 }
 
@@ -1025,9 +1003,9 @@ mod tests {
         let mut node = AgentNode::new("a".into(), "A".into(), None, None, None);
         node.compacting = true;
         node.compaction_tokens = Some(5);
-        apply_status(&mut node, AgentStatus::Idle);
+        node.set_status(AgentStatus::Idle);
         assert!(node.compacting);
-        apply_status(&mut node, AgentStatus::Terminated);
+        node.set_status(AgentStatus::Terminated);
         assert!(!node.compacting);
         assert_eq!(node.compaction_tokens, None);
     }

@@ -108,6 +108,39 @@ impl AgentNode {
         }
     }
 
+    pub fn set_status(&mut self, status: AgentStatus) {
+        // Keep `interrupted` through the post-interrupt idle tick; clear on resume.
+        if status == AgentStatus::Executing {
+            self.interrupted = false;
+        }
+        // Mirror Saturn's atomic clear: leaving errored drops the banner too.
+        if status != AgentStatus::Errored {
+            self.error_message = None;
+        }
+        // A terminated turn never sends its compaction terminal event.
+        if status == AgentStatus::Terminated {
+            self.clear_compaction();
+        }
+        self.status = status;
+    }
+
+    /// Takes the server's fields from a `/graph` node; client-only state stays.
+    pub fn refresh(&mut self, node: Self) {
+        self.set_status(node.status);
+        self.title = node.title;
+        self.role = node.role;
+        self.workstream = node.workstream;
+        self.parent_id = node.parent_id;
+        self.ephemeral_parent_id = node.ephemeral_parent_id;
+        self.avatar_path = node.avatar_path;
+        self.error_message = node.error_message;
+        self.removal_deadline = None;
+        // The next save writes an edited binding, so it must stay the user's.
+        if !self.model_binding_edited {
+            self.model = node.model;
+        }
+    }
+
     pub fn is_ephemeral(&self) -> bool {
         self.ephemeral_parent_id.is_some()
     }

@@ -7,6 +7,7 @@ use common::{exec, scalar, wait_until};
 use saturn::api::integrations::{CredentialRef, WatcherConfig};
 use saturn::config::Config;
 use saturn::db;
+use saturn::events::EventBus;
 use saturn::tools::agent_ns::AgentNs;
 use saturn::tools::oneshot::{run_oneshot, OneshotOpts, OneshotOutput};
 use saturn::tools::sandbox::SandboxPolicy;
@@ -16,7 +17,6 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::broadcast;
 
 const WATCHER_POLL_COMMAND: &str = "cargo && gh; result=$?; exit \"$result\"";
 
@@ -583,7 +583,7 @@ async fn real_user_namespace_watcher_combines_home_path_credentials_and_github_a
     let config = Arc::new(config);
     let sandbox = Arc::new(SandboxPolicy::default());
     let runtime = WatcherRuntime::new();
-    let (events, _) = broadcast::channel(32);
+    let (events, _) = EventBus::channel(32);
     let interrupts = common::empty_interrupt_map();
     let tick = || async {
         let spawned = runtime

@@ -8,7 +8,6 @@
 [database]
 path = "data/saturn.db"
 busy_timeout_secs = 30
-max_connections = 10
 
 [dispatcher]
 poll_interval_ms = 500

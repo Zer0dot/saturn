@@ -63,10 +63,8 @@ regex = "1"
 ignore = "0.4"
 # crates.io/crates/pulldown-cmark; the client renders questions with it.
 pulldown-cmark = { version = "0.13", default-features = false }
-tokio-stream = { version = "0.1", features = ["sync"] }
 # ReaderStream for file-backed downloads.
 tokio-util = { version = "0.7", features = ["io"] }
-futures-core = "0.3"
 futures = "0.3"
 axum = { version = "0.8", features = ["multipart", "ws"] }
 hyper = { version = "1", features = ["client", "http1"] }
@@ -114,6 +112,7 @@ libsqlite3-sys = { version = "=0.30.1", default-features = false }
 [dev-dependencies]
 # Tests include the launcher's `tailnet.rs`, which uses anyhow.
 anyhow = "1"
+tokio-stream = "0.1"
 tower = { version = "0.5", features = ["util"] }
 wiremock = "0.6"
 proptest = "1"

@@ -36,7 +36,7 @@ async fn turn(
     let history = db::get_history_messages(&executor.pool, &agent.id)
         .await
         .unwrap();
-    let mut events = executor.events.subscribe();
+    let tap = crate::test_support::tap(&executor.events, &agent.id).await;
     let (_tx, mut rx) = tokio::sync::watch::channel(None);
     let (messages, appended, _) = executor
         .build_message_history(
@@ -50,10 +50,7 @@ async fn turn(
         .await
         .unwrap();
     assert_eq!(appended, 1);
-    let mut emitted = String::new();
-    while let Ok(event) = events.try_recv() {
-        emitted.push_str(&format!("{event:?}"));
-    }
+    let emitted = format!("{:?}", crate::test_support::queued(&tap));
     (messages, emitted)
 }
 

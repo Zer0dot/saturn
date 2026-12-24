@@ -22,6 +22,8 @@ impl Api {
         self.http
             .request(method, format!("{}{path}", self.base))
             .header("Cookie", &self.cookie)
+            // The runtime refuses any mutation without its own origin.
+            .header("Origin", &self.base)
     }
 
     pub(super) async fn call(

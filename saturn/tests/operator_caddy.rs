@@ -1197,17 +1197,18 @@ async fn protected_serve_socket_authorizes_name_login_but_denies_agent_hairpin()
     .await;
     assert_eq!(stream.status(), StatusCode::OK);
     assert_eq!(stream.headers()["content-type"], "text/event-stream");
-    events
-        .send(saturn::events::SystemEvent::DispatcherResumed {})
-        .unwrap();
-    let frame = tokio::time::timeout(Duration::from_secs(2), stream.body_mut().frame())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    assert!(std::str::from_utf8(frame.data_ref().unwrap())
-        .unwrap()
-        .contains("dispatcher.resumed"));
+    events.emit(saturn::events::SystemEvent::DispatcherResumed {});
+    // A proxy may join the two events into one body frame.
+    let mut received = String::new();
+    while !received.contains("dispatcher.resumed") {
+        let frame = tokio::time::timeout(Duration::from_secs(2), stream.body_mut().frame())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        received += std::str::from_utf8(frame.data_ref().unwrap()).unwrap();
+    }
+    assert!(received.starts_with("event: stream.reset\n"), "{received}");
     for source in [
         None,
         Some("100.101.102.103"),

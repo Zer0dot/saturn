@@ -18,7 +18,8 @@ const LOST_FRESH_CAP: usize = 100;
 pub struct HistoryStreamState {
     pub cache: HistoryCache,
     pub session_epoch: u64,
-    pub decode_revision: u64,
+    /// Bumped when an SSE row may have been missed.
+    pub check_revision: u64,
     pub connected: bool,
     /// Highest assistant seq seen on fresh SSE; REST loads never advance it.
     pub assistant_sequence: HashMap<String, i64>,
@@ -155,17 +156,51 @@ impl HistoryStreamState {
     /// survive as `lost_fresh` so their bubbles still reconcile on reopen.
     pub fn invalidate(&mut self, agent_id: &str) {
         self.cache.remove(agent_id);
+        self.drop_buffer(agent_id);
+        *self.invalidations.entry(agent_id.to_string()).or_default() += 1;
+    }
+
+    /// Ends live tracking of an unsubscribed agent; its cached snapshot stays
+    /// for an instant reopen.
+    pub fn release(&mut self, agent_id: &str) {
+        self.assistant_sequence.remove(agent_id);
+        self.drop_buffer(agent_id);
+    }
+
+    fn drop_buffer(&mut self, agent_id: &str) {
         if let Some(dropped) = self.buffers.remove(agent_id) {
             self.preserve_lost_fresh(agent_id.to_string(), dropped);
         }
-        *self.invalidations.entry(agent_id.to_string()).or_default() += 1;
     }
 }
 
+/// Live text of the current provider attempt, per agent.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct StreamingState {
     pub streams: HashMap<String, String>, // agent_id → accumulated answer text
     pub reasoning: HashMap<String, String>, // agent_id → accumulated live reasoning
+    /// Leading bytes of `streams` that came as a snapshot, never animated.
+    pub caught_up: HashMap<String, usize>,
+}
+
+impl StreamingState {
+    /// Replaces everything held for the agent; empty text means not streaming.
+    pub fn snapshot(&mut self, agent_id: String, content: String, reasoning: String) {
+        self.clear(&agent_id);
+        if !reasoning.is_empty() {
+            self.reasoning.insert(agent_id.clone(), reasoning);
+        }
+        if !content.is_empty() {
+            self.caught_up.insert(agent_id.clone(), content.len());
+            self.streams.insert(agent_id, content);
+        }
+    }
+
+    pub fn clear(&mut self, agent_id: &str) {
+        self.streams.remove(agent_id);
+        self.reasoning.remove(agent_id);
+        self.caught_up.remove(agent_id);
+    }
 }
 
 /// Per-agent SSE inbox buffers, capped like `HistoryStreamState`'s.
@@ -351,6 +386,40 @@ mod tests {
         assert_eq!(stream.lost_fresh["a"].len(), 1);
         stream.sync_user(None);
         assert!(stream.lost_fresh.is_empty());
+    }
+
+    #[test]
+    fn an_evicted_agent_keeps_its_snapshot_and_evidence_but_no_live_rows() {
+        let mut stream = admitted();
+        stream.push("a".into(), user_row(2));
+        stream.push("a".into(), row(3));
+        let (epoch, arrivals) = (stream.epoch("a"), stream.arrival_mark("a"));
+        stream.release("a");
+        assert!(!stream.has_pending("a") && !stream.buffers.contains_key("a"));
+        assert!(!stream.assistant_sequence.contains_key("a"));
+        assert_eq!(seqs(&stream.cache.peek("a").unwrap().entries), [1, 2, 3]);
+        assert_eq!(
+            (stream.epoch("a"), stream.arrival_mark("a")),
+            (epoch, arrivals)
+        );
+        assert_eq!(seqs(&stream.take_lost_fresh("a")), [2]);
+    }
+
+    #[test]
+    fn a_snapshot_replaces_live_text_and_an_empty_one_ends_it() {
+        let mut live = StreamingState::default();
+        live.streams.insert("a".into(), "stale".into());
+        live.reasoning.insert("a".into(), "stale".into());
+        live.snapshot("a".into(), "so far 界".into(), String::new());
+        assert_eq!(live.streams["a"], "so far 界");
+        assert_eq!(live.caught_up["a"], "so far 界".len());
+        assert!(live.reasoning.is_empty());
+        live.snapshot("b".into(), String::new(), "thinking".into());
+        assert_eq!(live.reasoning["b"], "thinking");
+        assert!(!live.streams.contains_key("b"));
+        live.snapshot("a".into(), String::new(), String::new());
+        live.clear("b");
+        assert_eq!(live, StreamingState::default());
     }
 
     #[test]

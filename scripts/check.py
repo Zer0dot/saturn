@@ -1658,7 +1658,7 @@ def affected(paths, root=ROOT, push=False):
         if path.startswith('saturn/'):
             runtime = isolation = True
             macos |= macos_input(path, root)
-            if path.startswith(('saturn/src/api/', 'saturn/docs/api/')) or path in ('saturn/src/events.rs', 'saturn/src/db/models.rs'):
+            if path.startswith(('saturn/src/api/', 'saturn/src/events/', 'saturn/docs/api/')) or path in ('saturn/src/events.rs', 'saturn/src/db/models.rs'):
                 selected.add('saturn-app-client')
                 harness = True
             if path == 'saturn/Cargo.toml':

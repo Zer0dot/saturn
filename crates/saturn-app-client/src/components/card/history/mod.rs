@@ -111,6 +111,25 @@ fn use_history_inputs(
     })
 }
 
+/// The agent's live text, its char count, and the leading chars that came as a
+/// snapshot.
+fn live_text(streaming: &StreamingState, agent_id: &str) -> Option<(String, usize, usize)> {
+    let text = streaming.streams.get(agent_id)?;
+    let caught_up = streaming.caught_up.get(agent_id).copied();
+    let caught_up = text[..caught_up.unwrap_or_default()].chars().count();
+    Some((text.clone(), text.chars().count(), caught_up))
+}
+
+/// Leading live chars to show without typing them out. Those written before
+/// this window subscribed are never retyped.
+fn untyped(visible: usize, total: usize, caught_up: usize, typewriter: bool) -> usize {
+    if typewriter {
+        visible.max(caught_up)
+    } else {
+        total
+    }
+}
+
 fn reconnect(previous: HistoryEpoch, next: HistoryEpoch, loaded: bool) -> bool {
     loaded && previous.session != next.session && previous.revision == next.revision
 }
@@ -154,13 +173,7 @@ pub fn HistoryView(agent_id: String) -> Element {
     };
     let streaming = use_context::<Signal<StreamingState>>();
     let connected = use_memo(move || history_stream.read().connected);
-    let agent_stream = use_memo(move || {
-        streaming
-            .read()
-            .streams
-            .get(&current_agent())
-            .map(|t| (t.clone(), t.chars().count()))
-    });
+    let agent_stream = use_memo(move || live_text(&streaming.read(), &current_agent()));
     let stream_reasoning =
         use_memo(move || streaming.read().reasoning.get(&current_agent()).cloned());
     let agent_view = use_memo(move || {
@@ -439,10 +452,11 @@ pub fn HistoryView(agent_id: String) -> Element {
             history.read().entries.iter().any(|entry| {
                 entry.seq == Some(fence) && entry.role.eq_ignore_ascii_case("assistant")
             });
-        let action =
-            preview
-                .write()
-                .observe(live.as_ref().is_some_and(|(_, n)| *n > 0), fence, present);
+        let action = preview.write().observe(
+            live.as_ref().is_some_and(|(_, n, _)| *n > 0),
+            fence,
+            present,
+        );
         match action {
             preview::Transition::Hold => {}
             preview::Transition::Retire => clear_preview(),
@@ -467,18 +481,21 @@ pub fn HistoryView(agent_id: String) -> Element {
 
         // Stream-shadow: global streaming text → local target; typewriter rAF
         // loop paces `stream_visible_len` toward it (snap mode jumps straight).
-        if let Some((t, new_total_chars)) = live {
+        if let Some((t, new_total_chars, caught_up)) = live {
             let prev_total_chars = *stream_target_chars.peek();
             if new_total_chars != prev_total_chars || stream_target.peek().as_ref() != Some(&t) {
                 stream_target.set(Some(t));
                 stream_target_chars.set(new_total_chars);
                 let enabled = ui.read().typewriter_enabled;
-                if !enabled {
-                    stream_visible_len.set(new_total_chars);
-                    if new_total_chars > prev_total_chars && is_at_bottom() {
-                        needs_scroll_bottom.set(true);
-                    }
-                } else if typewriter_anim_id.read().is_none() {
+                let visible = *stream_visible_len.peek();
+                let shown = untyped(visible, new_total_chars, caught_up, enabled);
+                if shown != visible {
+                    stream_visible_len.set(shown);
+                }
+                if shown > visible && is_at_bottom() {
+                    needs_scroll_bottom.set(true);
+                }
+                if enabled && typewriter_anim_id.read().is_none() {
                     // No loop running — kick one off; it self-bails on catch-up.
                     start_typewriter(
                         TypewriterSignals {
@@ -856,6 +873,32 @@ mod tests {
         });
         drop(dom);
         assert!(!current(view, 2, epoch));
+    }
+
+    #[test]
+    fn live_text_counts_snapshot_chars_apart_from_later_chunks() {
+        let mut streaming = StreamingState::default();
+        assert_eq!(live_text(&streaming, "a"), None);
+        streaming.streams.insert("b".into(), "all live".into());
+        assert_eq!(live_text(&streaming, "b"), Some(("all live".into(), 8, 0)));
+        streaming.snapshot("a".into(), "界so far".into(), String::new());
+        streaming.streams.get_mut("a").unwrap().push_str(" 界");
+        assert_eq!(
+            live_text(&streaming, "a"),
+            Some(("界so far 界".into(), 9, 7))
+        );
+    }
+
+    #[test]
+    fn only_chunks_received_live_are_typed_out() {
+        for (visible, total, caught_up, typewriter, shown) in [
+            (0, 9, 7, true, 7),
+            (8, 9, 7, true, 8),
+            (3, 9, 0, true, 3),
+            (3, 9, 7, false, 9),
+        ] {
+            assert_eq!(untyped(visible, total, caught_up, typewriter), shown);
+        }
     }
 
     #[test]

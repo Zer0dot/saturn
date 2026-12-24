@@ -6,10 +6,9 @@ use crate::common::*;
 use axum::Router;
 use saturn::config::{Config, GithubConfig};
 use saturn::db::{self, GithubRepo};
-use saturn::events::SystemEvent;
+use saturn::events::EventBus;
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
-use tokio::sync::broadcast;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -93,7 +92,7 @@ pub(crate) struct Gh {
     pub mock: MockServer,
     pub app: Router,
     pub pool: SqlitePool,
-    pub events: broadcast::Sender<SystemEvent>,
+    pub events: EventBus,
     pub alice: Api,
     pub alice_id: String,
 }

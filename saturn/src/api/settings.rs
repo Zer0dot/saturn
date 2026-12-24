@@ -194,15 +194,7 @@ pub(crate) async fn post_system_prompt_changed_notice(state: &AppState, agent_id
             return;
         }
     };
-    if let Some(entry) = events::history_entry_json(&msg, "system", &row) {
-        events::emit(
-            &state.events,
-            SystemEvent::AgentHistoryUpdated {
-                agent_id: agent_id.to_string(),
-                entry,
-            },
-        );
-    }
+    state.events.emit_history(agent_id, &msg, "system", &row);
 }
 
 /// Compares deserialized text, not raw JSON, so serialization quirks can't

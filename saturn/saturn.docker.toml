@@ -4,7 +4,6 @@
 [database]
 path = "data/saturn.db"
 busy_timeout_secs = 30
-max_connections = 10
 
 [api]
 # Docker port publishing can't reach a loopback bind. Hosted tenants override

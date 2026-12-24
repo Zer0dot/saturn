@@ -29,7 +29,7 @@ def agent(agent_id, title):
             "model": None, "reasoning_effort": None, "skill_scout_model": None,
             "skill_scout_reasoning_effort": None, "tool_scout_model": None,
             "tool_scout_reasoning_effort": None, "approval_scout_model": None,
-            "approval_scout_reasoning_effort": None}
+            "approval_scout_reasoning_effort": None, "error_message": None}
 
 
 def model(model_id, label, provider, group, efforts, dispatchable=True):
@@ -157,7 +157,7 @@ def seed():
                 {"role": "assistant", "content": "A real adapter renders this history.\n\nSecond paragraph.",
                  "created_at": 2, "seq": 2, "from": "atlas"}], "juniper": []},
             "inbox": {}, "callbacks": [], "requests": [], "unexpected": [],
-            "work": {"agents": [], "edges": []},
+            "work": {"agents": [], "edges": []}, "recent": [], "live": {},
             "skills": {"review-brief": {"name":"review-brief", "description":"Review synthetic briefs",
                 "when_to_use":None, "argument_hint":None, "disable_model_invocation":False,
                 "user_invocable":True, "created_by_agent_id":None, "created_at":1, "updated_at":1,
@@ -181,18 +181,90 @@ def seed():
             "canvases": [], "ready_canvases": []}
 
 
+# Delivered only to connections subscribed to the event's agent.
+DETAIL_EVENTS = ("agent.stream_chunk", "agent.reasoning_chunk", "agent.stream_end", "agent.history_updated")
+MAX_SUBSCRIBED_AGENTS = 16
+
+
+def frame(name, data):
+    return ("event: " + name + "\ndata: " + json.dumps(data) + "\n\n").encode()
+
+
+def subscriptions_request(body):
+    """`(connection_id, revision, sorted distinct agent_ids)`, or None where the runtime answers 400."""
+    if not isinstance(body, dict) or set(body) != {"connection_id", "revision", "agent_ids"}:
+        return None
+    connection, revision, ids = body["connection_id"], body["revision"], body["agent_ids"]
+    if type(revision) is not int or not 0 <= revision < 2**64 or not isinstance(ids, list):
+        return None
+    if not all(isinstance(i, str) and 1 <= len(i.encode()) <= 128 for i in [connection, *ids]):
+        return None
+    return connection, revision, sorted(set(ids))
+
+
+class Listener:
+    """One SSE connection; its id and revision outlive a lag, its agent set does not."""
+
+    def __init__(self, viewer):
+        self.id, self.viewer, self.revision = str(uuid.uuid4()), viewer, 0
+        self.frames = queue.Queue()
+        self.reset("connected")
+
+    def reset(self, reason):
+        self.agents = []
+        with self.frames.mutex:  # In place: the response thread waits on this queue.
+            self.frames.queue.clear()
+        self.frames.put(frame("stream.reset", {
+            "type": "stream_reset", "connection_id": self.id, "reason": reason}))
+
+
 class State:
     def __init__(self):
         self.lock = threading.RLock()
         self.data = seed()
-        self.listeners = set()
+        self.listeners = {}
         self.message_count = 0
 
     def emit(self, name, data):
-        payload = ("event: " + name + "\ndata: " + json.dumps(data) + "\n\n").encode()
+        payload = frame(name, data)
         with self.lock:
-            for listener in self.listeners:
-                listener.put(payload)
+            self.track_live(name, data)
+            for listener in self.listeners.values():
+                if name not in DETAIL_EVENTS or data["agent_id"] in listener.agents:
+                    listener.frames.put(payload)
+
+    def track_live(self, name, data):
+        """The current round's text, handed to connections that subscribe mid-stream."""
+        live = self.data["live"]
+        field = {"agent.stream_chunk": "content", "agent.reasoning_chunk": "reasoning"}.get(name)
+        if field:
+            live.setdefault(data["agent_id"], {"content": "", "reasoning": ""})[field] += data["content"]
+        elif name == "agent.stream_end":
+            live.pop(data["agent_id"], None)
+        elif name == "agent.terminated" or name == "agent.status_changed" and data["status"] != "executing":
+            live.pop(data["id"], None)
+
+    def subscribe(self, body):
+        """`(response, status)` for a PUT of one connection's whole agent set."""
+        request = subscriptions_request(body)
+        if request is None:
+            return {"error": "Invalid subscription request", "code": "invalid_request"}, 400
+        connection, revision, ids = request
+        if len(ids) > MAX_SUBSCRIBED_AGENTS:
+            return {"error": f"Subscribe to at most {MAX_SUBSCRIBED_AGENTS} agents", "code": "too_many_agents"}, 400
+        listener = self.listeners.get(connection)
+        if listener is None or listener.viewer != self.data["user"]["id"]:
+            return {"error": "Event connection not found", "code": "connection_not_found"}, 404
+        if revision <= listener.revision:
+            return {"error": "A newer subscription revision was already applied", "code": "stale_revision"}, 409
+        accepted = [i for i in ids if i in self.data["agents"]]
+        for agent_id in accepted:
+            if agent_id not in listener.agents:
+                text = self.data["live"].get(agent_id, {"content": "", "reasoning": ""})
+                listener.frames.put(frame("agent.stream_snapshot", {
+                    "type": "agent_stream_snapshot", "agent_id": agent_id, **text}))
+        listener.agents, listener.revision = accepted, revision
+        return {"agent_ids": accepted}, 200
 
     def snapshot(self):
         with self.lock:
@@ -203,7 +275,8 @@ class State:
                 for message in inbox:
                     if message.get("callback_id"):
                         message["payload"] = "[redacted callback answer]"
-            return {**data, "sse_active": len(self.listeners)}
+            return {**data, "sse_active": len(self.listeners),
+                    "subscriptions": [sorted(listener.agents) for listener in self.listeners.values()]}
 
 
 # Every canvas shares this one fixture; `/c/{id}` only scopes its paths.
@@ -290,9 +363,15 @@ class Handler(SimpleHTTPRequestHandler):
                     state.data = seed()
                 for key in ("authenticated", "user", "agents", "history", "inbox", "callbacks",
                             "responses", "fail_next", "delays", "skills", "attached_skills",
-                            "work", "canvases", "ready_canvases"):
+                            "work", "recent", "canvases", "ready_canvases"):
                     if key in body:
                         state.data[key] = copy.deepcopy(body[key])
+                if body.get("lag"):
+                    for listener in state.listeners.values():
+                        listener.reset("lagged")
+                if body.get("drop"):
+                    for listener in state.listeners.values():
+                        listener.frames.put(None)
             for event in body.get("events", []):
                 with state.lock:
                     commit(state.data, event["name"], event["data"])
@@ -308,29 +387,32 @@ class Handler(SimpleHTTPRequestHandler):
 
     def events(self):
         state = self.server.state
-        listener = queue.Queue()
         with state.lock:
-            state.listeners.add(listener)
+            if not state.data["authenticated"]:
+                return self.json({"error": "not authenticated"}, 401)
+            listener = Listener(state.data["user"]["id"])
+            state.listeners[listener.id] = listener
             state.data["sse_total"] += 1
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Connection", "keep-alive")
         self.end_headers()
         try:
-            self.wfile.write(b": deterministic test stream\n\n")
-            self.wfile.flush()
             while True:
                 try:
-                    value = listener.get(timeout=2)
+                    value = listener.frames.get(timeout=2)
                 except queue.Empty:
-                    value = b": heartbeat\n\n"
+                    value = b":\n\n"
+                if value is None:  # Dropped: end the response so the client reconnects.
+                    self.close_connection = True
+                    return
                 self.wfile.write(value)
                 self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError, OSError):
             pass
         finally:
             with state.lock:
-                state.listeners.discard(listener)
+                del state.listeners[listener.id]
 
     def history_sync(self, agent_id, body):
         data = self.server.state.data
@@ -394,7 +476,7 @@ class Handler(SimpleHTTPRequestHandler):
                     return self.json({"nodes": list(data["agents"].values()), "edges": []})
                 if route == "/work": return self.json(data["work"])
                 if route == "/canvases": return self.json(data["canvases"])
-                if route == "/me/recent": return self.json([])
+                if route == "/me/recent": return self.json(data["recent"])
                 if route == "/users": return self.json([data["user"]])
                 if route in ("/workstreams", "/files"): return self.json([])
                 if route == "/callbacks/pending": return self.json(data["callbacks"])
@@ -419,6 +501,8 @@ class Handler(SimpleHTTPRequestHandler):
                             for name in data["attached_skills"].get(agent_id, [])]})
                     if section in ("integrations", "asked-questions"): return self.json([])
                     return self.json(data["agents"][agent_id])
+            if method == "PUT" and route == "/events/subscriptions":
+                return self.json(*state.subscribe(body))
             match = re.fullmatch(r"/skills/([^/]+)", route)
             if method == "PUT" and match:
                 name = unquote(match[1])

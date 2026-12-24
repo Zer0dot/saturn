@@ -1,6 +1,6 @@
 use super::{tool_action, tool_job, ToolContext, ToolResult};
 use crate::{
-    events::{self, SystemEvent},
+    events::EventBus,
     tool_catalog::{self, Actor, PinAction},
 };
 use genai::chat::Tool;
@@ -161,42 +161,52 @@ async fn handle(ctx: &ToolContext<'_>, name: &str, args: &Value) -> Result<Value
             let name = required(args, "name")?;
             let reason = required(args, "reason")?;
             let notice = tool_catalog::recommend(ctx.pool, actor, name, reason).await?;
-            emit(ctx.events, notice);
+            emit(ctx.events, &notice);
             Ok(json!({"status":"recommended", "name": name}))
         }
         _ => Err("Unknown catalog operation".into()),
     }
 }
 
-pub(crate) async fn deliver_notices(
-    pool: &sqlx::SqlitePool,
-    canvas: &str,
-    events: &tokio::sync::broadcast::Sender<SystemEvent>,
-) {
+pub(crate) async fn deliver_notices(pool: &sqlx::SqlitePool, canvas: &str, events: &EventBus) {
     match tool_catalog::drain_notices(pool, canvas, 32).await {
-        Ok(notices) => notices.into_iter().for_each(|notice| emit(events, notice)),
+        Ok(notices) => notices.iter().for_each(|notice| emit(events, notice)),
         Err(error) => tracing::warn!(%error, "catalog pin notices remain queued"),
     }
 }
 
-fn emit(events_tx: &tokio::sync::broadcast::Sender<SystemEvent>, notice: tool_catalog::Notice) {
-    if let Some(entry) = events::history_entry_json(&notice.message, "system", &notice.row) {
-        events::emit(
-            events_tx,
-            SystemEvent::AgentHistoryUpdated {
-                agent_id: notice.target,
-                entry,
-            },
-        );
-    }
+fn emit(events: &EventBus, notice: &tool_catalog::Notice) {
+    events.emit_history(&notice.target, &notice.message, "system", &notice.row);
 }
 
 #[cfg(test)]
 mod tests {
     use crate::interrupt::{self, InterruptCause};
+    use crate::test_support::{agent, pool, queued, tap};
     use crate::tools::test_rig::Rig;
     use crate::tools::{ToolContext, ToolResult};
     use serde_json::json;
+
+    #[tokio::test]
+    async fn a_delivered_pin_notice_reaches_subscribers_as_its_stored_row() {
+        let pool = pool().await;
+        let owner = agent(&pool, "owner").await.id;
+        let bus = crate::events::EventBus::channel(8).0;
+        let tap = tap(&bus, &owner).await;
+        sqlx::query(
+            "INSERT INTO tool_pin_notices(id,canvas,agent,body,created_at) VALUES('n','c',?,'Pinned `x`',1)",
+        )
+        .bind(&owner)
+        .execute(&pool)
+        .await
+        .unwrap();
+        super::deliver_notices(&pool, "c", &bus).await;
+        let order = crate::db::HistoryOrder::Asc;
+        let rows = crate::db::get_history_entries(&pool, &owner, 10, 0, order).await;
+        let entry = rows.unwrap().remove(0);
+        let live = json!({"type": "agent_history_updated", "agent_id": owner, "entry": entry});
+        assert_eq!(queued(&tap), [live]);
+    }
 
     #[tokio::test]
     async fn stopped_scout_refuses_curation_but_still_browses() {

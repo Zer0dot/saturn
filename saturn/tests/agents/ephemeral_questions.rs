@@ -10,11 +10,10 @@ use crate::common::{
 use axum::http::StatusCode;
 use genai::chat::{ChatMessage, ChatRole};
 use saturn::db::{self, AgentStatus, MessageSender};
-use saturn::events::SystemEvent;
+use saturn::events::{EventBus, SystemEvent};
 use saturn::lifecycle;
 use serde_json::json;
 use sqlx::SqlitePool;
-use tokio::sync::broadcast;
 
 #[path = "../common/selftest.rs"]
 mod kit_selftest;
@@ -176,7 +175,7 @@ async fn is_revivable_only_for_persistent_agents() {
 #[tokio::test]
 async fn maybe_auto_terminate_fires_on_failed_callback() {
     let pool = test_pool().await;
-    let (tx, _rx) = broadcast::channel(16);
+    let (tx, _rx) = EventBus::channel(16);
     let asker = create_test_agent(&pool, "asker", None).await;
     let (fork, cb) = pinned_fork(&pool, "fork", &asker.id, &asker.id).await;
 
@@ -211,7 +210,7 @@ async fn maybe_auto_terminate_fires_on_failed_callback() {
 async fn terminating_an_asker_cascades_through_pinned_forks() {
     for ephemeral in [true, false] {
         let pool = test_pool().await;
-        let (tx, mut rx) = broadcast::channel(64);
+        let (tx, mut rx) = EventBus::channel(64);
         // A fork's ephemeral_parent_id only needs to name some agent.
         let stub = create_test_agent(&pool, "stub", None).await;
         let a = if ephemeral {
@@ -252,7 +251,7 @@ async fn terminating_an_asker_cascades_through_pinned_forks() {
 #[tokio::test]
 async fn fail_outgoing_asks_writes_callback_failed_message_to_responder_inbox() {
     let pool = test_pool().await;
-    let (tx, _rx) = broadcast::channel(64);
+    let (tx, _rx) = EventBus::channel(64);
     let responder = create_test_agent(&pool, "responder", None).await;
     let asker = fork(&pool, "asker", &responder, None).await;
     let sender = MessageSender::Agent(asker.id.clone());
@@ -656,7 +655,7 @@ async fn search_agents_excludes_ephemeral_forks() {
 async fn half_built_fork_terminates_and_fails_its_callback() {
     for with_callback in [false, true] {
         let pool = test_pool().await;
-        let (tx, _rx) = broadcast::channel(16);
+        let (tx, _rx) = EventBus::channel(16);
         let asker = create_test_agent(&pool, "asker", None).await;
         let target = create_test_agent(&pool, "T", None).await;
         let fork = fork(&pool, "T", &target, None).await;
@@ -935,7 +934,7 @@ async fn fail_pending_obligations_skips_message_insert_for_user_asker() {
 #[tokio::test]
 async fn lifecycle_terminate_emits_user_callback_failed_for_user_asker() {
     let pool = test_pool().await;
-    let (tx, mut rx) = broadcast::channel(64);
+    let (tx, mut rx) = EventBus::channel(64);
     let (_target, fork, cb) = alice_asks_a_fork(&pool).await;
     db::set_agent_spawn_callback_id(&pool, &fork.id, &cb.id)
         .await

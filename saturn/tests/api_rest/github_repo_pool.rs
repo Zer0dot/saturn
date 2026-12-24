@@ -8,6 +8,7 @@ use axum::Router;
 use saturn::api::AppState;
 use saturn::config::Config;
 use saturn::db;
+use saturn::events::EventBus;
 use serde_json::{json, Value};
 use wiremock::MockServer;
 
@@ -237,7 +238,7 @@ async fn an_approved_request_grants_one_agent_a_repository_on_an_empty_canvas() 
     let asker = create_test_agent(pool, "Asker", None).await;
     let bystander = create_test_agent(pool, "Bystander", None).await;
 
-    let (events, mut received) = tokio::sync::broadcast::channel(8);
+    let (events, mut received) = EventBus::channel(8);
     let args = json!({ "repo": "acme/beta" });
     let tool = "request_github_repo";
     let asked = exec_tool_with_events(pool, &asker.id, &host.config, tool, args, &events)

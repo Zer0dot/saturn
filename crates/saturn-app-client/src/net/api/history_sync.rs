@@ -1,13 +1,11 @@
 use std::collections::HashMap;
 
 use dioxus::prelude::{Signal, WritableExt};
-use futures_util::future::{select, Either};
-use gloo_timers::future::TimeoutFuture;
 use serde::{de, Deserialize};
 use serde_json::json;
 use web_sys::{AbortController, RequestRedirect};
 
-use super::{fetch_me, post, AuthError};
+use super::{fetch_me, post, with_timeout, AuthError};
 use crate::models::{
     history_now_ms, CurrentUserState, HistoryCheckpoint, HistoryEntry, HistoryMode,
     HistorySyncError, HistorySyncRequest, HistorySyncResponse, ReceiptStatus, User,
@@ -24,10 +22,8 @@ pub fn history_sync_denied(mut session: Signal<CurrentUserState>) {
         user.bootstrap_complete = false;
     }
     wasm_bindgen_futures::spawn_local(async move {
-        let result = match select(Box::pin(fetch_me()), TimeoutFuture::new(10_000)).await {
-            Either::Left((result, _)) => result,
-            Either::Right(_) => Err(AuthError::Unauthorized),
-        };
+        let result = with_timeout(fetch_me()).await;
+        let result = result.unwrap_or(Err(AuthError::Unauthorized));
         if let Ok(mut user) = session.try_write() {
             finish_recheck(&mut user, result, now);
         }
@@ -88,10 +84,7 @@ pub async fn sync_history(
         let text = response.text().await.map_err(|_| Transient)?;
         decode(&request, &text)
     };
-    match select(Box::pin(fetch), TimeoutFuture::new(10_000)).await {
-        Either::Left((result, _)) => result,
-        Either::Right(_) => Err(Transient),
-    }
+    with_timeout(fetch).await.unwrap_or(Err(Transient))
 }
 
 fn check_status(status: u16) -> Result<(), HistorySyncError> {

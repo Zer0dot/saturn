@@ -5,6 +5,7 @@ import pathlib
 import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from unittest.mock import patch
 import unittest
 import urllib.error
@@ -164,6 +165,131 @@ class TransportTest(unittest.TestCase):
         self.assertEqual(self.request("/api/v1/agents/atlas/history")[0], 501, "legacy paging fails closed")
         self.request("/__test/control", "POST", {"authenticated": False})
         self.assertEqual(self.sync({})[0], 401)
+
+    @contextmanager
+    def stream(self):
+        """Yields the connection id and a reader of its next `(event name, data)`."""
+        with urllib.request.urlopen(self.base + "/api/v1/events", timeout=3) as response:
+            def read():
+                name = None
+                for line in response:
+                    field, _, value = line.decode().rstrip("\n").partition(": ")
+                    if field == "event": name = value
+                    if field == "data": return name, json.loads(value)
+            name, reset = read()
+            self.assertEqual((name, reset["type"], reset["reason"]), ("stream.reset", "stream_reset", "connected"))
+            yield reset["connection_id"], read
+
+    def subscribe(self, connection, revision, *agents):
+        status, body = self.request("/api/v1/events/subscriptions", "PUT",
+                                    {"connection_id": connection, "revision": revision, "agent_ids": list(agents)})
+        return status, body.get("agent_ids", body.get("code"))
+
+    def chunk(self, content, agent="atlas"):
+        self.publish("agent.stream_chunk", agent_id=agent, content=content)
+
+    def test_detail_events_reach_only_subscribed_connections(self):
+        entry = {"role": "assistant", "content": "New", "created_at": 2, "seq": 9}
+        with self.stream() as (one, read_one), self.stream() as (two, read_two):
+            self.assertNotEqual(one, two)
+            self.assertEqual(self.subscribe(one, 1, "missing", "atlas", "atlas"), (200, ["atlas"]))
+            self.assertEqual(read_one(), ("agent.stream_snapshot", {
+                "type": "agent_stream_snapshot", "agent_id": "atlas", "content": "", "reasoning": ""}))
+            self.assertEqual(self.server.state.snapshot()["subscriptions"], [["atlas"], []])
+            self.chunk("hidden", "juniper")
+            self.chunk("shown")
+            self.publish("agent.reasoning_chunk", content="why")
+            self.publish("agent.history_updated", entry=entry)
+            self.publish("agent.stream_end")
+            self.publish("agent.status_changed", id="atlas", status="idle")
+            self.assertEqual([read_one()[0] for _ in range(5)], ["agent.stream_chunk", "agent.reasoning_chunk",
+                             "agent.history_updated", "agent.stream_end", "agent.status_changed"])
+            self.assertEqual(read_two()[0], "agent.status_changed", "global events need no subscription")
+            self.assertEqual(self.subscribe(one, 2), (200, []))
+            self.chunk("after")
+            self.publish("agent.updated", id="atlas", title="Atlas")
+            self.assertEqual(read_one()[0], "agent.updated")
+
+    def test_a_new_subscription_starts_with_the_text_so_far(self):
+        with self.stream() as (connection, read):
+            def snapshot(revision, *agents):
+                self.assertEqual(self.subscribe(connection, revision, *agents)[0], 200)
+                name, data = read()
+                return name, data["agent_id"], data["content"], data["reasoning"]
+
+            self.publish("agent.reasoning_chunk", content="hm")
+            self.chunk("so ")
+            self.chunk("far")
+            self.assertEqual(snapshot(1, "atlas"), ("agent.stream_snapshot", "atlas", "so far", "hm"))
+            self.chunk(", more")
+            self.assertEqual(read()[1]["content"], ", more")
+            # An agent already in the set gets no second snapshot.
+            self.assertEqual(snapshot(2, "atlas", "juniper")[1], "juniper")
+            self.publish("agent.stream_end")
+            self.assertEqual(read()[0], "agent.stream_end")
+            self.assertEqual(self.subscribe(connection, 3)[0], 200)
+            self.assertEqual(snapshot(4, "atlas")[2:], ("", ""))
+            for ended in [("agent.status_changed", "idle"), ("agent.terminated", None)]:
+                self.chunk("unfinished", "juniper")
+                self.publish(ended[0], id="juniper", status=ended[1])
+                self.assertEqual(self.server.state.snapshot()["live"], {}, ended)
+
+    def test_subscription_refusals_leave_the_set_unchanged(self):
+        agents = self.server.state.data["agents"]
+        agents.update({f"a{n}": module.agent(f"a{n}", f"A{n}") for n in range(17)})
+        with self.stream() as (connection, _):
+            full = [f"a{n}" for n in range(16)]
+            self.assertEqual(self.subscribe(connection, 5, *full, "a0"), (200, sorted(full)))
+            for refused, reply in [((connection, 6, *full, "a16"), (400, "too_many_agents")),
+                                   ((connection, 5, "a0"), (409, "stale_revision")),
+                                   ((connection, 4, "a0"), (409, "stale_revision")),
+                                   ((connection, 6, ""), (400, "invalid_request")),
+                                   ((connection, 6, "x" * 129), (400, "invalid_request")),
+                                   ((connection, "6", "a0"), (400, "invalid_request")),
+                                   ((connection, -1, "a0"), (400, "invalid_request")),
+                                   (("", 6, "a0"), (400, "invalid_request")),
+                                   (("x" * 129, 6, "a0"), (400, "invalid_request")),
+                                   (("missing", 6, "a0"), (404, "connection_not_found"))]:
+                self.assertEqual(self.subscribe(*refused), reply)
+            for body in [{}, {"connection_id": connection, "revision": 6},
+                         {"connection_id": connection, "revision": 6, "agent_ids": [], "extra": 1}]:
+                self.assertEqual(self.request("/api/v1/events/subscriptions", "PUT", body)[1]["code"], "invalid_request")
+            self.request("/__test/control", "POST", {"user": {**module.USER, "id": "other"}})
+            self.assertEqual(self.subscribe(connection, 6, "a0"), (404, "connection_not_found"))
+            self.assertEqual(self.server.state.snapshot()["subscriptions"], [sorted(full)])
+
+    def test_a_lag_drops_the_queue_and_the_set_but_keeps_the_connection(self):
+        with self.stream() as (connection, read):
+            self.assertEqual(self.subscribe(connection, 3, "atlas")[0], 200)
+            self.assertEqual(read()[0], "agent.stream_snapshot")
+            self.chunk("so far")
+            self.assertEqual(read()[0], "agent.stream_chunk")
+            self.request("/__test/control", "POST", {"lag": True})
+            self.assertEqual(read(), ("stream.reset", {
+                "type": "stream_reset", "connection_id": connection, "reason": "lagged"}))
+            self.chunk(", unseen")
+            self.assertEqual(self.subscribe(connection, 3, "atlas"), (409, "stale_revision"))
+            self.assertEqual(self.subscribe(connection, 4, "atlas"), (200, ["atlas"]))
+            self.assertEqual(read()[1]["content"], "so far, unseen")
+            self.assertEqual(self.server.state.snapshot()["sse_total"], 1)
+
+    def test_a_drop_ends_every_connection(self):
+        with self.stream() as (connection, read):
+            self.assertEqual(self.subscribe(connection, 1, "atlas")[0], 200)
+            self.assertEqual(read()[0], "agent.stream_snapshot")
+            self.request("/__test/control", "POST", {"drop": True})
+            self.assertIsNone(read())
+            self.assertEqual(self.subscribe(connection, 2, "atlas"), (404, "connection_not_found"))
+        with self.stream() as (again, _):
+            self.assertNotEqual(again, connection)
+            self.assertEqual(self.server.state.snapshot()["subscriptions"], [[]])
+        self.request("/__test/control", "POST", {"authenticated": False})
+        self.assertEqual(self.request("/api/v1/events")[0], 401)
+
+    def test_recent_sends_are_controllable(self):
+        self.assertEqual(self.request("/api/v1/me/recent?limit=20"), (200, []))
+        self.request("/__test/control", "POST", {"recent": [{"agent_id": "juniper"}]})
+        self.assertEqual(self.request("/api/v1/me/recent?limit=20"), (200, [{"agent_id": "juniper"}]))
 
     def test_credentials_and_callback_payloads_redacted_in_logs(self):
         for route, body in [("/provider-keys", {"value": "SYNTHETIC_TEST_VALUE"}),

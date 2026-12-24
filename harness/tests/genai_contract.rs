@@ -8,7 +8,7 @@ use std::sync::Arc;
 use futures::StreamExt;
 use genai::chat::{ChatMessage, ChatOptions, ChatRequest, ChatStreamEvent};
 use genai::resolver::{AuthData, Endpoint, ServiceTargetResolver};
-use saturn_harness::mock::{router, MockState};
+use saturn_harness::mock::{router, MockState, Pace};
 use saturn_harness::script::Script;
 
 /// The contract is only worth anything if it tests the client that ships,
@@ -44,10 +44,15 @@ fn the_genai_pin_matches_the_runtime() {
 }
 
 async fn client_for(script: &str) -> genai::Client {
-    let state = Arc::new(MockState::new(Script::parse(script).unwrap(), None).unwrap());
+    client_paced(script, Pace::default()).await
+}
+
+async fn client_paced(script: &str, pace: Pace) -> genai::Client {
+    let mut state = MockState::new(Script::parse(script).unwrap(), None).unwrap();
+    state.pace = pace;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}/v1/", listener.local_addr().unwrap());
-    tokio::spawn(async move { axum::serve(listener, router(state)).await });
+    tokio::spawn(async move { axum::serve(listener, router(Arc::new(state))).await });
 
     let resolver = ServiceTargetResolver::from_resolver_fn(move |mut t: genai::ServiceTarget| {
         t.endpoint = Endpoint::from_owned(base.clone());
@@ -105,22 +110,32 @@ async fn genai_receives_every_parallel_tool_call_when_streaming() {
 }
 
 #[tokio::test]
-async fn genai_reads_streamed_text() {
-    let client = client_for("[[turn]]\ntext = \"hello from the mock\"").await;
-    let req = ChatRequest::new(vec![ChatMessage::user("hi")]);
-    let mut stream = client
-        .exec_chat_stream("gpt-4o-mini", req, None)
-        .await
-        .expect("stream starts")
-        .stream;
+async fn genai_reads_streamed_text_whole_or_paced() {
+    let paced = Pace {
+        ttfb: std::time::Duration::from_millis(5),
+        per_frame: std::time::Duration::from_millis(2),
+        delta_tokens: Some(1),
+    };
+    for (pace, expected) in [
+        (Pace::default(), vec!["hello from the mock"]),
+        (paced, vec!["hello ", "from ", "the ", "mock"]),
+    ] {
+        let client = client_paced("[[turn]]\ntext = \"hello from the mock\"", pace).await;
+        let req = ChatRequest::new(vec![ChatMessage::user("hi")]);
+        let mut stream = client
+            .exec_chat_stream("gpt-4o-mini", req, None)
+            .await
+            .expect("stream starts")
+            .stream;
 
-    let mut text = String::new();
-    while let Some(event) = stream.next().await {
-        if let ChatStreamEvent::Chunk(c) = event.expect("stream event") {
-            text.push_str(&c.content);
+        let mut chunks = Vec::new();
+        while let Some(event) = stream.next().await {
+            if let ChatStreamEvent::Chunk(c) = event.expect("stream event") {
+                chunks.push(c.content);
+            }
         }
+        assert_eq!(chunks, expected, "{pace:?}");
     }
-    assert_eq!(text, "hello from the mock");
 }
 
 /// Digit-free, so a status can only be observed structurally: matching on

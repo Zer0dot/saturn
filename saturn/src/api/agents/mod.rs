@@ -20,18 +20,9 @@ use skills::{attach_agent_skill, detach_agent_skill, list_agent_skills};
 /// Appends a system-labelled notice to the agent's history and streams it,
 /// so the agent and its card learn of a change before the next compaction.
 async fn append_notice(state: &AppState, agent_id: &str, msg: genai::chat::ChatMessage) {
-    use crate::events::{self, SystemEvent};
     match crate::db::append_history_message(&state.pool, agent_id, &msg, None, Some("system")).await
     {
-        Ok(row) => {
-            if let Some(entry) = events::history_entry_json(&msg, "system", &row) {
-                let agent_id = agent_id.to_string();
-                events::emit(
-                    &state.events,
-                    SystemEvent::AgentHistoryUpdated { agent_id, entry },
-                );
-            }
-        }
+        Ok(row) => state.events.emit_history(agent_id, &msg, "system", &row),
         Err(e) => tracing::warn!(agent_id = %agent_id, error = %e, "system notice append failed"),
     }
 }

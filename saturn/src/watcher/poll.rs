@@ -12,7 +12,7 @@ use crate::api::integrations::{HttpPollConfig, WatcherConfig, WatcherRequest};
 use crate::config::Config;
 use crate::credentials::CredentialKey;
 use crate::db::{self, Integration, SqlitePool};
-use crate::events::SystemEvent;
+use crate::events::EventBus;
 use crate::tools::oneshot::{run_oneshot, OneshotError, OneshotOpts, OneshotOutput};
 use crate::tools::sandbox::SandboxPolicy;
 use serde_json::json;
@@ -20,14 +20,13 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::broadcast;
 use tracing::{debug, warn};
 
 /// Owned runtime handles for one poll task; every field is a shared clone.
 #[derive(Clone)]
 pub(super) struct PollContext {
     pub pool: SqlitePool,
-    pub events: broadcast::Sender<SystemEvent>,
+    pub events: EventBus,
     pub config: Arc<Config>,
     pub sandbox: Arc<SandboxPolicy>,
     pub credential_key: Arc<CredentialKey>,
@@ -684,7 +683,7 @@ mod tests {
         fn ctx(&self, config: Arc<Config>, cache: GithubTokenCache) -> PollContext {
             PollContext {
                 pool: self.pool.clone(),
-                events: broadcast::channel(64).0,
+                events: EventBus::channel(64).0,
                 config,
                 sandbox: Arc::new(SandboxPolicy {
                     enabled: false,

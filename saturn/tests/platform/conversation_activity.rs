@@ -10,14 +10,13 @@ use serde_json::{json, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::broadcast;
 use unicode_segmentation::UnicodeSegmentation;
 use wiremock::{matchers::method, Mock, MockServer, Request as ModelRequest, ResponseTemplate};
 
 use crate::common::{
     agent_row, create_test_agent, create_test_message, drain, exec, fork, llm_requests, mock_llm,
     openai_chat_sse as sse, openai_tool_call as call, run_turn, scalar, test_config, test_executor,
-    wait_until, Api, WAIT_DEADLINE,
+    wait_until, Api, Tap, WAIT_DEADLINE,
 };
 use crate::support::{app_as, attached_integration, dispatcher_deps};
 
@@ -61,16 +60,6 @@ fn search_round(round: usize, parallel: usize, labels: bool) -> String {
 async fn history(api: &Api, agent: &str) -> Vec<Value> {
     let uri = format!("/api/v1/agents/{agent}/history?limit=500&order=asc");
     serde_json::from_value(api.get(&uri).await.ok()).unwrap()
-}
-
-fn live_history(rx: &mut broadcast::Receiver<SystemEvent>) -> Vec<Value> {
-    let mut entries = Vec::new();
-    for event in drain(rx) {
-        if let SystemEvent::AgentHistoryUpdated { entry, .. } = event {
-            entries.push(entry);
-        }
-    }
-    entries
 }
 
 fn tool_calls(row: &Value) -> Vec<&Value> {
@@ -138,7 +127,7 @@ async fn cap_counts_one_hundred_rounds_not_parallel_calls_and_is_never_agent_spe
         let mut ctx = executor(&state, &server);
         ctx.tools_config.max_tool_rounds = rounds as u32;
         create_test_message(&state.pool, &agent.id, "Run cap fixture").await;
-        let mut rx = state.events.subscribe();
+        let mut tap = Tap::new(&state.events, &[&agent.id]);
         let (_tx, interrupt_rx) = tokio::sync::watch::channel(None);
         // Hang guard only; not a timing assertion.
         tokio::time::timeout(
@@ -151,7 +140,7 @@ async fn cap_counts_one_hundred_rounds_not_parallel_calls_and_is_never_agent_spe
 
         assert_eq!(llm_requests(&server).await.len(), rounds);
         let rows = history(&api, &agent.id).await;
-        assert_eq!(live_history(&mut rx), rows);
+        assert_eq!(tap.drain_history(), rows);
         let limit = rows.last().unwrap();
         assert_eq!(limit["origin"], "tool_round_limit");
         assert_eq!(limit["from"], "system");
@@ -184,11 +173,11 @@ async fn task_descriptions_survive_actual_schema_stream_storage_live_reload_and_
     let agent = create_test_agent(&state.pool, "labels-agent", None).await;
     let server = mock_llm(vec![search_round(0, 3, true), sse(FINAL, &[])]).await;
     create_test_message(&state.pool, &agent.id, "Inspect files").await;
-    let mut rx = state.events.subscribe();
+    let mut tap = Tap::new(&state.events, &[&agent.id]);
     run_turn(&executor(&state, &server), &agent).await;
 
     let rows = history(&api, &agent.id).await;
-    assert_eq!(live_history(&mut rx), rows);
+    assert_eq!(tap.drain_history(), rows);
     let call_row = rows
         .iter()
         .find(|row| row["content"].to_string().contains("call-0-0"))
@@ -392,6 +381,7 @@ async fn actual_trigger_producers_keep_origin_through_delivery_storage_live_and_
         let title = format!("{kind}-recipient");
         let agent = create_test_agent(&state.pool, &title, None).await;
         let mut rx = state.events.subscribe();
+        let mut tap = Tap::new(&state.events, &[&agent.id]);
         fire_trigger(kind, &api, &state, &agent).await;
 
         let message = db::get_next_message_batch(&state.pool, &agent.id, None)
@@ -416,7 +406,7 @@ async fn actual_trigger_producers_keep_origin_through_delivery_storage_live_and_
         let server = mock_llm(vec![sse(FINAL, &[])]).await;
         run_turn(&executor(&state, &server), &agent).await;
         let rows = history(&api, &agent.id).await;
-        assert_eq!(live_history(&mut rx), rows, "{kind}");
+        assert_eq!(tap.drain_history(), rows, "{kind}");
         assert_eq!(rows[0]["origin"], kind);
         assert_eq!(rows[0]["from"], "system", "{kind}");
         assert_eq!(rows[0]["message_id"], message.id, "{kind}");
@@ -824,11 +814,11 @@ async fn integration_embed_refs_are_canonical_and_survive_history_reload() {
         .mount(&mock)
         .await;
     create_test_message(pool, &agent.id, "Show my integrations").await;
-    let mut rx = state.events.subscribe();
+    let mut tap = Tap::new(&state.events, &[&agent.id]);
     run_turn(&executor(&state, &mock), &agent).await;
     assert_eq!(requests.load(Ordering::SeqCst), 3);
     let rest = history(&api, &agent.id).await;
-    let live = live_history(&mut rx);
+    let live = tap.drain_history();
     let embed_activity = |rows: Vec<Value>| {
         rows.into_iter()
             .filter(|entry| entry.get("integration_ids").is_some())

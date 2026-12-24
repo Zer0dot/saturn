@@ -9,10 +9,11 @@ use crate::support::{assert_priority_signal, inbox, watch_interrupt};
 use axum::http::StatusCode;
 use saturn::config::Config;
 use saturn::db::{self, MessageSender, MessageType};
+use saturn::events::EventBus;
 use saturn::interrupt::InterruptCause;
 use serde_json::json;
 use std::sync::mpsc;
-use tokio::sync::{broadcast, watch};
+use tokio::sync::watch;
 
 /// The fixture has one connection: observes the watch during the INSERT of
 /// a message, before its commit.
@@ -125,7 +126,7 @@ async fn responder_termination_signals_asker_interrupt() {
 
     saturn::lifecycle::terminate(
         &pool,
-        &broadcast::channel(64).0,
+        &EventBus::channel(64).0,
         &Default::default(),
         &interrupts,
         &responder.id,

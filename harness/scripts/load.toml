@@ -1,0 +1,14 @@
+# For `saturnctl load`: a preload message gets one short answer; any other
+# message runs six tool rounds, each streaming 200 tokens and printing 2 kB,
+# then a final 200-token answer.
+
+tool_rounds = 6
+
+[[turn]]
+match_user = "^preload: "
+repeat = true
+text = "Noted."
+
+[default]
+reply_tokens = 200
+output_bytes = 2000

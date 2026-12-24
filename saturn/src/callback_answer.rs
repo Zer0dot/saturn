@@ -2,19 +2,18 @@
 //! `send_message` tool and by a fork's end-of-turn harvest. Delivery differs
 //! by asker kind: agents have an inbox, users get SSE, system askers neither.
 
-use tokio::sync::broadcast;
 use tracing::{debug, info, warn};
 
 use crate::config::WorkspaceConfig;
 use crate::db::{self, CallbackStatus, MessageSender, SqlitePool};
-use crate::events::{self, SystemEvent};
+use crate::events::{self, EventBus, SystemEvent};
 use crate::skills::sync_wait::SyncParked;
 use crate::InterruptMap;
 
 /// Everything the delivery needs; the tool and the executor each hold these.
 pub struct AnswerCtx<'a> {
     pub pool: &'a SqlitePool,
-    pub events: &'a broadcast::Sender<SystemEvent>,
+    pub events: &'a EventBus,
     pub workspace: &'a WorkspaceConfig,
     pub interrupt_map: &'a InterruptMap,
     pub sync_parked: &'a SyncParked,

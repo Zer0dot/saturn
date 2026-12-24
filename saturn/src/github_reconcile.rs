@@ -6,11 +6,11 @@
 //! transient failure serves last-known DB state flagged `stale`.
 
 use crate::db;
-use crate::events::{self, SystemEvent};
+use crate::events::{self, EventBus, SystemEvent};
 use crate::github_app::{self, AppCreds, AppProbe, InstallationSummary, PatProbe};
 use sqlx::SqlitePool;
 use std::sync::Arc;
-use tokio::sync::{broadcast, Mutex};
+use tokio::sync::Mutex;
 
 pub const RECONCILE_TTL_SECS: i64 = 60;
 
@@ -75,7 +75,7 @@ impl ReconcileCache {
         &self,
         pool: &SqlitePool,
         creds: &AppCreds,
-        events: &broadcast::Sender<SystemEvent>,
+        events: &EventBus,
         force: bool,
     ) -> ReconcileSnapshot {
         self.get_at(pool, creds, events, force, github_app::now_secs())
@@ -87,7 +87,7 @@ impl ReconcileCache {
         &self,
         pool: &SqlitePool,
         creds: &AppCreds,
-        events: &broadcast::Sender<SystemEvent>,
+        events: &EventBus,
         force: bool,
         now: i64,
     ) -> ReconcileSnapshot {
@@ -166,7 +166,7 @@ async fn pat_probe_once(pool: &SqlitePool, api_base: &str, token: &str) -> PatSn
 async fn reconcile_once(
     pool: &SqlitePool,
     creds: &AppCreds,
-    events: &broadcast::Sender<SystemEvent>,
+    events: &EventBus,
     now: i64,
 ) -> ReconcileSnapshot {
     let mut snap = ReconcileSnapshot::default();
@@ -269,7 +269,7 @@ async fn reconcile_once(
 async fn adopt(
     pool: &SqlitePool,
     creds: &AppCreds,
-    events: &broadcast::Sender<SystemEvent>,
+    events: &EventBus,
     summary: &InstallationSummary,
     now: i64,
     snap: &mut ReconcileSnapshot,
@@ -399,7 +399,7 @@ mod tests {
 
         let server = probe_server("/app", 500, 3).await;
         let (cache, creds) = (ReconcileCache::new(), app_creds(&server.uri()));
-        let tx = broadcast::channel(16).0;
+        let tx = EventBus::channel(16).0;
         for (force, now) in passes {
             let snap = cache.get_at(&pool, &creds, &tx, force, now).await;
             assert!(snap.stale && !snap.app_unreachable);
@@ -421,7 +421,7 @@ mod tests {
         save_installation(&pool).await;
         let creds = app_creds(&server.uri());
         let snap = ReconcileCache::new()
-            .get_at(&pool, &creds, &broadcast::channel(16).0, true, 0)
+            .get_at(&pool, &creds, &EventBus::channel(16).0, true, 0)
             .await;
         assert!(snap.app_unreachable);
         assert!(!snap.stale);
@@ -468,7 +468,7 @@ mod tests {
         save_installation(&pool).await;
         let creds = app_creds(&server.uri());
         let snap = ReconcileCache::new()
-            .get_at(&pool, &creds, &broadcast::channel(16).0, true, now)
+            .get_at(&pool, &creds, &EventBus::channel(16).0, true, now)
             .await;
         assert!(
             !snap.app_unreachable,

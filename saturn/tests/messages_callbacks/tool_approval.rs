@@ -2,52 +2,25 @@
 //! decides, with a strict body schema, one winner, and close events.
 
 use crate::common::{
-    advance_clock, create_test_agent, get_req, test_app_with_config_and_state, test_config, Api,
-    Reply, TEST_ORIGIN,
+    advance_clock, create_test_agent, test_app_with_config_and_state, test_config, Api, Reply,
+    SseClient, TEST_ORIGIN,
 };
-use axum::body::{Body, BodyDataStream};
+use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use axum::Router;
-use futures::StreamExt;
 use saturn::api::{router, AppState};
 use saturn::approval_requests::{request, Decision, RequestError};
 use saturn::db::{self, Agent};
-use saturn::events::SystemEvent;
+use saturn::events::{EventBus, SystemEvent};
 use serde_json::{json, Value};
 use std::time::Duration;
 use tokio::task::JoinHandle;
 use tokio::time::{timeout, Instant};
-use tower::ServiceExt;
 
 const PREVIEW: &str = "Allow one call? Redacted operation preview.";
 const DEADLINE: Duration = Duration::from_secs(10);
 const ALLOW: &str = r#"{"decision":"allow_once"}"#;
 const DENY: &str = r#"{"decision":"deny"}"#;
-
-async fn stream(api: &Api) -> BodyDataStream {
-    let res = api
-        .app
-        .clone()
-        .oneshot(get_req("/api/v1/events", &api.cookie))
-        .await
-        .unwrap();
-    assert_eq!(res.status(), StatusCode::OK);
-    res.into_body().into_data_stream()
-}
-
-async fn next_event(stream: &mut BodyDataStream) -> Value {
-    timeout(DEADLINE, async {
-        loop {
-            let bytes = stream.next().await.unwrap().unwrap();
-            let text = std::str::from_utf8(&bytes).unwrap();
-            if let Some(data) = text.lines().find_map(|line| line.strip_prefix("data: ")) {
-                return serde_json::from_str(data).unwrap();
-            }
-        }
-    })
-    .await
-    .expect("SSE data event")
-}
 
 async fn pending(api: &Api) -> Value {
     let reply = api.get("/api/v1/callbacks/pending").await;
@@ -103,13 +76,10 @@ fn begin_request(
 }
 
 fn marker(state: &AppState) {
-    state
-        .events
-        .send(SystemEvent::AgentUpdated {
-            id: "marker".into(),
-            title: "marker".into(),
-        })
-        .unwrap();
+    state.events.emit(SystemEvent::AgentUpdated {
+        id: "marker".into(),
+        title: "marker".into(),
+    });
 }
 
 #[tokio::test]
@@ -120,11 +90,11 @@ async fn approval_is_selected_viewer_only_strict_and_consumed_once() {
     let (selected, user_id) = human(&app, &state, "Selected").await;
     let (other, _) = human(&app, &state, "Other human").await;
     let login_only = Api::new(&app, selected.cookie.split(';').next().unwrap());
-    let mut selected_sse = stream(&selected).await;
-    let mut other_sse = stream(&other).await;
+    let mut selected_sse = SseClient::open(&selected).await;
+    let mut other_sse = SseClient::open(&other).await;
     let waiter = begin_request(&state, &agent, &user_id);
 
-    let ask = next_event(&mut selected_sse).await;
+    let ask = selected_sse.next().await;
     assert_eq!(ask["type"], "agent_ask_user");
     assert_eq!(ask["purpose"], "tool_approval");
     assert_eq!(ask["question"], PREVIEW);
@@ -132,8 +102,8 @@ async fn approval_is_selected_viewer_only_strict_and_consumed_once() {
     assert_eq!(ask["target_user"], user_id);
     let id = ask["callback_id"].as_str().unwrap();
     marker(&state);
-    assert_eq!(next_event(&mut other_sse).await["id"], "marker");
-    assert_eq!(next_event(&mut selected_sse).await["id"], "marker");
+    assert_eq!(other_sse.next().await["id"], "marker");
+    assert_eq!(selected_sse.next().await["id"], "marker");
 
     let requests = pending(&selected).await;
     assert_eq!(requests[0]["id"], id);
@@ -192,13 +162,13 @@ async fn approval_is_selected_viewer_only_strict_and_consumed_once() {
         .await
         .is(StatusCode::NOT_FOUND);
     assert_eq!(pending(&selected).await, json!([]));
-    let close = next_event(&mut selected_sse).await;
+    let close = selected_sse.next().await;
     assert_eq!(
         close,
         json!({"type": "callback_fulfilled", "id": id, "options": [], "response": ""})
     );
     marker(&state);
-    assert_eq!(next_event(&mut other_sse).await["id"], "marker");
+    assert_eq!(other_sse.next().await["id"], "marker");
 }
 
 #[tokio::test]
@@ -206,12 +176,12 @@ async fn abandoned_approval_closes_and_a_restarted_runtime_cannot_see_or_decide_
     let (app, state) = test_app_with_config_and_state(test_config()).await;
     let agent = create_test_agent(&state.pool, "Requester", None).await;
     let (selected, user_id) = human(&app, &state, "Selected").await;
-    let mut sse = stream(&selected).await;
+    let mut sse = SseClient::open(&selected).await;
     let waiter = begin_request(&state, &agent, &user_id);
-    let ask = next_event(&mut sse).await;
+    let ask = sse.next().await;
     let id = ask["callback_id"].as_str().unwrap();
     let mut restarted = state.clone();
-    restarted.events = tokio::sync::broadcast::channel(16).0;
+    restarted.events = EventBus::channel(16).0;
     let restarted = Api::new(&router(restarted), &selected.cookie);
 
     assert_eq!(pending(&restarted).await, json!([]));
@@ -224,7 +194,7 @@ async fn abandoned_approval_closes_and_a_restarted_runtime_cannot_see_or_decide_
     waiter.abort();
     assert!(waiter.await.unwrap_err().is_cancelled());
     assert_eq!(
-        next_event(&mut sse).await,
+        sse.next().await,
         json!({"type": "callback_failed", "id": id, "reason": "tool_approval_cancelled"})
     );
     assert_eq!(pending(&selected).await, json!([]));
@@ -238,7 +208,7 @@ async fn stale_click_is_rejected_even_before_waiter_is_polled_for_expiry() {
     let (app, state) = test_app_with_config_and_state(test_config()).await;
     let agent = create_test_agent(&state.pool, "Requester", None).await;
     let (selected, user_id) = human(&app, &state, "Selected").await;
-    let mut sse = stream(&selected).await;
+    let mut sse = SseClient::open(&selected).await;
     let ttl = Duration::from_secs(60);
     let waiter = request(
         &state.pool,
@@ -250,7 +220,7 @@ async fn stale_click_is_rejected_even_before_waiter_is_polled_for_expiry() {
     );
     tokio::pin!(waiter);
     let ask = tokio::select! {
-        event = next_event(&mut sse) => event,
+        event = sse.next() => event,
         result = &mut waiter => panic!("request returned before publication: {result:?}"),
     };
     let id = ask["callback_id"].as_str().unwrap();
@@ -264,7 +234,7 @@ async fn stale_click_is_rejected_even_before_waiter_is_polled_for_expiry() {
         .is(StatusCode::CONFLICT);
     assert!(matches!(waiter.await, Err(RequestError::Expired)));
     assert_eq!(
-        next_event(&mut sse).await,
+        sse.next().await,
         json!({"type": "callback_failed", "id": id, "reason": "tool_approval_expired"})
     );
 }
@@ -297,13 +267,13 @@ async fn a_removed_canvas_member_cannot_see_or_decide_their_live_approval() {
     assert!(current.unwrap());
     let agent = create_test_agent(&state.pool, "Requester", None).await;
     let selected = Api::new(&app, &login.cookie);
-    let mut open_sse = stream(&selected).await;
+    let mut open_sse = SseClient::open(&selected).await;
     let waiter = begin_request(&state, &agent, &user_id);
-    let ask = next_event(&mut open_sse).await;
+    let ask = open_sse.next().await;
     let id = ask["callback_id"].as_str().unwrap();
-    let mut delayed_sse = stream(&selected).await;
+    let mut delayed_sse = SseClient::open(&selected).await;
     let delayed = begin_request(&state, &agent, &user_id);
-    let _ = next_event(&mut open_sse).await;
+    let _ = open_sse.next().await;
 
     let removed = db::remove_canvas_member(&registry.pool, &canvas.id, &user_id)
         .await
@@ -312,7 +282,7 @@ async fn a_removed_canvas_member_cannot_see_or_decide_their_live_approval() {
     let current = recipient_is_current(&state.pool, &canvas.id, &user_id).await;
     assert!(!current.unwrap());
     marker(&state);
-    assert_eq!(next_event(&mut delayed_sse).await["id"], "marker");
+    assert_eq!(delayed_sse.next().await["id"], "marker");
     selected
         .get("/api/v1/callbacks/pending")
         .await

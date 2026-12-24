@@ -1,22 +1,23 @@
 //! Skill scout: `spawn_scout_fork` (marker, model binding, inherited history
 //! and brief) and the receipts its curation tools leave on the parent.
 
-use crate::common::{agent_row, create_test_agent, exec, say, scalar, test_pool, ToolResultExt};
+use crate::common::{
+    agent_row, create_test_agent, exec, say, scalar, test_pool, Tap, ToolResultExt,
+};
 use crate::support::{row, SkillRig};
 use genai::chat::ChatRole;
 use saturn::config::WorkspaceConfig;
 use saturn::db::{self, Agent, AgentStatus};
-use saturn::events::SystemEvent;
+use saturn::events::{EventBus, SystemEvent};
 use saturn::interrupt::{self, InterruptCause, InterruptEntry};
 use saturn::skills::scout::{self, Review};
 use saturn::tools::{execute_tool, ToolContext, ToolResult};
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
-use tokio::sync::broadcast;
 
 /// Spawns a `review` scout of `parent` with workspace isolation off.
 async fn spawn(pool: &SqlitePool, parent: &Agent, review: Review) -> Agent {
-    let (events, _rx) = broadcast::channel(16);
+    let (events, _rx) = EventBus::channel(16);
     let workspace = WorkspaceConfig {
         enabled: false,
         ..Default::default()
@@ -538,12 +539,12 @@ async fn recommendation_is_passive_and_does_not_pin_or_fabricate_missing_skills(
     });
     h.parent("create_skill", create).await.ok();
     db::detach_skill(&h.pool, &h.parent.id, name).await.unwrap();
-    let mut rx = h.rig.tools.events.subscribe();
+    let mut tap = Tap::new(&h.rig.tools.events, &[&h.parent.id]);
     let recommended = h.scout("recommend_skill", args.clone()).await.ok();
     assert_eq!(recommended["status"], "recommended");
-    assert!(
-        matches!(rx.recv().await.unwrap(), SystemEvent::AgentHistoryUpdated { agent_id, .. } if agent_id == h.parent.id)
-    );
+    let event = tap.next().await;
+    assert_eq!(event["type"], "agent_history_updated");
+    assert_eq!(event["agent_id"], h.parent.id);
     assert!(h.attached(name).await.is_none());
     assert_eq!(
         h.receipts().await,

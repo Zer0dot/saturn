@@ -1,6 +1,8 @@
 use crate::db::{Agent, AgentStatus, Callback, MessageSender};
 use serde::Serialize;
-use tokio::sync::broadcast;
+
+mod bus;
+pub use bus::{Connection, EventBus, Frame, SubscribeError, MAX_SUBSCRIBED_AGENTS};
 
 /// Actor for integration lifecycle events; the same wire shape as a sender.
 pub type IntegrationActor = MessageSender;
@@ -183,6 +185,18 @@ pub enum SystemEvent {
     },
     AgentStreamEnd {
         agent_id: String,
+    },
+    /// Replaces the live text of `agent_id`. Built only by the bus.
+    AgentStreamSnapshot {
+        agent_id: String,
+        content: String,
+        reasoning: String,
+    },
+    /// Empties the connection's subscriptions. Built only by the bus.
+    StreamReset {
+        connection_id: String,
+        /// `connected` or `lagged`.
+        reason: String,
     },
     AgentAskUser {
         agent_id: String,
@@ -452,13 +466,83 @@ impl SystemEvent {
         }
     }
 
-    pub(crate) fn for_viewer(self, viewer_id: &str) -> Option<Self> {
+    /// The agent whose subscribers alone receive this event; None for a global
+    /// one. Exhaustive so a new variant forces the choice.
+    fn detail_agent(&self) -> Option<&str> {
         match self {
-            Self::ForViewer {
-                viewer_id: target,
-                event,
-            } => (target == viewer_id).then_some(*event),
-            event => Some(event),
+            Self::AgentHistoryUpdated { agent_id, .. }
+            | Self::AgentStreamChunk { agent_id, .. }
+            | Self::AgentReasoningChunk { agent_id, .. }
+            | Self::AgentStreamEnd { agent_id, .. } => Some(agent_id),
+            Self::ForViewer { .. }
+            | Self::AgentSpawned { .. }
+            | Self::AgentUpdated { .. }
+            | Self::AgentTerminated { .. }
+            | Self::AgentRestored { .. }
+            | Self::AgentStatusChanged { .. }
+            | Self::AgentWorkstreamEntered { .. }
+            | Self::AgentWorkstreamExited { .. }
+            | Self::MessageSent { .. }
+            | Self::MessageProcessed { .. }
+            | Self::MessageDeleted { .. }
+            | Self::CallbackCreated { .. }
+            | Self::CallbackFulfilled { .. }
+            | Self::CallbackFailed { .. }
+            | Self::CompactionStarted { .. }
+            | Self::CompactionCompleted { .. }
+            | Self::HistoryReverted { .. }
+            | Self::CompactionFailed { .. }
+            | Self::SkillCreated { .. }
+            | Self::SkillUpdated { .. }
+            | Self::SkillDeleted { .. }
+            | Self::SkillInvoked { .. }
+            | Self::SkillScoutRan { .. }
+            | Self::SkillAttached { .. }
+            | Self::SkillDetached { .. }
+            | Self::WorkstreamDissolved { .. }
+            | Self::AgentInterrupted { .. }
+            | Self::AgentErrored { .. }
+            | Self::AgentProviderError { .. }
+            | Self::AgentStopped { .. }
+            | Self::AgentsStoppedAll { .. }
+            | Self::AgentsInboxesCleared { .. }
+            | Self::DispatcherPaused { .. }
+            | Self::DispatcherResumed { .. }
+            | Self::AgentStreamSnapshot { .. }
+            | Self::StreamReset { .. }
+            | Self::AgentAskUser { .. }
+            | Self::AgentAskAgent { .. }
+            | Self::UserAskAgent { .. }
+            | Self::ScheduleFireForked { .. }
+            | Self::WatcherFireForked { .. }
+            | Self::UserCallbackFulfilled { .. }
+            | Self::UserCallbackFailed { .. }
+            | Self::GithubConnected { .. }
+            | Self::GithubDisconnected { .. }
+            | Self::GithubAppProvisioned { .. }
+            | Self::GithubAppDeprovisioned { .. }
+            | Self::GithubPatUpdated { .. }
+            | Self::GithubPatCleared { .. }
+            | Self::GithubAuthModeChanged { .. }
+            | Self::IntegrationCreated { .. }
+            | Self::IntegrationUpdated { .. }
+            | Self::IntegrationDeleted { .. }
+            | Self::IntegrationDetached { .. }
+            | Self::HostGrantGranted { .. }
+            | Self::HostGrantRevoked { .. }
+            | Self::TriggerFired { .. }
+            | Self::IntegrationTestFailed { .. }
+            | Self::IntegrationAuthorizationRequired { .. }
+            | Self::ProviderKeyUpdated { .. }
+            | Self::ModelsUpdated { .. }
+            | Self::SettingsTierModelsUpdated { .. }
+            | Self::CodexAuthInvalidated { .. }
+            | Self::SettingsDefaultTierUpdated { .. }
+            | Self::SettingsReasoningEffortUpdated { .. }
+            | Self::WebSearchUpdated { .. }
+            | Self::SettingsDispatcherCapUpdated { .. }
+            | Self::SettingsModelContextUpdated { .. }
+            | Self::ToolBlocked { .. } => None,
         }
     }
 
@@ -502,6 +586,8 @@ impl SystemEvent {
             Self::AgentStreamChunk { .. } => "agent.stream_chunk",
             Self::AgentReasoningChunk { .. } => "agent.reasoning_chunk",
             Self::AgentStreamEnd { .. } => "agent.stream_end",
+            Self::AgentStreamSnapshot { .. } => "agent.stream_snapshot",
+            Self::StreamReset { .. } => "stream.reset",
             Self::AgentAskUser { .. } => "agent.ask_user",
             Self::AgentAskAgent { .. } => "agent.ask_agent",
             Self::UserAskAgent { .. } => "user.ask_agent",
@@ -539,28 +625,20 @@ impl SystemEvent {
     }
 }
 
-/// Fire-and-forget; a send with no subscribers is logged and dropped.
-pub fn emit(tx: &broadcast::Sender<SystemEvent>, event: SystemEvent) {
-    let name = event.event_name();
-    tracing::debug!(event = name, subscribers = tx.receiver_count(), "emit");
-    if let Err(e) = tx.send(event) {
-        tracing::warn!(event = name, error = %e, "SSE event dropped (no receivers)");
-    }
+/// Fire-and-forget; global events reach everyone, detail events subscribers.
+pub fn emit(bus: &EventBus, event: SystemEvent) {
+    bus.emit(event);
 }
 
 /// Emits `MessageSent` for a created `Message` row, deriving every field from it.
-pub fn emit_message_sent(tx: &broadcast::Sender<SystemEvent>, msg: &crate::db::Message) {
-    emit_message_sent_with_payload(tx, msg, msg.payload.clone());
+pub fn emit_message_sent(bus: &EventBus, msg: &crate::db::Message) {
+    emit_message_sent_with_payload(bus, msg, msg.payload.clone());
 }
 
 /// As `emit_message_sent`, projecting `payload` instead of the stored body.
-pub fn emit_message_sent_with_payload(
-    tx: &broadcast::Sender<SystemEvent>,
-    msg: &crate::db::Message,
-    payload: String,
-) {
+pub fn emit_message_sent_with_payload(bus: &EventBus, msg: &crate::db::Message, payload: String) {
     emit(
-        tx,
+        bus,
         SystemEvent::MessageSent {
             id: msg.id.clone(),
             sender: msg.sender.clone(),

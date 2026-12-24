@@ -1,13 +1,12 @@
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
-use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
 use super::{ping, SandboxPolicy, TurnDeps};
 use crate::db::{self, SqlitePool};
-use crate::events::{self, SystemEvent};
+use crate::events::{self, EventBus, SystemEvent};
 use crate::InterruptMap;
 
 struct Worker {
@@ -60,29 +59,19 @@ impl Maintenance {
         }
     }
 
-    pub(super) async fn tick(&mut self, deps: &TurnDeps, sandbox: &Arc<SandboxPolicy>) {
+    /// Runs one pass and returns the delay to the next: the poll interval, or
+    /// less when a schedule or watcher comes due sooner.
+    pub(super) async fn tick(&mut self, deps: &TurnDeps, sandbox: &Arc<SandboxPolicy>) -> Duration {
         let (pool, config, events) = (&deps.pool, &deps.config, &deps.events);
         self.workspace
             .tick("workspace cleanup", || spawn_workspace_cleanup(deps))
             .await;
-        if let Err(e) =
-            crate::scheduler::tick(pool, events, &deps.interrupt_map, &config.workspace).await
-        {
-            warn!("Scheduler tick failed: {}", e);
-        }
-        if let Err(e) = deps
-            .watcher
-            .tick(
-                pool,
-                events,
-                config,
-                sandbox,
-                &deps.credential_key,
-                &deps.interrupt_map,
-            )
-            .await
-        {
-            warn!("Watcher tick failed: {}", e);
+        let (due, upcoming) = trigger_times(pool).await.unwrap_or_else(|e| {
+            warn!("Error finding due triggers: {}", e);
+            (true, None)
+        });
+        if due {
+            fire_due_triggers(deps, sandbox).await;
         }
         self.expiry
             .tick("idle expiry", || {
@@ -108,10 +97,56 @@ impl Maintenance {
             .await;
         dissolve_idle_workstreams(pool, events).await;
         ping_callbacks(deps).await;
+
+        let poll_interval = Duration::from_millis(config.dispatcher.poll_interval_ms);
+        upcoming.map_or(poll_interval, |at| {
+            // Agents may ask for any epoch second, up to `i64::MAX`.
+            let at_ms = at.saturating_mul(1000);
+            let wait_ms = at_ms.saturating_sub(chrono::Utc::now().timestamp_millis());
+            poll_interval.min(Duration::from_millis(wait_ms.max(0) as u64))
+        })
     }
 }
 
-async fn dissolve_idle_workstreams(pool: &SqlitePool, events: &broadcast::Sender<SystemEvent>) {
+/// Whether any trigger is due, and when the next later one is. Disabled
+/// schedules count: their tick advances or deletes them.
+async fn trigger_times(pool: &SqlitePool) -> Result<(bool, Option<i64>), sqlx::Error> {
+    sqlx::query_as(
+        "SELECT COALESCE(MIN(next_fire_at) <= ?1, 0),
+                MIN(CASE WHEN next_fire_at > ?1 THEN next_fire_at END)
+         FROM integrations
+         WHERE next_fire_at IS NOT NULL
+           AND (kind != 'watcher' OR COALESCE(json_extract(config, '$.enabled'), 1) = 1)",
+    )
+    .bind(chrono::Utc::now().timestamp())
+    .fetch_one(pool)
+    .await
+}
+
+async fn fire_due_triggers(deps: &TurnDeps, sandbox: &Arc<SandboxPolicy>) {
+    let (pool, config, events) = (&deps.pool, &deps.config, &deps.events);
+    if let Err(e) =
+        crate::scheduler::tick(pool, events, &deps.interrupt_map, &config.workspace).await
+    {
+        warn!("Scheduler tick failed: {}", e);
+    }
+    if let Err(e) = deps
+        .watcher
+        .tick(
+            pool,
+            events,
+            config,
+            sandbox,
+            &deps.credential_key,
+            &deps.interrupt_map,
+        )
+        .await
+    {
+        warn!("Watcher tick failed: {}", e);
+    }
+}
+
+async fn dissolve_idle_workstreams(pool: &SqlitePool, events: &EventBus) {
     let workstreams = match db::list_idle_workstreams(pool).await {
         Ok(workstreams) => workstreams,
         Err(error) => {
@@ -163,7 +198,7 @@ fn spawn_workspace_cleanup(deps: &TurnDeps) -> JoinHandle<()> {
 
 pub(super) fn spawn_idle_expiry_worker(
     pool: SqlitePool,
-    events: broadcast::Sender<SystemEvent>,
+    events: EventBus,
     workspace: crate::config::WorkspaceConfig,
     interrupt_map: InterruptMap,
     idle_timeout_secs: u64,
@@ -225,6 +260,33 @@ async fn ping_callbacks(deps: &TurnDeps) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support;
+
+    #[tokio::test]
+    async fn disabled_watchers_are_never_due_but_disabled_schedules_are() {
+        for (kind, enabled, due) in [
+            ("watcher", true, true),
+            ("watcher", false, false),
+            ("schedule", true, true),
+            ("schedule", false, true),
+        ] {
+            let pool = test_support::pool().await;
+            let owner = test_support::agent(&pool, "owner").await;
+            let config = serde_json::json!({ "enabled": enabled }).to_string();
+            let now = chrono::Utc::now().timestamp();
+            for (title, at) in [("overdue", now - 60), ("later", now + 60)] {
+                let trigger = db::NewAttachedIntegration {
+                    next_fire_at: Some(at),
+                    ..db::NewAttachedIntegration::by_agent(kind, title, &config, &owner.id)
+                };
+                db::create_attached_integration(&pool, &trigger)
+                    .await
+                    .unwrap();
+            }
+            let times = trigger_times(&pool).await.unwrap();
+            assert_eq!(times, (due, due.then_some(now + 60)), "{kind} {enabled}");
+        }
+    }
 
     #[tokio::test]
     async fn overdue_cleanup_neither_blocks_nor_overlaps_an_active_worker() {

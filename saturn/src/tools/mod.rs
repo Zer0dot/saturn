@@ -113,7 +113,7 @@ pub use registry::{
 use crate::config::{ResolvedTiers, ToolsConfig};
 use crate::credentials::CredentialKey;
 use crate::db::Integration;
-use crate::events::SystemEvent;
+use crate::events::EventBus;
 use crate::github_app::GithubAuth;
 use crate::mcp::McpSupervisor;
 use genai::chat::ContentPart;
@@ -122,7 +122,6 @@ use sandbox::SandboxPolicy;
 use serde_json::Value;
 use sqlx::SqlitePool;
 use std::collections::HashMap;
-use tokio::sync::broadcast;
 
 /// Context passed to every tool handler; built per-turn by the executor.
 pub struct ToolContext<'a> {
@@ -138,7 +137,7 @@ pub struct ToolContext<'a> {
     pub mcp_config: &'a crate::config::McpConfig,
     /// HTTP API config; create_inbound_webhook mints reachable webhook URLs.
     pub api: &'a crate::config::ApiConfig,
-    pub events: &'a broadcast::Sender<SystemEvent>,
+    pub events: &'a EventBus,
     /// Landlock/sandbox-exec policy for filesystem isolation.
     pub sandbox: &'a SandboxPolicy,
     /// Deny-list for agent file tools, separate from sandbox; used in Docker.

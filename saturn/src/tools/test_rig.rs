@@ -6,12 +6,11 @@ use super::sandbox::SandboxPolicy;
 use super::{execute_tool, ToolContext, ToolError, ToolOut, ToolResult};
 use crate::config::{Config, ResolvedTiers};
 use crate::credentials::CredentialKey;
-use crate::events::SystemEvent;
+use crate::events::EventBus;
 use serde_json::Value;
 use sqlx::SqlitePool;
 use std::borrow::Borrow;
 use std::collections::HashMap;
-use tokio::sync::broadcast;
 
 pub(crate) struct Rig {
     pub pool: SqlitePool,
@@ -20,7 +19,7 @@ pub(crate) struct Rig {
     pub sandbox: SandboxPolicy,
     pub protected: ProtectedPaths,
     tiers: ResolvedTiers,
-    pub events: broadcast::Sender<SystemEvent>,
+    pub events: EventBus,
     key: CredentialKey,
     pub mcp: crate::mcp::McpSupervisor,
     namespaces: HashMap<String, (String, String)>,
@@ -46,7 +45,7 @@ impl Rig {
             config,
             sandbox: Default::default(),
             protected: Default::default(),
-            events: broadcast::channel(64).0,
+            events: EventBus::channel(64).0,
             key: CredentialKey::from_secret("synthetic tool test key"),
             mcp: crate::mcp::McpSupervisor::new(pool.clone(), Default::default()),
             namespaces: HashMap::new(),

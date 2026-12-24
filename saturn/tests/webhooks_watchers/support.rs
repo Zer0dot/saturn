@@ -5,7 +5,7 @@ use saturn::api::integrations::{CredentialRef, WatcherConfig};
 use saturn::config::Config;
 use saturn::credentials::{self, CredentialKey};
 use saturn::db::{self, Integration, Message};
-use saturn::events::SystemEvent;
+use saturn::events::{EventBus, SystemEvent};
 use saturn::interrupt::InterruptCause;
 use saturn::tools::sandbox::SandboxPolicy;
 use saturn::watcher::WatcherRuntime;
@@ -206,7 +206,7 @@ pub async fn seed_github_pat(pool: &SqlitePool, token: &str, login: &str) {
 /// `WatcherRuntime` whose polls run as bare `sh -c` with the sandbox off.
 pub struct WatcherRig {
     pub runtime: WatcherRuntime,
-    pub events: broadcast::Sender<SystemEvent>,
+    pub events: EventBus,
     interrupts: saturn::InterruptMap,
     config: Arc<Config>,
     sandbox: Arc<SandboxPolicy>,
@@ -232,7 +232,7 @@ impl WatcherRig {
     fn with_config(config: Config) -> Self {
         Self {
             runtime: WatcherRuntime::new(),
-            events: broadcast::channel(256).0,
+            events: EventBus::channel(256).0,
             interrupts: Default::default(),
             config: Arc::new(config),
             sandbox: Arc::new(SandboxPolicy {

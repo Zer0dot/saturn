@@ -515,7 +515,7 @@ mod tests {
             root: tmp.path().display().to_string(),
             ..Default::default()
         };
-        let (events, _) = tokio::sync::broadcast::channel(16);
+        let (events, _) = crate::events::EventBus::channel(16);
         let pool2 = pool.clone();
         let id = agent.id.clone();
         let termination = tokio::spawn(async move {

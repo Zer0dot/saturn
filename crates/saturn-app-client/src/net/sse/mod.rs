@@ -1,4 +1,4 @@
-use std::{collections::HashMap, rc::Rc};
+use std::collections::HashMap;
 
 use dioxus::prelude::*;
 use wasm_bindgen::prelude::*;
@@ -26,6 +26,8 @@ mod history_stream;
 mod integrations;
 mod messages;
 mod misc;
+mod resync;
+mod subscriptions;
 mod workstream;
 
 use agent_lifecycle::*;
@@ -38,6 +40,11 @@ use history_stream::*;
 use integrations::*;
 use messages::*;
 use misc::*;
+pub(crate) use resync::refresh_graph;
+use resync::*;
+#[cfg(test)]
+use subscriptions::settle;
+pub(crate) use subscriptions::sync_subscriptions;
 use workstream::*;
 
 const BASE_DELAY_MS: u32 = 1_000;
@@ -63,7 +70,7 @@ macro_rules! sse_signals {
             }
 
             #[cfg(test)]
-            fn provide_defaults() -> Self {
+            pub(crate) fn provide_defaults() -> Self {
                 $(use_context_provider(|| Signal::new(<$state>::default()));)*
                 let user = use_context();
                 use_context_provider(|| GithubGrantStatus::new(user));
@@ -108,8 +115,11 @@ sse_signals! {
     host_grants_rev: HostGrantsRevision,
     skill_loadout_rev: SkillLoadoutRevision,
     tool_approval_rev: ToolApprovalRevision,
-    /// Production rail: canvas wait graph and the user's send-ordered Recent.
+    warm: WarmChats,
+    graph_read: GraphReadState,
+    /// Canvas wait graph; only the production rail loads it.
     work: WorkState,
+    /// The user's send-ordered Recent; both UIs keep its chats subscribed.
     recent_sends: RecentSendsState,
 }
 
@@ -128,6 +138,7 @@ impl SseSignals {
 }
 
 const EVENT_NAMES: &[&str] = &[
+    "stream.reset",
     "agent.spawned",
     "agent.terminated",
     "agent.restored",
@@ -159,6 +170,7 @@ const EVENT_NAMES: &[&str] = &[
     // agents.stopped_all / inboxes_cleared aren't registered: per-agent
     // agent.stopped + message.deleted{reason:cleared} drive node visuals;
     // aggregates are toast-only (toolbar reads the HTTP response directly).
+    "agent.stream_snapshot",
     "agent.stream_chunk",
     "agent.reasoning_chunk",
     "agent.stream_end",
@@ -201,6 +213,7 @@ fn disconnect(mut ctx: SseSignals) {
     ctx.conn.write().sse_connected = false;
     ctx.history_stream.write().set_connected(false);
     ctx.streaming.set(StreamingState::default());
+    ctx.warm.write().disconnect();
 }
 
 pub fn change_viewer(mut ctx: SseSignals, viewer: Option<&str>) {
@@ -208,7 +221,6 @@ pub fn change_viewer(mut ctx: SseSignals, viewer: Option<&str>) {
         let mut conn = ctx.conn.write();
         if let Some(source) = conn.source.take() {
             source.set_onerror(None);
-            source.set_onopen(None);
             source.close();
         }
         *conn = ConnectionState {
@@ -217,6 +229,7 @@ pub fn change_viewer(mut ctx: SseSignals, viewer: Option<&str>) {
         };
     }
     disconnect(ctx);
+    ctx.warm.write().forget_opened();
     ctx.history_stream.write().sync_user(viewer);
     ctx.inbox_stream.set(InboxStreamState::default());
     ctx.files.set(FilesState::default());
@@ -227,7 +240,6 @@ pub fn change_viewer(mut ctx: SseSignals, viewer: Option<&str>) {
 
 /// Connect to the SSE event stream and dispatch events to state signals.
 fn connect_sse(ctx: SseSignals) {
-    let mut history_stream = ctx.history_stream;
     let mut conn = ctx.conn;
     let url = format!("{BASE_URL}/events");
     let init = web_sys::EventSourceInit::new();
@@ -243,81 +255,8 @@ fn connect_sse(ctx: SseSignals) {
 
     let generation = conn.peek().generation;
     conn.write().source = Some(es.clone());
-    let es_rc = Rc::new(es);
 
-    let mut dispatcher_bootstrap = ctx.dispatcher;
-    let ui_open = ctx.ui;
-    let mut asked_reconnect = ctx.asked_questions;
-    let mut graph_reconnect = ctx.graph;
-    let graph_pending = ctx.graph;
-    let ask_user_reconnect = ctx.ask_user;
-    let current_user_reconnect = ctx.current_user;
-    let codex_reconnect = ctx.codex_status;
-    let codex_revision_reconnect = ctx.codex_status_revision;
-    let mut work_reconnect = ctx.work;
-    let mut recent_reconnect = ctx.recent_sends;
-    let on_open = Closure::<dyn FnMut()>::new(move || {
-        if conn.peek().generation != generation {
-            return;
-        }
-        history_stream.write().set_connected(true);
-        let mut c = conn.write();
-        c.sse_connected = true;
-        c.reconnect_attempts = 0;
-        c.reconnecting = false;
-        drop(c);
-        clear_all_compacting(&mut graph_reconnect.write());
-        // Waits and sends that happened while disconnected aren't replayed.
-        work_reconnect.write().invalidate();
-        recent_reconnect.write().invalidate();
-        // The invalidation event is not replayed. If it landed while SSE was
-        // disconnected, this authoritative status read closes a mounted
-        // Settings view before its next Refresh click.
-        refetch_codex_status(codex_reconnect, codex_revision_reconnect);
-
-        // Dispatcher pause is in-memory-only Saturn-side and can flip during a
-        // disconnect; refetch on every (re)connect instead of trusting stale SSE.
-        wasm_bindgen_futures::spawn_local(async move {
-            if let Ok(status) = crate::net::api::fetch_dispatcher_status().await {
-                if let Ok(mut d) = dispatcher_bootstrap.try_write() {
-                    d.paused = status.paused;
-                    d.paused_since = status.paused_since;
-                }
-            }
-        });
-        // Pending asks are user-scoped and forward-only on SSE, so reconnect
-        // reconciles the REST snapshot while preserving events racing the read.
-        wasm_bindgen_futures::spawn_local(async move {
-            let _ = refresh_pending_questions(
-                ask_user_reconnect,
-                graph_pending,
-                current_user_reconnect,
-                ctx.github_can_grant,
-            )
-            .await;
-        });
-        // Backfills the open agent's Asked tab: asks (created/resolved) during the
-        // disconnect window missed SSE; merge_refresh dedups, preserves scroll pos.
-        if let Some(id) = ui_open.read().selected_node.clone() {
-            if !id.is_empty() && !id.starts_with("local-") {
-                wasm_bindgen_futures::spawn_local(async move {
-                    if let Ok(rows) =
-                        crate::net::api::fetch_asked_questions(&id, ASKED_PAGE_SIZE as u32, 0).await
-                    {
-                        let fetched: Vec<AskedQuestion> =
-                            rows.into_iter().map(Into::into).collect();
-                        if let Ok(mut a) = asked_reconnect.try_write() {
-                            a.merge_refresh(id, fetched);
-                        }
-                    }
-                });
-            }
-        }
-    });
-    es_rc.set_onopen(Some(on_open.as_ref().unchecked_ref()));
-    let _ = on_open.into_js_value();
-
-    let es_for_error = es_rc.clone();
+    let es_for_error = es.clone();
     let on_error = Closure::<dyn FnMut()>::new(move || {
         if conn.peek().generation != generation {
             return;
@@ -329,12 +268,12 @@ fn connect_sse(ctx: SseSignals) {
             schedule_reconnect(ctx);
         }
     });
-    es_rc.set_onerror(Some(on_error.as_ref().unchecked_ref()));
+    es.set_onerror(Some(on_error.as_ref().unchecked_ref()));
     let _ = on_error.into_js_value();
 
     // One listener per event; parses once, forwards to central dispatch.
     for name in EVENT_NAMES {
-        register_event(&es_rc, name, ctx);
+        register_event(&es, name, ctx);
     }
 }
 
@@ -372,15 +311,30 @@ fn dispatch_data(name: &str, data: &str, mut ctx: SseSignals) {
                     | "message.processed"
                     | "message.deleted"
             ) {
-                ctx.history_stream.write().decode_revision += 1;
+                ctx.history_stream.write().check_revision += 1;
             }
             crate::trace_warn!("[SSE parse error] event={}", name);
         }
     }
 }
 
-fn dispatch(event: SseEvent, ctx: SseSignals) {
+fn dispatch(event: SseEvent, mut ctx: SseSignals) {
+    // Frames of an evicted agent may still be queued.
+    let detail = event.detail_agent();
+    if detail.is_some_and(|id| !ctx.warm.peek().accepts(id)) {
+        return;
+    }
+    if let Some(id) = event.graph_agent() {
+        let held = event.adds_or_removes_agent() || ctx.graph.peek().nodes.contains_key(id);
+        ctx.graph_read.write().touch(id, held);
+    }
     match event {
+        SseEvent::StreamReset { connection_id, .. } => handle_stream_reset(ctx, connection_id),
+        SseEvent::AgentStreamSnapshot {
+            agent_id,
+            content,
+            reasoning,
+        } => ctx.streaming.write().snapshot(agent_id, content, reasoning),
         SseEvent::AgentSpawned {
             id,
             parent_id,
@@ -513,7 +467,7 @@ fn dispatch(event: SseEvent, ctx: SseSignals) {
         SseEvent::AgentReasoningChunk { agent_id, content } => {
             handle_reasoning_chunk(ctx, agent_id, content)
         }
-        SseEvent::AgentStreamEnd { agent_id } => handle_stream_end(ctx, agent_id),
+        SseEvent::AgentStreamEnd { agent_id } => ctx.streaming.write().clear(&agent_id),
         SseEvent::AgentInterrupted { id } => handle_agent_interrupted(ctx, id),
         SseEvent::AgentStopped { id, was_executing } => {
             handle_agent_stopped(ctx, id, was_executing)
@@ -797,6 +751,337 @@ fn update_timestamp(conn: &mut Signal<ConnectionState>) {
 mod tests {
     use super::*;
 
+    /// A connection that asked for `ids`; the reply is still due.
+    fn subscribe(mut ctx: SseSignals, ids: &[&str]) -> SubscriptionRequest {
+        restart(ctx, "c1".into());
+        ctx.warm.write().wanted = ids.iter().map(|id| id.to_string()).collect();
+        ctx.warm.write().next_request().unwrap()
+    }
+
+    fn chunk(ctx: SseSignals, id: &str, content: &str) {
+        let (agent_id, content) = (id.into(), content.into());
+        dispatch(SseEvent::AgentStreamChunk { agent_id, content }, ctx);
+    }
+
+    fn row(ctx: SseSignals, id: &str, seq: i64) {
+        let frame = format!(
+            r#"{{"type":"agent_history_updated","agent_id":"{id}","entry":{{"role":"Assistant","created_at":1.0,"content":"ok","seq":{seq}}}}}"#
+        );
+        dispatch_data("agent.history_updated", &frame, ctx);
+    }
+
+    fn snapshot(ctx: SseSignals, id: &str, content: &str) {
+        let frame = format!(
+            r#"{{"type":"agent_stream_snapshot","agent_id":"{id}","content":"{content}","reasoning":""}}"#
+        );
+        dispatch_data("agent.stream_snapshot", &frame, ctx);
+    }
+
+    #[test]
+    fn detail_events_reach_only_subscribed_agents() {
+        fn root() -> Element {
+            let mut ctx = SseSignals::provide_defaults();
+            subscribe(ctx, &["a"]);
+            for id in ["a", "b"] {
+                snapshot(ctx, id, "so far, ");
+                chunk(ctx, id, "more");
+                let (agent_id, content) = (id.into(), "why".into());
+                dispatch(SseEvent::AgentReasoningChunk { agent_id, content }, ctx);
+                row(ctx, id, 7);
+            }
+            assert_eq!(ctx.streaming.peek().reasoning.len(), 1);
+            assert_eq!(ctx.streaming.peek().reasoning["a"], "why");
+            assert_eq!(ctx.streaming.peek().streams.len(), 1);
+            assert_eq!(ctx.streaming.peek().streams["a"], "so far, more");
+            assert_eq!(ctx.streaming.peek().caught_up["a"], "so far, ".len());
+            assert_eq!(ctx.history_stream.peek().buffers["a"].len(), 1);
+            assert!(!ctx.history_stream.peek().buffers.contains_key("b"));
+            let kept = StreamingState {
+                streams: [("b".into(), "kept".into())].into(),
+                ..Default::default()
+            };
+            ctx.streaming.write().streams.extend(kept.streams.clone());
+            for id in ["a", "b"] {
+                let agent_id = id.into();
+                dispatch(SseEvent::AgentStreamEnd { agent_id }, ctx);
+            }
+            assert_eq!(*ctx.streaming.peek(), kept);
+            // Global events need no subscription.
+            ctx.graph.write().nodes.insert(
+                "b".into(),
+                AgentNode::new("b".into(), "B".into(), None, None, None),
+            );
+            status_changed(ctx, "b", "executing");
+            assert_eq!(ctx.graph.peek().nodes["b"].status, AgentStatus::Executing);
+            rsx! {}
+        }
+        crate::helpers::testing::check_component(root);
+    }
+
+    #[test]
+    fn a_reset_drops_live_state_and_asks_for_the_subscriptions_again() {
+        fn root() -> Element {
+            let mut ctx = SseSignals::provide_defaults();
+            let first = subscribe(ctx, &["a"]);
+            chunk(ctx, "a", "partial");
+            row(ctx, "a", 7);
+            let mut node = AgentNode::new("a".into(), "A".into(), None, None, None);
+            node.compacting = true;
+            node.inbox_count = 3;
+            ctx.graph.write().nodes.insert("a".into(), node);
+            ctx.conn.write().reconnect_attempts = 4;
+            ctx.conn.write().reconnecting = true;
+            let epoch = ctx.history_stream.peek().epoch("a");
+            let stale = move || {
+                [
+                    ctx.work.peek().stale,
+                    ctx.recent_sends.peek().stale,
+                    ctx.skill_loadout_rev.peek().0.into(),
+                    ctx.host_grants_rev.peek().0.into(),
+                    ctx.tool_approval_rev.peek().0.into(),
+                ]
+            };
+            let before = stale();
+
+            restart(ctx, "c1".into());
+            assert_eq!(*ctx.streaming.peek(), StreamingState::default());
+            assert_ne!(ctx.history_stream.peek().epoch("a"), epoch);
+            assert!(ctx.history_stream.peek().connected && ctx.conn.peek().sse_connected);
+            assert_eq!(ctx.conn.peek().reconnect_attempts, 0);
+            assert!(!ctx.conn.peek().reconnecting);
+            let node = ctx.graph.peek().nodes["a"].clone();
+            assert!(!node.compacting && node.inbox_count == 0);
+            for (after, before) in stale().iter().zip(before) {
+                assert_eq!(*after, before + 1);
+            }
+
+            // Nothing is subscribed until the set goes out again.
+            chunk(ctx, "a", "queued before the lag");
+            assert!(ctx.streaming.peek().streams.is_empty());
+            let again = ctx.warm.write().next_request().unwrap();
+            assert_eq!(again.agent_ids, ["a"]);
+            assert_eq!(again.connection_id, first.connection_id);
+            assert!(again.revision > first.revision);
+            rsx! {}
+        }
+        crate::helpers::testing::check_component(root);
+    }
+
+    #[test]
+    fn confirming_the_set_releases_evicted_agents_and_checks_added_ones() {
+        fn root() -> Element {
+            let mut ctx = SseSignals::provide_defaults();
+            let checks = move || ctx.history_stream.peek().check_revision;
+            let first = subscribe(ctx, &["a", "b"]);
+            settle(ctx, first.revision, first.agent_ids);
+            assert_eq!(checks(), 1);
+            for id in ["a", "b"] {
+                chunk(ctx, id, "live");
+                row(ctx, id, 7);
+            }
+            ctx.warm.write().wanted = vec!["b".into()];
+            let next = ctx.warm.write().next_request().unwrap();
+            chunk(ctx, "a", " until confirmed");
+            assert_eq!(ctx.streaming.peek().streams["a"], "live until confirmed");
+            settle(ctx, first.revision, vec![]);
+            assert!(ctx.streaming.peek().streams.contains_key("a"));
+            settle(ctx, next.revision, next.agent_ids);
+            assert_eq!(checks(), 1, "nothing was added");
+            assert!(!ctx.streaming.peek().streams.contains_key("a"));
+            assert!(!ctx.history_stream.peek().buffers.contains_key("a"));
+            assert_eq!(ctx.streaming.peek().streams["b"], "live");
+            assert!(ctx.history_stream.peek().has_pending("b"));
+            chunk(ctx, "a", "late");
+            assert!(!ctx.streaming.peek().streams.contains_key("a"));
+            rsx! {}
+        }
+        crate::helpers::testing::check_component(root);
+    }
+
+    #[test]
+    fn live_text_ends_when_its_agent_stops_executing_or_terminates() {
+        fn root() -> Element {
+            let ctx = SseSignals::provide_defaults();
+            subscribe(ctx, &["a"]);
+            for frame in [
+                r#"{"type":"agent_status_changed","id":"a","status":"idle"}"#,
+                r#"{"type":"agent_terminated","id":"a","reason":null}"#,
+            ] {
+                snapshot(ctx, "a", "so far");
+                assert!(ctx.streaming.peek().caught_up.contains_key("a"));
+                dispatch_data("", frame, ctx);
+                assert_eq!(*ctx.streaming.peek(), StreamingState::default(), "{frame}");
+            }
+            rsx! {}
+        }
+        crate::helpers::testing::check_component(root);
+    }
+
+    fn status_changed(ctx: SseSignals, id: &str, status: &str) {
+        let (id, status) = (id.into(), status.into());
+        dispatch(SseEvent::AgentStatusChanged { id, status }, ctx);
+    }
+
+    /// Answers a `/graph` read that began before `events` arrived; false when
+    /// it wants another one.
+    fn graph_read(mut ctx: SseSignals, response: serde_json::Value, events: impl FnOnce()) -> bool {
+        let ticket = ctx.graph_read.write().begin();
+        events();
+        apply_graph(ctx, ticket, serde_json::from_value(response).unwrap())
+    }
+
+    fn wire_node(id: &str) -> serde_json::Value {
+        serde_json::json!({"id": id, "title": id, "role": null, "status": "idle",
+            "workstream": null, "parent_id": null})
+    }
+
+    #[test]
+    fn a_graph_read_yields_to_the_events_it_overlapped() {
+        fn root() -> Element {
+            let mut ctx = SseSignals::provide_defaults();
+            for id in ["busy", "lost"] {
+                let node = AgentNode::new(id.into(), id.into(), None, None, None);
+                ctx.graph.write().nodes.insert(id.into(), node);
+                ctx.positions
+                    .write()
+                    .insert(id.into(), Position::at(5.0, 6.0));
+            }
+            ctx.ui.write().selected_node = Some("lost".into());
+            let edge = |to: &str| {
+                serde_json::json!({"from": "busy", "to": to, "message_count": 2,
+                    "last_message_at": 1.0})
+            };
+            let response = serde_json::json!({
+                "nodes": [wire_node("busy"), wire_node("found"), wire_node("ended")],
+                "edges": [edge("found"), edge("ghost")],
+            });
+            // "busy" may have lost a field to the gap that its event did not carry.
+            assert!(!graph_read(ctx, response, || {
+                status_changed(ctx, "busy", "executing");
+                let (id, reason) = ("ended".into(), None);
+                dispatch(SseEvent::AgentTerminated { id, reason }, ctx);
+            }));
+            let graph = ctx.graph.peek();
+            let mut nodes: Vec<_> = graph.nodes.values().map(|n| (&*n.id, &n.status)).collect();
+            nodes.sort_by_key(|(id, _)| *id);
+            let expected = [
+                ("busy", &AgentStatus::Executing),
+                ("found", &AgentStatus::Idle),
+            ];
+            assert_eq!(nodes, expected);
+            assert_eq!(graph.edges.len(), 1);
+            assert_eq!(ctx.ui.peek().selected_node, None);
+            let positions = ctx.positions.peek();
+            assert_eq!(positions.xy("busy"), Some((5.0, 6.0)));
+            assert!(positions.xy("found").is_some() && positions.positions.len() == 2);
+            rsx! {}
+        }
+        crate::helpers::testing::check_component(root);
+    }
+
+    #[test]
+    fn a_graph_read_undoes_no_event_it_overlapped() {
+        fn root() -> Element {
+            let mut ctx = SseSignals::provide_defaults();
+            let node = |id: &str| AgentNode::new(id.into(), id.into(), None, None, None);
+            let member = AgentNode {
+                workstream: Some("ws".into()),
+                ..node("member")
+            };
+            let restorable = AgentNode {
+                status: AgentStatus::Terminated,
+                parent_id: Some("a".into()),
+                ..node("old")
+            };
+            let nodes = [node("a"), member, restorable];
+            let before = GraphState {
+                nodes: nodes.map(|node| (node.id.clone(), node)).into(),
+                ..Default::default()
+            };
+            let mut member = wire_node("member");
+            member["workstream"] = "ws".into();
+            let response = serde_json::json!({"nodes": [wire_node("a"), member], "edges": []});
+            for event in [
+                serde_json::json!({"type": "agent_spawned", "id": "new", "title": "New"}),
+                serde_json::json!({"type": "agent_restored", "id": "old", "title": "old"}),
+                serde_json::json!({"type": "agent_status_changed", "id": "a", "status": "executing"}),
+                serde_json::json!({"type": "agent_updated", "id": "a", "title": "Renamed"}),
+                serde_json::json!({"type": "agent_errored", "id": "a", "error_message": "boom"}),
+                serde_json::json!({"type": "agent_workstream_entered", "id": "a", "workstream": "ws"}),
+                serde_json::json!({"type": "agent_workstream_exited", "id": "member", "workstream": "ws"}),
+            ] {
+                ctx.graph.set(before.clone());
+                let mut live = GraphState::default();
+                graph_read(ctx, response.clone(), || {
+                    dispatch_data("", &event.to_string(), ctx);
+                    live = ctx.graph.peek().clone();
+                });
+                assert_ne!(live, before, "{event}");
+                assert_eq!(*ctx.graph.peek(), live, "{event}");
+            }
+            rsx! {}
+        }
+        crate::helpers::testing::check_component(root);
+    }
+
+    #[test]
+    fn a_second_reset_repairs_what_was_lost_while_the_first_read_hung() {
+        fn root() -> Element {
+            let mut ctx = SseSignals::provide_defaults();
+            for id in ["a", "ended"] {
+                let node = AgentNode::new(id.into(), id.into(), None, None, None);
+                ctx.graph.write().nodes.insert(id.into(), node);
+            }
+            ctx.graph_read.write().begin();
+            for id in ["a", "ended"] {
+                status_changed(ctx, id, "executing");
+            }
+            // The stream drops here: "a" went idle and "ended" terminated unseen.
+            let response = serde_json::json!({"nodes": [wire_node("a")], "edges": []});
+            assert!(graph_read(ctx, response, || {}));
+            let graph = ctx.graph.peek();
+            assert_eq!(graph.nodes.len(), 1);
+            assert_eq!(graph.nodes["a"].status, AgentStatus::Idle);
+            rsx! {}
+        }
+        crate::helpers::testing::check_component(root);
+    }
+
+    #[test]
+    fn agents_found_by_a_resync_wake_a_placed_layout_only() {
+        fn root() -> Element {
+            let mut ctx = SseSignals::provide_defaults();
+            let read = move |ids: &[&str]| {
+                let nodes: Vec<_> = ids.iter().map(|id| wire_node(id)).collect();
+                let response = serde_json::json!({"nodes": nodes, "edges": []});
+                assert!(graph_read(ctx, response, || {}));
+                ctx.sim.peek().running
+            };
+            assert!(!read(&["a"]), "a saved layout may still arrive");
+            ctx.positions.write().authoritative = true;
+            assert!(!read(&["a"]));
+            assert!(read(&["a", "found"]));
+            rsx! {}
+        }
+        crate::helpers::testing::check_component(root);
+    }
+
+    #[test]
+    fn an_event_for_an_agent_not_loaded_yet_keeps_it_and_asks_for_another_read() {
+        fn root() -> Element {
+            let ctx = SseSignals::provide_defaults();
+            let response = || serde_json::json!({"nodes": [wire_node("a")], "edges": []});
+            let event = || status_changed(ctx, "a", "executing");
+            assert!(!graph_read(ctx, response(), event));
+            assert!(ctx.graph.peek().nodes.contains_key("a"));
+            graph_read(ctx, response(), event);
+            assert_eq!(ctx.graph.peek().nodes["a"].status, AgentStatus::Executing);
+            assert!(graph_read(ctx, response(), || {}));
+            rsx! {}
+        }
+        crate::helpers::testing::check_component(root);
+    }
+
     #[test]
     fn committed_configuration_and_all_skill_mutations_are_subscribed() {
         for name in [
@@ -859,8 +1144,16 @@ mod tests {
     fn signing_out_retires_old_transport_and_discards_scoped_history() {
         fn root() -> Element {
             let mut ctx = SseSignals::provide_defaults();
+            subscribe(ctx, &["a"]);
+            ctx.warm.write().open("a");
+            let node = AgentNode::new("a".into(), "a".into(), None, None, None);
+            ctx.graph.write().nodes.insert("a".into(), node);
+            let warm = move || {
+                let (warm, graph) = (ctx.warm.peek(), ctx.graph.peek());
+                warm.choose(None, [].into_iter(), &[], &Default::default(), &graph)
+            };
+            assert!(ctx.warm.peek().accepts("a") && warm() == ["a"]);
             ctx.history_stream.write().sync_user(Some("alice"));
-            ctx.history_stream.write().set_connected(true);
             ctx.streaming
                 .write()
                 .streams
@@ -871,6 +1164,10 @@ mod tests {
             let prior = ctx.conn.peek().generation;
             let epoch = ctx.history_stream.peek().epoch("a");
             change_viewer(ctx, None);
+            assert!(!ctx.warm.peek().accepts("a"));
+            assert!(warm().is_empty(), "the next viewer opened nothing yet");
+            ctx.warm.write().wanted = vec!["b".into()];
+            assert_eq!(ctx.warm.write().next_request(), None);
             assert_ne!(ctx.conn.peek().generation, prior);
             assert_ne!(ctx.history_stream.peek().epoch("a"), epoch);
             assert!(!ctx.history_stream.peek().connected);
@@ -886,6 +1183,7 @@ mod tests {
         fn root() -> Element {
             let ctx = SseSignals::provide_defaults();
             let stream = ctx.history_stream;
+            subscribe(ctx, &["a"]);
             let frame = r#"{"type":"agent_history_updated","agent_id":"a","entry":{"role":"Assistant","created_at":1.0,"content":"ok","seq":9223372036854775807}}"#;
             dispatch_data("agent.history_updated", frame, ctx);
             assert_eq!(stream.peek().assistant_sequence["a"], i64::MAX);
@@ -894,7 +1192,7 @@ mod tests {
             dispatch_data("agent.history_reverted", "{", ctx);
             dispatch_data("agent.compaction_completed", "{", ctx);
             dispatch_data("workstream.dissolved", "{", ctx);
-            assert_eq!(stream.peek().decode_revision, 3);
+            assert_eq!(stream.peek().check_revision, 3);
             assert_eq!(stream.peek().buffers["a"].len(), 1);
             rsx! {}
         }

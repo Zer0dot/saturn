@@ -10,10 +10,11 @@ pub enum Stop {
     Count,
     /// The deadline passed.
     Timeout,
-    /// The runtime closed the stream — it does this to force a resync when a
-    /// subscriber lags, so events were missed.
+    /// The runtime closed the stream, so events were missed.
     StreamEnded { received: usize },
-    /// A frame arrived that wasn't an event the runtime could serialize.
+    /// The runtime dropped the queued events of this lagging stream.
+    Lagged { received: usize },
+    /// A frame arrived whose data was not JSON.
     Unparseable,
     /// Quiescence polling itself failed.
     Failed(anyhow::Error),
@@ -51,8 +52,11 @@ pub fn verdict(stop: Stop, goal: &Goal) -> anyhow::Result<()> {
         Stop::StreamEnded { received } => Err(anyhow::anyhow!(
             "the runtime closed the SSE stream after {received} event(s) — events were missed"
         )),
+        Stop::Lagged { received } => Err(anyhow::anyhow!(
+            "the runtime reset the lagging SSE stream after {received} event(s) — events were missed"
+        )),
         Stop::Unparseable => Err(anyhow::anyhow!(
-            "the runtime sent an event it could not serialize; the tail is incomplete"
+            "the runtime sent an event that is not JSON; the tail is incomplete"
         )),
         // A bare `watch --timeout N` is *asking* to end at the deadline.
         Stop::Timeout => match (goal.until_quiet, goal.max) {
@@ -118,8 +122,7 @@ mod tests {
         assert!(format!("{err}").contains("2/5"), "got {err}");
     }
 
-    /// The runtime drops the stream to force a resync, so a truncated tail
-    /// means events were missed — never a clean ending.
+    /// A truncated or lagged tail missed events — never a clean ending.
     #[test]
     fn a_truncated_stream_always_fails() {
         for g in [
@@ -127,8 +130,13 @@ mod tests {
             goal(true, None, 4),
             goal(false, Some(2), 2),
         ] {
-            let err = verdict(Stop::StreamEnded { received: 4 }, &g).unwrap_err();
-            assert!(format!("{err}").contains("events were missed"), "got {err}");
+            for stop in [
+                Stop::StreamEnded { received: 4 },
+                Stop::Lagged { received: 4 },
+            ] {
+                let err = verdict(stop, &g).unwrap_err();
+                assert!(format!("{err}").contains("events were missed"), "got {err}");
+            }
         }
     }
 

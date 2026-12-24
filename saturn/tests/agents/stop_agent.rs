@@ -7,11 +7,10 @@
 
 use axum::http::{Method, StatusCode};
 use saturn::db::{self, AgentStatus, CallbackStatus, MessageSender, MessageType};
-use saturn::events::SystemEvent;
+use saturn::events::{EventBus, SystemEvent};
 use saturn::interrupt::InterruptCause;
 use saturn::lifecycle::{self, StopError, StopOutcome};
 use sqlx::SqlitePool;
-use tokio::sync::broadcast;
 
 use crate::common::{
     agent_row, ask_callback, callback_row, create_test_agent, create_test_callback, drain,
@@ -21,7 +20,7 @@ use crate::support::{set_status, watch_agent};
 
 async fn stop(
     pool: &SqlitePool,
-    events: &broadcast::Sender<SystemEvent>,
+    events: &EventBus,
     imap: &saturn::InterruptMap,
     agent_id: &str,
 ) -> Result<StopOutcome, StopError> {
@@ -63,7 +62,7 @@ async fn stop_fails_only_inbound_obligations_and_wakes_the_asker() {
     let responder = create_test_agent(&pool, "responder", None).await;
     let owed = create_test_callback(&pool, &asker.id, Some(&responder.id), 30).await;
     let outgoing = create_test_callback(&pool, &responder.id, Some(&asker.id), 30).await;
-    let (events, _rx) = broadcast::channel::<SystemEvent>(64);
+    let (events, _rx) = EventBus::channel(64);
     let imap = empty_interrupt_map();
     let mut asker_rx = watch_agent(&imap, &asker.id);
 
@@ -111,7 +110,7 @@ async fn stop_interrupts_only_an_executing_agent_and_never_terminates() {
         if executing {
             set_status(&pool, &agent.id, AgentStatus::Executing).await;
         }
-        let (events, mut events_rx) = broadcast::channel::<SystemEvent>(64);
+        let (events, mut events_rx) = EventBus::channel(64);
         let imap = empty_interrupt_map();
         let mut rx = watch_agent(&imap, &agent.id);
 
@@ -157,7 +156,7 @@ async fn stop_errors_for_terminated_and_missing_agents() {
     let pool = test_pool().await;
     let agent = create_test_agent(&pool, "doomed", None).await;
     set_status(&pool, &agent.id, AgentStatus::Terminated).await;
-    let (events, _rx) = broadcast::channel::<SystemEvent>(64);
+    let (events, _rx) = EventBus::channel(64);
     let imap = empty_interrupt_map();
 
     let err = stop(&pool, &events, &imap, &agent.id)
@@ -178,7 +177,7 @@ async fn stop_cascade_auto_terminates_ephemeral_fork_asker() {
     let parent = create_test_agent(&pool, "parent", None).await;
     let responder = create_test_agent(&pool, "responder", None).await;
     let (fork, cb) = fork_awaiting(&pool, &parent, &responder).await;
-    let (events, mut events_rx) = broadcast::channel::<SystemEvent>(64);
+    let (events, mut events_rx) = EventBus::channel(64);
 
     stop(&pool, &events, &empty_interrupt_map(), &responder.id)
         .await
@@ -231,7 +230,7 @@ async fn stop_does_not_cascade_terminate_fork_on_pending_callback() {
     let a = create_test_agent(&pool, "a", None).await;
     let responder = create_test_agent(&pool, "responder", None).await;
     let (fork, cb) = fork_awaiting(&pool, &parent, &responder).await;
-    let (events, mut events_rx) = broadcast::channel::<SystemEvent>(64);
+    let (events, mut events_rx) = EventBus::channel(64);
 
     stop(&pool, &events, &empty_interrupt_map(), &a.id)
         .await
@@ -274,7 +273,7 @@ async fn terminate_cascade_terminates_the_fork_asker_with_its_own_cause() {
         let parent = create_test_agent(&pool, "parent", None).await;
         let responder = create_test_agent(&pool, "responder", None).await;
         let (fork, cb) = fork_awaiting(&pool, &parent, &responder).await;
-        let (events, _rx) = broadcast::channel::<SystemEvent>(64);
+        let (events, _rx) = EventBus::channel(64);
         let imap = empty_interrupt_map();
         // The interrupt map only carries bound (Executing) executors.
         let watches = if executing {
@@ -331,7 +330,7 @@ async fn stop_user_asker_emits_user_callback_failed_sse() {
     let user_id = "alice-user-id";
     let user = MessageSender::User(user_id.to_string());
     let cb = ask_callback(&pool, &user, Some(&responder.id), 30, "status?").await;
-    let (events, mut events_rx) = broadcast::channel::<SystemEvent>(64);
+    let (events, mut events_rx) = EventBus::channel(64);
 
     stop(&pool, &events, &empty_interrupt_map(), &responder.id)
         .await

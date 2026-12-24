@@ -6,8 +6,12 @@
 //! group once, *then* reap. Clean one-shot completion instead relinquishes group
 //! authority before reaping so intentionally backgrounded work can survive.
 use std::io;
+#[cfg(target_os = "linux")]
+use std::os::fd::{FromRawFd, OwnedFd};
 use std::process::Output;
 use std::time::Duration;
+#[cfg(target_os = "linux")]
+use tokio::io::unix::AsyncFd;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout};
 
@@ -92,6 +96,13 @@ impl OwnedProcess {
     }
 
     pub(crate) async fn wait_exited(&mut self) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        if !self.try_exited()? {
+            if let Some(Ok(exit)) = self.group.map(exit_notice) {
+                let _ = exit.readable().await;
+            }
+        }
+        // Elsewhere, or where pidfds are unavailable, only polling sees it.
         while !self.try_exited()? {
             tokio::time::sleep(EXIT_POLL).await;
         }
@@ -181,6 +192,20 @@ impl OwnedProcess {
     }
 }
 
+/// Turns readable once `pid` exits; neither it nor its drop reaps.
+#[cfg(target_os = "linux")]
+fn exit_notice(pid: u32) -> io::Result<AsyncFd<OwnedFd>> {
+    // SAFETY: plain syscall; the caller still owns `pid` unreaped, so the
+    // number cannot name another process.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a fresh descriptor nothing else owns.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) };
+    AsyncFd::with_interest(fd, tokio::io::Interest::READABLE)
+}
+
 fn signal_group(pid: i32) -> io::Result<()> {
     // SAFETY: only called with our private, still-unreaped leader's group.
     if unsafe { libc::kill(-pid, libc::SIGKILL) } == 0 {
@@ -250,6 +275,27 @@ mod tests {
             }
         }));
         signals
+    }
+
+    /// This runtime has no timer, so an `EXIT_POLL` sleep would panic.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn waiting_for_an_exit_neither_polls_nor_reaps() {
+        let mut runtime = tokio::runtime::Builder::new_current_thread();
+        runtime.enable_io().build().unwrap().block_on(async {
+            let mut cmd = tokio::process::Command::new("/bin/sh");
+            cmd.args(["-c", "read -r _; exit 3"])
+                .process_group(0)
+                .kill_on_drop(false)
+                .stdin(Stdio::piped());
+            let mut process = OwnedProcess::new(cmd.spawn().unwrap());
+            let (pid, stdin) = (process.id(), process.take_stdin());
+            assert!(!process.try_exited().unwrap(), "stdin holds the leader");
+            let end = async { drop(stdin) };
+            tokio::join!(process.wait_exited(), end).0.unwrap();
+            assert_eq!(process.id(), pid, "waiting must not reap");
+            assert_eq!(process.finish_capture(false).await.unwrap().code(), Some(3));
+        });
     }
 
     #[tokio::test]

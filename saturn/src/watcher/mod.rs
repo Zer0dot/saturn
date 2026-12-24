@@ -17,26 +17,17 @@ use crate::api::integrations::{derive_status, WatcherConfig};
 use crate::config::Config;
 use crate::credentials::CredentialKey;
 use crate::db::{self, SqlitePool};
-use crate::events::{self, IntegrationActor, SystemEvent};
+use crate::events::{self, EventBus, IntegrationActor, SystemEvent};
 use crate::tools::sandbox::SandboxPolicy;
 use poll::PollContext;
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard};
-use tokio::sync::broadcast;
 use tokio::task::AbortHandle;
 use tracing::{trace, warn};
 
 // A no-fire poll can change the status too; TriggerFired is not sufficient.
-async fn emit_watcher_status_change(
-    pool: &SqlitePool,
-    events: &broadcast::Sender<SystemEvent>,
-    id: &str,
-    before: &str,
-) {
-    if events.receiver_count() == 0 {
-        return;
-    }
+async fn emit_watcher_status_change(pool: &SqlitePool, events: &EventBus, id: &str, before: &str) {
     let Ok(Some(row)) = db::get_integration(pool, id).await else {
         return;
     };
@@ -198,7 +189,7 @@ impl WatcherRuntime {
     pub async fn tick(
         &self,
         pool: &SqlitePool,
-        events: &broadcast::Sender<SystemEvent>,
+        events: &EventBus,
         config: &Arc<Config>,
         sandbox: &Arc<SandboxPolicy>,
         credential_key: &Arc<CredentialKey>,
@@ -381,7 +372,7 @@ mod tests {
         let merged_models = config.merged_models();
         AppState {
             pool: pool.clone(),
-            events: broadcast::channel(64).0,
+            events: EventBus::channel(64).0,
             interrupt_map: Default::default(),
             session_key: crate::config::derive_session_key("tick-delete-session-key"),
             credential_key: Arc::new(CredentialKey::from_secret("tick-delete-test-key")),

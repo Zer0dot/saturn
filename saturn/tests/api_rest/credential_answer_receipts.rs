@@ -1,10 +1,8 @@
 use crate::common::*;
 
 use axum::http::{Method, StatusCode};
-use http_body_util::BodyExt;
 use saturn::{db, events::SystemEvent};
 use serde_json::json;
-use tower::ServiceExt;
 
 #[tokio::test]
 async fn credential_answers_publish_only_receipts_but_encrypt_the_original() {
@@ -59,13 +57,8 @@ async fn credential_answers_publish_only_receipts_but_encrypt_the_original() {
             asked.push(db::create_callback(&state.pool, callback).await.unwrap());
         }
         let callback = asked.pop().unwrap();
-        let mut events = state.events.subscribe();
-        let mut sse = app
-            .clone()
-            .oneshot(get_req("/api/v1/events", &api.cookie))
-            .await
-            .unwrap()
-            .into_body();
+        let mut tap = Tap::new(&state.events, &[&agent.id]);
+        let mut sse = SseClient::open(&api).await;
         let sentinel = "synthetic-secret-must-never-be-public-8y9z";
         let inbox = format!("/api/v1/agents/{}/inbox", agent.id);
         let message = api
@@ -93,26 +86,19 @@ async fn credential_answers_publish_only_receipts_but_encrypt_the_original() {
             assert!(!api.get(&uri).await.ok().to_string().contains(sentinel));
         }
         let mut fulfilled = false;
-        for event in drain(&mut events) {
-            assert!(!serde_json::to_string(&event).unwrap().contains(sentinel));
-            if let SystemEvent::CallbackFulfilled { id, response, .. } = event {
-                assert_eq!(id, callback.id);
-                assert_eq!(response, purpose.agent_history_hint());
+        for event in tap.drain() {
+            assert!(!event.to_string().contains(sentinel));
+            if event["type"] == "callback_fulfilled" {
+                assert_eq!(event["id"], callback.id);
+                assert_eq!(event["response"], purpose.agent_history_hint());
                 fulfilled = true;
             }
         }
         assert!(fulfilled);
-        let frame = tokio::time::timeout(std::time::Duration::from_secs(1), sse.frame())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap()
-            .into_data()
-            .unwrap();
-        let wire = String::from_utf8(frame.to_vec()).unwrap();
-        assert!(wire.contains("callback.fulfilled"));
-        assert!(wire.contains(purpose.agent_history_hint()));
-        assert!(!wire.contains(sentinel));
+        let (name, wire) = sse.next_frame().await;
+        assert_eq!(name, "callback.fulfilled");
+        assert_eq!(wire["response"], purpose.agent_history_hint());
+        assert!(!wire.to_string().contains(sentinel));
         let name = if purpose == db::CredentialPurpose::Integration {
             format!("{prefix}:{}", integration.id)
         } else {

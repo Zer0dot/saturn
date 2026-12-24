@@ -166,6 +166,9 @@ async fn a_members_only_canvas_refuses_non_members_on_every_route_and_the_event_
     ] {
         refused(call(team, Method::POST, uri, &host.bob, body).await);
     }
+    let subscriptions = "/api/v1/events/subscriptions";
+    let body = json!({"connection_id": "any", "revision": 1, "agent_ids": []});
+    refused(call(team, Method::PUT, subscriptions, &host.bob, Some(body)).await);
     get(team, "/api/v1/me", &host.ada).await.ok();
     assert_eq!(
         status(team, "/api/v1/events", &host.ada).await,

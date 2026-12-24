@@ -674,6 +674,29 @@ async fn apply_inbox_message_cascade(state: &AppState, msg: &db::Message) -> Inb
         return outcome;
     }
     outcome.callback_failed = true;
+    // Notify asker: agent → inbox message; user → SSE (no inbox); system → nothing.
+    if let MessageSender::Agent(asker_agent) = &cb.asker {
+        // Failure notices wake a mid-turn asker like priority; signal first.
+        crate::interrupt::signal(
+            &state.interrupt_map,
+            asker_agent,
+            crate::interrupt::InterruptCause::PriorityMessage,
+        );
+        let _ = db::create_message(
+            &state.pool,
+            db::NewMessage {
+                msg_type: MessageType::CallbackFailed,
+                callback_id: Some(callback_id),
+                ..db::NewMessage::new(
+                    &MessageSender::Agent(msg.to_agent.clone()),
+                    asker_agent,
+                    "Callback request message was deleted before processing",
+                )
+            },
+        )
+        .await;
+    }
+    // Wakes the dispatcher, so it must follow the asker's notice.
     events::emit(
         &state.events,
         SystemEvent::CallbackFailed {
@@ -681,40 +704,15 @@ async fn apply_inbox_message_cascade(state: &AppState, msg: &db::Message) -> Inb
             reason: "message_deleted".to_string(),
         },
     );
-    // Notify asker: agent → inbox message; user → SSE (no inbox); system → nothing.
-    match &cb.asker {
-        crate::db::MessageSender::Agent(asker_agent) => {
-            // Failure notices wake a mid-turn asker like priority; signal first.
-            crate::interrupt::signal(
-                &state.interrupt_map,
-                asker_agent,
-                crate::interrupt::InterruptCause::PriorityMessage,
-            );
-            let _ = db::create_message(
-                &state.pool,
-                db::NewMessage {
-                    msg_type: MessageType::CallbackFailed,
-                    callback_id: Some(callback_id),
-                    ..db::NewMessage::new(
-                        &MessageSender::Agent(msg.to_agent.clone()),
-                        asker_agent,
-                        "Callback request message was deleted before processing",
-                    )
-                },
-            )
-            .await;
-        }
-        crate::db::MessageSender::User(asker_user) => {
-            events::emit(
-                &state.events,
-                SystemEvent::UserCallbackFailed {
-                    callback_id: callback_id.to_string(),
-                    user_id: asker_user.clone(),
-                    reason: "message_deleted".to_string(),
-                },
-            );
-        }
-        crate::db::MessageSender::System => {}
+    if let MessageSender::User(asker_user) = &cb.asker {
+        events::emit(
+            &state.events,
+            SystemEvent::UserCallbackFailed {
+                callback_id: callback_id.to_string(),
+                user_id: asker_user.clone(),
+                reason: "message_deleted".to_string(),
+            },
+        );
     }
     if let Some(to) = cb.to_agent.as_deref() {
         if let Ok(true) = crate::lifecycle::maybe_auto_terminate_after_callback(

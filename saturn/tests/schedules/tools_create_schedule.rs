@@ -7,11 +7,10 @@ use crate::support::{
     watch_interrupt,
 };
 use saturn::db::{self, MessageSender, MessageType, Urgency};
-use saturn::events::{IntegrationActor, SystemEvent};
+use saturn::events::{EventBus, IntegrationActor, SystemEvent};
 use saturn::interrupt::InterruptCause;
 use saturn::tools::create_schedule::{parse_fire_spec, FireSpec};
 use serde_json::{json, Value};
-use tokio::sync::broadcast;
 
 fn description(tool: &str) -> String {
     let defs = saturn::tools::get_tool_definitions();
@@ -69,7 +68,7 @@ fn oneshot(message: &str, fire_at: i64) -> Value {
 #[tokio::test]
 async fn tick_fires_due_schedule() {
     let pool = test_pool().await;
-    let (events_tx, mut events_rx) = broadcast::channel(64);
+    let (events_tx, mut events_rx) = EventBus::channel(64);
     let interrupts = Default::default();
     let target = create_test_agent(&pool, "target", None).await;
     let past = now() - 60;
@@ -191,7 +190,7 @@ async fn tick_does_not_fire_future_schedule() {
 #[tokio::test]
 async fn tick_fires_oneshot_and_deletes_row() {
     let pool = test_pool().await;
-    let (events_tx, mut events_rx) = broadcast::channel(64);
+    let (events_tx, mut events_rx) = EventBus::channel(64);
     let target = create_test_agent(&pool, "target", None).await;
     let fire_at = now() - 1;
     let id = seed_due(&pool, oneshot("fire-once", fire_at), &target.id, fire_at).await;

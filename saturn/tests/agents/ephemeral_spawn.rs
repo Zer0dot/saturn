@@ -2,10 +2,9 @@
 //! auto-termination on the spawn callback only, inbox precedence and pings.
 
 use saturn::db::{self, AgentStatus, MessageSender, MessageType};
-use saturn::events::SystemEvent;
+use saturn::events::{EventBus, SystemEvent};
 use saturn::interrupt::InterruptCause;
 use sqlx::SqlitePool;
-use tokio::sync::broadcast;
 
 use crate::common::{
     agent_row, create_test_agent, create_test_callback, drain, empty_interrupt_map, terminate,
@@ -38,7 +37,7 @@ async fn spawned_child(
 
 async fn auto_terminate(
     pool: &SqlitePool,
-    events: &broadcast::Sender<SystemEvent>,
+    events: &EventBus,
     imap: &saturn::InterruptMap,
     agent_id: &str,
     callback_id: &str,
@@ -95,7 +94,7 @@ async fn auto_terminate_flag_and_spawn_callback_round_trip() {
 async fn lifecycle_terminate_emits_agent_terminated_and_is_idempotent() {
     let pool = test_pool().await;
     let agent = create_test_agent(&pool, "doomed", None).await;
-    let (tx, mut rx) = broadcast::channel::<SystemEvent>(32);
+    let (tx, mut rx) = EventBus::channel(32);
 
     let outcome = terminate(&pool, &tx, &agent.id, "ephemeral_completed").await;
     assert!(outcome.transitioned);
@@ -134,7 +133,7 @@ async fn auto_terminate_fires_only_for_a_flagged_agent_on_its_spawn_callback() {
         let (child, cb) = spawned_child(&pool, &parent, flag).await;
         let unrelated = create_test_callback(&pool, &stranger.id, Some(&child.id), 60).await;
         let callback_id = if spawn_cb { &cb.id } else { &unrelated.id };
-        let (tx, _rx) = broadcast::channel::<SystemEvent>(16);
+        let (tx, _rx) = EventBus::channel(16);
 
         let got = auto_terminate(&pool, &tx, &empty_interrupt_map(), &child.id, callback_id).await;
         assert_eq!(got, fired, "{why}");
@@ -150,7 +149,7 @@ async fn maybe_auto_terminate_is_a_clean_cut() {
     let parent = create_test_agent(&pool, "parent", None).await;
     let (child, cb) = spawned_child(&pool, &parent, true).await;
     set_status(&pool, &child.id, AgentStatus::Executing).await;
-    let (events_tx, mut events_rx) = broadcast::channel::<SystemEvent>(32);
+    let (events_tx, mut events_rx) = EventBus::channel(32);
     let imap = empty_interrupt_map();
     let mut interrupt_rx = watch_agent(&imap, &child.id);
 

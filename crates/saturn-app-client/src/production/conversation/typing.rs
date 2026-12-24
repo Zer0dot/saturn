@@ -1,4 +1,4 @@
-use super::history::History;
+use super::{handoff::Handoff, history::History};
 use crate::models::{HistoryEpoch, StreamingState, UiState};
 use dioxus::prelude::*;
 
@@ -42,6 +42,23 @@ impl Typing {
             self.visible_bytes = self.target.as_deref().unwrap_or_default().len();
         }
     }
+
+    /// Targets the agent's live text, else the text held for its final row.
+    fn follow(
+        &mut self,
+        key: (String, HistoryEpoch, u64),
+        streams: &StreamingState,
+        handoff: &Handoff,
+        enabled: bool,
+    ) {
+        let live = streams.streams.get(&key.0).map(String::as_str);
+        let target = live.or_else(|| handoff.text_for(&key.0));
+        let caught_up = streams.caught_up.get(&key.0).copied();
+        self.observe(key, target.map(str::to_owned), live.is_some(), enabled);
+        // Written before this window subscribed: never retype it.
+        self.visible_bytes = self.visible_bytes.max(caught_up.unwrap_or_default());
+    }
+
     fn pending(&self) -> bool {
         self.visible_bytes < self.target.as_deref().unwrap_or_default().len()
     }
@@ -102,19 +119,12 @@ pub(super) fn use_typing(
         }
     }
     use_effect(move || {
-        let view = history.view.read();
-        let streams = streaming.read();
-        let handoff = history.handoff.read();
-        let enabled = ui.read().typewriter_enabled;
-        let key = selected();
-        let target = streams
-            .streams
-            .get(&view.id)
-            .cloned()
-            .or_else(|| handoff.text_for(&view.id).map(str::to_owned));
-        state
-            .write()
-            .observe(key, target, streams.streams.contains_key(&view.id), enabled);
+        state.write().follow(
+            selected(),
+            &streaming.read(),
+            &history.handoff.read(),
+            ui.read().typewriter_enabled,
+        );
         let next = state.peek().text();
         if *text.peek() != next {
             text.set(next);
@@ -209,6 +219,36 @@ mod tests {
         assert_eq!(state.text().as_deref(), Some("already written 界"));
         state.observe(key(1), Some("already written 界!".into()), true, true);
         assert_eq!(state.text().as_deref(), Some("already written 界"));
+    }
+
+    #[test]
+    fn snapshot_text_shows_at_once_and_later_chunks_still_animate() {
+        let mut state = Typing::default();
+        let mut streams = StreamingState::default();
+        let ui = UiState {
+            typewriter_enabled: true,
+            typewriter_rate_cps: 30.0,
+            ..UiState::default()
+        };
+        let observe = |state: &mut Typing, streams: &StreamingState| {
+            state.follow(key(1), streams, &Handoff::default(), true);
+        };
+        streams.snapshot("b".into(), "a longer text elsewhere".into(), String::new());
+        observe(&mut state, &streams);
+        assert_eq!(state.text(), None);
+        streams.snapshot("a".into(), "so far 界".into(), String::new());
+        observe(&mut state, &streams);
+        assert_eq!(state.text().as_deref(), Some("so far 界"));
+        streams.streams.get_mut("a").unwrap().push_str(" more");
+        observe(&mut state, &streams);
+        assert_eq!(state.text().as_deref(), Some("so far 界"));
+        assert!(state.pending());
+        state.advance(0.1, &ui);
+        assert_eq!(state.text().as_deref(), Some("so far 界 mo"));
+        // A second snapshot, after a gap, never rewinds to retype.
+        streams.snapshot("a".into(), "other text".into(), String::new());
+        observe(&mut state, &streams);
+        assert_eq!(state.text().as_deref(), Some("other text"));
     }
 
     #[test]

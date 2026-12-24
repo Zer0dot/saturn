@@ -240,12 +240,11 @@ async fn sync_requires_authority_and_rejects_invalid_bounds() {
 
 #[tokio::test]
 async fn failed_history_commits_never_publish_sequence_events() {
-    use saturn::events::SystemEvent;
     let (app, pool, events) = test_app_with_events().await;
     let owner = Api::login(&app, "owner").await;
     let id = create_test_agent(&pool, "A", None).await.id;
     let seq = append(&pool, &id, None).await;
-    let mut rx = events.subscribe();
+    let mut tap = Tap::new(&events, &[&id]);
     // Deferred foreign keys fail at commit, not at the history statement.
     sqlx::raw_sql("CREATE TABLE fail_commit (ref TEXT REFERENCES agents(id) DEFERRABLE INITIALLY DEFERRED);
         CREATE TRIGGER fail_insert AFTER INSERT ON agent_history BEGIN INSERT INTO fail_commit VALUES ('missing'); END;
@@ -257,10 +256,51 @@ async fn failed_history_commits_never_publish_sequence_events() {
     let revert = json!({"from_seq":seq});
     let reverted = owner.post(&format!("{uri}/revert"), revert).await;
     reverted.is(StatusCode::INTERNAL_SERVER_ERROR);
-    for event in drain(&mut rx) {
-        assert!(!matches!(
-            event,
-            SystemEvent::AgentHistoryUpdated { .. } | SystemEvent::HistoryReverted { .. }
-        ));
-    }
+    let leaked = |event: &Value| {
+        event["type"] == "agent_history_updated" || event["type"] == "history_reverted"
+    };
+    assert!(!tap.drain().iter().any(leaked));
+    sqlx::raw_sql("DROP TRIGGER fail_insert")
+        .execute(&pool)
+        .await
+        .unwrap();
+    owner.put(&uri, json!({"title":"C"})).await.ok();
+    assert!(tap.drain().iter().any(leaked), "the tap observes rows");
+}
+
+/// A row committed before the subscription is in the next sync; one emitted
+/// after it also arrives live, under the same `seq`.
+#[tokio::test]
+async fn a_sync_after_subscribing_covers_rows_the_stream_skipped() {
+    let (app, pool, events) = test_app_with_events().await;
+    let api = Api::login(&app, "reader").await;
+    let id = create_test_agent(&pool, "A", None).await.id;
+    let message = ChatMessage::assistant("reply");
+    let commit = || db::append_history_message(&pool, &id, &message, None, Some("self"));
+    let skipped = commit().await.unwrap();
+    events.emit_history(&id, &message, "self", &skipped);
+    let racing = commit().await.unwrap();
+
+    let mut client = SseClient::open(&api).await;
+    client.subscribe(&[&id]).await.ok();
+    client.next_named("agent.stream_snapshot").await;
+    events.emit_history(&id, &message, "self", &racing);
+    let page = sync(&api, &id, json!({})).await;
+    let later = commit().await.unwrap();
+    events.emit_history(&id, &message, "self", &later);
+
+    let seqs = |rows: &[Value]| -> Vec<i64> {
+        rows.iter()
+            .map(|row| row["seq"].as_i64().unwrap())
+            .collect()
+    };
+    let live: Vec<Value> = client
+        .drain()
+        .into_iter()
+        .map(|mut event| event["entry"].take())
+        .collect();
+    let synced = page["rows"].as_array().unwrap();
+    assert_eq!(seqs(synced), [skipped.seq, racing.seq]);
+    assert_eq!(seqs(&live), [racing.seq, later.seq]);
+    assert_eq!(live[0], synced[1], "both copies are the same row");
 }

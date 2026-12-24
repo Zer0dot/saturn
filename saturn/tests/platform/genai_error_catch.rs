@@ -10,12 +10,11 @@ use axum::http::{Method, StatusCode};
 use genai::chat::ChatMessage;
 use saturn::db::{self, Agent, AgentStatus};
 use saturn::dispatcher::{halt_agent_on_llm_error, COMPACTION_HALT_MESSAGE};
-use saturn::events::SystemEvent;
+use saturn::events::{EventBus, SystemEvent};
 use sqlx::SqlitePool;
-use tokio::sync::broadcast;
 
 use crate::common::{
-    agent_row, create_test_agent, create_test_message, drain, fork, test_pool, Api, Reply,
+    agent_row, create_test_agent, create_test_message, drain, fork, test_pool, Api, Reply, Tap,
 };
 use crate::support::set_executing;
 
@@ -215,7 +214,7 @@ async fn agent_errored_sse_carries_error_message() {
     let agent = create_test_agent(&pool, "victim", None).await;
     set_executing(&pool, &agent.id).await;
 
-    let (tx, mut rx) = broadcast::channel::<SystemEvent>(16);
+    let (tx, mut rx) = EventBus::channel(16);
     let transitioned = halt_agent_on_llm_error(&pool, &tx, &agent.id, "rate limit exceeded").await;
     assert!(transitioned);
 
@@ -263,16 +262,14 @@ async fn halt_helper_filters_on_executing_and_skips_events_when_status_lost() {
     .await
     .unwrap();
 
-    let (tx, mut rx) = broadcast::channel::<SystemEvent>(16);
+    let tx = EventBus::channel(16).0;
+    let mut tap = Tap::new(&tx, &[&agent.id]);
     assert!(
         halt_agent_on_llm_error(&pool, &tx, &agent.id, "boom").await,
         "lost race still reports handled so the worker won't reset a terminated row"
     );
 
-    assert!(
-        drain(&mut rx).is_empty(),
-        "no events for a terminated agent"
-    );
+    assert!(tap.drain().is_empty(), "no events for a terminated agent");
     assert_eq!(
         agent_row(&pool, &agent.id).await.status,
         AgentStatus::Terminated,

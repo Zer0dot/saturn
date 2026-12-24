@@ -7,10 +7,9 @@ use saturn::callback_answer::{
 };
 use saturn::config::WorkspaceConfig;
 use saturn::db::{self, AgentStatus, CallbackStatus, MessageSender, MessageType};
-use saturn::events::SystemEvent;
+use saturn::events::{EventBus, SystemEvent};
 use saturn::skills::sync_wait;
 use sqlx::SqlitePool;
-use tokio::sync::broadcast;
 
 use crate::common::{
     agent_row, ask_callback, callback_row, create_test_agent, drain, fork, test_pool,
@@ -19,7 +18,7 @@ use crate::common::{
 /// Owns what an `AnswerCtx` borrows.
 struct Rig {
     pool: SqlitePool,
-    events: broadcast::Sender<SystemEvent>,
+    events: EventBus,
     workspace: WorkspaceConfig,
     interrupts: saturn::InterruptMap,
     parked: sync_wait::SyncParked,
@@ -29,7 +28,7 @@ impl Rig {
     async fn new() -> Self {
         Self {
             pool: test_pool().await,
-            events: broadcast::channel(64).0,
+            events: EventBus::channel(64).0,
             workspace: WorkspaceConfig::default(),
             interrupts: Default::default(),
             parked: sync_wait::new_parked(),

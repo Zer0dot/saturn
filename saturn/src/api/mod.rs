@@ -40,7 +40,7 @@ mod workstreams;
 
 use crate::config::ResolvedTiers;
 use crate::credentials::CredentialKey;
-use crate::events::SystemEvent;
+use crate::events::EventBus;
 use crate::mcp::McpSupervisor;
 use crate::provider_keys::ProviderKeys;
 use crate::Config;
@@ -53,6 +53,8 @@ use std::sync::{Mutex, RwLock};
 pub struct DispatcherControl {
     pub paused: bool,
     pub paused_since: Option<i64>,
+    /// Held by each scan for ready agents, and by whatever must keep one away.
+    pub scan_gate: Arc<tokio::sync::Mutex<()>>,
 }
 use axum::extract::{DefaultBodyLimit, FromRef};
 use axum::http::StatusCode;
@@ -62,14 +64,13 @@ use axum::Router;
 use axum_extra::extract::cookie::Key;
 use sqlx::SqlitePool;
 use std::sync::Arc;
-use tokio::sync::broadcast;
 
 /// Shared state for all API handlers.
 #[derive(Clone)]
 pub struct AppState {
     pub pool: SqlitePool,
     pub config: Arc<Config>,
-    pub events: broadcast::Sender<SystemEvent>,
+    pub events: EventBus,
     pub interrupt_map: InterruptMap,
     pub session_key: Key,
     pub credential_key: Arc<CredentialKey>,
@@ -460,7 +461,20 @@ pub async fn serve(state: AppState, host: &str, port: u16) {
         .await
         .expect("Failed to bind HTTP server");
     tracing::info!("HTTP API listening on http://{}", addr);
-    axum::serve(listener, router(state)).await.unwrap();
+    axum::serve(undelayed(listener), router(state))
+        .await
+        .unwrap();
+}
+
+/// Without this a small SSE frame waits for the previous one's acknowledgement.
+fn undelayed(
+    listener: tokio::net::TcpListener,
+) -> impl axum::serve::Listener<Io = tokio::net::TcpStream, Addr = std::net::SocketAddr> {
+    axum::serve::ListenerExt::tap_io(listener, |socket| {
+        if let Err(error) = socket.set_nodelay(true) {
+            tracing::warn!(%error, "could not set TCP_NODELAY");
+        }
+    })
 }
 
 async fn refresh_user_store(
@@ -475,6 +489,16 @@ async fn refresh_user_store(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn accepted_connections_send_small_frames_at_once() {
+        use axum::serve::Listener;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let _client = tokio::net::TcpStream::connect(address).await.unwrap();
+        let (socket, _) = undelayed(listener).accept().await;
+        assert!(socket.nodelay().unwrap());
+    }
 
     async fn parts(response: Response) -> (StatusCode, String, String) {
         let status = response.status();

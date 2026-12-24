@@ -13,13 +13,12 @@ use std::process::{Command, Output};
 use axum::http::StatusCode;
 use saturn::config::WorkspaceConfig;
 use saturn::db::{self, AgentStatus, CallbackStatus, MessageSender, MessageType};
-use saturn::events::SystemEvent;
+use saturn::events::{EventBus, SystemEvent};
 use saturn::interrupt::InterruptCause;
 use saturn::lifecycle::TerminateOutcome;
 use saturn::workspace::{reap_orphan_agent_dirs, reap_orphans_at_boot, remove_agent_dir};
 use sqlx::SqlitePool;
 use tempfile::TempDir;
-use tokio::sync::broadcast;
 
 use crate::common::{
     agent_row, callback_row, create_test_agent, create_test_callback, drain, empty_interrupt_map,
@@ -52,7 +51,7 @@ fn new_id() -> String {
 
 /// Terminates `id` under `ws` with no live turns, dropping its events.
 async fn terminate_in(pool: &SqlitePool, ws: &WorkspaceConfig, id: &str) -> TerminateOutcome {
-    let (events, _) = broadcast::channel(16);
+    let (events, _) = EventBus::channel(16);
     saturn::lifecycle::terminate(pool, &events, ws, &empty_interrupt_map(), id, "test")
         .await
         .unwrap()
@@ -101,7 +100,7 @@ async fn terminate_from_each_live_status_signals_terminated_once() {
         if status != AgentStatus::Idle {
             set_status(&pool, &agent.id, status.clone()).await;
         }
-        let (events, _rx) = broadcast::channel::<SystemEvent>(16);
+        let (events, _rx) = EventBus::channel(16);
         let imap = empty_interrupt_map();
         let rx = watched.then(|| watch_agent(&imap, &agent.id));
         let ws = WorkspaceConfig::default();
@@ -148,7 +147,7 @@ async fn terminate_fails_outgoing_asks_and_notifies_persistent_responder() {
     let asker = create_test_agent(&pool, "asker", None).await;
     let responder = create_test_agent(&pool, "responder", None).await;
     let cb = create_test_callback(&pool, &asker.id, Some(&responder.id), 60).await;
-    let (events_tx, mut events_rx) = broadcast::channel::<SystemEvent>(64);
+    let (events_tx, mut events_rx) = EventBus::channel(64);
 
     let outcome = saturn::lifecycle::terminate(
         &pool,
@@ -204,7 +203,7 @@ async fn terminate_reaps_workspace_when_the_agent_interrupts_itself() {
     let ws = workspace(&tmp, true);
     let dir = agent_dir(&tmp, &agent.id);
     std::fs::write(dir.join("target-bloat"), b"compilation output").unwrap();
-    let (events_tx, _events_rx) = broadcast::channel::<SystemEvent>(16);
+    let (events_tx, _events_rx) = EventBus::channel(16);
     let imap = empty_interrupt_map();
     let mut rx = watch_agent(&imap, &agent.id);
 
@@ -669,7 +668,7 @@ async fn termination_status_waits_for_restore_workspace_gate() {
     let dir = agent_dir(&tmp, &agent.id);
     std::fs::write(dir.join("old-private"), "remove me").unwrap();
     let gate = saturn::workspace::lock_agent_workspace(&agent.id).await;
-    let (events, mut rx) = broadcast::channel(32);
+    let (events, mut rx) = EventBus::channel(32);
     let interrupts = empty_interrupt_map();
     let termination =
         saturn::lifecycle::terminate(&pool, &events, &ws, &interrupts, &agent.id, "test");

@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     db,
-    events::{self, SystemEvent},
+    events::{self, EventBus},
 };
 use sqlx::SqlitePool;
 use std::{
@@ -135,7 +135,7 @@ pub(crate) struct Session {
     bytes: AtomicU64,
     artifact: Arc<tempfile::TempDir>,
     pool: SqlitePool,
-    events: tokio::sync::broadcast::Sender<SystemEvent>,
+    events: EventBus,
 }
 
 impl Session {
@@ -442,7 +442,7 @@ mod tests {
     async fn completed_result_guard_cancellation_pushes_once_and_withholds_public_output() {
         let pool = crate::test_support::pool().await;
         let agent = crate::test_support::agent(&pool, "completed-shell").await;
-        let (events, mut public) = tokio::sync::broadcast::channel(8);
+        let (events, mut public) = EventBus::channel(8);
         let session = Arc::new(Session {
             id: uuid::Uuid::new_v4().to_string(),
             call_id: "test".into(),

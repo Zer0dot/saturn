@@ -2,12 +2,12 @@
 
 use crate::common::create_test_agent;
 use saturn::db::{self, Agent, AgentStatus, Integration, Message};
-use saturn::events::SystemEvent;
+use saturn::events::EventBus;
 use saturn::interrupt::InterruptCause;
 use saturn::scheduler;
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
-use tokio::sync::{broadcast, watch};
+use tokio::sync::watch;
 
 pub fn now() -> i64 {
     chrono::Utc::now().timestamp()
@@ -77,12 +77,12 @@ pub async fn seed_due(pool: &SqlitePool, config: Value, target: &str, next_fire_
 
 /// One scheduler tick with no listeners and no executing agents.
 pub async fn tick(pool: &SqlitePool) -> usize {
-    tick_with(pool, &broadcast::channel(64).0, &Default::default()).await
+    tick_with(pool, &EventBus::channel(64).0, &Default::default()).await
 }
 
 pub async fn tick_with(
     pool: &SqlitePool,
-    events: &broadcast::Sender<SystemEvent>,
+    events: &EventBus,
     interrupts: &saturn::InterruptMap,
 ) -> usize {
     scheduler::tick(pool, events, interrupts, &Default::default())

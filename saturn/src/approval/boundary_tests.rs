@@ -1,4 +1,5 @@
 use super::*;
+use crate::events::EventBus;
 use crate::test_support::{agent, pool};
 use crate::tools::http_integration::communication_grants;
 use serde_json::json;
@@ -28,7 +29,7 @@ const WITHOUT_AUTHORITY: [&str; 17] = [
 
 struct Fixture {
     pool: SqlitePool,
-    events: broadcast::Sender<SystemEvent>,
+    events: EventBus,
     agent_id: String,
     protected: ProtectedPaths,
     judges: JudgeSource,
@@ -39,7 +40,7 @@ async fn fixture() -> Fixture {
     let agent_id = agent(&pool, "caller").await.id;
     Fixture {
         pool,
-        events: broadcast::channel(4).0,
+        events: EventBus::channel(4).0,
         agent_id,
         protected: ProtectedPaths::default(),
         judges: JudgeSource::default(),

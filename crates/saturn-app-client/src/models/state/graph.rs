@@ -1,8 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{hash_map, HashMap};
 
 use serde::{Deserialize, Serialize};
 
-use crate::models::{AgentNode, AgentStatus, Edge};
+use crate::models::{is_local, AgentNode, AgentStatus, Edge};
 
 pub type EdgeKey = (String, String);
 
@@ -10,6 +10,16 @@ pub type EdgeKey = (String, String);
 pub struct GraphState {
     pub nodes: HashMap<String, AgentNode>,
     pub edges: HashMap<EdgeKey, Edge>,
+}
+
+/// What a `/graph` read did to the live nodes.
+#[derive(Debug, Default, PartialEq)]
+pub struct Reconciled {
+    /// Agents the server no longer has, still to remove; `true` for forks.
+    pub gone: HashMap<String, bool>,
+    pub added: bool,
+    /// A live agent kept the fields of an event, so its others may be stale.
+    pub outrun: bool,
 }
 
 impl GraphState {
@@ -86,6 +96,71 @@ impl GraphState {
             current = self.nodes.get(next)?;
         }
         None
+    }
+
+    /// Folds a `/graph` read into live state. Events already changed the
+    /// `touched` agents since the read began.
+    pub fn reconcile(
+        &mut self,
+        nodes: Vec<AgentNode>,
+        touched: &HashMap<String, u64>,
+    ) -> Reconciled {
+        let live = |node: &AgentNode| node.status != AgentStatus::Terminated;
+        let settled = |node: &&AgentNode| {
+            live(node) && !is_local(&node.id) && !touched.contains_key(&node.id)
+        };
+        let held = self.nodes.values().filter(settled);
+        let mut result = Reconciled {
+            gone: held.map(|n| (n.id.clone(), n.is_ephemeral())).collect(),
+            ..Default::default()
+        };
+        let mut spawned = Vec::new();
+        for node in nodes {
+            result.gone.remove(&node.id);
+            if touched.contains_key(&node.id) {
+                result.outrun |= self.nodes.get(&node.id).is_some_and(live);
+                continue;
+            }
+            match self.nodes.entry(node.id.clone()) {
+                hash_map::Entry::Occupied(mut held) => held.get_mut().refresh(node),
+                hash_map::Entry::Vacant(slot) => {
+                    if !node.is_ephemeral() {
+                        let parent = node.parent_id.clone();
+                        spawned.extend(parent.map(|parent| (parent, node.id.clone())));
+                    }
+                    slot.insert(node);
+                    result.added = true;
+                }
+            }
+        }
+        for (parent, id) in spawned {
+            if self.nodes.contains_key(&parent) {
+                self.ensure_edge(parent, id).is_spawn = true;
+            }
+        }
+        result
+    }
+
+    /// Adds `/graph` message edges without overwriting live traffic.
+    pub fn merge_edges(&mut self, edges: Vec<Edge>) {
+        let mut rows: HashMap<EdgeKey, Edge> = HashMap::new();
+        for edge in edges {
+            // Pending fork asks follow a pair's messages as a second row.
+            let asks = edge.pending_callback_count;
+            rows.entry((edge.from.clone(), edge.to.clone()))
+                .and_modify(|row| row.pending_callback_count += asks)
+                .or_insert(edge);
+        }
+        for edge in rows.into_values() {
+            let held = self.ensure_edge(edge.from.clone(), edge.to.clone());
+            if held.message_count == 0 {
+                *held = Edge {
+                    is_spawn: held.is_spawn,
+                    pending_callbacks: std::mem::take(&mut held.pending_callbacks),
+                    ..edge
+                };
+            }
+        }
     }
 
     pub fn find_edge_mut(&mut self, from: &str, to: &str) -> Option<&mut Edge> {
@@ -317,6 +392,168 @@ mod tests {
             g.edges.keys().collect::<Vec<_>>(),
             [&("b".into(), "b".into())]
         );
+    }
+
+    #[test]
+    fn reconcile_overwrites_server_fields_and_keeps_client_ones() {
+        let mut g = graph([
+            AgentNode {
+                removal_deadline: Some(1.0),
+                interrupted: true,
+                config_loaded: true,
+                model_tier: Some("cheap".into()),
+                error_message: Some("old".into()),
+                ..node("a", Terminated)
+            },
+            AgentNode {
+                error_message: Some("rate limited".into()),
+                interrupted: true,
+                ..node("err", Errored)
+            },
+        ]);
+        let errored = AgentNode {
+            error_message: Some("no provider key".into()),
+            ..node("err", Errored)
+        };
+        let server = AgentNode {
+            title: "Renamed".into(),
+            role: Some("role".into()),
+            workstream: Some("ws".into()),
+            parent_id: Some("err".into()),
+            model: Some("m".into()),
+            avatar_path: Some("p.png".into()),
+            ..node("a", Executing)
+        };
+        let result = g.reconcile(vec![server.clone(), errored], &Default::default());
+        assert_eq!(result, Reconciled::default());
+        // A new turn ends the interrupted mark.
+        let want = AgentNode {
+            config_loaded: true,
+            model_tier: Some("cheap".into()),
+            ..server
+        };
+        assert_eq!(g.nodes["a"], want);
+        assert_eq!(
+            g.nodes["err"].error_message.as_deref(),
+            Some("no provider key")
+        );
+        g.reconcile(
+            vec![node("a", Idle), node("err", Idle)],
+            &Default::default(),
+        );
+        let want = AgentNode {
+            interrupted: true,
+            ..node("err", Idle)
+        };
+        assert_eq!(g.nodes["err"], want);
+    }
+
+    #[test]
+    fn reconcile_keeps_an_unsaved_model_pick() {
+        // Saving writes an edited binding: `None` here would clear the tier.
+        let edited = AgentNode {
+            model: Some("picked".into()),
+            model_binding_edited: true,
+            ..node("a", Idle)
+        };
+        let mut g = graph([edited.clone()]);
+        let renamed = AgentNode {
+            title: "Renamed".into(),
+            ..node("a", Idle)
+        };
+        g.reconcile(vec![renamed], &Default::default());
+        let want = AgentNode {
+            title: "Renamed".into(),
+            ..edited
+        };
+        assert_eq!(g.nodes["a"], want);
+    }
+
+    #[test]
+    fn reconcile_adds_missing_agents_and_reports_vanished_ones() {
+        let mut g = graph([
+            node("p", Idle),
+            node("local-1", Idle),
+            node("lingering", Terminated),
+            node("lost", Idle),
+            fork("lost-fork", "p", Executing),
+        ]);
+        let missing = || {
+            vec![
+                node("p", Idle),
+                spawned("child", "p"),
+                AgentNode {
+                    parent_id: Some("p".into()),
+                    ..fork("fork", "p", Executing)
+                },
+                spawned("orphan", "ghost"),
+            ]
+        };
+        let result = g.reconcile(missing(), &Default::default());
+        let lost = [("lost".to_string(), false), ("lost-fork".to_string(), true)];
+        let want = Reconciled {
+            gone: lost.into(),
+            added: true,
+            outrun: false,
+        };
+        assert_eq!(result, want);
+        assert_eq!(g.nodes["fork"].status, Executing);
+        // Only a present, persistent child gets a spawn edge.
+        let edges: Vec<_> = g.edges.iter().map(|(key, e)| (key, e.is_spawn)).collect();
+        assert_eq!(edges, [(&("p".to_string(), "child".to_string()), true)]);
+        assert!(g.nodes.contains_key("local-1") && g.nodes.contains_key("lingering"));
+    }
+
+    #[test]
+    fn events_during_a_graph_read_win_over_its_response() {
+        // Executing, spawned and terminated after the server took the snapshot.
+        let mut g = graph([
+            node("busy", Executing),
+            node("new", Idle),
+            node("lingering", Terminated),
+        ]);
+        let held = g.nodes.clone();
+        let touched = ["busy", "new", "ended", "lingering"].map(|id| (id.to_string(), 1));
+        let mut read = |ids: &[&str]| {
+            let nodes = ids.iter().map(|id| node(id, Idle)).collect();
+            let result = g.reconcile(nodes, &touched.clone().into());
+            assert!(result.gone.is_empty() && !result.added);
+            assert_eq!(g.nodes, held);
+            result.outrun
+        };
+        // An event can carry one field while a gap lost another.
+        assert!(read(&["busy", "ended", "lingering"]));
+        assert!(!read(&["ended", "lingering"]), "a termination is complete");
+    }
+
+    #[test]
+    fn graph_edges_fill_gaps_but_never_overwrite_live_traffic() {
+        let edge = |from: &str, to: &str, message_count| Edge {
+            message_count,
+            ..Edge::new(from.into(), to.into())
+        };
+        let mut g = GraphState::default();
+        g.ensure_edge("a".into(), "b".into()).message_count = 2;
+        let spawn = g.ensure_edge("p".into(), "c".into());
+        spawn.is_spawn = true;
+        spawn.pending_callbacks.insert("cb".into());
+        let asked = Edge {
+            pending_callback_count: 1,
+            ..edge("x", "y", 0)
+        };
+        g.merge_edges(vec![
+            edge("a", "b", 9),
+            edge("p", "c", 5),
+            edge("x", "y", 1),
+            asked,
+        ]);
+        let held = |from: &str, to: &str| &g.edges[&(from.to_string(), to.to_string())];
+        assert_eq!(held("a", "b").message_count, 2);
+        let both = held("x", "y");
+        assert_eq!((both.message_count, both.pending_callback_count), (1, 1));
+        let spawn = held("p", "c");
+        assert!(spawn.is_spawn && spawn.has_pending_callback());
+        assert_eq!(spawn.message_count, 5);
     }
 
     #[test]

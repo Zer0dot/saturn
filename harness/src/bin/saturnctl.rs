@@ -43,8 +43,10 @@ LIFECYCLE
 CANVAS
     spawn <title> [--role <r>] [--model <m>] [--prompt <p>]
     say <agent> <text> [--priority] [--no-wait] [--timeout <secs>] [--settle <n>]
-    watch [--until quiet] [--timeout <s>] [-n <k>] [--filter <re>] [--width <c>]
-                              Tail the SSE stream, one line per event.
+    watch [--agent <a>[,<b>...]] [--until quiet] [--timeout <s>] [-n <k>]
+          [--filter <re>] [--width <c>]
+                              Tail the SSE stream, one line per event. Stream
+                              chunks and history rows need --agent.
     state                     Agents, pending callbacks, integrations.
     history <agent> [-n <k>] [--width <c>]
     logs [-n <k>]             Tail the runtime log.
@@ -52,6 +54,13 @@ CANVAS
                               What the mock LLM was asked.
     api <METHOD> <path> [json]
                               Raw authenticated call; prints the JSON body.
+
+LOAD
+    load --api <url> --secrets <secrets.env> --mock <url> [--agents <n>]
+         [--clients <n>] [--history-tokens <n>] [--tool-ms <n>] [--model <m>]
+         [--timeout <s>] [--pid <runtime pid>]
+                              Load an already running runtime; prints one
+                              JSON line. See harness/README.md.
 
 GLOBAL
     --dir <path>              State dir. Default $SATURN_HARNESS_DIR, else
@@ -227,18 +236,26 @@ impl Args {
 
 #[path = "saturnctl/api.rs"]
 mod api;
+#[path = "saturnctl/load.rs"]
+mod load;
 use api::Api;
 
 // ------------------------------------------------------------------ process
 
-/// Kernel boot-relative start time (field 22 of `/proc/<pid>/stat`), used to
-/// tell our child from a stranger that later inherited its recycled pid.
-/// `None` off Linux, where the check degrades to a bare liveness probe.
-fn pid_start_time(pid: u32) -> Option<u64> {
+/// Field `n` of `/proc/<pid>/stat`, counted from the state after the command
+/// name. `None` off Linux.
+fn proc_stat(pid: u32, n: usize) -> Option<u64> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     // comm can hold spaces and parens; count fields after the last ')'.
     let tail = &stat[stat.rfind(')')? + 1..];
-    tail.split_whitespace().nth(19)?.parse().ok()
+    tail.split_whitespace().nth(n)?.parse().ok()
+}
+
+/// Kernel boot-relative start time, used to tell our child from a stranger
+/// that later inherited its recycled pid. `None` off Linux, where the check
+/// degrades to a bare liveness probe.
+fn pid_start_time(pid: u32) -> Option<u64> {
+    proc_stat(pid, 19)
 }
 
 fn pid_alive(pid: u32) -> bool {
@@ -565,7 +582,7 @@ async fn try_up(a: &Args, dir: PathBuf) -> Result<()> {
         );
     }
 
-    h.cookie = login(api_port).await?;
+    h.cookie = login(&h.api()).await?;
     h.save()?;
 
     outln!(
@@ -580,23 +597,25 @@ async fn try_up(a: &Args, dir: PathBuf) -> Result<()> {
     Ok(())
 }
 
-async fn login(api_port: u16) -> Result<String> {
-    let resp = reqwest::Client::new()
-        .post(format!("http://127.0.0.1:{api_port}/api/v1/login"))
+async fn login(base: &str) -> Result<String> {
+    let request = Api::new(base.to_string(), String::new())
+        .request(reqwest::Method::POST, "/api/v1/login")
         // existing: open auth 409s a taken name; hosted ignores the field.
-        .json(&json!({ "display_name": "harness", "existing": true }))
-        .send()
-        .await
-        .context("POST /login")?;
+        .json(&json!({ "display_name": "harness", "existing": true }));
+    cookie_set_by(request).await.context("POST /login")
+}
+
+/// The `name=value` of the cookie a successful `request` sets.
+async fn cookie_set_by(request: reqwest::RequestBuilder) -> Result<String> {
+    let resp = request.send().await?;
     if !resp.status().is_success() {
-        bail!("login returned {}", resp.status());
+        bail!("returned {}", resp.status());
     }
     let raw = resp
         .headers()
         .get("set-cookie")
-        .context("login sent no set-cookie")?
-        .to_str()?
-        .to_string();
+        .context("sent no set-cookie")?
+        .to_str()?;
     Ok(raw.split(';').next().unwrap_or_default().to_string())
 }
 
@@ -737,12 +756,35 @@ async fn cmd_say(a: &Args, api: &Api) -> Result<()> {
     Ok(())
 }
 
+/// Subscribes the stream that `reset` opened to `agents`' detail events. Each
+/// call for one stream needs a higher `revision`.
+async fn subscribe(api: &Api, reset: &Value, revision: u64, agents: &[String]) -> Result<()> {
+    let body = json!({
+        "connection_id": reset["connection_id"], "revision": revision, "agent_ids": agents,
+    });
+    let path = "/api/v1/events/subscriptions";
+    let reply = api.call(reqwest::Method::PUT, path, Some(body)).await?;
+    let accepted = reply["agent_ids"].as_array().cloned().unwrap_or_default();
+    match agents.iter().find(|id| !accepted.contains(&json!(id))) {
+        Some(missing) => bail!("the runtime did not subscribe agent {missing}"),
+        None => Ok(()),
+    }
+}
+
 /// Tail `/events`. Stops on `-n`, on `--until quiet`, or at `--timeout`;
 /// the timeout is the backstop, so an idle canvas can't hang the caller.
 async fn cmd_watch(a: &Args, api: &Api) -> Result<()> {
     use futures_util::StreamExt;
 
-    a.reject_unknown_flags(&["--until", "--timeout", "-n", "--filter", "--width", "--dir"])?;
+    a.reject_unknown_flags(&[
+        "--agent",
+        "--until",
+        "--timeout",
+        "-n",
+        "--filter",
+        "--width",
+        "--dir",
+    ])?;
     if let Some(stray) = a.positional.first() {
         bail!("`watch` takes no positional arguments; got {stray:?}");
     }
@@ -776,6 +818,15 @@ async fn cmd_watch(a: &Args, api: &Api) -> Result<()> {
         // Silently ignoring an unknown value reads as "it watched nothing".
         Some(other) => bail!("--until {other:?} is not supported; the only value is `quiet`"),
     };
+
+    let mut agents = Vec::new();
+    for agent in a.get("--agent").into_iter().flat_map(|v| v.split(',')) {
+        // Every id starts with "", so a one-agent canvas would match it.
+        if agent.is_empty() {
+            bail!("--agent needs agent ids or titles separated by commas");
+        }
+        agents.push(api.resolve_agent(agent).await?);
+    }
 
     let deadline = Instant::now() + timeout;
     let resp = match tokio::time::timeout_at(
@@ -818,7 +869,7 @@ async fn cmd_watch(a: &Args, api: &Api) -> Result<()> {
     };
     tokio::pin!(quiet);
 
-    let stop = loop {
+    let stop = 'tail: loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if let Some(stop) = saturn_harness::watch::next_stop(shown, max, remaining.is_zero()) {
             break stop;
@@ -836,18 +887,32 @@ async fn cmd_watch(a: &Args, api: &Api) -> Result<()> {
             chunk = tokio::time::timeout(remaining, body.next()) => {
                 let chunk = match chunk {
                     Ok(Some(c)) => c.context("reading the SSE stream")?,
-                    // The runtime ends the stream on a lagging subscriber to
-                    // force a resync, so EOF means events were missed.
                     Ok(None) => break Stop::StreamEnded { received },
                     Err(_) => break Stop::Timeout,
                 };
-                let mut lost = false;
                 for frame in parser.push(&chunk)? {
-                    received += 1;
-                    // Parsed before filtering: the runtime emits a literal
-                    // `data: error` frame when an event fails to serialize,
-                    // and a filter must not hide a genuinely lost event.
+                    // Parsed before filtering: a filter must not hide a
+                    // corrupt event.
                     let parsed = serde_json::from_str::<Value>(&frame.data);
+                    match (frame.name.as_str(), &parsed) {
+                        ("stream.reset", Ok(reset)) if reset["reason"] == "connected" => {
+                            if !agents.is_empty() {
+                                let subscribed = subscribe(api, reset, 1, &agents);
+                                tokio::time::timeout_at(deadline.into(), subscribed)
+                                    .await
+                                    .context("timed out subscribing to --agent")??;
+                            }
+                            continue;
+                        }
+                        ("stream.reset", _) => break 'tail Stop::Lagged { received },
+                        // Answers the subscription; nothing is streaming yet.
+                        ("agent.stream_snapshot", Ok(live))
+                            if live["content"] == "" && live["reasoning"] == "" =>
+                        {
+                            continue;
+                        }
+                        _ => received += 1,
+                    }
                     if parsed.is_ok() && filter.as_ref().is_some_and(|r| !r.is_match(&frame.name)) {
                         continue;
                     }
@@ -859,17 +924,13 @@ async fn cmd_watch(a: &Args, api: &Api) -> Result<()> {
                                 frame.name,
                                 render::clip(&frame.data, width)
                             );
-                            lost = true;
-                            break;
+                            break 'tail Stop::Unparseable;
                         }
                     }
                     shown += 1;
                     if max.is_some_and(|m| shown >= m) {
                         break;
                     }
-                }
-                if lost {
-                    break Stop::Unparseable;
                 }
             }
         }
@@ -1022,6 +1083,7 @@ async fn main() -> Result<()> {
         "up" => return cmd_up(&args, dir).await,
         "down" => return cmd_down(&args, dir),
         "status" => return cmd_status(dir),
+        "load" => return load::run(&args).await,
         _ => {}
     }
 

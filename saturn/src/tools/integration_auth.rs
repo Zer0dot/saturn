@@ -2,14 +2,13 @@
 
 use super::{Args, ToolContext, ToolOut, ToolResult};
 use crate::db::{self, DetachOutcome};
-use crate::events::{self, IntegrationActor, SystemEvent};
+use crate::events::{self, EventBus, IntegrationActor, SystemEvent};
 use serde_json::{json, Map, Value};
 use std::future::Future;
-use tokio::sync::broadcast;
 
 pub(super) async fn request_integration_credential(
     pool: &sqlx::SqlitePool,
-    events: &broadcast::Sender<SystemEvent>,
+    events: &EventBus,
     agent_id: &str,
     agent_title: &str,
     integration_id: &str,
@@ -179,7 +178,7 @@ pub async fn reap_unreferenced_credentials_for_integration(
 /// Creates an integration attached to `new.agent_id`, then announces it.
 pub async fn create_attached_integration(
     pool: &sqlx::SqlitePool,
-    events: &broadcast::Sender<SystemEvent>,
+    events: &EventBus,
     new: db::NewAttachedIntegration<'_>,
     by: IntegrationActor,
 ) -> Result<db::Integration, sqlx::Error> {
@@ -199,7 +198,7 @@ pub async fn create_attached_integration(
 /// Runtime handles every integration delete path needs for teardown.
 pub struct TeardownHandles<'a> {
     pub pool: &'a sqlx::SqlitePool,
-    pub events: &'a broadcast::Sender<SystemEvent>,
+    pub events: &'a EventBus,
     pub watcher: &'a crate::watcher::WatcherRuntime,
     pub mcp: &'a crate::mcp::McpSupervisor,
     pub credential_key: &'a crate::credentials::CredentialKey,
@@ -437,7 +436,7 @@ mod tests {
     #[tokio::test]
     async fn credential_callback_row_and_ordered_events_share_identity() {
         let pool = pool().await;
-        let (events, mut received) = broadcast::channel(4);
+        let (events, mut received) = EventBus::channel(4);
         let question = "Provide the credential";
         for purpose in [
             db::CredentialPurpose::Integration,
@@ -504,7 +503,7 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        let (events, mut received) = broadcast::channel(4);
+        let (events, mut received) = EventBus::channel(4);
         let result = request_integration_credential(
             &pool,
             &events,

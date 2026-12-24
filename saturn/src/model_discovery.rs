@@ -3,13 +3,12 @@
 //! Discovered ids extend the dispatchable registry and seed per-model
 //! context limits; a failed refresh always keeps the previous set.
 
-use crate::events::{self, SystemEvent};
+use crate::events::{self, EventBus, SystemEvent};
 use crate::provider_keys::ProviderName;
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, RwLock};
-use tokio::sync::broadcast;
 
 /// Upper bound on pagination follow-through; exceeding it aborts the refresh.
 const MAX_PAGES: usize = 32;
@@ -714,7 +713,7 @@ pub async fn refresh_provider_models(
     base_url: &str,
     api_key: &str,
     store: &Arc<RwLock<DiscoveredModels>>,
-    events: &broadcast::Sender<SystemEvent>,
+    events: &EventBus,
 ) -> Result<bool, String> {
     let _serialized = match refresh_lock(provider) {
         Some(lock) => Some(lock.lock().await),
@@ -863,7 +862,7 @@ pub async fn init_discovered_models(
     pool: &SqlitePool,
     config: &crate::config::Config,
     provider_keys: &Arc<RwLock<crate::provider_keys::ProviderKeys>>,
-    events: &broadcast::Sender<SystemEvent>,
+    events: &EventBus,
 ) -> Result<Arc<RwLock<DiscoveredModels>>, sqlx::Error> {
     let store = Arc::new(RwLock::new(crate::db::get_discovered_models(pool).await?));
     for &provider in DISCOVERY_PROVIDERS {

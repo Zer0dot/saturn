@@ -845,6 +845,20 @@ mod tests {
     }
 
     #[test]
+    fn shipped_configs_leave_the_pool_size_to_the_default() {
+        for shipped in [
+            include_str!("../../saturn.toml"),
+            include_str!("../../saturn.docker.toml"),
+        ] {
+            let source = config::File::from_str(shipped, config::FileFormat::Toml);
+            let config = config::Config::builder().add_source(source);
+            let config = config.build().unwrap();
+            assert!(config.get_string("database.path").is_ok());
+            assert!(config.get_int("database.max_connections").is_err());
+        }
+    }
+
+    #[test]
     fn toml_and_env_max_connections_override_the_default() {
         let toml = || {
             config::Config::builder().add_source(config::File::from_str(

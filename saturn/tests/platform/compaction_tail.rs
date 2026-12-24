@@ -7,9 +7,8 @@ use crate::common::{
 use genai::chat::{ChatMessage, ChatRole};
 use saturn::context::{count_history_tokens, force_truncate_to_budget, format_summary_message};
 use saturn::db;
-use saturn::events::SystemEvent;
+use saturn::events::{EventBus, SystemEvent};
 use sqlx::SqlitePool;
-use tokio::sync::broadcast;
 
 /// Produces ~`approx_tokens` of text (cl100k_base ~1 token/word for ASCII).
 fn padding(approx_tokens: usize) -> String {
@@ -54,7 +53,7 @@ async fn texts(pool: &SqlitePool, agent_id: &str) -> Vec<String> {
 }
 
 async fn truncate(pool: &SqlitePool, agent_id: &str, budget: usize) -> usize {
-    force_truncate_to_budget(pool, agent_id, budget, &broadcast::channel(8).0)
+    force_truncate_to_budget(pool, agent_id, budget, &EventBus::channel(8).0)
         .await
         .unwrap()
 }
@@ -211,7 +210,7 @@ async fn force_truncate_announces_the_history_it_invalidated() {
         &users(&vec![padding(1_000); 4]),
     )
     .await;
-    let (tx, mut rx) = broadcast::channel(16);
+    let (tx, mut rx) = EventBus::channel(16);
 
     force_truncate_to_budget(&pool, &agent.id, 2_000, &tx)
         .await

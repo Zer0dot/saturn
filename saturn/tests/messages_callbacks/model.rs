@@ -12,9 +12,8 @@ use saturn::db::{self, MessageSender, MessageType, SqlitePool, Urgency};
 use saturn::dispatcher::{
     available_dispatch_slots, claim_dispatch_turn, ping::build_ping_payload, select_dispatch_batch,
 };
-use saturn::events::SystemEvent;
+use saturn::events::EventBus;
 use saturn::skills::sync_wait;
-use tokio::sync::broadcast;
 
 use crate::common::{create_test_agent, empty_interrupt_map, scalar, test_pool};
 
@@ -271,7 +270,7 @@ impl Model {
 
 struct Real {
     pool: SqlitePool,
-    events: broadcast::Sender<SystemEvent>,
+    events: EventBus,
     workspace: WorkspaceConfig,
     interrupt_map: saturn::InterruptMap,
     sync_parked: sync_wait::SyncParked,
@@ -310,7 +309,7 @@ impl Harness {
         for i in 0..AGENTS {
             agent_ids.push(create_test_agent(&pool, &format!("a{i}"), None).await.id);
         }
-        let (events, _) = broadcast::channel(1024);
+        let (events, _) = EventBus::channel(1024);
         let workspace = WorkspaceConfig {
             enabled: false,
             ..WorkspaceConfig::default()

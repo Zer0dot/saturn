@@ -1,13 +1,10 @@
-//! Rail loaders: the user's send-ordered Recent (`GET /me/recent`) and the
-//! canvas wait graph (`GET /work`) for the Work Map. SSE keeps both live
-//! (see `net/sse`); refetch when they go stale or the session changes.
+//! Loads the canvas wait graph (`GET /work`) for the Work Map. SSE keeps it
+//! live (see `net/sse`); refetch when it goes stale or the session changes.
 
 use crate::models::{CurrentUserState, RecentSendsState, WorkState};
 use dioxus::prelude::*;
 use saturn_app_client::work_graph::FetchTicket;
 
-/// Server rows fetched; the rail shows the first five that resolve to live agents.
-const RECENT_FETCH_LIMIT: u32 = 20;
 /// Coalesces bursts of `callback.created` / `agent.ask_agent` into one `/work` read.
 const WORK_REFETCH_DEBOUNCE_MS: u32 = 250;
 
@@ -29,27 +26,11 @@ impl Drop for PendingWork {
 
 pub(super) fn use_rail_data() -> Vec<String> {
     let current_user = use_context::<Signal<CurrentUserState>>();
-    let mut recent = use_context::<Signal<RecentSendsState>>();
+    let recent = use_context::<Signal<RecentSendsState>>();
     let mut work = use_context::<Signal<WorkState>>();
-    // Memos, not the signals: the loaders write these signals and must not
-    // re-trigger themselves.
-    let recent_stale = use_memo(move || recent.read().stale);
+    // A memo, not the signal: the loader must not re-trigger itself.
     let work_stale = use_memo(move || work.read().stale);
     let session = use_memo(move || super::navigation::authenticated_user(&current_user.read()));
-
-    use_effect(move || {
-        let _stale = recent_stale();
-        let Some(user_id) = session() else {
-            return;
-        };
-        let ticket = recent.write().begin_fetch(&user_id);
-        spawn(async move {
-            if let Ok(rows) = crate::net::api::fetch_recent_sends(RECENT_FETCH_LIMIT).await {
-                let agents = rows.into_iter().map(|row| row.agent_id).collect();
-                recent.write().apply_fetch(ticket, &user_id, agents);
-            }
-        });
-    });
 
     use_effect(move || {
         let stale = work_stale();

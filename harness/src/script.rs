@@ -71,19 +71,53 @@ fn validate_reply(r: &Reply, what: &str) -> Result<()> {
     Ok(())
 }
 
+/// `n` common words, each one cl100k token once joined by single spaces.
+pub fn synthetic_text(n: usize) -> String {
+    const WORDS: [&str; 10] = [
+        "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+    ];
+    WORDS
+        .into_iter()
+        .cycle()
+        .take(n)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// A `bash` call printing exactly `bytes` bytes, newline included. Plain
+/// `echo` words, so the runtime's default approval rules allow it unjudged.
+fn echo_call(bytes: usize) -> ToolCall {
+    let text: String = (1..bytes)
+        .map(|i| {
+            if i % 100 == 0 && i + 1 < bytes {
+                ' '
+            } else {
+                'x'
+            }
+        })
+        .collect();
+    ToolCall {
+        name: "bash".to_string(),
+        arguments: serde_json::json!({ "command": format!("echo {text}") }).to_string(),
+    }
+}
+
 /// Build one outcome from a turn's raw fields. `status` and reply content are
 /// mutually exclusive — a turn that set both would silently discard one.
-fn build_outcome(
-    status: Option<u16>,
-    body: Option<String>,
-    text: Option<String>,
-    tool_calls: Vec<ToolCall>,
-    what: &str,
-) -> Result<Outcome> {
-    let has_reply = text.is_some() || !tool_calls.is_empty();
-    match status {
+fn build_outcome(turn: RawTurn, what: &str) -> Result<Outcome> {
+    let mut reply = Reply {
+        text: turn.text,
+        tool_calls: turn.tool_calls,
+    };
+    if let Some(tokens) = turn.reply_tokens {
+        if reply.text.replace(synthetic_text(tokens)).is_some() {
+            bail!("{what}: `reply_tokens` cannot be combined with `text`");
+        }
+    }
+    reply.tool_calls.extend(turn.output_bytes.map(echo_call));
+    match turn.status {
         Some(s) => {
-            if has_reply {
+            if reply.text.is_some() || !reply.tool_calls.is_empty() {
                 bail!("{what}: `status` cannot be combined with `text`/`tool_calls`");
             }
             // 4xx/5xx only: a 2xx isn't a failure at all (it would ship the
@@ -93,14 +127,13 @@ fn build_outcome(
             }
             Ok(Outcome::Error {
                 status: s,
-                body: body.unwrap_or_else(|| default_error_body(s)),
+                body: turn.body.unwrap_or_else(|| default_error_body(s)),
             })
         }
         None => {
-            if body.is_some() {
+            if turn.body.is_some() {
                 bail!("{what}: `body` only applies alongside `status`");
             }
-            let reply = Reply { text, tool_calls };
             validate_reply(&reply, what)?;
             Ok(Outcome::Reply(reply))
         }
@@ -118,8 +151,12 @@ struct RawTurn {
     #[serde(default)]
     repeat: bool,
     text: Option<String>,
+    /// Synthetic text of this many tokens, in place of `text`.
+    reply_tokens: Option<usize>,
     #[serde(default)]
     tool_calls: Vec<ToolCall>,
+    /// Adds a `bash` call that prints this many bytes.
+    output_bytes: Option<usize>,
     /// Fail the request with this HTTP status instead of answering.
     status: Option<u16>,
     body: Option<String>,
@@ -128,22 +165,12 @@ struct RawTurn {
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct RawScript {
+    tool_rounds: Option<usize>,
     #[serde(default)]
     turn: Vec<RawTurn>,
-    #[serde(default)]
-    default: Option<RawDefault>,
-}
-
-/// `[default]` takes the same shape as a turn, minus the guards — so an
-/// exhausted script can fail every later request, not just answer.
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct RawDefault {
-    text: Option<String>,
-    #[serde(default)]
-    tool_calls: Vec<ToolCall>,
-    status: Option<u16>,
-    body: Option<String>,
+    /// A turn without guards, so an exhausted script can fail every later
+    /// request, not just answer.
+    default: Option<RawTurn>,
 }
 
 struct CompiledTurn {
@@ -164,45 +191,53 @@ struct CompiledTurn {
 pub struct Script {
     turns: Vec<CompiledTurn>,
     default: Outcome,
+    /// Once a conversation's tool loop has this many finished rounds, replies
+    /// drop their tool calls. Counted per request, never consumed.
+    pub tool_rounds: Option<usize>,
 }
 
 impl Script {
     pub fn parse(src: &str) -> Result<Self> {
         let raw: RawScript = toml::from_str(src).context("script is not valid TOML")?;
         let mut turns = Vec::with_capacity(raw.turn.len());
-        for (i, t) in raw.turn.into_iter().enumerate() {
-            let n = i + 1;
-            let outcome =
-                build_outcome(t.status, t.body, t.text, t.tool_calls, &format!("turn {n}"))?;
-            let compile = |p: Option<String>, which: &str| -> Result<Option<Regex>> {
+        for (i, turn) in raw.turn.into_iter().enumerate() {
+            let what = format!("turn {}", i + 1);
+            let compile = |p: Option<&str>, which: &str| -> Result<Option<Regex>> {
                 p.map(|p| {
                     // Prompts are multi-line, so `^`/`$` anchor per line. `.`
                     // deliberately stops at a newline; use `(?s)` to cross one.
-                    regex::RegexBuilder::new(&p)
+                    regex::RegexBuilder::new(p)
                         .multi_line(true)
                         .build()
-                        .with_context(|| format!("turn {n}: bad {which} regex {p:?}"))
+                        .with_context(|| format!("{what}: bad {which} regex {p:?}"))
                 })
                 .transpose()
             };
             turns.push(CompiledTurn {
-                user: compile(t.match_user, "match_user")?,
-                system: compile(t.match_system, "match_system")?,
-                repeat: t.repeat,
-                outcome,
+                user: compile(turn.match_user.as_deref(), "match_user")?,
+                system: compile(turn.match_system.as_deref(), "match_system")?,
+                repeat: turn.repeat,
+                outcome: build_outcome(turn, &what)?,
                 consumed: false,
             });
         }
         let default = match raw.default {
+            Some(d) if d.match_user.is_some() || d.match_system.is_some() || d.repeat => {
+                bail!("[default] answers unconditionally; it takes no guards or `repeat`")
+            }
             // `[default]` answers as often as the script falls through, so it
             // gets the same shape checks a turn does.
-            Some(d) => build_outcome(d.status, d.body, d.text, d.tool_calls, "[default]")?,
+            Some(d) => build_outcome(d, "[default]")?,
             None => Outcome::Reply(Reply {
                 text: Some("Done.".to_string()),
                 tool_calls: Vec::new(),
             }),
         };
-        Ok(Self { turns, default })
+        Ok(Self {
+            turns,
+            default,
+            tool_rounds: raw.tool_rounds,
+        })
     }
 
     pub fn load(path: &std::path::Path) -> Result<Self> {
@@ -556,6 +591,54 @@ mod tests {
             "claimed once"
         );
         assert_eq!(s.next_reply("agent two", "go").text.unwrap(), "fallback");
+    }
+
+    #[test]
+    fn synthetic_turns_expand_to_the_requested_sizes() {
+        let mut s = Script::parse("[default]\nreply_tokens = 12\noutput_bytes = 250").unwrap();
+        let reply = s.next_reply("", "");
+        let text = reply.text.unwrap();
+        assert_eq!(text.split(' ').count(), 12);
+        assert!(text.ends_with("ten one two"), "got {text}");
+
+        let args: serde_json::Value = serde_json::from_str(&reply.tool_calls[0].arguments).unwrap();
+        let printed = args["command"].as_str().unwrap().strip_prefix("echo ");
+        assert_eq!(printed.unwrap().len() + 1, 250, "echo adds the newline");
+        for bytes in [1, 2, 100, 101, 102] {
+            let args = echo_call(bytes).arguments;
+            let args: serde_json::Value = serde_json::from_str(&args).unwrap();
+            let printed = &args["command"].as_str().unwrap()["echo ".len()..];
+            assert_eq!(
+                printed.trim_end().len() + 1,
+                bytes,
+                "echo trims edge spaces"
+            );
+        }
+    }
+
+    #[test]
+    fn synthetic_keys_reject_the_same_conflicts_as_spelled_out_replies() {
+        for (src, expected) in [
+            ("reply_tokens = 3\ntext = \"hi\"", "with `text`"),
+            ("reply_tokens = 3\nstatus = 500", "cannot be combined"),
+            ("output_bytes = 3\nstatus = 500", "cannot be combined"),
+            ("reply_tokens = 0", "non-empty"),
+        ] {
+            let err = err_of(Script::parse(&format!("[[turn]]\n{src}")));
+            assert!(err.contains(expected), "{src}: got {err}");
+        }
+    }
+
+    #[test]
+    fn the_default_takes_no_guards() {
+        for guard in [
+            "match_user = \"x\"",
+            "match_system = \"x\"",
+            "repeat = true",
+        ] {
+            let err = err_of(Script::parse(&format!("[default]\ntext = \"hi\"\n{guard}")));
+            assert!(err.contains("no guards"), "{guard}: got {err}");
+        }
     }
 
     fn err_of(r: Result<Script>) -> String {

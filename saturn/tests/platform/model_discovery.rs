@@ -7,7 +7,7 @@ use axum::http::StatusCode;
 use saturn::api::AppState;
 use saturn::config::Config;
 use saturn::db;
-use saturn::events::SystemEvent;
+use saturn::events::{EventBus, SystemEvent};
 use saturn::model_discovery::{
     fetch_anthropic_models, fetch_deepseek_models, fetch_gemini_models, fetch_openai_models,
     find_discovered_for_model, id_matches_model, refresh_provider_models, DiscoveredModel,
@@ -206,14 +206,14 @@ fn config_for(provider: ProviderName, url: &str) -> Config {
 struct Rig {
     pool: SqlitePool,
     store: Arc<RwLock<Vec<DiscoveredModel>>>,
-    events: broadcast::Sender<SystemEvent>,
+    events: EventBus,
     rx: broadcast::Receiver<SystemEvent>,
 }
 
 impl Rig {
     /// `previous` in the store only.
     async fn new(previous: Vec<DiscoveredModel>) -> Self {
-        let (events, rx) = broadcast::channel(64);
+        let (events, rx) = EventBus::channel(64);
         Self {
             pool: test_pool().await,
             store: Arc::new(RwLock::new(previous)),

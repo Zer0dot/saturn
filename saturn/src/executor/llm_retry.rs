@@ -1,11 +1,11 @@
 //! Shared, interruptible retry budget for provider calls and compaction.
 
 use crate::db::{self, SqlitePool};
-use crate::events::{self, SystemEvent};
+use crate::events::{self, EventBus, SystemEvent};
 use crate::interrupt::InterruptCause;
 use rand::Rng;
 use std::time::Duration;
-use tokio::sync::{broadcast, watch};
+use tokio::sync::watch;
 use tracing::warn;
 
 use super::ExecutorError;
@@ -196,7 +196,7 @@ pub const MAX_AUTOMATIC_RETRIES: u32 = 3;
 /// notice per reconnecting episode; give-up notices are unconditional.
 pub async fn note_api_error(
     pool: &SqlitePool,
-    events_tx: &broadcast::Sender<SystemEvent>,
+    events_tx: &EventBus,
     agent_id: &str,
     detail: &str,
     retrying: bool,
@@ -208,9 +208,7 @@ pub async fn note_api_error(
     };
     let row = genai::chat::ChatMessage::system(text);
     match db::append_history_message(pool, agent_id, &row, None, Some("system")).await {
-        Ok(appended) => {
-            super::utilities::emit_history_entry(events_tx, agent_id, &row, "system", &appended)
-        }
+        Ok(appended) => events_tx.emit_history(agent_id, &row, "system", &appended),
         Err(e) => warn!(agent_id, error = %e, "failed to persist provider-error notice"),
     }
     events::emit(
@@ -249,7 +247,7 @@ impl RetryState {
     pub(super) async fn observe_stream(
         &mut self,
         pool: &SqlitePool,
-        events: &broadcast::Sender<SystemEvent>,
+        events: &EventBus,
         agent_id: &str,
         event: &genai::chat::ChatStreamEvent,
     ) {
@@ -258,12 +256,7 @@ impl RetryState {
         }
     }
 
-    async fn progress(
-        &mut self,
-        pool: &SqlitePool,
-        events: &broadcast::Sender<SystemEvent>,
-        agent_id: &str,
-    ) {
+    async fn progress(&mut self, pool: &SqlitePool, events: &EventBus, agent_id: &str) {
         if self.entered_reconnecting {
             exit_reconnecting(pool, events, agent_id).await;
             self.entered_reconnecting = false;
@@ -272,21 +265,13 @@ impl RetryState {
 }
 
 /// CAS Executing→Reconnecting + SSE.
-pub async fn enter_reconnecting(
-    pool: &SqlitePool,
-    events_tx: &broadcast::Sender<SystemEvent>,
-    agent_id: &str,
-) {
+pub async fn enter_reconnecting(pool: &SqlitePool, events_tx: &EventBus, agent_id: &str) {
     use db::AgentStatus::{Executing, Reconnecting};
     transition(pool, events_tx, agent_id, Executing, Reconnecting).await;
 }
 
 /// CAS Reconnecting→Executing + SSE.
-pub async fn exit_reconnecting(
-    pool: &SqlitePool,
-    events_tx: &broadcast::Sender<SystemEvent>,
-    agent_id: &str,
-) {
+pub async fn exit_reconnecting(pool: &SqlitePool, events_tx: &EventBus, agent_id: &str) {
     use db::AgentStatus::{Executing, Reconnecting};
     transition(pool, events_tx, agent_id, Reconnecting, Executing).await;
 }
@@ -295,7 +280,7 @@ pub async fn exit_reconnecting(
 /// never killing the turn.
 async fn transition(
     pool: &SqlitePool,
-    events_tx: &broadcast::Sender<SystemEvent>,
+    events_tx: &EventBus,
     agent_id: &str,
     from: db::AgentStatus,
     to: db::AgentStatus,
@@ -344,7 +329,7 @@ impl RetryScope {
 
 pub(crate) async fn retry_operation<T, E, F, Fut>(
     pool: &SqlitePool,
-    events: &broadcast::Sender<SystemEvent>,
+    events: &EventBus,
     agent_id: &str,
     state: &mut RetryState,
     interrupt_rx: &mut watch::Receiver<Option<InterruptCause>>,
@@ -385,7 +370,7 @@ where
 
 pub async fn llm_failure_backoff(
     pool: &SqlitePool,
-    events_tx: &broadcast::Sender<SystemEvent>,
+    events_tx: &EventBus,
     agent_id: &str,
     err: genai::Error,
     state: &mut RetryState,
@@ -412,7 +397,7 @@ pub async fn llm_failure_backoff(
 
 pub(crate) async fn failure_backoff<E: std::fmt::Display>(
     pool: &SqlitePool,
-    events_tx: &broadcast::Sender<SystemEvent>,
+    events_tx: &EventBus,
     agent_id: &str,
     err: E,
     state: &mut RetryState,
@@ -462,8 +447,8 @@ mod tests {
     async fn fixture() -> (
         SqlitePool,
         db::Agent,
-        broadcast::Sender<SystemEvent>,
-        broadcast::Receiver<SystemEvent>,
+        EventBus,
+        tokio::sync::broadcast::Receiver<SystemEvent>,
         RetryState,
     ) {
         let pool = crate::test_support::pool().await;
@@ -471,13 +456,14 @@ mod tests {
         use db::AgentStatus::{Executing, Idle};
         let executing = db::transition_agent_status(&pool, &agent.id, Idle, Executing).await;
         assert!(executing.unwrap());
-        let (tx, rx) = broadcast::channel(64);
+        let (tx, rx) = EventBus::channel(64);
         (pool, agent, tx, rx, RetryState::default())
     }
 
     #[tokio::test]
     async fn notice_lands_as_a_system_row_the_fork_cannot_answer_with() {
         let (pool, agent, tx, _rx, _) = fixture().await;
+        let tap = crate::test_support::tap(&tx, &agent.id).await;
         note_api_error(&pool, &tx, &agent.id, "503 UNAVAILABLE", true).await;
 
         let rows = db::get_history_entries(&pool, &agent.id, 10, 0, db::HistoryOrder::Asc)
@@ -488,6 +474,9 @@ mod tests {
         let text = last.to_string();
         assert!(text.contains("503 UNAVAILABLE"), "provider detail: {text}");
         assert!(text.contains("Retrying"), "retry framing: {text}");
+        let live = &crate::test_support::queued(&tap)[0];
+        assert_eq!(live["type"], "agent_history_updated");
+        assert_eq!(live["entry"], *last, "the live row is the stored one");
     }
 
     #[tokio::test]
@@ -680,7 +669,7 @@ mod tests {
     #[tokio::test]
     async fn every_latched_control_prevents_safe_operation_dispatch() {
         let pool = crate::test_support::pool().await;
-        let (events, _rx) = broadcast::channel(8);
+        let (events, _rx) = EventBus::channel(8);
         for cause in [
             InterruptCause::OperatorStop,
             InterruptCause::Terminated,

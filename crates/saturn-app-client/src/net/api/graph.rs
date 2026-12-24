@@ -19,12 +19,10 @@ pub struct GraphNodeData {
     pub workstream: Option<String>,
     pub parent_id: Option<String>,
     pub ephemeral_parent_id: Option<String>,
-    /// Populated when `status == "errored"`; persisted so late-arriving clients
-    /// see the banner without the live `agent.errored` SSE event.
-    pub error_message: Option<String>,
     pub avatar_path: Option<String>,
     /// Per-agent model override; absent means the default tier applies.
     pub model: Option<String>,
+    pub error_message: Option<String>,
 }
 
 impl From<GraphNodeData> for AgentNode {
@@ -38,8 +36,8 @@ impl From<GraphNodeData> for AgentNode {
             parent_id: data.parent_id,
             ephemeral_parent_id: data.ephemeral_parent_id,
             model: data.model,
-            error_message: data.error_message,
             avatar_path: data.avatar_path,
+            error_message: data.error_message,
             ..Default::default()
         }
     }

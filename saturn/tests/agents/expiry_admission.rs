@@ -5,6 +5,7 @@ use crate::common::{
 use crate::support::watch_agent;
 
 use saturn::db::{self, AgentStatus, CallbackStatus, MessageSender, Urgency};
+use saturn::events::EventBus;
 
 async fn expire(pool: &db::SqlitePool, agent: &db::Agent) {
     let sql = "UPDATE agents SET last_activity = 0, idle_timeout_secs = 1 WHERE id = ?";
@@ -79,7 +80,7 @@ async fn stale_expiry_scan_rechecks_every_eligibility_condition() {
                 exec(&pool, &sql, &[&agent.id]).await;
             }
         }
-        let (events, mut observed) = tokio::sync::broadcast::channel(16);
+        let (events, mut observed) = EventBus::channel(16);
         let interrupts = empty_interrupt_map();
         let receiver = watch_agent(&interrupts, &agent.id);
         let outcome = saturn::lifecycle::terminate_if_expired(
@@ -119,7 +120,7 @@ async fn callback_admission_before_expiry_blocks_it_then_forced_terminal_sweeps(
     expire(&pool, &to).await;
     let (callback, _) = ask(&pool, &from, &to).await.unwrap();
     assert!(!db::claim_idle_agent_expiry(&pool, &to.id, 1).await.unwrap());
-    let (events, _) = tokio::sync::broadcast::channel(16);
+    let (events, _) = EventBus::channel(16);
     terminate(&pool, &events, &to.id, "test").await;
     let callback = callback_row(&pool, &callback.id).await;
     assert_eq!(callback.status, CallbackStatus::Failed);
@@ -140,7 +141,7 @@ async fn terminated_asker_or_recipient_cannot_admit_a_new_pending_obligation() {
         let from = create_test_agent(&pool, "asker", None).await;
         let to = create_test_agent(&pool, "recipient", None).await;
         let doomed = if terminate_sender { &from } else { &to };
-        let (events, _) = tokio::sync::broadcast::channel(16);
+        let (events, _) = EventBus::channel(16);
         terminate(&pool, &events, &doomed.id, "test").await;
         assert!(matches!(
             ask(&pool, &from, &to).await,

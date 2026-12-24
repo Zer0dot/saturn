@@ -252,17 +252,16 @@ async fn call_mcp(
 
 #[cfg(test)]
 pub(crate) mod fixture {
-    use crate::events::SystemEvent;
+    use crate::events::EventBus;
     use crate::tools::{ToolContext, ToolError, ToolOut, ToolResult};
     use serde_json::Value;
-    use tokio::sync::broadcast;
 
     /// Owns everything a [`ToolContext`] borrows, for tool-level tests.
     pub(crate) struct Fixture {
         pub(crate) pool: sqlx::SqlitePool,
         config: crate::config::Config,
         tiers: crate::config::ResolvedTiers,
-        pub(crate) events: broadcast::Sender<SystemEvent>,
+        pub(crate) events: EventBus,
         key: crate::credentials::CredentialKey,
         mcp: crate::mcp::McpSupervisor,
         mcp_map: std::collections::HashMap<String, (String, String)>,
@@ -283,7 +282,7 @@ pub(crate) mod fixture {
             Self {
                 tiers: config.resolve_tiers().unwrap(),
                 config,
-                events: broadcast::channel(64).0,
+                events: EventBus::channel(64).0,
                 key: crate::credentials::CredentialKey::from_secret("tool fixture"),
                 mcp: crate::mcp::McpSupervisor::new(pool.clone(), Default::default()),
                 mcp_map: Default::default(),

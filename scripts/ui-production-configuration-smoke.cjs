@@ -116,7 +116,7 @@ async function until(read,predicate,label){const end=Date.now()+12000;do{const v
   await until(state,s=>!s.attached_skills.atlas.includes('review-brief'),'canonical detach');
   const final=await state();assert.deepEqual(final.unexpected,[]);assert.deepEqual(errors,[]);
   assert.equal(final.requests.filter(r=>r.method==='GET'&&r.path==='/me').length,1);
-  assert.equal(final.requests.filter(r=>r.method==='GET'&&r.path==='/graph').length,1);assert.equal(final.sse_total,1);
+  assert.equal(final.requests.filter(r=>r.method==='GET'&&r.path==='/graph').length,2,'bootstrap and the one stream reset');assert.equal(final.sse_total,1);
   console.log('PASS production configuration: separate sparse saves, canonical refetch, failures/drafts, per-agent cache, pending discard, shared body editor, unchanged files, canonical attach/remove, supported-only controls and one bootstrap/SSE');
  }finally{await context.close();await browser.close();}
 })().catch(e=>{console.error(e);process.exit(1);});

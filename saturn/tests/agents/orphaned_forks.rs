@@ -6,9 +6,8 @@
 
 use saturn::config::WorkspaceConfig;
 use saturn::db::{self, AgentStatus, CallbackStatus, MessageSender, MessageType};
-use saturn::events::SystemEvent;
+use saturn::events::{EventBus, SystemEvent};
 use sqlx::SqlitePool;
-use tokio::sync::broadcast;
 
 use crate::common::{
     agent_row, ask_callback, callback_row, create_test_agent, drain, empty_interrupt_map, fork,
@@ -32,7 +31,7 @@ async fn set_errored(pool: &SqlitePool, id: &str, msg: &str) {
     assert!(db::set_agent_errored(pool, id, msg).await.unwrap());
 }
 
-async fn reap(pool: &SqlitePool, events: &broadcast::Sender<SystemEvent>) -> usize {
+async fn reap(pool: &SqlitePool, events: &EventBus) -> usize {
     saturn::lifecycle::reap_orphaned_forks(
         pool,
         events,
@@ -49,7 +48,7 @@ async fn reap_terminates_errored_fork_and_fails_spawn_callback() {
     let asker = create_test_agent(&pool, "asker", None).await;
     let (fork_id, cb_id) = pinned_fork(&pool, &asker, "ghost").await;
     set_errored(&pool, &fork_id, "LLM error: 400").await;
-    let (tx, mut rx) = broadcast::channel::<SystemEvent>(64);
+    let (tx, mut rx) = EventBus::channel(64);
 
     assert_eq!(reap(&pool, &tx).await, 1);
     assert_eq!(
@@ -150,7 +149,7 @@ async fn reap_orphaned_forks_matrix() {
             _ => {}
         }
 
-        let (tx, _rx) = broadcast::channel::<SystemEvent>(64);
+        let (tx, _rx) = EventBus::channel(64);
         assert_eq!(reap(&pool, &tx).await, reaped, "{case:?}");
         assert_eq!(agent_row(&pool, &id).await.status, status, "{case:?}");
         if failed_cb {
@@ -169,7 +168,7 @@ async fn halt_fork_on_llm_error_terminates_and_fails_spawn_callback() {
     let asker = create_test_agent(&pool, "asker", None).await;
     let (fork_id, cb_id) = pinned_fork(&pool, &asker, "fork").await;
     set_status(&pool, &fork_id, AgentStatus::Executing).await;
-    let (tx, mut rx) = broadcast::channel::<SystemEvent>(64);
+    let (tx, mut rx) = EventBus::channel(64);
 
     let halted = saturn::dispatcher::halt_fork_on_llm_error(
         &pool,

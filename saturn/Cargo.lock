@@ -2958,7 +2958,6 @@ dependencies = [
  "cron",
  "flate2",
  "futures",
- "futures-core",
  "genai",
  "hex",
  "hmac",
@@ -3864,7 +3863,6 @@ dependencies = [
  "futures-core",
  "pin-project-lite",
  "tokio",
- "tokio-util",
 ]
 
 [[package]]

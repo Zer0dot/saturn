@@ -3,13 +3,12 @@ use saturn::config::build_client;
 use saturn::credentials::CredentialKey;
 use saturn::db;
 use saturn::dispatcher::run_dispatcher;
-use saturn::events::SystemEvent;
+use saturn::events::EventBus;
 use saturn::tools::protected::ProtectedPaths;
 use saturn::tools::sandbox::SandboxPolicy;
 use saturn::Config;
 use std::env;
 use std::sync::Arc;
-use tokio::sync::broadcast;
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -267,7 +266,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let provider_keys = saturn::db::get_system_provider_keys(&pool, &credential_key).await?;
     let provider_keys = std::sync::Arc::new(std::sync::RwLock::new(provider_keys));
 
-    let (events_tx, _) = broadcast::channel::<SystemEvent>(4096);
+    let (events_tx, _) = EventBus::channel(4096);
 
     // Loaded before tiers so a tier pinned to a discovered id validates.
     let discovered_models =
@@ -613,7 +612,7 @@ fn require_secret<'a>(value: Option<&'a str>, env_var: &str, section: &str, key:
 /// Fail forks a restart orphaned; must run before the dispatcher starts.
 async fn boot_reap(
     pool: &sqlx::SqlitePool,
-    events_tx: &broadcast::Sender<SystemEvent>,
+    events_tx: &EventBus,
     config: &Config,
     interrupt_map: &saturn::InterruptMap,
 ) {

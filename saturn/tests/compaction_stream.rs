@@ -6,8 +6,8 @@ mod common;
 
 use common::{create_test_agent, llm_client, llm_requests, mock_llm, sse_events, test_pool};
 use genai::chat::{ChatMessage, ChatOptions, ContentPart};
+use saturn::events::EventBus;
 use serde_json::json;
-use tokio::sync::broadcast;
 
 /// Only the Responses wire protocol needs the streaming transport; forcing
 /// it everywhere would change the wire for providers this feature never
@@ -41,7 +41,7 @@ async fn compaction_summarizer_requests_a_stream() {
             "response": {"id": "r1", "status": "completed", "output": []}}),
     ])])
     .await;
-    let (events, _rx) = broadcast::channel(64);
+    let (events, _rx) = EventBus::channel(64);
 
     let archive = tempfile::tempdir().unwrap();
     let compacted = saturn::context::compact_history_in_workspace(

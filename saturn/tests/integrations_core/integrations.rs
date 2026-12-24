@@ -3,7 +3,7 @@
 
 use axum::http::{Method, StatusCode};
 use saturn::db;
-use saturn::events::{IntegrationActor, SystemEvent};
+use saturn::events::{EventBus, IntegrationActor, SystemEvent};
 use serde_json::json;
 use std::time::Duration;
 use wiremock::matchers::{method, path};
@@ -471,7 +471,7 @@ async fn watcher_delete_cancels_in_flight_poll_subprocess_on_every_route() {
             enabled: false,
             allowed_roots: Vec::new(),
         };
-        let (events_tx, _rx) = tokio::sync::broadcast::channel(64);
+        let (events_tx, _rx) = EventBus::channel(64);
         watcher
             .tick(
                 &pool,

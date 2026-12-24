@@ -8,14 +8,14 @@ mod working_history;
 pub(crate) use transcript::{Cost, Transcript};
 
 use crate::db;
-use crate::events::{self, SystemEvent};
+use crate::events::{self, EventBus, SystemEvent};
 use crate::executor::llm_retry::{retry_operation, RetryError, RetryScope};
 use crate::interrupt::InterruptCause;
 use crate::util::truncate;
 use genai::chat::{ChatMessage, ChatRequest, ChatRole};
 use genai::Client;
 use sqlx::SqlitePool;
-use tokio::sync::{broadcast, watch};
+use tokio::sync::watch;
 use tracing::{debug, info, warn};
 
 /// Whether the summarizer must stream: the ChatGPT subscription backend
@@ -33,8 +33,8 @@ pub(crate) async fn stream_summary(
     chat_req: ChatRequest,
     chat_options: &genai::chat::ChatOptions,
 ) -> Result<(Option<String>, Option<genai::chat::StopReason>), genai::Error> {
+    use futures::StreamExt as _;
     use genai::chat::ChatStreamEvent;
-    use tokio_stream::StreamExt as _;
 
     let options = chat_options.clone().with_capture_content(true);
     let mut response = client
@@ -241,7 +241,7 @@ pub(crate) async fn compact_history_with_reconciliation(
     agent_id: &str,
     model: &str,
     client: &Client,
-    events: &broadcast::Sender<SystemEvent>,
+    events: &EventBus,
     tail_tokens: usize,
     input_budget: Option<usize>,
     archive: Option<ingress::Archive<'_>>,
@@ -500,7 +500,7 @@ pub(crate) async fn compact_history_with_reconciliation(
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn reference_history_with_retry(
     pool: &SqlitePool,
-    events: &broadcast::Sender<SystemEvent>,
+    events: &EventBus,
     agent_id: &str,
     messages: &[ChatMessage],
     archive: Option<ingress::Archive<'_>>,
@@ -525,7 +525,7 @@ pub async fn compact_history_in_workspace(
     agent_id: &str,
     model: &str,
     client: &Client,
-    events: &broadcast::Sender<SystemEvent>,
+    events: &EventBus,
     tail_tokens: usize,
     chat_options: &genai::chat::ChatOptions,
     interrupt_rx: Option<&mut watch::Receiver<Option<InterruptCause>>>,
@@ -556,7 +556,7 @@ pub async fn compact_history(
     agent_id: &str,
     model: &str,
     client: &Client,
-    events: &broadcast::Sender<SystemEvent>,
+    events: &EventBus,
     tail_tokens: usize,
     chat_options: &genai::chat::ChatOptions,
     interrupt_rx: Option<&mut watch::Receiver<Option<InterruptCause>>>,
@@ -591,7 +591,7 @@ pub async fn force_truncate_to_budget(
     pool: &SqlitePool,
     agent_id: &str,
     budget: usize,
-    events: &broadcast::Sender<SystemEvent>,
+    events: &EventBus,
 ) -> Result<usize, sqlx::Error> {
     let history = db::get_history_messages(pool, agent_id).await?;
     let counts: Vec<usize> = history
@@ -742,7 +742,7 @@ mod tests {
             ))
             .build()
             .unwrap();
-        let (events, _) = broadcast::channel(64);
+        let (events, _) = EventBus::channel(64);
         let archive = tempfile::tempdir().unwrap();
         let agent = crate::test_support::agent(&pool, "BYOK summary").await;
         for _ in 0..8 {
@@ -867,7 +867,7 @@ mod tests {
     #[tokio::test]
     async fn priority_during_turn_history_projection_never_requires_truncation() {
         let pool = SqlitePool::connect_lazy("sqlite::memory:").unwrap();
-        let (events, _) = broadcast::channel(1);
+        let (events, _) = EventBus::channel(1);
         let (_tx, mut rx) = watch::channel(Some(InterruptCause::PriorityMessage));
         let result = reference_history_with_retry(
             &pool,

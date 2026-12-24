@@ -21,10 +21,9 @@ use super::message_builder::build_tool_results_message;
 use super::tool_approval_retry::{self, BlockedWrites, DeniedWrite};
 use super::utilities::{
     args_fingerprint, cap_tool_response, check_failed_call_cap, check_send_message_dup_cap,
-    emit_history_entry, interrupted_tool_result_payload, is_refusal_stop, is_truncated_stop,
-    partial_turn_to_save, prepare_request_messages, record_tool_outcome, redact_tool_args,
-    replay_message, stub_cut_off_tool_calls, truncation_notice, CUT_OFF_TOOL_ERROR,
-    TURN_MAX_OUTPUT_TOKENS,
+    interrupted_tool_result_payload, is_refusal_stop, is_truncated_stop, partial_turn_to_save,
+    prepare_request_messages, record_tool_outcome, redact_tool_args, replay_message,
+    stub_cut_off_tool_calls, truncation_notice, CUT_OFF_TOOL_ERROR, TURN_MAX_OUTPUT_TOKENS,
 };
 use super::{ExecutorContext, ExecutorError};
 
@@ -1136,7 +1135,7 @@ impl ExecutorContext {
                     &activity.awaiting_authorization,
                 )
                 .await?;
-                emit_history_entry(&self.events, &agent.id, &tool_msg, "self", &row);
+                self.events.emit_history(&agent.id, &tool_msg, "self", &row);
                 for id in &activity.awaiting_authorization {
                     self.mcp.notify_authorization_waiters(id).await;
                 }
@@ -1437,13 +1436,10 @@ mod tests {
         let partial = "partial reply ".repeat(8);
         let rounds = vec![(json!({ "content": partial }), None)];
         let (executor, agent, _) = scripted_turn(&pool, rounds).await;
-        let mut events = executor.events.subscribe();
+        let tap = test_support::tap(&executor.events, &agent.id).await;
         let (tx, rx) = watch::channel(None);
         let stop_after_first_chunk = async {
-            while !matches!(
-                events.recv().await.unwrap(),
-                SystemEvent::AgentStreamChunk { .. }
-            ) {}
+            while test_support::payload(&tap.next().await)["type"] != "agent_stream_chunk" {}
             tx.send(Some(InterruptCause::OperatorStop)).unwrap();
         };
         let turn =
@@ -1453,16 +1449,13 @@ mod tests {
             .expect("the stop must end the open stream");
         result.unwrap();
 
-        let (mut ended, mut interrupted) = (0, Vec::new());
-        while let Ok(event) = events.try_recv() {
-            match event {
-                SystemEvent::AgentStreamEnd { .. } => ended += 1,
-                SystemEvent::AgentInterrupted { cause, .. } => interrupted.push(cause),
-                _ => {}
-            }
-        }
-        assert_eq!(ended, 1);
-        assert_eq!(interrupted, [InterruptCause::OperatorStop.as_str()]);
+        let mut events = test_support::queued(&tap);
+        events.retain(|event| {
+            event["type"] == "agent_stream_end" || event["type"] == "agent_interrupted"
+        });
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert_eq!(events[0]["type"], "agent_stream_end");
+        assert_eq!(events[1]["cause"], InterruptCause::OperatorStop.as_str());
         let history = db::get_history_messages(&pool, &agent.id).await.unwrap();
         let replies: Vec<_> = history
             .iter()

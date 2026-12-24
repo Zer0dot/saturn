@@ -1,7 +1,10 @@
 use std::fmt::Display;
+use std::future::Future;
 use std::ops::RangeInclusive;
 
+use futures_util::future::{select, Either};
 use gloo_net::http::{Request, RequestBuilder, Response};
+use gloo_timers::future::TimeoutFuture;
 use serde::{de::DeserializeOwned, Deserialize};
 use web_sys::RequestCredentials;
 
@@ -14,6 +17,7 @@ mod callbacks;
 mod canvases;
 mod codex;
 mod dispatcher;
+mod events;
 mod files;
 mod github;
 mod graph;
@@ -43,6 +47,7 @@ pub use callbacks::*;
 pub use canvases::*;
 pub use codex::*;
 pub use dispatcher::*;
+pub use events::*;
 pub use files::*;
 pub use github::*;
 pub use graph::*;
@@ -64,6 +69,14 @@ pub use work::*;
 
 /// Displays as `{prefix}/api/v1`, so every request stays inside this canvas.
 pub const BASE_URL: saturn_app_client::canvas::ApiBase = saturn_app_client::canvas::ApiBase;
+
+/// `None` when the request is still unanswered after 10 s.
+pub async fn with_timeout<T>(request: impl Future<Output = T>) -> Option<T> {
+    match select(Box::pin(request), TimeoutFuture::new(10_000)).await {
+        Either::Left((answer, _)) => Some(answer),
+        Either::Right(_) => None,
+    }
+}
 
 fn url(path: impl Display) -> String {
     format!("{BASE_URL}/{path}")

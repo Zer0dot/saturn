@@ -3,7 +3,7 @@
 
 use genai::chat::{ChatMessage, ChatRole};
 use saturn::db::{self, Agent, AppendedHistoryRow, Callback, MessageSender};
-use saturn::events::SystemEvent;
+use saturn::events::EventBus;
 use saturn::lifecycle::{self, TerminateOutcome};
 use sqlx::SqlitePool;
 use tokio::sync::broadcast::{self, error::TryRecvError};
@@ -74,7 +74,7 @@ pub async fn insert_user(pool: &SqlitePool, id: &str, display_name: &str) {
 /// Terminates `agent_id` with workspace isolation off and no live turns.
 pub async fn terminate(
     pool: &SqlitePool,
-    events: &broadcast::Sender<SystemEvent>,
+    events: &EventBus,
     agent_id: &str,
     reason: &str,
 ) -> TerminateOutcome {

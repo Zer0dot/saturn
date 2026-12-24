@@ -9,7 +9,7 @@ use super::compaction_support::{execute, execute_err, processed, set_executing, 
 use crate::common::{
     agent_row, anthropic_sse, callback_row, create_test_agent, create_test_callback,
     create_test_message, drain, exec, fork, llm_client, llm_requests,
-    test_app_with_config_and_state, test_config, test_executor, test_pool, Api, WAIT_DEADLINE,
+    test_app_with_config_and_state, test_config, test_executor, test_pool, Api, Tap, WAIT_DEADLINE,
 };
 use axum::http::StatusCode;
 use axum::Router;
@@ -18,7 +18,7 @@ use saturn::api::AppState;
 use saturn::config::ContextConfig;
 use saturn::context::{compact_history_in_workspace as compact_history, CompactionError};
 use saturn::db;
-use saturn::events::SystemEvent;
+use saturn::events::{EventBus, SystemEvent};
 use saturn::executor::{
     output_budget, provider_chat_options, ExecutorContext, ExecutorError,
     COMPACTION_MAX_OUTPUT_TOKENS, TURN_MAX_OUTPUT_TOKENS,
@@ -163,7 +163,7 @@ async fn summarize(
     agent_id: &str,
     server: &MockServer,
     tail_tokens: usize,
-    events: &broadcast::Sender<SystemEvent>,
+    events: &EventBus,
 ) -> Result<Vec<ChatMessage>, CompactionError> {
     let archive = tempfile::tempdir().unwrap();
     let client = llm_client(&format!("{}/", server.uri()));
@@ -348,7 +348,7 @@ async fn a_fork_past_its_snapshot_bound_keeps_a_verbatim_tail() {
     }
 
     let server = summary_mock(summary_body()).await;
-    let after = summarize(pool, &fork.id, &server, 3_000, &broadcast::channel(64).0)
+    let after = summarize(pool, &fork.id, &server, 3_000, &EventBus::channel(64).0)
         .await
         .expect("compacts");
 
@@ -406,7 +406,7 @@ async fn classifier_decline_reports_refusal_not_empty_summary() {
     let agent_id = agent_with_history(&pool).await;
     let server = summary_mock(refusal_body()).await;
 
-    let err = summarize(&pool, &agent_id, &server, 30_000, &broadcast::channel(64).0)
+    let err = summarize(&pool, &agent_id, &server, 30_000, &EventBus::channel(64).0)
         .await
         .expect_err("a decline is a failure, not an empty summary");
 
@@ -419,7 +419,7 @@ async fn classifier_decline_reports_refusal_not_empty_summary() {
 #[tokio::test]
 async fn every_attempt_emits_exactly_one_terminal_event() {
     let pool = &test_pool().await;
-    let (events, mut rx) = broadcast::channel(64);
+    let (events, mut rx) = EventBus::channel(64);
 
     let agent_id = agent_with_history(pool).await;
     let ok_server = summary_mock(summary_body()).await;
@@ -466,7 +466,7 @@ async fn unusable_summaries_are_refused_rather_than_committed() {
         *body.pointer_mut(pointer).unwrap() = json!(value);
         let server = summary_mock(body).await;
 
-        let err = summarize(pool, &agent_id, &server, 30_000, &broadcast::channel(64).0)
+        let err = summarize(pool, &agent_id, &server, 30_000, &EventBus::channel(64).0)
             .await
             .expect_err(why);
 
@@ -1443,7 +1443,7 @@ async fn rename_notice_during_summary_is_preserved_without_resummarizing() {
     let mut ctx = executor(&state, MODEL, window(100_000, 50_000, 5_000), &endpoint);
     ctx.max_output_tokens = Some(16_000);
     let interrupt_rx = register(&state, &agent_id);
-    let mut events = state.events.subscribe();
+    let mut tap = Tap::new(&state.events, &[&agent_id]);
     let turn = spawn_turn(ctx, agent, interrupt_rx);
 
     assert_eq!(started.recv().await, Some(1));
@@ -1484,12 +1484,10 @@ async fn rename_notice_during_summary_is_preserved_without_resummarizing() {
     );
     assert!(processed(pool, &queued.id).await);
 
-    let notice_events = drain(&mut events)
+    let notice_events = tap
+        .drain_history()
         .into_iter()
-        .filter(|event| {
-            matches!(event, SystemEvent::AgentHistoryUpdated { agent_id: id, entry }
-                if *id == agent_id && entry.to_string().contains(NOTICE))
-        })
+        .filter(|entry| entry.to_string().contains(NOTICE))
         .count();
     assert_eq!(notice_events, 1, "rename notice event duplicated or lost");
 }

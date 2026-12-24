@@ -85,6 +85,7 @@ conn.commit()
       if (rows.some(row => JSON.stringify(row.content).includes('Acknowledged.'))) break;
       await new Promise(resolve => setTimeout(resolve, 50));
     }
+    // SSE rows reach a closed chat only while it is among the last opened.
     await select(a); await waitText('closed cache live append'); await paint();
     assert.equal(count(a), 1, 'closed-agent appends stay fresh via SSE');
 

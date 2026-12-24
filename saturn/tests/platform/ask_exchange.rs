@@ -1,6 +1,6 @@
 use crate::common::{
     agent_row, anthropic_sse, callback_row, create_test_agent, create_test_message, sse_events,
-    test_app_with_config_and_state, test_config, test_executor, Api,
+    test_app_with_config_and_state, test_config, test_executor, Api, Tap,
 };
 use axum::{body::Body, response::IntoResponse, routing::post, Router};
 use saturn::{api::AppState, db, events::SystemEvent, executor::ExecutorContext};
@@ -116,18 +116,17 @@ async fn real_executor_freezes_active_public_context_and_runs_both_side_origins_
     );
     let boundary = full.rfind("event: content_block_stop\n").unwrap();
     let mut events = state.events.subscribe();
+    let mut tap = Tap::new(&state.events, &[&target.id]);
     sender
         .send(Ok(full[..boundary].to_string().into()))
         .await
         .unwrap();
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
-            if let SystemEvent::AgentStreamChunk { agent_id, content } =
-                events.recv().await.unwrap()
-            {
-                if agent_id == target.id && content.contains("ACTIVE PUBLIC") {
-                    break;
-                }
+            let event = tap.next().await;
+            let text = event["content"].as_str().unwrap_or_default();
+            if event["type"] == "agent_stream_chunk" && text.contains("ACTIVE PUBLIC") {
+                break;
             }
         }
     })

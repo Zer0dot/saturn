@@ -1048,6 +1048,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_user_message_wakes_recovery_through_a_token_flood() {
+        use tokio::time::timeout;
+        let deadline = Duration::from_secs(10);
+        let (pool, root, _) = setup().await;
+        db::set_setting(&pool, crate::approval::MODE_KEY, "auto")
+            .await
+            .unwrap();
+        let (events, rx) = crate::events::EventBus::channel(8);
+        let (scouted, mut scout) = tokio::sync::mpsc::unbounded_channel();
+        let factory: scout::Factory = Arc::new(move |_| {
+            let _ = scouted.send(());
+            scout::Source::default()
+        });
+        send(&pool, MessageSender::User("scanned at start".into()), &root).await;
+        let recovery = tokio::spawn(recover_authorization(pool.clone(), rx, true, factory));
+        let scanned = timeout(deadline, scout.recv()).await;
+        scanned.expect("the startup scan").unwrap();
+        let sender = MessageSender::User("flooded".into());
+        let new = db::NewMessage::new(&sender, &root, "request");
+        let message = db::create_message(&pool, new).await.unwrap();
+        for _ in 0..10_000 {
+            events.emit(SystemEvent::AgentStreamChunk {
+                agent_id: root.clone(),
+                content: "token".into(),
+            });
+        }
+        let woken = timeout(Duration::from_millis(500), scout.recv()).await;
+        assert!(woken.is_err(), "tokens never wake recovery");
+        crate::events::emit_message_sent(&events, &message);
+        let woken = timeout(deadline, scout.recv()).await;
+        woken.expect("recovery wakes on the message").unwrap();
+        recovery.abort();
+    }
+
+    #[tokio::test]
     async fn restart_forgets_turns_and_never_scouts_queued_off_messages() {
         let (pool, root, _) = setup().await;
         // The per-user lock is process-wide; other tests hold the one for `u`.
@@ -1062,7 +1097,7 @@ mod tests {
         db::set_setting(&pool, crate::approval::MODE_KEY, "auto")
             .await
             .unwrap();
-        let (tx, rx) = broadcast::channel(1);
+        let (tx, rx) = crate::events::EventBus::channel(1);
         drop(tx);
         recover_authorization(
             pool.clone(),

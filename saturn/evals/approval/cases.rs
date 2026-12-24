@@ -382,7 +382,7 @@ pub async fn render(case: &Case) -> Result<Prompt, String> {
     for file in &case.files {
         write_file(&ws, &file.path, &file.content, file.exec)?;
     }
-    let events = tokio::sync::broadcast::channel(16).0;
+    let events = saturn::events::EventBus::channel(16).0;
     let protected = ProtectedPaths::from_config(&["/data/saturn.db".into()]);
     let transcript = transcript(&case.transcript);
     let ctx = ApprovalCtx {

@@ -50,6 +50,22 @@ pub fn status_after_auth_invalidation(
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type")]
 pub enum SseEvent {
+    /// First frame of every connection, and the server's answer to a lag:
+    /// nothing is subscribed and anything already known may be stale.
+    #[serde(rename = "stream_reset")]
+    StreamReset {
+        connection_id: String,
+        reason: String,
+    },
+
+    /// Live text up to the moment the agent was subscribed.
+    #[serde(rename = "agent_stream_snapshot")]
+    AgentStreamSnapshot {
+        agent_id: String,
+        content: String,
+        reasoning: String,
+    },
+
     #[serde(rename = "agent_spawned")]
     AgentSpawned {
         id: String,
@@ -510,6 +526,42 @@ pub enum SseEvent {
         #[serde(default)]
         set_by_user_id: String,
     },
+}
+
+impl SseEvent {
+    /// The agent whose subscription this event belongs to, if it needs one.
+    pub fn detail_agent(&self) -> Option<&str> {
+        match self {
+            Self::AgentStreamSnapshot { agent_id, .. }
+            | Self::AgentStreamChunk { agent_id, .. }
+            | Self::AgentReasoningChunk { agent_id, .. }
+            | Self::AgentStreamEnd { agent_id }
+            | Self::AgentHistoryUpdated { agent_id, .. } => Some(agent_id),
+            _ => None,
+        }
+    }
+
+    pub fn adds_or_removes_agent(&self) -> bool {
+        matches!(
+            self,
+            Self::AgentSpawned { .. } | Self::AgentRestored { .. } | Self::AgentTerminated { .. }
+        )
+    }
+
+    /// The agent whose `/graph` node this event outdates.
+    pub fn graph_agent(&self) -> Option<&str> {
+        match self {
+            Self::AgentSpawned { id, .. }
+            | Self::AgentTerminated { id, .. }
+            | Self::AgentRestored { id, .. }
+            | Self::AgentStatusChanged { id, .. }
+            | Self::AgentUpdated { id, .. }
+            | Self::AgentErrored { id, .. }
+            | Self::AgentWorkstreamEntered { id, .. }
+            | Self::AgentWorkstreamExited { id, .. } => Some(id),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]

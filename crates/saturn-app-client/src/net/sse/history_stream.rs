@@ -39,10 +39,3 @@ pub(super) fn handle_reasoning_chunk(ctx: SseSignals, agent_id: String, content:
         .or_default()
         .push_str(&content);
 }
-
-pub(super) fn handle_stream_end(ctx: SseSignals, agent_id: String) {
-    let SseSignals { mut streaming, .. } = ctx;
-    let mut st = streaming.write();
-    st.streams.remove(&agent_id);
-    st.reasoning.remove(&agent_id);
-}

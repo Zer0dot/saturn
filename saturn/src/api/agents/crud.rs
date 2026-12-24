@@ -432,6 +432,9 @@ pub(super) async fn stop_all_handler(
 pub(super) async fn clear_all_handler(
     State(state): State<AppState>,
 ) -> Result<impl IntoResponse, ApiError> {
+    // Pass 1 wakes the dispatcher on the very notices that Pass 2 sweeps.
+    let scan_gate = state.dispatcher_control.lock().unwrap().scan_gate.clone();
+    let _no_scans = scan_gate.lock().await;
     let agents = db::list_agents(&state.pool, None, false).await?;
     let mut outbound_callbacks_failed: usize = 0;
     let mut awaiting_user_callbacks_failed: usize = 0;

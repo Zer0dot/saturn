@@ -10,6 +10,7 @@ use common::{get_req, json_req, Api, Reply, ToolResultExt, ToolRig};
 use saturn::api::integrations::WatcherConfig;
 use saturn::config::Config;
 use saturn::db;
+use saturn::events::EventBus;
 use saturn::tools::{execute_tool, ToolContext, ToolResult};
 use saturn::watcher::WatcherRuntime;
 use serde_json::{json, Value};
@@ -17,7 +18,6 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::broadcast;
 
 /// The managed worker's `/data` layout, as the core runtime configures it.
 fn managed<'a>(rig: &'a ToolRig, agent_id: &'a str) -> ToolContext<'a> {
@@ -102,7 +102,7 @@ async fn watcher_tick(
     runtime
         .tick(
             pool,
-            &broadcast::channel(64).0,
+            &EventBus::channel(64).0,
             config,
             &Arc::new(Default::default()),
             &common::test_credential_key(),

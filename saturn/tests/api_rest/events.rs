@@ -1,51 +1,11 @@
 use crate::common::*;
-use axum::body::Body;
-use axum::http::{Request, StatusCode};
+use axum::http::StatusCode;
 use http_body_util::BodyExt;
 use saturn::db::{self, MessageSender};
 use saturn::events::{emit, SystemEvent};
 use serde_json::{json, Value};
 use tokio::sync::broadcast::Receiver;
 use tower::ServiceExt;
-
-/// Opens `GET /events`; the body is an endless stream, so it is not collected.
-async fn connect_sse(app: &axum::Router, cookie: &str) -> axum::response::Response {
-    let request = Request::builder()
-        .uri("/api/v1/events")
-        .header("Cookie", cookie)
-        .body(Body::empty())
-        .unwrap();
-    app.clone().oneshot(request).await.unwrap()
-}
-
-/// Parse SSE lines from raw bytes into (event_name, data) pairs.
-fn parse_sse_events(bytes: &[u8]) -> Vec<(String, Value)> {
-    let text = String::from_utf8_lossy(bytes);
-    let mut events = Vec::new();
-    let mut current_event = String::new();
-    let mut current_data = String::new();
-
-    for line in text.lines() {
-        if line.starts_with("event:") {
-            current_event = line.trim_start_matches("event:").trim().to_string();
-        } else if line.starts_with("data:") {
-            current_data = line.trim_start_matches("data:").trim().to_string();
-        } else if line.is_empty() && !current_event.is_empty() {
-            if let Ok(value) = serde_json::from_str(&current_data) {
-                events.push((current_event.clone(), value));
-            }
-            current_event.clear();
-            current_data.clear();
-        }
-    }
-    if !current_event.is_empty() && !current_data.is_empty() {
-        if let Ok(value) = serde_json::from_str(&current_data) {
-            events.push((current_event.clone(), value));
-        }
-    }
-
-    events
-}
 
 /// Every event already emitted, as `(event_name, wire JSON)`; handlers emit
 /// before they respond, so no wait is needed.
@@ -56,18 +16,209 @@ fn emitted(rx: &mut Receiver<SystemEvent>) -> Vec<(&'static str, Value)> {
         .collect()
 }
 
+fn status_changed(id: &str, status: db::AgentStatus) -> SystemEvent {
+    SystemEvent::status_changed(id, status)
+}
+
+fn chunk(agent_id: &str, content: &str) -> SystemEvent {
+    SystemEvent::AgentStreamChunk {
+        agent_id: agent_id.into(),
+        content: content.into(),
+    }
+}
+
+fn details(agent_id: &str) -> [SystemEvent; 4] {
+    let id = || agent_id.to_string();
+    [
+        chunk(agent_id, "text"),
+        SystemEvent::AgentReasoningChunk {
+            agent_id: id(),
+            content: "why".into(),
+        },
+        SystemEvent::AgentStreamEnd { agent_id: id() },
+        SystemEvent::AgentHistoryUpdated {
+            agent_id: id(),
+            entry: json!({"seq": 1}),
+        },
+    ]
+}
+
+fn types(events: &[Value]) -> Vec<&str> {
+    events
+        .iter()
+        .map(|event| event["type"].as_str().unwrap())
+        .collect()
+}
+
 #[tokio::test]
-async fn sse_content_type() {
+async fn the_stream_opens_with_a_reset_and_keeps_an_idle_connection_alive() {
     let (app, _pool, _events) = test_app_with_events().await;
     let api = Api::login(&app, "test_user").await;
-    let resp = connect_sse(&app, &api.cookie).await;
+    let request = get_req("/api/v1/events", &api.cookie);
+    let response = app.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["content-type"], "text/event-stream");
+    assert_eq!(response.headers()["cache-control"], "no-cache");
+    let mut body = response.into_body();
+    let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
+    assert!(first.starts_with(b"event: stream.reset\ndata: {"));
+    tokio::time::pause();
+    let start = tokio::time::Instant::now();
+    let idle = body.frame().await.unwrap().unwrap().into_data().unwrap();
+    assert_eq!(&idle[..], b":\n\n");
+    assert_eq!(start.elapsed().as_secs(), 15);
+}
 
-    assert_eq!(resp.status(), StatusCode::OK);
-    let ct = resp.headers()["content-type"].to_str().unwrap();
-    assert!(
-        ct.contains("text/event-stream"),
-        "content-type should be text/event-stream, got {ct}"
+#[tokio::test]
+async fn detail_events_reach_only_subscribed_connections() {
+    let (app, pool, events) = test_app_with_events().await;
+    let api = Api::login(&app, "test_user").await;
+    let id = create_test_agent(&pool, "Watched", None).await.id;
+    let other = create_test_agent(&pool, "Unwatched", None).await.id;
+    let mut plain = SseClient::open(&api).await;
+    let mut watching = SseClient::open(&api).await;
+    let reply = watching.subscribe(&[&id, "missing", &id]).await;
+    assert_eq!(reply.header("cache-control"), "no-store");
+    assert_eq!(
+        reply.ok(),
+        json!({"agent_ids": [id]}),
+        "unknown ids are omitted"
     );
+    assert_eq!(
+        watching.next_named("agent.stream_snapshot").await,
+        json!({"type": "agent_stream_snapshot", "agent_id": id, "content": "", "reasoning": ""})
+    );
+
+    emit(&events, status_changed(&id, db::AgentStatus::Executing));
+    for event in details(&id).into_iter().chain(details(&other)) {
+        emit(&events, event);
+    }
+    for event in details("missing") {
+        emit(&events, event);
+    }
+    emit(&events, status_changed(&id, db::AgentStatus::Idle));
+
+    let global = ["agent_status_changed", "agent_status_changed"];
+    assert_eq!(types(&plain.drain()), global);
+    let seen = watching.drain();
+    assert_eq!(
+        types(&seen),
+        [
+            "agent_status_changed",
+            "agent_stream_chunk",
+            "agent_reasoning_chunk",
+            "agent_stream_end",
+            "agent_history_updated",
+            "agent_status_changed",
+        ]
+    );
+    assert!(seen[1..5].iter().all(|event| event["agent_id"] == id));
+
+    watching.subscribe(&[]).await.ok();
+    emit(&events, chunk(&id, "unsubscribed"));
+    assert!(watching.drain().is_empty());
+
+    let uri = format!("/api/v1/agents/{id}/terminate");
+    api.call(axum::http::Method::POST, &uri, None).await.ok();
+    let reply = watching.subscribe(&[&id]).await.ok();
+    assert_eq!(reply, json!({"agent_ids": [id]}), "in any status");
+}
+
+/// Every refused request leaves the connection's set as it was.
+#[tokio::test]
+async fn subscription_requests_are_bounded_ordered_and_owned() {
+    let (app, pool, events) = test_app_with_events().await;
+    let api = Api::login(&app, "test_user").await;
+    let stranger = Api::login(&app, "stranger").await;
+    let mut ids = Vec::new();
+    for n in 0..17 {
+        ids.push(
+            create_test_agent(&pool, &format!("agent-{n}"), None)
+                .await
+                .id,
+        );
+    }
+    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let mut client = SseClient::open(&api).await;
+    let connection = client.connection_id.clone();
+    let mut duplicated = ids[..16].to_vec();
+    duplicated.extend(&ids[..3]);
+    let accepted = put_subscriptions(&api, &connection, 5, &duplicated).await;
+    assert_eq!(accepted.ok()["agent_ids"].as_array().unwrap().len(), 16);
+    assert_eq!(client.drain().len(), 16, "one snapshot per agent");
+
+    let (bad, missing) = (StatusCode::BAD_REQUEST, StatusCode::NOT_FOUND);
+    put_subscriptions(&api, &connection, 6, &ids)
+        .await
+        .code(bad, "too_many_agents");
+    for revision in [0, 4, 5] {
+        put_subscriptions(&api, &connection, revision, &[])
+            .await
+            .code(StatusCode::CONFLICT, "stale_revision");
+    }
+    put_subscriptions(&stranger, &connection, 6, &[])
+        .await
+        .code(missing, "connection_not_found");
+    put_subscriptions(&api, "unknown", 6, &[])
+        .await
+        .code(missing, "connection_not_found");
+    let uri = "/api/v1/events/subscriptions";
+    let valid = json!({"connection_id": connection, "revision": 6, "agent_ids": []});
+    for (field, value) in [
+        ("agent_ids", json!([""])),
+        ("agent_ids", json!(["é".repeat(65)])),
+        ("agent_ids", Value::Null),
+        ("connection_id", Value::Null),
+        ("revision", json!("6")),
+        ("revision", json!(-1)),
+        ("extra", json!(1)),
+    ] {
+        let mut body = valid.clone();
+        body[field] = value;
+        api.put(uri, body).await.code(bad, "invalid_request");
+    }
+    Api::anon(&app)
+        .put(uri, valid.clone())
+        .await
+        .is(StatusCode::UNAUTHORIZED);
+
+    for id in &ids {
+        emit(&events, chunk(id, "x"));
+    }
+    assert_eq!(client.drain().len(), 16, "the first set still stands");
+    api.put(uri, valid.clone()).await.ok();
+    emit(&events, chunk(ids[0], "x"));
+    assert!(client.drain().is_empty());
+    drop(client);
+    let mut closed = valid;
+    closed["revision"] = json!(7);
+    api.put(uri, closed)
+        .await
+        .code(missing, "connection_not_found");
+}
+
+#[tokio::test]
+async fn a_lagged_connection_is_reset_in_band_and_can_subscribe_again() {
+    let (app, pool, events) = test_app_with_events().await;
+    let api = Api::login(&app, "test_user").await;
+    let id = create_test_agent(&pool, "Watched", None).await.id;
+    let mut client = SseClient::open(&api).await;
+    client.subscribe(&[&id]).await.ok();
+    client.next_named("agent.stream_snapshot").await;
+    for _ in 0..4097 {
+        emit(&events, status_changed(&id, db::AgentStatus::Executing));
+    }
+    emit(&events, chunk(&id, "lost"));
+    let reset = json!({"type": "stream_reset", "connection_id": client.connection_id,
+        "reason": "lagged"});
+    assert_eq!(client.drain(), [reset]);
+
+    client.subscribe(&[&id]).await.ok();
+    emit(&events, chunk(&id, " live"));
+    let snapshot = client.next_named("agent.stream_snapshot").await;
+    assert_eq!(snapshot["content"], "lost");
+    let live = client.next_named("agent.stream_chunk").await;
+    assert_eq!(live["content"], " live");
 }
 
 #[tokio::test]
@@ -189,37 +340,23 @@ async fn callback_fulfilled_carries_response_and_options() {
     );
 }
 
-/// One emit reaches both an open SSE stream and another subscriber.
+/// One emit reaches every open stream and the in-process receivers.
 #[tokio::test]
 async fn sse_stream_delivers_events_to_every_client() {
     let (app, pool, events_tx) = test_app_with_events().await;
     let api = Api::login(&app, "test_user").await;
     let agent = create_test_agent(&pool, "Stream Agent", None).await;
-    let resp = connect_sse(&app, &api.cookie).await;
-    assert_eq!(resp.status(), StatusCode::OK);
-    let mut other = events_tx.subscribe();
+    let mut clients = [SseClient::open(&api).await, SseClient::open(&api).await];
+    let mut in_process = events_tx.subscribe();
 
-    let spawned = SystemEvent::AgentSpawned {
-        id: agent.id.clone(),
-        parent_id: None,
-        title: agent.title.clone(),
-        role: agent.role.clone(),
-        ephemeral_parent_id: None,
-        avatar_path: None,
-    };
-    emit(&events_tx, spawned);
+    emit(&events_tx, SystemEvent::agent_spawned(&agent));
 
-    let mut body = resp.into_body();
-    let frame = tokio::time::timeout(std::time::Duration::from_secs(2), body.frame())
-        .await
-        .expect("Should receive SSE frame within timeout")
-        .expect("Frame should not be None")
-        .unwrap();
-    let events = parse_sse_events(&frame.into_data().unwrap());
-    assert!(!events.is_empty(), "Should have at least one SSE event");
-    assert_eq!(events[0].0, "agent.spawned");
-    assert_eq!(events[0].1["id"], agent.id);
-    assert_eq!(emitted(&mut other)[0].0, "agent.spawned");
+    for client in &mut clients {
+        let (name, event) = client.next_frame().await;
+        assert_eq!(name, "agent.spawned");
+        assert_eq!(event["id"], agent.id);
+    }
+    assert_eq!(emitted(&mut in_process)[0].0, "agent.spawned");
 }
 
 /// Terminating an agent fires `callback.failed` per obligation it owes

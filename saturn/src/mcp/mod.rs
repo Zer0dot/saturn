@@ -22,7 +22,7 @@ use tokio::sync::RwLock;
 use tracing::{info, warn};
 
 use crate::db;
-use crate::events::{IntegrationActor, SystemEvent};
+use crate::events::{EventBus, IntegrationActor, SystemEvent};
 use crate::tools::Args as _;
 use spawn::McpHandle;
 
@@ -110,7 +110,7 @@ struct McpSupervisorInner {
     handles: RwLock<HashMap<String, McpHandle>>,
     pool: SqlitePool,
     spawn_config: McpSpawnConfig,
-    events: Option<tokio::sync::broadcast::Sender<crate::events::SystemEvent>>,
+    events: Option<EventBus>,
     /// Judges for re-judging drifted servers; process-wide ones when unset.
     judges: std::sync::OnceLock<crate::approval::JudgeFactory>,
     timing: std::sync::RwLock<Arc<McpTiming>>,
@@ -143,19 +143,11 @@ impl McpSupervisor {
     }
 
     /// Like [`Self::new`], announcing auto-mode refusals on `events`.
-    pub fn with_events(
-        pool: SqlitePool,
-        spawn_config: McpSpawnConfig,
-        events: tokio::sync::broadcast::Sender<crate::events::SystemEvent>,
-    ) -> Self {
+    pub fn with_events(pool: SqlitePool, spawn_config: McpSpawnConfig, events: EventBus) -> Self {
         Self::build(pool, spawn_config, Some(events))
     }
 
-    fn build(
-        pool: SqlitePool,
-        spawn_config: McpSpawnConfig,
-        events: Option<tokio::sync::broadcast::Sender<crate::events::SystemEvent>>,
-    ) -> Self {
+    fn build(pool: SqlitePool, spawn_config: McpSpawnConfig, events: Option<EventBus>) -> Self {
         Self {
             inner: Arc::new(McpSupervisorInner {
                 handles: RwLock::new(HashMap::new()),
@@ -534,7 +526,7 @@ pub(crate) fn assert_managed_environment_is_inner() {
 mod tests {
     use super::{status, McpError, McpServerSpec, McpSupervisor};
     use crate::api::integrations::McpStatus;
-    use crate::events::SystemEvent;
+    use crate::events::{EventBus, SystemEvent};
     use std::os::unix::fs::PermissionsExt as _;
     use std::path::Path;
 
@@ -669,7 +661,7 @@ mod tests {
         let launcher = std::env::current_exe().unwrap().display().to_string();
         let args = [server];
         let (pool, row) = pinned_server(&ws, &launcher, &args).await;
-        let (events, mut rx) = tokio::sync::broadcast::channel(8);
+        let (events, mut rx) = EventBus::channel(8);
         let supervisor = McpSupervisor::with_events(pool.clone(), Default::default(), events);
         let (judges, judge) = crate::approval::NeedleJudge::source("helper.js");
         let probe = spec(&row.id, &launcher, &args);
@@ -707,7 +699,7 @@ mod tests {
     #[tokio::test]
     async fn parking_a_remote_server_announces_its_status_change() {
         let (pool, row) = agent_server("", &[]).await;
-        let (events, mut rx) = tokio::sync::broadcast::channel(8);
+        let (events, mut rx) = EventBus::channel(8);
         let supervisor = McpSupervisor::with_events(pool, Default::default(), events);
         let spec = super::remote::RemoteSpec {
             integration_id: row.id.clone(),

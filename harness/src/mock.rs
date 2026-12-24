@@ -2,18 +2,24 @@
 //! chat-completions surface for genai's `openai` adapter, and records every
 //! request so the prompt Saturn *built* is greppable after the fact.
 
+use std::collections::BTreeMap;
+use std::convert::Infallible;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
+use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Query, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use serde::Deserialize;
+use futures_util::stream;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::now_us;
 use crate::openai::{self, ChatRequest};
 use crate::script::{Outcome, Script};
 
@@ -29,11 +35,38 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 const MAX_RETAINED: usize = 200;
 const MAX_RETAINED_BYTES: usize = 32 * 1024 * 1024;
 
+/// Delivery of a streamed reply; the default writes every frame at once.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Pace {
+    /// Wait before the first frame.
+    pub ttfb: Duration,
+    /// Wait between frames after it.
+    pub per_frame: Duration,
+    /// Words per text delta; `None` sends the text whole.
+    pub delta_tokens: Option<usize>,
+}
+
+/// One provider request on the [`now_us`] clock.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct Exchange {
+    pub arrived_us: u64,
+    /// When the last response frame was handed to the socket; `None` while
+    /// streaming, or if the client hung up first.
+    pub ended_us: Option<u64>,
+}
+
+/// `/__stats`: every request since the last reset, per [`conversation`].
+pub type Stats = BTreeMap<String, Vec<Exchange>>;
+
 pub struct MockState {
+    pub pace: Pace,
+    /// Whether records keep the verbatim request body.
+    pub record_bodies: bool,
     script: Mutex<Script>,
     /// Request+reply records, newest last, plus the JSONL sink. Both live
     /// under one lock so `n`, vector order, and file order can't diverge.
     records: Mutex<Records>,
+    stats: Mutex<Stats>,
 }
 
 /// A retained record plus the serialized size it accounts for in the budget.
@@ -60,6 +93,9 @@ impl MockState {
             None => None,
         };
         Ok(Self {
+            pace: Pace::default(),
+            record_bodies: true,
+            stats: Mutex::default(),
             script: Mutex::new(script),
             records: Mutex::new(Records {
                 file,
@@ -70,6 +106,27 @@ impl MockState {
 
     pub fn turn_count(&self) -> usize {
         lock(&self.script).len()
+    }
+
+    /// Opens an exchange; the returned call closes it.
+    fn begin_exchange(self: Arc<Self>, conversation: String, arrived_us: u64) -> impl FnOnce() {
+        let index = {
+            let mut stats = lock(&self.stats);
+            let exchanges = stats.entry(conversation.clone()).or_default();
+            exchanges.push(Exchange {
+                arrived_us,
+                ended_us: None,
+            });
+            exchanges.len() - 1
+        };
+        move || {
+            let mut stats = lock(&self.stats);
+            let exchange = stats.get_mut(&conversation).and_then(|e| e.get_mut(index));
+            // After a reset, a newer request can hold this index.
+            if let Some(exchange) = exchange.filter(|x| x.arrived_us == arrived_us) {
+                exchange.ended_us = Some(now_us());
+            }
+        }
     }
 
     /// Stamps the record's sequence number under the same lock that appends
@@ -120,12 +177,13 @@ fn open_record(path: &Path) -> Result<std::fs::File> {
         .with_context(|| format!("opening record file {}", path.display()))
 }
 
-pub fn router(state: std::sync::Arc<MockState>) -> Router {
+pub fn router(state: Arc<MockState>) -> Router {
     Router::new()
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/models", get(models))
         .route("/__health", get(|| async { "ok" }))
         .route("/__requests", get(requests))
+        .route("/__stats", get(stats))
         .route("/__reset", post(reset))
         // A big canvas history blows past axum's 2MB default, and the 413
         // reaches Saturn as an opaque provider error.
@@ -153,10 +211,7 @@ fn truthy(v: Option<&String>) -> bool {
     matches!(v.map(String::as_str), Some("1" | "true" | "yes" | ""))
 }
 
-async fn requests(
-    State(state): State<std::sync::Arc<MockState>>,
-    Query(q): Query<RequestsQuery>,
-) -> Response {
+async fn requests(State(state): State<Arc<MockState>>, Query(q): Query<RequestsQuery>) -> Response {
     let r = lock(&state.records);
     let out: Vec<Value> = if truthy(q.full.as_ref()) {
         r.entries.iter().map(|e| e.entry.clone()).collect()
@@ -187,8 +242,13 @@ async fn requests(
     Json(out).into_response()
 }
 
-async fn reset(State(state): State<std::sync::Arc<MockState>>) -> Response {
+async fn stats(State(state): State<Arc<MockState>>) -> Json<Stats> {
+    Json(lock(&state.stats).clone())
+}
+
+async fn reset(State(state): State<Arc<MockState>>) -> Response {
     lock(&state.script).reset();
+    lock(&state.stats).clear();
     let mut r = lock(&state.records);
     r.entries.clear();
     r.next_n = 0;
@@ -223,51 +283,90 @@ fn summarize(s: &str) -> String {
     }
 }
 
-async fn chat_completions(
-    State(state): State<std::sync::Arc<MockState>>,
-    body: String,
-) -> Response {
-    // A rejected request is recorded too: "the runtime sent something the
-    // mock couldn't read" is exactly what the recorder exists to show, and
-    // returning first would leave `saturnctl requests` empty.
-    let reject = |state: &MockState, why: String| -> Response {
-        state.record(json!({
-            "model": Value::Null,
-            "rejected": why,
-            "request_raw": body,
-        }));
-        (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": { "message": format!("bad request: {why}") } })),
-        )
-            .into_response()
-    };
+/// The agent title a Saturn system prompt opens with; empty for any other
+/// request.
+fn conversation(system: &str) -> &str {
+    system
+        .strip_prefix("You are '")
+        .and_then(|rest| rest.split_once("', "))
+        .map_or("", |(title, _)| title)
+}
 
-    let raw: Value = match serde_json::from_str(&body) {
-        Ok(v) => v,
-        Err(e) => return reject(&state, e.to_string()),
-    };
-    let req: ChatRequest = match serde_json::from_value(raw.clone()) {
+/// Streams `frames` on the schedule `pace` sets, calling `finished` as the
+/// last one goes out. Deadlines are absolute so waits do not accumulate drift.
+fn paced_body(frames: Vec<String>, pace: Pace, finished: impl FnOnce() + Send + 'static) -> Body {
+    let start = tokio::time::Instant::now();
+    let steps = frames.into_iter().enumerate();
+    Body::from_stream(stream::unfold(
+        (steps, Some(finished)),
+        move |(mut steps, mut finished)| async move {
+            let (i, frame) = steps.next()?;
+            let due = pace.ttfb + pace.per_frame * i as u32;
+            if !due.is_zero() {
+                tokio::time::sleep_until(start + due).await;
+            }
+            if steps.len() == 0 {
+                if let Some(finished) = finished.take() {
+                    finished();
+                }
+            }
+            Some((Ok::<_, Infallible>(frame), (steps, finished)))
+        },
+    ))
+}
+
+async fn chat_completions(State(state): State<Arc<MockState>>, body: String) -> Response {
+    let arrived_us = now_us();
+    let req: ChatRequest = match serde_json::from_str(&body) {
         Ok(r) => r,
-        Err(e) => return reject(&state, e.to_string()),
+        // A rejected request is recorded too: "the runtime sent something the
+        // mock couldn't read" is exactly what the recorder exists to show.
+        Err(e) => {
+            state.record(json!({
+                "model": Value::Null,
+                "rejected": e.to_string(),
+                "request_raw": body,
+            }));
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": { "message": format!("bad request: {e}") } })),
+            )
+                .into_response();
+        }
     };
 
     let system = req.system_text();
+    let close_exchange = state
+        .clone()
+        .begin_exchange(conversation(&system).into(), arrived_us);
     let last_user = req.last_user_text();
-    let outcome = lock(&state.script).next_outcome(&system, &last_user);
+    let (mut outcome, tool_rounds) = {
+        let mut script = lock(&state.script);
+        let outcome = script.next_outcome(&system, &last_user);
+        (outcome, script.tool_rounds)
+    };
+    if let Outcome::Reply(reply) = &mut outcome {
+        if tool_rounds.is_some_and(|cap| req.finished_rounds() >= cap) {
+            reply.tool_calls.clear();
+            reply.text.get_or_insert_with(|| "Done.".to_string());
+        }
+    }
 
-    // `request` is the verbatim body: tool schemas, thinking params and
-    // `extra_body` are exactly the prompt-assembly bugs this recording exists
-    // to catch, and the parsed subset would drop them.
-    let n = state.record(json!({
+    let mut entry = json!({
         "model": req.model,
         "stream": req.stream,
         "tools": req.tool_names(),
         "system": summarize(&system),
         "last_user": summarize(&last_user),
-        "request": raw,
         "outcome": outcome,
-    }));
+    });
+    if state.record_bodies {
+        // Verbatim: tool schemas, thinking params and `extra_body` are exactly
+        // the prompt-assembly bugs this recording exists to catch, and the
+        // parsed subset would drop them.
+        entry["request"] = serde_json::from_str(&body).unwrap_or(Value::Null);
+    }
+    let n = state.record(entry);
     // Unique per request: reused ids would only ever exercise Saturn's
     // duplicate-call_id path.
     let id = format!("mock-{n}");
@@ -277,23 +376,26 @@ async fn chat_completions(
         // Errors answer the same way whether or not the caller asked to
         // stream — a provider that rejects a request never opens a stream.
         Outcome::Error { status, body } => {
+            close_exchange();
             let code = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
             return (code, [(header::CONTENT_TYPE, "application/json")], body).into_response();
         }
     };
 
     if !req.stream {
+        close_exchange();
         return Json(openai::completion(&req.model, &id, &reply)).into_response();
     }
 
     let include_usage = req.stream_options.as_ref().is_some_and(|o| o.include_usage);
-    let body = openai::stream_frames(&req.model, &id, &reply, include_usage).concat();
+    let pace = state.pace;
+    let frames = openai::stream_frames(&req.model, &id, &reply, include_usage, pace.delta_tokens);
     (
         [
             (header::CONTENT_TYPE, "text/event-stream"),
             (header::CACHE_CONTROL, "no-cache"),
         ],
-        body,
+        paced_body(frames, pace, close_exchange),
     )
         .into_response()
 }

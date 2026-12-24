@@ -1,18 +1,21 @@
-//! Dispatcher loop, per tick: fire due schedules, spawn watcher polls,
-//! auto-terminate idle agents, dissolve idle workstreams, ping unfulfilled
-//! callbacks, then dispatch ready agents up to max_concurrent (fire-and-
-//! forget; user-sent priority messages dispatch past the cap).
+//! Dispatcher loop. Every `poll_interval_ms`: fire due schedules, spawn
+//! watcher polls, auto-terminate idle agents, dissolve idle workstreams, ping
+//! unfulfilled callbacks. On each wake-up: dispatch ready agents up to
+//! max_concurrent (fire-and-forget; user-sent priority messages dispatch past
+//! the cap).
 
 mod maintenance;
 pub mod ping;
+mod wakeup;
 
 use crate::config::{Config, ResolvedTiers};
 use crate::context::CompactionError;
 #[cfg(test)]
 use crate::db::ReadyAgent;
 use crate::db::{self, Agent, AgentStatus, SqlitePool};
-use crate::events::{self, SystemEvent};
+use crate::events::{self, EventBus, SystemEvent};
 use crate::executor::{ExecutorContext, ExecutorError};
+use crate::interrupt::InterruptCause;
 use crate::tools::protected::ProtectedPaths;
 use crate::tools::sandbox::SandboxPolicy;
 use crate::InterruptMap;
@@ -21,9 +24,18 @@ use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::broadcast;
-use tokio::time::sleep;
+use tokio::sync::Notify;
+use tokio::time::Instant;
 use tracing::{debug, info, warn};
+
+/// Poll intervals after which a wake-up that never came is made up for.
+const FALLBACK_POLLS: u32 = 10;
+
+/// Rest between scans, so that a storm of wake-ups cannot keep the loop busy.
+const MIN_SCAN_GAP: Duration = Duration::from_millis(25);
+
+/// How long a fork whose asker died is left to the cascade that ends it.
+const ORPHAN_REST_SECS: i64 = 5;
 
 /// Marks a halt that only history truncation can clear. `/retry` matches on
 /// it to decide whether truncating is warranted, so the two must move together.
@@ -197,7 +209,7 @@ pub fn canonicalize_uploads_dir(configured: &str) -> String {
 /// update failed.
 pub async fn halt_agent_on_llm_error(
     pool: &SqlitePool,
-    events_tx: &broadcast::Sender<SystemEvent>,
+    events_tx: &EventBus,
     agent_id: &str,
     llm_error_display: &str,
 ) -> bool {
@@ -242,7 +254,7 @@ fn terminal_notice_detail(err: &ExecutorError) -> Option<String> {
 #[allow(clippy::too_many_arguments)]
 pub async fn finalize_terminal_outcome_with_binding(
     pool: &SqlitePool,
-    events_tx: &broadcast::Sender<SystemEvent>,
+    events_tx: &EventBus,
     workspace: &crate::config::WorkspaceConfig,
     interrupt_map: &crate::InterruptMap,
     agent_id: &str,
@@ -292,7 +304,7 @@ pub async fn finalize_terminal_outcome_with_binding(
 /// the spawn callback so the asker unblocks.
 pub async fn halt_fork_on_llm_error(
     pool: &SqlitePool,
-    events_tx: &broadcast::Sender<SystemEvent>,
+    events_tx: &EventBus,
     workspace: &crate::config::WorkspaceConfig,
     interrupt_map: &crate::InterruptMap,
     agent_id: &str,
@@ -322,7 +334,7 @@ pub async fn halt_fork_on_llm_error(
 pub struct DispatcherDeps {
     pub pool: SqlitePool,
     pub config: Arc<Config>,
-    pub events: broadcast::Sender<SystemEvent>,
+    pub events: EventBus,
     pub sandbox: Arc<SandboxPolicy>,
     pub protected_paths: Arc<ProtectedPaths>,
     pub client: Client,
@@ -374,7 +386,7 @@ pub fn select_dispatch_batch<T>(
 struct TurnDeps {
     pool: SqlitePool,
     config: Arc<Config>,
-    events: broadcast::Sender<SystemEvent>,
+    events: EventBus,
     protected_paths: Arc<ProtectedPaths>,
     client: Client,
     interrupt_map: InterruptMap,
@@ -390,6 +402,8 @@ struct TurnDeps {
     skills_prompt_cache: crate::skills::prompt_cache::SkillsPromptCache,
     sync_parked: crate::skills::sync_wait::SyncParked,
     github_token_cache: crate::github_app::GithubTokenCache,
+    /// What the dispatcher sleeps on between scans.
+    work: Arc<Notify>,
 }
 
 /// Reads the live per-model overrides, so a settings write reaches the next turn.
@@ -494,7 +508,7 @@ pub async fn claim_dispatch_turn(
 ) -> Result<
     Option<(
         db::DispatchClaim,
-        tokio::sync::watch::Receiver<Option<crate::interrupt::InterruptCause>>,
+        tokio::sync::watch::Receiver<Option<InterruptCause>>,
     )>,
     sqlx::Error,
 > {
@@ -522,6 +536,7 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
         deps.resolved_tiers.clone(),
     );
     crate::approval::set_launch_judges(judges);
+    let work = Arc::new(Notify::new());
     let turn_deps = TurnDeps {
         pool: deps.pool,
         config: deps.config,
@@ -539,17 +554,10 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
         discovered_models: deps.discovered_models,
         scout_tracker: crate::skills::scout::new_tracker(),
         skills_prompt_cache: crate::skills::prompt_cache::new_cache(),
-        sync_parked: crate::skills::sync_wait::new_parked(),
+        sync_parked: crate::skills::sync_wait::Parked::waking(work.clone()),
         github_token_cache: crate::github_app::GithubTokenCache::new(),
+        work: work.clone(),
     };
-    let TurnDeps {
-        pool,
-        config,
-        events,
-        interrupt_map,
-        sync_parked,
-        ..
-    } = &turn_deps;
     let DispatcherDeps {
         sandbox,
         resolved_tiers,
@@ -558,10 +566,11 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
         user_store,
         ..
     } = deps;
-    let poll_interval = Duration::from_millis(config.dispatcher.poll_interval_ms);
+    let poll_ms = turn_deps.config.dispatcher.poll_interval_ms;
+    let poll_interval = Duration::from_millis(poll_ms);
     info!(
         "Dispatcher starting: poll={}ms, max_concurrent={}, default_model={}",
-        config.dispatcher.poll_interval_ms,
+        poll_ms,
         dispatcher_cap.load(Ordering::Relaxed),
         resolved_tiers
             .read()
@@ -569,156 +578,222 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
             .default_model,
     );
 
-    let mut maintenance = maintenance::Maintenance::new();
-    loop {
-        if dispatcher_control.lock().unwrap().paused {
-            sleep(poll_interval).await;
-            continue;
+    // Subscribed before the first scan, so no wake-up is lost to startup.
+    let wakeups = wakeup::forward(turn_deps.events.subscribe(), &work);
+    let scan_gate = dispatcher_control.lock().unwrap().scan_gate.clone();
+    let dispatch = async {
+        let mut maintenance = maintenance::Maintenance::new();
+        let mut maintain_at = Instant::now();
+        let (mut scan_at, mut scanned_at) = (maintain_at, maintain_at);
+        loop {
+            if dispatcher_control.lock().unwrap().paused {
+                let _ = tokio::time::timeout(poll_interval, work.notified()).await;
+                scan_at = Instant::now();
+                continue;
+            }
+            user_store.refresh().await;
+            if Instant::now() >= maintain_at {
+                let next = maintenance.tick(&turn_deps, &sandbox).await;
+                maintain_at = Instant::now() + next;
+            }
+            if Instant::now() >= scan_at {
+                let cap = dispatcher_cap.load(Ordering::Relaxed);
+                let left_over = match scan_gate.try_lock() {
+                    Ok(_gate) => dispatch_ready(&turn_deps, &sandbox, &resolved_tiers, cap).await,
+                    Err(_) => true,
+                };
+                let polls = if left_over { 1 } else { FALLBACK_POLLS };
+                scanned_at = Instant::now();
+                scan_at = scanned_at + poll_interval * polls;
+            }
+            tokio::select! {
+                _ = work.notified() => {
+                    tokio::time::sleep_until(scanned_at + MIN_SCAN_GAP).await;
+                    scan_at = Instant::now();
+                }
+                _ = tokio::time::sleep_until(maintain_at.min(scan_at)) => {}
+            }
         }
+    };
+    tokio::join!(wakeups, dispatch);
+}
 
-        user_store.refresh().await;
+/// Dispatches one batch of ready agents. True when some are left over, for
+/// want of a slot, a failed claim or a recent stop, and need a rescan soon.
+async fn dispatch_ready(
+    turn_deps: &TurnDeps,
+    sandbox: &Arc<SandboxPolicy>,
+    resolved_tiers: &std::sync::RwLock<ResolvedTiers>,
+    max_concurrent: usize,
+) -> bool {
+    let TurnDeps {
+        pool,
+        config,
+        events,
+        interrupt_map,
+        sync_parked,
+        work,
+        ..
+    } = turn_deps;
+    let mut ready_agents = match db::list_ready_agent_candidates(pool).await {
+        Ok(agents) => agents,
+        Err(e) => {
+            warn!("Error finding ready agents: {}", e);
+            return true;
+        }
+    };
+    let mut waiting = ready_agents.len();
+    {
+        // An idle agent whose turn channel is taken rests after a stop.
+        let turns = interrupt_map.lock().unwrap();
+        ready_agents.retain(|agent| !turns.contains_key(&agent.id));
+    }
+    if ready_agents.is_empty() {
+        return waiting > 0;
+    }
 
-        maintenance.tick(&turn_deps, &sandbox).await;
-        let ready_agents = match db::list_ready_agent_candidates(pool).await {
-            Ok(agents) => agents,
-            Err(e) => {
-                warn!("Error finding ready agents: {}", e);
-                sleep(poll_interval).await;
+    let currently_executing = match db::count_executing_agents(pool).await {
+        Ok(count) => count as usize,
+        Err(e) => {
+            warn!("Error counting executing agents: {}", e);
+            0
+        }
+    };
+
+    // Exclude parked sync-skill callers (see available_dispatch_slots).
+    let parked = sync_parked.count();
+    let available_slots = available_dispatch_slots(max_concurrent, currently_executing, parked);
+    if parked > 0 {
+        debug!(
+            raw_executing = currently_executing,
+            parked,
+            available_slots,
+            max_concurrent,
+            "Dispatch slots adjusted for parked sync-skill callers"
+        );
+    }
+    let batch = select_dispatch_batch(ready_agents, available_slots, |r| r.user_priority);
+    if batch.is_empty() {
+        debug!(
+            "Max concurrent reached ({}/{}), {} agents waiting",
+            currently_executing, max_concurrent, waiting
+        );
+        return true;
+    }
+
+    debug!(
+        "Dispatching {} agent(s) (currently executing: {})",
+        batch.len(),
+        currently_executing
+    );
+
+    // Reserve controls before accepting a copied batch.
+    for candidate in batch {
+        let agent = match db::get_agent(pool, &candidate.id).await {
+            Ok(Some(agent)) => agent,
+            Ok(None) => continue,
+            Err(error) => {
+                warn!(agent_id = %candidate.id, %error, "Failed to hydrate selected ready agent");
                 continue;
             }
         };
-
-        if ready_agents.is_empty() {
-            sleep(poll_interval).await;
+        if is_orphaned(pool, &agent).await {
             continue;
         }
-
-        let currently_executing = match db::count_executing_agents(pool).await {
-            Ok(count) => count as usize,
-            Err(e) => {
-                warn!("Error counting executing agents: {}", e);
-                0
+        let (claim, interrupt_rx) = match claim_dispatch_turn(pool, interrupt_map, &agent.id).await
+        {
+            Ok(Some(turn)) => turn,
+            Ok(None) => continue,
+            Err(error) => {
+                warn!(agent_id = %agent.id, %error, "Failed to claim agent messages");
+                continue;
             }
         };
-
-        // Exclude parked sync-skill callers (see available_dispatch_slots).
-        let parked = sync_parked.lock().unwrap().len();
-        let max_concurrent = dispatcher_cap.load(Ordering::Relaxed);
-        let available_slots = available_dispatch_slots(max_concurrent, currently_executing, parked);
-        if parked > 0 {
-            debug!(
-                raw_executing = currently_executing,
-                parked,
-                available_slots,
-                max_concurrent,
-                "Dispatch slots adjusted for parked sync-skill callers"
-            );
-        }
-        let waiting = ready_agents.len();
-        let batch = select_dispatch_batch(ready_agents, available_slots, |r| r.user_priority);
-        if batch.is_empty() {
-            debug!(
-                "Max concurrent reached ({}/{}), {} agents waiting",
-                currently_executing, max_concurrent, waiting
-            );
-            sleep(poll_interval).await;
-            continue;
-        }
-
-        debug!(
-            "Dispatching {} agent(s) (currently executing: {})",
-            batch.len(),
-            currently_executing
+        events::emit(
+            events,
+            SystemEvent::status_changed(&agent.id, AgentStatus::Executing),
         );
 
-        // Reserve controls before accepting a copied batch.
-        for candidate in batch {
-            let agent = match db::get_agent(pool, &candidate.id).await {
-                Ok(Some(agent)) => agent,
-                Ok(None) => continue,
-                Err(error) => {
-                    warn!(agent_id = %candidate.id, %error, "Failed to hydrate selected ready agent");
-                    continue;
+        // Snapshot tiers; settings writes after this affect only the next turn.
+        let tiers_snapshot = resolved_tiers
+            .read()
+            .expect("tiers RwLock poisoned")
+            .clone();
+
+        let (workspace_dir, shared_dir, agent_sandbox) = if config.workspace.enabled {
+            let dir = PathBuf::from(&config.workspace.root)
+                .join("agents")
+                .join(&agent.id);
+            if !dir.exists() {
+                if let Err(e) = crate::workspace::ensure_live_agent_dir(
+                    pool,
+                    &dir,
+                    &agent.id,
+                    config.tools.bash.user.as_deref(),
+                )
+                .await
+                {
+                    warn!("Failed to create workspace for {}: {}", agent.id, e);
                 }
-            };
-            let (claim, interrupt_rx) =
-                match claim_dispatch_turn(pool, interrupt_map, &agent.id).await {
-                    Ok(Some(turn)) => turn,
-                    Ok(None) => continue,
-                    Err(error) => {
-                        warn!(agent_id = %agent.id, %error, "Failed to claim agent messages");
-                        continue;
-                    }
-                };
-            events::emit(
-                events,
-                SystemEvent::status_changed(&agent.id, AgentStatus::Executing),
-            );
+            }
+            let shared = PathBuf::from(&config.workspace.root).join("shared");
+            let per_agent_sandbox = Arc::new(SandboxPolicy {
+                enabled: sandbox.enabled,
+                allowed_roots: [&dir, &shared, &PathBuf::from(&config.uploads.dir)]
+                    .iter()
+                    .filter_map(|r| std::fs::canonicalize(r).ok())
+                    .collect(),
+            });
+            (Some(dir), Some(shared), per_agent_sandbox)
+        } else {
+            (None, None, sandbox.clone())
+        };
 
-            // Snapshot tiers; settings writes after this affect only the next turn.
-            let tiers_snapshot = resolved_tiers
-                .read()
-                .expect("tiers RwLock poisoned")
-                .clone();
-
-            let (workspace_dir, shared_dir, agent_sandbox) = if config.workspace.enabled {
-                let dir = PathBuf::from(&config.workspace.root)
-                    .join("agents")
-                    .join(&agent.id);
-                if !dir.exists() {
-                    if let Err(e) = crate::workspace::ensure_live_agent_dir(
-                        pool,
-                        &dir,
-                        &agent.id,
-                        config.tools.bash.user.as_deref(),
-                    )
-                    .await
-                    {
-                        warn!("Failed to create workspace for {}: {}", agent.id, e);
-                    }
-                }
-                let shared = PathBuf::from(&config.workspace.root).join("shared");
-                let per_agent_sandbox = Arc::new(SandboxPolicy {
-                    enabled: sandbox.enabled,
-                    allowed_roots: [&dir, &shared, &PathBuf::from(&config.uploads.dir)]
-                        .iter()
-                        .filter_map(|r| std::fs::canonicalize(r).ok())
-                        .collect(),
-                });
-                (Some(dir), Some(shared), per_agent_sandbox)
-            } else {
-                (None, None, sandbox.clone())
-            };
-
-            let ctx = build_turn_context(
-                &turn_deps,
-                &agent,
-                tiers_snapshot,
-                agent_sandbox,
-                workspace_dir,
-                shared_dir,
-            );
-            let agent_id = agent.id.clone();
-            let handle = tokio::spawn(run_turn(ctx, agent, interrupt_rx, claim));
-            tokio::spawn(guard_turn(
-                handle,
-                pool.clone(),
-                events.clone(),
-                interrupt_map.clone(),
-                agent_id,
-            ));
-        }
-
-        sleep(poll_interval).await;
+        let ctx = build_turn_context(
+            turn_deps,
+            &agent,
+            tiers_snapshot,
+            agent_sandbox,
+            workspace_dir,
+            shared_dir,
+        );
+        let agent_id = agent.id.clone();
+        let handle = tokio::spawn(run_turn(ctx, agent, interrupt_rx, claim, work.clone()));
+        tokio::spawn(guard_turn(
+            handle,
+            pool.clone(),
+            events.clone(),
+            interrupt_map.clone(),
+            agent_id,
+        ));
+        waiting -= 1;
     }
+    waiting > 0
+}
+
+/// Whether the cascade of its asker's death is about to terminate `agent`;
+/// false after a while, so a fork that outlives a failed cascade is served.
+async fn is_orphaned(pool: &SqlitePool, agent: &Agent) -> bool {
+    let Some(ask) = agent.spawn_callback_id.as_deref() else {
+        return false;
+    };
+    if !agent.auto_terminate_after_callback {
+        return false;
+    }
+    let ask = db::get_callback(pool, ask).await.ok().flatten();
+    ask.is_some_and(|ask| {
+        let age = chrono::Utc::now().timestamp() - ask.resolved_at.unwrap_or(0);
+        ask.fail_reason.as_deref() == Some("asker_terminated") && age < ORPHAN_REST_SECS
+    })
 }
 
 /// Runs one claimed turn; true once its terminal or idle status is settled.
 async fn run_turn(
     ctx: ExecutorContext,
     agent: Agent,
-    interrupt_rx: tokio::sync::watch::Receiver<Option<crate::interrupt::InterruptCause>>,
+    interrupt_rx: tokio::sync::watch::Receiver<Option<InterruptCause>>,
     claim: db::DispatchClaim,
+    work: Arc<Notify>,
 ) -> bool {
     let agent_id = agent.id.clone();
     let dispatched_model = agent.model.clone();
@@ -746,7 +821,12 @@ async fn run_turn(
         }
         Ok(_) => None,
     };
+    let stopped = crate::interrupt::terminal_signal_pending(&ctx.interrupt_map, &agent_id);
     ctx.interrupt_map.lock().unwrap().remove(&agent_id);
+    if stopped {
+        // Before the idle write: a scan may follow it at once.
+        rest_after_stop(&ctx, &agent_id, work);
+    }
     if let Some(halted) = terminal {
         return halted;
     }
@@ -775,11 +855,26 @@ async fn run_turn(
     }
 }
 
+/// Takes the agent's turn channel for one poll interval, so that whoever
+/// stopped it can clear its inbox before a queued message starts a turn.
+fn rest_after_stop(ctx: &ExecutorContext, agent_id: &str, work: Arc<Notify>) {
+    let (idle, _) = tokio::sync::watch::channel(None);
+    crate::interrupt::install_turn_channel(&ctx.interrupt_map, agent_id, idle.clone());
+    let interrupt_map = ctx.interrupt_map.clone();
+    let agent_id = agent_id.to_string();
+    let rest = Duration::from_millis(ctx.config.dispatcher.poll_interval_ms);
+    tokio::spawn(async move {
+        tokio::time::sleep(rest).await;
+        crate::interrupt::remove_turn_channel(&interrupt_map, &agent_id, &idle);
+        work.notify_one();
+    });
+}
+
 /// Resets a turn its worker never settled (e.g. a panic) so it can retry.
 async fn guard_turn(
     handle: tokio::task::JoinHandle<bool>,
     pool: SqlitePool,
-    events: broadcast::Sender<SystemEvent>,
+    events: EventBus,
     interrupt_map: InterruptMap,
     agent_id: String,
 ) {
@@ -862,7 +957,7 @@ mod guard_tests {
                 &id,
                 sender
             ));
-            let (events, mut seen) = broadcast::channel(4);
+            let (events, mut seen) = EventBus::channel(4);
 
             guard_turn(handle, pool.clone(), events, interrupts.clone(), id.clone()).await;
 

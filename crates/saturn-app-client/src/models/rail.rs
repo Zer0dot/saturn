@@ -1,5 +1,6 @@
-//! Rail data owned by SSE + production loaders: the canvas wait graph and the
-//! user's send-ordered Recent list. Both stay inert until a loader fetches.
+//! Data that SSE keeps current between reads: the canvas wait graph, loaded by
+//! the production rail only, and the user's send-ordered Recent, loaded by
+//! `use_warm_chats` for both UIs.
 
 use saturn_app_client::work_graph::WorkGraph;
 
@@ -23,15 +24,13 @@ impl WorkState {
 pub struct RecentSendsState {
     pub user_id: Option<String>,
     pub agents: Vec<String>,
-    /// Bumped by SSE reconnect so the loader re-reads the server list.
+    /// Bumped by `stream.reset` so the loader re-reads the server list.
     pub stale: u64,
     fetch: u64,
     /// Sends observed after the in-flight fetch began, replayed over its response.
     sent_since_fetch: Vec<String>,
 }
 
-// Fetch half is driven by the opt-in production rail loader.
-#[cfg_attr(not(feature = "ui-production"), allow(dead_code))]
 impl RecentSendsState {
     /// Start a `/me/recent` read for `user_id`. Returns the ticket to apply with.
     pub fn begin_fetch(&mut self, user_id: &str) -> u64 {

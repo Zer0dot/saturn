@@ -2,10 +2,9 @@
 //! a snapshot of one persistent agent and terminates via its own system callback.
 
 use crate::db::{self, Agent, MessageSender, MessageType, SqlitePool};
-use crate::events::{self, SystemEvent};
+use crate::events::{self, EventBus, SystemEvent};
 use crate::InterruptMap;
 use genai::chat::ChatMessage;
-use tokio::sync::broadcast;
 use tracing::warn;
 
 mod cadence;
@@ -136,7 +135,7 @@ fn build_scout_brief(
 pub async fn spawn_scout_fork(
     review: Review,
     pool: &SqlitePool,
-    events: &broadcast::Sender<SystemEvent>,
+    events: &EventBus,
     interrupt_map: &InterruptMap,
     workspace: &crate::config::WorkspaceConfig,
     parent: &Agent,
@@ -213,7 +212,7 @@ pub async fn spawn_scout_fork(
 
 async fn cleanup(
     pool: &SqlitePool,
-    events: &broadcast::Sender<SystemEvent>,
+    events: &EventBus,
     workspace: &crate::config::WorkspaceConfig,
     interrupt_map: &InterruptMap,
     fork_id: &str,
@@ -290,7 +289,7 @@ fn tool_brief(parent: &Agent, pins: &[(String, String)]) -> String {
 
 async fn setup_scout_fork(
     pool: &SqlitePool,
-    events: &broadcast::Sender<SystemEvent>,
+    events: &EventBus,
     parent: &Agent,
     fork: &Agent,
     review: Review,
@@ -486,7 +485,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let (events, mut rx) = broadcast::channel(16);
+        let (events, mut rx) = EventBus::channel(16);
         let review = Review::Tool { pins: Vec::new() };
         setup_scout_fork(&pool, &events, &parent, &fork, review, 0)
             .await

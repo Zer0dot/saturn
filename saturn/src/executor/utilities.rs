@@ -5,7 +5,6 @@ use crate::db;
 use crate::events::{self, SystemEvent};
 use genai::chat::{ChatMessage, ChatOptions, ChatRole, ContentPart, MessageContent, ToolCall};
 use std::collections::HashMap;
-use tokio::sync::broadcast;
 
 use super::message_builder::build_assistant_message_with_tools_and_reasoning;
 use super::ExecutorContext;
@@ -316,24 +315,6 @@ pub(super) fn record_tool_outcome(counter: &mut HashMap<u64, u32>, fp: u64, fail
         *counter.entry(fp).or_insert(0) += 1;
     } else {
         counter.remove(&fp);
-    }
-}
-
-pub(super) fn emit_history_entry(
-    events: &broadcast::Sender<SystemEvent>,
-    agent_id: &str,
-    message: &ChatMessage,
-    from_label: &str,
-    row: &db::AppendedHistoryRow,
-) {
-    if let Some(entry) = events::history_entry_json(message, from_label, row) {
-        events::emit(
-            events,
-            SystemEvent::AgentHistoryUpdated {
-                agent_id: agent_id.to_string(),
-                entry,
-            },
-        );
     }
 }
 
@@ -818,7 +799,8 @@ impl ExecutorContext {
             labels,
         )
         .await?;
-        emit_history_entry(&self.events, agent_id, message, from_label, &row);
+        self.events
+            .emit_history(agent_id, message, from_label, &row);
         Ok(())
     }
 }

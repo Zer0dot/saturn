@@ -2,19 +2,28 @@
 //! contract with genai, so in-process assertions on `openai.rs` alone would
 //! miss routing, content types, and recording.
 
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use saturn_harness::mock::{router, MockState};
+use saturn_harness::mock::{router, MockState, Pace, Stats};
 use saturn_harness::script::Script;
 use serde_json::{json, Value};
 
-async fn serve(script: &str) -> (String, Arc<MockState>) {
-    let state = Arc::new(MockState::new(Script::parse(script).unwrap(), None).unwrap());
+fn mock(script: &str, record: Option<PathBuf>) -> MockState {
+    MockState::new(Script::parse(script).unwrap(), record).unwrap()
+}
+
+async fn serve_state(state: MockState) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
-    let app = router(state.clone());
+    let app = router(Arc::new(state));
     tokio::spawn(async move { axum::serve(listener, app).await });
-    (base, state)
+    base
+}
+
+async fn serve(script: &str) -> String {
+    serve_state(mock(script, None)).await
 }
 
 async fn chat(base: &str, body: Value) -> reqwest::Response {
@@ -32,7 +41,7 @@ fn user(text: &str) -> Value {
 
 #[tokio::test]
 async fn streaming_request_gets_event_stream_frames_ending_in_done() {
-    let (base, _) = serve(
+    let base = serve(
         r#"[[turn]]
 text = "hello there""#,
     )
@@ -60,7 +69,7 @@ text = "hello there""#,
 /// are silently dropped before Saturn ever sees them.
 #[tokio::test]
 async fn parallel_tool_calls_arrive_one_per_chunk_over_the_wire() {
-    let (base, _) = serve(
+    let base = serve(
         r#"
         [[turn]]
         [[turn.tool_calls]]
@@ -111,7 +120,7 @@ async fn parallel_tool_calls_arrive_one_per_chunk_over_the_wire() {
 
 #[tokio::test]
 async fn non_streaming_request_gets_a_plain_completion() {
-    let (base, _) = serve(
+    let base = serve(
         r#"[[turn]]
 text = "one shot""#,
     )
@@ -124,7 +133,7 @@ text = "one shot""#,
 
 #[tokio::test]
 async fn script_guards_route_by_message_across_separate_requests() {
-    let (base, _) = serve(
+    let base = serve(
         r#"
         [[turn]]
         match_user = "deploy"
@@ -143,7 +152,7 @@ async fn script_guards_route_by_message_across_separate_requests() {
 
 #[tokio::test]
 async fn requests_are_recorded_and_summarised_without_the_message_bodies() {
-    let (base, _) = serve("").await;
+    let base = serve("").await;
     chat(&base, user("first question")).await;
     chat(&base, user("second question")).await;
 
@@ -182,7 +191,7 @@ async fn requests_are_recorded_and_summarised_without_the_message_bodies() {
 /// params are exactly the prompt-assembly bugs it exists to catch.
 #[tokio::test]
 async fn the_full_record_preserves_fields_the_parser_ignores() {
-    let (base, _) = serve("").await;
+    let base = serve("").await;
     chat(
         &base,
         json!({
@@ -211,7 +220,7 @@ async fn the_full_record_preserves_fields_the_parser_ignores() {
 
 #[tokio::test]
 async fn a_body_past_axums_default_cap_is_still_served() {
-    let (base, _) = serve("").await;
+    let base = serve("").await;
     // axum defaults to 2MB; a real canvas history blows past it.
     let resp = chat(&base, user(&"x".repeat(3 * 1024 * 1024))).await;
     assert_eq!(resp.status(), 200);
@@ -223,11 +232,7 @@ async fn a_body_past_axums_default_cap_is_still_served() {
 async fn concurrent_requests_produce_ordered_intact_records() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("requests.jsonl");
-    let state = Arc::new(MockState::new(Script::parse("").unwrap(), Some(path.clone())).unwrap());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    let app = router(state);
-    tokio::spawn(async move { axum::serve(listener, app).await });
+    let base = serve_state(mock("", Some(path.clone()))).await;
 
     const N: usize = 64;
     let mut tasks = Vec::new();
@@ -277,10 +282,7 @@ async fn reopening_a_record_file_truncates_the_previous_run() {
     let path = dir.path().join("requests.jsonl");
     std::fs::write(&path, "{\"n\":1,\"stale\":true}\n").unwrap();
 
-    let state = Arc::new(MockState::new(Script::parse("").unwrap(), Some(path.clone())).unwrap());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(async move { axum::serve(listener, router(state)).await });
+    let base = serve_state(mock("", Some(path.clone()))).await;
     chat(&base, user("fresh")).await;
 
     let text = std::fs::read_to_string(&path).unwrap();
@@ -292,10 +294,7 @@ async fn reopening_a_record_file_truncates_the_previous_run() {
 async fn reset_truncates_the_record_file_and_restarts_numbering() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("requests.jsonl");
-    let state = Arc::new(MockState::new(Script::parse("").unwrap(), Some(path.clone())).unwrap());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(async move { axum::serve(listener, router(state)).await });
+    let base = serve_state(mock("", Some(path.clone()))).await;
 
     chat(&base, user("one")).await;
     chat(&base, user("two")).await;
@@ -318,7 +317,7 @@ async fn reset_truncates_the_record_file_and_restarts_numbering() {
 /// and the summary fields must not re-inline a megabyte-sized prompt.
 #[tokio::test]
 async fn the_listing_is_bounded_in_both_count_and_per_record_size() {
-    let (base, _) = serve("").await;
+    let base = serve("").await;
     let big = "x".repeat(200_000);
     for _ in 0..3 {
         chat(&base, user(&big)).await;
@@ -353,7 +352,7 @@ async fn the_listing_is_bounded_in_both_count_and_per_record_size() {
 /// caller can still see that earlier records were dropped.
 #[tokio::test]
 async fn the_listing_evicts_oldest_first_and_n_keeps_counting() {
-    let (base, _) = serve("").await;
+    let base = serve("").await;
     for i in 0..205 {
         chat(&base, user(&format!("q{i}"))).await;
     }
@@ -373,7 +372,7 @@ async fn the_listing_evicts_oldest_first_and_n_keeps_counting() {
 /// pin hundreds of megabytes just because the count cap is not reached.
 #[tokio::test]
 async fn a_large_body_run_is_bounded_by_bytes_not_just_count() {
-    let (base, _) = serve("").await;
+    let base = serve("").await;
     let big = "x".repeat(4 * 1024 * 1024);
     for _ in 0..12 {
         chat(&base, user(&big)).await;
@@ -394,7 +393,7 @@ async fn a_large_body_run_is_bounded_by_bytes_not_just_count() {
 #[tokio::test]
 async fn a_scripted_status_fails_the_request_streaming_or_not() {
     for stream in [false, true] {
-        let (base, _) = serve("[[turn]]\nstatus = 429\nrepeat = true").await;
+        let base = serve("[[turn]]\nstatus = 429\nrepeat = true").await;
         let mut body = user("go");
         body["stream"] = json!(stream);
         let resp = chat(&base, body).await;
@@ -416,7 +415,7 @@ async fn a_scripted_status_fails_the_request_streaming_or_not() {
 
 #[tokio::test]
 async fn a_failed_request_is_still_recorded() {
-    let (base, _) = serve("[[turn]]\nstatus = 500").await;
+    let base = serve("[[turn]]\nstatus = 500").await;
     chat(&base, user("boom")).await;
     let rows: Value = reqwest::get(format!("{base}/__requests"))
         .await
@@ -435,7 +434,7 @@ async fn a_failed_request_is_still_recorded() {
 /// own tests use hand-written fixtures that would not notice.
 #[tokio::test]
 async fn a_successful_record_keeps_the_shape_the_renderer_reads() {
-    let (base, _) = serve(
+    let base = serve(
         r#"
         [[turn]]
         text = "answered"
@@ -464,7 +463,7 @@ async fn a_successful_record_keeps_the_shape_the_renderer_reads() {
 
 #[tokio::test]
 async fn call_ids_are_unique_across_turns() {
-    let (base, _) = serve(
+    let base = serve(
         r#"
         [[turn]]
         repeat = true
@@ -487,7 +486,7 @@ async fn call_ids_are_unique_across_turns() {
 
 #[tokio::test]
 async fn reset_replays_the_script_and_clears_the_recording() {
-    let (base, _) = serve(
+    let base = serve(
         r#"[[turn]]
 text = "only once""#,
     )
@@ -520,7 +519,7 @@ text = "only once""#,
 
 #[tokio::test]
 async fn models_endpoint_lists_the_mock_so_discovery_probes_do_not_fail() {
-    let (base, _) = serve("").await;
+    let base = serve("").await;
     let body: Value = reqwest::get(format!("{base}/v1/models"))
         .await
         .unwrap()
@@ -534,7 +533,7 @@ async fn models_endpoint_lists_the_mock_so_discovery_probes_do_not_fail() {
 /// most for; returning 400 without recording leaves `requests` empty.
 #[tokio::test]
 async fn a_rejected_request_is_still_recorded() {
-    let (base, _) = serve("").await;
+    let base = serve("").await;
     // Valid JSON, wrong shape — what a genai bump would actually produce.
     chat(
         &base,
@@ -558,7 +557,7 @@ async fn a_rejected_request_is_still_recorded() {
 
 #[tokio::test]
 async fn a_malformed_body_is_a_400_not_a_panic() {
-    let (base, _) = serve("").await;
+    let base = serve("").await;
     let resp = reqwest::Client::new()
         .post(format!("{base}/v1/chat/completions"))
         .header("content-type", "application/json")
@@ -567,4 +566,215 @@ async fn a_malformed_body_is_a_400_not_a_panic() {
         .await
         .unwrap();
     assert_eq!(resp.status(), 400);
+}
+
+fn streamed(system: &str) -> Value {
+    json!({
+        "model": "mock",
+        "stream": true,
+        "messages": [
+            { "role": "system", "content": system },
+            { "role": "user", "content": "go" },
+        ],
+    })
+}
+
+async fn stats(base: &str) -> Stats {
+    let response = reqwest::get(format!("{base}/__stats")).await.unwrap();
+    response.json().await.unwrap()
+}
+
+/// Pacing changes when bytes arrive, never what they say.
+#[tokio::test]
+async fn a_paced_stream_is_spread_over_time_and_keeps_every_word() {
+    let mut state = mock("[default]\nreply_tokens = 9", None);
+    state.pace = Pace {
+        ttfb: Duration::from_millis(60),
+        per_frame: Duration::from_millis(20),
+        delta_tokens: Some(3),
+    };
+    let base = serve_state(state).await;
+    let started = Instant::now();
+    let mut resp = chat(&base, streamed("You are 'paced', an agent on")).await;
+    let mut arrivals = Vec::new();
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await.unwrap() {
+        arrivals.push(started.elapsed());
+        body.extend_from_slice(&chunk);
+    }
+    assert!(
+        arrivals[0] >= Duration::from_millis(60),
+        "ttfb: {arrivals:?}"
+    );
+    // Role, three deltas, finish and [DONE]: five waits after the first frame.
+    let spread = *arrivals.last().unwrap() - Duration::from_millis(60);
+    assert!(spread >= Duration::from_millis(100), "paced: {arrivals:?}");
+
+    let body = String::from_utf8(body).unwrap();
+    let deltas: Vec<String> = body
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l.strip_prefix("data: ")?).ok())
+        .filter_map(|v| Some(v["choices"][0]["delta"]["content"].as_str()?.to_string()))
+        .collect();
+    assert_eq!(
+        deltas,
+        ["one two three ", "four five six ", "seven eight nine"]
+    );
+
+    let exchange = stats(&base).await["paced"][0];
+    let streamed = exchange.ended_us.unwrap() - exchange.arrived_us;
+    assert!(streamed >= 160_000, "ended with the last frame: {streamed}");
+}
+
+/// 20 ms per word, so the first chunk is in hand long before the last.
+async fn slow_mock() -> String {
+    let script = r#"
+        [[turn]]
+        match_system = "long$"
+        reply_tokens = 200
+        [default]
+        reply_tokens = 10
+    "#;
+    let mut state = mock(script, None);
+    state.pace = Pace {
+        per_frame: Duration::from_millis(20),
+        delta_tokens: Some(1),
+        ..Pace::default()
+    };
+    serve_state(state).await
+}
+
+#[tokio::test]
+async fn a_hung_up_client_leaves_its_exchange_open() {
+    let base = slow_mock().await;
+    let mut response = chat(&base, streamed("You are 'gone', short")).await;
+    response.chunk().await.unwrap().unwrap();
+    drop(response);
+    // Well past the 240 ms the whole reply takes.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let gone = &stats(&base).await["gone"];
+    assert_eq!((gone.len(), gone[0].ended_us), (1, None));
+}
+
+#[tokio::test]
+async fn a_stream_outliving_a_reset_does_not_end_a_newer_exchange() {
+    let base = slow_mock().await;
+    let old = chat(&base, streamed("You are 'same', short")).await;
+    let http = reqwest::Client::new();
+    http.post(format!("{base}/__reset")).send().await.unwrap();
+    let _newer = chat(&base, streamed("You are 'same', long")).await;
+    old.bytes().await.unwrap();
+    let same = &stats(&base).await["same"];
+    assert_eq!((same.len(), same[0].ended_us), (1, None));
+}
+
+#[tokio::test]
+async fn stats_time_each_conversation_until_reset() {
+    let base = serve("").await;
+    for system in [
+        "You are 'alpha', an agent on",
+        "You are 'alpha', an agent on",
+        "You are 'beta', an agent on",
+        "Classify this call.",
+    ] {
+        chat(&base, streamed(system)).await.bytes().await.unwrap();
+    }
+    let seen = stats(&base).await;
+    let counts: Vec<_> = seen.iter().map(|(k, v)| (k.as_str(), v.len())).collect();
+    assert_eq!(counts, [("", 1), ("alpha", 2), ("beta", 1)]);
+    let alpha = &seen["alpha"];
+    let ended = alpha[0].ended_us.expect("a drained response has ended");
+    assert!(alpha[0].arrived_us <= ended && ended <= alpha[1].arrived_us);
+
+    let http = reqwest::Client::new();
+    http.post(format!("{base}/__reset")).send().await.unwrap();
+    assert!(stats(&base).await.is_empty(), "reset starts a new window");
+}
+
+/// The cap reads the request, so concurrent agents each get their own count.
+#[tokio::test]
+async fn tool_rounds_ends_each_conversations_loop_on_its_own_count() {
+    let base = serve(
+        r#"
+        tool_rounds = 2
+        [default]
+        output_bytes = 10
+        "#,
+    )
+    .await;
+    for finished in 0..4 {
+        let mut messages = vec![json!({ "role": "user", "content": "go" })];
+        for _ in 0..finished {
+            messages.push(json!({ "role": "assistant", "content": null }));
+            messages.push(json!({ "role": "tool", "content": "out" }));
+        }
+        let body = json!({ "model": "mock", "messages": messages });
+        let reply: Value = chat(&base, body).await.json().await.unwrap();
+        let message = &reply["choices"][0]["message"];
+        if finished < 2 {
+            assert_eq!(message["tool_calls"][0]["function"]["name"], "bash");
+        } else {
+            assert!(message.get("tool_calls").is_none(), "round {finished}");
+            assert_eq!(message["content"], "Done.");
+        }
+    }
+}
+
+#[tokio::test]
+async fn bodies_can_be_left_out_of_the_record() {
+    let mut state = mock("", None);
+    state.record_bodies = false;
+    let base = serve_state(state).await;
+    chat(&base, user("hi")).await;
+    let rows = reqwest::get(format!("{base}/__requests?full=1")).await;
+    let rows: Value = rows.unwrap().json().await.unwrap();
+    assert_eq!(rows[0]["last_user"], "hi");
+    assert!(rows[0].get("request").is_none());
+}
+
+/// The flags reach the wire: 20 tokens at 100/s in fives is four 50 ms deltas.
+#[tokio::test]
+async fn mockllm_flags_set_the_pace() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("script.toml");
+    std::fs::write(&script, "[default]\nreply_tokens = 20").unwrap();
+    let mut server = tokio::process::Command::new(env!("CARGO_BIN_EXE_mockllm"))
+        .args(["--pace", "100", "--delta-tokens", "5", "--ttfb-ms", "50"])
+        .args(["--no-bodies", "--script"])
+        .arg(&script)
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut stdout = BufReader::new(server.stdout.take().unwrap()).lines();
+    let banner = stdout.next_line().await.unwrap().unwrap();
+    let address = banner.split_whitespace().nth(3).unwrap();
+
+    let started = Instant::now();
+    let base = format!("http://{address}");
+    let response = chat(&base, streamed("")).await;
+    let body = response.text().await.unwrap();
+    // Role, four deltas, finish and [DONE]: six 50 ms waits after the first.
+    assert!(started.elapsed() >= Duration::from_millis(50 + 6 * 50));
+    assert_eq!(body.matches(r#""content""#).count(), 4, "{body}");
+    let rows = reqwest::get(format!("{base}/__requests?full=1")).await;
+    let rows: Value = rows.unwrap().json().await.unwrap();
+    assert!(rows[0].get("request").is_none(), "--no-bodies: {rows}");
+}
+
+#[test]
+fn mockllm_rejects_a_pace_it_cannot_keep() {
+    for args in [["--pace", "0"], ["--pace", "NaN"], ["--delta-tokens", "0"]] {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_mockllm"))
+            .args(args)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && stderr.contains("must be at least"),
+            "{stderr}"
+        );
+    }
 }

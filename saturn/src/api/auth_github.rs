@@ -1296,7 +1296,7 @@ mod tests {
         super::AppState {
             pool: pool.clone(),
             config: Arc::new(config),
-            events: tokio::sync::broadcast::channel(8).0,
+            events: crate::events::EventBus::channel(8).0,
             interrupt_map: Default::default(),
             session_key: crate::config::derive_session_key(&"s".repeat(64)),
             credential_key: Arc::new(crate::credentials::CredentialKey::from_secret("k")),

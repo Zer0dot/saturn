@@ -69,9 +69,10 @@ async function until(read, check, label) {
     assert.ok(await input.evaluate(el => el.clientHeight === el.offsetHeight),
       'empty composer leaves a full line unobstructed by scrollbars');
     const inputNode=await input.elementHandle();
-    let snapshot=await state();
+    // Bootstrap reads the graph, and so does the stream's first reset.
+    let snapshot=await until(state,s=>s.requests.filter(r=>r.path==='/graph').length>=2,'graph read after the stream opens');
+    assert.equal(snapshot.requests.filter(r=>r.path==='/graph').length,2);
     assert.equal(snapshot.requests.filter(r=>r.path==='/me').length,1);
-    assert.equal(snapshot.requests.filter(r=>r.path==='/graph').length,1);
     assert.equal(snapshot.sse_total,1,'only existing App EventSource');
 
     await select('Atlas');

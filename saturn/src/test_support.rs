@@ -1,6 +1,9 @@
 //! Fixtures shared by inline unit tests.
 
 use crate::db::{self, Agent};
+use crate::events::{Connection, EventBus, Frame};
+use futures::FutureExt;
+use serde_json::Value;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::SqlitePool;
 
@@ -19,6 +22,30 @@ pub(crate) async fn pool() -> SqlitePool {
     db::run_migrations(&pool).await.expect("migrations");
     db::ensure_system_user(&pool).await.expect("system user");
     pool
+}
+
+/// A bus connection subscribed to `agent_id`, past its reset and snapshot.
+pub(crate) async fn tap(bus: &EventBus, agent_id: &str) -> Connection {
+    let connection = bus.connect("tap");
+    let set = [agent_id.to_string()].into();
+    bus.set_agents(connection.id(), "tap", 1, set).unwrap();
+    for _ in 0..2 {
+        connection.next().await;
+    }
+    connection
+}
+
+/// The payloads already queued on `connection`, without waiting.
+pub(crate) fn queued(connection: &Connection) -> Vec<Value> {
+    std::iter::from_fn(|| connection.next().now_or_never())
+        .map(|frame| payload(&frame))
+        .collect()
+}
+
+pub(crate) fn payload(frame: &Frame) -> Value {
+    let text = std::str::from_utf8(&frame.bytes).unwrap();
+    let (_, data) = text.split_once("\ndata: ").unwrap();
+    serde_json::from_str(data).unwrap()
 }
 
 /// Persistent agent titled `title` with every optional field unset.

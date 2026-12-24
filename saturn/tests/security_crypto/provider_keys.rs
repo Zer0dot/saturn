@@ -15,7 +15,7 @@ use saturn::db::{self, AgentStatus, SYSTEM_USER_ID};
 use saturn::dispatcher::{
     halt_agent_on_llm_error, halt_message_for_error, COMPACTION_HALT_MESSAGE,
 };
-use saturn::events::SystemEvent;
+use saturn::events::{EventBus, SystemEvent};
 use saturn::executor::{check_provider_key_required, ExecutorError};
 use saturn::provider_keys::{ProviderKeys, ProviderName};
 use serde_json::json;
@@ -669,7 +669,7 @@ async fn a_halt_errors_the_agent_and_emits_agent_errored() {
             .await
             .unwrap();
         let msg = halt_message_for_error(&error).expect("must produce a halt message");
-        let (events, mut rx) = tokio::sync::broadcast::channel::<SystemEvent>(16);
+        let (events, mut rx) = EventBus::channel(16);
         assert!(
             halt_agent_on_llm_error(&pool, &events, &agent.id, &msg).await,
             "{label}: halt must succeed for an Executing agent"

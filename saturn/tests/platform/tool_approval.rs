@@ -8,7 +8,10 @@ use axum::http::StatusCode;
 use saturn::api::AppState;
 use saturn::config::Config;
 use saturn::executor::ExecutorContext;
-use saturn::{approval, db, events::SystemEvent};
+use saturn::{
+    approval, db,
+    events::{EventBus, SystemEvent},
+};
 use serde_json::{json, Value};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
@@ -530,7 +533,7 @@ async fn approval_scout_routes_each_pending_chat_independently_of_the_judge() {
         api.post(&format!("{path}/inbox"), inbox)
             .await
             .is(StatusCode::CREATED);
-        let (tx, rx) = tokio::sync::broadcast::channel(1);
+        let (tx, rx) = EventBus::channel(1);
         drop(tx);
         saturn::executor::recover_authorization(state.pool.clone(), rx, true, scouts.clone()).await;
         wait_until("scout batches", WAIT_DEADLINE, || async {
@@ -583,7 +586,7 @@ async fn user_approval_in_chat_lets_a_classifier_retry_pass() {
         ctx.config.clone(),
         Arc::new(std::sync::RwLock::new((*ctx.resolved_tiers).clone())),
     );
-    let (tx, rx) = tokio::sync::broadcast::channel(1);
+    let (tx, rx) = EventBus::channel(1);
     drop(tx);
     saturn::executor::recover_authorization(state.pool.clone(), rx, true, scouts).await;
     let uri = format!("/api/v1/settings/authorization?conversation={}", agent.id);

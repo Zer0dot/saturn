@@ -1,5 +1,4 @@
 use dioxus::prelude::*;
-use std::collections::HashMap;
 use wasm_bindgen::{JsCast, JsValue};
 
 mod bindings;
@@ -27,14 +26,14 @@ use components::shell::{use_dialog_notification_host, DevPanel, Toasts, Toolbar}
 use components::sim_loop::SimLoop;
 use models::{resolve_agent_panel_toggle, resolve_escape, AgentPanelToggle};
 use models::{
-    Action, AgentNode, AgentPanelWidth, AskUserState, AskedEdgesState, AskedQuestionsState,
-    AvatarModalState, BoxSelectState, CameraState, ConnectionState, CurrentUserState,
-    DispatcherState, DraftsState, Edge, EdgeKey, EscapeOutcome, FilesState, GithubAuthState,
-    GithubPatState, GraphState, HistoryScrollState, HistoryStreamState, HostGrantsRevision,
-    InboxStreamState, IntegrationsState, KeyBinding, LightboxState, ModelContextState, ModelsState,
-    NodePositions, OverlayFlags, ParticleState, PendingBuiltinKeysState, PendingSendsState,
-    PointerState, Position, PresenceState, ProviderKeysState, SimState, StreamingState,
-    TierModelsState, ToastKind, ToastState, TutorialState, UiState, UsersState, WebSearchState,
+    Action, AgentPanelWidth, AskUserState, AskedEdgesState, AskedQuestionsState, AvatarModalState,
+    BoxSelectState, CameraState, ConnectionState, CurrentUserState, DispatcherState, DraftsState,
+    EscapeOutcome, FilesState, GithubAuthState, GithubPatState, GraphState, HistoryScrollState,
+    HistoryStreamState, HostGrantsRevision, InboxStreamState, IntegrationsState, KeyBinding,
+    LightboxState, ModelContextState, ModelsState, NodePositions, OverlayFlags, ParticleState,
+    PendingBuiltinKeysState, PendingSendsState, PointerState, PresenceState, ProviderKeysState,
+    SimState, StreamingState, TierModelsState, ToastKind, ToastState, TutorialState, UiState,
+    UsersState, WebSearchState,
 };
 use net::{api::AuthError, github_grant::GithubGrantStatus};
 use saturn_app_client::dom::{active, add_listener};
@@ -151,7 +150,10 @@ fn App() -> Element {
     let keymap = bindings::use_keymap();
     let ws_socket: Signal<Option<web_sys::WebSocket>> =
         use_context_provider(|| Signal::new(None::<web_sys::WebSocket>));
+    use_context_provider(|| Signal::new(models::WarmChats::default()));
+    use_context_provider(|| Signal::new(models::GraphReadState::default()));
     let sse_signals = net::sse::SseSignals::from_context();
+    helpers::warm_chats::use_warm_chats(sse_signals);
 
     // Memos keep `App` from re-rendering on every `UiState` write.
     let dev_panel_open = use_memo(move || ui.read().dev_panel_open);
@@ -573,37 +575,32 @@ fn App() -> Element {
 
         wasm_bindgen_futures::spawn_local(async move {
             // Production renders waits from /work, not historical message edges.
-            match net::api::fetch_graph(production_ui_on).await {
-                Ok(resp) => {
-                    let mut nodes = HashMap::new();
-                    for node_data in resp.nodes {
-                        let node: AgentNode = node_data.into();
-                        nodes.insert(node.id.clone(), node);
-                    }
-                    // Also drops sentinel/fork edges, as in handle_message_sent.
-                    let edges: HashMap<EdgeKey, Edge> = resp
-                        .edges
-                        .into_iter()
-                        .map(|e| -> Edge { e.into() })
-                        .filter(|edge| net::api::keep_bootstrap_edge(&nodes, &edge.from, &edge.to))
-                        .map(|edge| ((edge.from.clone(), edge.to.clone()), edge))
-                        .collect();
-                    // Wholesale replace; may race with in-flight SSE self-heal.
-
-                    // Seed positions before flipping graph; WS Welcome may overlay later.
-                    {
-                        let mut pos_w = positions.write();
-                        for id in nodes.keys() {
-                            let (x, y) = net::api::initial_position_for(id);
-                            pos_w
-                                .positions
-                                .entry(id.clone())
-                                .or_insert_with(|| Position::at(x, y));
-                        }
-                    }
-
-                    *graph.write() = GraphState { nodes, edges };
-
+            let read = net::sse::refresh_graph(sse_signals, production_ui_on).await;
+            // The first `stream.reset` reads the graph too.
+            let filled = sse_signals.graph_read.peek().applied > 0;
+            match read {
+                Err(e) if e.contains("status 401") => {
+                    // The session cookie expired between /me and bootstrap.
+                    let mut cu = current_user.write();
+                    cu.user = None;
+                    cu.error = Some("session expired, please log in again".into());
+                    bootstrapped.set(false);
+                }
+                Err(e) if !filled => {
+                    // No Saturn server — toast, then fall back to mock data.
+                    helpers::errors::report_api_error(
+                        &mut toasts,
+                        "Couldn't reach Saturn — showing mock graph",
+                        &e,
+                    );
+                    let (mock_g, mock_pos) = mock_graph();
+                    *graph.write() = mock_g;
+                    *positions.write() = mock_pos;
+                    // Dev-only mock: no Welcome comes, so relax the layout here.
+                    sim.write().running = true;
+                }
+                read => {
+                    reported(&mut toasts, "Fetch graph", read);
                     let user_list = net::api::fetch_users().await;
                     if let Some(user_list) = reported(&mut toasts, "Fetch users", user_list) {
                         let mut us = users.write();
@@ -636,27 +633,6 @@ fn App() -> Element {
                     )
                     .await;
                     reported(&mut toasts, "Fetch pending callbacks", refreshed);
-                }
-                Err(e) => {
-                    // 401 here means the session cookie expired between /me and bootstrap.
-                    if e.contains("status 401") {
-                        let mut cu = current_user.write();
-                        cu.user = None;
-                        cu.error = Some("session expired, please log in again".into());
-                        bootstrapped.set(false);
-                    } else {
-                        // No Saturn server — toast, then fall back to mock data.
-                        helpers::errors::report_api_error(
-                            &mut toasts,
-                            "Couldn't reach Saturn — showing mock graph",
-                            &e,
-                        );
-                        let (mock_g, mock_pos) = mock_graph();
-                        *graph.write() = mock_g;
-                        *positions.write() = mock_pos;
-                        // Dev-only mock: no Welcome comes, so relax the layout here.
-                        sim.write().running = true;
-                    }
                 }
             }
             // No Welcome within 1.5s: seeds become authoritative and the sim

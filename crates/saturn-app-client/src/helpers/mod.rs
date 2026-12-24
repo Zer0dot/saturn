@@ -21,4 +21,5 @@ pub mod storage;
 pub mod testing;
 pub mod timezone;
 pub mod typewriter;
+pub mod warm_chats;
 pub mod watcher;

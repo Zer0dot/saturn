@@ -3,6 +3,7 @@ use crate::db::returning_row;
 use genai::chat::{ChatMessage, ChatRole, MessageContent};
 use sqlx::sqlite::SqliteRow;
 use sqlx::{FromRow, SqlitePool};
+use std::collections::BTreeSet;
 use std::str::FromStr;
 use tracing::warn;
 
@@ -806,6 +807,19 @@ pub async fn find_active_agents_by_id_prefix(
     .bind(limit)
     .fetch_all(pool)
     .await
+}
+
+/// The subset of `ids` that name an agent of this canvas, in any status.
+pub(crate) async fn existing_agent_ids(
+    pool: &SqlitePool,
+    ids: &BTreeSet<String>,
+) -> Result<BTreeSet<String>, sqlx::Error> {
+    let found: Vec<String> =
+        sqlx::query_scalar("SELECT id FROM agents WHERE id IN (SELECT value FROM json_each(?))")
+            .bind(sqlx::types::Json(ids))
+            .fetch_all(pool)
+            .await?;
+    Ok(found.into_iter().collect())
 }
 
 /// Existence only, including terminated agents and ephemeral forks.

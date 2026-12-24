@@ -11,7 +11,7 @@ use tokio::sync::watch;
 
 use crate::common::{
     agent_row, create_test_agent, create_test_message, drain, exec, say, test_app, test_app_authed,
-    test_app_with_config_and_state, test_app_with_events, test_config, test_pool, Api, Reply,
+    test_app_with_config_and_state, test_app_with_events, test_config, test_pool, Api, Reply, Tap,
 };
 use crate::support::{history, inbox_len, set_status, watch_agent};
 
@@ -156,7 +156,7 @@ async fn owned_rewind_rejects_nonowner_nonhuman_protected_missing_and_stale_with
         let rx = executing(&state, &target).await;
         let before = history(pool, &target).await;
         let queued = inbox_len(pool, &target).await;
-        let mut events = state.events.subscribe();
+        let mut tap = Tap::new(&state.events, &[&target]);
         let anchor = if case == "missing" {
             "no-message"
         } else {
@@ -173,7 +173,7 @@ async fn owned_rewind_rejects_nonowner_nonhuman_protected_missing_and_stale_with
             "{case}"
         );
         assert!(rx.borrow().is_none(), "{case}: no stop signal");
-        assert!(events.try_recv().is_err(), "{case}: no mutation events");
+        assert!(tap.drain().is_empty(), "{case}: no mutation events");
     }
 }
 
@@ -196,12 +196,12 @@ async fn owned_rewind_revalidates_after_waiting_for_finalization_before_stopping
         .await
         .unwrap();
     let before = history(&state.pool, &agent.id).await;
-    let mut events = state.events.subscribe();
+    let mut tap = Tap::new(&state.events, &[&agent.id]);
     drop(guard);
 
     pending.await.unwrap().is(StatusCode::CONFLICT);
     assert!(rx.borrow().is_none());
-    assert!(events.try_recv().is_err());
+    assert!(tap.drain().is_empty());
     assert_eq!(history(&state.pool, &agent.id).await, before);
     assert_eq!(inbox_len(&state.pool, &agent.id).await, 1);
 }
@@ -382,7 +382,7 @@ async fn copied_invalid_anchors_reject_before_touching_either_active_agent() {
         let copy_history = history(pool, &copy).await;
         let original_inbox = inbox_len(pool, &source.id).await;
         let copy_inbox = inbox_len(pool, &copy).await;
-        let mut events = state.events.subscribe();
+        let mut tap = Tap::new(&state.events, &[&source.id, &copy]);
 
         let status = rewind(&api, &copy, &message.id).await.status;
         assert_eq!(status, StatusCode::NOT_FOUND, "{case}");
@@ -403,7 +403,7 @@ async fn copied_invalid_anchors_reject_before_touching_either_active_agent() {
             );
         }
         assert!(
-            events.try_recv().is_err(),
+            tap.drain().is_empty(),
             "{case}: no stop, status, or history events"
         );
     }

@@ -1,13 +1,12 @@
 use crate::common::{
-    create_test_agent, create_test_message, drain, llm_client, llm_requests, mock_llm, run_turn,
-    sse_events, test_app_with_config_and_state, test_config, test_executor,
+    create_test_agent, create_test_message, llm_client, llm_requests, mock_llm, run_turn,
+    sse_events, test_app_with_config_and_state, test_config, test_executor, Tap,
 };
 use futures::StreamExt;
 use genai::chat::{ChatMessage, ChatOptions, ChatRequest, ChatStreamEvent, StreamEnd, ToolCall};
 use genai::resolver::{AuthData, AuthResolver, Endpoint, ServiceTargetResolver};
 use genai::{Client, ServiceTarget};
 use saturn::db;
-use saturn::events::SystemEvent;
 use saturn::executor::ExecutorContext;
 use saturn::provider_keys::ProviderName;
 use serde_json::{json, Value};
@@ -213,7 +212,7 @@ async fn final_arguments_reach_dispatch_history_events_and_provider_replay_once(
         .write()
         .unwrap()
         .set(ProviderName::OpenAI, "test-key".into());
-    let mut events = state.events.subscribe();
+    let mut tap = Tap::new(&state.events, &[&agent.id]);
     run_turn(&ctx, &agent).await;
     for (index, filename) in ["a.txt", "b.txt"].into_iter().enumerate() {
         assert_eq!(
@@ -235,11 +234,9 @@ async fn final_arguments_reach_dispatch_history_events_and_provider_replay_once(
         assert_eq!(call.fn_arguments, args[index]);
     }
     let mut streamed = vec![];
-    for event in drain(&mut events) {
-        if let SystemEvent::AgentHistoryUpdated { entry, .. } = event {
-            if let Ok(message) = serde_json::from_value::<ChatMessage>(entry) {
-                streamed.extend(message.content.tool_calls().into_iter().cloned());
-            }
+    for entry in tap.drain_history() {
+        if let Ok(message) = serde_json::from_value::<ChatMessage>(entry) {
+            streamed.extend(message.content.tool_calls().into_iter().cloned());
         }
     }
     assert_eq!(

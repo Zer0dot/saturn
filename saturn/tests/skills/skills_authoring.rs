@@ -7,6 +7,7 @@ use crate::common::{
 };
 use crate::support::{fm, row, write, SkillRig};
 use saturn::db::{self, AgentStatus, MessageSender};
+use saturn::events::EventBus;
 use saturn::skills::index::reindex_skills;
 use saturn::skills::models::SaturnSidecar;
 use saturn::skills::run::{spawn_skill_fork, SkillForkParams};
@@ -15,7 +16,6 @@ use saturn::tools::{execute_tool, ToolContext};
 use serde_json::json;
 use std::path::Path;
 use tempfile::TempDir;
-use tokio::sync::broadcast;
 
 const ONE_MIB: usize = 1024 * 1024;
 
@@ -275,7 +275,7 @@ async fn spawn_fork(files: &[(&str, &[u8])], workspace: Option<&Path>) -> (Strin
     for (path, bytes) in files {
         storage::write_supporting_file(skills.path(), "with-files", path, bytes).unwrap();
     }
-    let (events, _rx) = broadcast::channel(16);
+    let (events, _rx) = EventBus::channel(16);
     let skills_dir = skills.path().to_str().unwrap();
     let workspace = workspace.map(|dir| dir.to_str().unwrap());
     let (fork, _) = spawn_skill_fork(&pool, &events, params(&host.id, skills_dir, workspace))
@@ -705,7 +705,7 @@ async fn skill_fork_callback_retains_provenance_without_reclassifying_literal_qu
     let host = create_test_agent(&pool, "Atlas", None).await.id;
     let root = TempDir::new().unwrap();
     let skills_dir = root.path().to_str().unwrap();
-    let (events, _) = broadcast::channel(16);
+    let (events, _) = EventBus::channel(16);
     for asker in [
         MessageSender::Agent(host.clone()),
         MessageSender::User("user".into()),

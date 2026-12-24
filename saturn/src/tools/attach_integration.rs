@@ -8,7 +8,7 @@
 use super::{Args, ToolContext, ToolOut, ToolResult};
 use crate::{
     db,
-    events::{self, IntegrationActor, SystemEvent},
+    events::{self, EventBus, IntegrationActor, SystemEvent},
 };
 use genai::chat::Tool;
 use serde_json::{json, Value};
@@ -52,7 +52,7 @@ pub(crate) async fn attach(
     pool: &sqlx::SqlitePool,
     agent_id: &str,
     integration_id: &str,
-    events: &tokio::sync::broadcast::Sender<SystemEvent>,
+    events: &EventBus,
     mcp: &crate::mcp::McpSupervisor,
     by: IntegrationActor,
 ) -> ToolResult {
@@ -65,7 +65,7 @@ async fn connect(
     pool: &sqlx::SqlitePool,
     agent_id: &str,
     integration_id: &str,
-    events: &tokio::sync::broadcast::Sender<SystemEvent>,
+    events: &EventBus,
     mcp: &crate::mcp::McpSupervisor,
     by: IntegrationActor,
 ) -> ToolOut {
@@ -228,7 +228,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let (events, mut receiver) = tokio::sync::broadcast::channel(8);
+        let (events, mut receiver) = EventBus::channel(8);
         let mcp = crate::mcp::McpSupervisor::new(pool.clone(), Default::default());
         let by = IntegrationActor::Agent(agent.id.clone());
         assert!(matches!(

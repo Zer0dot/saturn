@@ -1,4 +1,5 @@
 use super::*;
+use crate::events::EventBus;
 use cascade::tests::{FakeJev, FakeLlm};
 use serde_json::json;
 use std::sync::Arc;
@@ -75,7 +76,7 @@ impl Completer for EditingJudge {
 
 struct Env {
     pool: SqlitePool,
-    events: broadcast::Sender<SystemEvent>,
+    events: EventBus,
     ws: tempfile::TempDir,
     protected: ProtectedPaths,
     judges: JudgeSource,
@@ -84,7 +85,7 @@ struct Env {
 async fn env() -> Env {
     Env {
         pool: crate::test_support::pool().await,
-        events: broadcast::channel(16).0,
+        events: EventBus::channel(16).0,
         ws: tempfile::tempdir().unwrap(),
         protected: ProtectedPaths::default(),
         judges: JudgeSource::default(),

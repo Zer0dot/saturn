@@ -61,7 +61,10 @@ async function checkComposerSizing(page){
    {id:'test-protected',asker:{kind:'agent',id:'atlas'},created_at:4,question:'Test protected value',options:[],target_user_id:'test-user',purpose:'mcp_credential'},
    {id:'test-refuse-card',asker:{kind:'agent',id:'atlas'},created_at:5,question:'Test protected card refusal',options:[],target_user_id:'test-user',purpose:'integration_credential'},
    {id:'test-refuse-dialog',asker:{kind:'agent',id:'atlas'},created_at:6,question:'Test protected dialog refusal',options:[],target_user_id:'test-user',purpose:'watcher_credential'}];
-  await control({reset:true,callbacks});const url=new URL(base);url.searchParams.set('ui-production','1');await page.goto(url.href);
+  await control({reset:true,callbacks});
+  const seeded=(await state()).agents;
+  const newcomer=(id,title)=>({...seeded.juniper,id,title});
+  await control({agents:{...seeded,sable:newcomer('sable','Sable')},recent:[{agent_id:'sable'}]});const url=new URL(base);url.searchParams.set('ui-production','1');await page.goto(url.href);
   await page.locator('[data-production-ui="opt-in"]').waitFor();await select('Atlas');
   const needsHeading=page.locator('.ui-shell-needs > .ui-shell-section-toggle');
   await until(()=>needsHeading.getAttribute('aria-label'),v=>v==='Needs you · 4 requests','eligible request total');
@@ -353,6 +356,72 @@ async function checkComposerSizing(page){
   await restBubble.waitFor();assert.equal(await localEcho(restRow.payload).count(),0);
   await control({events:[{name:'message.sent',data:{type:'message_sent',...restRow,to:'atlas'}}]});
   await until(()=>restBubble.count(),n=>n===1,'late SSE preserves exact receipt identity');
+  // A chat opened mid-stream starts with the text so far, then takes live chunks.
+  const chat=(name,data)=>({name:`agent.${name}`,data:{type:`agent_${name}`,agent_id:'juniper',...data}});
+  const answers=()=>page.locator('.cv-assistant .cv-markdown').allInnerTexts().then(texts=>texts.map(text=>text.trim()));
+  const shows=(expected,label)=>until(answers,texts=>JSON.stringify(texts)===JSON.stringify(expected),label);
+  const setStatus=async statuses=>{const {agents}=await state();for(const [id,status] of Object.entries(statuses))agents[id].status=status;return agents;};
+  const subscribed=(ids,label)=>until(state,s=>JSON.stringify(s.subscriptions)===JSON.stringify([ids]),label);
+  await subscribed(['atlas','created-1','sable'],'opened and Recent chats are subscribed, an unopened one is not');
+  await control({agents:await setStatus({juniper:'executing'}),events:[
+   {name:'agent.status_changed',data:{type:'agent_status_changed',id:'juniper',status:'executing'}},
+   chat('stream_chunk',{content:'Synthetic text '}),chat('stream_chunk',{content:'so far.'})]});
+  await select('Juniper');
+  await shows(['Synthetic text so far.'],'text streamed before the chat opened');
+  await subscribed(['atlas','created-1','juniper','sable'],'opened chats stay subscribed');
+  await control({events:[chat('stream_chunk',{content:' Next chunk.'})]});
+  await shows(['Synthetic text so far. Next chunk.'],'live chunks follow the snapshot');
+
+  const needs=expected=>until(()=>page.locator('.ui-shell-needs .ui-shell-request-row').evaluateAll(rows=>rows.map(row=>row.title)),
+   titles=>JSON.stringify(titles)===JSON.stringify(expected),`needs you: ${expected}`);
+  await control({events:[{name:'agent.ask_user',data:{type:'agent_ask_user',agent_id:'juniper',agent_title:'Juniper',
+   callback_id:'answered-unseen',question:'Answered during the lag?',options:[],sub_questions:[],target_user:null,purpose:null}}]});
+  await needs(['Juniper · 1 requests']);
+
+  // A lag loses events in place: the same connection resyncs from REST, and
+  // asks for its chats again until the server takes the request.
+  const beforeLag=await state();
+  const atlasWorking=page.locator('.ui-shell-agent-row').filter({hasText:'Atlas'}).first().locator('.ui-shell-avatar-working').first();
+  assert.equal(await atlasWorking.count(),0);
+  const missedRow={role:'assistant',from:'juniper',seq:1,created_at:8,content:'Synthetic row lost to the lag'};
+  await control({agents:await setStatus({atlas:'executing'}),history:{...beforeLag.history,juniper:[missedRow]},
+   callbacks:[{id:'asked-unseen',asker:{kind:'agent',id:'atlas'},created_at:8,question:'Asked during the lag?',options:[],target_user_id:null,purpose:null}],
+   fail_next:[{request:'PUT /events/subscriptions'}],lag:true});
+  await atlasWorking.waitFor();
+  await needs(['Atlas · 1 requests']);
+  await shows([missedRow.content,'Synthetic text so far. Next chunk.'],'transcript recovers with the live text once');
+  const finalRow={role:'assistant',from:'juniper',seq:2,created_at:9,content:'Synthetic text so far. Next chunk. Done.'};
+  await control({events:[chat('stream_chunk',{content:' Done.'}),chat('stream_end',{}),chat('history_updated',{entry:finalRow})]});
+  await shows([missedRow.content,finalRow.content],'the recorded row replaces the live text');
+  const afterLag=await state();
+  assert.deepEqual(afterLag.fail_next,[],'the first request after the lag was refused');
+  assert.deepEqual([afterLag.sse_total,afterLag.sse_active],[beforeLag.sse_total,1],'a lag needs no new EventSource');
+  for(const path of ['/dispatcher/status','/auth/codex/status','/agents/juniper/asked-questions']){
+   const reads=s=>s.requests.filter(r=>r.method==='GET'&&r.path===path).length;
+   assert.ok(reads(afterLag)>reads(beforeLag),`a lag re-reads ${path}`);
+  }
+  await subscribed(['atlas','created-1','juniper','sable'],'the whole set is subscribed again');
+
+  // An event can name an agent that the graph read in flight predates. The
+  // newcomer still appears, and a second read brings its real status.
+  const known=await setStatus({atlas:'idle',juniper:'idle'}),late=newcomer('late','Late');
+  const graphReads=await count('GET','/graph');
+  await control({agents:{...known,late:{...late,status:'executing'}},recent:[{agent_id:'late'}],delays:{'GET /graph':1000},
+   responses:{'GET /graph':{body:{nodes:[...Object.values(known),late],edges:[]}}},lag:true});
+  await until(()=>count('GET','/graph'),n=>n===graphReads+1,'the lag reads the graph');
+  await control({delays:{},responses:{},events:[{name:'agent.status_changed',data:{type:'agent_status_changed',id:'late',status:'executing'}}]});
+  await page.locator('.ui-shell-agent-row').filter({hasText:'Late'}).first().locator('.ui-shell-avatar-working').first().waitFor();
+  assert.equal(await count('GET','/graph'),graphReads+2,'one more read, not a loop');
+  await subscribed(['atlas','created-1','juniper','late'],'Recent is read again after a lag');
+
+  // A dropped stream reconnects under a new id and recovers the same way.
+  const beforeDrop=await state();
+  const droppedRow={role:'assistant',from:'juniper',seq:3,created_at:10,content:'Synthetic row lost to the drop'};
+  await control({history:{...beforeDrop.history,juniper:[...beforeDrop.history.juniper,droppedRow]},drop:true});
+  await until(state,s=>s.sse_total===beforeDrop.sse_total+1&&s.sse_active===1,'the browser reconnects');
+  await subscribed(['atlas','created-1','juniper','late'],'the new connection takes over the set');
+  await shows([missedRow.content,finalRow.content,droppedRow.content],'transcript recovers after the reconnect');
+  await control({agents:await setStatus({late:'idle'})});
   // The real request projection retains the approved short-height scroll boundary.
   await control({callbacks:callbacks.filter(callback=>!callback.id.startsWith('test-refuse-'))});await page.setViewportSize({width:320,height:480});await page.reload();
   await page.locator('[data-production-ui="opt-in"]').waitFor();await select('Atlas');
@@ -394,6 +463,6 @@ async function checkComposerSizing(page){
   await wheelToControl(page.locator('[data-request-id="test-protected"]').getByRole('button',{name:'Provide securely',exact:true}));
   assert.equal(await page.locator('.ui-shell-conversation').evaluate(node=>node.scrollTop),0,'no parent scroll rescue');
   assert.deepEqual((await state()).unexpected,[]);assert.deepEqual(errors,[]);
-  console.log('PASS production conversation transport: pre-acceptance echoes, exact publication order, rewind fencing, lost acknowledgments, callback retry, protection, normal queue, and compact layout');
+  console.log('PASS production conversation transport: mid-stream open, in-place lag recovery, pre-acceptance echoes, exact publication order, rewind fencing, lost acknowledgments, callback retry, protection, normal queue, and compact layout');
  }finally{await context.close();await browser.close();}
 })().catch(e=>{console.error(e);process.exit(1);});

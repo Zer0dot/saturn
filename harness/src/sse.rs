@@ -51,7 +51,7 @@ impl Parser {
     }
 }
 
-/// Frames end at a blank line — `\n\n` from axum, `\r\n\r\n` per the spec.
+/// Frames end at a blank line: `\n\n` from the runtime, `\r\n\r\n` per the spec.
 fn find_separator(buf: &[u8], from: usize) -> Option<(usize, usize)> {
     let lf = buf[from..]
         .windows(2)
@@ -72,7 +72,7 @@ fn parse_block(block: &str) -> Option<Frame> {
     let mut name = String::new();
     let mut data: Vec<&str> = Vec::new();
     for line in block.lines() {
-        // A `:`-leading line is a comment — axum's keep-alive uses one.
+        // A `:`-leading line is a comment; keep-alives use one.
         if line.starts_with(':') || line.is_empty() {
             continue;
         }
@@ -112,6 +112,23 @@ mod tests {
             vec![Frame {
                 name: "agent.spawned".into(),
                 data: "{\"id\":\"a\"}".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn a_reset_frame_parses_beside_a_keep_alive() {
+        let mut p = Parser::default();
+        let data = r#"{"type":"stream_reset","connection_id":"c1","reason":"connected"}"#;
+        let frames = push(
+            &mut p,
+            &format!("event: stream.reset\ndata: {data}\n\n:\n\n"),
+        );
+        assert_eq!(
+            frames,
+            vec![Frame {
+                name: "stream.reset".into(),
+                data: data.into()
             }]
         );
     }

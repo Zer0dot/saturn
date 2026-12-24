@@ -1,8 +1,5 @@
 use super::{Args, ToolContext, ToolOut};
-use crate::{
-    db,
-    events::{self, SystemEvent},
-};
+use crate::db;
 use genai::chat::Tool;
 use serde_json::{json, Value};
 
@@ -43,15 +40,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolOut {
     }
     match db::scout_recommend_skill(ctx.pool, ctx.agent_id, parent, name, reason).await {
         Ok(Some((message, row))) => {
-            if let Some(entry) = events::history_entry_json(&message, "system", &row) {
-                events::emit(
-                    ctx.events,
-                    SystemEvent::AgentHistoryUpdated {
-                        agent_id: parent.into(),
-                        entry,
-                    },
-                );
-            }
+            ctx.events.emit_history(parent, &message, "system", &row);
             Ok(json!({"status":"recommended","name":name}))
         }
         Ok(None) => Err("Skill Scout review is no longer active.".into()),

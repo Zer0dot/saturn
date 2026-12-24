@@ -1758,7 +1758,7 @@ mod tests {
             let id = callback.id.clone();
             let waits = parked.clone();
             let worker = tokio::spawn(async move {
-                let (events, _) = tokio::sync::broadcast::channel(16);
+                let (events, _) = crate::events::EventBus::channel(16);
                 let workspace = crate::config::WorkspaceConfig {
                     enabled: false,
                     ..Default::default()

@@ -14,7 +14,7 @@ use sqlx::SqlitePool;
 
 use crate::common::{
     agent_row, create_test_agent, drain, exec, insert_user, test_app, test_app_with_events,
-    test_pool, Api,
+    test_pool, Api, Tap,
 };
 
 async fn title_of(pool: &SqlitePool, id: &str) -> String {
@@ -265,10 +265,10 @@ async fn committed_configuration_invalidates_both_subscribers_with_metadata_only
         }
         assert_eq!(api.get(&uri).await.ok(), committed);
     }
-    drain(&mut first);
+    let mut tap = Tap::new(&events, &[&agent.id]);
     let rejected = json!({"title":"Uncommitted", "reasoning_effort":"not-an-effort"});
     api.put(&uri, rejected).await.is(StatusCode::BAD_REQUEST);
-    assert!(drain(&mut first).is_empty());
+    assert!(tap.drain().is_empty());
     assert_eq!(title_of(&pool, &agent.id).await, "After");
 }
 

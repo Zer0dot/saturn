@@ -282,7 +282,7 @@ Authenticated routes pass these in order:
 | `GET /workstreams` | — | 200 `[{id, agent_count}]` | |
 | `GET /workstreams/{id}/agents` | — | 200 `Agent[]` | |
 
-- Graph node: `id, title, role, status, workstream, parent_id, ephemeral_parent_id, avatar_path, model`; live agents only.
+- Graph node: `id, title, role, status, workstream, parent_id, ephemeral_parent_id, avatar_path, model, error_message` (set while `errored`); live agents only.
 - Graph edge: `from, to, message_count, last_message_at, unprocessed_count, pending_callback_count, kind`.
   - `from`: agent id, `user:<user_id>`, or `system`. `kind`: `message` or `asked`.
   - `pending_callback_count`: pending agent→agent callbacks; always 0 for user/system edges.
@@ -483,8 +483,8 @@ Applies to HTTP integrations, `/test`, remote MCP (transport, discovery, registr
 | `GET /dispatcher/status` | — | 200 `{paused, paused_since}` | — | |
 
 - Scout models: Skill and Tool default `null` (each chat's own model); Approval defaults `cheap`. Intervals count completed turns with tool activity per persistent agent; defaults from `[skills.scout] interval_turns` and `[tools] scout_interval_turns`.
-- Cap at boot: `--max-concurrent` flag (never stored) > stored value > `[dispatcher] max_concurrent` (default 5). Writes apply next tick.
-- Pause skips the whole dispatcher tick (schedules, watchers, auto-terminate, pings, dispatch); running turns finish. In memory only. Overdue schedules fire once on resume.
+- Cap at boot: `--max-concurrent` flag (never stored) > stored value > `[dispatcher] max_concurrent` (default 5). Writes apply at once.
+- Pause stops the whole dispatcher (schedules, watchers, auto-terminate, pings, dispatch); running turns finish. In memory only. Overdue schedules fire once on resume.
 - Canvas-wide halt: pause → `stop-all` → `clear-all` → resume.
 
 ### Authorization context
@@ -676,9 +676,10 @@ Applies to HTTP integrations, `/test`, remote MCP (transport, discovery, registr
 
 ## Events
 
-| Endpoint | OK | Notes |
-|---|---|---|
-| `GET /events` | 200 `text/event-stream` | See [sse.md](sse.md) |
+| Endpoint | Request | OK | Errors | Notes |
+|---|---|---|---|---|
+| `GET /events` | — | 200 `text/event-stream` | — | See [sse.md](sse.md) |
+| `PUT /events/subscriptions` | `{connection_id, revision, agent_ids}` | 200 `{agent_ids}`, `no-store` | 400 `invalid_request` (unknown or missing field, id outside 1–128 bytes) · `too_many_agents` (>16 distinct); 404 `connection_not_found` (unknown, closed or another user's); 409 `stale_revision` | Replaces the connection's detail agents; any error leaves the set unchanged. `revision`: increasing u64 from 1. See [sse.md](sse.md#subscriptions) |
 
 ## Agent runtime behaviour visible on the wire
 

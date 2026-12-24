@@ -72,9 +72,11 @@ class Selection(unittest.TestCase):
         self.assertFalse(plan['harness'])
 
     def test_public_runtime_contract_reaches_client_and_harness(self):
-        plan = checks.affected(['saturn/src/api/messages.rs'])
-        self.assertEqual(plan['packages'], ['saturn-app-client'])
-        self.assertTrue(plan['runtime'] and plan['harness'])
+        for path in ('saturn/src/api/messages.rs', 'saturn/src/events.rs', 'saturn/src/events/bus.rs'):
+            with self.subTest(path=path):
+                plan = checks.affected([path])
+                self.assertEqual(plan['packages'], ['saturn-app-client'])
+                self.assertTrue(plan['runtime'] and plan['harness'])
 
     def test_runtime_pinned_client_fixture_runs_the_runtime_pin(self):
         plan = checks.affected([checks.RUNTIME_PINNED_FIXTURE])

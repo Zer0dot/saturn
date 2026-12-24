@@ -7,12 +7,11 @@ use std::str::FromStr;
 use chrono::{TimeZone, Utc};
 use cron::Schedule;
 use serde_json::Value;
-use tokio::sync::broadcast;
 use tracing::{debug, warn};
 
 use crate::config::WorkspaceConfig;
 use crate::db::{self, MessageSender, MessageType, SqlitePool};
-use crate::events::{self, IntegrationActor, SystemEvent};
+use crate::events::{self, EventBus, IntegrationActor, SystemEvent};
 use crate::tools::Args;
 use crate::trigger_fork::{spawn_trigger_fork, TriggerForkContext};
 
@@ -62,7 +61,7 @@ pub fn compute_next_fire_at(cron_expr: &str, now_secs: i64) -> Result<i64, Strin
 /// schedule is logged and retried next tick.
 pub async fn tick(
     pool: &SqlitePool,
-    events: &broadcast::Sender<SystemEvent>,
+    events: &EventBus,
     interrupt_map: &crate::InterruptMap,
     workspace: &WorkspaceConfig,
 ) -> Result<usize, sqlx::Error> {
@@ -86,7 +85,7 @@ pub async fn tick(
 /// (`None`), notifying even when it was disabled or undelivered.
 async fn finish_fire(
     pool: &SqlitePool,
-    events: &broadcast::Sender<SystemEvent>,
+    events: &EventBus,
     schedule: &db::Integration,
     now_secs: i64,
     next_fire_at: Option<i64>,
@@ -121,7 +120,7 @@ async fn finish_fire(
 /// delivery failed.
 async fn fire_schedule(
     pool: &SqlitePool,
-    events: &broadcast::Sender<SystemEvent>,
+    events: &EventBus,
     interrupt_map: &crate::InterruptMap,
     workspace: &WorkspaceConfig,
     schedule: &db::Integration,
@@ -217,7 +216,7 @@ async fn fire_schedule(
 /// workstreams, and interrupts the target.
 async fn enqueue_priority(
     pool: &SqlitePool,
-    events: &broadcast::Sender<SystemEvent>,
+    events: &EventBus,
     interrupt_map: &crate::InterruptMap,
     schedule: &db::Integration,
     message: &str,

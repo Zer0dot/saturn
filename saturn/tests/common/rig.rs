@@ -5,7 +5,7 @@ use saturn::api::AppState;
 use saturn::config::{Config, ResolvedTiers};
 use saturn::credentials::CredentialKey;
 use saturn::db::Agent;
-use saturn::events::SystemEvent;
+use saturn::events::EventBus;
 use saturn::executor::ExecutorContext;
 use saturn::mcp::McpSupervisor;
 use saturn::provider_keys::ProviderName;
@@ -15,7 +15,6 @@ use sqlx::SqlitePool;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::broadcast;
 
 /// Owns what a `ToolContext` borrows. Override per call with
 /// `ToolContext { workspace_dir: Some(dir), ..rig.ctx(agent_id) }`.
@@ -23,7 +22,7 @@ pub struct ToolRig {
     pub pool: SqlitePool,
     /// Tiers resolve from this once, at construction.
     pub config: Config,
-    pub events: broadcast::Sender<SystemEvent>,
+    pub events: EventBus,
     tiers: ResolvedTiers,
     uploads: tempfile::TempDir,
     sandbox: saturn::tools::sandbox::SandboxPolicy,
@@ -46,7 +45,7 @@ impl ToolRig {
             pool: pool.clone(),
             tiers: config.resolve_tiers().unwrap(),
             config,
-            events: broadcast::channel(1024).0,
+            events: EventBus::channel(1024).0,
             uploads: tempfile::tempdir().unwrap(),
             sandbox: Default::default(),
             protected: Default::default(),
@@ -122,7 +121,7 @@ pub async fn exec_tool_with_events(
     config: &Config,
     name: &str,
     args: Value,
-    events: &broadcast::Sender<SystemEvent>,
+    events: &EventBus,
 ) -> ToolResult {
     let rig = ToolRig {
         events: events.clone(),

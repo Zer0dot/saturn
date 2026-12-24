@@ -4,11 +4,10 @@
 
 use crate::config::WorkspaceConfig;
 use crate::db::{self, AgentStatus};
-use crate::events::{self, SystemEvent};
+use crate::events::{self, EventBus, SystemEvent};
 use crate::interrupt::InterruptCause;
 use crate::InterruptMap;
 use sqlx::SqlitePool;
-use tokio::sync::broadcast;
 use tracing::warn;
 
 #[derive(Default)]
@@ -26,7 +25,7 @@ pub struct TerminateOutcome {
 /// was its spawn callback. `Box::pin` breaks the recursive future type.
 async fn emit_callback_failed_and_cascade(
     pool: &SqlitePool,
-    events_tx: &broadcast::Sender<SystemEvent>,
+    events_tx: &EventBus,
     callback_id: &str,
     reason: &str,
     cascade: Option<(&WorkspaceConfig, &InterruptMap, &str)>,
@@ -59,7 +58,7 @@ async fn emit_callback_failed_and_cascade(
 
 async fn fail_obligations_and_emit(
     pool: &SqlitePool,
-    events_tx: &broadcast::Sender<SystemEvent>,
+    events_tx: &EventBus,
     workspace: &WorkspaceConfig,
     interrupt_map: &InterruptMap,
     agent_id: &str,
@@ -94,7 +93,7 @@ async fn fail_obligations_and_emit(
 
 pub(crate) async fn fail_user_callbacks_and_emit(
     pool: &SqlitePool,
-    events_tx: &broadcast::Sender<SystemEvent>,
+    events_tx: &EventBus,
     agent_id: &str,
 ) -> usize {
     match db::fail_awaiting_user_callbacks(pool, agent_id).await {
@@ -118,7 +117,7 @@ pub(crate) async fn fail_user_callbacks_and_emit(
 /// Fails the dying agent's own asks and unwinds their ephemeral responders.
 pub(crate) async fn fail_outgoing_asks_and_emit(
     pool: &SqlitePool,
-    events_tx: &broadcast::Sender<SystemEvent>,
+    events_tx: &EventBus,
     workspace: &WorkspaceConfig,
     interrupt_map: &InterruptMap,
     agent_id: &str,
@@ -181,7 +180,7 @@ async fn cleanup_workspace_locked(
     }
 }
 
-fn emit_terminated(events_tx: &broadcast::Sender<SystemEvent>, agent_id: &str, reason: &str) {
+fn emit_terminated(events_tx: &EventBus, agent_id: &str, reason: &str) {
     events::emit(
         events_tx,
         SystemEvent::status_changed(agent_id, AgentStatus::Terminated),
@@ -198,7 +197,7 @@ fn emit_terminated(events_tx: &broadcast::Sender<SystemEvent>, agent_id: &str, r
 /// Terminate an agent; `reason` is the `AgentTerminated` wire string.
 pub async fn terminate(
     pool: &SqlitePool,
-    events_tx: &broadcast::Sender<SystemEvent>,
+    events_tx: &EventBus,
     workspace: &WorkspaceConfig,
     interrupt_map: &InterruptMap,
     agent_id: &str,
@@ -220,7 +219,7 @@ pub async fn terminate(
 /// restore fence; callers must not turn a stale timeout scan into forced death.
 pub async fn terminate_if_expired(
     pool: &SqlitePool,
-    events_tx: &broadcast::Sender<SystemEvent>,
+    events_tx: &EventBus,
     workspace: &WorkspaceConfig,
     interrupt_map: &InterruptMap,
     agent_id: &str,
@@ -240,7 +239,7 @@ pub async fn terminate_if_expired(
 
 fn terminate_inner<'a>(
     pool: &'a SqlitePool,
-    events_tx: &'a broadcast::Sender<SystemEvent>,
+    events_tx: &'a EventBus,
     workspace: &'a WorkspaceConfig,
     interrupt_map: &'a InterruptMap,
     agent_id: &'a str,
@@ -367,7 +366,7 @@ pub async fn retry_terminated_workspaces(
 /// fire; returns the count terminated.
 pub async fn reap_orphaned_forks(
     pool: &SqlitePool,
-    events_tx: &broadcast::Sender<SystemEvent>,
+    events_tx: &EventBus,
     workspace: &WorkspaceConfig,
     interrupt_map: &InterruptMap,
 ) -> Result<usize, sqlx::Error> {
@@ -401,7 +400,7 @@ pub struct StopOutcome {
 
 pub(crate) async fn finish_stopped_requests(
     pool: &SqlitePool,
-    events_tx: &broadcast::Sender<SystemEvent>,
+    events_tx: &EventBus,
     workspace: &WorkspaceConfig,
     interrupt_map: &InterruptMap,
     stopped: db::StoppedRequests,
@@ -422,7 +421,7 @@ pub(crate) async fn finish_stopped_requests(
 /// emit `AgentStopped`. Linked delegations fail without new inbox traffic.
 pub async fn stop_agent(
     pool: &SqlitePool,
-    events_tx: &broadcast::Sender<SystemEvent>,
+    events_tx: &EventBus,
     workspace: &WorkspaceConfig,
     interrupt_map: &InterruptMap,
     agent_id: &str,
@@ -442,7 +441,7 @@ pub async fn stop_agent(
 /// Stop after the caller has linearized any pre-stop validation.
 pub(crate) async fn stop_agent_with_finalization(
     pool: &SqlitePool,
-    events_tx: &broadcast::Sender<SystemEvent>,
+    events_tx: &EventBus,
     workspace: &WorkspaceConfig,
     interrupt_map: &InterruptMap,
     agent_id: &str,
@@ -506,7 +505,7 @@ pub enum StopError {
 /// returns whether it transitioned.
 pub async fn maybe_auto_terminate_after_callback(
     pool: &SqlitePool,
-    events_tx: &broadcast::Sender<SystemEvent>,
+    events_tx: &EventBus,
     workspace: &WorkspaceConfig,
     interrupt_map: &InterruptMap,
     agent_id: &str,

@@ -4,7 +4,7 @@ use sqlx::{Row, SqlitePool};
 
 /// `IS NOT` matches idx_agents_live's predicate; `!=` would scan every agent.
 pub(crate) const GRAPH_NODES_SQL: &str = "SELECT id, title, role, status, workstream, parent_id,
-            ephemeral_parent_id, avatar_path, model
+            ephemeral_parent_id, avatar_path, model, error_message
      FROM agents WHERE status IS NOT 'terminated'";
 
 /// Graph node for visualization (subset of Agent fields).
@@ -22,6 +22,8 @@ pub struct GraphNode {
     pub avatar_path: Option<String>,
     /// Per-agent model override; `None` means the agent runs the default tier.
     pub model: Option<String>,
+    /// Set while `status` is errored.
+    pub error_message: Option<String>,
 }
 
 /// Graph edge for visualization (message flow between agents/users/system).
@@ -59,6 +61,7 @@ impl sqlx::FromRow<'_, SqliteRow> for GraphNode {
             ephemeral_parent_id: row.try_get("ephemeral_parent_id")?,
             avatar_path: row.try_get("avatar_path")?,
             model: row.try_get("model")?,
+            error_message: row.try_get("error_message")?,
             id,
         })
     }
@@ -177,7 +180,8 @@ mod tests {
             fork,
             serde_json::json!({
                 "id": "f", "title": "B", "role": "r", "status": "idle", "workstream": "w",
-                "parent_id": "b", "ephemeral_parent_id": "b", "avatar_path": "p.png", "model": "m"
+                "parent_id": "b", "ephemeral_parent_id": "b", "avatar_path": "p.png", "model": "m",
+                "error_message": null
             })
         );
         let edges: Vec<_> = edges

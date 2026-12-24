@@ -2,18 +2,17 @@
 //! through its spawn callback, leaving the target's history untouched. Also
 //! publishes the events of a committed side-Ask round.
 
-use tokio::sync::broadcast;
 use tracing::warn;
 
 use crate::config::WorkspaceConfig;
 use crate::db::{self, MessageSender, MessageType, SqlitePool};
-use crate::events::{self, SystemEvent};
+use crate::events::{self, EventBus, SystemEvent};
 use crate::fork_guidance::{SCHEDULE_FORK_GUIDANCE, WATCHER_FORK_GUIDANCE};
 use genai::chat::{ChatMessage, ChatRole, MessageContent};
 
 pub struct TriggerForkContext<'a> {
     pub pool: &'a SqlitePool,
-    pub events: &'a broadcast::Sender<SystemEvent>,
+    pub events: &'a EventBus,
     pub interrupt_map: &'a crate::InterruptMap,
     pub workspace: &'a WorkspaceConfig,
 }
@@ -118,7 +117,7 @@ fn failed(step: &'static str) -> impl Fn(sqlx::Error) -> ForkSetupError {
 /// failure after creation terminates the partial fork: it would never expire.
 pub async fn spawn_ask_fork(
     pool: &SqlitePool,
-    events: &broadcast::Sender<SystemEvent>,
+    events: &EventBus,
     interrupt_map: &crate::InterruptMap,
     workspace: &WorkspaceConfig,
     target: &db::Agent,
@@ -231,7 +230,7 @@ async fn setup_fork(
 /// Publish a newly committed side-Ask round; a replayed round has no events.
 /// The target stays the original agent although each round runs in a new fork.
 pub(crate) fn emit_question_round(
-    events: &broadcast::Sender<SystemEvent>,
+    events: &EventBus,
     round: &db::CreatedAskRound,
     target_id: &str,
     asker: &MessageSender,
@@ -289,7 +288,7 @@ mod tests {
 
     async fn spawn(
         pool: &SqlitePool,
-        tx: &broadcast::Sender<SystemEvent>,
+        tx: &EventBus,
         target: &db::Agent,
     ) -> Result<db::Agent, String> {
         let workspace = WorkspaceConfig {
@@ -302,7 +301,7 @@ mod tests {
             .map_err(|e| e.source)
     }
 
-    fn next_wire(rx: &mut broadcast::Receiver<SystemEvent>) -> Value {
+    fn next_wire(rx: &mut tokio::sync::broadcast::Receiver<SystemEvent>) -> Value {
         serde_json::to_value(rx.try_recv().unwrap()).unwrap()
     }
 
@@ -330,7 +329,7 @@ mod tests {
                 "ephemeral_parent_id": target.id, "parent_id": parent.id,
                 "title": "target", "role": "analyst", "avatar_path": Value::Null})
         };
-        let (tx, mut rx) = broadcast::channel(16);
+        let (tx, mut rx) = EventBus::channel(16);
         let fork = spawn(&pool, &tx, &target).await.unwrap();
         assert_eq!(next_wire(&mut rx), spawned(&fork));
 
@@ -348,7 +347,7 @@ mod tests {
             let round = db::create_initial_ask(&pool, &target, &asker, "q", &[], 60, None)
                 .await
                 .unwrap();
-            let (tx, mut rx) = broadcast::channel(16);
+            let (tx, mut rx) = EventBus::channel(16);
             emit_question_round(&tx, &round, &target.id, &asker, "q", &[]);
             assert_eq!(next_wire(&mut rx), spawned(&round.fork));
             assert_eq!(
@@ -380,7 +379,7 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-            let (tx, mut rx) = broadcast::channel(16);
+            let (tx, mut rx) = EventBus::channel(16);
 
             let error = spawn(&pool, &tx, &target).await.unwrap_err();
 

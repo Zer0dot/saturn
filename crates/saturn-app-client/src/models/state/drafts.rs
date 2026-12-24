@@ -1,7 +1,7 @@
 //! Per-agent composer drafts (chat + ask), app-lifetime so text, attachments,
 //! priority, and composer height survive panel unmounts and agent switches.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 #[derive(Clone, PartialEq)]
 pub struct PendingFile {
@@ -252,6 +252,15 @@ impl DraftsState {
         if let Some(ask) = self.ask.remove(old_id) {
             self.ask.insert(new_id.to_string(), ask);
         }
+    }
+
+    /// Agents with unsent text or files.
+    pub fn unsent(&self) -> BTreeSet<&str> {
+        let chat = self.chat.iter();
+        let chat = chat.filter(|(_, draft)| !draft.text.is_empty() || !draft.files.is_empty());
+        let ask = self.ask.iter().filter(|(_, text)| !text.is_empty());
+        let ids = chat.map(|(id, _)| id).chain(ask.map(|(id, _)| id));
+        ids.map(String::as_str).collect()
     }
 
     /// Text-only projection for localStorage (attachments/priority/height are

@@ -7,15 +7,14 @@ use crate::support::{
     every_minute, inbox, now, seed, seed_due, terminated, tick, tick_with, watch_interrupt,
 };
 use saturn::db::{self, MessageSender, MessageType};
-use saturn::events::SystemEvent;
+use saturn::events::{EventBus, SystemEvent};
 use saturn::scheduler::ScheduleView;
 use serde_json::json;
-use tokio::sync::broadcast;
 
 #[tokio::test]
 async fn ephemeral_schedule_fire_spawns_fork_without_touching_target() {
     let pool = test_pool().await;
-    let (events_tx, mut events_rx) = broadcast::channel(64);
+    let (events_tx, mut events_rx) = EventBus::channel(64);
     let interrupts = Default::default();
     let target = create_test_agent(&pool, "target_a", None).await;
     let schedule_id = seed_due(

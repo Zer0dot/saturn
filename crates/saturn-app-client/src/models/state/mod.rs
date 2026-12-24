@@ -10,6 +10,7 @@ mod pending_sends;
 mod presence;
 mod streams;
 mod ui;
+mod warm;
 
 pub use asked::*;
 pub use box_select::*;
@@ -23,3 +24,4 @@ pub use pending_sends::*;
 pub use presence::*;
 pub use streams::*;
 pub use ui::*;
+pub use warm::*;

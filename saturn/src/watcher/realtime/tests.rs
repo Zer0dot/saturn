@@ -1,4 +1,5 @@
 use super::*;
+use crate::events::EventBus;
 use crate::{
     credentials::{encrypt, CredentialKey},
     tools::mcp_catalog::{find_by_slug, with_local_http},
@@ -43,7 +44,7 @@ impl Rig {
         let ctx = PollContext {
             pool: pool.clone(),
             credential_key: key.clone(),
-            events: tokio::sync::broadcast::channel(8).0,
+            events: EventBus::channel(8).0,
             config: Arc::default(),
             sandbox: Arc::default(),
             interrupt_map: Default::default(),
