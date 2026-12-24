@@ -14,8 +14,8 @@ Ask a persistent agent to install a common integration. Follow the provider guid
 
 ## Start Saturn
 
-- Run the launcher from the **repository root**, not `cargo run` here: `./dev.sh` builds the native stack (agents run as your OS user, with access to your files); `./dev.sh --vm` boots the packaged guest. See [local setup](../README.md#run-locally) and [isolation](../selfhost/ISOLATION.md).
-- Tests: `cargo test` (hosted) and `cargo test --no-default-features` (open auth) in `saturn/`.
+- Run `./dev.sh` from the **repository root**, not `cargo run` here: [local setup](../README.md#run-locally), [isolation](../selfhost/ISOLATION.md).
+- Tests: `cargo test` (hosted) and `cargo test --no-default-features` (open auth) in `saturn/`; [standards](../TESTING.md).
 - API: [HTTP routes](docs/api/http.md) under `/api/v1`, [events](docs/api/sse.md) at `/api/v1/events`, [data models](docs/api/models.md).
 
 ## Runtime binary CLI

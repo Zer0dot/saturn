@@ -95,14 +95,19 @@ Merging source does not change a published or cached image. Fetch a release with
 
 See [ISOLATION.md](ISOLATION.md) for worker namespaces, immutable guest source, browser authority and app previews; the host/guest network below is an additional boundary.
 
-- **Network device:** the guest uses a real virtio-net device backed by host-side **passt** (Linux) or **gvproxy** (macOS, `krun_add_net_unixgram` + VFKIT), not libkrun's default TSI. Under TSI the guest has no TCP stack, so guest `127.0.0.1` would become the *host* loopback and any agent could reach host-loopback services. With a real device, `127.0.0.1` stays guest-internal.
-- Egress (LLM/integration hosts) works through passt's NAT; `http://localhost:<port>` reaches the guest through the host→guest forward, which binds `127.0.0.1` only (host, not LAN). passt's guest→host loopback/global-address mappings are disabled (`--map-host-loopback none`, `--map-guest-addr none`). gvproxy's host-access conveniences (`host.containers.internal`, gateway forwarding) are not wired.
-- **Port conflicts:** because the forward binds the host loopback port, `saturn up` **refuses to boot** while another host-loopback listener holds it (e.g. a local `./dev.sh` Saturn on `:3000` or a stray `dx serve`); otherwise that process would shadow the guest and serve host data on the Saturn tab. Stop it or pass `--port <free port>`.
-- **Boot:** the binary pulls the OCI image via `oci-client` (no buildah/skopeo/containers-storage) and boots it through `krun-sys` FFI against libkrun (BLK=1 NET=1), with no `krunvm`. Secrets never cross argv/envp (libkrun serializes both onto the world-readable guest kernel cmdline): env is staged as a `0600` file on a dedicated `bootenv` virtio-fs share, sourced then unmounted by init before any Saturn process starts. `krun_set_exec` gets one harmless non-secret env var (a NULL envp would fall back to the full host env). The entrypoint seeds `/etc/hosts`/`/etc/resolv.conf` and guest netns before exec'ing Saturn.
+| Topic | Behavior |
+|---|---|
+| Network device | A real virtio-net device backed by host-side **passt** (Linux) or **gvproxy** (macOS, `krun_add_net_unixgram` + VFKIT), so guest `127.0.0.1` stays guest-internal. libkrun's default TSI would turn it into the *host* loopback and expose host services to every agent |
+| Egress | LLM and integration hosts work through NAT. passt's guest→host mappings are off (`--map-host-loopback none`, `--map-guest-addr none`); gvproxy's host-access conveniences (`host.containers.internal`, gateway forwarding) are not wired |
+| Ingress | `http://localhost:<port>` reaches the guest through a forward bound to host `127.0.0.1` only (not LAN) |
+| Port conflicts | `saturn up` **refuses to boot** while another host-loopback listener holds the port (a local `./dev.sh`, a stray `dx serve`): that process would shadow the guest. Stop it or pass `--port <free port>` |
+| Boot | The launcher pulls the image with `oci-client` (no buildah/skopeo) and boots it through `krun-sys` FFI (BLK=1 NET=1), without `krunvm` |
+| Secrets at boot | Never in argv/envp, which libkrun puts on the world-readable guest kernel cmdline. Env is a `0600` file on a dedicated `bootenv` virtio-fs share, sourced then unmounted by init before any Saturn process starts. `krun_set_exec` gets one harmless env var: a NULL envp would pass the full host env |
 
 ### App previews
 
-`publish_app` previews open on a private per-app origin, `http://app-<id>.localhost:<port>`, so ES modules, cookies and the allow-listed CDNs work. Caddy routes `*.localhost` to Saturn, which admits only a browser holding that app's one-time capability ([details](ISOLATION.md#private-app-origins-native-and-vm)). Browsers on another machine (`--bind`, Tailnet) and non-default canvases get the sandboxed in-page viewer, where modules, cookies and storage do not work.
+- `publish_app` previews open on a private origin, `http://app-<id>.localhost:<port>`: ES modules, cookies and the allow-listed CDNs work ([how it is guarded](ISOLATION.md#private-app-origins-native-and-vm)).
+- Browsers on another machine (`--bind`, Tailnet) and non-default canvases get the sandboxed in-page viewer, where they do not.
 
 ### Tailnet browsers (no pairing)
 

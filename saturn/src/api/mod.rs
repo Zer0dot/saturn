@@ -82,7 +82,7 @@ pub struct AppState {
     pub watcher: crate::watcher::WatcherRuntime,
     /// Shared pause flag; dispatcher reads at top-of-tick, pause/resume routes write it.
     pub dispatcher_control: Arc<Mutex<DispatcherControl>>,
-    /// Live dispatcher concurrency cap; settings writes land on the next tick.
+    /// Live dispatcher concurrency cap; a settings write wakes the dispatcher.
     pub dispatcher_cap: Arc<std::sync::atomic::AtomicUsize>,
     /// BYOK provider API keys — written by `/api/v1/provider-keys`, read by
     /// the genai resolver on every dispatch (reads uncontended in practice).
@@ -99,8 +99,7 @@ pub struct AppState {
     /// Serializes the read-modify-write of the single overrides blob so
     /// concurrent POST/DELETE writes can't drop each other's entries.
     pub model_context_write: Arc<tokio::sync::Mutex<()>>,
-    /// Anthropic Models API discovery results; refreshed on startup and on
-    /// anthropic key set, read by `GET /models` + context-config resolution.
+    /// Models discovered from every provider in `DISCOVERY_PROVIDERS`.
     pub discovered_models: Arc<RwLock<crate::model_discovery::DiscoveredModels>>,
     /// 60s-cached GitHub reconcile snapshot; status reads through it,
     /// GitHub-mutating routes invalidate it.

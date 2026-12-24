@@ -49,7 +49,7 @@ Use the VM for real isolation from the host.
 
 ## Running development and sharing files
 
-- `./dev.sh` (and `./run.sh`) runs native by default. `--vm` uses the packaged VM launcher (`SATURN_VM_LAUNCHER` when it is not named `saturn-selfhost`). `--rebuild` implies `--vm`, requires a separately published `SATURN_IMAGE`, then runs `down`, `update` and `up`; these scripts never publish an image.
+- `./dev.sh` runs native by default, `./dev.sh --vm` the packaged guest ([local setup](../README.md#run-locally)); neither publishes an image.
 - Compile/lint commands work anywhere, but starting the runtime outside the managed VM or the launcher's native opt-in fails closed.
 - Use narrow `--mount` directories for project access. Never share host HOME/root, launcher state, core files or daemon sockets; shares exposing trusted source/state, hard-link aliases or sockets are rejected. macOS extra workspace shares are unsupported and produce an explicit error.
 
@@ -71,9 +71,12 @@ Use the VM for real isolation from the host.
 
 On a loopback browser, self-host previews of the default canvas open on their own origin, `http://app-<id>.localhost:<port>`; browsers resolve `*.localhost` to loopback (no DNS or TLS). Caddy sends every `*.localhost` request to Saturn, which proxies only to the registered app and refuses its own API, webhook and health routes on those hosts.
 
-- **Capability.** Only the authenticated, same-origin `/demos/<id>/view` route mints a random one-time ticket (60 s, bound to that app). The app host trades it for a signed, host-only, `HttpOnly`, `SameSite=Strict` cookie that admits only that app, signed with a key derived only for grants and stripped before proxying, so the app never sees it.
-- **Saturn credentials stay home.** `saturn_user`, `__Host-saturn_session` and `saturn_operator` carry no `Domain`, so browsers never send them to an app host. `localhost` and `app-<id>.localhost` are different sites, and the API's `Origin`/`Sec-Fetch-Site` checks reject app-origin requests. App `Set-Cookie` headers with a `Domain` attribute are dropped. Chromium was verified to refuse `Domain=localhost` cookies set from app script; other browsers should by public-suffix handling but are untested. In open auth, a request carrying two `saturn_user` cookies is unauthenticated.
-- **Containment.** Saturn replaces the app's CSP: same-origin content, scripts and styles from five public CDNs only (cdnjs, jsDelivr `/npm/`, unpkg, Tailwind CDN, jQuery CDN), connections only to the app's own origin, framing only by the loopback Saturn origin. Each app's cookies stay on its own host, so one app cannot act on another with credentials. Service-worker script requests are refused, so no worker can serve pages without Saturn's headers.
+- **Capability.** Only the authenticated, same-origin `/demos/<id>/view` route mints a ticket. The app host trades it for a cookie that admits only that app, signed with a key derived only for grants and stripped before proxying, so the app never sees it.
+- **Saturn credentials stay home.** Saturn cookies carry no `Domain`, so browsers never send them to an app host. App hosts and `localhost` are different sites, and API origin checks reject app-origin requests.
+- **Cookie planting.** App `Set-Cookie` headers with a `Domain` are dropped. Chromium was verified to refuse `Domain=localhost` cookies set from app script; other browsers should by public-suffix handling but are untested. In open auth, a request carrying two `saturn_user` cookies is unauthenticated.
+- **Containment.** Saturn replaces the app's CSP and refuses service-worker scripts, so no worker can serve pages without Saturn's headers. Each app's cookies stay on its own host, so one app cannot act on another with credentials.
+- **Not an exfiltration boundary.** Images may load from any HTTPS host, so an app can send data out in an image URL.
+- **Exact values** (ticket, cookie, CSP): [app previews](../saturn/docs/api/http.md#app-previews).
 - **Limits.** The tab is top-level: a `SameSite=Strict` cookie is not sent inside a cross-site frame. Remote browsers, non-default canvases and hosted tenants keep the opaque viewer, where modules, cookies and storage do not work.
 
 ## Required verification

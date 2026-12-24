@@ -1,6 +1,8 @@
 # Bash output and RTK
 
-Linux tenant/dev images include checksum-pinned RTK 0.51.0 (amd64, arm64). Selfhost uses these **Linux guest** binaries, including on macOS hosts. Native macOS without the microVM is not supported yet; a missing adapter/binary falls back to normal Bash output. No download happens during a tool call.
+- Tenant and dev images include checksum-pinned RTK 0.51.0 (amd64, arm64); the selfhost VM uses them on Linux and macOS hosts.
+- Native mode bundles no RTK: without a host install at the [configured paths](#configuration), output stays raw.
+- Nothing is downloaded during a tool call.
 
 ## Behavior
 

@@ -32,7 +32,14 @@ draw();
 
 ## Publishing (`publish_scene`)
 
-`placement`: `"inline"` (default, an answer in context), `"left"` (persistent tools) or `"right"` (previews, reference). Sides stack and scroll independently; chat keeps its width; narrow screens open a side from its numbered edge tab. Assume no minimum canvas size and no other open widget.
+| `placement` | For |
+|---|---|
+| `"inline"` (default) | An answer in context |
+| `"left"` | Persistent tools |
+| `"right"` | Previews, reference |
+
+- Sides stack and scroll independently; chat keeps its width; narrow screens open a side from its numbered edge tab.
+- Assume no minimum canvas size and no other open widget.
 
 | Action | Arguments |
 |---|---|
@@ -41,7 +48,17 @@ draw();
 | Stack | `{"title":"Score","path":"echo.js","before":"<map-id>"}` inherits the anchor's side; use `before` or `after`. Inline cards keep their transcript positions |
 | Move / revise | `{"scene_id":"<id>","placement":"left"}`; omitted fields are preserved. `status`: `minimized`, `removed`, `active`. Each patch advances the revision; changing code or resources needs fresh approval |
 
-Viewers can minimize, restore, pop out or dock from the header; drag a grip to move, the bottom edge to resize (or menu + arrow keys). Escape closes a dialog, then leaves full screen. Pinning holds placement, size and visibility against agent layout changes (not content updates or removal). Dismissed widgets restore from chat; **Follow agent** clears local overrides. Hidden surfaces may unload, so save promptly. Split view shows two coordinated views of one scene.
+| Viewer control | Effect |
+|---|---|
+| Header | Minimize, restore, pop out, dock |
+| Grip, bottom edge (or menu + arrow keys) | Move, resize |
+| Escape | Closes a dialog, then leaves full screen |
+| Pin | Holds placement, size and visibility against agent layout changes, not content updates or removal |
+| **Follow agent** | Clears local overrides |
+| Dismiss | The widget restores from chat |
+| Split view | Two coordinated views of one scene |
+
+Hidden surfaces may unload, so save promptly.
 
 ## Views, input and sound
 
@@ -82,8 +99,10 @@ scene.ui({tag:'section', style:{display:'grid', gap:'12px', padding:'16px',
 
 ## Public resources
 
-Declare exact public HTTPS URLs (no secrets, credentials, fragments or custom ports) or the literal `"osm"` in `resources` when publishing. Requests need viewer approval, which follows the widget between views for the session; **Disable external data** revokes it. Saturn fetches by **zero-based index** for that revision, with no ambient credentials, author headers, request bodies or arbitrary destinations. Treat responses as untrusted. Never encode user information in resource choices, coordinates or request timing.
-
+- Declare exact public HTTPS URLs (no secrets, credentials, fragments or custom ports) or the literal `"osm"` in `resources` when publishing.
+- Requests need viewer approval, which follows the widget between views for the session; **Disable external data** revokes it.
+- Saturn fetches by **zero-based index** for that revision, with no ambient credentials, author headers, request bodies or arbitrary destinations.
+- Treat responses as untrusted. Never encode user information in resource choices, coordinates or request timing.
 - `await scene.text(index)` → UTF-8 string (`JSON.parse` for JSON).
 - `await scene.image(index)` → `ImageBitmap` (PNG, JPEG, WebP); `ctx.drawImage`, then `bitmap.close()`.
 - `await scene.tile(index,z,x,y)` → OpenStreetMap raster tile for an `"osm"` entry; integer XYZ, zoom 0–19. Load **only visible tiles**, cache, never prefetch. Saturn adds the © OpenStreetMap contributors credit. Follow the [tile policy](https://operations.osmfoundation.org/policies/tiles/).

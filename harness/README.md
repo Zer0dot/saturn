@@ -1,6 +1,6 @@
 # Saturn dev harness
 
-Tests the scripted provider and HTTP/SSE clients without a real provider or a running Saturn. Independent Cargo root.
+Scripted provider (`mockllm`), HTTP/SSE client and load driver (`saturnctl`). Independent Cargo root; its tests need neither a real provider nor a running Saturn.
 
 ```sh
 cd harness
@@ -10,7 +10,7 @@ cargo run --bin mockllm -- --script scripts/echo.toml
 
 - `mockllm` prints its loopback address and serves until stopped. Omit `--script` for a fixed reply; `--record <path>` writes requests and replies as JSONL (truncated at startup); `--no-bodies` keeps summaries only.
 - `--pace <tokens/s>` streams reply text over time in deltas of `--delta-tokens` (default 1); `--ttfb-ms` delays the first byte. Unpaced replies arrive at once.
-- **`saturnctl up` cannot start the current runtime.** It launches a bare binary without the required launcher context. Use [the launcher](../README.md#run-locally) for a real stack; it does not generate harness state. The `saturnctl` reference below describes the CLI used by fixtures, not a launcher quick start.
+- **`saturnctl up` cannot start the current runtime:** it launches a bare binary without the launcher context. Use [the launcher](../README.md#run-locally) for a real stack; it writes no harness state, so of the client commands below only `load` works against it.
 
 ## Scripts
 
@@ -88,7 +88,7 @@ State defaults to `<repo>/.saturn-harness` (override with `--dir` or `SATURN_HAR
 
 | Command | Effect |
 |---|---|
-| `up [--fresh] [--script p] [--port n] [--mock-port n] [--no-build]` | Boot both, log in, save state (cannot boot the current runtime; see above) |
+| `up [--fresh] [--script p] [--port n] [--mock-port n] [--no-build]` | Boot both, log in, save state |
 | `down [--purge]` | Stop both; optionally delete state |
 | `status` | Ports, PIDs, liveness |
 | `spawn <title> [--role r] [--model m] [--prompt p]` | Create an agent |

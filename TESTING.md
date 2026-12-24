@@ -10,6 +10,20 @@ Rules for every Rust test in this repo. Reviewers block on violations.
 - Name tests by domain behaviour (`priority_signal_fires_before_publication`),
   and put them in the matching `saturn/tests/<domain>/` directory.
 
+## Shared kit
+Use it before writing your own fixture.
+
+| Need | Integration (`saturn/tests/common/`) | Inline (`src/`) |
+|---|---|---|
+| Database, agent | `test_pool`, `create_test_agent`, `fork`, `say`, `exec`, `scalar` | `test_support::{pool, agent}` |
+| HTTP | `Api` (`login`, `authed`, `get`, …) → `Reply` (`ok`, `is`, `code`) | — |
+| Run a tool | `ToolRig`, `exec_tool` | `tools::test_rig::Rig` |
+| Run a turn | `test_executor` + `run_turn` against `mock_llm` | — |
+| Events | `SseClient` (over HTTP), `Tap` (on the bus) | `test_support::{tap, queued, payload}` |
+
+`EventBus::subscribe` yields global events only; detail events need a tap or an
+`SseClient` subscribed to the agent.
+
 ## Time
 - No wall-clock sleeps to "let something happen". Use
   `#[tokio::test(start_paused = true)]` + `common::advance_clock`, an injected
@@ -32,17 +46,23 @@ Parser, protocol or dispatcher/callback changes extend the model test
 (`tests/messages_callbacks/model.rs`) or the relevant property test.
 
 ## Migrations
-Every new migration joins the migration ladder test (build DB at N with
-fixture rows, migrate to head, check data + schema). Multi-statement
-migrations are atomic (`BEGIN;`…`COMMIT;`) and get a crash witness.
+- Every new migration joins the ladder test (`src/db/migration_ladder.rs`: build
+  a DB at N with fixture rows, migrate to head, check data + schema) through a
+  `tests/fixtures/migrations/NNN.sql`.
+- Multi-statement migrations are atomic (`BEGIN;`…`COMMIT;`) and get a crash
+  witness.
 
 ## Nightly and weekly (non-gating)
-`.github/workflows/nightly.yml` runs cargo-fuzz targets and browser smokes;
-it skips when `main` is unchanged since the last green run.
-`.github/workflows/mutants.yml` runs weekly: cargo-mutants on scoped modules,
-only code changed since its last green run, capped at 2 hours.
-Surviving mutants and fuzz crashes become issues, not PR gates.
+- `.github/workflows/nightly.yml`: cargo-fuzz targets and browser smokes;
+  skipped when `main` is unchanged since the last green run.
+- `.github/workflows/mutants.yml`: weekly cargo-mutants on scoped modules, only
+  code changed since its last green run, capped at 2 hours.
+- Surviving mutants and fuzz crashes become issues, not PR gates.
 
-## Flakes
-Fix in the same PR, or `#[ignore = "flaky: #<issue>"]` with an issue filed.
-No CI retries. Every `#[ignore]` carries a reason.
+## Flakes and ignored tests
+- Fix in the same PR, or `#[ignore = "flaky: #<issue>"]` with an issue filed.
+  No CI retries. Every `#[ignore]` carries a reason.
+- **Never `#[ignore]` in the `platform` test binary:** its CI shards fail unless
+  every listed test runs. Gate an opt-in test on an env var and return early,
+  and run the same body at a tiny size in an ungated test
+  (`every_benchmark_runs_at_a_tiny_size` in `tests/platform/scale_bench.rs`).

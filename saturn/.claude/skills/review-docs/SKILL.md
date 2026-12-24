@@ -12,7 +12,7 @@ Audit correctness and concision. Focus on `$ARGUMENTS` when given; otherwise the
 
 1. **Recent code:** `git log --oneline -20 --name-only`; stale or misleading comments, narration, questionable `#[allow(...)]`.
 2. **Runtime core:** executor, dispatcher, tools, context; module `//!` docs, invariants, TODO/FIXME/HACK, system-prompt text in `message_builder`.
-3. **External contract:** `docs/api/http.md` vs `src/api/`, `models.md` vs `src/db/models.rs`, `sse.md` vs `src/events.rs`; `CLAUDE.md` map, abstractions and invariants vs the tree.
+3. **External contract:** `docs/api/http.md` vs `src/api/`, `models.md` vs `src/db/models.rs`, `sse.md` vs `src/events.rs` and `src/events/bus.rs`; `CLAUDE.md` map, abstractions and invariants vs the tree.
 
 Every finding needs `path:line`, the wrong text and a replacement verified in source.
 

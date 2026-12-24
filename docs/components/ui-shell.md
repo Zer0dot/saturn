@@ -5,7 +5,7 @@
 - Needs You inputs are prefiltered for the viewer. Counts represent requests, not agents; activation includes the oldest request identity.
 - Status and staleness are supplied facts. Unsupported actions stay hidden; presentation never grants authority or infers a durable pause.
 - Sidebar state belongs to the caller: initial width 280px, expanded range 260–480px, collapsed rail 58px; resize retains pointer capture across collapse/reopen.
-- Conversation and composer share a max 700px column. At wide sizes Loadout is a 410px aside; at narrow sizes it is a bounded modal drawer with inert background, trapped focus and controlled focus return.
+- Conversation and composer share one column ([chat width](#chat-width-production-only)). At wide sizes Loadout is a 410px aside; at narrow sizes it is a bounded modal drawer with inert background, trapped focus and controlled focus return.
 - Loadout remains mounted when hidden. Closing it preserves caller-owned drafts rather than applying or discarding them.
 - Start art is viewport-anchored. Reduced motion uses the static source and removes motion without removing content.
 

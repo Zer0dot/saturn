@@ -1,22 +1,36 @@
 # Configuration adapter
 
-## Scope and capabilities
+## Scope
 
-- `production/configuration` shares the existing App/session/SSE and `UiState.selected_node`. One state owner holds Settings, per-agent drafts and the shared skill editor; handlers bind the rendered target ID.
-- Settings exposes canvas instructions, shared Skills, Models, Connections, Integrations, Files, Agents and personal preferences. Loadout supports agent name/model/effort, Scout model/effort, separate agent instructions, skill membership and integration attach/remove/edit. Unmapped controls stay hidden; no role or permission is inferred from display name/build mode.
-- Integration inventory supports HTTP definition editing and tokenless creation, plus supported schedule/watcher actions. HTTP edits preserve tool identity and immutable auth kind; credential values are never accepted in that editor or fetched for display. Shared skill editing saves only the body, preserving supporting files; no agent-local variant or multi-file save is offered.
-- Skill catalog attachment associations and the full base system prompt are unavailable; absent data is not presented as Unattached or an empty real prompt.
+`production/configuration` shares the App session, SSE connection and `UiState.selected_node`. One state owner holds Settings, per-agent drafts and the shared skill editor; handlers bind the rendered target ID.
+
+| Surface | Covers |
+|---|---|
+| Settings | `Category::ALL` in `surfaces/settings/model.rs` |
+| Loadout | Agent name, model, effort, instructions; Scout model and effort; skill membership; integration attach, remove, edit |
+| Skill inventory | Attached agents and their usage, from `GET /skills` |
+| Skill editor | Saves only the shared body and keeps supporting files; no agent-local variant or multi-file save |
+| Integration inventory | HTTP definition edits, tokenless creation, supported schedule and watcher actions |
+
+- HTTP edits keep tool identity and auth kind. The editor never accepts credential values or fetches them for display.
+- Unmapped controls stay hidden; no role or permission is inferred from a display name or build mode.
+- The full base system prompt is unavailable and is not shown as an empty prompt.
 
 ## Save flow
 
-1. Hydrate the target before editing overrides. Agent configuration and instructions have separate Apply/Reset operations and retain each other's unapplied changes.
-2. GET preflight compares canonical state with the baseline and draft. A conflict keeps the draft; this is not server CAS and a later remote write can still race the PUT.
-3. PUT only changed fields: omitted means unchanged, null means inherit, and an explicit value sets an override. Rename never serializes untouched model/Scout fields; canonical title is required, not a requested-name echo. Agent/Scout effort accepts `off`, `low`, `medium`, `high`, `xhigh`, `max`.
-4. GET canonical state before Saved. Failed writes/refetches retain the draft. An explicit retry may accept a canonical value already equal to the draft after an unknown prior PUT outcome.
-5. Skill attach/remove verifies the canonical membership list before success. A failed membership refresh requires canonical refresh before another membership action.
+1. Hydrate the target before editing overrides. Configuration and instructions have separate Apply/Reset and keep each other's unapplied changes.
+2. GET preflight compares canonical state with the baseline and draft; a conflict keeps the draft. This is not server CAS: a later remote write can still race the PUT.
+3. PUT only changed fields: omitted = unchanged, null = inherit, value = override. Rename never sends untouched model or Scout fields.
+4. GET canonical state before showing Saved; the canonical title is required, not an echo of the requested name. Failed writes or refetches keep the draft.
+5. After an unknown PUT outcome, an explicit retry may accept a canonical value that already equals the draft.
+6. Skill attach/remove checks the canonical membership list. If that refresh fails, it must succeed before another membership action.
 
 ## Guards and lifetime
 
-- Any pending save blocks Discard across all targets. Explicit reset/discard affects only its guarded target; nested editor→parent closing rechecks each remaining dirty target.
-- Successful save or manual revert clears a guard only when its target is clean, has no failure/conflict/membership error, and all pending writes have settled. It consumes the deferred destination without automatically closing or navigating.
-- Navigation retains other agents' drafts. Identity changes invalidate state/tickets; pre-dispatch scope/session/target/capability checks and completion generations reject stale work. No render-triggered fetch or second bootstrap/SSE is added.
+| Event | Rule |
+|---|---|
+| Any save pending | Discard is blocked across all targets |
+| Reset or discard | Affects only its guarded target; closing editor then parent rechecks each remaining dirty target |
+| Save or manual revert | Clears a guard once its target is clean, has no failure, conflict or membership error, and all writes settled. Consumes the deferred destination without closing or navigating |
+| Navigation | Other agents' drafts stay |
+| Identity change | Invalidates state and tickets; scope, session, target and capability checks and completion generations reject stale work |

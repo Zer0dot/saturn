@@ -9,4 +9,4 @@
 - Agent Asks remain separate from human requests and Needs You counts. Trace visibility must not fabricate a target-agent model-context message.
 - Activity labels preserve first-arrival identity and truncate on grapheme boundaries; expansion retains the complete inspectable list.
 - Keep the view mounted across agent selection. Its in-memory scroll cache is conversation-keyed; retained anchors survive history prepend/append, while Jump to latest resumes following. This is not cross-device scroll sync.
-- `composer_focus_id` is the complete textarea DOM ID. Recovery acts only on genuine BODY focus loss for the current visit/identity, trying queued successor, previous control, then composer without stealing an existing focus target.
+- Focus recovery acts only on genuine BODY focus loss for the current visit/identity, trying queued successor, previous control, then composer, and never steals an existing focus target.

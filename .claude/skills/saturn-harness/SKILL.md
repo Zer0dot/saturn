@@ -1,22 +1,27 @@
 ---
 name: saturn-harness
-description: Build and test Saturn’s deterministic mock-provider and HTTP/SSE client helpers without provider spend. saturnctl up does not opt into the runtime’s native mode, so it cannot boot Saturn; use ./dev.sh (native) or ./dev.sh --vm for agent-capable end-to-end verification.
+description: Build and test Saturn’s deterministic mock-provider and HTTP/SSE client helpers without provider spend, and load-test a runtime you started. saturnctl up does not opt into the runtime’s native mode, so it cannot boot Saturn; use ./dev.sh (native) or ./dev.sh --vm for agent-capable end-to-end verification.
 argument-hint: "[what you want to verify]"
 ---
 
 # Saturn dev harness
 
-`harness/` holds `mockllm` (TOML-scripted OpenAI-compatible provider) and `saturnctl` (HTTP/SSE client). Reference: `harness/README.md`; worked scripts: `harness/scripts/`.
+`harness/` holds `mockllm` (TOML-scripted OpenAI-compatible provider) and `saturnctl` (HTTP/SSE client, load driver). Reference: `harness/README.md`; worked scripts: `harness/scripts/`.
 
-- **`saturnctl up` cannot boot the runtime:** it does not opt into native mode (operator token + `selfhost.native`), so startup fails closed. Do not bypass the guard or treat harness tests as runtime proof. Use `./dev.sh` (native) or `./dev.sh --vm` for agent-capable verification (`selfhost/README.md`, `selfhost/ISOLATION.md`).
-- Supported checks: `cargo build --manifest-path harness/Cargo.toml`, `cargo test --manifest-path harness/Cargo.toml`.
-- Script guards are multiline regexes over the whole timestamp/From/Type/body envelope; `^body$` matches a body line, `(?s)` crosses newlines.
-- `last_user` is constant through a tool loop: a repeating tool-calling turn guarded only by `match_user` loops to the iteration cap. Distinguish steps with `match_system` (`Your role: <role>`).
-- One turn pool serves the canvas; use `match_system` + `repeat` for deterministic concurrent agents.
-- Saturn retries `408`, `429` and `5xx` (script `status`); other statuses fail immediately.
-- `saturnctl requests --full` prints verbatim request bodies (system prompt, tool schemas, history, `reasoning_effort`, `extra_body`); verify prompt assembly there instead of inferring it.
-- `say` and goal-directed `watch` exit non-zero when their goal fails (errored agent, timeout, unmet `-n`, closed stream, failed quiet poll); never hide that with `|| true`.
-- Cannot do: UI rendering, mid-stream failures or interrupts (mock bodies are atomic), saved scenario runs. State an unsupported proof instead of approximating it.
+| Goal | How |
+|---|---|
+| Build, test | `cargo build --manifest-path harness/Cargo.toml`, `cargo test --manifest-path harness/Cargo.toml` |
+| Agent-capable verification | `./dev.sh` (native) or `./dev.sh --vm` (`selfhost/README.md`, `selfhost/ISOLATION.md`) |
+| Load or latency numbers | `saturnctl load` against a runtime you started ([setup and gates](../../../harness/README.md#load-benchmark)) |
+| Realistic streaming | `mockllm --pace <tokens/s> --ttfb-ms <n>` |
+| Exact prompt sent | Point a `./dev.sh` runtime at a mock ([load setup](../../../harness/README.md#load-benchmark), without `--no-bodies`), then read `mockllm --record <path>` or `GET /__requests?full=1` on the mock; verify there instead of inferring |
+| Live text or history rows on the wire | `saturnctl watch --agent <a>[,<b>…]` (≤16; global events only without it). Needs harness state, see below |
+
+- **`saturnctl up` cannot boot the runtime:** it does not opt into native mode (operator token + `selfhost.native`), so startup fails closed. Do not bypass the guard or treat harness tests as runtime proof.
+- **Harness state:** only `up` writes `harness.json`, and every verb except `up`, `down`, `status` and `load` needs it. So `watch`, `say` and `requests` do not work against a `./dev.sh` runtime.
+- Before writing a script, read its [traps](../../../harness/README.md#scripts): envelope-wide guards, repeating tool loops, one shared turn pool, retried statuses.
+- `say`, `load` and goal-directed `watch` exit non-zero when their goal fails (errored agent, timeout, unmet `-n`, closed or lagging stream, failed quiet poll); never hide that with `|| true`.
+- Cannot do: UI rendering, failing a stream after it opened, saved scenario runs. State an unsupported proof instead of approximating it.
 
 ## Changing the harness
 

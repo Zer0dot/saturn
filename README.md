@@ -20,6 +20,9 @@ choose one launcher mode:
 - **VM:** `./dev.sh --vm` boots the packaged guest, not local source. Install
   `saturn-selfhost` or set `SATURN_VM_LAUNCHER` to its path. On Linux, add
   `--mount "$PWD":/data/workspace/project` to share this checkout.
+- **Newer guest:** `./dev.sh --rebuild` implies `--vm` and needs `SATURN_IMAGE`
+  to name a published candidate image. It runs the launcher's `down`, `update`
+  and `up`.
 
 See [isolation boundaries](selfhost/ISOLATION.md) before choosing a mode.
 
@@ -32,7 +35,7 @@ root; see [testing standards](TESTING.md) for coverage requirements.
 | --- | --- |
 | `.` | Web client, app server, hosted auth and edge, launcher and supervisor |
 | [`saturn/`](saturn/) | Agent runtime, tools, storage and API |
-| [`harness/`](harness/) | Scripted provider and HTTP/SSE client tests |
+| [`harness/`](harness/) | Scripted provider, HTTP/SSE client tests, load benchmark |
 
 Use `python3 scripts/check.py plan --base origin/main` to see which checks
 apply to your changes.

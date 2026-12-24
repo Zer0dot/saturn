@@ -4,29 +4,53 @@ Types and enums: [models.md](models.md). Routes: [http.md](http.md).
 
 ## Connection
 
-- `GET /api/v1/events` → `text/event-stream`; same auth and gates as other routes.
-- Browser: `new EventSource('/api/v1/events', {withCredentials: true})`.
-- Frame: `event: <name>\ndata: <json>\n\n`; periodic keepalive comments.
-- `data.type` = event name with `.` → `_`, except `agent.compaction_started|completed|failed` → `compaction_started|completed|failed` and `agent.history_reverted` → `history_reverted`.
-- Global events go to every member, except tool-approval asks and their resolution, which go only to the targeted user (session and membership rechecked per event).
-- Detail events (`agent.stream_chunk`, `agent.reasoning_chunk`, `agent.stream_end`, `agent.history_updated`) go only to connections subscribed to their agent.
-- One queue per connection: global and detail events keep their emission order.
-- Events are not replayed. REST rebuilds state: `/graph`, `/callbacks/pending`, `/callbacks/asked`, `/agents/{id}/history`.
-- Open string enums (`reason`, `cause`, `purpose`): treat unknown values as hints.
+| Topic | Rule |
+|---|---|
+| Route | `GET /api/v1/events` → `text/event-stream`; same auth and gates as other routes |
+| Browser | `new EventSource('/api/v1/events', {withCredentials: true})` |
+| Frame | `event: <name>\ndata: <json>\n\n`; keepalive comment after 15 s of silence |
+| `data.type` | Event name with `.` → `_`, except `agent.compaction_started\|completed\|failed` → `compaction_started\|completed\|failed` and `agent.history_reverted` → `history_reverted` |
+| Order | One queue per connection: all classes keep their emission order |
+| Replay | None. REST rebuilds state: `/graph`, `/callbacks/pending`, `/callbacks/asked`, `/agents/{id}/history` |
+| Open enums | `reason`, `cause`, `purpose`: treat unknown values as hints |
+
+## Delivery classes
+
+| Class | Events | Reaches |
+|---|---|---|
+| Connection | [`stream.reset`, `agent.stream_snapshot`](#connection-events) | That connection |
+| Detail | [`agent.stream_chunk`, `agent.reasoning_chunk`, `agent.stream_end`, `agent.history_updated`](#detail-events) | Connections subscribed to the event's agent |
+| Targeted | `agent.ask_user` with `purpose: "tool_approval"` and the `callback.fulfilled` / `callback.failed` that resolves it | Every connection of the targeted user; session and membership rechecked per event |
+| Global | Everything else | Every member |
+
+### Connection events
 
 | Event | Payload | When · notes |
 |---|---|---|
-| `stream.reset` | `connection_id, reason` | `connected`: first frame of every response. `lagged`: the queue overflowed (4,096 events or 16 MiB) and was dropped; the response stays open with the same `connection_id`. Either way the subscriptions are empty and known state may be stale: refetch it and subscribe again |
+| `stream.reset` | `connection_id, reason` | `connected`: first frame of every response. `lagged`: the queue overflowed (4,096 events or 16 MiB) and was dropped; the response stays open with the same `connection_id`. Either way: subscriptions are empty and known state may be stale, so refetch it and subscribe again |
 | `agent.stream_snapshot` | `agent_id, content, reasoning` | One per agent a subscription adds: replaces its live text. Later chunks continue exactly where it ends; both strings are empty when nothing is streaming |
+
+### Detail events
+
+| Event | Payload | When · notes |
+|---|---|---|
+| `agent.stream_chunk` | `agent_id, content` | Live text preview, every 4 provider chunks or 80 bytes |
+| `agent.reasoning_chunk` | `agent_id, content` | Live reasoning preview, same batching; final reasoning arrives in history |
+| `agent.stream_end` | `agent_id` | Stream done; the full `agent.history_updated` follows |
+| `agent.history_updated` | `agent_id, entry` (`HistoryEntry`) | Authoritative row; same `seq`/`created_at` as REST. Binary content as `[File: …]` placeholders |
 
 ### Subscriptions
 
-- `PUT /api/v1/events/subscriptions` with `{connection_id, revision, agent_ids}` replaces the connection's agent set (≤16 agents); errors in [http.md](http.md#events).
-- `revision` starts at 1 and strictly increases per connection, also across a `lagged` reset; a late older request is refused.
-- Any agent of the canvas may be named, in any status; the 200 lists the accepted ids and omits unknown ones.
-- Snapshots can overflow the queue: a `lagged` reset then follows in-band and overrides the 200, so ignore replies to requests sent before a reset.
-- An agent already in the set is unaffected. Queued frames of a removed agent may still arrive: drop them.
-- History gap: a `history/sync` started after the 200 returns every row the stream skipped. A row may arrive both ways; dedupe on `seq`.
+`PUT /api/v1/events/subscriptions` replaces the connection's agent set; request and errors in [http.md](http.md#events).
+
+| Topic | Rule |
+|---|---|
+| `agent_ids` | ≤16 agents of the canvas, in any status; the 200 lists the accepted ids and omits unknown ones |
+| `revision` | Starts at 1 and strictly increases per connection, also across a `lagged` reset; a late older request is refused |
+| Overflow | Snapshots can overflow the queue: a `lagged` reset then follows in-band and overrides the 200. Ignore replies to requests sent before a reset |
+| Kept agent | Unaffected by the request |
+| Removed agent | Queued frames may still arrive: drop them |
+| History gap | A `history/sync` started after the 200 returns every row the stream skipped. A row may arrive both ways; dedupe on `seq` |
 
 ## Agents
 
@@ -75,10 +99,6 @@ Types and enums: [models.md](models.md). Routes: [http.md](http.md).
 | `message.sent` | `id, sender, to, msg_type, urgency, payload, created_at, workstream, attachments` | Any message created. `attachments` is `[]` when none |
 | `message.processed` | `id, agent_id` | Executor finished the message |
 | `message.deleted` | `id, agent_id, reason` | Unprocessed row removed: `user_deleted` (DELETE), `cleared` (inbox clear, restore, clear-all, revert) |
-| `agent.history_updated` | `agent_id, entry` (`HistoryEntry`) | Detail. Authoritative row; same `seq`/`created_at` as REST. Binary content as `[File: …]` placeholders |
-| `agent.stream_chunk` | `agent_id, content` | Detail. Live text preview, every 4 provider chunks or 80 bytes |
-| `agent.reasoning_chunk` | `agent_id, content` | Detail. Live reasoning preview, same batching; final reasoning arrives in history |
-| `agent.stream_end` | `agent_id` | Detail. Stream done; the full `history_updated` follows |
 | `agent.compaction_started` | `agent_id, token_count` | |
 | `agent.compaction_completed` | `agent_id, summary_len` | `0` = no change. Drop cached history and refetch |
 | `agent.compaction_failed` | `agent_id, reason` | History kept; an over-window pre-turn failure also emits `agent.errored` |
@@ -109,12 +129,15 @@ Types and enums: [models.md](models.md). Routes: [http.md](http.md).
 | `Integration uninstalled` | Pending `watcher_credential`/`mcp_credential` ask dismissed by `uninstall_common_integration` (not snake_case) |
 
 - `user.callback_failed.reason` uses the same values.
-- `agent.ask_user`:
-  - Single ask: `question` + `options`; `sub_questions` absent.
-  - Batch: `question: ""`, `options: []`, ordered `sub_questions` `[{question, options}]`, `purpose` absent; answer per [http.md](http.md#messages) `callback_id`.
-  - `target_user`: user id that may answer, or `null` for anyone. Other users ignore targeted asks.
-  - `purpose` ending `_credential` → masked input; `github_repo_grant` → plain Approve/Deny; `tool_approval` → targeted user only, `question` is a redacted preview, answer via `POST …/tool-approvals/{callback_id}`.
-  - Answer other asks via `/inbox` or `/priority` with `callback_id`; the agent keeps working meanwhile.
+
+| `agent.ask_user` field | Rule |
+|---|---|
+| `question`, `options` | Single ask; `sub_questions` absent |
+| `sub_questions` | Batch, in order: `[{question, options}]`, with `question: ""`, `options: []`, `purpose: null`; answer format in [http.md](http.md#messages) |
+| `target_user` | User id that may answer, or `null` for anyone. Other users ignore targeted asks |
+| `purpose` | `*_credential` → masked input; `github_repo_grant` → plain Approve/Deny; `tool_approval` → `question` is a redacted preview, answer via `POST …/tool-approvals/{callback_id}` |
+
+- Answer other asks via `/inbox` or `/priority` with `callback_id`; the agent keeps working meanwhile.
 - Trigger forks: `trigger.fired.agent_id` names the fork; the fork's answer arrives as `callback.fulfilled`.
 
 ## Integrations, triggers, skills
@@ -171,13 +194,15 @@ Types and enums: [models.md](models.md). Routes: [http.md](http.md).
 
 ## Sequences
 
-- Turn: `message.sent` → `status_changed{executing}` → (`stream_chunk`… → `stream_end` → `history_updated`…) per round → `status_changed{idle}` → `message.processed`.
-- Opening an agent mid-stream: `PUT /events/subscriptions` → `agent.stream_snapshot` (text so far) → `stream_chunk`… → `stream_end` → `history_updated`.
-- Priority interrupt: `stream_end` → `agent.interrupted` → `status_changed{idle}` → `message.processed{A}` → next turn on `B`.
-- Termination: `status_changed{terminated}` → `agent.terminated`.
-- Restore: `message.deleted{cleared}`… → `agent.restored` → `status_changed{idle}`.
-- Revert: `agent.stopped` → `message.deleted{cleared}`… → `status_changed{idle}` → `agent.history_reverted`.
-- Compaction: `agent.compaction_started` → exactly one of `compaction_completed` / `compaction_failed`.
-- `ask_user`: `callback.created{to:"user"}` → `agent.ask_user` → (answer) `callback.fulfilled` → `message.sent{callback_response}`.
-- User ask: `agent.spawned` → `callback.created` → `message.sent` → `user.ask_agent` → `callback.fulfilled` + `user.callback_fulfilled` → `agent.terminated{ephemeral_completed}`.
-- Dissolve: `agent.workstream_exited`… → `workstream.dissolved`.
+| Flow | Events |
+|---|---|
+| Turn | `message.sent` → `status_changed{executing}` → (`stream_chunk`… → `stream_end` → `history_updated`…) per round → `status_changed{idle}` → `message.processed` |
+| Opening an agent mid-stream | `PUT /events/subscriptions` → `agent.stream_snapshot` (text so far) → `stream_chunk`… → `stream_end` → `history_updated` |
+| Priority interrupt | `stream_end` → `agent.interrupted` → `status_changed{idle}` → `message.processed{A}` → next turn on `B` |
+| Termination | `status_changed{terminated}` → `agent.terminated` |
+| Restore | `message.deleted{cleared}`… → `agent.restored` → `status_changed{idle}` |
+| Revert | `agent.stopped` → `message.deleted{cleared}`… → `status_changed{idle}` → `agent.history_reverted` |
+| Compaction | `agent.compaction_started` → exactly one of `compaction_completed` / `compaction_failed` |
+| `ask_user` | `callback.created{to:"user"}` → `agent.ask_user` → (answer) `callback.fulfilled` → `message.sent{callback_response}` |
+| User ask | `agent.spawned` → `callback.created` → `message.sent` → `user.ask_agent` → `callback.fulfilled` + `user.callback_fulfilled` → `agent.terminated{ephemeral_completed}` |
+| Dissolve | `agent.workstream_exited`… → `workstream.dissolved` |

@@ -462,11 +462,9 @@ impl std::fmt::Debug for GithubConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct McpConfig {
-    /// Paths the agent-supplied `command` must canonicalize to; a bare name
-    /// resolves on `PATH`. Empty leaves only binaries the user approves in
-    /// chat, which hosted builds never offer.
+    /// Allowed commands; bare names resolve in system dirs, never on `PATH`.
     pub command_allowlist: Vec<String>,
-    /// Native mode: each entry also matches its name's resolution on `PATH`.
+    /// Native mode: each entry also matches its file name in the system dirs.
     #[serde(skip)]
     pub native: bool,
     /// Uploads directory, which agents can write.

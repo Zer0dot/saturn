@@ -8,8 +8,11 @@
 [database]
 path = "data/saturn.db"
 busy_timeout_secs = 30
+# max_connections = 10         # default: 4 per core, clamped to 10-32
 
 [dispatcher]
+# Maintenance cadence (schedules, watchers, expiry, pings). Dispatch itself
+# wakes on events and rescans every 10 intervals as a fallback.
 poll_interval_ms = 500
 max_concurrent = 50
 default_model = "normal"
@@ -70,7 +73,7 @@ dir = "data/skills"
 max_skill_size_bytes = 1048576      # per skill directory
 allowed_file_extensions = ["md", "txt", "json", "yaml", "yml"]
 sync_timeout_secs = 3600            # wedged-fork backstop, floored at bash max_timeout_ms + 60s; long skills should use background:true
-sync_poll_interval_ms = 500         # how often a blocking use_skill polls its fork for completion
+sync_poll_interval_ms = 500         # a blocking use_skill wakes on the answer; fallback re-read every 10 intervals
 
 [skills.scout]
 enabled = true
@@ -81,8 +84,9 @@ detach_min_age_secs = 3600          # scout can't detach attachments younger tha
 enabled = true
 root = "/workspace"
 
-# Absolute commands agent-created MCP integrations may run, after realpath;
-# empty blocks agent-direct MCP creation. Catalog installs bypass this.
+# Absolute commands agent-created MCP integrations may run, after realpath.
+# Selfhost users can approve others in chat; hosted allows only these.
+# Catalog installs bypass the list.
 [mcp]
 command_allowlist = ["/usr/bin/npx", "/usr/local/bin/uvx"]
 

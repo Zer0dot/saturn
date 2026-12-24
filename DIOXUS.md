@@ -29,8 +29,12 @@
   too deep, so rows reconcile by position; use a `#[component]` with `key:`.
 - **SSE buffer bridge:** SSE handlers push into per-agent buffers in context
   state (`HistoryStreamState.buffers`); views drain them in `use_effect`.
-- **Listeners:** register through `helpers/dom.rs::add_listener`; the returned
-  `ListenerHandle` removes the listener on drop (capture flag must match).
+- **SSE detail events** (chunks, history rows) arrive only for agents in
+  `WarmChats`; a view on another agent needs REST, or a new source there.
+- **Listeners:** use `Listener::new` or `add_listener` from the lib's `dom`
+  module; dropping the returned `Listener` removes it.
+- **Browser access:** prefer the lib's `dom` helpers (`by_id`, `stored`, …);
+  their window lookups return `None` off the browser, so native tests can run.
 - **Popovers:** prefer native `popover="auto"`. Light-dismiss is unreliable on
   SVG click targets, so canvas `onmousedown` closes panels explicitly; mirror
   the popover `toggle` event back into the signal. No Tailwind display class

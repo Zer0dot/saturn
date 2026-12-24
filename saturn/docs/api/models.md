@@ -60,7 +60,7 @@ Routes: [http.md](http.md). Events: [sse.md](sse.md).
 | `CallbackStatus` | `pending`, `fulfilled`, `failed` |
 | `CallbackKind` (first match) | `credential` (`purpose` set), `signal` (system asker), `ask` (has a question), `spawn` |
 | `purpose` | `null`, `integration_credential`, `mcp_credential`, `watcher_credential`, `github_repo_grant`, `mcp_command_approval`, `tool_approval`; values ending `_credential` need masked input |
-| `fail_reason` | `responder_terminated`, `responder_stopped`, `asker_terminated`, `message_deleted`, `Integration uninstalled`; open set |
+| `fail_reason` | Open set: the [`callback.failed` reasons](sse.md#callbacks-and-asks) |
 
 ## User
 
@@ -196,11 +196,15 @@ Routes: [http.md](http.md). Events: [sse.md](sse.md).
 | `credential_lookup_name` | string | Absent unless the credential is shared by name; wins over the stored credential id |
 
 - Credentials are substituted by Saturn at request time; agents and responses never see them.
-- `private_artifact`: only the owning persistent agent may run or update it (forks, other agents and `/test` are refused).
-  - ≤2 MiB and 30 s; oversize, incomplete, encoded or timed-out responses publish nothing.
-  - Bytes land atomically in `.http-private-artifacts/` of the owner's workspace (dir `0700`, files `0600`).
-  - The tool result holds only a handle, owner and integration ids, HTTP status, byte count, SHA-256, capture time and `transport_complete` (response finished, any status).
-  - `transport_complete` does not validate the data: check status and contents. Credential, outbound-guard, redirect and header rules still apply; artifacts follow workspace isolation and termination cleanup.
+
+| `private_artifact` | Rule |
+|---|---|
+| Who | Only the owning persistent agent may run or update it; forks, other agents and `/test` are refused |
+| Limits | ≤2 MiB and 30 s; oversize, incomplete, encoded or timed-out responses publish nothing |
+| Storage | Atomic write to `.http-private-artifacts/` of the owner's workspace (dir `0700`, files `0600`); isolation and cleanup follow the workspace |
+| Tool result | Only a handle, owner and integration ids, HTTP status, byte count, SHA-256, capture time and `transport_complete` |
+| `transport_complete` | The response finished, with any status; check status and contents yourself |
+| Still apply | Credential, outbound-guard, redirect and header rules |
 
 ### McpIntegrationConfig
 
@@ -213,9 +217,13 @@ Routes: [http.md](http.md). Events: [sse.md](sse.md).
 | `credential_status` | string | `missing`, `n_a` |
 | `last_error` | string or null | |
 
-- `pending_credentials`: one `mcp_credential` ask per env var (stored as `mcp:{id}:{VAR}`); the last answer spawns the server.
-- `needs_authorization`: the remote server answered 401; only a user OAuth grant fixes it.
-- `error`: failed handshake or crash; re-create with fixed inputs. `tools/list_changed` is not supported.
+| Status | Meaning |
+|---|---|
+| `pending_credentials` | One `mcp_credential` ask per env var (stored as `mcp:{id}:{VAR}`); the last answer spawns the server |
+| `needs_authorization` | The remote server answered 401; only a user OAuth grant fixes it |
+| `error` | Failed handshake or crash; re-create with fixed inputs |
+
+- `tools/list_changed` is not supported.
 - Stored config (shown by `GET /integrations/{id}`) also holds `command`, `args`, `env_var_names`, `auth` (`oauth`/`bearer`). Bearer servers collect one `MCP_BEARER_TOKEN`.
 
 ### ScheduleConfig
@@ -269,13 +277,18 @@ Routes: [http.md](http.md). Events: [sse.md](sse.md).
 | `{watcher_name}`, `{watcher_id}` | |
 | `{overflow_path}` | `<workspace>/.watcher/<id>.last_output` (full stdout, rewritten per fire, removed on delete) |
 
-- Unknown placeholders pass through.
-- Errors back off `min(max(interval_seconds, 1) × 2^N, 300)` s; any successful poll resets. With `interval_seconds = 0`, a poll that took <100 ms waits 100 ms.
-- 20 consecutive errors → `enabled = false` and a `system` message: `[watcher-auto-disabled:<id>] Watcher '<name>' was auto-disabled after 20 consecutive failures. Last error: <stderr>. Re-enable with update_watcher(integration_id="<id>", enabled=true) once you've fixed the upstream issue.`
-- Re-enabling resets `consecutive_errors` and reseeds the next poll.
-- Credentials: `env_credentials_to_collect` → one `watcher_credential` ask each; `env_credentials_to_reuse` → references to an attached MCP integration's credentials (rotation propagates). Polls wait until every credential resolves; values reach only the spawn env (`SATURN_*` scrubbed).
-- `skipped_no_target` (no live attachment) and `skipped_no_workspace` retry after ≥30 s and never disable a watcher.
-- Agent tools: `create_watcher`, `list_watchers`, `update_watcher`, `delete_watcher` (purges queued `[trigger:watcher:<id>]` messages and the overflow file).
+| Topic | Rule |
+|---|---|
+| Unknown placeholders | Pass through |
+| Backoff on error | `min(max(interval_seconds, 1) × 2^N, 300)` s; any successful poll resets it |
+| `interval_seconds = 0` | A poll that took <100 ms waits 100 ms |
+| 20 consecutive errors | `enabled = false` and a `system` message: `[watcher-auto-disabled:<id>] Watcher '<name>' was auto-disabled after 20 consecutive failures. Last error: <stderr>. Re-enable with update_watcher(integration_id="<id>", enabled=true) once you've fixed the upstream issue.` |
+| Re-enabling | Resets `consecutive_errors` and reseeds the next poll |
+| `env_credentials_to_collect` | One `watcher_credential` ask each |
+| `env_credentials_to_reuse` | References an attached MCP integration's credentials; rotation propagates |
+| Credentials | Polls wait until every credential resolves; values reach only the spawn env (`SATURN_*` scrubbed) |
+| `skipped_no_target` (no live attachment), `skipped_no_workspace` | Retry after ≥30 s; never disable a watcher |
+| Agent tools | `create_watcher`, `list_watchers`, `update_watcher`, `delete_watcher` (purges queued `[trigger:watcher:<id>]` messages and the overflow file) |
 
 ## ModelEntry
 
