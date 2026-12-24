@@ -39,6 +39,14 @@ where
     if !relative(&package.manifest.entrypoint) {
         return Err("invalid catalog entrypoint".into());
     }
+    #[cfg(target_os = "linux")]
+    if crate::tools::agent_ns::is_native() {
+        crate::tools::native_exec::display::check_program(
+            &package.manifest.entrypoint,
+            &[],
+            false,
+        )?;
+    }
     let input = encode_input(arguments)?;
     let stage = tempfile::Builder::new()
         .prefix("saturn-job-")

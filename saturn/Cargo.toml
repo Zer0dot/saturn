@@ -98,6 +98,9 @@ tempfile = "3"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 landlock = "0.4"
+# crates.io/crates/tree-sitter{,-bash}: native display command recognition.
+tree-sitter = "0.25"
+tree-sitter-bash = "0.25"
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 toml = "0.8"

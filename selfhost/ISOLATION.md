@@ -33,6 +33,8 @@ Caddy, the runtime, the visualizer and privileged launch helpers are trusted. Ag
 
 `selfhost.native = true` (with a launcher-issued operator token and no `tools.bash` namespace, user or home keys) runs agents as the host user, the way Claude Code does. It conflicts with `selfhost.managed_vm` and Fly tenants, which stay managed. **Native mode is not a sandbox.**
 
+On Linux a launch check independent of Auto Mode rejects recognized unsafe `Xvfb` and `xvfb-run` commands. Prefer true headless; if necessary use a known `xvfb-run -a` wrapper (default 99, or `-n HIGH -a` for a higher canvas base) with `AUTO_DISPLAY` unset. Require a private, preseeded `-auth` file, TCP off and verified server readiness before running clients; abort if the child exits. Not all wrappers do this: avoid the Nixpkgs `1+g87f6705` wrapper. This is an accident guard, not shell enforcement: scripts, indirect execution and descendants can still affect the desktop. A high display number does not guarantee vacancy.
+
 - Shells, watchers, MCP servers, app previews and catalog jobs are ordinary host processes under the user's UID, each in its own process group killed on timeout or stop. `bash` resolves from `PATH`; the default working directory is the agent's `$WS` under the `[workspace]` root. Children get a scrubbed environment (no `SATURN_*` secrets). With `tools.sandbox` on Linux, all of them share the Landlock write policy.
 - File tools use same-UID passthrough plus `ProtectedPaths`. Catalog jobs get the action socket and `$WS`/`$SHARED`, but no job namespace. App previews listen on host loopback behind the same authenticated viewer.
 - The mount-syscall filter and namespace join exist only in managed domains.

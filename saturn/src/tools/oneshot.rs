@@ -263,6 +263,15 @@ pub(crate) fn spawn_oneshot(
             "managed execution domain is required; no outer fallback".into(),
         ));
     }
+    #[cfg(target_os = "linux")]
+    if super::agent_ns::is_native() {
+        let auto_display = opts
+            .extra_env
+            .iter()
+            .any(|&(key, value)| key == "AUTO_DISPLAY" && !value.is_empty());
+        super::native_exec::display::check_shell(opts.command, auto_display)
+            .map_err(OneshotError::Setup)?;
+    }
     let environment = target_environment(opts)?;
     let mut cmd = build_command(opts, &environment)?;
     sandbox::apply_safe_env(&mut cmd, sandbox::SAFE_ENV_FORWARD_ONESHOT);

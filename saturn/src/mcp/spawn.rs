@@ -96,6 +96,18 @@ impl McpHandle {
         exec: Option<&std::path::Path>,
     ) -> Result<Command, McpError> {
         let program = exec.unwrap_or(std::path::Path::new(&spec.command));
+        #[cfg(target_os = "linux")]
+        if crate::tools::agent_ns::is_native() {
+            let auto_display = spec.env.get("AUTO_DISPLAY").is_some_and(|v| !v.is_empty());
+            let check = |name: &str| {
+                crate::tools::native_exec::display::check_program(name, &spec.args, auto_display)
+                    .map_err(|e| McpError::SpawnFailed(std::io::Error::other(e)))
+            };
+            check(&spec.command)?;
+            if let Some(path) = exec {
+                check(&path.to_string_lossy())?;
+            }
+        }
         let renamed = exec.is_some_and(|exec| exec != std::path::Path::new(&spec.command));
         let (wrapped, wrapped_args) = match renamed {
             true => with_argv0(&spec.command, program, &spec.args),

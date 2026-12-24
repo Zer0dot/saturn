@@ -204,6 +204,10 @@ pub(super) fn build_system_prompt(
     } else {
         sections.push(LEGACY_ENVIRONMENT.to_string());
     }
+    #[cfg(target_os = "linux")]
+    if crate::tools::agent_ns::is_native() {
+        sections.push("DISPLAY: Prefer true headless. If a display is necessary, use a known `xvfb-run -a` wrapper (default 99, or `-n HIGH -a` for a higher canvas base) with `AUTO_DISPLAY` unset. Require a private, preseeded `-auth` file, TCP off and verified server readiness before running clients; abort if the child exits. If unsure, stop. Never use raw autodiscovery, touch desktop sockets or locks, or bypass a refusal through scripts. High displays can still collide; stop on contention.".to_string());
+    }
     sections.extend([
         ADDRESSING.to_string(),
         COORDINATION.to_string(),

@@ -1,5 +1,8 @@
 //! Host-user process helpers for the native execution domain.
 
+#[cfg(target_os = "linux")]
+pub(crate) mod display;
+
 use std::path::{Path, PathBuf};
 
 /// First executable `name` on the Saturn process PATH.
@@ -50,6 +53,10 @@ pub(crate) fn spawn_app(
     port: u16,
     sandbox: &super::sandbox::SandboxPolicy,
 ) -> Result<tokio::process::Child, String> {
+    #[cfg(target_os = "linux")]
+    if super::agent_ns::is_native() {
+        display::check_shell(command, false)?;
+    }
     let mut cmd = tokio::process::Command::new(bash()?);
     cmd.arg("-c").arg(command);
     confine(&mut cmd, sandbox);
