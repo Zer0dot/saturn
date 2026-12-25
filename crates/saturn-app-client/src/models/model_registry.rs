@@ -65,9 +65,24 @@ impl ModelEntry {
             .clone()
             .unwrap_or_else(|| ["low", "medium", "high"].map(String::from).to_vec())
     }
+
+    /// The wire named by `genai_name`. A bare OpenAI id is only ever listed
+    /// when it dispatches to Responses.
+    fn wire(&self) -> Option<&str> {
+        match self.genai_name.split_once("::") {
+            Some((wire, _)) => Some(wire),
+            None => (self.provider == "openai").then_some("openai_resp"),
+        }
+    }
+
+    /// Whether the OpenAI API key serves this entry through Responses.
+    pub fn uses_openai_responses(&self) -> bool {
+        self.provider == "openai" && self.wire() == Some("openai_resp")
+    }
+
     /// Picker label including an OpenAI model's effective relative endpoint.
     pub fn picker_label(&self) -> String {
-        match model_transport_label(&self.genai_name) {
+        match self.wire().and_then(wire_transport_label) {
             Some(transport) => format!("{} — {transport}", self.label),
             None => self.label.clone(),
         }
@@ -94,10 +109,6 @@ impl ModelEntry {
 }
 
 /// Human-facing transport and relative endpoint for OpenAI adapter prefixes.
-pub fn model_transport_label(genai_name: &str) -> Option<&'static str> {
-    wire_transport_label(genai_name.split_once("::")?.0)
-}
-
 pub fn wire_transport_label(wire: &str) -> Option<&'static str> {
     match wire {
         "openai_resp" => Some("Responses (responses)"),
@@ -378,6 +389,7 @@ mod tests {
                 true,
             ),
             entry("openai::gpt-5.2", "openai::gpt-5.2", "openai", true),
+            entry("gpt-5.5", "gpt-5.5", "openai", true),
             entry("kimi-k3", "openai::kimi-k3", "moonshot", true),
         ]);
         assert_eq!(s.label_for("kimi").as_deref(), Some("kimi label"));
@@ -391,6 +403,7 @@ mod tests {
             picker("openai::gpt-5.2"),
             "openai::gpt-5.2 label — Chat Completions (chat/completions)"
         );
+        assert_eq!(picker("gpt-5.5"), "gpt-5.5 label — Responses (responses)");
         assert_eq!(
             picker("kimi-k3"),
             "kimi-k3 label — Chat Completions (chat/completions)"

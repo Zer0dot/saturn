@@ -734,7 +734,8 @@ Applies to HTTP integrations, `/test`, remote MCP (transport, discovery, registr
 | Discovery: `anthropic` | Bare ids; records input modalities for the listing's base URL |
 | Discovery: `deepseek` | `deepseek::<model>`; records input modalities likewise |
 | Discovery: `gemini` | `gemini::<model>`, agent-capable lines, Gemma ≥4 |
-| Discovery: `openai` | `openai::<model>`, plus `openai_resp::<model>` for a fixed Responses allowlist |
+| Discovery: `openai` | One row per agent-capable id: bare `<model>` when Responses serves it (GPT-5 and later, `-codex`, `-pro`), else `openai::<model>` |
+| Older OpenAI ids | `openai::<model>` and `openai_resp::<model>` keep resolving to their own endpoint, and stay listed while a tier, live agent, scout or approval judge names them |
 | Discovery: new ids | Get `source: "discovered"`; ids matching a built-in (exactly or as `<genai_name>-YYYYMMDD`) only add token limits |
 | Discovery: refresh | Success replaces that provider's slice; failure keeps the last set (persisted) |
 | Discovery: owned names | Operator-entry and DB custom-provider names are not advertised as native |

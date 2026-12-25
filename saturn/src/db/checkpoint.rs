@@ -80,7 +80,8 @@ async fn checkpoint_grown(log: &Path, database: &SqlitePool) -> Result<(), sqlx:
 mod tests {
     use super::*;
     use crate::config::DatabaseConfig;
-    use crate::db::user_store;
+    use crate::db::{connect_options, sidecar, user_store};
+    use sqlx::{ConnectOptions, Connection};
     use std::time::Instant;
 
     const DEADLINE: Duration = Duration::from_secs(60);
@@ -123,7 +124,7 @@ mod tests {
         let before = size(&canvas);
         let half = u64::from(BACKSTOP_PAGES) / 2 * 4096;
         commit(&pool, "main", half).await;
-        assert!(size(&super::super::sidecar(&canvas, "-wal")) > half);
+        assert!(size(&sidecar(&canvas, "-wal")) > half);
         assert_eq!(size(&canvas), before, "a commit checkpointed");
         commit(&pool, "main", half).await;
         assert!(size(&canvas) > 2 * half, "the backstop did not");
@@ -135,7 +136,7 @@ mod tests {
     async fn logs_shrink_while_commits_continue_until_the_pool_closes() {
         let dir = tempfile::tempdir().unwrap();
         let (pool, files) = canvas(dir.path()).await;
-        let logs = files.map(|file| super::super::sidecar(&file, "-wal"));
+        let logs = files.each_ref().map(|file| sidecar(file, "-wal"));
         let grown = || logs.iter().filter(|log| size(log) > LOG_BYTES).count();
         let mut commits = 0;
         for schema in ["main", "us"] {
@@ -168,7 +169,19 @@ mod tests {
             .await
             .expect("stops with the pool")
             .unwrap();
-        assert!(logs.iter().all(|log| !log.exists()), "a connection is left");
+        // A closed pool can keep a connection that came back late until it drops.
+        drop(pool);
+        // Two connections closing at once can both leave the log. One more then
+        // removes it as it closes, unless a connection is still open.
+        let started = Instant::now();
+        while logs.iter().any(|log| log.exists()) {
+            assert!(started.elapsed() < DEADLINE, "a connection is left");
+            for file in &files {
+                let options = connect_options(file.to_str().unwrap(), DEADLINE);
+                options.connect().await.unwrap().close().await.unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
     }
 
     #[tokio::test]
@@ -187,7 +200,7 @@ mod tests {
 
         let options = (*pool.connect_options()).clone();
         let own = SqlitePoolOptions::new().connect_lazy_with(options);
-        let log = super::super::sidecar(&canvas, "-wal");
+        let log = sidecar(&canvas, "-wal");
         // Well inside the 30 s a blocking checkpoint would wait for the writer.
         tokio::time::timeout(DEADLINE / 4, checkpoint_grown(&log, &own))
             .await

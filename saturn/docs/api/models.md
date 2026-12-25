@@ -297,7 +297,7 @@ Routes: [http.md](http.md). Events: [sse.md](sse.md).
 | Field | Type | Notes |
 |---|---|---|
 | `id` | string | Value accepted as `model` everywhere |
-| `genai_name` | string | Resolved name; `openai_resp::` calls `responses`, `openai::` calls `chat/completions` (relative to the base URL) |
+| `genai_name` | string | Resolved name; `openai_resp::` calls `responses`, `openai::` calls `chat/completions` (relative to the base URL); a bare OpenAI id calls `responses` with the OpenAI API key |
 | `provider` | string | BYOK slot, or `custom` |
 | `label`, `group` | string | Display name and picker group |
 | `provider_id` | string | Only for `source: "custom"`; group custom rows by it |
@@ -306,7 +306,7 @@ Routes: [http.md](http.md). Events: [sse.md](sse.md).
 | `recommended`, `dispatchable` | bool | `dispatchable`: the backing key is set |
 | `supports_images` | bool | Equals `input_modalities.image.enabled` |
 | `max_input_tokens`, `max_output_tokens` | u64 | Absent when unknown |
-| `reasoning_efforts` | string[] | Ordered subset of `off`…`max`; `[]` = not adjustable; validates tier efforts |
+| `reasoning_efforts` | string[] | Ordered subset of `off`…`max`; `[]` = not adjustable; validates tier efforts. A bare OpenAI id lists `off` only where OpenAI accepts effort `none` |
 | `input_modalities` | `{image, pdf, audio}` of `{enabled, source}` | `source`: `override` > `discovered` > `builtin`; `unsupported` = the wire cannot carry it |
 
 - Native routing per wire: OpenAI chat and DeepSeek carry image, PDF, audio; Responses and Anthropic carry image, PDF; Gemini carries image (not GIF), PDF, audio.

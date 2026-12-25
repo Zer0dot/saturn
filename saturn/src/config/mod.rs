@@ -30,6 +30,7 @@ pub use tiers::{
     parse_reasoning_effort, reasoning_effort_is_off, ResolvedTiers, TierEfforts,
     ANTHROPIC_FALLBACK_BETA, REASONING_EFFORTS,
 };
+pub(crate) use tiers::{closest_effort, openai_responses_efforts, uses_openai_responses};
 
 use serde::Deserialize;
 use std::collections::HashMap;

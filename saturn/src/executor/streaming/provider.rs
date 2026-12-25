@@ -7,7 +7,7 @@ use crate::events::{self, SystemEvent};
 use crate::executor::llm_retry::{self, latched_interrupt, RetryState};
 use crate::executor::turn_log::Row;
 use crate::executor::utilities::{is_refusal_stop, partial_turn_to_save};
-use crate::executor::{prompt_cache, ExecutorContext, ExecutorError};
+use crate::executor::{prompt_cache, reasoning_summary, ExecutorContext, ExecutorError};
 use crate::interrupt::InterruptCause;
 use futures::StreamExt;
 use genai::adapter::AdapterKind;
@@ -47,6 +47,7 @@ impl ExecutorContext {
         } else {
             Binding::Off
         };
+        let mut summary_refusal = None;
         loop {
             if let Some(cause) = latched_interrupt(interrupt_rx) {
                 self.emit_interrupt_notice(&agent.id, cause).await?;
@@ -77,6 +78,9 @@ impl ExecutorContext {
                     continue;
                 }
                 ProviderAttempt::Complete(end, adapter) => {
+                    if let Some(refusal) = summary_refusal {
+                        reasoning_summary::remember(refusal);
+                    }
                     binding
                         .commit(&self.pool, &agent.id, request.chat, transcript)
                         .await;
@@ -87,6 +91,12 @@ impl ExecutorContext {
             };
             let cause = match failure {
                 ExecutorError::Llm(error) => {
+                    let refused = self.drop_refused_summary(&error, &mut request.options);
+                    if refused.is_some() {
+                        warn!(agent_id=%agent.id, "OpenAI refused a reasoning summary; retrying without it");
+                        summary_refusal = refused;
+                        continue;
+                    }
                     llm_retry::llm_failure_backoff(
                         &self.pool,
                         &self.events,

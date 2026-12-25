@@ -24,8 +24,7 @@ use std::time::Duration;
 use tokio::sync::{watch, Semaphore};
 use tracing::{debug, info, warn};
 
-/// Whether the summarizer must stream: the ChatGPT subscription backend
-/// (the only Responses-protocol target) rejects `stream: false`.
+/// Whether `model` may be served by Codex, which rejects `stream: false`.
 pub fn requires_streaming(model: &str) -> bool {
     model.starts_with("openai_resp::")
 }

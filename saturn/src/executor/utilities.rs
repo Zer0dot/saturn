@@ -2,7 +2,9 @@ mod replay;
 
 use crate::config::ContextConfig;
 use crate::events::{self, SystemEvent};
-use genai::chat::{ChatMessage, ChatOptions, ChatRole, ContentPart, MessageContent, ToolCall};
+use genai::chat::{
+    ChatMessage, ChatOptions, ChatRole, ContentPart, MessageContent, ReasoningEffort, ToolCall,
+};
 use std::collections::HashMap;
 
 use super::message_builder::build_assistant_message_with_tools_and_reasoning;
@@ -88,17 +90,28 @@ pub(super) fn stub_cut_off_tool_calls(
 
 /// Provider-shaped ChatOptions without an output reservation (see
 /// [`ExecutorContext::chat_options`]). "off" sends Moonshot's explicit
-/// disable only when `supports_disable`; OpenAI 400s on it.
+/// disable only when `supports_disable`. A bare OpenAI Responses id gets the
+/// closest effort it accepts and no reasoning summary, which only turns show.
 pub fn provider_chat_options(
     effort: &str,
     provider: Option<crate::provider_keys::ProviderName>,
     supports_disable: bool,
     model: &str,
 ) -> ChatOptions {
+    let openai_levels = crate::config::openai_responses_efforts(model);
     let opts = ChatOptions::default()
         .with_capture_content(true)
         .with_capture_tool_calls(true)
-        .with_capture_reasoning_content(true);
+        .with_capture_reasoning_content(openai_levels.is_none());
+    if let Some(levels) = openai_levels {
+        if effort.is_empty() {
+            return opts;
+        }
+        let level = crate::config::closest_effort(levels, effort);
+        return opts.with_reasoning_effort(
+            crate::config::parse_reasoning_effort(level).unwrap_or(ReasoningEffort::Zero),
+        );
+    }
     // No reasoning_effort here, or genai adds a conflicting legacy body;
     // without `display:summarized` these models return empty reasoning.
     if crate::config::anthropic_needs_adaptive_shim(model) {
@@ -122,7 +135,6 @@ pub fn provider_chat_options(
     match crate::config::parse_reasoning_effort(effort) {
         Some(e) => {
             use genai::adapter::AdapterKind;
-            use genai::chat::ReasoningEffort;
             let extended_effort = matches!(
                 AdapterKind::from_model(model),
                 Ok(AdapterKind::Anthropic | AdapterKind::OpenAIResp)
@@ -598,8 +610,12 @@ impl ExecutorContext {
 
     /// Options for the streamed turn.
     pub fn chat_options(&self, ceiling: u32) -> ChatOptions {
+        // Only turns show a reasoning summary, which OpenAI returns on request.
+        let opts = self
+            .provider_options(&self.reasoning_effort)
+            .with_capture_reasoning_content(true);
         self.with_reservation(
-            self.provider_options(&self.reasoning_effort),
+            self.without_refused_summary(opts),
             ceiling,
             &self.reasoning_effort,
             OutputPurpose::Turn,
@@ -724,7 +740,7 @@ impl ExecutorContext {
     /// models an effort derives a `budget_tokens` near `max_tokens`.
     pub fn compaction_chat_options(&self) -> ChatOptions {
         self.with_reservation(
-            self.provider_options("off"),
+            self.without_refused_summary(self.provider_options("off")),
             COMPACTION_MAX_OUTPUT_TOKENS,
             "off",
             OutputPurpose::Compaction,

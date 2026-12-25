@@ -25,6 +25,8 @@ use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 use crate::common::{drain, exec, test_pool, wait_until, Api, WAIT_DEADLINE};
 use crate::support::app_as;
 
+mod openai_routing;
+
 const MODELS: &str = "/v1/models";
 const GEMINI: &str = "/v1beta/models";
 
@@ -924,7 +926,7 @@ async fn provider_key_post_triggers_background_discovery() {
             ProviderName::OpenAI,
             MODELS,
             openai_page(&["gpt-5.2"]),
-            "openai::gpt-5.2",
+            "gpt-5.2",
         ),
         (
             ProviderName::DeepSeek,
@@ -1282,224 +1284,14 @@ async fn concurrent_refreshes_of_two_providers_keep_both_slices() {
 }
 
 #[tokio::test]
-async fn openai_fetch_namespaces_ids_with_one_row_per_wire() {
-    // The duplicate id pins the in-fetch dedup guard.
-    let body = openai_page(&["gpt-5.2", "o3", "gpt-5.2"]);
-    let (url, _server) = mock_api(MODELS, 200, vec![body]).await;
-
-    let models = fetch_openai_models(&url, "sk-oa-secret").await.unwrap();
-    assert_eq!(models.len(), 4, "each id gets one row per supported wire");
-    // The endpoint returns bare ids only, so no context metadata is seeded.
-    assert_eq!(models[0].id, "openai::gpt-5.2");
-    assert_eq!(models[0].display_name, "gpt-5.2");
-    assert_eq!(models[0].provider, ProviderName::OpenAI);
-    assert_eq!(models[0].max_input_tokens, None);
-    assert_eq!(models[0].max_output_tokens, None);
-    let ids: Vec<_> = models.iter().map(|m| m.id.as_str()).collect();
-    assert_eq!(
-        ids,
-        [
-            "openai::gpt-5.2",
-            "openai_resp::gpt-5.2",
-            "openai::o3",
-            "openai_resp::o3"
-        ]
-    );
-}
-
-#[tokio::test]
-async fn openai_fetch_keeps_only_agent_capable_models() {
-    let body = openai_page(&[
-        "gpt-5.2",
-        "gpt-4o-mini",
-        "o3",
-        // Non-chat lines that still appear in the list.
-        "whisper-1",
-        "tts-1-hd",
-        "gpt-4o-mini-tts",
-        "dall-e-3",
-        "gpt-image-1",
-        "text-embedding-3-large",
-        "omni-moderation-latest",
-        "gpt-4o-audio-preview",
-        "gpt-4o-realtime-preview",
-        "gpt-4o-transcribe",
-        "gpt-4o-search-preview",
-        "gpt-3.5-turbo-instruct",
-        "davinci-002",
-        "babbage-002",
-        "computer-use-preview",
-        "sora-2",
-        // Chat wire unsupported: no tool calls / Responses-API-only.
-        "chatgpt-4o-latest",
-        "gpt-5-chat-latest",
-        "codex-mini-latest",
-        "gpt-5.1-codex",
-        "o1-mini",
-        "o1-preview",
-        "o1-pro",
-        "gpt-5-pro",
-        "o3-deep-research",
-    ]);
-    let (url, _server) = mock_api(MODELS, 200, vec![body]).await;
-    assert_eq!(
-        fetched_ids(ProviderName::OpenAI, &url).await,
-        [
-            "openai::gpt-5.2",
-            "openai_resp::gpt-5.2",
-            "openai::gpt-4o-mini",
-            "openai_resp::gpt-4o-mini",
-            "openai::o3",
-            "openai_resp::o3",
-            "openai_resp::gpt-5.1-codex",
-        ],
-        "Chat rows stay compatible while only documented families gain Responses rows"
-    );
-}
-
-#[tokio::test]
-async fn openai_responses_allowlist_has_conservative_family_boundaries() {
-    let body = openai_page(&[
-        "gpt-4.1-2025-04-14",
-        "gpt-4o-2024-11-20",
-        "o3-mini-2025-01-31",
-        "o4-mini-2025-04-16",
-        "gpt-5.3-codex",
-        "gpt-3.5-turbo",
-        "gpt-4-turbo",
-        "o1",
-        "o1-2024-12-17",
-        "unknown-model",
-        "ft:gpt-4o:org:model:id",
-        "gpt-5-chat-latest",
-        "codex-mini-latest",
-    ]);
-    let (url, _server) = mock_api(MODELS, 200, vec![body]).await;
-    let ids = fetched_ids(ProviderName::OpenAI, &url).await;
-    let listed = |id: &str| ids.iter().any(|listed| listed == id);
-    for eligible in [
-        "openai_resp::gpt-4.1-2025-04-14",
-        "openai_resp::gpt-4o-2024-11-20",
-        "openai_resp::o3-mini-2025-01-31",
-        "openai_resp::o4-mini-2025-04-16",
-        "openai_resp::gpt-5.3-codex",
-    ] {
-        assert!(listed(eligible), "missing {eligible}");
-    }
-    for unproven in [
-        "openai_resp::gpt-3.5-turbo",
-        "openai_resp::gpt-4-turbo",
-        "openai_resp::gpt-5-pro",
-        "openai_resp::o1",
-        "openai_resp::o1-2024-12-17",
-        "openai_resp::unknown-model",
-        "openai_resp::ft:gpt-4o:org:model:id",
-        "openai_resp::gpt-5-chat-latest",
-        "openai_resp::codex-mini-latest",
-    ] {
-        assert!(!listed(unproven), "admitted {unproven}");
-    }
-    for compatible in [
-        "openai::gpt-3.5-turbo",
-        "openai::gpt-4-turbo",
-        "openai::o1",
-        "openai::unknown-model",
-        "openai::ft:gpt-4o:org:model:id",
-    ] {
-        assert!(listed(compatible), "dropped {compatible}");
-    }
-}
-
-#[tokio::test]
 async fn openai_fetch_fails_on_malformed_body() {
     let (url, _server) = mock_api(MODELS, 200, vec!["{ not json".into()]).await;
     assert!(fetch_openai_models(&url, "sk-oa-test").await.is_err());
 }
 
-#[tokio::test]
-async fn discovered_openai_names_select_the_real_genai_wire_path() {
-    let server = MockServer::start().await;
-    let responses = json!({
-        "id": "resp_1", "status": "completed", "model": "gpt-5.2",
-        "output": [{"type": "message", "role": "assistant",
-            "content": [{"type": "output_text", "text": "ok"}]}],
-    });
-    let chat = json!({
-        "id": "chatcmpl_1", "object": "chat.completion", "created": 1, "model": "gpt-5.2",
-        "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"},
-            "finish_reason": "stop"}],
-    });
-    for (route, body) in [("/responses", responses), ("/chat/completions", chat)] {
-        Mock::given(method("POST"))
-            .and(path(route))
-            .respond_with(ResponseTemplate::new(200).set_body_json(body))
-            .mount(&server)
-            .await;
-    }
-    let client = crate::common::llm_client(&format!("{}/", server.uri()));
-
-    let (models_url, _models) = mock_api(MODELS, 200, vec![openai_page(&["gpt-5.2"])]).await;
-    let discovered = fetched_ids(ProviderName::OpenAI, &models_url).await;
-    let pick = |id: &str| discovered.iter().find(|m| *m == id).unwrap().clone();
-    for model in [
-        pick("openai_resp::gpt-5.2"),
-        pick("openai::gpt-5.2"),
-        "openai::kimi-k3".into(),
-    ] {
-        client
-            .exec_chat(&model, genai::chat::ChatRequest::from_user("hi"), None)
-            .await
-            .expect("mock OpenAI request should succeed");
-    }
-    let paths: Vec<String> = requests(&server)
-        .await
-        .iter()
-        .map(|r| r.url.path().to_string())
-        .collect();
-    assert_eq!(
-        paths,
-        ["/responses", "/chat/completions", "/chat/completions"]
-    );
-}
-
-#[tokio::test]
-async fn openai_refresh_preserves_chat_pins_and_adds_responses_selection() {
-    let (url, _server) = mock_api(MODELS, 200, vec![openai_page(&["gpt-5.2"])]).await;
-    let (api, state) = app_as(config_for(ProviderName::OpenAI, &url), "openai-pin-refresh").await;
-    set_key(&state, ProviderName::OpenAI, "sk-oa-live");
-    let pinned = listed(ProviderName::OpenAI, "openai::gpt-5.2", "gpt-5.2", None);
-    state.discovered_models.write().unwrap().push(pinned);
-
-    let body = json!({"title": "Pinned Chat", "model": "openai::gpt-5.2"});
-    let created = api
-        .post("/api/v1/agents", body)
-        .await
-        .is(StatusCode::CREATED);
-    let agent_uri = format!("/api/v1/agents/{}", created["id"].as_str().unwrap());
-    api.post(
-        "/api/v1/settings/tier-models",
-        json!({"normal": "openai::gpt-5.2"}),
-    )
-    .await
-    .is(StatusCode::NO_CONTENT);
-    api.post("/api/v1/provider-keys/openai/discover", json!({}))
-        .await
-        .ok();
-
-    let models = models(&api).await;
-    for id in ["openai::gpt-5.2", "openai_resp::gpt-5.2"] {
-        let row = with_id(&models, id);
-        let row = row.first().unwrap_or_else(|| panic!("missing {id}"));
-        assert_eq!(row["dispatchable"], true, "{id} must remain selectable");
-        assert_eq!(row["provider"], "openai");
-    }
-    assert_eq!(api.get(&agent_uri).await.ok()["model"], "openai::gpt-5.2");
-    let tiers = api.get("/api/v1/settings/tier-models").await.ok();
-    assert_eq!(tiers["normal"], "openai::gpt-5.2");
-}
-
 /// Registers a custom `openai_resp` provider with one `gpt-5.3-codex` model,
-/// overlays it, and lists the same model as natively discovered.
+/// overlays it, and lists the same model as natively discovered. A pin to the
+/// custom name would list that name natively too, were it not claimed.
 async fn custom_codex_owner(state: &AppState, name: &str, url: &str, key: &str) -> String {
     let provider_id = db::insert_custom_provider(
         &state.pool,
@@ -1526,13 +1318,8 @@ async fn overlay_custom_and_native_codex(state: &AppState) {
     .await
     .unwrap();
     saturn::config::overlay_custom_models(&mut state.models_overrides.write().unwrap(), custom);
-    let native = listed(
-        ProviderName::OpenAI,
-        "openai_resp::gpt-5.3-codex",
-        "gpt-5.3-codex",
-        None,
-    );
-    seed(state, vec![native]);
+    let id = "gpt-5.3-codex";
+    seed(state, vec![listed(ProviderName::OpenAI, id, id, None)]);
 }
 
 #[tokio::test]
@@ -1603,6 +1390,9 @@ async fn disabled_managed_owner_suppresses_native_row_and_keeps_deny() {
     let sql = "UPDATE custom_providers SET managed_by = 'codex' WHERE id = ?";
     exec(&state.pool, sql, &[provider_id.as_str()]).await;
     overlay_custom_and_native_codex(&state).await;
+    let agent = crate::common::create_test_agent(&state.pool, "Codex pin", None).await;
+    let sql = "UPDATE agents SET model = 'openai_resp::gpt-5.3-codex' WHERE id = ?";
+    exec(&state.pool, sql, &[&agent.id]).await;
 
     assert!(
         models(&api)
@@ -1646,7 +1436,7 @@ async fn discover_endpoint_refreshes_synchronously_and_reports_change() {
     assert_eq!(requests(&server).await.len(), 1);
     // Synchronous: the discovered row is visible immediately, no polling.
     let models = models(&api).await;
-    let row = with_id(&models, "openai::gpt-5.2")[0];
+    let row = with_id(&models, "gpt-5.2")[0];
     assert_eq!(row["source"], "discovered");
     assert_eq!(row["dispatchable"], true);
     assert_eq!(

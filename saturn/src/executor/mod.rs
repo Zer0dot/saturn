@@ -13,6 +13,7 @@ mod message_builder;
 mod png;
 mod prompt;
 pub(crate) mod prompt_cache;
+pub(crate) mod reasoning_summary;
 mod setup;
 mod streaming;
 mod tool_approval_retry;

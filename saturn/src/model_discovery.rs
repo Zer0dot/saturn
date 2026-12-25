@@ -122,9 +122,22 @@ impl DiscoveryMeta {
     }
 }
 
+/// An OpenAI id without the wire namespace a selection may carry.
+pub(crate) fn without_openai_wire(id: &str) -> &str {
+    id.strip_prefix("openai::")
+        .or_else(|| id.strip_prefix("openai_resp::"))
+        .unwrap_or(id)
+}
+
 /// Look up a discovered model by id (= genai name for every discovered row).
+/// Either wire namespace finds an OpenAI row, however the row is spelled.
 pub fn find_discovered<'a>(models: &'a [DiscoveredModel], id: &str) -> Option<&'a DiscoveredModel> {
-    models.iter().find(|m| m.id == id)
+    let respelled = |m: &&DiscoveredModel| {
+        let bare = without_openai_wire(id);
+        bare != id && m.provider == ProviderName::OpenAI && without_openai_wire(&m.id) == bare
+    };
+    let exact = models.iter().find(|m| m.id == id);
+    exact.or_else(|| models.iter().find(respelled))
 }
 
 /// True when `id` is `name` itself or its dated snapshot (`<name>-YYYYMMDD`);
@@ -302,17 +315,21 @@ struct ListedModel {
 }
 
 impl ListedModel {
-    fn into_deepseek(self) -> DiscoveredModel {
-        let bare = self.id;
+    fn into_row(self, provider: ProviderName, id: String) -> DiscoveredModel {
         DiscoveredModel {
-            // Namespaced so the id doubles as the dispatchable genai name.
-            id: format!("deepseek::{bare}"),
-            display_name: bare,
-            provider: ProviderName::DeepSeek,
+            id,
+            display_name: self.id,
+            provider,
             max_input_tokens: None,
             max_output_tokens: None,
             supports_thinking: None,
         }
+    }
+
+    fn into_deepseek(self) -> DiscoveredModel {
+        // Namespaced so the id doubles as the dispatchable genai name.
+        let id = format!("deepseek::{}", self.id);
+        self.into_row(ProviderName::DeepSeek, id)
     }
 }
 
@@ -549,10 +566,10 @@ pub async fn fetch_deepseek_listing(base_url: &str, api_key: &str) -> Result<Fet
     Ok(out)
 }
 
-/// Whether an OpenAI-listed model can back an agent over Chat Completions.
-/// This compatibility classifier is intentionally independent of Responses.
-fn openai_model_is_agent_capable(id: &str) -> bool {
-    let n = id.to_ascii_lowercase();
+/// Catalog id for an OpenAI-listed model, or `None` when it cannot back an
+/// agent. An id genai sends to Responses stays bare: `openai_resp::` names
+/// belong to the Codex sign-in. Any other bare id could dispatch to Ollama.
+fn openai_catalog_id(id: &str) -> Option<String> {
     const NON_AGENT_MARKERS: &[&str] = &[
         "whisper",
         "tts",
@@ -562,84 +579,37 @@ fn openai_model_is_agent_capable(id: &str) -> bool {
         "image",
         "audio",
         "realtime",
+        "live",
         "transcribe",
         "search",
+        "deep-research",
         "instruct",
         "davinci",
         "babbage",
         "computer-use",
-        // ChatGPT-tuned lines (`chatgpt-4o-latest`, `gpt-5-chat-latest`)
-        // reject tool calls, and Saturn always sends tools.
         "chatgpt",
-        "-chat",
-        "codex",
         "o1-mini",
         "o1-preview",
         "sora",
     ];
-    if NON_AGENT_MARKERS.iter().any(|m| n.contains(m)) {
-        return false;
+    // `ft:<base>:<org>:…` or `<base>:ft-…`: only the base names the model.
+    let base = id.strip_prefix("ft:").unwrap_or(id);
+    let base = base.split(':').next().unwrap_or(base);
+    // Whole segments, so `search` does not match `research`.
+    let segments = format!("-{}-", base.to_ascii_lowercase().replace('.', "-"));
+    let has = |marker: &&str| segments.contains(&format!("-{marker}-"));
+    // ChatGPT-tuned `gpt-5-chat-latest` rejects tools; `chat-latest` is listed.
+    if NON_AGENT_MARKERS.iter().any(has) || segments[1..].contains("-chat-") {
+        return None;
     }
-    // `pro` ids serve only the Responses API; whole segments so a future
-    // `-prod`-style id isn't swept up.
-    !n.split(['-', '.']).any(|seg| seg == "pro")
-}
-
-/// Exact aliases and dated snapshots with documented Responses tool support.
-pub(crate) fn openai_model_supports_responses(id: &str) -> bool {
-    const ALIASES: &[&str] = &[
-        "gpt-5",
-        "gpt-5.1",
-        "gpt-5.2",
-        "gpt-4.1",
-        "gpt-4.1-mini",
-        "gpt-4.1-nano",
-        "gpt-4o",
-        "gpt-4o-mini",
-        "o3",
-        "o3-mini",
-        "o4-mini",
-        "gpt-5.1-codex",
-        "gpt-5.1-codex-mini",
-        "gpt-5.1-codex-max",
-        "gpt-5.2-codex",
-        "gpt-5.3-codex",
-    ];
-    let n = id.to_ascii_lowercase();
-    ALIASES
-        .iter()
-        .any(|alias| n == *alias || is_openai_dated_snapshot(&n, alias))
-}
-
-pub(crate) fn is_openai_dated_snapshot(id: &str, alias: &str) -> bool {
-    let Some(date) = id.strip_prefix(alias).and_then(|s| s.strip_prefix('-')) else {
-        return false;
-    };
-    date.len() == 10
-        && date.as_bytes()[4] == b'-'
-        && date.as_bytes()[7] == b'-'
-        && date
-            .bytes()
-            .enumerate()
-            .all(|(i, b)| matches!(i, 4 | 7) || b.is_ascii_digit())
-}
-
-fn push_openai_model(out: &mut DiscoveredModels, wire: &str, bare: &str) {
-    let id = format!("{wire}::{bare}");
-    if find_discovered(out, &id).is_none() {
-        out.push(DiscoveredModel {
-            id,
-            display_name: bare.to_string(),
-            provider: ProviderName::OpenAI,
-            max_input_tokens: None,
-            max_output_tokens: None,
-            supports_thinking: None,
-        });
+    if crate::config::uses_openai_responses(id) {
+        return Some(id.to_string());
     }
+    // Lines only Responses serves would be dead rows on Chat.
+    (!["codex", "pro"].iter().any(has)).then(|| format!("openai::{id}"))
 }
 
-/// OpenAI models from `base_url` (one unpaginated request): Chat-capable ids
-/// get an `openai::` row, documented Responses-capable ids an `openai_resp::` row.
+/// OpenAI models from `base_url` (one unpaginated request), one row per id.
 pub async fn fetch_openai_models(
     base_url: &str,
     api_key: &str,
@@ -650,11 +620,11 @@ pub async fn fetch_openai_models(
 
     let mut out: DiscoveredModels = Vec::new();
     for m in page.data {
-        if openai_model_is_agent_capable(&m.id) {
-            push_openai_model(&mut out, "openai", &m.id);
-        }
-        if openai_model_supports_responses(&m.id) {
-            push_openai_model(&mut out, "openai_resp", &m.id);
+        let Some(id) = openai_catalog_id(&m.id) else {
+            continue;
+        };
+        if find_discovered(&out, &id).is_none() {
+            out.push(m.into_row(ProviderName::OpenAI, id));
         }
     }
     Ok(out)
@@ -719,6 +689,10 @@ pub async fn refresh_provider_models(
         Some(lock) => Some(lock.lock().await),
         None => None,
     };
+    if provider == ProviderName::OpenAI {
+        // Saving a key refreshes; its organization may be verified by now.
+        crate::executor::reasoning_summary::forget(api_key);
+    }
     let fetch = match provider {
         ProviderName::Anthropic => fetch_anthropic_listing(base_url, api_key).await,
         ProviderName::Gemini => fetch_gemini_models(base_url, api_key)
@@ -777,7 +751,11 @@ pub async fn refresh_provider_models(
             .filter(|m| m.provider == provider)
             .cloned()
             .collect();
-        let previous: Vec<String> = mine.iter().map(|m| m.id.clone()).collect();
+        // An id this listing only spells differently is neither new nor retired.
+        let previous: Vec<String> = mine
+            .iter()
+            .map(|m| find_discovered(&fetched, &m.id).unwrap_or(m).id.clone())
+            .collect();
         if same_models_ignoring_order(&mine, &fetched) {
             (previous, None)
         } else {
@@ -979,18 +957,26 @@ mod tests {
         let models = vec![
             discovered("claude-opus-4-8", ProviderName::Anthropic),
             discovered("gemini::gemini-3.7-flash", ProviderName::Gemini),
+            discovered("gpt-5.5", ProviderName::OpenAI),
+            discovered("openai::gpt-4o", ProviderName::OpenAI),
         ];
         for name in [
             "claude-opus-4-8",
             "anthropic::claude-opus-4-8",
             "gemini::gemini-3.7-flash",
+            "openai::gpt-5.5",
+            "openai_resp::gpt-5.5",
+            "openai_resp::gpt-4o",
         ] {
             assert!(
                 find_discovered_for_model(&models, name).is_some(),
                 "{name} must resolve"
             );
         }
-        assert!(find_discovered_for_model(&models, "anthropic::other").is_none());
+        for name in ["anthropic::other", "gpt-4o", "openai::claude-opus-4-9"] {
+            assert!(find_discovered_for_model(&models, name).is_none(), "{name}");
+        }
+        assert!(find_discovered(&models, "openai::claude-opus-4-8").is_none());
     }
 
     fn flags(image: Option<bool>, pdf: Option<bool>, audio: Option<bool>) -> Modalities {

@@ -13,12 +13,15 @@ use crate::config::{model_reasoning_efforts, MediaInputs, BUILTIN_MODELS};
 use crate::db;
 use crate::events::{self, SystemEvent};
 use crate::media_capabilities::{Modalities, Modality, ModalityState};
-use crate::model_discovery::{find_discovered_for_model, id_matches_model, DiscoveredModels};
+use crate::model_discovery::{
+    find_discovered, find_discovered_for_model, id_matches_model, without_openai_wire,
+    DiscoveredModel, DiscoveredModels,
+};
 use crate::provider_keys::ProviderName;
 use axum::extract::{Path, State};
 use axum::routing::{get, put};
 use axum::{Json, Router};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -168,6 +171,38 @@ async fn claimed_names(state: &AppState) -> Result<HashSet<String>, sqlx::Error>
     Ok(claimed)
 }
 
+/// Every model value that a live agent, a scout or the approval judge names.
+async fn pinned_models(pool: &sqlx::SqlitePool) -> Result<BTreeSet<String>, sqlx::Error> {
+    let mut pins = BTreeSet::new();
+    for agent in db::list_agents(pool, None, false).await? {
+        let models = [
+            agent.model,
+            agent.skill_scout_model,
+            agent.tool_scout_model,
+            agent.approval_scout_model,
+        ];
+        pins.extend(models.into_iter().flatten());
+    }
+    for scout in [
+        "skill_scout_model",
+        "tool_scout_model",
+        db::APPROVAL_SCOUT_MODEL_KEY,
+    ] {
+        pins.extend(db::get_setting(pool, scout).await?);
+    }
+    // An unreadable judge setting names no model; its own page reports it.
+    if let Ok(layer) = crate::approval::load_second_layer(pool).await {
+        pins.insert(layer.model.as_str().to_string());
+    }
+    Ok(pins)
+}
+
+/// Whether a stored id names the catalog's `id`, which discovery may have
+/// listed under an OpenAI wire namespace when it was stored.
+fn names(stored: &str, id: &str) -> bool {
+    stored == id || without_openai_wire(stored) == id
+}
+
 /// Every entry `GET /models` lists, in its order.
 async fn list_models(state: &AppState) -> Result<Vec<ModelEntry>, sqlx::Error> {
     let claimed_names = claimed_names(state).await?;
@@ -184,8 +219,18 @@ async fn list_models(state: &AppState) -> Result<Vec<ModelEntry>, sqlx::Error> {
     let rows = db::list_custom_models_for_discovery(&state.pool, state.config.selfhost.codex_oauth)
         .await?;
 
+    let mut pins = pinned_models(&state.pool).await?;
+    pins.extend(tiers.iter().cloned());
+
     // Cloned: this guard and the models_overrides one are never held together.
-    let discovered = read(&state.discovered_models).clone();
+    let mut discovered = read(&state.discovered_models).clone();
+    // Old spellings of a listed model stay listed while something names them.
+    for id in pins {
+        let row = find_discovered(&discovered, &id).filter(|row| row.id != id);
+        if let Some(row) = row.cloned() {
+            discovered.push(DiscoveredModel { id, ..row });
+        }
+    }
     // Lock order: models_overrides, then provider_keys.
     let overrides = read(&state.models_overrides);
     let keys = read(&state.provider_keys);
@@ -195,7 +240,7 @@ async fn list_models(state: &AppState) -> Result<Vec<ModelEntry>, sqlx::Error> {
         tiers.contains(&m.id)
             || !hidden
                 .get(&m.provider)
-                .is_some_and(|ids| ids.contains(&m.id))
+                .is_some_and(|ids| ids.iter().any(|id| names(id, &m.id)))
     });
     let mut seen = HashSet::new();
     for row in rows {
@@ -317,7 +362,7 @@ struct Catalog {
 fn names_entry(ids: Option<&Vec<String>>, entry: &ModelEntry) -> bool {
     ids.is_some_and(|ids| {
         ids.iter()
-            .any(|id| *id == entry.id || id_matches_model(id, &entry.genai_name))
+            .any(|id| names(id, &entry.id) || id_matches_model(id, &entry.genai_name))
     })
 }
 
@@ -326,12 +371,10 @@ async fn build_catalog(state: &AppState, provider: ProviderName) -> Result<Catal
     let meta = db::get_discovery_meta(&state.pool)
         .await?
         .remove(provider.as_str());
-    let hidden: HashSet<String> = db::get_hidden_models(&state.pool)
+    let hidden = db::get_hidden_models(&state.pool)
         .await?
         .remove(provider.as_str())
-        .unwrap_or_default()
-        .into_iter()
-        .collect();
+        .unwrap_or_default();
     let (entries, mine) = {
         let keys = read(&state.provider_keys);
         let discovered = read(&state.discovered_models);
@@ -358,7 +401,7 @@ async fn build_catalog(state: &AppState, provider: ProviderName) -> Result<Catal
             let listed = entry.source == "discovered"
                 || find_discovered_for_model(&mine, &entry.genai_name).is_some();
             CatalogEntry {
-                hidden: hidden.contains(&entry.id),
+                hidden: hidden.iter().any(|id| names(id, &entry.id)),
                 new: names_entry(meta.as_ref().map(|m| &m.new_models), &entry),
                 retired: !listed && names_entry(meta.as_ref().map(|m| &m.seen), &entry),
                 listed,
@@ -412,8 +455,7 @@ async fn put_provider_catalog(
         ));
     }
     let hide: HashSet<String> = edit.hide.into_iter().collect();
-    let show: HashSet<String> = edit.show.into_iter().collect();
-    if !hide.is_disjoint(&show) {
+    if edit.show.iter().any(|id| hide.contains(id)) {
         return Err(ApiError::bad_request(
             "invalid_body",
             "a model cannot be both hidden and shown",
@@ -430,7 +472,7 @@ async fn put_provider_catalog(
     }
     let mut hidden = db::get_hidden_models(&state.pool).await?;
     let mine = hidden.entry(provider.as_str().to_string()).or_default();
-    mine.retain(|id| !show.contains(id));
+    mine.retain(|id| !edit.show.iter().any(|shown| names(id, shown)));
     let kept: HashSet<String> = mine.iter().cloned().collect();
     let mut added: Vec<String> = hide.into_iter().filter(|id| !kept.contains(id)).collect();
     added.sort();

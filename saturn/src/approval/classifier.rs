@@ -32,31 +32,35 @@ pub struct ClassifierModel {
     pub timeout: Duration,
     /// The model's context window in tokens.
     pub context_tokens: usize,
-    /// Options without reasoning-off, for a provider that rejects it.
+    /// Options for a provider that rejects the reasoning-off or effort sent.
     pub fallback: Option<ChatOptions>,
 }
 
 impl ClassifierModel {
-    /// Options with a small output reservation and no reasoning effort.
+    /// Options that reason as little as `model` allows, with a small output
+    /// reservation; the fallback names no effort.
     pub fn new(
         client: genai::Client,
         model: String,
         provider: Option<crate::provider_keys::ProviderName>,
     ) -> Self {
-        let options = crate::executor::provider_chat_options(
-            "off",
-            provider,
-            crate::config::model_supports_thinking_disable(&model),
-            &model,
-        )
-        .with_max_tokens(MAX_OUTPUT_TOKENS);
+        let options = |effort| {
+            crate::executor::provider_chat_options(
+                effort,
+                provider,
+                crate::config::model_supports_thinking_disable(&model),
+                &model,
+            )
+            .with_max_tokens(MAX_OUTPUT_TOKENS)
+        };
+        let bare_openai = crate::config::openai_responses_efforts(&model).is_some();
         Self {
             client,
-            model,
-            options: options.clone(),
+            options: options("off"),
             timeout: TIMEOUT,
             context_tokens: UNKNOWN_CONTEXT_TOKENS,
-            fallback: Some(options),
+            fallback: Some(options(if bare_openai { "" } else { "off" })),
+            model,
         }
     }
 
@@ -463,8 +467,8 @@ async fn attempt(
 static REFUSED_PRIMARY: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
     std::sync::LazyLock::new(Default::default);
 
-/// A provider refusal of the reasoning-off field, which reasoning-only
-/// models reject.
+/// A provider refusal of the primary options, as reasoning-only models refuse
+/// reasoning-off.
 fn rejects_options(error: &genai::Error) -> bool {
     let text = error.to_string().to_ascii_lowercase();
     let status = match error.status() {

@@ -387,7 +387,11 @@ fn clamp(selected: &str, avail: &[&'static str], fallback: &'static str) -> Stri
     }
 }
 
-/// Preserve explicit selections and tiers, then prefer native OpenAI Responses.
+/// OpenAI variants a newcomer should not start on.
+const SPECIALISED: [&str; 3] = ["codex", "cyber", "pro"];
+
+/// Preserve explicit selections and tiers, then prefer a general-purpose
+/// native OpenAI Responses model.
 fn pick_model(selected: &str, opts: &[ModelEntry], default_alias: &str) -> String {
     if opts.iter().any(|m| m.id == selected) {
         selected.to_string()
@@ -395,7 +399,8 @@ fn pick_model(selected: &str, opts: &[ModelEntry], default_alias: &str) -> Strin
         default_alias.to_string()
     } else if let Some(model) = opts
         .iter()
-        .find(|m| m.provider == "openai" && m.genai_name.starts_with("openai_resp::"))
+        .filter(|m| m.uses_openai_responses())
+        .min_by_key(|m| m.id.split('-').any(|part| SPECIALISED.contains(&part)))
     {
         model.id.clone()
     } else {
@@ -509,6 +514,23 @@ mod tests {
         assert_eq!(pick_model("gpt5", &opts, "sonnet"), "sonnet"); // stale → default tier
         assert_eq!(pick_model("gpt5", &opts, "gpt5"), "haiku"); // both stale → first
         assert_eq!(pick_model("x", &[], "y"), ""); // no options → default tier fallback
+    }
+
+    #[test]
+    fn pick_model_starts_an_openai_only_registry_on_a_general_responses_id() {
+        let listed = |id: &str| ModelEntry::test_entry(id, "openai");
+        let codex = listed("gpt-5.3-codex");
+        let general = [
+            listed("openai::gpt-4o"),
+            codex.clone(),
+            listed("gpt-6-cyber"),
+            listed("gpt-5.5-pro"),
+            listed("gpt-5.5"),
+            listed("gpt-5.6-sol"),
+        ];
+        assert_eq!(pick_model("", &general, "stale"), "gpt-5.5");
+        let only_codex = [listed("openai::gpt-4o"), codex];
+        assert_eq!(pick_model("", &only_codex, "stale"), "gpt-5.3-codex");
     }
 
     #[test]

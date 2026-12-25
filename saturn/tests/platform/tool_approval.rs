@@ -741,6 +741,51 @@ async fn classifier_retries_without_reasoning_off_when_the_provider_rejects_it()
     }
 }
 
+/// A bare OpenAI id always carries an effort; if the model refuses it, the judge
+/// retries on the model's own default, and blocks if that is refused too.
+#[tokio::test]
+async fn classifier_retries_a_bare_openai_id_without_its_refused_effort() {
+    for (model, effort, default_works) in
+        [("gpt-6-luna", "none", true), ("gpt-6.1-sol", "low", false)]
+    {
+        let server = serve(move |request: &ModelRequest| {
+            let body: Value = request.body_json().unwrap();
+            if body.get("reasoning").is_some() || !default_works {
+                return ResponseTemplate::new(400).set_body_json(json!({"error": {
+                    "message": "Unsupported value", "param": "reasoning.effort"}}));
+            }
+            let text = r#"{"allow":true,"reason":"ok"}"#;
+            ResponseTemplate::new(200).set_body_json(json!({
+                "id": "r", "status": "completed", "model": model,
+                "output": [{"type": "message", "role": "assistant",
+                    "content": [{"type": "output_text", "text": text}]}]}))
+        })
+        .await;
+        let classifier = classifier(&server, model);
+        for _ in 0..2 {
+            let decision = judge(&classifier).await;
+            let failed_closed = matches!(
+                decision,
+                approval::Decision::Block {
+                    source: approval::DecisionSource::FailClosed,
+                    ..
+                }
+            );
+            assert_eq!(decision == approval::Decision::Allow, default_works);
+            assert_eq!(failed_closed, !default_works);
+        }
+        let seen = llm_requests(&server).await;
+        let efforts: Vec<&Value> = seen.iter().map(|b| &b["reasoning"]["effort"]).collect();
+        // Only a default that worked is used first from then on.
+        let expected = if default_works {
+            vec![json!(effort), Value::Null, Value::Null]
+        } else {
+            vec![json!(effort), Value::Null, json!(effort), Value::Null]
+        };
+        assert_eq!(efforts, expected.iter().collect::<Vec<_>>(), "{model}");
+    }
+}
+
 /// Reasoning models 400 on `temperature`, so the judge never sends it.
 #[tokio::test]
 async fn classifier_sends_no_temperature() {

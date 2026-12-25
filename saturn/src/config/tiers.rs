@@ -117,6 +117,58 @@ const EFFORTS_ALL: &[&str] = &REASONING_EFFORTS;
 const EFFORTS_NO_OFF: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 const EFFORTS_STANDARD: &[&str] = &["off", "low", "medium", "high"];
 const EFFORTS_STANDARD_NO_OFF: &[&str] = &["low", "medium", "high"];
+const EFFORTS_TO_XHIGH: &[&str] = &["off", "low", "medium", "high", "xhigh"];
+
+/// Whether genai dispatches `model` to OpenAI's Responses endpoint.
+pub(crate) fn uses_openai_responses(model: &str) -> bool {
+    use genai::adapter::AdapterKind;
+    matches!(AdapterKind::from_model(model), Ok(AdapterKind::OpenAIResp))
+}
+
+/// `id` without the `-YYYY-MM-DD` of a dated snapshot.
+fn without_snapshot_date(id: &str) -> &str {
+    let split = id.len().checked_sub("-YYYY-MM-DD".len());
+    let Some((base, date)) = split.and_then(|at| id.split_at_checked(at)) else {
+        return id;
+    };
+    let dated = date.bytes().enumerate().all(|(i, byte)| match i {
+        0 | 5 | 8 => byte == b'-',
+        _ => byte.is_ascii_digit(),
+    });
+    if dated {
+        base
+    } else {
+        id
+    }
+}
+
+/// Effort levels OpenAI documents for a bare id dispatched to Responses, or
+/// `None` for any other name. Hand-kept: the Models API reports no efforts.
+/// `off` is listed where `none` is accepted; unknown models get a safe subset.
+pub(crate) fn openai_responses_efforts(model: &str) -> Option<&'static [&'static str]> {
+    if model.contains("::") || !uses_openai_responses(model) {
+        return None;
+    }
+    let id = without_snapshot_date(model);
+    Some(match id {
+        "gpt-5.1" => EFFORTS_STANDARD,
+        "gpt-5.2" | "gpt-5.4" | "gpt-5.4-mini" | "gpt-5.4-nano" | "gpt-5.5" => EFFORTS_TO_XHIGH,
+        "gpt-5.6" | "gpt-5.6-sol" | "gpt-5.6-terra" | "gpt-5.6-luna" | "gpt-6-sol"
+        | "gpt-6-luna" | "gpt-6.1-terra" => EFFORTS_ALL,
+        "gpt-6-astra" | "gpt-6.1-sol" | "gpt-6.3-astra" => EFFORTS_NO_OFF,
+        "gpt-5.3-codex" => &["low", "medium", "high", "xhigh"],
+        "gpt-5-pro" => &["high"],
+        _ if id.ends_with("-pro") => &["medium", "high", "xhigh"],
+        _ => EFFORTS_STANDARD_NO_OFF,
+    })
+}
+
+/// The highest of `levels` (never empty) at or below `effort`, else the lowest.
+pub(crate) fn closest_effort(levels: &[&'static str], effort: &str) -> &'static str {
+    let rank = |level: &str| REASONING_EFFORTS.iter().position(|l| *l == level);
+    let within = levels.iter().rfind(|level| rank(level) <= rank(effort));
+    within.unwrap_or(&levels[0])
+}
 
 /// Effort levels a resolved model accepts, in canonical order; empty = not
 /// adjustable. Discovery saying "no thinking" wins; otherwise a per-provider
@@ -132,7 +184,10 @@ pub fn model_reasoning_efforts(
     if meta.and_then(|m| m.supports_thinking) == Some(false) {
         return &[];
     }
-    let bare = model.rsplit("::").next().unwrap_or(model);
+    if let Some(levels) = openai_responses_efforts(model) {
+        return levels;
+    }
+    let adapter = AdapterKind::from_model(model);
     let builtin = super::models::builtin_row(model);
     let provider = builtin
         .map(|m| m.provider)
@@ -145,14 +200,15 @@ pub fn model_reasoning_efforts(
                 EFFORTS_STANDARD_NO_OFF
             }
         }
-        Some(ProviderName::OpenAI) if !model.starts_with("openai_resp::") => {
+        Some(ProviderName::OpenAI) if matches!(adapter, Ok(AdapterKind::OpenAI)) => {
+            let bare = model.rsplit("::").next().unwrap_or(model);
             if openai_chat_model_reasons(bare) {
                 EFFORTS_STANDARD
             } else {
                 &[]
             }
         }
-        _ => match AdapterKind::from_model(model) {
+        _ => match adapter {
             Ok(AdapterKind::Anthropic) => {
                 if anthropic_needs_adaptive_shim(model) {
                     // "off" keeps adaptive thinking on these, so it isn't offered.
@@ -407,6 +463,7 @@ mod tests {
         let discovered = vec![
             found("openai::gpt-4o", ProviderName::OpenAI, None),
             found("openai::gpt-5.1", ProviderName::OpenAI, None),
+            found("gpt-6-astra", ProviderName::OpenAI, None),
             found(
                 "gemini::gemini-3.1-flash-lite",
                 ProviderName::Gemini,
@@ -422,6 +479,29 @@ mod tests {
             ("openai_resp::gpt-5.5", EFFORTS_ALL),
             ("openai::gpt-4o", &[]),
             ("openai::gpt-5.1", EFFORTS_STANDARD),
+            ("openai::gpt-6-astra", &[]),
+            ("openai_resp::gpt-6-astra", EFFORTS_ALL),
+            ("gpt-5.1-2025-11-13", EFFORTS_STANDARD),
+            ("gpt-5.2", EFFORTS_TO_XHIGH),
+            ("gpt-5.4", EFFORTS_TO_XHIGH),
+            ("gpt-5.4-mini", EFFORTS_TO_XHIGH),
+            ("gpt-5.4-nano", EFFORTS_TO_XHIGH),
+            ("gpt-5.5-2026-04-23", EFFORTS_TO_XHIGH),
+            ("gpt-5.6", EFFORTS_ALL),
+            ("gpt-5.6-sol", EFFORTS_ALL),
+            ("gpt-5.6-terra", EFFORTS_ALL),
+            ("gpt-5.6-luna", EFFORTS_ALL),
+            ("gpt-6-sol", EFFORTS_ALL),
+            ("gpt-6-luna", EFFORTS_ALL),
+            ("gpt-6.1-terra", EFFORTS_ALL),
+            ("gpt-6-astra", EFFORTS_NO_OFF),
+            ("gpt-6.1-sol", EFFORTS_NO_OFF),
+            ("gpt-6.3-astra", EFFORTS_NO_OFF),
+            ("gpt-5.3-codex", &["low", "medium", "high", "xhigh"]),
+            ("gpt-5-pro-2025-10-06", &["high"]),
+            ("gpt-5.4-pro", &["medium", "high", "xhigh"]),
+            ("gpt-6.2-sol", EFFORTS_STANDARD_NO_OFF),
+            ("gpt-7-nova", EFFORTS_STANDARD_NO_OFF),
             ("gemini::gemini-3.1-flash-lite", &[]),
         ] {
             assert_eq!(model_reasoning_efforts(model, &discovered), want, "{model}");
