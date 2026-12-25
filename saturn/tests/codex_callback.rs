@@ -373,11 +373,10 @@ async fn reauthentication_catalog_failure_preserves_the_selected_default_model()
     );
 
     let state = &rig.state;
-    let custom = db::list_custom_model_overrides(&state.pool, &state.credential_key, true)
-        .await
-        .unwrap();
-    let mut restart_models = saturn::config::build_models_overrides(&state.config.merged_models());
-    saturn::config::overlay_custom_models(&mut restart_models, custom);
+    let (restart_models, _) =
+        db::settle_model_overrides(&state.pool, &state.credential_key, &state.config)
+            .await
+            .unwrap();
     let restarted = db::get_tier_settings(&state.pool, &state.config, &Vec::new(), &restart_models)
         .await
         .unwrap();

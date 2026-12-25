@@ -5,25 +5,21 @@
 //! store's generation counter (one indexed read) and reloads on a change.
 //! GitHub and web-search state is read on use; only GitHub snapshots drop here.
 
-use crate::config::{Config, ModelOverridesMap};
-use crate::credentials::CredentialKey;
-use crate::db::{self, SqlitePool};
-use crate::github_reconcile::{PatReconcileCache, ReconcileCache};
-use crate::provider_keys::ProviderKeys;
+use crate::api::AppState;
+use crate::db;
+use crate::model_discovery::DISCOVERY_PROVIDERS;
+use crate::provider_keys::ProviderName;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
 struct Inner {
-    pool: SqlitePool,
-    credential_key: Arc<CredentialKey>,
-    config: Arc<Config>,
-    provider_keys: Arc<RwLock<ProviderKeys>>,
-    models_overrides: Arc<RwLock<ModelOverridesMap>>,
-    github_reconcile: ReconcileCache,
-    github_pat_reconcile: PatReconcileCache,
+    /// Its own `user_store` is [`UserStoreSync::disabled`], or this would leak.
+    state: AppState,
     /// Generation the in-memory state was last loaded at.
     seen: AtomicI64,
-    reload: tokio::sync::Mutex<()>,
+    /// Held by a reload: providers whose new key still needs a listing.
+    unlisted: tokio::sync::Mutex<HashSet<ProviderName>>,
 }
 
 /// Handle shared by the API and the dispatcher. Inert for a runtime without
@@ -37,31 +33,20 @@ impl UserStoreSync {
         Self(None)
     }
 
-    /// Tracks the store attached to `pool`; [`Self::disabled`] when it has
-    /// none. The first `refresh` always reloads, so nothing written between
+    /// Tracks the store attached to `state.pool`; [`Self::disabled`] when it
+    /// has none. The first `refresh` always reloads, so nothing written between
     /// the boot-time load and this call is missed.
-    pub async fn for_pool(
-        pool: &SqlitePool,
-        credential_key: &Arc<CredentialKey>,
-        config: &Arc<Config>,
-        provider_keys: &Arc<RwLock<ProviderKeys>>,
-        models_overrides: &Arc<RwLock<ModelOverridesMap>>,
-        github_reconcile: &ReconcileCache,
-        github_pat_reconcile: &PatReconcileCache,
-    ) -> Result<Self, sqlx::Error> {
-        if !db::user_store::is_attached(pool).await? {
+    pub async fn for_state(state: &AppState) -> Result<Self, sqlx::Error> {
+        if !db::user_store::is_attached(&state.pool).await? {
             return Ok(Self::disabled());
         }
         Ok(Self(Some(Arc::new(Inner {
-            pool: pool.clone(),
-            credential_key: credential_key.clone(),
-            config: config.clone(),
-            provider_keys: provider_keys.clone(),
-            models_overrides: models_overrides.clone(),
-            github_reconcile: github_reconcile.clone(),
-            github_pat_reconcile: github_pat_reconcile.clone(),
+            state: AppState {
+                user_store: Self::disabled(),
+                ..state.clone()
+            },
             seen: AtomicI64::new(i64::MIN),
-            reload: tokio::sync::Mutex::new(()),
+            unlisted: Default::default(),
         }))))
     }
 
@@ -69,38 +54,52 @@ impl UserStoreSync {
     /// the last load. Failures keep the current state and retry next call.
     pub async fn refresh(&self) {
         let Some(inner) = &self.0 else { return };
-        if let Err(error) = inner.refresh().await {
+        if let Err(error) = inner.clone().refresh().await {
             tracing::warn!(%error, "user store refresh failed; keeping current credential state");
         }
     }
 }
 
 impl Inner {
-    async fn refresh(&self) -> Result<(), sqlx::Error> {
-        if db::user_store::generation(&self.pool).await? == self.seen.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        let _reload = self.reload.lock().await;
-        // Read the generation before the rows: a write landing mid-reload
-        // leaves `seen` behind it, so the next call reloads again.
-        let generation = db::user_store::generation(&self.pool).await?;
+    async fn refresh(self: Arc<Self>) -> Result<(), sqlx::Error> {
+        let generation = db::user_store::generation(&self.state.pool).await?;
         if generation == self.seen.load(Ordering::Acquire) {
             return Ok(());
         }
-        let keys = db::get_system_provider_keys(&self.pool, &self.credential_key).await?;
-        *self
-            .provider_keys
-            .write()
-            .unwrap_or_else(|p| p.into_inner()) = keys;
-        crate::api::custom_providers::rebuild_overrides(
-            &self.pool,
-            &self.credential_key,
-            &self.config,
-            &self.models_overrides,
-        )
-        .await?;
-        self.github_reconcile.invalidate().await;
-        self.github_pat_reconcile.invalidate().await;
+        // A dropped request must not part new keys from their heal.
+        tokio::spawn(async move { self.reload().await })
+            .await
+            .expect("user store reload panicked")
+    }
+
+    async fn reload(&self) -> Result<(), sqlx::Error> {
+        let state = &self.state;
+        let mut unlisted = self.unlisted.lock().await;
+        // Read the generation before the rows: a write landing mid-reload
+        // leaves `seen` behind it, so the next call reloads again.
+        let generation = db::user_store::generation(&state.pool).await?;
+        if generation == self.seen.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let keys = db::get_system_provider_keys(&state.pool, &state.credential_key).await?;
+        let before = {
+            let mut live = state
+                .provider_keys
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            std::mem::replace(&mut *live, keys.clone())
+        };
+        // Kept across a failure: the next reload finds the keys unchanged.
+        let changed = |provider: &ProviderName| keys.get(*provider) != before.get(*provider);
+        unlisted.extend(DISCOVERY_PROVIDERS.iter().copied().filter(changed));
+        // A heal, also the one after a listing, must see who owns each name.
+        crate::api::oauth_common::publish_models(state, false).await?;
+        crate::api::heal_broken_tiers(state).await;
+        for provider in unlisted.drain() {
+            crate::api::refresh_model_listing(state, provider);
+        }
+        state.github_reconcile.invalidate().await;
+        state.github_pat_reconcile.invalidate().await;
         self.seen.store(generation, Ordering::Release);
         Ok(())
     }

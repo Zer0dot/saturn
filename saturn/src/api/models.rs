@@ -82,7 +82,7 @@ impl ModalitiesView {
 }
 
 /// Human-facing group label for a built-in model's BYOK provider.
-fn provider_group_label(p: ProviderName) -> &'static str {
+pub(super) fn provider_group_label(p: ProviderName) -> &'static str {
     match p {
         ProviderName::Anthropic => "Anthropic",
         ProviderName::OpenAI => "OpenAI",

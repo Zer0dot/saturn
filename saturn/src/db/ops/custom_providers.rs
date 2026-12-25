@@ -1,9 +1,16 @@
+use crate::config::{Config, ModelOverridesMap};
 use crate::credentials::{decrypt, encrypt, CredentialKey};
 use crate::db::models::*;
+use crate::model_discovery::{DiscoveredModel, DiscoveredModels, DiscoveryMeta};
+use genai::adapter::AdapterKind;
 use sqlx::{SqliteConnection, SqlitePool};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use tracing::warn;
 
-use super::{new_id, now};
+use super::{
+    get_setting, new_id, now, write_settings, ModalityOverrides, CUSTOM_DISCOVERY_PREFIX,
+    DISCOVERED_MODELS_KEY, MODALITY_OVERRIDES_KEY,
+};
 
 /// Inserts a custom provider; encrypts `api_key`. Returns the new id.
 pub async fn insert_custom_provider(
@@ -202,6 +209,15 @@ pub async fn list_custom_model_overrides(
     credential_key: &CredentialKey,
     include_codex: bool,
 ) -> Result<Vec<(String, crate::config::ModelOverride)>, sqlx::Error> {
+    let mut conn = pool.acquire().await?;
+    custom_model_overrides_on(&mut conn, credential_key, include_codex).await
+}
+
+async fn custom_model_overrides_on(
+    conn: &mut SqliteConnection,
+    credential_key: &CredentialKey,
+    include_codex: bool,
+) -> Result<Vec<(String, crate::config::ModelOverride)>, sqlx::Error> {
     // Same order as discovery: the first claimant wins a shared name.
     // An omitted name would fall back to the adapter's BYOK key (misbilling).
     #[derive(sqlx::FromRow)]
@@ -212,14 +228,16 @@ pub async fn list_custom_model_overrides(
         encrypted_key: Option<Vec<u8>>,
         model_id: String,
         managed_by: Option<String>,
+        account_id: Option<String>,
     }
     let rows: Vec<Row> = sqlx::query_as(
-        "SELECT p.id AS provider_id, p.wire_protocol, p.base_url, p.encrypted_key, m.model_id, p.managed_by \
+        "SELECT p.id AS provider_id, p.wire_protocol, p.base_url, p.encrypted_key, m.model_id, p.managed_by, \
+         (SELECT account_id FROM codex_auth WHERE p.managed_by = 'codex') AS account_id \
          FROM custom_models m JOIN custom_providers p ON m.provider_id = p.id \
          WHERE NOT EXISTS (SELECT 1 FROM retired_model_names r WHERE r.name = p.wire_protocol || '::' || m.model_id) \
          ORDER BY p.created_at, p.rowid, m.created_at, m.rowid",
     )
-    .fetch_all(pool)
+    .fetch_all(&mut *conn)
     .await?;
 
     let mut discoveries = std::collections::HashMap::new();
@@ -232,6 +250,7 @@ pub async fn list_custom_model_overrides(
             encrypted_key,
             model_id,
             managed_by,
+            account_id,
         } = row;
         if managed_by
             .as_deref()
@@ -255,7 +274,8 @@ pub async fn list_custom_model_overrides(
         });
         let deny = resolved_key.is_none();
         if !discoveries.contains_key(&provider_id) {
-            let meta = super::get_custom_discovery(pool, &provider_id).await?;
+            let key = format!("{CUSTOM_DISCOVERY_PREFIX}{provider_id}");
+            let meta: Option<DiscoveryMeta> = json_setting(conn, &key).await?;
             discoveries.insert(provider_id.clone(), meta);
         }
         let current_base = crate::config::normalize_base_url(&base_url);
@@ -274,25 +294,194 @@ pub async fn list_custom_model_overrides(
                 resolved_key,
                 deny,
                 input_modalities,
+                account_id,
                 ..Default::default()
             },
         ));
     }
     // No credential, endpoint, or discovery entry survives retirement.
     let retired: Vec<String> = sqlx::query_scalar("SELECT name FROM retired_model_names")
-        .fetch_all(pool)
+        .fetch_all(&mut *conn)
         .await?;
-    for name in retired {
-        out.push((
-            name,
-            crate::config::ModelOverride {
-                deny: true,
-                retired: true,
-                ..Default::default()
-            },
-        ));
-    }
+    out.extend(retired.into_iter().map(refusal));
     Ok(out)
+}
+
+fn refusal(name: String) -> (String, crate::config::ModelOverride) {
+    let refused = crate::config::ModelOverride {
+        deny: true,
+        retired: true,
+        ..Default::default()
+    };
+    (name, refused)
+}
+
+/// A JSON setting on the caller's connection; an unreadable one is unset.
+async fn json_setting<T: serde::de::DeserializeOwned>(
+    conn: &mut SqliteConnection,
+    key: &str,
+) -> Result<Option<T>, sqlx::Error> {
+    let raw = get_setting(conn, key).await?;
+    Ok(raw.and_then(|raw| serde_json::from_str(&raw).ok()))
+}
+
+const PROVIDER_MODELS_KEY: &str = "provider_model_names";
+
+/// Who serves each `<wire>::<model>` name, as this canvas last published it.
+#[derive(Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+struct ProviderModels {
+    /// Name to provider id.
+    owned: BTreeMap<String, String>,
+    /// Names no provider serves any more; the wire's own API key would.
+    refused: BTreeSet<String>,
+}
+
+/// What a provider change did to this canvas's pins. Turns that started on
+/// the old ones must be interrupted.
+#[derive(Default)]
+pub struct SettledPins {
+    /// Still dispatch, but on another account than before.
+    pub rerouted: HashSet<String>,
+    /// Id and title of the live agents pinned to a name a provider just took.
+    pub repinned: BTreeMap<String, String>,
+    /// Whether the second approval judge was on a rerouted name.
+    pub judge_repinned: bool,
+    /// Lost their provider; pins were cleared.
+    pub released: HashSet<String>,
+    /// Whether any provider gained or lost a model.
+    pub changed: bool,
+}
+
+/// Moves this canvas's pins off every name that changed hands, so that no pin
+/// changes the account it bills, and returns the override map to publish.
+pub async fn settle_model_overrides(
+    pool: &SqlitePool,
+    credential_key: &CredentialKey,
+    config: &Config,
+) -> Result<(ModelOverridesMap, SettledPins), sqlx::Error> {
+    // One write transaction: the map must describe the owners the pins saw.
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let (settled, refused) = settle_pins(&mut tx, config).await?;
+    let codex = config.selfhost.codex_oauth;
+    let mut custom = custom_model_overrides_on(&mut tx, credential_key, codex).await?;
+    tx.commit().await?;
+    custom.extend(refused.into_iter().map(refusal));
+    let mut overrides = crate::config::build_models_overrides(&config.merged_models());
+    crate::config::overlay_custom_models(&mut overrides, custom);
+    Ok((overrides, settled))
+}
+
+/// Returns the settled pins and every name this canvas must refuse.
+async fn settle_pins(
+    conn: &mut SqliteConnection,
+    config: &Config,
+) -> Result<(SettledPins, BTreeSet<String>), sqlx::Error> {
+    // Newest first: the oldest provider keeps a name that two of them claim.
+    let owned: BTreeMap<String, String> = sqlx::query_as(
+        "SELECT p.wire_protocol || '::' || m.model_id, p.id FROM custom_models m \
+         JOIN custom_providers p ON m.provider_id = p.id ORDER BY p.created_at DESC, p.rowid DESC",
+    )
+    .fetch_all(&mut *conn)
+    .await?
+    .into_iter()
+    .collect();
+    let stored: Option<ProviderModels> = json_setting(conn, PROVIDER_MODELS_KEY).await?;
+    // A first load cannot tell which account the existing pins meant.
+    let known = stored.clone().unwrap_or_else(|| ProviderModels {
+        owned: owned.clone(),
+        ..Default::default()
+    });
+    let mut settled = SettledPins {
+        changed: owned != known.owned,
+        ..Default::default()
+    };
+
+    for name in owned.keys() {
+        // A bare OpenAI id may also be pinned as `openai_resp::<id>`.
+        let Some(id) = name.strip_prefix("openai_resp::") else {
+            continue;
+        };
+        if known.owned.contains_key(name)
+            || known.refused.contains(name)
+            || config.genai_name_is_reserved(name)
+        {
+            continue;
+        }
+        let agents: Vec<(String, String)> = sqlx::query_as(
+            "SELECT id, title FROM agents WHERE status != 'terminated' \
+             AND ? IN (model, skill_scout_model, tool_scout_model, approval_scout_model)",
+        )
+        .bind(name)
+        .fetch_all(&mut *conn)
+        .await?;
+        settled.repinned.extend(agents);
+        let key_name = Some(crate::config::openai_key_name(id));
+        let key_name = key_name.filter(|name| !owned.contains_key(name));
+        move_pins(conn, name, key_name.as_deref()).await?;
+        if let Some(key_name) = &key_name {
+            move_modality_override(conn, name, key_name).await?;
+        }
+        settled.judge_repinned |= move_judge(conn, name, key_name.as_deref()).await?;
+        settled.rerouted.insert(name.clone());
+    }
+
+    let released: Vec<String> = known
+        .owned
+        .iter()
+        .filter(|(name, provider)| owned.get(*name) != Some(*provider))
+        .map(|(name, _)| name.clone())
+        .filter(|name| !config.genai_name_is_reserved(name))
+        .collect();
+    unpin_models(conn, &released).await?;
+    let discovered: DiscoveredModels = json_setting(conn, DISCOVERED_MODELS_KEY)
+        .await?
+        .unwrap_or_default();
+    let mut refused = known.refused;
+    refused.extend(released.iter().cloned());
+    let (refused, rerouted): (BTreeSet<_>, BTreeSet<_>) = refused.into_iter().partition(|name| {
+        !owned.contains_key(name)
+            && !is_key_catalog_name(name, &discovered)
+            && !config.genai_name_is_reserved(name)
+    });
+    for name in &rerouted {
+        settled.judge_repinned |= move_judge(conn, name, None).await?;
+    }
+    settled.rerouted.extend(rerouted);
+    settled.released.extend(released);
+
+    let next = ProviderModels { owned, refused };
+    if stored.as_ref() != Some(&next) {
+        let raw = serde_json::to_string(&next).expect("maps of strings serialize");
+        write_settings(conn, &[(PROVIDER_MODELS_KEY, &raw)]).await?;
+    }
+    Ok((settled, next.refused))
+}
+
+/// Whether the API key's own catalog uses this exact name.
+fn is_key_catalog_name(name: &str, discovered: &[DiscoveredModel]) -> bool {
+    match name.split_once("::") {
+        Some(("gemini", _)) => true,
+        Some(("openai", id)) => {
+            matches!(AdapterKind::from_model(id), Ok(AdapterKind::OpenAI))
+                || discovered.iter().any(|m| m.id == name)
+        }
+        _ => false,
+    }
+}
+
+async fn move_modality_override(
+    conn: &mut SqliteConnection,
+    from: &str,
+    to: &str,
+) -> Result<(), sqlx::Error> {
+    let stored: Option<ModalityOverrides> = json_setting(conn, MODALITY_OVERRIDES_KEY).await?;
+    let mut all = stored.unwrap_or_default();
+    let Some(value) = all.remove(from) else {
+        return Ok(());
+    };
+    all.entry(to.to_string()).or_insert(value);
+    let raw = serde_json::to_string(&all).expect("modality overrides serialize");
+    write_settings(conn, &[(MODALITY_OVERRIDES_KEY, &raw)]).await
 }
 
 fn require_codex(owner: &str) -> Result<(), sqlx::Error> {
@@ -348,7 +537,8 @@ pub async fn list_custom_models_for_discovery(
 ) -> Result<Vec<CustomModelDiscovery>, sqlx::Error> {
     sqlx::query_as(
         "SELECT p.id AS provider_id, p.display_name AS \"group\", (p.encrypted_key IS NOT NULL) AS has_key, \
-         p.wire_protocol || '::' || m.model_id AS genai_name, m.display_label AS label, m.tier_hint \
+         p.wire_protocol || '::' || m.model_id AS genai_name, \
+         m.display_label || iif(p.managed_by IS NULL, '', ' (Codex)') AS label, m.tier_hint \
          FROM custom_models m JOIN custom_providers p ON m.provider_id = p.id \
          WHERE (p.managed_by IS NULL OR (p.managed_by = 'codex' AND ?)) \
          AND NOT EXISTS (SELECT 1 FROM retired_model_names r WHERE r.name = p.wire_protocol || '::' || m.model_id) \
@@ -525,13 +715,14 @@ pub async fn save_managed_provider_login(
         }
     }
 
-    // Refresh responses omit the id_token; keep the stored identity.
+    // Refresh responses omit the id_token, so they keep the stored identity; a
+    // sign-in may be another account and never does.
     sqlx::query(
         "INSERT INTO codex_auth (id, encrypted_refresh, account_id, plan, expires_at, refresh_failed, generation, updated_at) \
          VALUES (1, ?, ?, ?, ?, 0, ?, ?) \
          ON CONFLICT(id) DO UPDATE SET encrypted_refresh = excluded.encrypted_refresh, \
-           account_id = COALESCE(excluded.account_id, codex_auth.account_id), \
-           plan = COALESCE(excluded.plan, codex_auth.plan), \
+           account_id = COALESCE(excluded.account_id, iif(?, NULL, codex_auth.account_id)), \
+           plan = COALESCE(excluded.plan, iif(?, NULL, codex_auth.plan)), \
            expires_at = excluded.expires_at, refresh_failed = 0, \
            generation = excluded.generation, updated_at = excluded.updated_at",
     )
@@ -541,6 +732,8 @@ pub async fn save_managed_provider_login(
     .bind(refresh.expires_at)
     .bind(new_id())
     .bind(now())
+    .bind(create_if_missing)
+    .bind(create_if_missing)
     .execute(&mut *tx)
     .await?;
 
@@ -600,8 +793,8 @@ async fn delete_provider_on(conn: &mut SqliteConnection, id: &str) -> Result<boo
     Ok(result.rows_affected() > 0)
 }
 
-/// Clear every pin to these names before their override entries go away;
-/// a surviving pin would dispatch on the adapter's own BYOK key.
+/// Clears every pin to these names; a surviving one would name a refused
+/// model, or a later provider that reuses the name.
 pub async fn unpin_models(
     conn: &mut sqlx::SqliteConnection,
     genai_names: &[String],
@@ -617,20 +810,54 @@ pub async fn unpin_models(
         {
             continue;
         }
-        for sql in [
-            "UPDATE agents SET model = NULL WHERE model = ?",
-            "UPDATE agents SET skill_scout_model = NULL WHERE skill_scout_model = ?",
-            "UPDATE agents SET tool_scout_model = NULL WHERE tool_scout_model = ?",
-            "UPDATE agents SET approval_scout_model = NULL WHERE approval_scout_model = ?",
-            "UPDATE skills SET model = NULL WHERE model = ?",
-            "DELETE FROM settings WHERE key IN ('tier_cheap', 'tier_normal', 'tier_powerful', \
-             'skill_scout_model', 'tool_scout_model', 'approval_scout_model') \
-             AND value = ?",
-        ] {
-            sqlx::query(sql).bind(name).execute(&mut *conn).await?;
-        }
+        move_pins(conn, name, None).await?;
     }
     Ok(())
+}
+
+/// Re-pins everything but the second approval judge from `from` to `to`, or
+/// clears it. A move skips skills, which never dispatch their model.
+async fn move_pins(
+    conn: &mut SqliteConnection,
+    from: &str,
+    to: Option<&str>,
+) -> Result<(), sqlx::Error> {
+    for sql in [
+        "UPDATE agents SET model = ?2 WHERE model = ?1",
+        "UPDATE agents SET skill_scout_model = ?2 WHERE skill_scout_model = ?1",
+        "UPDATE agents SET tool_scout_model = ?2 WHERE tool_scout_model = ?1",
+        "UPDATE agents SET approval_scout_model = ?2 WHERE approval_scout_model = ?1",
+        "UPDATE skills SET model = NULL WHERE ?2 IS NULL AND model = ?1",
+        "UPDATE settings SET value = ?2 WHERE ?2 IS NOT NULL AND value = ?1 \
+         AND key IN ('tier_cheap', 'tier_normal', 'tier_powerful', \
+         'skill_scout_model', 'tool_scout_model', 'approval_scout_model')",
+        "DELETE FROM settings WHERE ?2 IS NULL AND value = ?1 \
+         AND key IN ('tier_cheap', 'tier_normal', 'tier_powerful', \
+         'skill_scout_model', 'tool_scout_model', 'approval_scout_model')",
+    ] {
+        let done = sqlx::query(sql).bind(from).bind(to);
+        done.execute(&mut *conn).await?;
+    }
+    Ok(())
+}
+
+/// Re-pins the second approval judge; true if it was on `from`. Without a `to`
+/// it gets a name nothing serves, so judged calls fail closed until re-pinned.
+async fn move_judge(
+    conn: &mut SqliteConnection,
+    from: &str,
+    to: Option<&str>,
+) -> Result<bool, sqlx::Error> {
+    let moved = sqlx::query(
+        "UPDATE settings SET value = json_replace(value, '$.model', coalesce(?2, 'removed::' || ?1)) \
+         WHERE key = 'tool_approval_second_layer' \
+         AND iif(json_valid(value), json_extract(value, '$.model') = ?1, 0)",
+    )
+    .bind(from)
+    .bind(to)
+    .execute(conn)
+    .await?;
+    Ok(moved.rows_affected() > 0)
 }
 
 /// Pins that now name nothing dispatchable. Only `<ns>::<model>` qualifies:

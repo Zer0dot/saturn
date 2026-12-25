@@ -1,13 +1,16 @@
-use saturn::db::{run_migrations, LATEST_MIGRATION_ID};
+use saturn::credentials::CredentialKey;
+use saturn::db::{run_migrations, upsert_system_provider_key, LATEST_MIGRATION_ID};
+use saturn::provider_keys::ProviderName;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use sqlx::{ConnectOptions, Connection, SqliteConnection, SqlitePool};
-use std::fs::{read, write};
+use std::fs::{read, write, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
+use wiremock::{matchers::header, Mock, MockServer, ResponseTemplate};
 
 async fn canvas(path: &Path, journal: SqliteJournalMode) -> SqlitePool {
     let pool = SqlitePoolOptions::new()
@@ -240,6 +243,44 @@ async fn startup_accepts_a_named_in_memory_sqlite_uri() {
     ))
     .await;
     assert!(!dir.path().join("user.db").exists());
+}
+
+/// Nobody saves the key again, so only a start finds its newer models.
+#[tokio::test]
+async fn startup_lists_the_models_of_a_saved_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = canvas(&dir.path().join("canvas.db"), SqliteJournalMode::Delete).await;
+    let secret = CredentialKey::from_secret("disposable-test-credential-secret-key");
+    upsert_system_provider_key(&pool, &secret, ProviderName::OpenAI, "sk-saved")
+        .await
+        .unwrap();
+    pool.close().await;
+    let openai = MockServer::start().await;
+    // No models: a listed one would let the runtime send turns to OpenAI.
+    let listing = ResponseTemplate::new(200).set_body_json(serde_json::json!({ "data": [] }));
+    let asked = Mock::given(header("authorization", "Bearer sk-saved")).respond_with(listing);
+    asked.mount(&openai).await;
+
+    let mut command = runtime(dir.path());
+    let discovery = format!("[discovery]\nopenai_models_url = \"{}\"\n", openai.uri());
+    let mut config = OpenOptions::new()
+        .append(true)
+        .open(dir.path().join("saturn.toml"))
+        .unwrap();
+    config.write_all(discovery.as_bytes()).unwrap();
+    let _runtime = command
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let listed = async {
+        while openai.received_requests().await.unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), listed)
+        .await
+        .expect("startup did not list the key's models");
 }
 
 /// Leaves `live` plus a hot rollback journal from a crashed transaction that

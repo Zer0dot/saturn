@@ -1,6 +1,7 @@
 //! One provider call: retries, binding recovery and stream consumption.
 use super::binding::{self, Binding};
 use crate::ask_snapshot::Publisher;
+use crate::config::Destination;
 use crate::context::Transcript;
 use crate::db::Agent;
 use crate::events::{self, SystemEvent};
@@ -9,10 +10,10 @@ use crate::executor::turn_log::Row;
 use crate::executor::utilities::{is_refusal_stop, partial_turn_to_save};
 use crate::executor::{prompt_cache, reasoning_summary, ExecutorContext, ExecutorError};
 use crate::interrupt::InterruptCause;
+use crate::reasoning;
 use futures::StreamExt;
 use genai::adapter::AdapterKind;
 use genai::chat::{ChatOptions, ChatRequest, ChatStreamEvent, StreamEnd};
-use std::ops::ControlFlow;
 use tokio::sync::watch;
 use tracing::{info, warn};
 
@@ -20,9 +21,17 @@ pub(super) struct ProviderRequest<'a> {
     pub(super) agent: &'a Agent,
     pub(super) publisher: Option<&'a Publisher>,
     pub(super) chat: &'a ChatRequest,
+    pub(super) destination: Destination,
     pub(super) options: ChatOptions,
     pub(super) tool_round: u32,
     pub(super) counted_tokens: usize,
+}
+
+pub(super) enum ProviderRound {
+    Reply(Box<StreamEnd>, AdapterKind),
+    /// The request was built for a destination the model has since left.
+    Rebuild,
+    Interrupted(InterruptCause),
 }
 
 enum ProviderAttempt {
@@ -39,7 +48,7 @@ impl ExecutorContext {
         transcript: &mut Transcript,
         retry: &mut RetryState,
         interrupt_rx: &mut watch::Receiver<Option<InterruptCause>>,
-    ) -> Result<ControlFlow<InterruptCause, (StreamEnd, AdapterKind)>, ExecutorError> {
+    ) -> Result<ProviderRound, ExecutorError> {
         let agent = request.agent;
         let tool_round = request.tool_round;
         let mut binding = if binding::eligible(&self.model, &self.overrides()) {
@@ -51,8 +60,13 @@ impl ExecutorContext {
         loop {
             if let Some(cause) = latched_interrupt(interrupt_rx) {
                 self.emit_interrupt_notice(&agent.id, cause).await?;
-                return Ok(ControlFlow::Break(cause));
+                return Ok(ProviderRound::Interrupted(cause));
             }
+            let now = self.destination();
+            if now.binding != request.destination.binding {
+                return Ok(ProviderRound::Rebuild);
+            }
+            request.destination = now;
             if !matches!(binding, Binding::Off) {
                 if let Some(error) = self.check_provider_key_or_error(agent) {
                     return Err(error);
@@ -84,9 +98,11 @@ impl ExecutorContext {
                     binding
                         .commit(&self.pool, &agent.id, request.chat, transcript)
                         .await;
-                    return Ok(ControlFlow::Continue((end, adapter)));
+                    return Ok(ProviderRound::Reply(Box::new(end), adapter));
                 }
-                ProviderAttempt::Interrupted(cause) => return Ok(ControlFlow::Break(cause)),
+                ProviderAttempt::Interrupted(cause) => {
+                    return Ok(ProviderRound::Interrupted(cause))
+                }
                 ProviderAttempt::Failed(failure) => failure,
             };
             let cause = match failure {
@@ -123,7 +139,7 @@ impl ExecutorContext {
             if let Some(cause) = cause {
                 info!(agent_id = %agent.id, tool_round, cause = ?cause, "Interrupted during LLM reconnect backoff");
                 self.emit_interrupt_notice(&agent.id, cause).await?;
-                return Ok(ControlFlow::Break(cause));
+                return Ok(ProviderRound::Interrupted(cause));
             }
         }
     }
@@ -143,10 +159,15 @@ impl ExecutorContext {
         let signalled = |rx: &watch::Receiver<Option<InterruptCause>>| {
             (*rx.borrow()).expect("interrupt::signal must always send Some(cause)")
         };
+        let call = self.client.exec_chat_stream(
+            self.model.as_str(),
+            request.chat.clone(),
+            Some(&request.options),
+        );
         // `biased;` lets a same-tick stream result win over the interrupt.
         let stream_result = tokio::select! {
             biased;
-            result = self.client.exec_chat_stream(self.model.as_str(), request.chat.clone(), Some(&request.options)) => result,
+            result = request.destination.send(call) => result,
             _ = interrupt_rx.changed() => {
                 let cause = signalled(interrupt_rx);
                 info!(agent_id = %agent.id, tool_round, cause = ?cause, "LLM stream connection interrupted");
@@ -193,9 +214,15 @@ impl ExecutorContext {
                     if cause.is_silent_merge() {
                         let partial =
                             partial_turn_to_save(cause, &full_response_text, &full_reasoning);
-                        if let Some(assistant_msg) = partial {
-                            self.store_row(&agent.id, Row::new(assistant_msg, "self"))
-                                .await?;
+                        if let Some(mut partial) = partial {
+                            let issuer = &request.destination;
+                            reasoning::mark_partial(
+                                &mut partial,
+                                issuer.provider,
+                                source_adapter,
+                                issuer.binding.as_deref(),
+                            );
+                            self.store_row(&agent.id, Row::new(partial, "self")).await?;
                         }
                     } else if !cause.retries_batch() {
                         self.emit_interrupt_notice(&agent.id, cause).await?;

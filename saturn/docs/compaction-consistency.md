@@ -15,6 +15,7 @@
 - Compatible change: captured rows and agent/fork metadata byte-identical, new own rows only appended. The suffix is reinserted after the summary and retained tail with UUID, JSON, linkage, label, timestamp and order intact (no new provider call for rename, system-prompt, skill or Scout notices).
 - Incompatible (never commits a stale summary): same-count edits, changed or deleted captured rows, reorders, fork-bound changes, termination.
 - After commit the caller reloads the real history before any normal provider request.
+- Every summarizer attempt resolves endpoint, key and account again. If they changed owner, nothing is sent: prompt and options are built again for the new destination, outside the retry budget. The prompt quotes no reasoning marked as another destination's.
 
 ## Provider-token calibration
 
@@ -29,7 +30,7 @@
 
 - Historical tool rows shrink to bounded identity, inputs and outcome metadata; output bodies are omitted. Unconfirmed execution stays unknown and is never replayed.
 - Tail kept (cl100k tokens = tail ÷ ratio): override `retain_percent` × effective threshold, else `compact_tail_tokens`. Existing summaries count; the new summary, prompt and schemas are separate overhead.
-- A row crossing the boundary becomes a counted UTF-8 excerpt; its full content is summarized with the older prefix. If even its marker cannot fit, it is summarized without an excerpt.
+- A row crossing the boundary becomes a counted UTF-8 excerpt without its reasoning; its full content is summarized with the older prefix. If even its marker cannot fit, it is summarized without an excerpt.
 - A projection that fits keeps every row with a non-answer marker and makes no provider call. Zero budget or inherited fork history → whole replacement.
 - Summarizer dispatch above window − output reservation is refused with a token-only diagnostic; history unchanged.
 - Transformed JSON commits one-to-one with source UUID, linkage, labels and timestamps. Compaction never runs inside tool execution.

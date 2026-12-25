@@ -1294,13 +1294,23 @@ async fn interrupted_retry_persists_only_the_current_attempts_partial_reply() {
     assert_eq!(replies.len(), 1);
     let mut persisted_text = String::new();
     let mut persisted_reasoning = String::new();
+    let mut issuers = Vec::new();
     for part in replies[0].content.parts() {
         match part {
             genai::chat::ContentPart::Text(text) => persisted_text.push_str(text),
             genai::chat::ContentPart::ReasoningContent(text) => persisted_reasoning.push_str(text),
+            genai::chat::ContentPart::Custom(custom)
+                if custom.typ() == Some("saturn_reasoning_provenance") =>
+            {
+                issuers.push(&custom.data["binding"])
+            }
             other => panic!("unexpected partial reply part: {other:?}"),
         }
     }
+    assert!(
+        matches!(issuers[..], [issuer] if issuer.is_string()),
+        "{issuers:?}"
+    );
     assert_eq!(persisted_text, current_text);
     assert_eq!(persisted_reasoning, current_reasoning);
     let stored = serde_json::to_string(&history).unwrap();

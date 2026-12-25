@@ -89,8 +89,8 @@ Types and enums: [models.md](models.md). Routes: [http.md](http.md).
 | `agent.interrupted.cause` | Cause |
 |---|---|
 | `priority_message` | Priority message, or a callback answer or failure, reached the agent; partial output saved silently |
-| `model_changed` | The agent's model changed mid-compaction; the batch reruns |
-| `operator_stop` | Stop or stop-all; adds a `[Turn stopped by operator. This turn's work is saved to history.]` row |
+| `model_changed` | The agent's model changed mid-compaction, or a model that the turn, a tier or the approval judge uses now belongs to another account; a running tool call is cut off and the batch reruns |
+| `operator_stop` | Stop or stop-all, or the turn's model was removed; adds a `[Turn stopped by operator. This turn's work is saved to history.]` row |
 
 ## Messages and history
 
@@ -184,7 +184,7 @@ Types and enums: [models.md](models.md). Routes: [http.md](http.md).
 |---|---|---|
 | `provider_key.updated` | `provider, kind, set_by_user_id` | `kind`: `set` or `removed`; never the key |
 | `models.updated` | `provider` | `GET /models` may have changed: key set/removed, discovery change, hide/show, modality override, custom-provider change (`custom`) |
-| `settings.tier_models_updated` | `tier, model, effort?, set_by_user_id` | One per changed tier; `model: null` = reverted to default; `set_by_user_id: "system"` = self-heal |
+| `settings.tier_models_updated` | `tier, model, effort?, provider_name?, from_sign_in?, set_by_user_id` | One per changed tier; `model: null` = reverted to default; `set_by_user_id: "system"` = self-heal, which alone sends `provider_name` (the new model's provider, as `group` in `GET /models`; absent when unknown) and `from_sign_in: true` (the tier left the Codex sign-in and now spends an API key) |
 | `settings.default_tier_updated` | `tier, set_by_user_id` | Default tier changed |
 | `settings.reasoning_effort_updated` | `value, set_by_user_id` | Default tier's effective effort changed (any route or self-heal) |
 | `settings.dispatcher_cap_updated` | `value, set_by_user_id` | Effective cap after POST or DELETE |

@@ -31,7 +31,9 @@ mod settings;
 mod skills;
 mod tier_heal;
 mod tool_approval;
-pub use tier_heal::heal_broken_tiers;
+pub(crate) use provider_keys::refresh_model_listing;
+pub use provider_keys::refresh_model_listings;
+pub use tier_heal::{heal_broken_tiers, LastHeal};
 mod uploads;
 mod web_search;
 pub(crate) mod webhooks;
@@ -101,6 +103,9 @@ pub struct AppState {
     pub model_context_write: Arc<tokio::sync::Mutex<()>>,
     /// Models discovered from every provider in `DISCOVERY_PROVIDERS`.
     pub discovered_models: Arc<RwLock<crate::model_discovery::DiscoveredModels>>,
+    /// What the last tier heal saw. Held by each heal and tier write: an
+    /// overlapping heal could persist a pick that is no longer wanted.
+    pub last_heal: Arc<tokio::sync::Mutex<LastHeal>>,
     /// 60s-cached GitHub reconcile snapshot; status reads through it,
     /// GitHub-mutating routes invalidate it.
     pub github_reconcile: crate::github_reconcile::ReconcileCache,

@@ -5,6 +5,15 @@ use super::{Config, ModelConfig};
 use crate::provider_keys::ProviderName;
 use std::collections::HashMap;
 
+/// The name that pins `id` to the OpenAI API key: genai sends a bare Responses
+/// id to OpenAI, but any other bare id could dispatch to Ollama.
+pub(crate) fn openai_key_name(id: &str) -> String {
+    match super::uses_openai_responses(id) {
+        true => id.to_string(),
+        false => format!("openai::{id}"),
+    }
+}
+
 impl Config {
     /// Built-in entries overlaid with operator `[models.*]` entries; operator
     /// entries win on key collision.
@@ -120,10 +129,12 @@ pub struct ModelOverride {
     pub resolved_key: Option<String>,
     /// Registered but unusable: never fall through to the native BYOK slot.
     pub deny: bool,
-    /// Retired provider pins need explicit reselection, even with a native key.
+    /// Agent pins need explicit reselection, even with a native key; tiers heal.
     pub retired: bool,
     /// What the custom provider's model listing reported; unset = unreported.
     pub input_modalities: crate::media_capabilities::Modalities,
+    /// ChatGPT account `resolved_key` belongs to, on Codex models only.
+    pub account_id: Option<String>,
 }
 
 impl ModelOverride {
@@ -457,10 +468,7 @@ pub fn build_models_overrides(models: &HashMap<String, ModelConfig>) -> ModelOve
                     endpoint: mc.endpoint.clone(),
                     api_key_env: mc.api_key_env.clone(),
                     byok_provider: mc.byok_provider,
-                    resolved_key: None,
-                    deny: false,
-                    retired: false,
-                    input_modalities: Default::default(),
+                    ..Default::default()
                 },
             )
         })

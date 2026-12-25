@@ -155,10 +155,11 @@ pub async fn corrupt_key(pool: &SqlitePool, provider_id: &str) {
         .unwrap();
 }
 
-/// What a login does after saving: overlays its models on the live map.
+/// The boot-time load: what this canvas publishes from the stored providers.
 pub async fn publish_custom_models(state: &AppState) {
-    let custom = db::list_custom_model_overrides(&state.pool, &state.credential_key, true)
-        .await
-        .unwrap();
-    saturn::config::overlay_custom_models(&mut state.models_overrides.write().unwrap(), custom);
+    let (overrides, _) =
+        db::settle_model_overrides(&state.pool, &state.credential_key, &state.config)
+            .await
+            .unwrap();
+    *state.models_overrides.write().unwrap() = overrides;
 }

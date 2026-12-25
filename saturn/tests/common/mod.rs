@@ -28,7 +28,7 @@ use axum::Router;
 use axum_extra::extract::cookie::Key;
 use http_body_util::BodyExt;
 use saturn::api::{router, AppState};
-use saturn::config::Config;
+use saturn::config::{Config, DiscoveryConfig};
 use saturn::credentials::CredentialKey;
 use saturn::db::{self, Callback};
 use saturn::events::EventBus;
@@ -143,14 +143,24 @@ async fn build_app(
     AppState,
 ) {
     let mut cfg = with_test_secrets(config.unwrap_or_default());
-    // Keep tests hermetic: a key POST for a discovery-capable provider spawns
-    // a background model discovery — never let it reach the real API. Tests
-    // that exercise discovery override this with a local mock URL.
-    if cfg.discovery == saturn::config::DiscoveryConfig::default() {
-        cfg.discovery.anthropic_models_url = "http://127.0.0.1:1/unroutable".to_string();
-        cfg.discovery.gemini_models_url = "http://127.0.0.1:1/unroutable".to_string();
-        cfg.discovery.openai_models_url = "http://127.0.0.1:1/unroutable".to_string();
-        cfg.discovery.deepseek_models_url = "http://127.0.0.1:1/unroutable".to_string();
+    // Saving a key lists that provider's models: only a mock URL may answer.
+    // Destructured, so that a new URL cannot be left out.
+    let DiscoveryConfig {
+        anthropic_models_url,
+        gemini_models_url,
+        openai_models_url,
+        deepseek_models_url,
+    } = DiscoveryConfig::default();
+    let urls = &mut cfg.discovery;
+    for (url, live) in [
+        (&mut urls.anthropic_models_url, anthropic_models_url),
+        (&mut urls.gemini_models_url, gemini_models_url),
+        (&mut urls.openai_models_url, openai_models_url),
+        (&mut urls.deepseek_models_url, deepseek_models_url),
+    ] {
+        if *url == live {
+            *url = "http://127.0.0.1:1/unroutable".to_string();
+        }
     }
     let pool = match pool {
         Some(pool) => pool,
@@ -172,20 +182,7 @@ async fn build_app(
     let models_overrides = Arc::new(std::sync::RwLock::new(
         saturn::config::build_models_overrides(&test_merged_models),
     ));
-    let github_reconcile = saturn::github_reconcile::ReconcileCache::new();
-    let github_pat_reconcile = saturn::github_reconcile::PatReconcileCache::new();
-    let user_store = saturn::user_store_sync::UserStoreSync::for_pool(
-        &pool,
-        &test_credential_key(),
-        &cfg,
-        &provider_keys,
-        &models_overrides,
-        &github_reconcile,
-        &github_pat_reconcile,
-    )
-    .await
-    .expect("user store probe must succeed");
-    let state = AppState {
+    let mut state = AppState {
         pool: pool.clone(),
         config: cfg,
         events: events_tx.clone(),
@@ -207,11 +204,15 @@ async fn build_app(
         )),
         model_context_write: Arc::new(tokio::sync::Mutex::new(())),
         discovered_models: Arc::new(std::sync::RwLock::new(Vec::new())),
-        github_reconcile,
-        github_pat_reconcile,
-        user_store,
+        last_heal: Default::default(),
+        github_reconcile: Default::default(),
+        github_pat_reconcile: Default::default(),
+        user_store: Default::default(),
         codex_login: saturn::api::auth_codex::CodexLoginState::default(),
     };
+    state.user_store = saturn::user_store_sync::UserStoreSync::for_state(&state)
+        .await
+        .expect("user store probe must succeed");
     let app = router(state.clone()).layer(axum::middleware::from_fn(synthetic_browser_metadata));
     (app, pool, events_tx, watcher, state)
 }
@@ -268,9 +269,10 @@ pub async fn test_app_with_config_and_state(config: Config) -> (Router, AppState
     (router, state)
 }
 
-/// One canvas runtime over the user store at `store`: its own canvas DB in
-/// `dir`, the same boot sequence as `main.rs`. Runtimes built over one store
-/// share login, credentials and the skills catalog.
+/// One canvas runtime over the user store at `store`, with its own canvas DB in
+/// `dir`. Its first request or scan publishes the stored providers; `main.rs`
+/// does that before it serves. Runtimes over one store share login,
+/// credentials and the skills catalog.
 pub async fn test_app_on_user_store(
     mut config: Config,
     dir: &std::path::Path,

@@ -1,7 +1,7 @@
 use super::redispatch_skip::{executor_for, ollama_executor};
 use crate::common::{
-    agent_row, callback_row, connections_in_use, create_test_agent, create_test_callback,
-    create_test_message, drain, exec, llm_requests, mock_llm, openai_chat_sse, openai_tool_call,
+    agent_row, callback_row, create_test_agent, create_test_callback, create_test_message, drain,
+    exec, llm_requests, mock_llm, openai_chat_sse, openai_tool_call,
     test_app_with_config_and_state, test_config, test_pool, wait_until, Api, WAIT_DEADLINE,
 };
 use axum::http::{Method, StatusCode};
@@ -272,13 +272,13 @@ async fn idle_stop_during_reserved_blocked_claim_does_not_consume_future_work() 
     let api = Api::login(&app, "reserved-idle-user").await;
     let agent = create_test_agent(&pool, "recipient", None).await;
     let message = create_test_message(&pool, &agent.id, "future work").await;
-    let blocker = sqlx::sqlite::SqlitePoolOptions::new()
+    // The claim gets no connection until the stop has answered.
+    let claiming_pool = sqlx::sqlite::SqlitePoolOptions::new()
         .max_connections(1)
         .connect_with(options)
         .await
         .unwrap();
-    let lock = blocker.begin_with("BEGIN IMMEDIATE").await.unwrap();
-    let claiming_pool = pool.clone();
+    let only_connection = claiming_pool.acquire().await.unwrap();
     let map = state.interrupt_map.clone();
     let id = agent.id.clone();
     let claim = tokio::spawn(async move {
@@ -289,17 +289,9 @@ async fn idle_stop_during_reserved_blocked_claim_does_not_consume_future_work() 
     })
     .await;
     let uri = format!("/api/v1/agents/{}/stop", agent.id);
-    let stop = tokio::spawn(async move { api.call(Method::POST, &uri, None).await });
-    // Release the lock only once the stop holds a connection queued behind it.
-    wait_until(
-        "stop reaches the locked database",
-        WAIT_DEADLINE,
-        || async { stop.is_finished() || connections_in_use(&pool) >= 2 },
-    )
-    .await;
-    lock.commit().await.unwrap();
-    let result = stop.await.unwrap().ok();
+    let result = api.call(Method::POST, &uri, None).await.ok();
     assert_eq!(result["was_executing"], false);
+    drop(only_connection);
     let (claimed, rx) = claim.await.unwrap().unwrap().unwrap();
     assert!(rx.borrow().is_none());
     assert_eq!(claimed.messages()[0].id, message.id);

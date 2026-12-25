@@ -125,7 +125,7 @@ Routes: [http.md](http.md). Events: [sse.md](sse.md).
 | Field | Type | Notes |
 |---|---|---|
 | `role` | string | `System`, `User`, `Assistant`, `Tool` (genai `ChatRole`, PascalCase) |
-| `content` | string or part[] | Parts are single-key objects: `Text`, `ToolCall`, `ToolResponse`, `ReasoningContent`, `ThoughtSignature`, `Custom` |
+| `content` | string or part[] | Parts are single-key objects: `Text`, `ToolCall`, `ToolResponse`, `ReasoningContent`. Reasoning state only the provider can read (signatures, encrypted or redacted blocks) is never included |
 | `seq` | i64 | Per-agent order and dedup key; sparse, never reused, survives backup |
 | `created_at` | i64 | Can tie |
 | `origin` | string | `user`, `agent`, `runtime`, `schedule`, `watcher`, `webhook`, `compaction`, `tool_round_limit`, `unknown` |
@@ -299,10 +299,10 @@ Routes: [http.md](http.md). Events: [sse.md](sse.md).
 | `id` | string | Value accepted as `model` everywhere |
 | `genai_name` | string | Resolved name; `openai_resp::` calls `responses`, `openai::` calls `chat/completions` (relative to the base URL); a bare OpenAI id calls `responses` with the OpenAI API key |
 | `provider` | string | BYOK slot, or `custom` |
-| `label`, `group` | string | Display name and picker group |
+| `label`, `group` | string | Display name and picker group; models of a Codex sign-in end in ` (Codex)` |
 | `provider_id` | string | Only for `source: "custom"`; group custom rows by it |
 | `source` | string | `builtin`, `discovered`, `custom` |
-| `tier_hint` | string or null | Display only |
+| `tier_hint` | string or null | Picker grouping; preferred by tier self-heal |
 | `recommended`, `dispatchable` | bool | `dispatchable`: the backing key is set |
 | `supports_images` | bool | Equals `input_modalities.image.enabled` |
 | `max_input_tokens`, `max_output_tokens` | u64 | Absent when unknown |

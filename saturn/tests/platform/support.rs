@@ -1,7 +1,9 @@
 //! Fixtures shared by several platform test modules.
 
+use genai::resolver::{Endpoint, ServiceTargetResolver};
+use genai::ServiceTarget;
 use saturn::api::AppState;
-use saturn::config::Config;
+use saturn::config::{build_service_target_resolver, Config};
 use saturn::db::{self, AgentStatus};
 use saturn::dispatcher::DispatcherDeps;
 use saturn::executor::ExecutorContext;
@@ -34,6 +36,39 @@ pub async fn attached_integration(
     let config = config.to_string();
     let new = db::NewAttachedIntegration::by_agent(kind, title, &config, agent_id);
     db::create_attached_integration(pool, &new).await.unwrap()
+}
+
+/// Saturn's own routing and credentials over `state`, with every connection
+/// made to the HTTP proxy at `uri` so the real host stays in the request.
+pub fn proxied_client(state: &AppState, uri: &str) -> genai::Client {
+    proxied_client_after(state, uri, || {})
+}
+
+/// [`proxied_client`], running `before` each time it is about to route a call.
+pub fn proxied_client_after(
+    state: &AppState,
+    uri: &str,
+    before: impl Fn() + Clone + Send + Sync + 'static,
+) -> genai::Client {
+    let (overrides, keys) = (state.models_overrides.clone(), state.provider_keys.clone());
+    let ServiceTargetResolver::ResolverFn(real) = build_service_target_resolver(overrides, keys)
+    else {
+        unreachable!("Saturn installs the synchronous resolver")
+    };
+    let resolver = ServiceTargetResolver::from_resolver_fn(move |target| {
+        before();
+        let mut target: ServiceTarget = real.exec_fn(target)?;
+        let plain = target.endpoint.base_url().replacen("https:", "http:", 1);
+        target.endpoint = Endpoint::from_owned(plain);
+        Ok(target)
+    });
+    let proxy = reqwest013::Proxy::all(uri).unwrap();
+    let http = reqwest013::Client::builder().proxy(proxy).build().unwrap();
+    genai::Client::builder()
+        .with_reqwest(http)
+        .with_service_target_resolver(resolver)
+        .build()
+        .unwrap()
 }
 
 /// Dispatcher loop deps over `state`, sending turns through `ctx`'s client.

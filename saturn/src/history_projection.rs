@@ -138,7 +138,21 @@ pub(crate) fn set_integration_ids(entry: &mut Value, ids: &[String]) {
     }
 }
 
+/// Removes signatures, custom blocks and call mirrors from a history entry.
+fn drop_private_state(entry: &mut Value) {
+    let Some(parts) = entry.get_mut("content").and_then(Value::as_array_mut) else {
+        return;
+    };
+    parts.retain(|part| part.get("ThoughtSignature").is_none() && part.get("Custom").is_none());
+    for part in parts {
+        if let Some(call) = part.get_mut("ToolCall").and_then(Value::as_object_mut) {
+            call.remove("thought_signatures");
+        }
+    }
+}
+
 pub(crate) fn stamp(entry: &mut Value, from: Option<&str>, row: &crate::db::AppendedHistoryRow) {
+    drop_private_state(entry);
     if let Some(object) = entry.as_object_mut() {
         object.insert("created_at".into(), row.created_at.into());
         object.insert("seq".into(), row.seq.into());
@@ -160,6 +174,28 @@ pub(crate) fn stamp(entry: &mut Value, from: Option<&str>, row: &crate::db::Appe
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn entries_carry_no_private_reasoning_state() {
+        let call = |signed: bool| {
+            let mut call = json!({"call_id":"c", "fn_name":"bash", "fn_arguments":{}});
+            if signed {
+                call["thought_signatures"] = json!(["opaque"]);
+            }
+            json!({ "ToolCall": call })
+        };
+        let custom = |kind: &str| json!({"Custom":{"model_iden":null, "data":{"type":kind}}});
+        let mut entry = json!({"role":"Assistant", "content":[{"ThoughtSignature":"opaque"},
+            {"ReasoningContent":"readable"}, custom("redacted_thinking"), {"Text":"answer"},
+            call(true), custom("saturn_reasoning_provenance")]});
+        drop_private_state(&mut entry);
+        let public = json!([{"ReasoningContent":"readable"}, {"Text":"answer"}, call(false)]);
+        assert_eq!(entry["content"], public);
+        let mut plain = json!({"role":"User", "content":"ThoughtSignature"});
+        drop_private_state(&mut plain);
+        assert_eq!(plain["content"], "ThoughtSignature");
+    }
 
     #[test]
     fn only_system_delivery_can_identify_a_trigger() {

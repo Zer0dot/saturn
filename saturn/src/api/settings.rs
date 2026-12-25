@@ -355,6 +355,8 @@ async fn post_tier_models(
             "Provide at least one of `cheap`, `normal`, `powerful`, `default_tier`, `efforts`.",
         ));
     }
+    // A heal could persist a pick made before this write.
+    let _no_heal = state.last_heal.lock().await;
     validate_tier_update(&state, &body, &efforts)?;
 
     let before = read(&state.tiers).clone();
@@ -420,6 +422,8 @@ async fn post_tier_models(
                     tier: tier.to_string(),
                     model: Some(tier_alias(&after, tier).to_string()),
                     effort,
+                    provider_name: None,
+                    from_sign_in: false,
                     set_by_user_id: user.id.clone(),
                 },
             );
@@ -469,6 +473,7 @@ async fn delete_tier_model(
             "Tier must be one of: cheap, normal, powerful.",
         ));
     };
+    let _no_heal = state.last_heal.lock().await;
     let before_effort = read(&state.tiers).reasoning_effort.clone();
     db::delete_setting(&state.pool, key).await?;
     reload_and_swap_tiers(&state).await?;
@@ -480,6 +485,8 @@ async fn delete_tier_model(
             tier,
             model: None,
             effort,
+            provider_name: None,
+            from_sign_in: false,
             set_by_user_id: user.id.clone(),
         },
     );
@@ -507,6 +514,7 @@ async fn post_default_tier(
             "`tier` must be one of: cheap, normal, powerful.",
         ));
     }
+    let _no_heal = state.last_heal.lock().await;
     let before_effort = read(&state.tiers).reasoning_effort.clone();
     db::set_setting(&state.pool, db::TIER_KEY_DEFAULT, &body.tier).await?;
     reload_and_swap_tiers(&state).await?;
@@ -551,6 +559,7 @@ async fn post_reasoning_effort(
             "`value` must be one of: off, low, medium, high, xhigh, max.",
         ));
     }
+    let _no_heal = state.last_heal.lock().await;
     let snap = read(&state.tiers).clone();
     let levels = crate::config::model_reasoning_efforts(
         &snap.default_model,
@@ -577,6 +586,8 @@ async fn post_reasoning_effort(
                 tier: snap.default_tier.clone(),
                 model: Some(tier_alias(&snap, &snap.default_tier).to_string()),
                 effort: Some(body.value.clone()),
+                provider_name: None,
+                from_sign_in: false,
                 set_by_user_id: user.id.clone(),
             },
         );

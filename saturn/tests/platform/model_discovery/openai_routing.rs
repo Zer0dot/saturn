@@ -6,10 +6,8 @@ use crate::common::{
     agent_row, create_test_message, openai_chat_sse, say, scalar, sse_events, test_config,
     test_executor,
 };
-use crate::support::dispatcher_deps;
+use crate::support::{dispatcher_deps, proxied_client};
 use genai::chat::ChatRole;
-use genai::resolver::{Endpoint, ServiceTargetResolver};
-use genai::ServiceTarget;
 use saturn::approval::classifier::communication_content_prompt;
 use saturn::db::AgentStatus;
 use saturn::executor::ExecutorContext;
@@ -215,35 +213,11 @@ impl Lab {
             .into()
     }
 
-    /// Saturn's own routing and credentials, with every connection made to
-    /// `provider` as an HTTP proxy so the real host stays in the request.
-    fn client(&self) -> genai::Client {
-        let ServiceTargetResolver::ResolverFn(real) = saturn::config::build_service_target_resolver(
-            self.state.models_overrides.clone(),
-            self.state.provider_keys.clone(),
-        ) else {
-            unreachable!("Saturn installs the synchronous resolver")
-        };
-        let resolver = ServiceTargetResolver::from_resolver_fn(move |target| {
-            let mut target: ServiceTarget = real.exec_fn(target)?;
-            let plain = target.endpoint.base_url().replacen("https:", "http:", 1);
-            target.endpoint = Endpoint::from_owned(plain);
-            Ok(target)
-        });
-        let proxy = reqwest013::Proxy::all(self.provider.uri()).unwrap();
-        let http = reqwest013::Client::builder().proxy(proxy).build().unwrap();
-        genai::Client::builder()
-            .with_reqwest(http)
-            .with_service_target_resolver(resolver)
-            .build()
-            .unwrap()
-    }
-
     /// An executor on `model` whose requests reach `provider`.
     fn executor(&self, model: &str) -> ExecutorContext {
         let mut ctx = test_executor(&self.state, model, "http://unused.invalid/");
         set_key(&self.state, ProviderName::OpenAI, &self.key);
-        ctx.client = self.client();
+        ctx.client = proxied_client(&self.state, &self.provider.uri());
         ctx.discovered_models = self.state.discovered_models.clone();
         ctx
     }
@@ -479,7 +453,7 @@ async fn compaction_and_judges_think_least_and_ask_for_no_summary() {
 async fn judge(lab: &Lab, model: &str) -> Option<String> {
     let state = &lab.state;
     let (judges, _) = saturn::executor::launch_classifiers(
-        lab.client(),
+        proxied_client(&lab.state, &lab.provider.uri()),
         state.provider_keys.clone(),
         state.models_overrides.clone(),
         state.model_context.clone(),
@@ -554,11 +528,13 @@ async fn older_spellings_keep_working_after_the_refresh() {
             assert_eq!(summary == "detailed", responses, "{pin}");
         }
         assert!(rows.iter().all(|row| row["dispatchable"] == true));
-        seen.push((rows, turns, judged, lab.api.get(TIERS).await.ok()));
+        let tiers = lab.api.get(TIERS).await.ok();
+        let powerful = json!([tiers["powerful"], tiers["efforts"]["powerful"]]);
+        seen.push((rows, turns, judged, powerful));
     }
     let after = seen.pop().unwrap();
     assert_eq!(seen.pop().unwrap(), after);
-    assert_eq!(after.3["powerful"], "openai::gpt-5.5");
+    assert_eq!(after.3[0], "openai::gpt-5.5");
     for (pin, agent) in PINS.iter().zip(&agents) {
         let edit = json!({"model": pin, "reasoning_effort": "high"});
         let uri = format!("/api/v1/agents/{agent}");
@@ -836,12 +812,10 @@ async fn a_bare_selection_always_bills_the_api_key() {
     let mut subscription = None;
     for (n, login) in logins.into_iter().enumerate() {
         login.seed(&lab.state.pool).await;
-        // Dropped first: the overlay keeps an entry that already has a key.
-        let codex = "openai_resp::gpt-5.5";
-        lab.state.models_overrides.write().unwrap().remove(codex);
         codex::publish_custom_models(&lab.state).await;
         lab.discover().await;
         let rows = models(&lab.api).await;
+        let codex = "openai_resp::gpt-5.5";
         for (id, source) in [("gpt-5.5", "discovered"), (codex, "custom")] {
             let row = with_id(&rows, id);
             assert_eq!(row.len(), 1, "{id}");

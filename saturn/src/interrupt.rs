@@ -63,21 +63,14 @@ pub fn register_turn_model(map: &InterruptMap, agent_id: &str, model: &str) {
     }
 }
 
-/// Signal matching active snapshots atomically with their turn controls.
-/// A late turn must pass the provider gate after registration; logout revokes
-/// ownership before calling this, so it cannot miss a newly starting request.
-pub fn signal_models(
+/// Signals each active turn `cause_for` picks by dispatched model, `None` until
+/// [`register_turn_model`]. A turn installed later is missed.
+pub fn signal_turns(
     map: &InterruptMap,
-    models: &std::collections::HashSet<String>,
-    cause: InterruptCause,
+    cause_for: impl Fn(Option<&str>) -> Option<InterruptCause>,
 ) {
-    let entries = map.lock().unwrap();
-    for (agent_id, entry) in entries.iter() {
-        if entry
-            .resolved_model
-            .as_ref()
-            .is_some_and(|model| models.contains(model))
-        {
+    for (agent_id, entry) in map.lock().unwrap().iter() {
+        if let Some(cause) = cause_for(entry.resolved_model.as_deref()) {
             signal_entry(agent_id, entry, cause);
         }
     }

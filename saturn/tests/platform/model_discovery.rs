@@ -723,72 +723,39 @@ fn newest_dated_snapshot_wins_regardless_of_api_order() {
 }
 
 #[tokio::test]
-async fn startup_init_seeds_from_blob_and_skips_refresh_without_key() {
-    let claude_new = page(
-        &[("claude-new", "Claude New", 300_000)],
-        false,
-        "claude-new",
-    );
-    let (url, server) = mock_api(MODELS, 200, vec![claude_new]).await;
-    let rig = Rig::seeded(vec![discovered("claude-old", Some(200_000))]).await;
-    let keys = Arc::new(RwLock::new(saturn::provider_keys::ProviderKeys::empty()));
-
-    let store = saturn::model_discovery::init_discovered_models(
-        &rig.pool,
-        &config_for(ProviderName::Anthropic, &url),
-        &keys,
-        &rig.events,
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        *store.read().unwrap(),
-        rig.stored(),
-        "store must seed from the persisted blob"
-    );
-    // Negative wait: a background refresh would have fetched by now.
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(
-        requests(&server).await.is_empty(),
-        "no refresh without a key"
-    );
-}
-
-#[tokio::test]
-async fn startup_init_with_key_spawns_refresh_that_lands() {
-    let claude_new = page(
-        &[("claude-new", "Claude New", 300_000)],
-        false,
-        "claude-new",
-    );
-    let (url, _server) = mock_api(MODELS, 200, vec![claude_new]).await;
-    let mut rig = Rig::seeded(vec![discovered("claude-old", Some(200_000))]).await;
-    let mut keys = saturn::provider_keys::ProviderKeys::empty();
-    keys.set(ProviderName::Anthropic, "sk-ant-test".to_string());
-    let keys = Arc::new(RwLock::new(keys));
-
-    let store = saturn::model_discovery::init_discovered_models(
-        &rig.pool,
-        &config_for(ProviderName::Anthropic, &url),
-        &keys,
-        &rig.events,
-    )
-    .await
-    .unwrap();
-    wait_until(
-        "startup init must spawn a refresh when a key exists",
-        WAIT_DEADLINE,
-        || async { store.read().unwrap().first().map(|m| m.id.as_str()) == Some("claude-new") },
-    )
-    .await;
-    assert_eq!(
-        rig.persisted().await[0].id,
-        "claude-new",
-        "refresh must persist the new blob"
-    );
-    match rig.rx.recv().await {
-        Ok(SystemEvent::ModelsUpdated { provider }) => assert_eq!(provider, "anthropic"),
-        other => panic!("expected ModelsUpdated, got {other:?}"),
+async fn startup_refreshes_only_the_listings_of_providers_with_a_key() {
+    for connected in [false, true] {
+        let claude_new = page(
+            &[("claude-new", "Claude New", 300_000)],
+            false,
+            "claude-new",
+        );
+        let (url, server) = mock_api(MODELS, 200, vec![claude_new]).await;
+        let config = config_for(ProviderName::Anthropic, &url);
+        let (_api, state) = app_as(config, "startup").await;
+        seed(&state, vec![discovered("claude-old", Some(200_000))]);
+        if connected {
+            set_key(&state, ProviderName::Anthropic, "sk-ant-test");
+        }
+        let mut events = state.events.subscribe();
+        saturn::api::refresh_model_listings(&state);
+        if !connected {
+            // Negative wait: a background refresh would have fetched by now.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(requests(&server).await.is_empty());
+            continue;
+        }
+        let first = || state.discovered_models.read().unwrap()[0].id.clone();
+        wait_until("the refresh lands", WAIT_DEADLINE, || async {
+            first() == "claude-new"
+        })
+        .await;
+        let persisted = db::get_discovered_models(&state.pool).await.unwrap();
+        assert_eq!(persisted[0].id, "claude-new");
+        match events.recv().await {
+            Ok(SystemEvent::ModelsUpdated { provider }) => assert_eq!(provider, "anthropic"),
+            other => panic!("expected ModelsUpdated, got {other:?}"),
+        }
     }
 }
 
@@ -1310,14 +1277,11 @@ async fn custom_codex_owner(state: &AppState, name: &str, url: &str, key: &str) 
 }
 
 async fn overlay_custom_and_native_codex(state: &AppState) {
-    let custom = db::list_custom_model_overrides(
-        &state.pool,
-        &state.credential_key,
-        state.config.selfhost.codex_oauth,
-    )
-    .await
-    .unwrap();
-    saturn::config::overlay_custom_models(&mut state.models_overrides.write().unwrap(), custom);
+    let (overrides, _) =
+        db::settle_model_overrides(&state.pool, &state.credential_key, &state.config)
+            .await
+            .unwrap();
+    *state.models_overrides.write().unwrap() = overrides;
     let id = "gpt-5.3-codex";
     seed(state, vec![listed(ProviderName::OpenAI, id, id, None)]);
 }

@@ -558,12 +558,14 @@ impl ExecutorContext {
         Ok((history, projected))
     }
 
-    pub(super) fn cache_affinity(&self, options: ChatOptions, identity: &str) -> ChatOptions {
-        let overrides = self.overrides();
-        let endpoint = overrides
-            .get(self.model.as_str())
-            .and_then(|entry| entry.endpoint.as_deref());
-        super::prompt_cache::with_affinity(options, self.model.as_str(), endpoint, identity)
+    /// Where a request sent now would go, and as whom.
+    pub(super) fn destination(&self) -> crate::config::Destination {
+        crate::config::resolve_destination(
+            &self.overrides(),
+            &self.provider_keys,
+            self.config.credentials.key.as_deref().unwrap_or_default(),
+            self.model.as_str(),
+        )
     }
 
     /// Provider shim at a given effort; shared by both builders below.
@@ -660,8 +662,16 @@ impl ExecutorContext {
 
         let mut attempt = 0;
         let outcome = loop {
-            attempt += 1;
-            let options = self.cache_affinity(self.compaction_chat_options(), agent_id);
+            let route = crate::context::SummaryRoute {
+                destination: self.destination(),
+                now: &|| self.destination(),
+            };
+            let options = super::prompt_cache::with_affinity(
+                self.compaction_chat_options(),
+                self.model.as_str(),
+                route.destination.endpoint.as_deref(),
+                agent_id,
+            );
             let result = crate::context::compact_history_with_reconciliation(
                 &self.pool,
                 agent_id,
@@ -678,13 +688,17 @@ impl ExecutorContext {
                 ),
                 Some(self.archive()),
                 &options,
+                Some(&route),
                 Some(&mut *interrupt_rx),
                 Some(&self.interrupt_map),
                 retry,
             )
             .await;
             match result {
+                // Nothing went to the new one; the prompt is built again for it.
+                Err(crate::context::CompactionError::DestinationChanged) => continue,
                 Err(error @ crate::context::CompactionError::HistoryChanged { .. }) => {
+                    attempt += 1;
                     match super::llm_retry::failure_backoff(
                         &self.pool,
                         &self.events,

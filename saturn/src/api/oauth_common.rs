@@ -3,6 +3,7 @@
 use super::AppState;
 use crate::db;
 use crate::events::{self, SystemEvent};
+use crate::interrupt::{self, InterruptCause};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use rand::RngCore;
@@ -73,20 +74,50 @@ pub(crate) fn take_matching(slot: &mut Option<PendingLogin>, state: &str) -> Opt
     }
 }
 
-/// Republishes the override map after a managed catalog write; listeners and
-/// tiers only move when the catalog actually `changed`.
+/// Publishes the stored providers: settles this canvas's pins, interrupts the
+/// turns that started on old ones and swaps the resolver's map. Listeners and
+/// tiers move only if the caller's write `changed` something or a name did.
 pub(crate) async fn publish_models(state: &AppState, changed: bool) -> Result<(), sqlx::Error> {
-    super::custom_providers::rebuild_and_swap(state).await?;
-    if changed {
-        events::emit(
-            &state.events,
-            SystemEvent::ModelsUpdated {
-                provider: "custom".to_string(),
-            },
-        );
-        super::heal_broken_tiers(state).await;
-    }
-    Ok(())
+    let state = state.clone();
+    let publish = async move {
+        // A turn started meanwhile could hold the old pins or tiers.
+        let scan_gate = state.dispatcher_control.lock().unwrap().scan_gate.clone();
+        let _no_scans = scan_gate.lock().await;
+        let (overrides, settled) =
+            db::settle_model_overrides(&state.pool, &state.credential_key, &state.config).await?;
+        // Every turn hands the tiers it started with to its children and judges.
+        let in_use = settled.judge_repinned || {
+            let tiers = super::read(&state.tiers);
+            let tiers = [&tiers.cheap, &tiers.normal, &tiers.powerful];
+            tiers.iter().any(|name| settled.rerouted.contains(*name))
+        };
+        {
+            // Held across the signals: no turn reaches a name's new owner first.
+            let mut live = super::write(&state.models_overrides);
+            let restart = Some(InterruptCause::ModelChanged);
+            interrupt::signal_turns(&state.interrupt_map, |model| match model {
+                Some(name) if settled.released.contains(name) => Some(InterruptCause::OperatorStop),
+                Some(name) if settled.rerouted.contains(name) => restart,
+                None if settled.changed => restart,
+                _ if in_use => restart,
+                _ => None,
+            });
+            *live = overrides;
+        }
+        for (id, title) in settled.repinned {
+            events::emit(&state.events, SystemEvent::AgentUpdated { id, title });
+        }
+        if settled.changed || changed {
+            let provider = "custom".to_string();
+            events::emit(&state.events, SystemEvent::ModelsUpdated { provider });
+            super::heal_broken_tiers(&state).await;
+        }
+        Ok(())
+    };
+    // A dropped request must not part the settled pins from the interrupts.
+    tokio::spawn(publish)
+        .await
+        .expect("publish_models panicked")
 }
 
 /// Runs `refresh` under the cross-runtime refresh lease named `name`;

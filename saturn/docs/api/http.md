@@ -663,7 +663,7 @@ Applies to HTTP integrations, `/test`, remote MCP (transport, discovery, registr
 | `jev_block_at` | `0.5`; second layer off only: `p ≥` it blocks, else allows |
 | `judge_instructions` | `""`; ≤4,096 bytes after CRLF→LF and trim; no controls but LF/tab; supplements judge instructions, grants nothing |
 | Unreadable stored value | Shown as `null` + `rules_error` / `second_layer_error` / `judge_instructions_error`; dependent calls fail closed; overwrite needs `replace_unreadable: true` |
-| `second_layer_unroutable` | Added when the second-layer model cannot be routed |
+| `second_layer_unroutable` | Added when the second-layer model cannot be routed. A removed provider model that another account serves next reads `removed::<id>` until another is chosen |
 
 | Topic | Rule |
 |---|---|
@@ -719,7 +719,7 @@ Applies to HTTP integrations, `/test`, remote MCP (transport, discovery, registr
 | `GET /provider-keys` | — | 200 `{anthropic, openai, groq, gemini, cohere, xai, deepseek, moonshot, jev}` booleans | — | |
 | `POST /provider-keys` | `{provider, value}` | 204 | 400 `invalid_provider` · `invalid_value`; 500 `key_mutation_failed` | `provider_key.updated{set}`, `models.updated`, tier self-heal |
 | `DELETE /provider-keys/{provider}` | — | 204 | 400 `invalid_provider`; 404 `not_found`; 500 `key_mutation_failed` | `provider_key.updated{removed}`, `models.updated`, tier self-heal |
-| `POST /provider-keys/{provider}/discover` | — | 200 `{changed}` (waits for the provider) | 400 `invalid_provider` · `discovery_unsupported`; 404 `not_found` (no key); 502 `discovery_failed` | `models.updated` if changed |
+| `POST /provider-keys/{provider}/discover` | — | 200 `{changed}` (waits for the provider and the self-heal) | 400 `invalid_provider` · `discovery_unsupported`; 404 `not_found` (no key); 502 `discovery_failed` | `models.updated` if changed, tier self-heal |
 | `GET /provider-keys/{provider}/models` | — | 200 `{provider, discovery, discovered_at, models:[{id, label, hidden, listed, new, retired}]}` | 400 `invalid_provider` | |
 | `PUT /provider-keys/{provider}/models` | `{hide?, show?}` (≤5,000 ids total) | 200 checklist | 400 `invalid_provider` · `unknown_model` · `invalid_body` | `models.updated` |
 
@@ -730,14 +730,14 @@ Applies to HTTP integrations, `/test`, remote MCP (transport, discovery, registr
 | `jev` key | Backs tool approval, not models |
 | Moonshot | Routes through the OpenAI adapter with the `moonshot` key |
 | Order of `GET /models` | Built-in registry (newest mainline first), then discovered-only, then custom. Hidden models are omitted unless a tier names them; they stay dispatchable. Operator `[models.*]` entries are not listed |
-| Discovery | In the background, on startup and key POST |
+| Discovery | In the background, on startup and after a key POST. Every other running canvas also lists again once it reads the new key: on its next request or dispatcher scan |
 | Discovery: `anthropic` | Bare ids; records input modalities for the listing's base URL |
 | Discovery: `deepseek` | `deepseek::<model>`; records input modalities likewise |
 | Discovery: `gemini` | `gemini::<model>`, agent-capable lines, Gemma ≥4 |
 | Discovery: `openai` | One row per agent-capable id: bare `<model>` when Responses serves it (GPT-5 and later, `-codex`, `-pro`), else `openai::<model>` |
-| Older OpenAI ids | `openai::<model>` and `openai_resp::<model>` keep resolving to their own endpoint, and stay listed while a tier, live agent, scout or approval judge names them |
+| Older OpenAI ids | `openai::<model>` and `openai_resp::<model>` keep resolving to their own endpoint, and stay listed while a tier, live agent, scout or approval judge names them. When a custom provider or a Codex sign-in registers `openai_resp::<model>`, pins to it and its input-modality override move to the id in the row above, on the same API key |
 | Discovery: new ids | Get `source: "discovered"`; ids matching a built-in (exactly or as `<genai_name>-YYYYMMDD`) only add token limits |
-| Discovery: refresh | Success replaces that provider's slice; failure keeps the last set (persisted) |
+| Discovery: refresh | Success replaces that provider's slice; failure keeps the last set (persisted). A background failure with nothing listed yet is retried once, after 30 s |
 | Discovery: owned names | Operator-entry and DB custom-provider names are not advertised as native |
 | Checklist | `listed` = in the latest result; `new` = first listed by the latest changing run; `retired` = listed earlier, not now; hidden ids are per canvas and survive catalog churn |
 | Modality override | Per canvas, keyed by `genai_name`; beats provider reports and the built-in table; `true` for a modality the wire cannot carry → `unsupported_modality`; an all-automatic body deletes it |
@@ -760,10 +760,13 @@ Applies to HTTP integrations, `/test`, remote MCP (transport, discovery, registr
 | Tier models | Must resolve (built-in id, operator entry, built-in `genai_name`, or `<wire_protocol>::<model_id>` of a custom provider). All fields validate before one transaction writes |
 | Efforts | Must be in the tier model's `reasoning_efforts` (`null` iff `[]`), never clamped. A model change without an effort keeps a supported one, else picks `medium`, else the lower-middle non-`off` level |
 | Agent effort `null` | No model → default tier's effort; a tier's model → that tier's effort (default tier wins ties); other models → their middle level |
-| Self-heal | On startup and after every key or custom-provider change, for tiers without a usable key; never touches tiers that dispatch |
-| Self-heal: order | Config default, else the first keyed, unhidden built-in, then a keyed custom model, preferring a matching `tier_hint` |
-| Self-heal: event | Tier events carry `set_by_user_id: "system"` |
-| Removed Claude account | Pins to it stay unavailable; repoint them |
+| Self-heal | On startup, after every key, sign-in or custom-provider change, and after every discovery run, the one at startup included. Changes to other saved credentials can trigger it too. Every running canvas heals its own tiers. Moves only tiers without a usable key or whose model was removed, `saturn.toml [tiers]` entries included; never touches other tiers |
+| Self-heal: removed model | A tier whose model was deleted or left its provider's listing returns to its config default first, then heals if that cannot dispatch either |
+| Self-heal: provider | All broken tiers move to one keyed provider: one that already backs a working tier, else the first of built-in providers (registry order), custom providers (oldest first), discovered-only providers (`openai`). An expired Codex sign-in is skipped |
+| Self-heal: model | That provider's first unhidden model with the tier's `tier_hint`, else its first. No candidate → the tier stays and agents error with the missing key or the removed provider |
+| Self-heal: discovered models | Used when the provider has no unhidden built-in; size and version are judged by name. Specialised models (such as `-codex` and `-pro`) are never picked |
+| Self-heal: event | Tier events carry `set_by_user_id: "system"` and name the provider the tier moved to. A move off the Codex sign-in onto an API key says so: that key is billed instead of the subscription |
+| Removed Claude account | Agent pins to it stay unavailable; repoint them. Tiers self-heal |
 
 ### Context overrides
 
@@ -807,7 +810,8 @@ Applies to HTTP integrations, `/test`, remote MCP (transport, discovery, registr
 | `api_key` | Encrypted, never returned (`has_key` only) |
 | `model_id`, batch | No `::` in `model_id`. Batch is all-or-nothing; errors start with `"<id>: …"` |
 | `managed_by` (e.g. `codex`) | A sign-in owns the row; edits get `409 provider_managed` |
-| Every change | Rebuilds model routing, emits `models.updated`, and runs tier self-heal. Removal unpins agents and tiers that named the model |
+| Every change | Rebuilds model routing, emits `models.updated`, and runs tier self-heal. Removal unpins agents and tiers that named the model and stops turns running on it, on every canvas |
+| Removed names | Dispatch refuses them until a provider registers them again; they never fall back to the wire's own API key. Exception: names key discovery lists itself (`gemini::…`, `openai::<OpenAI chat model>`) |
 | Test and discover | `GET {base_url}models` (bearer key), OpenAI-shaped `{"data":[{"id"}]}`, ≤8 MB, connection pinned. Discover supports `openai`/`openai_resp` only and registers nothing |
 | `discovery` | `{discovered_at, models, new_models, retired}`, per canvas, bound to the `base_url` it was listed from |
 | Listed modalities | Apply to that provider's registered models. Read from `architecture.input_modalities`, `input_modalities`, Anthropic `capabilities`, Mistral `capabilities.vision`, Moonshot `supports_image_in` |
@@ -827,10 +831,11 @@ Applies to HTTP integrations, `/test`, remote MCP (transport, discovery, registr
 | Availability | Routes exist only when the launcher sets `SATURN_SELFHOST__CODEX_OAUTH`; otherwise 404 |
 | OpenAI redirect | Lands on `http://localhost:1455/auth/callback`, a temporary listener, not this API |
 | `complete` | For browsers not on the Saturn host; one use per login |
-| Success | Stores the token as a managed custom provider (`managed_by: "codex"`); a background loop refreshes it |
-| Catalog | A first login without one seeds `gpt-5.5`, `gpt-5.4`, `gpt-5.4-mini`; a failed fetch keeps the stored one |
+| Success | Stores the token as a managed custom provider (`managed_by: "codex"`); a background loop refreshes it. Each sign-in replaces `account_id` and `plan` |
+| Two accounts | The subscription's `openai_resp::<slug>`, labelled `<slug> (Codex)`, and the API key's `<slug>` are separate models. No sign-in, refresh or logout moves a pin or a running turn from one to the other |
+| Catalog | A first login without one seeds `gpt-5.5`, `gpt-5.4`, `gpt-5.4-mini`; a failed fetch keeps the stored one. A slug the account loses is a removed name (above) |
 | `needs_relogin` | A refresh was rejected (`codex.auth_invalidated`); dispatch fails until sign-in |
-| Logout | Removes the credential and provider, unpins agents and tiers on its models, stops agents mid-turn on them |
+| Logout | Removes the credential and provider; its models are removed names (above) |
 
 ### Web search
 

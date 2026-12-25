@@ -6,6 +6,7 @@
 //! revert); loader falls back to config defaults for missing/unresolvable data.
 
 use crate::common::{drain, test_app, test_app_authed, test_app_with_events, test_pool, Api};
+use crate::support::app_as;
 use axum::http::{Method, StatusCode};
 use saturn::config::Config;
 use saturn::db;
@@ -34,6 +35,36 @@ async fn loaded_tiers(pool: &sqlx::SqlitePool) -> saturn::config::ResolvedTiers 
     db::get_tier_settings(pool, &Config::default(), &Vec::new(), &Default::default())
         .await
         .unwrap()
+}
+
+/// A heal reads the tiers long before it writes them.
+#[tokio::test]
+async fn a_tier_write_waits_for_a_running_heal() {
+    let (api, state) = app_as(Config::default(), "operator").await;
+    let normal = format!("{TIER_MODELS}/normal");
+    for (method, uri, body) in [
+        (
+            Method::POST,
+            TIER_MODELS,
+            json!({"normal": "claude-sonnet-4-6"}),
+        ),
+        (Method::DELETE, &normal, Value::Null),
+        (Method::POST, DEFAULT_TIER, json!({"tier": "powerful"})),
+        (Method::POST, EFFORT, json!({"value": "high"})),
+    ] {
+        let before = tier_models(&api).await;
+        let running = state.last_heal.lock().await;
+        let mut write = Box::pin(api.call(method, uri, Some(body)));
+        let wait = std::time::Duration::from_millis(200);
+        let early = tokio::time::timeout(wait, &mut write).await;
+        assert!(early.is_err(), "{uri} did not wait");
+        let stored = loaded_tiers(&state.pool).await;
+        assert_eq!(before["normal"], stored.normal_alias, "{uri}");
+        assert_eq!(before["default_tier"], stored.default_tier, "{uri}");
+        drop(running);
+        write.await.is(StatusCode::NO_CONTENT);
+        assert_ne!(tier_models(&api).await, before, "{uri}");
+    }
 }
 
 /// Compile defaults from saturn.toml (concrete ids, no aliases); an

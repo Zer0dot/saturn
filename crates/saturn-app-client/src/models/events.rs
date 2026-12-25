@@ -396,6 +396,12 @@ pub enum SseEvent {
         tier: String,
         #[serde(default)]
         model: Option<String>,
+        /// Provider a self-heal moved the tier to.
+        #[serde(default)]
+        provider_name: Option<String>,
+        /// The self-heal moved the tier off the Codex sign-in, onto an API key.
+        #[serde(default)]
+        from_sign_in: bool,
         #[serde(default)]
         set_by_user_id: String,
     },
@@ -691,16 +697,20 @@ mod tests {
 
     #[test]
     fn settings_tier_models_updated_deserializes_server_tag() {
-        let json = r#"{"type":"settings_tier_models_updated","tier":"cheap","model":"haiku","set_by_user_id":"u1"}"#;
+        let json = r#"{"type":"settings_tier_models_updated","tier":"cheap","model":"haiku","provider_name":"Anthropic","from_sign_in":true,"set_by_user_id":"system"}"#;
         match serde_json::from_str::<SseEvent>(json).unwrap() {
             SseEvent::TierModelsUpdated {
                 tier,
                 model,
+                provider_name,
+                from_sign_in,
                 set_by_user_id,
             } => {
                 assert_eq!(tier, "cheap");
                 assert_eq!(model.as_deref(), Some("haiku"));
-                assert_eq!(set_by_user_id, "u1");
+                assert_eq!(provider_name.as_deref(), Some("Anthropic"));
+                assert!(from_sign_in);
+                assert_eq!(set_by_user_id, "system");
             }
             other => panic!("wrong variant: {other:?}"),
         }
@@ -812,9 +822,16 @@ mod tests {
     fn settings_tier_models_updated_delete_path_has_null_model() {
         let json = r#"{"type":"settings_tier_models_updated","tier":"powerful","model":null,"set_by_user_id":"u1"}"#;
         match serde_json::from_str::<SseEvent>(json).unwrap() {
-            SseEvent::TierModelsUpdated { tier, model, .. } => {
+            SseEvent::TierModelsUpdated {
+                tier,
+                model,
+                provider_name,
+                from_sign_in,
+                ..
+            } => {
                 assert_eq!(tier, "powerful");
                 assert_eq!(model, None);
+                assert_eq!((provider_name, from_sign_in), (None, false));
             }
             other => panic!("wrong variant: {other:?}"),
         }

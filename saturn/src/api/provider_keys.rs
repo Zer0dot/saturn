@@ -16,6 +16,11 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, post};
 use axum::Json;
 use std::future::Future;
+use std::time::Duration;
+use tokio::task::JoinHandle;
+
+/// Bridges a brief outage or a runtime that starts before its network.
+const LISTING_RETRY: Duration = Duration::from_secs(30);
 
 static KEY_MUTATION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -110,23 +115,74 @@ async fn set_provider_key(
     db::upsert_system_provider_key(&state.pool, &state.credential_key, provider, &value).await?;
     write(&state.provider_keys).set(provider, value.clone());
     publish_key_change(&state, provider, "set", user_id).await;
-
-    // Fire-and-forget discovery; a failed refresh keeps the persisted set.
-    if let Some(url) = crate::model_discovery::discovery_url(&state.config, provider) {
-        let url = url.to_string();
-        tokio::spawn(async move {
-            let _ = crate::model_discovery::refresh_provider_models(
-                &state.pool,
-                provider,
-                &url,
-                &value,
-                &state.discovered_models,
-                &state.events,
-            )
-            .await;
-        });
-    }
+    // A store reload may have dropped the key from memory meanwhile.
+    list_in_background(&state, provider, value, LISTING_RETRY);
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Lists the models of every provider with a key again, in the background.
+pub fn refresh_model_listings(state: &AppState) {
+    for &provider in crate::model_discovery::DISCOVERY_PROVIDERS {
+        refresh_model_listing(state, provider);
+    }
+}
+
+/// Lists `provider`'s models again in the background, if it has a key.
+pub(crate) fn refresh_model_listing(state: &AppState, provider: ProviderName) {
+    if let Some(key) = saved_key(state, provider) {
+        list_in_background(state, provider, key, LISTING_RETRY);
+    }
+}
+
+/// Runs `refresh_listing`, once more after `retry` if it failed while none of
+/// the provider's models are listed: nothing else would ask again.
+fn list_in_background(state: &AppState, provider: ProviderName, key: String, retry: Duration) {
+    let Some(first) = refresh_listing(state, provider, key.clone()) else {
+        return;
+    };
+    let state = state.clone();
+    tokio::spawn(async move {
+        if matches!(first.await, Ok(Ok(_))) {
+            return;
+        }
+        tokio::time::sleep(retry).await;
+        let listed = read(&state.discovered_models)
+            .iter()
+            .any(|model| model.provider == provider);
+        if !listed && saved_key(&state, provider).as_ref() == Some(&key) {
+            refresh_listing(&state, provider, key);
+        }
+    });
+}
+
+fn saved_key(state: &AppState, provider: ProviderName) -> Option<String> {
+    let keys = read(&state.provider_keys);
+    keys.get(provider).map(String::from)
+}
+
+/// Lists `provider`'s models with `key`, then heals tiers; a failed listing
+/// keeps the last set. `None` without an endpoint. The task outlives its
+/// caller: a dropped request must not skip the heal.
+fn refresh_listing(
+    state: &AppState,
+    provider: ProviderName,
+    key: String,
+) -> Option<JoinHandle<Result<bool, String>>> {
+    let url = crate::model_discovery::discovery_url(&state.config, provider)?.to_string();
+    let state = state.clone();
+    Some(tokio::spawn(async move {
+        let refreshed = crate::model_discovery::refresh_provider_models(
+            &state.pool,
+            provider,
+            &url,
+            &key,
+            &state.discovered_models,
+            &state.events,
+        )
+        .await;
+        super::heal_broken_tiers(&state).await;
+        refreshed
+    }))
 }
 
 /// Emits the key change plus `models.updated` (dispatchability moved), then heals tiers.
@@ -156,28 +212,23 @@ async fn discover_provider_models(
     Path(provider): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let parsed = parse_provider(&provider)?;
-    let Some(url) = crate::model_discovery::discovery_url(&state.config, parsed) else {
+    if !crate::model_discovery::supports_discovery(parsed) {
         return Err(ApiError::bad_request(
             "discovery_unsupported",
             format!("'{}' has no model-discovery endpoint", provider),
         ));
-    };
-    let Some(key) = read(&state.provider_keys).get(parsed).map(str::to_string) else {
+    }
+    let key = saved_key(&state, parsed);
+    let Some(refresh) = key.and_then(|key| refresh_listing(&state, parsed, key)) else {
         return Err(ApiError::not_found(
             "not_found",
             format!("no provider key set for '{}'", provider),
         ));
     };
-    let changed = crate::model_discovery::refresh_provider_models(
-        &state.pool,
-        parsed,
-        url,
-        &key,
-        &state.discovered_models,
-        &state.events,
-    )
-    .await
-    .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, "discovery_failed", e))?;
+    let changed = refresh
+        .await
+        .unwrap_or_else(|e| Err(format!("discovery failed: {e}")))
+        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, "discovery_failed", e))?;
     Ok(Json(serde_json::json!({ "changed": changed })))
 }
 
@@ -219,9 +270,11 @@ async fn remove_provider_key(
 mod tests {
     use super::*;
     use crate::credentials::CredentialKey;
+    use crate::model_discovery::DiscoveredModel;
     use crate::provider_keys::ProviderKeys;
     use std::sync::{Arc, RwLock};
     use tokio::sync::oneshot;
+    use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
 
     async fn cancellation_interleaving(delete: bool) {
         let pool = crate::test_support::pool().await;
@@ -290,6 +343,56 @@ mod tests {
         let expected = if delete { None } else { Some("second") };
         assert_eq!(persisted.get(ProviderName::Groq), expected);
         assert_eq!(keys.read().unwrap().get(ProviderName::Groq), expected);
+    }
+
+    #[tokio::test]
+    async fn a_failed_first_listing_is_retried_once_while_its_key_is_saved() {
+        const OPENAI: ProviderName = ProviderName::OpenAI;
+        let retry = Duration::from_millis(100);
+        for (failures, seeded, key_kept, requests, listed) in [
+            (0, false, true, 1, true),
+            (1, false, true, 2, true),
+            (9, false, true, 2, false),
+            (1, false, false, 1, false),
+            (9, true, true, 1, true),
+        ] {
+            let server = MockServer::start().await;
+            if failures > 0 {
+                let outage = Mock::given(method("GET")).respond_with(ResponseTemplate::new(503));
+                outage.up_to_n_times(failures).mount(&server).await;
+            }
+            let models = serde_json::json!({ "data": [{ "id": "gpt-6.2-sol" }] });
+            let listing = ResponseTemplate::new(200).set_body_json(models);
+            Mock::given(method("GET"))
+                .respond_with(listing)
+                .mount(&server)
+                .await;
+            let mut state = crate::api::demos::app_state().await;
+            let mut config = (*state.config).clone();
+            config.discovery.openai_models_url = server.uri();
+            state.config = Arc::new(config);
+
+            if seeded {
+                write(&state.discovered_models).push(DiscoveredModel {
+                    id: "gpt-6-luna".into(),
+                    provider: OPENAI,
+                    display_name: String::new(),
+                    max_input_tokens: None,
+                    max_output_tokens: None,
+                    supports_thinking: None,
+                });
+            }
+            write(&state.provider_keys).set(OPENAI, "sk-new".into());
+            list_in_background(&state, OPENAI, "sk-new".into(), retry);
+            if !key_kept {
+                write(&state.provider_keys).set(OPENAI, "sk-newer".into());
+            }
+            tokio::time::sleep(retry * 10).await;
+            let received = server.received_requests().await.unwrap().len();
+            let case = format!("{failures} failures, seeded: {seeded}, kept: {key_kept}");
+            assert_eq!(received, requests, "{case}");
+            assert_eq!(!read(&state.discovered_models).is_empty(), listed);
+        }
     }
 
     #[tokio::test]

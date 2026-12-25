@@ -566,9 +566,7 @@ pub async fn fetch_deepseek_listing(base_url: &str, api_key: &str) -> Result<Fet
     Ok(out)
 }
 
-/// Catalog id for an OpenAI-listed model, or `None` when it cannot back an
-/// agent. An id genai sends to Responses stays bare: `openai_resp::` names
-/// belong to the Codex sign-in. Any other bare id could dispatch to Ollama.
+/// Catalog id for an OpenAI-listed model; `None` if it cannot back an agent.
 fn openai_catalog_id(id: &str) -> Option<String> {
     const NON_AGENT_MARKERS: &[&str] = &[
         "whisper",
@@ -602,11 +600,11 @@ fn openai_catalog_id(id: &str) -> Option<String> {
     if NON_AGENT_MARKERS.iter().any(has) || segments[1..].contains("-chat-") {
         return None;
     }
-    if crate::config::uses_openai_responses(id) {
-        return Some(id.to_string());
-    }
     // Lines only Responses serves would be dead rows on Chat.
-    (!["codex", "pro"].iter().any(has)).then(|| format!("openai::{id}"))
+    if ["codex", "pro"].iter().any(has) && !crate::config::uses_openai_responses(id) {
+        return None;
+    }
+    Some(crate::config::openai_key_name(id))
 }
 
 /// OpenAI models from `base_url` (one unpaginated request), one row per id.
@@ -832,36 +830,6 @@ async fn record_discovery(
         return false;
     }
     changed
-}
-
-/// Seed the shared store from the persisted blob, then spawn a background
-/// refresh for every discovery-capable provider that has a key.
-pub async fn init_discovered_models(
-    pool: &SqlitePool,
-    config: &crate::config::Config,
-    provider_keys: &Arc<RwLock<crate::provider_keys::ProviderKeys>>,
-    events: &EventBus,
-) -> Result<Arc<RwLock<DiscoveredModels>>, sqlx::Error> {
-    let store = Arc::new(RwLock::new(crate::db::get_discovered_models(pool).await?));
-    for &provider in DISCOVERY_PROVIDERS {
-        let Some(url) = discovery_url(config, provider) else {
-            continue;
-        };
-        let key = provider_keys
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(provider)
-            .map(str::to_string);
-        let Some(key) = key else { continue };
-        let pool = pool.clone();
-        let url = url.to_string();
-        let store = store.clone();
-        let events = events.clone();
-        tokio::spawn(async move {
-            let _ = refresh_provider_models(&pool, provider, &url, &key, &store, &events).await;
-        });
-    }
-    Ok(store)
 }
 
 #[cfg(test)]

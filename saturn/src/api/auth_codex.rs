@@ -283,16 +283,8 @@ pub async fn logout_for_test(state: &AppState) {
 async fn sign_out(state: &AppState) -> Result<(), sqlx::Error> {
     // Before the delete, so a callback mid-exchange cannot store afterwards.
     state.codex_login.begin_sign_out();
-    let models = super::custom_providers::codex_model_names(state);
     db::delete_codex_login(&state.pool, MANAGED_BY).await?;
-    // Deny late-starting turns before signaling the registered ones.
-    oauth_common::publish_models(state, true).await?;
-    crate::interrupt::signal_models(
-        &state.interrupt_map,
-        &models,
-        crate::interrupt::InterruptCause::OperatorStop,
-    );
-    Ok(())
+    oauth_common::publish_models(state, true).await
 }
 
 /// Binds the callback listener on the one port OpenAI's registration accepts.

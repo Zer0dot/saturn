@@ -5,8 +5,10 @@ mod common;
 use axum::http::{Method, StatusCode};
 use codex::*;
 use common::{agent_row, exec, scalar, test_app_with_config, test_app_with_config_and_state, Api};
-use saturn::config::Config;
+use genai::resolver::AuthData;
+use saturn::config::{Config, ModelOverridesMap};
 use saturn::db;
+use saturn::model_discovery::DiscoveredModel;
 use saturn::provider_keys::ProviderName;
 use serde_json::json;
 use sqlx::SqlitePool;
@@ -125,6 +127,7 @@ async fn logout_drops_the_credential_its_models_and_every_pin_naming_them() {
         set_setting(&pool, key, GPT55).await;
     }
     pin_skill(&pool, GPT55).await;
+    settle(&pool).await;
 
     logout(&api).await;
 
@@ -136,8 +139,9 @@ async fn logout_drops_the_credential_its_models_and_every_pin_naming_them() {
         providers.is_empty(),
         "logout must remove the managed provider row too"
     );
-    let overrides = overrides(&pool, true).await;
-    assert!(overrides.is_empty(), "its models must stop dispatching");
+    let served = overrides(&pool, true).await;
+    assert!(served.is_empty(), "its models must stop dispatching");
+    assert_refused(&settle(&pool).await.0, GPT55);
     let agent = agent_row(&pool, &pinned).await;
     assert_eq!(
         agent.model, None,
@@ -327,6 +331,28 @@ async fn a_refresh_save_keeps_the_stored_catalog_and_identity() {
     let auth = codex_auth(&pool).await.unwrap();
     assert_eq!(auth.account_id.as_deref(), Some("acct-1"));
     assert_eq!(auth.plan.as_deref(), Some("plus"));
+}
+
+/// An id_token may lack the account claims; the first account's id must not
+/// describe the second one's token.
+#[tokio::test]
+async fn a_second_sign_in_never_inherits_the_first_account() {
+    let pool = common::test_pool().await;
+    let dispatch = async || {
+        let entry = overrides(&pool, true).await.remove(0).1;
+        (entry.resolved_key.unwrap(), entry.account_id)
+    };
+    seed_connected(&pool, &["gpt-5.5"]).await;
+    seed_refresh(&pool, None).await;
+    let first = ("access-token".into(), Some("acct-1".into()));
+    assert_eq!(dispatch().await, first);
+
+    let mut second = Login::sign_in("second-token", "second-refresh", &["gpt-5.5"]);
+    (second.account, second.plan) = (None, None);
+    second.seed(&pool).await;
+    assert_eq!(dispatch().await, ("second-token".into(), None));
+    let auth = codex_auth(&pool).await.unwrap();
+    assert_eq!((auth.account_id, auth.plan), (None, None));
 }
 
 /// Collision filtering that empties a non-empty refreshed catalog must abort
@@ -575,6 +601,226 @@ async fn removing_one_model_unpins_agents_but_not_the_second_layer() {
     assert_eq!(layer.model, gone);
 }
 
+async fn settle(pool: &SqlitePool) -> (ModelOverridesMap, db::SettledPins) {
+    db::settle_model_overrides(pool, &common::test_credential_key(), &config(true))
+        .await
+        .unwrap()
+}
+
+#[track_caller]
+fn assert_refused(overrides: &ModelOverridesMap, name: &str) {
+    let entry = &overrides[name];
+    assert!(entry.deny && entry.retired, "{name}");
+    assert_eq!(entry.resolved_key, None, "{name}");
+}
+
+const AGENT_PINS: [&str; 4] = [
+    "model",
+    "skill_scout_model",
+    "tool_scout_model",
+    "approval_scout_model",
+];
+const SETTING_PINS: [&str; 6] = [
+    "tier_cheap",
+    "tier_normal",
+    "tier_powerful",
+    "skill_scout_model",
+    "tool_scout_model",
+    "approval_scout_model",
+];
+
+/// Everything a model name can be pinned to on one canvas, the skill last.
+async fn pins(pool: &SqlitePool, agent: &str) -> Vec<Option<String>> {
+    let mut pins = Vec::new();
+    for column in AGENT_PINS {
+        let sql = format!("SELECT {column} FROM agents WHERE id = ?");
+        pins.push(scalar(pool, &sql, &[agent]).await);
+    }
+    for key in SETTING_PINS {
+        pins.push(setting(pool, key).await);
+    }
+    pins.push(Some(judge(pool).await));
+    let skill = "SELECT model FROM skills WHERE name = 'pinned-skill'";
+    pins.push(scalar(pool, skill, &[]).await);
+    pins
+}
+
+/// The model the second approval judge is pinned to.
+async fn judge(pool: &SqlitePool) -> String {
+    let layer = saturn::approval::load_second_layer(pool).await.unwrap();
+    layer.model.as_str().to_string()
+}
+
+async fn pin_judge(pool: &SqlitePool, model: &str) {
+    let layer = json!({"enabled": true, "model": model}).to_string();
+    set_setting(pool, saturn::approval::SECOND_LAYER_KEY, &layer).await;
+}
+
+async fn pin_all(pool: &SqlitePool, model: &str) -> String {
+    let title = uuid::Uuid::new_v4().to_string();
+    let agent = pinned_agent(pool, &title, model).await;
+    for column in AGENT_PINS {
+        let sql = format!("UPDATE agents SET {column} = ? WHERE id = ?");
+        exec(pool, &sql, &[model, &agent]).await;
+    }
+    for key in SETTING_PINS {
+        set_setting(pool, key, model).await;
+    }
+    pin_judge(pool, model).await;
+    exec(pool, "DELETE FROM skills", &[]).await;
+    pin_skill(pool, model).await;
+    agent
+}
+
+/// The skill keeps its model: no dispatch reads it, and canvases share it.
+#[tokio::test]
+async fn a_sign_in_moves_api_key_pins_to_the_keys_own_name_once() {
+    for (slug, own_name) in [("gpt-5.5", "gpt-5.5"), ("gpt-4o", "openai::gpt-4o")] {
+        let pool = common::test_pool().await;
+        settle(&pool).await;
+        let codex = format!("openai_resp::{slug}");
+        let agent = pin_all(&pool, &codex).await;
+        let images = saturn::media_capabilities::Modalities {
+            image: Some(true),
+            ..Default::default()
+        };
+        db::set_modality_override(&pool, &codex, images)
+            .await
+            .unwrap();
+        seed_connected(&pool, &[slug]).await;
+
+        let (overrides, settled) = settle(&pool).await;
+        assert!(settled.changed && settled.judge_repinned);
+        assert!(settled.rerouted.contains(&codex));
+        assert!(settled.repinned.contains_key(&agent));
+        assert!(settled.released.is_empty());
+        assert_eq!(
+            overrides[&codex].resolved_key.as_deref(),
+            Some("access-token")
+        );
+        let mut expected = vec![Some(own_name.to_string()); 11];
+        expected.push(Some(codex.clone()));
+        assert_eq!(pins(&pool, &agent).await, expected);
+        let modalities = db::get_modality_overrides(&pool).await.unwrap();
+        assert_eq!(modalities, [(own_name.to_string(), images)].into());
+
+        // From here on the same name means the subscription.
+        let chosen = pin_all(&pool, &codex).await;
+        seed_refresh(&pool, Some(&[slug, "gpt-6"])).await;
+        let (_, settled) = settle(&pool).await;
+        assert!(settled.changed && !settled.judge_repinned);
+        assert_eq!(settled.rerouted, ["openai_resp::gpt-6".into()].into());
+        assert_eq!(pins(&pool, &chosen).await, vec![Some(codex.clone()); 12]);
+        assert!(!settle(&pool).await.1.changed);
+    }
+}
+
+/// Two providers can each serve a model called `gpt-4o`; the pin follows
+/// neither of them.
+#[tokio::test]
+async fn a_moved_pin_never_lands_on_a_gateway() {
+    let pool = common::test_pool().await;
+    let gateway = user_provider(&pool, "openai", "sk-gateway").await;
+    user_model(&pool, &gateway, "gpt-4o", "Gateway").await;
+    settle(&pool).await;
+    let agent = pinned_agent(&pool, "Pinned", "openai_resp::gpt-4o").await;
+    pin_judge(&pool, "openai_resp::gpt-4o").await;
+    seed_connected(&pool, &["gpt-4o"]).await;
+    assert!(settle(&pool).await.1.judge_repinned);
+    assert_eq!(agent_model(&pool, &agent).await, None);
+    assert_eq!(judge(&pool).await, "removed::openai_resp::gpt-4o");
+}
+
+/// An operator entry keeps its own name and key, whoever registers it too.
+#[tokio::test]
+async fn a_provider_cannot_claim_a_name_the_operator_configured() {
+    let pool = common::test_pool().await;
+    let mut config = config(true);
+    let entry = json!({"adapter": "openai_resp", "model_name": "gpt-5.5"});
+    let entry = serde_json::from_value(entry).unwrap();
+    config.models.insert("mine".into(), entry);
+    let key = common::test_credential_key();
+    db::settle_model_overrides(&pool, &key, &config)
+        .await
+        .unwrap();
+    let agent = pinned_agent(&pool, "Pinned", GPT55).await;
+    seed_connected(&pool, &["gpt-5.5"]).await;
+
+    let settled = db::settle_model_overrides(&pool, &key, &config).await;
+    assert!(settled.unwrap().1.rerouted.is_empty());
+    assert_eq!(agent_model(&pool, &agent).await.as_deref(), Some(GPT55));
+}
+
+/// Nothing recorded who owned the names before, so today's owner keeps them.
+#[tokio::test]
+async fn a_first_load_leaves_pins_alone() {
+    let pool = common::test_pool().await;
+    seed_connected(&pool, &["gpt-5.5"]).await;
+    let agent = pinned_agent(&pool, "Pinned", GPT55).await;
+    let (_, settled) = settle(&pool).await;
+    assert!(!settled.changed && settled.rerouted.is_empty());
+    assert_eq!(agent_model(&pool, &agent).await.as_deref(), Some(GPT55));
+}
+
+/// A name the API key's own catalog or a built-in also uses must keep working
+/// once a provider that shared it is gone; any other would bill the key. The
+/// approval judge keeps a name only while it still means the same account.
+#[tokio::test]
+async fn only_names_the_api_key_does_not_list_are_refused_after_a_removal() {
+    for (wire, model, refused, judge_keeps) in [
+        ("openai_resp", "gpt-5.5", true, true),
+        ("openai", "vendor-2", true, true),
+        ("openai", "gpt-4o", false, false),
+        ("openai", "chat-latest", false, false),
+        ("openai", "kimi-k2.6", false, true),
+        ("gemini", "gemini-3-pro", false, false),
+    ] {
+        let pool = common::test_pool().await;
+        let listed = DiscoveredModel {
+            id: "openai::chat-latest".into(),
+            provider: ProviderName::OpenAI,
+            display_name: "chat-latest".into(),
+            max_input_tokens: None,
+            max_output_tokens: None,
+            supports_thinking: None,
+        };
+        db::set_discovered_models(&pool, &vec![listed])
+            .await
+            .unwrap();
+        let builtin = settle(&pool).await.0;
+        let id = user_provider(&pool, wire, "sk-vendor").await;
+        user_model(&pool, &id, model, model).await;
+        settle(&pool).await;
+        let name = format!("{wire}::{model}");
+        pin_judge(&pool, &name).await;
+        db::delete_provider_with_credential(&pool, &id)
+            .await
+            .unwrap();
+
+        let route = |models: &ModelOverridesMap| {
+            let entry = models.get(&name);
+            entry.map(|o| (o.deny, o.resolved_key.clone(), o.byok_provider))
+        };
+        for _ in 0..2 {
+            let (overrides, _) = settle(&pool).await;
+            if refused {
+                assert_refused(&overrides, &name);
+            } else {
+                assert_eq!(route(&overrides), route(&builtin), "{name}");
+            }
+        }
+        let removed = format!("removed::{name}");
+        let kept = if judge_keeps { &name } else { &removed };
+        assert_eq!(&judge(&pool).await, kept);
+        if refused {
+            let heir = provider(&pool, "heir", EXAMPLE_URL, wire, Some("sk-heir")).await;
+            user_model(&pool, &heir, model, model).await;
+            assert!(settle(&pool).await.1.judge_repinned);
+            assert_eq!(judge(&pool).await, removed);
+        }
+    }
+}
+
 /// Changing the wire protocol renames every genai_name the provider offers;
 /// the old names must not stay pinned.
 #[tokio::test]
@@ -624,9 +870,9 @@ async fn logout_refreshes_the_live_tier_snapshot() {
 }
 
 /// A tier- or default-routed turn has no `agents.model` pin, so logout must
-/// find it by the model the turn resolved; the name then reverts to BYOK.
+/// find it by the model the turn resolved; the name never reverts to BYOK.
 #[tokio::test]
-async fn logout_stops_tier_routed_turns_and_restores_byok_key() {
+async fn logout_stops_tier_routed_turns_and_refuses_the_name() {
     let (app, state) = test_app_with_config_and_state(config(true)).await;
     let api = Api::login(&app, "test_user").await;
     seed_connected(&state.pool, &["gpt-5.5"]).await;
@@ -653,11 +899,11 @@ async fn logout_stops_tier_routed_turns_and_restores_byok_key() {
     for _ in 0..2 {
         logout(&api).await;
         let target = client.resolve_service_target(GPT55).await.unwrap();
-        assert_eq!(
-            target.auth.single_key_value().ok(),
-            Some("byok-private".to_string()),
-            "a signed-out Codex name falls back to the BYOK key"
+        assert!(
+            matches!(target.auth, AuthData::None),
+            "a signed-out Codex name must not spend the BYOK key"
         );
+        assert_refused(&state.models_overrides.read().unwrap(), GPT55);
     }
     assert_eq!(
         *rx.borrow(),

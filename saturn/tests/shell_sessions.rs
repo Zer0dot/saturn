@@ -241,7 +241,9 @@ async fn cancelled_admission_has_no_command_side_effect_before_runtime_handoff()
         .is_err());
     drop(fence);
     assert!(!marker.exists());
-    // Positive control: the same admitted command really can create the marker.
+    // Positive control: the same admitted command creates the marker, though
+    // it may yield first.
     rig.run(&owner, "bash", touch).await.ok();
-    assert!(marker.exists());
+    let ran = || async { marker.exists() };
+    wait_until("the command runs", common::WAIT_DEADLINE, ran).await;
 }

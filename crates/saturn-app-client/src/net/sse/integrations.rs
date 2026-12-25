@@ -118,12 +118,7 @@ fn gated_refetch<S, T, Fut>(
     });
 }
 
-pub(super) fn handle_tier_models_updated(
-    ctx: SseSignals,
-    tier: String,
-    model: Option<String>,
-    set_by_user_id: String,
-) {
+pub(super) fn handle_tier_models_updated(ctx: SseSignals, event: &SseEvent) {
     let SseSignals {
         tier_models,
         mut toasts,
@@ -131,7 +126,7 @@ pub(super) fn handle_tier_models_updated(
     } = ctx;
     // Surface heal re-points: a system-attributed change is never an echo of
     // this client's own settings POST, so the toast can't self-notify.
-    if let Some(msg) = tier_heal_notice(&tier, model.as_deref(), &set_by_user_id) {
+    if let Some(msg) = tier_heal_notice(event) {
         toasts.write().push(crate::models::ToastKind::Info, msg);
     }
     gated_refetch(
@@ -203,14 +198,29 @@ pub(super) fn handle_web_search_updated(ctx: SseSignals) {
 
 /// Toast copy for a tier-heal re-point. `None` for user-attributed changes
 /// (the settings UI already reflects those) or a model-less payload.
-fn tier_heal_notice(tier: &str, model: Option<&str>, set_by_user_id: &str) -> Option<String> {
+fn tier_heal_notice(event: &SseEvent) -> Option<String> {
+    let SseEvent::TierModelsUpdated {
+        tier,
+        model: Some(model),
+        provider_name,
+        from_sign_in,
+        set_by_user_id,
+    } = event
+    else {
+        return None;
+    };
     if set_by_user_id != "system" {
         return None;
     }
-    let model = model?;
-    Some(format!(
-        "{tier} tier auto-switched to {model} — its previous model can no longer dispatch"
-    ))
+    let provider = provider_name.as_deref();
+    let on = provider.map_or(String::new(), |name| format!(" on {name}"));
+    let why = if *from_sign_in {
+        let key = provider.map_or("an API key".into(), |name| format!("your {name} API key"));
+        format!("it now bills {key}, not your ChatGPT sign-in")
+    } else {
+        "its previous model can no longer dispatch".into()
+    };
+    Some(format!("{tier} tier auto-switched to {model}{on} — {why}"))
 }
 
 /// Start an authoritative status read. A monotonic ticket makes this the only
@@ -373,25 +383,53 @@ mod integration_detached_tests {
 
 #[cfg(test)]
 mod tier_heal_notice_tests {
-    use super::tier_heal_notice;
+    use super::*;
 
-    #[test]
-    fn system_repoint_toasts_with_tier_and_model() {
-        let msg = tier_heal_notice("normal", Some("openai::glm-5"), "system").unwrap();
-        assert!(msg.contains("normal"));
-        assert!(msg.contains("openai::glm-5"));
+    fn notice(fields: serde_json::Value) -> Option<String> {
+        let mut event = serde_json::json!({"type": "settings_tier_models_updated",
+            "tier": "normal", "model": "glm-5", "set_by_user_id": "system"});
+        let fields = fields.as_object().unwrap().clone();
+        event.as_object_mut().unwrap().extend(fields);
+        tier_heal_notice(&serde_json::from_value(event).unwrap())
     }
 
     #[test]
-    fn user_attributed_change_is_silent() {
+    fn a_heal_names_the_provider_and_the_key_that_replaces_a_sign_in() {
+        for (fields, expected) in [
+            (
+                serde_json::json!({}),
+                "normal tier auto-switched to glm-5 — its previous model can no longer dispatch",
+            ),
+            (
+                serde_json::json!({"provider_name": "OpenAI"}),
+                "normal tier auto-switched to glm-5 on OpenAI \
+                 — its previous model can no longer dispatch",
+            ),
+            (
+                serde_json::json!({"provider_name": "OpenAI", "from_sign_in": true}),
+                "normal tier auto-switched to glm-5 on OpenAI \
+                 — it now bills your OpenAI API key, not your ChatGPT sign-in",
+            ),
+            (
+                serde_json::json!({"from_sign_in": true}),
+                "normal tier auto-switched to glm-5 \
+                 — it now bills an API key, not your ChatGPT sign-in",
+            ),
+        ] {
+            assert_eq!(notice(fields).as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn a_user_change_or_a_payload_without_a_model_is_silent() {
         // Direct POST/DELETE echoes carry the acting user's id, never "system".
-        assert_eq!(tier_heal_notice("cheap", Some("kimi"), "u1"), None);
-        assert_eq!(tier_heal_notice("cheap", Some("kimi"), ""), None);
-    }
-
-    #[test]
-    fn model_less_payload_is_silent() {
-        assert_eq!(tier_heal_notice("cheap", None, "system"), None);
+        for silent in [
+            serde_json::json!({"set_by_user_id": "u1"}),
+            serde_json::json!({"set_by_user_id": ""}),
+            serde_json::json!({"model": null}),
+        ] {
+            assert_eq!(notice(silent), None);
+        }
     }
 }
 

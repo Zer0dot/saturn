@@ -281,7 +281,10 @@ fn boundary_excerpt(message: &ChatMessage, budget: usize) -> Option<ChatMessage>
     let original_tokens = count_history_tokens(std::slice::from_ref(message));
     let marker =
         format!("\n[BOUNDARY EXCERPT - remainder omitted; {original_tokens} tokens in full entry]");
-    let text = fit_suffix(&message_to_text(message), &marker, budget)?;
+    // The excerpt outlives the marker that keeps reasoning with its issuer.
+    let mut said = message.clone();
+    crate::reasoning::omit_reasoning(&mut said);
+    let text = fit_suffix(&message_to_text(&said), &marker, budget)?;
     Some(ChatMessage {
         role: message.role.clone(),
         content: MessageContent::from_text(text),

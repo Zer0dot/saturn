@@ -356,6 +356,12 @@ pub enum SystemEvent {
         model: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         effort: Option<String>,
+        /// Display name of the provider a heal moved the tier to.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider_name: Option<String>,
+        /// The heal moved the tier off the Codex sign-in, onto an API key.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        from_sign_in: bool,
         set_by_user_id: String,
     },
     /// The stored Codex credential latched `refresh_failed`.

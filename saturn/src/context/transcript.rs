@@ -66,18 +66,23 @@ fn json_len(value: &impl serde::Serialize) -> usize {
     serde_json::to_vec(value).map_or(usize::MAX, |json| json.len())
 }
 
-/// A message's cost as replayed for `provider`; no cost when replay drops it.
+/// The provider and destination binding that decide what replay keeps.
+pub(crate) type ReplayKey = (Option<ProviderName>, Option<String>);
+
+/// What one message costs as replayed for the current [`ReplayKey`].
 #[derive(Clone, Copy)]
-struct Replayed {
-    provider: Option<ProviderName>,
-    cost: Option<Cost>,
+enum Replayed {
+    Unmeasured,
+    Dropped,
+    Kept(Cost),
 }
 
 #[derive(Default)]
 pub(crate) struct Transcript {
     messages: Arc<Vec<ChatMessage>>,
     costs: Vec<Cost>,
-    replayed: Vec<Option<Replayed>>,
+    replayed: Vec<Replayed>,
+    replay_key: ReplayKey,
 }
 
 impl std::ops::Deref for Transcript {
@@ -116,7 +121,7 @@ impl Transcript {
 
     pub(crate) fn push(&mut self, message: ChatMessage) {
         self.costs.push(Cost::of(&message));
-        self.replayed.push(None);
+        self.replayed.push(Replayed::Unmeasured);
         Arc::make_mut(&mut self.messages).push(message);
     }
 
@@ -124,7 +129,7 @@ impl Transcript {
     pub(crate) fn set(&mut self, index: usize, message: ChatMessage, cost: Cost) {
         debug_assert_eq!(cost, Cost::of(&message), "stale cost for message {index}");
         self.costs[index] = cost;
-        self.replayed[index] = None;
+        self.replayed[index] = Replayed::Unmeasured;
         Arc::make_mut(&mut self.messages)[index] = message;
     }
 
@@ -134,7 +139,7 @@ impl Transcript {
         let result = edit(Arc::make_mut(&mut self.messages));
         let costs = |messages: &[ChatMessage]| messages.iter().map(Cost::of).collect();
         self.costs = super::measured(&self.messages, costs).await;
-        self.replayed = vec![None; self.costs.len()];
+        self.replayed = vec![Replayed::Unmeasured; self.costs.len()];
         result
     }
 
@@ -213,30 +218,35 @@ impl Transcript {
     }
 
     /// `ingress::check_request_accounting` of `request`, which was built from
-    /// this transcript by mapping each message through `replay` for
-    /// `provider`, appending the continuation turn and merging adjacent user
-    /// turns. Only merged and appended messages are measured here; a request
-    /// built any other way is recounted in full.
+    /// this transcript by mapping each message through `replay` for `key`,
+    /// appending the continuation turn and merging adjacent user turns. Only
+    /// merged and appended messages are measured here; a request built any
+    /// other way is recounted in full.
     pub(crate) fn check_request(
         &mut self,
         request: &[ChatMessage],
-        provider: Option<ProviderName>,
+        key: ReplayKey,
         replay: impl Fn(ChatMessage) -> Option<ChatMessage>,
         tools: &RequestTools,
         input_budget: usize,
     ) -> std::io::Result<RequestAccounting> {
+        if self.replay_key != key {
+            self.replayed.fill(Replayed::Unmeasured);
+            self.replay_key = key;
+        }
         let entries = self.messages.iter().zip(&self.costs);
         for ((message, cost), replayed) in entries.zip(&mut self.replayed) {
-            if replayed.is_some_and(|replayed| replayed.provider == provider) {
+            if !matches!(replayed, Replayed::Unmeasured) {
                 continue;
             }
-            let cost = replay(message.clone()).map(|out| {
-                match (serde_json::to_vec(&out), serde_json::to_vec(message)) {
-                    (Ok(out), Ok(message)) if out == message => *cost,
-                    _ => Cost::of(&out),
-                }
-            });
-            *replayed = Some(Replayed { provider, cost });
+            let Some(out) = replay(message.clone()) else {
+                *replayed = Replayed::Dropped;
+                continue;
+            };
+            *replayed = match (serde_json::to_vec(&out), serde_json::to_vec(message)) {
+                (Ok(out), Ok(message)) if out == message => Replayed::Kept(*cost),
+                _ => Replayed::Kept(Cost::of(&out)),
+            };
         }
         let costs = self.request_costs(request);
         debug_assert!(costs.is_some(), "request does not follow the transcript");
@@ -250,11 +260,12 @@ impl Transcript {
     /// while it arrived unmerged; `None` when `request` does not follow the
     /// replayed transcript.
     fn request_costs(&self, request: &[ChatMessage]) -> Option<Vec<Cost>> {
-        let mut sources = self
-            .messages
-            .iter()
-            .zip(&self.replayed)
-            .filter_map(|(message, replayed)| Some((&message.role, replayed.as_ref()?.cost?)))
+        let entries = self.messages.iter().zip(&self.replayed);
+        let mut sources = entries
+            .filter_map(|(message, replayed)| match replayed {
+                Replayed::Kept(cost) => Some((&message.role, *cost)),
+                Replayed::Unmeasured | Replayed::Dropped => None,
+            })
             .peekable();
         let next_user = |(role, _): &(&ChatRole, Cost)| **role == ChatRole::User;
         let mut costs = Vec::with_capacity(request.len());

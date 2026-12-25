@@ -269,26 +269,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (events_tx, _) = EventBus::channel(4096);
 
     // Loaded before tiers so a tier pinned to a discovered id validates.
-    let discovered_models =
-        saturn::model_discovery::init_discovered_models(&pool, &config, &provider_keys, &events_tx)
-            .await?;
+    let discovered_models = saturn::db::get_discovered_models(&pool).await?;
+    let discovered_models = std::sync::Arc::new(std::sync::RwLock::new(discovered_models));
 
-    let custom_models = saturn::db::list_custom_model_overrides(
-        &pool,
-        &credential_key,
-        config.selfhost.codex_oauth,
-    )
-    .await?;
+    // Before the tiers: a pin on a provider that is gone is cleared here.
+    let (models_overrides, _) =
+        saturn::db::settle_model_overrides(&pool, &credential_key, &config).await?;
     let initial_tiers = {
         let discovered = discovered_models
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
         // A tier pinned to a custom model must validate or it reverts at boot.
-        let mut custom = saturn::config::ModelOverridesMap::default();
-        saturn::config::overlay_custom_models(&mut custom, custom_models.clone());
-        saturn::db::seed_tier_efforts(&pool, &config, &discovered, &custom).await?;
-        saturn::db::get_tier_settings(&pool, &config, &discovered, &custom).await?
+        let models = &models_overrides;
+        saturn::db::seed_tier_efforts(&pool, &config, &discovered, models).await?;
+        saturn::db::get_tier_settings(&pool, &config, &discovered, models).await?
     };
     tracing::info!(
         "Tiers: cheap={} (={}), normal={} (={}), powerful={} (={}), default={} (={})",
@@ -368,10 +363,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // One map for the genai resolver and the pre-LLM gate, or the gate could
-    // false-halt a built-in; built-ins win a name collision with custom ones.
-    let mut overrides_map = saturn::config::build_models_overrides(&config.merged_models());
-    saturn::config::overlay_custom_models(&mut overrides_map, custom_models);
-    let models_overrides = std::sync::Arc::new(std::sync::RwLock::new(overrides_map));
+    // false-halt a built-in.
+    let models_overrides = std::sync::Arc::new(std::sync::RwLock::new(models_overrides));
 
     let client = build_client(models_overrides.clone(), provider_keys.clone());
 
@@ -439,27 +432,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let demos = saturn::api::demos::DemoRegistry::default();
     demos.set_private_origins(saturn::api::demos::origin::enabled(&config));
     let _demo_lifecycle = demos.bind_lifecycle(pool.clone(), events_tx.subscribe());
-    let github_reconcile = saturn::github_reconcile::ReconcileCache::new();
-    let github_pat_reconcile = saturn::github_reconcile::PatReconcileCache::new();
-    let user_store = saturn::user_store_sync::UserStoreSync::for_pool(
-        &pool,
-        &credential_key,
-        &config,
-        &provider_keys,
-        &models_overrides,
-        &github_reconcile,
-        &github_pat_reconcile,
-    )
-    .await?;
-    let dispatcher_deps = saturn::dispatcher::DispatcherDeps {
+    let mut state = AppState {
         pool: pool.clone(),
         config: config.clone(),
         events: events_tx.clone(),
-        sandbox: sandbox_policy.clone(),
-        protected_paths: protected_paths.clone(),
-        client,
         interrupt_map: interrupt_map.clone(),
-        resolved_tiers: resolved_tiers.clone(),
+        session_key,
         credential_key: credential_key.clone(),
         mcp: mcp.clone(),
         demos: demos.clone(),
@@ -467,21 +445,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         dispatcher_control: dispatcher_control.clone(),
         dispatcher_cap: dispatcher_cap.clone(),
         provider_keys: provider_keys.clone(),
+        tiers: resolved_tiers.clone(),
         models_overrides: models_overrides.clone(),
         model_context: model_context.clone(),
+        model_context_write: Default::default(),
         discovered_models: discovered_models.clone(),
-        user_store: user_store.clone(),
+        last_heal: Default::default(),
+        github_reconcile: Default::default(),
+        github_pat_reconcile: Default::default(),
+        user_store: Default::default(),
+        codex_login: Default::default(),
     };
-    tokio::spawn(async move {
-        run_dispatcher(dispatcher_deps).await;
-    });
-
-    let state = AppState {
+    state.user_store = saturn::user_store_sync::UserStoreSync::for_state(&state).await?;
+    let dispatcher_deps = saturn::dispatcher::DispatcherDeps {
         pool,
         config: config.clone(),
         events: events_tx,
+        sandbox: sandbox_policy,
+        protected_paths,
+        client,
         interrupt_map,
-        session_key,
+        resolved_tiers,
         credential_key,
         mcp,
         demos,
@@ -489,18 +473,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         dispatcher_control,
         dispatcher_cap,
         provider_keys,
-        tiers: resolved_tiers,
         models_overrides,
         model_context,
-        model_context_write: std::sync::Arc::new(tokio::sync::Mutex::new(())),
         discovered_models,
-        github_reconcile,
-        github_pat_reconcile,
-        user_store,
-        codex_login: saturn::api::auth_codex::CodexLoginState::default(),
+        user_store: state.user_store.clone(),
     };
+    tokio::spawn(async move {
+        run_dispatcher(dispatcher_deps).await;
+    });
     // Keys or models may have changed while the runtime was down.
     api::heal_broken_tiers(&state).await;
+    api::refresh_model_listings(&state);
     if config.selfhost.codex_oauth {
         let refresh_state = state.clone();
         tokio::spawn(async move {

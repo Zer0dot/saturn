@@ -12,16 +12,17 @@ use crate::history_projection::HistoryOrigin;
 use crate::interrupt::InterruptCause;
 use crate::prefix::media::Blobs;
 use crate::prefix::{project, project_tools, Wire};
-use crate::tools;
+use crate::{reasoning, tools};
 use budget::{Fit, MidTurnCompactions, NextRequest};
 use genai::chat::{ChatMessage, ChatRequest, ContentPart, StopReason};
-use provider::ProviderRequest;
+use provider::{ProviderRequest, ProviderRound};
 use std::ops::ControlFlow;
 use tokio::sync::watch;
 use tool_round::{RoundMemory, ToolRound};
 use tracing::{debug, info, warn};
 
 use super::llm_retry::{self, latched_interrupt, RetryState};
+use super::prompt_cache::with_affinity;
 use super::turn_log::Row;
 use super::utilities::{
     is_truncated_stop, replay_message, stub_cut_off_tool_calls, TURN_MAX_OUTPUT_TOKENS,
@@ -155,24 +156,33 @@ impl ExecutorContext {
                 let read = self.retry_read(&agent.id, retry, interrupt_rx, read);
                 blobs.merge(read.await?);
             }
-            let dispatch_provider =
-                crate::config::resolve_dispatch_provider(&self.overrides(), self.model.as_str());
+            let destination = self.destination();
+            let provider = destination.provider;
+            let binding = destination.binding.clone();
             let wire = Wire {
-                provider: dispatch_provider,
+                provider,
                 model: &self.model,
             };
-            let chat_req = ChatRequest::new(project(messages, wire, &blobs))
+            let rows = reasoning::for_destination(messages, binding.as_deref());
+            let chat_req = ChatRequest::new(project(&rows, wire, &blobs))
                 .with_tools(project_tools(&artifacts.request.defs, wire));
-            let identity = agent.ephemeral_parent_id.as_deref().unwrap_or(&agent.id);
-            let mut options =
-                self.cache_affinity(self.chat_options(TURN_MAX_OUTPUT_TOKENS), identity);
+            drop(rows);
+            let mut options = with_affinity(
+                self.chat_options(TURN_MAX_OUTPUT_TOKENS),
+                &self.model,
+                destination.endpoint.as_deref(),
+                agent.ephemeral_parent_id.as_deref().unwrap_or(&agent.id),
+            );
             if context::calibration::calibrates_from_usage(self.model.as_str()) {
                 options = options.with_capture_usage(true);
             }
             let accounting = messages.check_request(
                 &chat_req.messages,
-                dispatch_provider,
-                |message| replay_message(message, dispatch_provider, &self.model),
+                (provider, binding.clone()),
+                |mut message| {
+                    reasoning::disown_foreign(&mut message, binding.as_deref());
+                    replay_message(message, provider, &self.model)
+                },
                 &artifacts.request,
                 provider_budget,
             )?;
@@ -188,24 +198,25 @@ impl ExecutorContext {
                 threshold = self.context_config.compact_threshold,
                 "Provider request token accounting"
             );
-            // Only real provider rounds count, so a low cap still allows an answer.
-            tool_round += 1;
-
             let request = ProviderRequest {
                 agent,
                 publisher,
                 chat: &chat_req,
+                destination,
                 options,
-                tool_round,
+                tool_round: tool_round + 1,
                 counted_tokens: accounting.total_tokens(),
             };
             let (stream_end, source_adapter) = match self
                 .stream_provider_round(request, messages, retry, interrupt_rx)
                 .await?
             {
-                ControlFlow::Continue(completion) => completion,
-                ControlFlow::Break(cause) => return Ok(TurnEnd::Interrupted(cause)),
+                ProviderRound::Reply(end, adapter) => (*end, adapter),
+                ProviderRound::Rebuild => continue,
+                ProviderRound::Interrupted(cause) => return Ok(TurnEnd::Interrupted(cause)),
             };
+            // Only real provider rounds count, so a low cap still allows an answer.
+            tool_round += 1;
             drop(chat_req);
 
             let outcome_guard =
@@ -228,7 +239,8 @@ impl ExecutorContext {
                 .cloned()
                 .collect::<Vec<_>>();
             let mut assistant_msg =
-                crate::reasoning::captured_message(stream_end, dispatch_provider, source_adapter);
+                reasoning::captured_message(stream_end, provider, source_adapter);
+            reasoning::bind(&mut assistant_msg, binding.as_deref());
             let truncated = is_truncated_stop(stop_reason.as_ref());
             let cut_short = truncated || matches!(stop_reason, Some(StopReason::ContentFilter(_)));
             // Unknown or missing reasons include provider-side interruptions.
@@ -768,5 +780,45 @@ mod tests {
             .map(|message| message.content.first_text())
             .collect();
         assert_eq!(replies, [InterruptCause::OperatorStop.history_framing()]);
+    }
+
+    #[tokio::test]
+    async fn reasoning_cut_by_a_priority_message_returns_only_to_its_host() {
+        let pool = test_support::pool().await;
+        let thought = "half a thought ".repeat(8);
+        let cut = (json!({ "reasoning_content": thought }), None);
+        let done = || (json!({"content": "done"}), Some("stop"));
+        let rounds = vec![cut, done(), done()];
+        let (mut executor, agent, requests) = scripted_turn(&pool, rounds).await;
+        let model = "openai::deepseek-v4";
+        executor.model = Arc::new(model.into());
+        let serve_from = |host: &str| {
+            let mut overrides = executor.models_overrides.write().unwrap();
+            let entry = overrides.entry(model.into()).or_default();
+            entry.endpoint = Some(format!("https://{host}/v1/"));
+        };
+
+        serve_from("gate.test");
+        let tap = test_support::tap(&executor.events, &agent.id).await;
+        let (tx, rx) = watch::channel(None);
+        let barge_in = async {
+            while test_support::payload(&tap.next().await)["type"] != "agent_reasoning_chunk" {}
+            tx.send(Some(InterruptCause::PriorityMessage)).unwrap();
+        };
+        let turn = async { tokio::join!(executor.execute(agent.clone(), rx), barge_in) };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(30), turn)
+            .await
+            .expect("the message must end the open stream");
+        result.unwrap();
+
+        for (host, returned) in [("other.test", false), ("gate.test", true)] {
+            serve_from(host);
+            let next = db::NewMessage::new(&db::MessageSender::System, &agent.id, "next");
+            db::create_message(&pool, next).await.unwrap();
+            let (_tx, rx) = watch::channel(None);
+            executor.execute(agent.clone(), rx).await.unwrap();
+            let sent = requests.lock().unwrap().last().unwrap().to_string();
+            assert_eq!(sent.contains(&thought), returned, "{host}: {sent}");
+        }
     }
 }

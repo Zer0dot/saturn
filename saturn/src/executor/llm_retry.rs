@@ -33,8 +33,8 @@ pub fn error_detail(error: &genai::Error) -> String {
     detail
 }
 
-/// Whether another identical attempt could succeed. Retries resend the same
-/// request and credentials, so auth, request and parse failures never can.
+/// Whether another attempt could succeed; auth, request and parse failures
+/// are permanent.
 pub fn is_retryable(error: &genai::Error) -> bool {
     let error = unwrap_stream(error);
     if let Some(status) = error.status() {

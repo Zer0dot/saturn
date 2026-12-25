@@ -9,6 +9,7 @@
 //! their absence. Never add an id to make a test pass.
 
 mod binding;
+mod destination;
 mod forks;
 #[path = "../../common/prefix.rs"]
 mod kit;

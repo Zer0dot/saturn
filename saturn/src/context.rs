@@ -7,11 +7,12 @@ mod working_history;
 
 pub(crate) use transcript::{Cost, Transcript};
 
+use crate::config::Destination;
 use crate::db;
 use crate::events::{self, EventBus, SystemEvent};
 use crate::executor::llm_retry::{retry_operation, RetryError, RetryScope};
 use crate::interrupt::InterruptCause;
-use crate::reasoning::{exclude_thinking, native_thinking_digests};
+use crate::reasoning::{exclude_thinking, native_thinking_digests, omit_foreign};
 use crate::util::truncate;
 use genai::chat::{ChatMessage, ChatRequest, ChatRole};
 use genai::Client;
@@ -310,11 +311,19 @@ fn project_signed_rows(history: &mut [ChatMessage]) -> Vec<usize> {
     signed_rows
 }
 
+/// Where a summary request goes. Its prompt and options fit only that
+/// destination, so each attempt checks that `now` still names it.
+pub(crate) struct SummaryRoute<'a> {
+    pub destination: Destination,
+    pub now: &'a (dyn Fn() -> Destination + Sync),
+}
+
 /// Compact an authoritative history snapshot and commit only if its revision
 /// is still current; forks with inherited rows always whole-replace.
 /// `chat_options` must be the turn's own (refusal fallback, output
-/// reservation). Emits only the terminal event; `ExecutorContext::compact`
-/// owns `compaction_started`.
+/// reservation). Without a `route` the client alone decides where it goes.
+/// Emits only the terminal event; `ExecutorContext::compact` owns
+/// `compaction_started`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn compact_history_with_reconciliation(
     pool: &SqlitePool,
@@ -326,6 +335,7 @@ pub(crate) async fn compact_history_with_reconciliation(
     input_budget: Option<usize>,
     archive: Option<ingress::Archive<'_>>,
     chat_options: &genai::chat::ChatOptions,
+    route: Option<&SummaryRoute<'_>>,
     interrupt_rx: Option<&mut watch::Receiver<Option<InterruptCause>>>,
     interrupt_map: Option<&crate::InterruptMap>,
     retry: &mut crate::executor::llm_retry::RetryState,
@@ -387,10 +397,15 @@ pub(crate) async fn compact_history_with_reconciliation(
         is_fork,
     );
     let split = working.split;
-    let tail_preview = working
-        .messages
-        .get(split)
-        .map(|m| truncate(&message_to_text(m), 200));
+    let omit_foreign = |rows: &mut [ChatMessage]| {
+        if let Some(route) = route {
+            omit_foreign(rows, &route.destination, model);
+        }
+    };
+    let tail_preview = working.messages.get(split).cloned().map(|mut row| {
+        omit_foreign(std::slice::from_mut(&mut row));
+        truncate(&message_to_text(&row), 200)
+    });
 
     if !aggregate_projected && !signed_rows.is_empty() {
         let exclusions =
@@ -405,6 +420,7 @@ pub(crate) async fn compact_history_with_reconciliation(
             ingress_budget,
         )?;
     }
+    omit_foreign(&mut working.summary);
     let pretail = working.summary.as_slice();
     let pretail_tokens = count_history_tokens(pretail);
     info!(
@@ -470,13 +486,23 @@ pub(crate) async fn compact_history_with_reconciliation(
     let mut summary_text = retry_operation(
         pool, events, agent_id, retry, interrupt_rx, scope,
         || async {
-            let (summary, stop_reason) = if pretail.is_empty() {
-                (Some("Recent working history retained. tool#/result# are historical records; output bodies omitted; never replay automatically.".to_string()), None)
-            } else if requires_streaming(model) {
-                stream_summary(client, model, chat_req.clone(), chat_options).await?
-            } else {
-                let response = client.exec_chat(model, chat_req.clone(), Some(chat_options)).await?;
-                (response.first_text().map(str::to_string), response.stop_reason)
+            let now = route.map(|route| (route.now)());
+            if now.as_ref().map(|now| &now.binding) != route.map(|route| &route.destination.binding) {
+                return Ok(None);
+            }
+            let call = async {
+                Ok::<_, CompactionError>(if pretail.is_empty() {
+                    (Some("Recent working history retained. tool#/result# are historical records; output bodies omitted; never replay automatically.".to_string()), None)
+                } else if requires_streaming(model) {
+                    stream_summary(client, model, chat_req.clone(), chat_options).await?
+                } else {
+                    let response = client.exec_chat(model, chat_req.clone(), Some(chat_options)).await?;
+                    (response.first_text().map(str::to_string), response.stop_reason)
+                })
+            };
+            let (summary, stop_reason) = match now {
+                Some(now) => now.send(call).await?,
+                None => call.await?,
             };
             if crate::executor::is_refusal_stop(stop_reason.as_ref()) {
                 return Err(CompactionError::Refusal { model: model.to_string() });
@@ -484,9 +510,10 @@ pub(crate) async fn compact_history_with_reconciliation(
             if stop_reason.as_ref().is_some_and(genai::chat::StopReason::is_max_tokens) {
                 return Err(CompactionError::Truncated { reserved: chat_options.max_tokens });
             }
-            summary.filter(|text| !text.trim().is_empty()).ok_or(CompactionError::NoSummary)
+            let summary = summary.filter(|text| !text.trim().is_empty());
+            summary.map(Some).ok_or(CompactionError::NoSummary)
         },
-    ).await?;
+    ).await?.ok_or(CompactionError::DestinationChanged)?;
 
     summary_text = ingress::bound_text(&summary_text, ingress_budget, archive)?;
     if let Some(reference) = source_receipt {
@@ -641,6 +668,7 @@ pub async fn compact_history_in_workspace(
         None,
         Some(ingress::Archive::Workspace(archive_dir)),
         chat_options,
+        None,
         interrupt_rx,
         interrupt_map,
         &mut crate::executor::llm_retry::RetryState::default(),
@@ -671,6 +699,7 @@ pub async fn compact_history(
         None,
         None,
         chat_options,
+        None,
         interrupt_rx,
         interrupt_map,
         &mut crate::executor::llm_retry::RetryState::default(),
@@ -775,6 +804,8 @@ pub enum CompactionError {
     Llm(#[from] genai::Error),
     #[error("compaction input exceeds model budget ({tokens} tokens, {budget} available); no summary request sent")]
     SummaryInputTooLarge { tokens: usize, budget: usize },
+    #[error("the model's destination changed during compaction")]
+    DestinationChanged,
     #[error("LLM returned no summary")]
     NoSummary,
     #[error("model '{model}' declined to summarize (safety refusal)")]
@@ -970,6 +1001,7 @@ mod tests {
             Some(20_000),
             Some(ingress::Archive::Workspace(archive.path())),
             &genai::chat::ChatOptions::default(),
+            None,
             Some(&mut interrupt),
             None,
             &mut crate::executor::llm_retry::RetryState::default(),

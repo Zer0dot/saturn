@@ -51,19 +51,11 @@ async fn unusable_custom_keys_deny_native_fallback_and_preserve_pins() {
     db::set_setting(&state.pool, "tier_powerful", "openai::corrupt")
         .await
         .unwrap();
-    let mut published = config::build_models_overrides(&state.config.merged_models());
-    let custom = db::list_custom_model_overrides(
-        &state.pool,
-        &state.credential_key,
-        state.config.selfhost.codex_oauth,
-    )
-    .await
-    .unwrap();
-    config::overlay_custom_models(&mut published, custom);
-    {
-        let mut overrides = state.models_overrides.write().unwrap();
-        *overrides = published;
-    }
+    let (published, _) =
+        db::settle_model_overrides(&state.pool, &state.credential_key, &state.config)
+            .await
+            .unwrap();
+    *state.models_overrides.write().unwrap() = published;
     saturn::api::heal_broken_tiers(&state).await;
     let overrides = state.models_overrides.read().unwrap().clone();
     for slug in ["missing", "corrupt", "blank"] {

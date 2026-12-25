@@ -114,15 +114,16 @@ fn default_expires_in() -> i64 {
     3600
 }
 
-/// Identity claims lifted from the id_token; both are display-only.
+/// Identity claims lifted from the id_token. `plan` is display-only;
+/// `account_id` also decides which private reasoning a request may carry.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct AccountClaims {
     pub account_id: Option<String>,
     pub plan: Option<String>,
 }
 
-/// Reads the `https://api.openai.com/auth` claim of an id_token. Unverified:
-/// it arrived over TLS from the token endpoint and the fields are display-only.
+/// Reads the `https://api.openai.com/auth` claim of an id_token. Its signature
+/// is not verified: it arrived over TLS from the token endpoint.
 pub fn parse_account_claims(id_token: &str) -> AccountClaims {
     let Some(payload) = id_token.split('.').nth(1) else {
         return AccountClaims::default();

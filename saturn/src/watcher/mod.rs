@@ -389,6 +389,7 @@ mod tests {
             model_context: Default::default(),
             model_context_write: Default::default(),
             discovered_models: Default::default(),
+            last_heal: Default::default(),
             github_reconcile: crate::github_reconcile::ReconcileCache::new(),
             github_pat_reconcile: crate::github_reconcile::PatReconcileCache::new(),
             user_store: crate::user_store_sync::UserStoreSync::disabled(),

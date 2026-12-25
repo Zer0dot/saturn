@@ -11,11 +11,13 @@ pub use auth::{
     build_client, build_service_target_resolver, normalize_base_url, resolve_byok_auth,
     resolve_dispatch_provider, resolve_missing_byok_provider, resolve_required_byok_provider,
 };
+pub(crate) use auth::{resolve_destination, Destination};
 pub use model_context::{
     alternate_model_spelling, both_spellings, context_override_for, discovered_threshold,
     effective_context_config, is_claude_model, ModelContextOverride, ModelContextOverrides,
     MAX_OUTPUT_TOKENS_OVERRIDE, MIN_CONTEXT_TOKENS, RETAIN_PERCENT_RANGE,
 };
+pub(crate) use models::openai_key_name;
 pub use models::{
     build_models_overrides, builtin_context_window, builtin_max_output_tokens,
     model_supports_thinking_disable, model_wants_deepseek_reasoning_echo, overlay_custom_models,

@@ -347,6 +347,7 @@ pub(in crate::api) async fn app_state() -> AppState {
         model_context: Arc::new(RwLock::new(Default::default())),
         model_context_write: Arc::new(tokio::sync::Mutex::new(())),
         discovered_models: Arc::new(RwLock::new(Vec::new())),
+        last_heal: Default::default(),
         github_reconcile: crate::github_reconcile::ReconcileCache::new(),
         github_pat_reconcile: crate::github_reconcile::PatReconcileCache::new(),
         user_store: crate::user_store_sync::UserStoreSync::disabled(),

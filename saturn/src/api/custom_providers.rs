@@ -10,7 +10,6 @@ use super::oauth_common::publish_models;
 use super::{ApiError, AppState};
 use crate::config::normalize_base_url;
 use crate::db;
-use crate::events::{self, SystemEvent};
 use crate::tools::ssrf_guard;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -180,47 +179,6 @@ async fn validate_base_url(raw: &str) -> Result<(), ApiError> {
         .map_err(|e| ApiError::bad_request("ssrf_blocked", format!("base_url rejected: {e}")))
 }
 
-/// Rebuilds the model-override map and swaps it under the write lock;
-/// keyed built-in/operator entries win collisions — no hijacking `kimi-k3`.
-pub(super) async fn rebuild_and_swap(state: &AppState) -> Result<(), sqlx::Error> {
-    rebuild_overrides(
-        &state.pool,
-        &state.credential_key,
-        &state.config,
-        &state.models_overrides,
-    )
-    .await
-}
-
-/// [`rebuild_and_swap`] over the pieces it needs, for the user-store refresh
-/// (another runtime changed the custom-provider rows).
-pub(crate) async fn rebuild_overrides(
-    pool: &db::SqlitePool,
-    credential_key: &crate::credentials::CredentialKey,
-    config: &crate::config::Config,
-    models_overrides: &std::sync::RwLock<crate::config::ModelOverridesMap>,
-) -> Result<(), sqlx::Error> {
-    let merged = config.merged_models();
-    let mut map = crate::config::build_models_overrides(&merged);
-    let custom =
-        db::list_custom_model_overrides(pool, credential_key, config.selfhost.codex_oauth).await?;
-    crate::config::overlay_custom_models(&mut map, custom);
-    *models_overrides.write().unwrap_or_else(|e| e.into_inner()) = map;
-    Ok(())
-}
-
-pub(super) fn codex_model_names(state: &AppState) -> std::collections::HashSet<String> {
-    let codex = crate::config::normalize_base_url(crate::codex_oauth::BASE_URL);
-    state
-        .models_overrides
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .filter(|(_, entry)| entry.endpoint.as_deref() == Some(codex.as_str()))
-        .map(|(name, _)| name.clone())
-        .collect()
-}
-
 fn validate_wire_protocol(p: &str) -> Result<(), ApiError> {
     if VALID_WIRE_PROTOCOLS.contains(&p) {
         return Ok(());
@@ -319,6 +277,9 @@ async fn update_provider(
     .await?;
     if !updated {
         return Err(no_such("provider"));
+    }
+    if let Some(key) = api_key {
+        crate::executor::reasoning_summary::forget(key);
     }
     if previous_base.is_some_and(|previous| previous != base_url) {
         let _serialized = CUSTOM_DISCOVERY.lock().await;
@@ -675,13 +636,7 @@ async fn discover_models(
         })?;
     if changed {
         // Reported modalities live on the override entries.
-        rebuild_and_swap(&state).await?;
-        events::emit(
-            &state.events,
-            SystemEvent::ModelsUpdated {
-                provider: "custom".to_string(),
-            },
-        );
+        publish_models(&state, true).await?;
     }
     Ok(Json(json!({
         "changed": changed,
@@ -1054,14 +1009,9 @@ mod discovery_tests {
                 .await
                 .unwrap();
         }
-        let mut map = crate::config::build_models_overrides(
-            &crate::config::Config::default().merged_models(),
-        );
-        let custom = db::list_custom_model_overrides(pool, &key, true)
-            .await
-            .unwrap();
-        crate::config::overlay_custom_models(&mut map, custom);
-        map
+        let config = crate::config::Config::default();
+        let settled = db::settle_model_overrides(pool, &key, &config).await;
+        settled.unwrap().0
     }
 
     #[test]
