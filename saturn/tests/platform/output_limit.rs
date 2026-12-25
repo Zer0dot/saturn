@@ -1,17 +1,23 @@
 use crate::common::{
     anthropic_sse, create_test_agent, create_test_message, fork, llm_requests, run_turn,
-    test_app_with_config_and_state, test_config, test_executor, InOrder,
+    sse_events, test_app_with_config_and_state, test_config, test_executor, InOrder,
 };
+use crate::support::attached_integration;
 use genai::chat::ChatRole;
 use saturn::api::AppState;
 use saturn::db;
-use saturn::executor::ExecutorContext;
+use saturn::executor::{ExecutorContext, ExecutorError};
 use serde_json::{json, Value};
 use wiremock::{matchers::method, Mock, MockServer};
 
 const MODEL: &str = "claude-opus-4-8";
+const CHAT: &str = "openai::gpt-4o";
+const RESPONSES: &str = "openai_resp::gpt-5.6";
+const GEMINI: &str = "gemini::gemini-3.7-flash";
 const NOTICE: &str = "hit the model's output-token limit";
 const CUT_OFF: &str = "arguments were cut off by the output limit";
+const INCOMPLETE: &str = "This call did not run";
+const PARTIAL: &str = r#"{"text":"half of the mes"#;
 
 fn text(t: &str) -> Value {
     json!({"type":"text","text":t})
@@ -169,50 +175,6 @@ async fn a_spent_continuation_ends_the_turn_with_the_notice() {
 }
 
 #[tokio::test]
-async fn a_cut_off_tool_call_is_not_run_and_replays_as_an_object() {
-    let dir = tempfile::tempdir().unwrap();
-    let server = server(vec![
-        anthropic_sse(&[text("writing"), cut_call()], Some("max_tokens")),
-        anthropic_sse(&[text("resent smaller")], Some("end_turn")),
-    ])
-    .await;
-    let (state, mut ctx) = setup(&server).await;
-    ctx.workspace_dir = Some(dir.path().to_path_buf());
-    let agent = create_test_agent(&state.pool, "writer", None).await;
-    run(&ctx, &agent).await;
-
-    assert!(
-        std::fs::read_dir(dir.path()).unwrap().next().is_none(),
-        "a cut-off call must not run"
-    );
-    let stored = db::get_history_messages(&state.pool, &agent.id)
-        .await
-        .unwrap();
-    let calls: Vec<_> = stored.iter().flat_map(|m| m.content.tool_calls()).collect();
-    assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0].fn_arguments, json!({}));
-    let results: Vec<_> = stored
-        .iter()
-        .flat_map(|m| m.content.tool_responses())
-        .collect();
-    assert_eq!(results.len(), 1);
-    assert!(results[0].content.contains(CUT_OFF), "{:?}", results[0]);
-
-    let bodies = llm_requests(&server).await;
-    assert_eq!(bodies.len(), 2);
-    let replay = bodies[1]["messages"].to_string();
-    let tool_use = bodies[1]["messages"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .flat_map(|m| m["content"].as_array().cloned().unwrap_or_default())
-        .find(|c| c["type"] == "tool_use")
-        .unwrap_or_else(|| panic!("tool_use replayed: {replay}"));
-    assert_eq!(tool_use["input"], json!({}));
-    assert!(replay.contains(CUT_OFF), "{replay}");
-}
-
-#[tokio::test]
 async fn the_output_limit_is_override_then_reported_then_provider_default() {
     let gemini = json!({"candidates":[{"content":{"parts":[{"text":"done"}],"role":"model"},
         "finishReason":"STOP"}]});
@@ -228,7 +190,7 @@ async fn the_output_limit_is_override_then_reported_then_provider_default() {
         let ctx = ExecutorContext {
             max_output_tokens: reported,
             max_output_override: user,
-            ..test_executor(&state, "gemini::gemini-3.7-flash", &endpoint)
+            ..test_executor(&state, GEMINI, &endpoint)
         };
         let agent = create_test_agent(&state.pool, "sized", None).await;
         run(&ctx, &agent).await;
@@ -302,4 +264,289 @@ async fn unsigned_thinking_cut_off_is_dropped_before_continuing() {
         assistants[0].content.joined_texts().as_deref(),
         Some("answer")
     );
+}
+
+/// A reply on `model`'s wire: `said`, then one `post_hook` call per
+/// `(id, raw arguments)`, then the provider's own `stop` reason, if any.
+fn reply(model: &str, said: &str, calls: &[(&str, &str)], stop: &str) -> String {
+    if model == MODEL {
+        let mut blocks = vec![text(said)];
+        blocks.extend(
+            calls
+                .iter()
+                .map(|(id, raw)| json!({"type":"tool_use","id":id,"name":"post_hook","input":raw})),
+        );
+        let body = anthropic_sse(&blocks, Some(stop));
+        if !matches!(stop, "max_tokens" | "refusal") {
+            return body;
+        }
+        // Anthropic never closes the block its reply stopped in.
+        let close = json!({"type":"content_block_stop","index":calls.len()});
+        return body.replace(&sse_events(&[close]), "");
+    }
+    if model == CHAT {
+        let calls: Vec<_> = calls
+            .iter()
+            .enumerate()
+            .map(|(index, (id, raw))| {
+                json!({"index":index,"id":id,"type":"function",
+                    "function":{"name":"post_hook","arguments":raw}})
+            })
+            .collect();
+        let choice = json!({"index":0,"delta":{"content":said,"tool_calls":calls},
+            "finish_reason":(!stop.is_empty()).then_some(stop)});
+        return format!("data: {}\n\ndata: [DONE]\n\n", json!({"choices":[choice]}));
+    }
+    let mut events = vec![json!({"type":"response.output_text.delta","delta":said})];
+    for (index, (id, raw)) in calls.iter().enumerate() {
+        let item = json!({"type":"function_call","id":id,"call_id":id,"name":"post_hook",
+            "arguments":""});
+        events.push(json!({"type":"response.output_item.added","output_index":index,"item":item}));
+        events.push(json!({"type":"response.function_call_arguments.delta",
+            "output_index":index,"item_id":id,"delta":raw}));
+    }
+    let status = if stop == "completed" {
+        stop
+    } else {
+        "incomplete"
+    };
+    events.push(
+        json!({"type":format!("response.{status}"), "response":{"id":"fixture",
+        "status":status,"model":"gpt-5.6","incomplete_details":{"reason":stop}}}),
+    );
+    sse_events(&events)
+}
+
+struct HookedTurn {
+    outcome: Result<(), ExecutorError>,
+    /// Bodies the `post_hook` integration received.
+    posts: Vec<Value>,
+    requests: Vec<Value>,
+    state: AppState,
+    agent: db::Agent,
+}
+
+/// One turn of an agent holding an HTTP integration; the provider serves
+/// `replies` in order, then repeats the last one.
+async fn hooked_turn(model: &str, replies: Vec<String>) -> HookedTurn {
+    // SAFETY: never unset, and no test in this binary expects the SSRF guard
+    // to reject a URL.
+    unsafe { std::env::set_var(saturn::tools::ssrf_guard::TEST_BYPASS_ENV, "1") };
+    let hook = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(wiremock::ResponseTemplate::new(200))
+        .mount(&hook)
+        .await;
+    let provider = server(replies).await;
+    let (_, state) = test_app_with_config_and_state(test_config()).await;
+    let agent = create_test_agent(&state.pool, "poster", None).await;
+    let config = json!({"url":hook.uri(),"method":"POST","headers":{},"auth_kind":"none",
+        "body_schema":{"type":"object","properties":{"text":{"type":"string"}}},
+        "credential_status":"n_a","tool_name":"post_hook","tool_description":"Post"});
+    attached_integration(&state.pool, &agent.id, "http", "Hook", config).await;
+    create_test_message(&state.pool, &agent.id, "post it").await;
+    let ctx = test_executor(&state, model, &format!("{}/", provider.uri()));
+    let (_interrupt, rx) = tokio::sync::watch::channel(None);
+    let outcome = ctx.execute(agent.clone(), rx).await;
+    HookedTurn {
+        outcome,
+        posts: llm_requests(&hook).await,
+        requests: llm_requests(&provider).await,
+        state,
+        agent,
+    }
+}
+
+type ById<T> = Vec<(String, T)>;
+
+/// `(id, arguments)` per tool call and `(id, content)` per tool result that a
+/// provider request carries, on any wire.
+fn replayed(request: &Value) -> (ById<Value>, ById<String>) {
+    let (mut calls, mut results) = (vec![], vec![]);
+    let items = request["messages"]
+        .as_array()
+        .or(request["input"].as_array());
+    let parts = items.unwrap().iter().flat_map(|item| {
+        let nested = ["content", "tool_calls"].map(|key| item[key].as_array());
+        std::iter::once(item).chain(nested.into_iter().flatten().flatten())
+    });
+    for part in parts {
+        let id = |key: &str| part[key].as_str().unwrap().to_string();
+        let parse = |raw: &Value| serde_json::from_str(raw.as_str().unwrap()).unwrap();
+        match part["type"].as_str().or(part["role"].as_str()) {
+            Some("tool_use") => calls.push((id("id"), part["input"].clone())),
+            Some("function") => calls.push((id("id"), parse(&part["function"]["arguments"]))),
+            Some("function_call") => calls.push((id("call_id"), parse(&part["arguments"]))),
+            Some("tool_result") => results.push((id("tool_use_id"), part["content"].to_string())),
+            Some("tool") => results.push((id("tool_call_id"), part["content"].to_string())),
+            Some("function_call_output") => {
+                results.push((id("call_id"), part["output"].to_string()))
+            }
+            _ => {}
+        }
+    }
+    (calls, results)
+}
+
+/// Only the whole call runs, whatever stop reason the reply ends on, and the
+/// next request pairs both calls with a result.
+#[tokio::test]
+async fn a_partial_call_never_runs_on_any_wire() {
+    for (model, stop, broken, error) in [
+        (RESPONSES, "content_filter", PARTIAL, INCOMPLETE),
+        (RESPONSES, "content_filter", "", INCOMPLETE),
+        (RESPONSES, "max_output_tokens", PARTIAL, CUT_OFF),
+        (RESPONSES, "completed", "{oops}", INCOMPLETE),
+        (CHAT, "content_filter", PARTIAL, INCOMPLETE),
+        (CHAT, "length", PARTIAL, CUT_OFF),
+        (CHAT, "length", "", CUT_OFF),
+        (CHAT, "insufficient_system_resource", "", INCOMPLETE),
+        (CHAT, "", "", INCOMPLETE),
+        (CHAT, "tool_calls", "[1]", INCOMPLETE),
+        (MODEL, "max_tokens", PARTIAL, CUT_OFF),
+        (MODEL, "max_tokens", "", CUT_OFF),
+        (MODEL, "tool_use", PARTIAL, INCOMPLETE),
+    ] {
+        let case = format!("{model} {stop} {broken:?}");
+        let calls = [("whole", r#"{"text":"whole"}"#), ("broken", broken)];
+        let replies = vec![
+            reply(model, "posting", &calls, stop),
+            reply(model, "done", &[], "completed"),
+        ];
+        let turn = hooked_turn(model, replies).await;
+        turn.outcome.unwrap();
+        assert_eq!(turn.posts, [json!({"text":"whole"})], "{case}");
+
+        assert_eq!(turn.requests.len(), 2, "{case}");
+        let (calls, results) = replayed(&turn.requests[1]);
+        let expected = [
+            ("whole".to_string(), json!({"text":"whole"})),
+            ("broken".to_string(), json!({})),
+        ];
+        assert_eq!(calls, expected, "{case}");
+        let ids: Vec<_> = results.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, ["whole", "broken"], "{case}");
+        assert!(!results[0].1.contains("error"), "{case}: {results:?}");
+        assert!(results[1].1.contains(error), "{case}: {results:?}");
+
+        let stored = db::get_history_messages(&turn.state.pool, &turn.agent.id)
+            .await
+            .unwrap();
+        let calls = stored.iter().flat_map(|m| m.content.tool_calls());
+        let calls: Vec<_> = calls
+            .map(|call| (call.call_id.clone(), call.fn_arguments.clone()))
+            .collect();
+        assert_eq!(calls, expected, "{case}");
+        let results = stored.iter().flat_map(|m| m.content.tool_responses());
+        let results: Vec<_> = results.map(|result| &result.content).collect();
+        assert_eq!(results.len(), 2, "{case}");
+        assert!(results[1].contains(error), "{case}: {results:?}");
+    }
+}
+
+#[tokio::test]
+async fn empty_and_double_encoded_arguments_still_run() {
+    let double_encoded = json!(r#"{"text":"hi"}"#).to_string();
+    for (model, stop) in [
+        (RESPONSES, "completed"),
+        (CHAT, "tool_calls"),
+        (MODEL, "tool_use"),
+    ] {
+        for (raw, expected) in [
+            ("", json!({})),
+            ("null", json!({})),
+            (&double_encoded, json!({"text":"hi"})),
+        ] {
+            let replies = vec![
+                reply(model, "posting", &[("call", raw)], stop),
+                reply(model, "done", &[], "completed"),
+            ];
+            let turn = hooked_turn(model, replies).await;
+            turn.outcome.unwrap();
+            let case = format!("{model} {raw:?}");
+            assert_eq!(turn.posts, std::slice::from_ref(&expected), "{case}");
+            let (calls, results) = replayed(&turn.requests[1]);
+            assert_eq!(calls, [("call".to_string(), expected)], "{case}");
+            assert!(!results[0].1.contains("error"), "{case}: {results:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_refusal_inside_a_call_runs_nothing() {
+    let calls = [("whole", r#"{"text":"whole"}"#), ("broken", PARTIAL)];
+    let turn = hooked_turn(MODEL, vec![reply(MODEL, "posting", &calls, "refusal")]).await;
+    assert!(matches!(turn.outcome, Err(ExecutorError::Refusal { .. })));
+    assert_eq!(turn.posts, Vec::<Value>::new());
+}
+
+/// Repeats of one malformed call trip the identical-failure breaker without
+/// ending the turn or counting against a genuine no-argument call.
+#[tokio::test]
+async fn malformed_calls_fail_apart_from_a_no_argument_call() {
+    let raws = [PARTIAL, PARTIAL, PARTIAL, PARTIAL, ""];
+    let ids = ["one", "two", "three", "four", "five"];
+    let mut replies: Vec<_> = std::iter::zip(ids, raws)
+        .map(|call| reply(CHAT, "posting", &[call], "tool_calls"))
+        .collect();
+    replies.push(reply(CHAT, "done", &[], "stop"));
+    let turn = hooked_turn(CHAT, replies).await;
+    turn.outcome.unwrap();
+
+    assert_eq!(turn.posts, [json!({})]);
+    assert_eq!(turn.requests.len(), 6);
+    let (_, results) = replayed(&turn.requests[5]);
+    let breaker = "has failed 3 times with identical arguments";
+    let expected = [INCOMPLETE, INCOMPLETE, INCOMPLETE, breaker];
+    for (result, expected) in std::iter::zip(&results, expected) {
+        assert!(result.1.contains(expected), "{expected}: {results:?}");
+    }
+    assert!(!results[4].1.contains("error"), "{results:?}");
+    let rows = history(&turn.state.pool, &turn.agent.id).await;
+    assert_eq!(rows.last().unwrap().1, "done", "{rows:?}");
+}
+
+/// Filtered text is kept, marked and never continued; a filtered call gets
+/// one retry; a reply without text leaves only the notice.
+#[tokio::test]
+async fn a_content_filter_ends_the_turn_with_the_notice() {
+    let half = |model| reply(model, "half", &[], "content_filter");
+    let cut = || reply(RESPONSES, "half", &[("broken", PARTIAL)], "content_filter");
+    let gemini = |candidate: Value| format!("data: {}\n\n", json!({"candidates":[candidate]}));
+    let blocked = gemini(json!({"content":{"parts":[{"text":"half"}],"role":"model"},
+        "finishReason":"SAFETY"}));
+    let empty = gemini(json!({"finishReason":"SAFETY"}));
+    let pondered = sse_events(&[
+        json!({"type":"response.reasoning_summary_text.delta","item_id":"rs","output_index":0,
+            "summary_index":0,"delta":"pondering"}),
+        json!({"type":"response.incomplete","response":{"id":"fixture","status":"incomplete",
+            "model":"gpt-5.6","incomplete_details":{"reason":"content_filter"}}}),
+    ]);
+    for (model, mut replies, kept, why) in [
+        (RESPONSES, vec![half(RESPONSES)], 1, "text"),
+        (CHAT, vec![half(CHAT)], 1, "text"),
+        (GEMINI, vec![blocked], 1, "text"),
+        (GEMINI, vec![empty], 0, "nothing"),
+        (RESPONSES, vec![pondered], 0, "only reasoning"),
+        (RESPONSES, vec![cut(), cut()], 2, "a cut call twice"),
+    ] {
+        let requests = replies.len();
+        replies.push(reply(model, "never asked", &[], "completed"));
+        let turn = hooked_turn(model, replies).await;
+        turn.outcome.unwrap();
+        let case = format!("{model} {why}");
+        assert_eq!(turn.posts, Vec::<Value>::new(), "{case}");
+        assert_eq!(turn.requests.len(), requests, "{case}");
+        let rows = history(&turn.state.pool, &turn.agent.id).await;
+        assert!(rows.last().unwrap().1.contains(NOTICE), "{case}: {rows:?}");
+        let said: Vec<_> = rows
+            .iter()
+            .filter(|(role, _)| role == "Assistant")
+            .collect();
+        assert_eq!(said.len(), kept, "{case}: {rows:?}");
+        assert!(
+            said.iter().all(|(_, text)| text == "half"),
+            "{case}: {rows:?}"
+        );
+    }
 }

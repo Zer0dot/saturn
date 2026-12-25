@@ -137,6 +137,8 @@ Routes: [http.md](http.md). Events: [sse.md](sse.md).
 - Tool calls may carry `task_description` (normalized, ≤64 graphemes) from the optional `_task_description` argument.
 - Provider failures add a `system` notice saying whether Saturn retries; discard partial previews of a retried call.
 - Output-limit cutoff: the fragment is kept, a `system` notice (user role) is added, and the turn continues once; incomplete tool calls get `{}` arguments and an error asking for a smaller resend. A fork's answer still truncated ends with `[Reply cut off at the output limit.]`.
+- Content-filtered reply: the text is kept, the same notice is added and the turn ends.
+- A tool call whose arguments are not a complete JSON object never runs, whatever the stop reason: it is stored with `{}` arguments and an error result. Empty or `null` arguments are a valid no-argument call.
 - Compaction summaries are model context with `origin: "compaction"`, not conversation prose.
 
 ## Callback

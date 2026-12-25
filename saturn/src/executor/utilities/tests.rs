@@ -268,30 +268,40 @@ fn stop_reason_classifiers() {
 }
 
 #[test]
-fn cut_off_tool_arguments_become_an_empty_object() {
-    let whole = ToolCall {
-        call_id: "whole".into(),
-        fn_name: "bash".into(),
-        fn_arguments: json!({"command": "ls"}),
-        thought_signatures: None,
-    };
-    let cut = ToolCall {
-        call_id: "cut".into(),
-        fn_name: "write_file".into(),
-        fn_arguments: json!("{\"path\":\"a\",\"content\":\"hal"),
-        thought_signatures: None,
-    };
-    let mut calls = vec![whole.clone(), cut.clone()];
-    let mut msg = ChatMessage::assistant(MessageContent::from_parts(vec![
-        ContentPart::ToolCall(whole),
-        ContentPart::ToolCall(cut),
-    ]));
-    let ids = stub_cut_off_tool_calls(&mut msg, &mut calls);
-    assert_eq!(ids.into_iter().collect::<Vec<_>>(), vec!["cut".to_string()]);
-    assert_eq!(calls[1].fn_arguments, json!({}));
-    assert_eq!(calls[0].fn_arguments, json!({"command": "ls"}));
-    let stored: Vec<_> = msg.content.tool_calls().into_iter().cloned().collect();
-    assert_eq!(stored[1].fn_arguments, json!({}));
+fn only_whole_or_absent_tool_arguments_may_run() {
+    let ls = json!({"command": "ls"});
+    for (args, finished, expected, runs) in [
+        (ls.clone(), false, &ls, true),
+        (json!(ls.to_string()), false, &ls, true),
+        (json!(ls.to_string()), true, &ls, true),
+        (json!("{\"command\":\"l"), false, &json!({}), false),
+        (json!("{\"command\":\"l"), true, &json!({}), false),
+        (json!([ls]), true, &json!({}), false),
+        (json!("7"), true, &json!({}), false),
+        (json!(""), true, &json!({}), true),
+        (json!(null), true, &json!({}), true),
+        (json!(""), false, &json!({}), false),
+        (json!(null), false, &json!({}), false),
+    ] {
+        let case = format!("{args} finished={finished}");
+        let call = |id: &str, fn_arguments| ToolCall {
+            call_id: id.into(),
+            fn_name: "bash".into(),
+            fn_arguments,
+            thought_signatures: None,
+        };
+        let mut calls = vec![call("whole", ls.clone()), call("probed", args.clone())];
+        let parts = calls.iter().cloned().map(ContentPart::ToolCall);
+        let mut msg = ChatMessage::assistant(MessageContent::from_parts(parts.collect::<Vec<_>>()));
+        let stubbed = stub_cut_off_tool_calls(&mut msg, &mut calls, finished);
+        assert_eq!(stubbed.get("probed"), (!runs).then_some(&args), "{case}");
+        assert!(!stubbed.contains_key("whole"), "{case}");
+        let stored = msg.content.tool_calls();
+        for (index, expected) in [&ls, expected].into_iter().enumerate() {
+            assert_eq!(&calls[index].fn_arguments, expected, "{case}");
+            assert_eq!(&stored[index].fn_arguments, expected, "{case}");
+        }
+    }
 }
 
 #[test]

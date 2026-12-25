@@ -11,8 +11,8 @@ use binding::Binding;
 use futures::StreamExt;
 use genai::adapter::AdapterKind;
 use genai::chat::{
-    ChatMessage, ChatOptions, ChatRequest, ChatStreamEvent, ContentPart, MessageContent, StreamEnd,
-    ToolResponse,
+    ChatMessage, ChatOptions, ChatRequest, ChatStreamEvent, ContentPart, MessageContent,
+    StopReason, StreamEnd, ToolResponse,
 };
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
@@ -26,7 +26,8 @@ use super::utilities::{
     args_fingerprint, cap_tool_response, check_failed_call_cap, check_send_message_dup_cap,
     interrupted_tool_result_payload, is_refusal_stop, is_truncated_stop, partial_turn_to_save,
     prepare_request_messages, record_tool_outcome, redact_tool_args, replay_message,
-    stub_cut_off_tool_calls, truncation_notice, CUT_OFF_TOOL_ERROR, TURN_MAX_OUTPUT_TOKENS,
+    stub_cut_off_tool_calls, truncation_notice, CUT_OFF_TOOL_ERROR, INCOMPLETE_TOOL_ERROR,
+    TURN_MAX_OUTPUT_TOKENS,
 };
 use super::{ExecutorContext, ExecutorError};
 
@@ -771,11 +772,13 @@ impl ExecutorContext {
             let mut assistant_msg =
                 crate::reasoning::captured_message(stream_end, dispatch_provider, source_adapter);
             let truncated = is_truncated_stop(stop_reason.as_ref());
-            let cut_off = if truncated {
-                stub_cut_off_tool_calls(&mut assistant_msg, &mut tool_calls)
-            } else {
-                Default::default()
-            };
+            let cut_short = truncated || matches!(stop_reason, Some(StopReason::ContentFilter(_)));
+            // Unknown or missing reasons include provider-side interruptions.
+            let finished = matches!(
+                stop_reason,
+                Some(StopReason::Completed(_) | StopReason::ToolCall(_))
+            );
+            let cut_off = stub_cut_off_tool_calls(&mut assistant_msg, &mut tool_calls, finished);
 
             if let Some(view) = publisher {
                 view.tools(&assistant_msg, &tool_calls, &[], None);
@@ -792,20 +795,21 @@ impl ExecutorContext {
                     .any(|part| !matches!(part, ContentPart::Text(text) if text.is_empty()));
                 // A cut fragment without text (e.g. unsigned thinking) would
                 // replay as an empty assistant turn, which providers reject.
-                let keep = has_content && (has_text || !truncated);
+                let keep = has_content && (has_text || !cut_short);
                 if keep {
                     self.history_append_and_emit(&agent.id, &assistant_msg, None, "self")
                         .await?;
                 }
-                if truncated {
+                if cut_short {
                     warn!(
                         agent_id = %agent.id,
                         model = %self.model,
-                        continuing = !continued,
-                        "LLM output hit the token ceiling; turn was truncated"
+                        stop_reason = ?stop_reason,
+                        continuing = truncated && !continued,
+                        "LLM output was cut short"
                     );
                     self.append_truncation_notice(&agent.id).await?;
-                    if !continued && tool_round < max_tool_rounds {
+                    if truncated && !continued && tool_round < max_tool_rounds {
                         continued = true;
                         drop(finalization_guard);
                         if keep {
@@ -822,7 +826,7 @@ impl ExecutorContext {
                     warn!(
                         agent_id = %agent.id,
                         stop_reason = ?stop_reason,
-                        "LLM returned an empty completion; nothing persisted"
+                        "LLM returned an empty completion; no reply persisted"
                     );
                 }
                 break;
@@ -900,12 +904,13 @@ impl ExecutorContext {
                     redact_tool_args(&dispatch_args)
                 );
 
-                let call_fp = args_fingerprint(&call.fn_name, &dispatch_args);
+                let stubbed = cut_off.get(&call.call_id);
+                let call_fp = args_fingerprint(&call.fn_name, stubbed.unwrap_or(&dispatch_args));
                 let mut receipt = tools::Receipt {
                     call_id: &call.call_id,
                     ..Default::default()
                 };
-                let mut result = if cut_off.contains(&call.call_id) {
+                let mut result = if truncated && stubbed.is_some() {
                     ToolResult::Error(CUT_OFF_TOOL_ERROR.to_string())
                 } else if let Some(err) = check_send_message_dup_cap(
                     &mut send_message_dup_counter,
@@ -918,6 +923,8 @@ impl ExecutorContext {
                     check_failed_call_cap(&failed_call_counter, call_fp, failed_call_cap)
                 {
                     ToolResult::Error(err)
+                } else if stubbed.is_some() {
+                    ToolResult::Error(INCOMPLETE_TOOL_ERROR.to_string())
                 } else {
                     let transcript: &[ChatMessage] = messages;
                     let verdict = async {
@@ -1240,7 +1247,7 @@ impl ExecutorContext {
                 );
             }
 
-            if !cut_off.is_empty() {
+            if cut_short && !cut_off.is_empty() {
                 if continued {
                     self.append_truncation_notice(&agent.id).await?;
                     break;

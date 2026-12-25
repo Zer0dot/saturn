@@ -53,22 +53,35 @@ pub(crate) fn is_truncation_notice(msg: &ChatMessage) -> bool {
 pub(super) const CUT_OFF_TOOL_ERROR: &str =
     "arguments were cut off by the output limit; resend the call with smaller arguments";
 
-/// On a length stop, replaces every tool call whose arguments are not a parsed
-/// object with `{}` (in both the message and `calls`); returns their call ids.
+/// Tool result for any other call whose arguments are not a whole object.
+pub(super) const INCOMPLETE_TOOL_ERROR: &str =
+    "This call did not run: its arguments were cut off or are not a valid JSON object. \
+     Resend the whole call.";
+
+/// Makes every call's arguments an object, in both the message and `calls`;
+/// returns the original arguments of the stubbed calls, which must not run, by
+/// call id. Empty arguments mean none were needed only if the reply `finished`.
 /// Raw-string arguments replay as a string `input`, which providers reject.
 pub(super) fn stub_cut_off_tool_calls(
     msg: &mut ChatMessage,
     calls: &mut [ToolCall],
-) -> std::collections::HashSet<String> {
+    finished: bool,
+) -> HashMap<String, serde_json::Value> {
     let in_message = msg.content.iter_mut().filter_map(|part| match part {
         ContentPart::ToolCall(call) => Some(call),
         _ => None,
     });
-    let mut cut_off = std::collections::HashSet::new();
+    let mut cut_off = HashMap::new();
     for call in in_message.chain(calls.iter_mut()) {
-        if !call.fn_arguments.is_object() {
-            call.fn_arguments = serde_json::json!({});
-            cut_off.insert(call.call_id.clone());
+        if call.fn_arguments.is_object() {
+            continue;
+        }
+        let raw = std::mem::replace(&mut call.fn_arguments, serde_json::json!({}));
+        let empty = raw.is_null() || raw.as_str().is_some_and(|raw| raw.trim().is_empty());
+        if let Some(repaired) = crate::tools::dispatch::repair_stringified_args(&raw) {
+            call.fn_arguments = repaired;
+        } else if !(empty && finished) {
+            cut_off.insert(call.call_id.clone(), raw);
         }
     }
     cut_off
