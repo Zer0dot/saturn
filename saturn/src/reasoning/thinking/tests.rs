@@ -108,8 +108,8 @@ fn exclusions_require_anthropic_provenance_and_do_not_shift_rows() {
     assert_eq!(serde_json::to_value(&messages[1..]).unwrap(), untouched);
 }
 
-#[tokio::test]
-async fn drop_paths_follow_anthropic_wire_positions() {
+/// The Messages request body genai builds for `chat`.
+async fn wire(chat: &ChatRequest) -> serde_json::Value {
     use genai::resolver::{AuthData, Endpoint, ServiceTargetResolver};
     let server = wiremock::MockServer::start().await;
     let endpoint = format!("{}/", server.uri());
@@ -123,6 +123,16 @@ async fn drop_paths_follow_anthropic_wire_positions() {
         .with_service_target_resolver(resolver)
         .build()
         .unwrap();
+    client
+        .exec_chat(MODEL, chat.clone(), None)
+        .await
+        .unwrap_err();
+    let requests = server.received_requests().await.unwrap();
+    requests[0].body_json().unwrap()
+}
+
+#[tokio::test]
+async fn drop_paths_follow_anthropic_wire_positions() {
     let redacted =
         ContentPart::from_custom(json!({"type":"redacted_thinking","data":"same"}), None);
     let visible = ContentPart::from_custom(
@@ -137,27 +147,22 @@ async fn drop_paths_follow_anthropic_wire_positions() {
     let chat = ChatRequest::new(vec![
         ChatMessage::system("system"),
         ChatMessage::user("user"),
-        ChatMessage::tool("ignored"),
+        ChatMessage::tool("text"),
         replay(signed(&[0], true)),
         replay(signed(&[1], false)),
         replay(message.clone()),
     ]);
-    client
-        .exec_chat(MODEL, chat.clone(), None)
-        .await
-        .unwrap_err();
-    let requests = server.received_requests().await.unwrap();
-    let body: serde_json::Value = requests[0].body_json().unwrap();
+    let body = wire(&chat).await;
     for (i, j, expected) in [
-        (1, 0, signed(&[0], true)),
-        (2, 2, signed(&[1], false)),
-        (3, 0, captured(vec![redacted])),
-        (3, 1, captured(vec![visible.clone()])),
+        (2, 0, signed(&[0], true)),
+        (3, 2, signed(&[1], false)),
+        (4, 0, captured(vec![redacted])),
+        (4, 1, captured(vec![visible.clone()])),
     ] {
         let block = &body["messages"][i]["content"][j];
         assert_eq!(
             block["type"],
-            if (i, j) == (3, 0) {
+            if (i, j) == (4, 0) {
                 "redacted_thinking"
             } else {
                 "thinking"
@@ -165,7 +170,7 @@ async fn drop_paths_follow_anthropic_wire_positions() {
         );
         let drops = confirmed_drops(&chat, &[format!("messages.{i}.content.{j}")]).unwrap();
         assert_eq!(drops, native_thinking_digests(&expected));
-        if (i, j) == (3, 0) {
+        if (i, j) == (4, 0) {
             exclude_thinking(std::slice::from_mut(&mut message), &drops);
             assert_eq!(
                 native_thinking_digests(&message),
@@ -173,4 +178,55 @@ async fn drop_paths_follow_anthropic_wire_positions() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn every_part_kind_in_every_role_shifts_paths_like_the_wire() {
+    let kinds = [
+        ContentPart::Text("text".into()),
+        ContentPart::from_binary_base64("image/png", "AA==", None),
+        tool(vec![]),
+        ContentPart::ToolResponse(genai::chat::ToolResponse::new("lookup-id", "found")),
+        ContentPart::ThoughtSignature("unpaired".into()),
+        ContentPart::ReasoningContent("unpaired".into()),
+        ContentPart::from_custom(json!({"type":"reasoning.text","text":"gateway"}), None),
+        ContentPart::from_custom(json!({"type":"server_tool_use"}), None),
+    ];
+    let mut messages = vec![];
+    for kind in kinds {
+        for role in [
+            ChatRole::System,
+            ChatRole::User,
+            ChatRole::Assistant,
+            ChatRole::Tool,
+        ] {
+            messages.push(ChatMessage::new(role, vec![kind.clone()]));
+            let id = messages.len();
+            messages.push(replay(signed(&[id], false)));
+        }
+        for mirrored in [true, false] {
+            let id = messages.len();
+            let mut parts = vec![kind.clone()];
+            parts.extend(replay(signed(&[id], mirrored)).content.into_parts());
+            messages.push(ChatMessage::assistant(parts));
+        }
+    }
+    let chat = ChatRequest::new(messages);
+    let body = wire(&chat).await;
+    let sent = body["messages"].as_array().unwrap();
+    let mut signed_blocks = 0;
+    for i in 0..=sent.len() {
+        for j in 0..8 {
+            let block = &body["messages"][i]["content"][j];
+            let expected = block["signature"].as_str().and_then(signature);
+            signed_blocks += usize::from(expected.is_some());
+            assert_eq!(
+                confirmed_drops(&chat, &[format!("messages.{i}.content.{j}")]),
+                expected.map(|digest| BTreeSet::from([digest])),
+                "messages.{i}.content.{j}: {block}"
+            );
+        }
+    }
+    // An extra signature unpairs one row, an extra summary unpairs both.
+    assert_eq!(signed_blocks, 8 * 6 - 3);
 }

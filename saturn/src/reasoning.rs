@@ -16,6 +16,13 @@ fn is_provenance(part: &ContentPart) -> bool {
     matches!(part, ContentPart::Custom(custom) if custom.typ() == Some(PROVENANCE))
 }
 
+/// OpenRouter's `reasoning_details` block. Strict OpenAI-wire endpoints reject
+/// the field, and provenance does not record which endpoint sent it.
+fn is_gateway_reasoning(part: &ContentPart) -> bool {
+    matches!(part, ContentPart::Custom(custom)
+        if custom.typ().is_some_and(|typ| typ.starts_with("reasoning.")))
+}
+
 fn has_protocol(message: &ChatMessage, expected: Value) -> bool {
     message.content.parts().iter().any(|part| {
         matches!(part, ContentPart::Custom(custom)
@@ -53,12 +60,12 @@ pub(crate) fn captured_message(
             .unwrap_or_default()
             .into_parts()
             .into_iter()
-            .filter(|part| !is_provenance(part))
+            .filter(|part| !is_provenance(part) && !is_gateway_reasoning(part))
             .collect::<Vec<_>>(),
     );
     for part in content.iter_mut() {
         if let ContentPart::Custom(custom) = part {
-            // SDK ModelName serde cannot round-trip; provenance is message-wide.
+            // Provenance is message-wide, not per part.
             custom.model_iden = None;
         }
     }

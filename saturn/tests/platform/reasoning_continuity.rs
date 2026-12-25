@@ -290,7 +290,9 @@ fn gemini(parts: Value) -> String {
 
 fn compatible(tool: bool) -> String {
     let delta = if tool {
-        json!({"reasoning_content":"COMPATIBLE_REASONING", "tool_calls":[{"index":0,
+        json!({"reasoning_content":"COMPATIBLE_REASONING",
+        "reasoning_details":[{"type":"reasoning.text","text":"GATEWAY_ONLY","index":0}],
+        "tool_calls":[{"index":0,
         "id":"compatible_call","type":"function","function":{"name":"search_agents","arguments":"{}"}}]})
     } else {
         json!({"content":"done"})
@@ -365,6 +367,10 @@ async fn native_responses_gemini_and_compatible_continuations_keep_their_own_sta
             "native state duplicated/lost for {model}: {serialized}"
         );
         assert!(!serialized.contains("saturn_reasoning_provenance"));
+        assert!(
+            !serialized.contains("reasoning_details"),
+            "{model}: strict OpenAI-wire endpoints reject the field"
+        );
         if provider == ProviderName::OpenAI {
             assert!(body["input"]
                 .as_array()

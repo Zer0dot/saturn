@@ -240,7 +240,9 @@ async fn anthropic_wire_request_carries_fallbacks_and_beta_header() {
 fn stop_reason_classifiers() {
     use genai::chat::StopReason;
     // StopReason's PartialEq compares discriminants only: match the raw string.
-    assert!(is_refusal_stop(Some(&StopReason::Other("refusal".into()))));
+    assert!(is_refusal_stop(Some(&StopReason::from(
+        "refusal".to_string()
+    ))));
     for other in [
         StopReason::Other("failed".into()),
         StopReason::Completed("end_turn".into()),
@@ -250,7 +252,7 @@ fn stop_reason_classifiers() {
     }
     assert!(!is_refusal_stop(None));
 
-    for raw in ["max_tokens", "MAX_TOKENS", "length"] {
+    for raw in ["max_tokens", "MAX_TOKENS", "length", "max_output_tokens"] {
         assert!(
             is_truncated_stop(Some(&StopReason::from(raw.to_string()))),
             "`{raw}` is a provider spelling of the output ceiling"

@@ -45,7 +45,7 @@ pub fn is_retryable(error: &genai::Error) -> bool {
         genai::Error::RequiresApiKey { .. }
         | genai::Error::NoAuthResolver { .. }
         | genai::Error::NoAuthData { .. } => false,
-        genai::Error::ChatResponse { .. } => {
+        genai::Error::ChatResponse { .. } | genai::Error::StreamResponseNotSse { .. } => {
             provider_message(error).is_none_or(|message| transient_text(&message))
         }
         genai::Error::StreamParse { serde_error, .. } | genai::Error::SerdeJson(serde_error) => {
@@ -104,6 +104,13 @@ fn provider_message(error: &genai::Error) -> Option<String> {
             .ok()
             .and_then(|body| json_error_text(&body)),
         genai::Error::ChatResponse { body, .. } => json_error_text(body),
+        // A reply that ignored `stream` has a `type`/`message` but no `error`.
+        genai::Error::StreamResponseNotSse { body, .. } => {
+            serde_json::from_str::<serde_json::Value>(body)
+                .ok()
+                .filter(|body| body.get("error").is_some())
+                .and_then(|body| json_error_text(&body))
+        }
         genai::Error::ChatResponseGeneration { response_body, .. } if response_body.is_object() => {
             json_error_text(response_body)
         }
@@ -126,6 +133,7 @@ fn response_excerpt(error: &genai::Error) -> Option<String> {
     use crate::approval::redact;
     let raw = match error {
         genai::Error::ChatResponse { body, .. } => redact::result(None, &body.to_string()),
+        genai::Error::StreamResponseNotSse { body, .. } => redact::result(None, body),
         genai::Error::ChatResponseGeneration {
             response_body,
             cause,
@@ -180,6 +188,7 @@ fn error_category(error: &genai::Error) -> &'static str {
         | genai::Error::ChatResponse { .. }
         | genai::Error::NoChatResponse { .. }
         | genai::Error::StreamParse { .. }
+        | genai::Error::StreamResponseNotSse { .. }
         | genai::Error::SerdeJson(_) => "Invalid provider response",
         genai::Error::WebStream { .. }
         | genai::Error::WebModelCall { .. }
@@ -841,6 +850,48 @@ mod tests {
             assert!(!detail.contains(secret), "{detail}");
         }
         assert!(!is_retryable(&typed));
+    }
+
+    #[test]
+    fn a_stream_answered_without_sse_reports_its_body() {
+        let not_sse = |body: &str| {
+            let error = genai::Error::StreamResponseNotSse {
+                status: reqwest013::StatusCode::OK,
+                content_type: "text/html".into(),
+                body: body.into(),
+            };
+            genai::Error::WebStream {
+                model_iden: iden(),
+                cause: error.to_string(),
+                error: Box::new(error),
+            }
+        };
+        for (body, detail, retryable) in [
+            (
+                "<h1>Maintenance</h1>\n\nkey sk-abcdefghijklmnopqrstuvwxyz0123",
+                "Invalid provider response: <h1>Maintenance</h1> key <redacted:token>",
+                true,
+            ),
+            (
+                r#"{"error":{"code":"model_not_found","message":"No such model"}}"#,
+                "Provider reported an error: model_not_found: No such model",
+                false,
+            ),
+            (
+                r#"{"error":{"message":"Server overloaded"}}"#,
+                "Provider reported an error: Server overloaded",
+                true,
+            ),
+            (
+                r#"{"type":"message","content":[]}"#,
+                r#"Invalid provider response: {"type":"message","content":[]}"#,
+                true,
+            ),
+        ] {
+            let error = not_sse(body);
+            assert_eq!(error_detail(&error), detail);
+            assert_eq!(is_retryable(&error), retryable, "{body}");
+        }
     }
 
     #[test]

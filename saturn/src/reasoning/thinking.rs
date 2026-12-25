@@ -71,9 +71,13 @@ fn blocks(parts: &[ContentPart]) -> Vec<Option<String>> {
     for part in parts {
         match part {
             ContentPart::ThoughtSignature(_) => blocks.extend(signed.next()),
+            // genai never sends these to Anthropic, so they hold no position.
+            ContentPart::Custom(_) if super::is_gateway_reasoning(part) => (),
             ContentPart::Custom(_) => blocks.push(custom(part)),
             ContentPart::Text(_) | ContentPart::ToolCall(_) => blocks.push(None),
-            _ => (),
+            ContentPart::Binary(_)
+            | ContentPart::ToolResponse(_)
+            | ContentPart::ReasoningContent(_) => (),
         }
     }
     blocks
@@ -131,11 +135,13 @@ pub(crate) fn confirmed_drops(chat: &ChatRequest, paths: &[String]) -> Option<BT
     let mut confirmed = BTreeSet::new();
     let messages = chat.messages.iter().filter(|m| match m.role {
         ChatRole::System => false,
-        ChatRole::Tool => m
-            .content
-            .parts()
-            .iter()
-            .any(|p| matches!(p, ContentPart::ToolResponse(_) | ContentPart::Custom(_))),
+        // genai omits a tool message only when none of its parts is sendable.
+        ChatRole::Tool => m.content.parts().iter().any(|p| {
+            matches!(
+                p,
+                ContentPart::ToolResponse(_) | ContentPart::Custom(_) | ContentPart::Text(_)
+            )
+        }),
         _ => true,
     });
     for (i, message) in messages.enumerate() {
