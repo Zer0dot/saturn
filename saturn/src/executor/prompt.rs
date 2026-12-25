@@ -7,6 +7,7 @@ use tracing::warn;
 
 use super::message_builder::{self, build_system_prompt, split_binary_message};
 use super::setup::BatchItem;
+use super::turn_log::Row;
 use super::utilities::coalesce_consecutive_user_messages;
 use super::{ExecutorContext, ExecutorError};
 
@@ -100,6 +101,9 @@ impl ExecutorContext {
             })
             .await?;
         let target = self.media_target().await;
+        if !to_append.is_empty() {
+            self.commit_queued_notices(&agent.id, &mut messages).await;
+        }
         for &idx in &to_append {
             let item = &batch[idx];
             let message = &item.message;
@@ -107,14 +111,10 @@ impl ExecutorContext {
             // text-class attachments yield no Binary part.
             let (user_msg_stripped, outgoing) =
                 split_binary_message(item.user_parts.clone(), target, &self.uploads_dir, &[], &[]);
-            self.history_append_and_emit(
-                &agent.id,
-                &user_msg_stripped,
-                Some(&message.id),
-                &item.from_label,
-            )
-            .await?;
-            messages.push(outgoing);
+            let mut row = Row::new(user_msg_stripped, &item.from_label);
+            row.meta.message_id = Some(&message.id);
+            row.live = Some(vec![outgoing]);
+            self.commit_row(&agent.id, &mut messages, row).await?;
         }
         if !to_append.is_empty() {
             let leaders = self.workspace_config.shells.live_leaders(&agent.id);
@@ -123,13 +123,9 @@ impl ExecutorContext {
                 crate::agent_processes::changed_note(&self.pool, &agent.id, &leaders, idle).await;
             // Its own row, so later turns replay it in place and the cache holds.
             if let Some(note) = note {
-                let note = ChatMessage::user(note);
-                match self
-                    .history_append_and_emit(&agent.id, &note, None, "system")
-                    .await
-                {
-                    Ok(()) => messages.push(note),
-                    Err(error) => warn!(agent_id = %agent.id, %error, "process note dropped"),
+                let row = Row::new(ChatMessage::user(note), "system");
+                if let Err(error) = self.commit_row(&agent.id, &mut messages, row).await {
+                    warn!(agent_id = %agent.id, %error, "process note dropped");
                 }
             }
         }

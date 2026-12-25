@@ -6,6 +6,7 @@ use tracing::warn;
 use super::{new_id, now};
 
 use crate::history_projection::HistoryOrigin;
+use crate::prefix::{media::MediaBlob, Notice};
 use genai::chat::ChatMessage;
 use std::collections::{BTreeSet, HashMap};
 
@@ -31,6 +32,7 @@ struct HistoryRevisionRow {
     from_label: Option<String>,
     created_at: i64,
     origin: Option<String>,
+    notice: Option<String>,
 }
 
 /// Exact database state underlying a compaction input.
@@ -160,10 +162,12 @@ async fn insert_row<'e>(
     from_label: Option<&str>,
     created_at: i64,
     origin: Option<&str>,
+    notice: Option<&str>,
 ) -> Result<i64, sqlx::Error> {
     let inserted = sqlx::query(
-        "INSERT INTO agent_history (id, agent_id, message_json, message_id, from_label, created_at, origin)
-         VALUES (?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO agent_history
+           (id, agent_id, message_json, message_id, from_label, created_at, origin, notice)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(id)
     .bind(agent_id)
@@ -172,9 +176,24 @@ async fn insert_row<'e>(
     .bind(from_label)
     .bind(created_at)
     .bind(origin)
+    .bind(notice)
     .execute(executor)
     .await?;
     Ok(inserted.last_insert_rowid())
+}
+
+/// What a new history row records beside its message.
+#[derive(Default)]
+pub struct RowMeta<'a> {
+    pub message_id: Option<&'a str>,
+    pub from_label: Option<&'a str>,
+    /// Derived from the delivered message, else the label, when unset.
+    pub origin: Option<HistoryOrigin>,
+    pub notice: Option<Notice>,
+    pub task_labels: HashMap<String, String>,
+    pub integration_ids: Vec<String>,
+    /// Remote integrations whose sign-in this agent now waits for.
+    pub awaiting_authorization: &'a [String],
 }
 
 /// Append a ChatMessage to an agent's history; returns the inserted row identity.
@@ -185,16 +204,12 @@ pub async fn append_history_message(
     message_id: Option<&str>,
     from_label: Option<&str>,
 ) -> Result<AppendedHistoryRow, sqlx::Error> {
-    append_history_activity(
-        pool,
-        agent_id,
-        message,
+    let meta = RowMeta {
         message_id,
         from_label,
-        None,
-        &HashMap::new(),
-    )
-    .await
+        ..Default::default()
+    };
+    append_history_row(pool, agent_id, message, &[], meta).await
 }
 
 pub async fn append_history_activity(
@@ -206,9 +221,29 @@ pub async fn append_history_activity(
     origin: Option<HistoryOrigin>,
     task_labels: &HashMap<String, String>,
 ) -> Result<AppendedHistoryRow, sqlx::Error> {
+    let meta = RowMeta {
+        message_id,
+        from_label,
+        origin,
+        task_labels: task_labels.clone(),
+        ..Default::default()
+    };
+    append_history_row(pool, agent_id, message, &[], meta).await
+}
+
+/// Appends one row, the blobs its message names and its authorization waits
+/// in one commit.
+pub async fn append_history_row(
+    pool: &SqlitePool,
+    agent_id: &str,
+    message: &ChatMessage,
+    media: &[MediaBlob],
+    meta: RowMeta<'_>,
+) -> Result<AppendedHistoryRow, sqlx::Error> {
     let mut value = serde_json::to_value(message).map_err(serialize_error)?;
-    crate::tools::task_metadata::project(&mut value, task_labels);
-    let source = match message_id {
+    crate::tools::task_metadata::project(&mut value, &meta.task_labels);
+    crate::history_projection::set_integration_ids(&mut value, &meta.integration_ids);
+    let source = match meta.message_id {
         Some(id) => {
             sqlx::query_as::<_, (String, String, String)>(
                 "SELECT sender_kind, payload, msg_type FROM messages WHERE id = ?",
@@ -219,68 +254,50 @@ pub async fn append_history_activity(
         }
         None => None,
     };
-    let origin = origin.unwrap_or_else(|| {
+    let origin = meta.origin.unwrap_or_else(|| {
         source
             .as_ref()
             .map(|(sender, payload, _)| HistoryOrigin::delivered(sender, payload))
-            .unwrap_or_else(|| HistoryOrigin::from_label(from_label))
+            .unwrap_or_else(|| HistoryOrigin::from_label(meta.from_label))
     });
     let created_at = now();
-    let seq = insert_row(
-        pool,
-        &new_id(),
-        agent_id,
-        &value.to_string(),
-        message_id,
-        from_label,
-        created_at,
-        Some(origin.as_str()),
-    )
-    .await?;
+    let notice = meta.notice.map(|notice| notice.to_json());
+    let insert = async |conn: &mut SqliteConnection| {
+        insert_row(
+            conn,
+            &new_id(),
+            agent_id,
+            &value.to_string(),
+            meta.message_id,
+            meta.from_label,
+            created_at,
+            Some(origin.as_str()),
+            notice.as_deref(),
+        )
+        .await
+    };
+    let seq = if media.is_empty() && meta.awaiting_authorization.is_empty() {
+        insert(&mut *pool.acquire().await?).await?
+    } else {
+        let mut tx = pool.begin().await?;
+        for blob in media {
+            super::put_media_blob(&mut *tx, blob).await?;
+        }
+        let seq = insert(&mut tx).await?;
+        for id in meta.awaiting_authorization {
+            crate::mcp::remote::waiters::record(&mut tx, agent_id, id).await?;
+        }
+        tx.commit().await?;
+        seq
+    };
     Ok(AppendedHistoryRow {
         seq,
         created_at,
-        message_id: message_id.map(str::to_owned),
+        message_id: meta.message_id.map(str::to_owned),
         msg_type: source.map(|(_, _, kind)| kind),
         origin,
-        task_labels: task_labels.clone(),
-        ..Default::default()
-    })
-}
-
-pub(crate) async fn append_tool_activity(
-    pool: &SqlitePool,
-    agent_id: &str,
-    message: &ChatMessage,
-    integration_ids: Vec<String>,
-    awaiting_authorization: &[String],
-) -> Result<AppendedHistoryRow, sqlx::Error> {
-    let mut value = serde_json::to_value(message).map_err(serialize_error)?;
-    crate::history_projection::set_integration_ids(&mut value, &integration_ids);
-    let origin = HistoryOrigin::Agent;
-    let created_at = now();
-    let mut tx = pool.begin().await?;
-    let seq = insert_row(
-        &mut *tx,
-        &new_id(),
-        agent_id,
-        &value.to_string(),
-        None,
-        Some("self"),
-        created_at,
-        Some(origin.as_str()),
-    )
-    .await?;
-    for id in awaiting_authorization {
-        crate::mcp::remote::waiters::record(&mut tx, agent_id, id).await?;
-    }
-    tx.commit().await?;
-    Ok(AppendedHistoryRow {
-        seq,
-        created_at,
-        origin,
-        integration_ids,
-        ..Default::default()
+        task_labels: meta.task_labels,
+        integration_ids: meta.integration_ids,
     })
 }
 
@@ -289,18 +306,30 @@ pub(crate) async fn append_runtime_notice_on(
     agent_id: &str,
     message: &ChatMessage,
 ) -> Result<AppendedHistoryRow, sqlx::Error> {
+    insert_notice(conn, &new_id(), agent_id, message, None).await
+}
+
+/// Inserts a runtime row under `id`; `tag` is its [`crate::prefix::Notice`].
+pub(super) async fn insert_notice(
+    conn: &mut SqliteConnection,
+    id: &str,
+    agent_id: &str,
+    message: &ChatMessage,
+    tag: Option<&str>,
+) -> Result<AppendedHistoryRow, sqlx::Error> {
     let json = serde_json::to_string(message).map_err(serialize_error)?;
     let origin = HistoryOrigin::Runtime;
     let created_at = now();
     let seq = insert_row(
         conn,
-        &new_id(),
+        id,
         agent_id,
         &json,
         None,
         Some("system"),
         created_at,
         Some(origin.as_str()),
+        tag,
     )
     .await?;
     Ok(AppendedHistoryRow {
@@ -429,7 +458,7 @@ async fn fetch_rows(
     seqs: RangeInclusive<i64>,
 ) -> Result<Vec<HistoryRevisionRow>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT seq, id, message_json, message_id, from_label, created_at, origin
+        "SELECT seq, id, message_json, message_id, from_label, created_at, origin, notice
          FROM agent_history WHERE agent_id = ? AND seq BETWEEN ? AND ? ORDER BY seq ASC",
     )
     .bind(agent_id)
@@ -465,6 +494,38 @@ async fn load_revision(
         snapshot_seq,
         parent_rows,
     }))
+}
+
+/// What a new prefix must know of the history it will precede.
+#[derive(Default)]
+pub(super) struct HistorySurvey {
+    pub rows: usize,
+    /// The history starts with a compaction summary.
+    pub compacted: bool,
+    /// Every native thinking block in it.
+    pub thinking: BTreeSet<String>,
+}
+
+pub(super) async fn survey_history(
+    conn: &mut SqliteConnection,
+    agent_id: &str,
+) -> Result<HistorySurvey, sqlx::Error> {
+    let revision = load_revision(conn, agent_id)
+        .await?
+        .ok_or(sqlx::Error::RowNotFound)?;
+    let mut survey = HistorySurvey::default();
+    let rows = revision.visible_parent_rows().iter();
+    for row in rows.chain(&revision.own_rows) {
+        let origin = row.origin.as_deref();
+        survey.compacted |= survey.rows == 0 && origin == Some(HistoryOrigin::Compaction.as_str());
+        survey.rows += 1;
+        // Corrupt rows are never sent and must not block the turn.
+        if let Ok(message) = serde_json::from_str(&row.message_json) {
+            let digests = crate::reasoning::native_thinking_digests(&message);
+            survey.thinking.extend(digests);
+        }
+    }
+    Ok(survey)
 }
 
 pub(super) async fn load_history_snapshot_on(
@@ -779,13 +840,15 @@ async fn revert_history_from_anchor(
     .bind(agent_id)
     .execute(&mut *tx)
     .await?;
+    super::prefix::clear_sent_on(&mut tx, agent_id).await?;
     tx.commit().await?;
     Ok(Some((deleted, seq)))
 }
 
 /// Replace all of `agent_id`'s rows with `summary` followed by `tail` under
 /// fresh seqs (never reused: clients dedup on them). Live fork snapshots are
-/// remapped to the last surviving row at or under their old bound.
+/// remapped to the last surviving row at or under their old bound. The
+/// agent's prefix goes in the same commit: its next request starts an epoch.
 async fn rewrite_history(
     conn: &mut SqliteConnection,
     agent_id: &str,
@@ -813,8 +876,10 @@ async fn rewrite_history(
         Some("system"),
         summary_ts,
         Some(HistoryOrigin::Compaction.as_str()),
+        None,
     )
     .await?;
+    super::prefix::delete_prefix_on(&mut *conn, agent_id).await?;
     if clear_own_bound && tail.is_empty() {
         sqlx::query("DELETE FROM thinking_exclusions WHERE agent_id = ?")
             .bind(agent_id)
@@ -833,6 +898,7 @@ async fn rewrite_history(
             row.from_label.as_deref(),
             row.created_at,
             row.origin.as_deref(),
+            row.notice.as_deref(),
         )
         .await?;
         // A new summary changes the prefix of every retained signed block.
@@ -1041,6 +1107,7 @@ mod tests {
             from_label: Some(label.to_string()),
             created_at: 0,
             origin: None,
+            notice: None,
         };
         let revision = HistoryRevision {
             agent_id: "fork".into(),

@@ -88,6 +88,12 @@ impl std::ops::Deref for Transcript {
     }
 }
 
+impl Extend<ChatMessage> for Transcript {
+    fn extend<I: IntoIterator<Item = ChatMessage>>(&mut self, messages: I) {
+        messages.into_iter().for_each(|message| self.push(message));
+    }
+}
+
 impl Transcript {
     pub(crate) async fn new(messages: Vec<ChatMessage>) -> Self {
         let mut transcript = Self {

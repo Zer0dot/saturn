@@ -1,7 +1,6 @@
 mod replay;
 
 use crate::config::ContextConfig;
-use crate::db;
 use crate::events::{self, SystemEvent};
 use genai::chat::{ChatMessage, ChatOptions, ChatRole, ContentPart, MessageContent, ToolCall};
 use std::collections::HashMap;
@@ -192,7 +191,7 @@ fn anthropic_effort_keyword(effort: &str) -> Option<&'static str> {
     }
 }
 
-pub(super) fn prepare_request_messages(
+pub(crate) fn prepare_request_messages(
     messages: Vec<ChatMessage>,
     provider: Option<crate::provider_keys::ProviderName>,
     model: &str,
@@ -775,54 +774,6 @@ impl ExecutorContext {
                 "Rewrote cross-provider tool_call ids to match Anthropic's strict pattern",
             );
         }
-    }
-
-    /// Labeled `system` so a fork never answers with it.
-    pub(super) async fn append_truncation_notice(&self, agent_id: &str) -> Result<(), sqlx::Error> {
-        self.history_append_and_emit(agent_id, &truncation_notice(), None, "system")
-            .await
-    }
-
-    pub(super) async fn history_append_and_emit(
-        &self,
-        agent_id: &str,
-        message: &ChatMessage,
-        message_id: Option<&str>,
-        from_label: &str,
-    ) -> Result<(), sqlx::Error> {
-        self.history_append_activity(
-            agent_id,
-            message,
-            message_id,
-            from_label,
-            None,
-            &HashMap::new(),
-        )
-        .await
-    }
-
-    pub(super) async fn history_append_activity(
-        &self,
-        agent_id: &str,
-        message: &ChatMessage,
-        message_id: Option<&str>,
-        from_label: &str,
-        origin: Option<crate::history_projection::HistoryOrigin>,
-        labels: &HashMap<String, String>,
-    ) -> Result<(), sqlx::Error> {
-        let row = db::append_history_activity(
-            &self.pool,
-            agent_id,
-            message,
-            message_id,
-            Some(from_label),
-            origin,
-            labels,
-        )
-        .await?;
-        self.events
-            .emit_history(agent_id, message, from_label, &row);
-        Ok(())
     }
 }
 

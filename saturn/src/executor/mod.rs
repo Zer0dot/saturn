@@ -16,6 +16,8 @@ pub(crate) mod prompt_cache;
 mod setup;
 mod streaming;
 mod tool_approval_retry;
+mod tool_artifacts;
+mod turn_log;
 mod webp;
 use streaming::TurnEnd;
 mod utilities;
@@ -27,7 +29,7 @@ pub(crate) use github_auth::resolve_github_auth;
 pub use setup::check_provider_key_required;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use setup::managed_probe;
-pub(crate) use utilities::is_refusal_stop;
+pub(crate) use utilities::{is_refusal_stop, prepare_request_messages};
 pub use utilities::{
     output_budget, output_reservation, provider_chat_options, routes_to_codex,
     with_openrouter_reasoning_off, OutputLimits, OutputPurpose, COMPACTION_MAX_OUTPUT_TOKENS,

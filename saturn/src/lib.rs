@@ -28,6 +28,7 @@ pub mod lifecycle;
 pub mod mcp;
 pub mod media_capabilities;
 pub mod model_discovery;
+pub mod prefix;
 pub mod provider_keys;
 pub(crate) mod reasoning;
 pub mod scheduler;

@@ -24,6 +24,7 @@ mod model_context_settings;
 mod model_discovery;
 mod output_limit;
 mod per_agent_model;
+mod prefix;
 mod reasoning_continuity;
 mod redispatch_skip;
 mod reminder_delivery;
